@@ -46,7 +46,7 @@ enum Access {
 
 /// The key a region is decrypted with.
 #[derive(Clone, Copy)]
-enum Slot {
+pub(crate) enum Slot {
     Original,
     Method,
 }
@@ -156,13 +156,12 @@ impl<S: ReadAt> NcchReader<S> {
             Slot::Original,
             "NCCH ExHeader",
         )?;
-        Ok(Some(read_bounded(
-            &reader,
-            0,
-            region.size,
-            region.size,
-            "NCCH ExHeader",
-        )?))
+        let exheader = read_bounded(&reader, 0, region.size, region.size, "NCCH ExHeader")?;
+        let hashed = &exheader[..self.header.exheader_size as usize];
+        if Sha256::digest(hashed)[..] != self.header.exheader_hash {
+            return Err(self.mismatch(Slot::Original, "NCCH ExHeader"));
+        }
+        Ok(Some(exheader))
     }
 
     /// The RomFS region, decrypted with keyslot 1.
@@ -206,13 +205,20 @@ impl<S: ReadAt> NcchReader<S> {
             key0.clone().map(KeyMap::new),
             "NCCH ExeFS",
         )?;
-        let header = ExeFsHeader::parse(&read_bounded(
+        let header_bytes = read_bounded(
             &header_reader,
             0,
             EXEFS_HEADER_LEN,
             EXEFS_HEADER_LEN,
             "ExeFS header",
-        )?)?;
+        )?;
+        // The superblock hash normally covers exactly this header: check it before trusting it.
+        if region.hash_size == EXEFS_HEADER_LEN
+            && Sha256::digest(&header_bytes)[..] != self.header.exefs_hash
+        {
+            return Err(self.mismatch(Slot::Original, "NCCH ExeFS"));
+        }
+        let header = ExeFsHeader::parse(&header_bytes)?;
         if header.data_end() > region.size {
             return Err(FormatError::OutOfBounds { what: "ExeFS file" }.into());
         }
@@ -240,6 +246,26 @@ impl<S: ReadAt> NcchReader<S> {
             method_ranges,
             key1_missing,
         }))
+    }
+
+    /// The key name to suspect when a region decrypted with `slot` fails its hash; empty when
+    /// the region was not decrypted.
+    pub(crate) fn suspect(&self, slot: Slot) -> Vec<KeyName> {
+        match (&self.access, slot) {
+            (Access::Secure { .. }, Slot::Original) => vec![key_x(0x2C)],
+            (Access::Secure { key1_name, .. }, Slot::Method) => vec![*key1_name],
+            _ => vec![],
+        }
+    }
+
+    /// The error for a region whose hash does not match after reading it with `slot`.
+    fn mismatch(&self, slot: Slot, what: &'static str) -> ReadError {
+        let keys = self.suspect(slot);
+        if keys.is_empty() {
+            FormatError::HashMismatch { what }.into()
+        } else {
+            ReadError::WrongKey { what, keys }
+        }
     }
 
     fn plain_window(
@@ -363,19 +389,28 @@ impl<'a, S: ReadAt> ExeFsReader<'a, S> {
     }
 }
 
-/// ctrtool's heuristic: an NCCH whose raw ExHeader matches the header's hash is plaintext.
+/// ctrtool's heuristic, extended to NCCHs without an ExHeader: an NCCH whose raw ExHeader (or,
+/// without one, raw ExeFS or RomFS superblock) matches the header's hash is plaintext.
 fn is_stripped<S: ReadAt>(source: &S, header: &NcchHeader) -> Result<bool, ReadError> {
-    if u64::from(header.exheader_size) != EXHEADER_HASHED_LEN {
-        return Ok(false);
+    if u64::from(header.exheader_size) == EXHEADER_HASHED_LEN {
+        let raw = read_bounded(
+            source,
+            HEADER_LEN,
+            EXHEADER_HASHED_LEN,
+            EXHEADER_HASHED_LEN,
+            "NCCH ExHeader",
+        )?;
+        return Ok(Sha256::digest(&raw)[..] == header.exheader_hash);
     }
-    let raw = read_bounded(
-        source,
-        HEADER_LEN,
-        EXHEADER_HASHED_LEN,
-        EXHEADER_HASHED_LEN,
-        "NCCH ExHeader",
-    )?;
-    Ok(Sha256::digest(&raw)[..] == header.exheader_hash)
+    for (region, hash, what) in [
+        (header.exefs, header.exefs_hash, "NCCH ExeFS"),
+        (header.romfs, header.romfs_hash, "NCCH RomFS"),
+    ] {
+        if region.is_present() && region.hash_size > 0 {
+            return Ok(sha256_range(source, region.offset, region.hash_size, what)? == hash);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -384,7 +419,7 @@ mod tests {
     use crate::error::ReadError;
     use crate::formats::FormatError;
     use crate::io::ReadAt;
-    use crate::keys::{KeyKind, KeyName, KeySet};
+    use crate::keys::{AesKey, KeyKind, KeyName, KeySet};
     use crate::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys, dummy_keys_without};
 
     fn x(slot: u8) -> KeyName {
@@ -492,13 +527,16 @@ mod tests {
     #[test]
     fn seed_and_fixed_key_are_unsupported_but_the_header_reads() {
         for (other_flags, what) in [(0x20, "seed crypto"), (0x01, "fixed-key NCCH crypto")] {
-            // no ExHeader, so the stripped check cannot claim the unencrypted builder output
+            // the builder leaves these modes unencrypted: without an ExeFS and with a wrong RomFS
+            // superblock hash, the stripped check cannot claim that plaintext
             let spec = NcchSpec {
                 other_flags,
                 exheader: None,
+                exefs_files: vec![],
                 ..NcchSpec::sample_cxi()
             };
-            let ncch = build_ncch_spec(&spec, &dummy_keys());
+            let mut ncch = build_ncch_spec(&spec, &dummy_keys());
+            ncch[0x1E0] ^= 1;
             let reader = NcchReader::open(&ncch[..], &dummy_keys()).unwrap();
             assert_eq!(reader.header().product_code, "CTR-P-CTST");
             assert!(
@@ -541,6 +579,32 @@ mod tests {
             exefs.file(exefs.header().find(".code").unwrap()),
             Err(ReadError::MissingKeys { keys }) if keys == [x(0x25)]
         ));
+    }
+
+    #[test]
+    fn wrong_original_key_is_named_instead_of_showing_garbage() {
+        let ncch = build_ncch_spec(&NcchSpec::sample_cxi(), &dummy_keys());
+        let mut keys = dummy_keys();
+        keys.insert(x(0x2C), AesKey::from_bytes([0x99; 16]))
+            .unwrap();
+        let reader = NcchReader::open(&ncch[..], &keys).unwrap();
+        assert!(matches!(reader.exheader(),
+            Err(ReadError::WrongKey { what: "NCCH ExHeader", keys }) if keys == [x(0x2C)]));
+        assert!(matches!(reader.exefs(),
+            Err(ReadError::WrongKey { what: "NCCH ExeFS", keys }) if keys == [x(0x2C)]));
+    }
+
+    #[test]
+    fn stripped_cfa_without_exheader_is_read_as_plaintext() {
+        let spec = NcchSpec {
+            other_flags: 0x04,
+            ..NcchSpec::sample_cfa()
+        };
+        let mut ncch = build_ncch_spec(&spec, &dummy_keys());
+        ncch[0x18F] = 0x00;
+        let reader = NcchReader::open(&ncch[..], &dummy_keys()).unwrap();
+        assert!(reader.is_stripped());
+        assert_eq!(read_all(&reader.romfs().unwrap().unwrap()), spec.romfs);
     }
 
     #[test]
