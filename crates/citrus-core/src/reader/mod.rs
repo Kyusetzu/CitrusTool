@@ -1,5 +1,7 @@
 //! Composed readers: a CIA down to its contents, an NCCH down to its regions.
 
+pub mod check;
 pub mod ncch;
 
-pub use ncch::NcchReader;
+pub use check::{CheckOutcome, CheckedRegion, HashCheck, check_ncch};
+pub use ncch::{ExeFsReader, NcchReader};

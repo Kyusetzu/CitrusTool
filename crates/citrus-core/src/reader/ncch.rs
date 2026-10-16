@@ -5,13 +5,16 @@
 //! the exact byte ranges of every other ExeFS file and the RomFS. Header, logo and plain region are
 //! never encrypted.
 
+use std::ops::Range;
+
 use sha2::{Digest, Sha256};
 
 use crate::decrypt::{CtrReader, Decrypted, KeyMap, RegionReader};
 use crate::error::ReadError;
 use crate::formats::FormatError;
+use crate::formats::exefs::{EXEFS_HEADER_LEN, ExeFsEntry, ExeFsHeader};
 use crate::formats::ncch::{NcchCrypto, NcchHeader, NcchRegion, NcchSection, secure_key_x_slot};
-use crate::io::{ReadAt, Window, read_bounded};
+use crate::io::{ReadAt, Window, read_bounded, sha256_range};
 use crate::keys::{AesKey, KeyKind, KeyName, KeySet, scramble};
 
 const HEADER_LEN: u64 = 0x200;
@@ -176,6 +179,69 @@ impl<S: ReadAt> NcchReader<S> {
         .map(Some)
     }
 
+    /// The ExeFS: header and `icon`/`banner` with keyslot 0, the exact byte ranges of every
+    /// other file with keyslot 1, everything else (padding) with keyslot 0.
+    pub fn exefs(&self) -> Result<Option<ExeFsReader<'_, S>>, ReadError> {
+        let region = self.header.exefs;
+        if !region.is_present() {
+            return Ok(None);
+        }
+        let key0 = self.key(Slot::Original)?;
+        let (key1, key1_missing) = match self.key(Slot::Method) {
+            Ok(key) => (key, None),
+            Err(ReadError::MissingKeys { keys }) => (None, Some(keys)),
+            Err(err) => return Err(err),
+        };
+        if region.size < EXEFS_HEADER_LEN {
+            return Err(FormatError::TooShort {
+                what: "ExeFS header",
+                needed: EXEFS_HEADER_LEN as usize,
+                actual: region.size as usize,
+            }
+            .into());
+        }
+        let header_reader = self.region_with(
+            region,
+            NcchSection::ExeFs,
+            key0.clone().map(KeyMap::new),
+            "NCCH ExeFS",
+        )?;
+        let header = ExeFsHeader::parse(&read_bounded(
+            &header_reader,
+            0,
+            EXEFS_HEADER_LEN,
+            EXEFS_HEADER_LEN,
+            "ExeFS header",
+        )?)?;
+        if header.data_end() > region.size {
+            return Err(FormatError::OutOfBounds { what: "ExeFS file" }.into());
+        }
+        let method_ranges: Vec<Range<u64>> = header
+            .entries
+            .iter()
+            .filter(|entry| !entry.uses_original_key())
+            .map(ExeFsEntry::data_range)
+            .collect();
+        let keys = match key0 {
+            None => None,
+            Some(key0) => {
+                let mut keys = KeyMap::new(key0);
+                if let Some(key1) = &key1 {
+                    for range in &method_ranges {
+                        keys.insert(range.clone(), key1.clone())?;
+                    }
+                }
+                Some(keys)
+            }
+        };
+        Ok(Some(ExeFsReader {
+            region: self.region_with(region, NcchSection::ExeFs, keys, "NCCH ExeFS")?,
+            header,
+            method_ranges,
+            key1_missing,
+        }))
+    }
+
     fn plain_window(
         &self,
         region: NcchRegion,
@@ -240,6 +306,60 @@ impl<S: ReadAt> NcchReader<S> {
                 Decrypted::Ctr(CtrReader::new(window, keys, self.header.counter(section)))
             }
         })
+    }
+}
+
+/// The files of an ExeFS, each decrypted with its own key.
+#[derive(Debug)]
+pub struct ExeFsReader<'a, S> {
+    region: RegionReader<'a, S>,
+    header: ExeFsHeader,
+    /// Byte ranges that need keyslot 1.
+    method_ranges: Vec<Range<u64>>,
+    /// The missing key name, when keyslot 1 is not available.
+    key1_missing: Option<Vec<KeyName>>,
+}
+
+impl<'a, S: ReadAt> ExeFsReader<'a, S> {
+    pub fn header(&self) -> &ExeFsHeader {
+        &self.header
+    }
+
+    /// The decrypted data of `entry`.
+    pub fn file(&self, entry: &ExeFsEntry) -> Result<Window<&RegionReader<'a, S>>, ReadError> {
+        let range = entry.data_range();
+        self.guard(&range)?;
+        Ok(Window::new(
+            &self.region,
+            range.start,
+            range.end - range.start,
+            "ExeFS file",
+        )?)
+    }
+
+    /// SHA-256 of `range` of the decrypted ExeFS (header included).
+    pub fn sha256(&self, range: Range<u64>) -> Result<[u8; 32], ReadError> {
+        self.guard(&range)?;
+        sha256_range(
+            &self.region,
+            range.start,
+            range.end - range.start,
+            "NCCH ExeFS",
+        )
+    }
+
+    /// Fails with `MissingKeys` when `range` needs keyslot 1 and it is not available.
+    fn guard(&self, range: &Range<u64>) -> Result<(), ReadError> {
+        if let Some(keys) = &self.key1_missing {
+            if self
+                .method_ranges
+                .iter()
+                .any(|method| range.start < method.end && method.start < range.end)
+            {
+                return Err(ReadError::MissingKeys { keys: keys.clone() });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -385,6 +505,42 @@ mod tests {
                 matches!(reader.romfs(), Err(ReadError::Format(FormatError::Unsupported { what: w })) if w == what)
             );
         }
+    }
+
+    #[test]
+    fn exefs_files_decrypt_with_nintendos_exact_key_ranges() {
+        let spec = NcchSpec::sample_cxi();
+        let ncch = build_ncch_spec(&spec, &dummy_keys());
+        let reader = NcchReader::open(&ncch[..], &dummy_keys()).unwrap();
+        let exefs = reader.exefs().unwrap().unwrap();
+        for (name, data) in &spec.exefs_files {
+            assert_eq!(
+                read_all(&exefs.file(exefs.header().find(name).unwrap()).unwrap()),
+                *data,
+                "{name}"
+            );
+        }
+        // the 12 padding bytes after .code are key0-encrypted zeros; ctrtool's key1 would not give zeros
+        assert_eq!(
+            exefs.sha256(0x7F4..0x800).unwrap(),
+            <[u8; 32]>::from(Sha256::digest([0u8; 0xC]))
+        );
+    }
+
+    #[test]
+    fn icon_stays_readable_without_the_method_key() {
+        let spec = NcchSpec::sample_cxi();
+        let ncch = build_ncch_spec(&spec, &dummy_keys());
+        let reader = NcchReader::open(&ncch[..], &dummy_keys_without(&[x(0x25)])).unwrap();
+        let exefs = reader.exefs().unwrap().unwrap();
+        assert_eq!(
+            read_all(&exefs.file(exefs.header().find("icon").unwrap()).unwrap()),
+            spec.exefs_files[2].1
+        );
+        assert!(matches!(
+            exefs.file(exefs.header().find(".code").unwrap()),
+            Err(ReadError::MissingKeys { keys }) if keys == [x(0x25)]
+        ));
     }
 
     #[test]
