@@ -20,7 +20,8 @@ const BLOCK: u64 = 16;
 #[derive(Debug)]
 pub struct CbcReader<S> {
     inner: S,
-    key: AesKey,
+    /// The expanded key, built once; zeroized on drop (aes `zeroize` feature).
+    cipher: Box<Aes128>,
     iv: [u8; 16],
 }
 
@@ -35,7 +36,7 @@ impl<S: ReadAt> CbcReader<S> {
         }
         Ok(CbcReader {
             inner,
-            key: key.clone(),
+            cipher: Box::new(Aes128::new(key.as_bytes().into())),
             iv,
         })
     }
@@ -68,7 +69,7 @@ impl<S: ReadAt> ReadAt for CbcReader<S> {
             .chunks_exact(16)
             .map(Block::clone_from_slice)
             .collect();
-        Aes128::new(self.key.as_bytes().into()).decrypt_blocks(&mut plain);
+        self.cipher.decrypt_blocks(&mut plain);
         let mut chain = previous;
         let mut out = Vec::with_capacity(blocks.len());
         for (block, cipher) in plain.iter().zip(blocks.chunks_exact(16)) {
@@ -254,6 +255,23 @@ mod tests {
             reader.read_exact_at(start as u64, &mut buf).unwrap();
             assert_eq!(buf, plain[start..start + len]);
         }
+    }
+
+    #[test]
+    fn cbc_reader_debug_shows_no_key_material() {
+        let data = [0u8; 32];
+        let debug = format!(
+            "{:?}",
+            CbcReader::new(&data[..], &key(0xA7), [0; 16]).unwrap()
+        );
+        assert!(
+            !debug.contains("167") && !debug.to_lowercase().contains("a7a7"),
+            "Debug shows key bytes"
+        );
+        assert!(
+            debug.contains("Aes128 { .. }"),
+            "unexpected Debug format: {debug}"
+        );
     }
 
     #[test]
