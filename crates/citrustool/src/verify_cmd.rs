@@ -52,7 +52,12 @@ pub fn render_report(report: &VerifyReport) -> String {
             out += &format!("  {}: {}\n", finding.kind, finding.message);
         }
     }
-    if report.ok() {
+    if report.ok() && report.skipped() > 0 {
+        out += &format!(
+            "result: ok ({} checks skipped: missing keys)\n",
+            report.skipped()
+        );
+    } else if report.ok() {
         out += "result: ok\n";
     } else {
         out += &format!("result: {} problem(s)\n", report.findings.len());

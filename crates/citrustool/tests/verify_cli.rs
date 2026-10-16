@@ -83,3 +83,24 @@ fn verify_never_prints_secrets() {
         assert!(!output.contains(secret), "verify shows a secret value");
     }
 }
+
+#[test]
+fn verify_without_keys_says_what_was_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dummy_keys();
+    let cia = dir.path().join("sample.cia");
+    fs::write(
+        &cia,
+        build_cia(&CiaSpec::sample_with_romfs(&keys, false), &keys),
+    )
+    .unwrap();
+    Command::cargo_bin("citrustool")
+        .unwrap()
+        .env("CITRUSTOOL_CONFIG_DIR", dir.path())
+        .args(["verify".as_ref(), cia.as_os_str()])
+        .assert()
+        .success()
+        .stdout(predicate::str::ends_with(
+            "result: ok (2 checks skipped: missing keys)\n",
+        ));
+}

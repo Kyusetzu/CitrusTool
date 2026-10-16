@@ -54,6 +54,14 @@ impl VerifyReport {
     pub fn ok(&self) -> bool {
         self.findings.is_empty()
     }
+
+    /// How many hashes could not be checked for lack of keys.
+    pub fn skipped(&self) -> usize {
+        self.hashes
+            .iter()
+            .filter(|(_, outcome)| matches!(outcome, CheckOutcome::Locked { .. }))
+            .count()
+    }
 }
 
 fn cancelled(err: &ReadError) -> bool {
@@ -94,7 +102,15 @@ pub fn verify_cia<S: ReadAt>(
                     .push((name.clone(), CheckOutcome::Locked { missing: keys }));
                 continue;
             }
-            Err(err) => return Err(err),
+            Err(err) if cancelled(&err) => return Err(err),
+            Err(err) => {
+                finding(
+                    &mut report,
+                    FindingKind::Structure,
+                    format!("{name}: {err}"),
+                );
+                continue;
+            }
             Ok(reader) => {
                 let hash = copy_range(&reader, 0, reader.len(), &mut io::sink(), cancel).map_err(
                     |source| ReadError::Io {
@@ -238,6 +254,33 @@ mod tests {
         assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
         assert_eq!(report.findings[0].kind, FindingKind::Hash);
         assert!(report.findings[0].message.contains("IVFC level 2"));
+    }
+
+    #[test]
+    fn missing_keys_are_counted_as_skipped() {
+        let keys = dummy_keys();
+        let cia = build_cia(&CiaSpec::sample_with_romfs(&keys, false), &keys);
+        let report = verify_cia(
+            &CiaReader::open(&cia[..]).unwrap(),
+            &crate::keys::KeySet::new(),
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert!(report.ok());
+        assert_eq!(report.skipped(), 2);
+    }
+
+    #[test]
+    fn unreadable_content_is_a_finding_not_an_abort() {
+        let keys = dummy_keys();
+        let mut spec = CiaSpec::sample_with_romfs(&keys, false);
+        spec.contents[1].data = vec![0x11; 0x1F1];
+        spec.contents[1].encrypted = false;
+        spec.contents[1].tmd_encrypted_flag = Some(true);
+        let report = report(&build_cia(&spec, &keys));
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+        assert_eq!(report.findings[0].kind, FindingKind::Structure);
+        assert!(report.findings[0].message.starts_with("content 0001"));
     }
 
     #[test]
