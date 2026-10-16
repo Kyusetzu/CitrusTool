@@ -7,6 +7,7 @@ pub mod info;
 pub mod io;
 pub mod keys;
 pub mod output;
+pub mod pki;
 pub mod project;
 pub mod reader;
 

@@ -124,6 +124,40 @@ pub fn aes_cbc_encrypt(key: &AesKey, iv: &[u8; 16], data: &mut [u8]) -> Result<(
     Ok(())
 }
 
+/// Checks an RSA PKCS#1 v1.5 signature over SHA-256(`message`) against a public key (big-endian
+/// modulus of 256 or 512 bytes, small public exponent). Any malformed input gives `false`.
+pub fn rsa_pkcs1_sha256_verify(
+    message: &[u8],
+    signature: &[u8],
+    modulus: &[u8],
+    exponent: u32,
+) -> bool {
+    let len = modulus.len();
+    if signature.len() != len || len < SHA256_DIGEST_INFO.len() + 32 + 11 {
+        return false;
+    }
+    let n = BigUint::from_bytes_be(modulus);
+    let s = BigUint::from_bytes_be(signature);
+    if s >= n {
+        return false;
+    }
+    let m = s.modpow(&BigUint::from(exponent), &n).to_bytes_be();
+    if m.len() > len {
+        return false;
+    }
+    let mut encoded = vec![0u8; len - m.len()];
+    encoded.extend_from_slice(&m);
+    let digest = Sha256::digest(message);
+    let mut expected = vec![0xFFu8; len];
+    expected[0] = 0x00;
+    expected[1] = 0x01;
+    let info_start = len - SHA256_DIGEST_INFO.len() - digest.len();
+    expected[info_start - 1] = 0x00;
+    expected[info_start..len - digest.len()].copy_from_slice(&SHA256_DIGEST_INFO);
+    expected[len - digest.len()..].copy_from_slice(&digest);
+    encoded == expected
+}
+
 /// RSA-2048 PKCS#1 v1.5 signature over SHA-256(`message`) with a raw modulus and exponent, both big-endian.
 ///
 /// Fails with [`CryptoError::InvalidRsaModulus`] when the modulus is zero; it never panics.
@@ -159,6 +193,32 @@ pub fn rsa_pkcs1_sha256_sign(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn verify_accepts_its_own_encoding_and_rejects_changes() {
+        let mut e1 = [0u8; 256];
+        e1[255] = 1;
+        let modulus = [0xFFu8; 256];
+        let sig = rsa_pkcs1_sha256_sign(b"citrus", &modulus, &e1).unwrap();
+        let sig = sig.as_bytes().to_vec();
+        assert!(rsa_pkcs1_sha256_verify(b"citrus", &sig, &modulus, 1));
+        assert!(!rsa_pkcs1_sha256_verify(b"citruz", &sig, &modulus, 1));
+        let mut flipped = sig.clone();
+        flipped[255] ^= 1;
+        assert!(!rsa_pkcs1_sha256_verify(b"citrus", &flipped, &modulus, 1));
+        assert!(!rsa_pkcs1_sha256_verify(
+            b"citrus",
+            &sig[..255],
+            &modulus,
+            1
+        ));
+        assert!(!rsa_pkcs1_sha256_verify(
+            b"citrus",
+            &[0xFF; 256],
+            &modulus,
+            1
+        ));
+    }
+
     use super::*;
     use crate::keys::AesKey;
     use sha2::{Digest, Sha256};
