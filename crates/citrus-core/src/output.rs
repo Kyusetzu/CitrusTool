@@ -54,6 +54,17 @@ pub enum OutputError {
     /// A path inside a project is empty, absolute or leaves the project.
     #[error("{} is not a valid path inside the project", .path.display())]
     BadPath { path: PathBuf },
+    /// Replacing a folder failed, and so did putting the old one back.
+    #[error(
+        "cannot replace {}: {source}; the previous folder could not be put back and is now at {}",
+        .target.display(),
+        .old.display()
+    )]
+    RestoreFailed {
+        target: PathBuf,
+        old: PathBuf,
+        source: io::Error,
+    },
     /// Creating, writing or moving the file failed.
     #[error("cannot write {}: {source}", .target.display())]
     Io { target: PathBuf, source: io::Error },
@@ -304,9 +315,25 @@ impl DirWriter {
     /// Moves the finished folder to the target. With `force`, an existing target is moved aside
     /// first and restored if the final rename fails.
     pub fn commit(self) -> Result<(), OutputError> {
+        self.commit_with(&mut |from, to| fs::rename(from, to))
+    }
+
+    /// [`DirWriter::commit`] with the renames of the `force` path done by `rename`.
+    fn commit_with(
+        self,
+        rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> Result<(), OutputError> {
         let exists = fs::symlink_metadata(&self.target).is_ok();
         if !exists {
-            fs::rename(self.temp.path(), &self.target).map_err(|err| self.io_error(err))?;
+            rename_noreplace(self.temp.path(), &self.target).map_err(|err| {
+                if err.kind() == io::ErrorKind::AlreadyExists {
+                    OutputError::Exists {
+                        target: self.target.clone(),
+                    }
+                } else {
+                    self.io_error(err)
+                }
+            })?;
             // The folder now lives at the target; there is nothing left to remove.
             let _ = self.temp.keep();
             return Ok(());
@@ -323,10 +350,16 @@ impl DirWriter {
             .map_err(|err| self.io_error(err))?
             .keep();
         fs::remove_dir(&old).map_err(|err| self.io_error(err))?;
-        fs::rename(&self.target, &old).map_err(|err| self.io_error(err))?;
-        if let Err(err) = fs::rename(self.temp.path(), &self.target) {
+        rename(&self.target, &old).map_err(|err| self.io_error(err))?;
+        if let Err(err) = rename(self.temp.path(), &self.target) {
             // Put the old target back; the temporary folder is removed on drop.
-            let _ = fs::rename(&old, &self.target);
+            if rename(&old, &self.target).is_err() {
+                return Err(OutputError::RestoreFailed {
+                    target: self.target.clone(),
+                    old,
+                    source: err,
+                });
+            }
             return Err(self.io_error(err));
         }
         let _ = self.temp.keep();
@@ -334,6 +367,46 @@ impl DirWriter {
         let _ = fs::remove_dir_all(&old);
         Ok(())
     }
+}
+
+/// Renames `from` to `to`, failing with [`io::ErrorKind::AlreadyExists`] instead of replacing an
+/// existing `to` (a plain rename would replace an empty folder created in the meantime).
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c = |path: &Path| {
+            CString::new(path.as_os_str().as_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))
+        };
+        let (c_from, c_to) = (c(from)?, c(to)?);
+        // SAFETY: both arguments are valid NUL-terminated paths that outlive the call.
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                c_from.as_ptr(),
+                libc::AT_FDCWD,
+                c_to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        // Filesystems without RENAME_NOREPLACE fall back to check-then-rename below.
+        if !matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) {
+            return Err(err);
+        }
+    }
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the target appeared during the run",
+        ));
+    }
+    fs::rename(from, to)
 }
 
 /// Checks a folder target: never an input, never containing one, existing only with `force`.
@@ -767,5 +840,49 @@ mod tests {
         })
         .unwrap();
         assert_eq!(mode(&parent), 0o755);
+    }
+
+    #[test]
+    fn rename_noreplace_keeps_an_existing_empty_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("f"), b"x").unwrap();
+        fs::create_dir(&to).unwrap();
+        let err = rename_noreplace(&from, &to).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(from.join("f").exists());
+        assert!(fs::read_dir(&to).unwrap().next().is_none());
+        fs::remove_dir(&to).unwrap();
+        rename_noreplace(&from, &to).unwrap();
+        assert!(to.join("f").exists());
+    }
+
+    #[test]
+    fn failed_restore_names_where_the_old_folder_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("p");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join(crate::project::MANIFEST), b"old").unwrap();
+        let writer = DirWriter::create(&target, &[], true).unwrap();
+        let mut calls = 0;
+        let err = writer
+            .commit_with(&mut |from, to| {
+                calls += 1;
+                if calls == 1 {
+                    fs::rename(from, to)
+                } else {
+                    Err(io::Error::other("no space left"))
+                }
+            })
+            .unwrap_err();
+        let OutputError::RestoreFailed { old, .. } = &err else {
+            panic!("unexpected {err:?}");
+        };
+        assert_eq!(
+            fs::read(old.join(crate::project::MANIFEST)).unwrap(),
+            b"old"
+        );
+        assert!(err.to_string().contains(&old.display().to_string()));
     }
 }

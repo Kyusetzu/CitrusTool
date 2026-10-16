@@ -22,5 +22,8 @@ thiserror.workspace = true
 toml.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true
