@@ -7,16 +7,20 @@ use super::{AesKey, GENERATOR_CONSTANT, KeyName, KeySet};
 
 /// A problem found while reading a key file.
 ///
-/// Warnings never repeat a key value: they carry a line number and, at most, a
-/// key name.
+/// Warnings never repeat a key value. They carry a line number and, at most, a
+/// key name: a known one, or an unknown one only when it is short and plain
+/// (see [`KeyFileWarning::UnknownName`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyFileWarning {
     /// The line is not of the form `name=value`.
     MalformedLine { line: usize },
     /// The value is not 32 hex digits.
     InvalidValue { line: usize, name: String },
-    /// The name is not a key CitrusTool knows. A name that looks like key
-    /// material (a long run of hex digits) is shown as `<redacted>`.
+    /// The name is not a key CitrusTool knows. The name comes from the file, so
+    /// it is only echoed when it is 1 to 48 characters of `A-Z`, `a-z`, `0-9`
+    /// and `_` with no run of 16 or more hex digits. Anything else (empty,
+    /// longer, other characters such as spaces or escape sequences, or key-like
+    /// hex) is shown as `<redacted>`.
     UnknownName { line: usize, name: String },
     /// The key was already defined on an earlier line.
     Duplicate { line: usize, name: KeyName },
@@ -138,20 +142,35 @@ fn parse_entry(line: usize, text: &str, parsed: &mut ParsedKeyFile) {
 /// A run of this many hex digits in a name is treated as key material.
 const KEY_MATERIAL_RUN: usize = 16;
 
-/// An `UnknownName` warning that never echoes key material.
+/// The longest unknown name a warning echoes.
+const MAX_ECHOED_NAME_LEN: usize = 48;
+
+/// An `UnknownName` warning that echoes the name only when it is safe to.
 ///
-/// A file with its sides swapped (`<key>=slot0x2CKeyX`) would otherwise put the
-/// key into the warning.
+/// The name is arbitrary file text, which a warning must not pass on to the
+/// terminal as is: a file with its sides swapped (`<key>=slot0x2CKeyX`), or a
+/// key written as `00 01 02 …`, would put the key into the warning, and control
+/// characters could drive the terminal. The name is echoed only if it is
+/// 1 to [`MAX_ECHOED_NAME_LEN`] characters of `A-Z`, `a-z`, `0-9` and `_` and has
+/// no run of [`KEY_MATERIAL_RUN`] or more hex digits; otherwise it is
+/// `<redacted>`.
 fn unknown_name(line: usize, name: &str) -> KeyFileWarning {
-    let name = if has_hex_run(name) {
-        "<redacted>"
-    } else {
+    let name = if is_echoable_name(name) {
         name
+    } else {
+        "<redacted>"
     };
     KeyFileWarning::UnknownName {
         line,
         name: name.to_owned(),
     }
+}
+
+/// Whether `name` may be shown in a warning, see [`unknown_name`].
+fn is_echoable_name(name: &str) -> bool {
+    (1..=MAX_ECHOED_NAME_LEN).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !has_hex_run(name)
 }
 
 /// Whether `text` holds [`KEY_MATERIAL_RUN`] or more consecutive ASCII hex digits.
@@ -234,8 +253,10 @@ pub fn load_key_file(path: &Path) -> Result<ParsedKeyFile, KeyFileError> {
 
     let file = File::open(path).map_err(io_error)?;
     let metadata = file.metadata().map_err(io_error)?;
-    // Directories and pipes have no meaningful size to check, and reading a
-    // pipe could block forever.
+    // Opening a FIFO can already block, before this check. What the check does
+    // is give directories and devices the same `Io` error on every platform
+    // (a directory opens on Unix and fails only when read, but fails to open
+    // on Windows), instead of a size that means nothing.
     if !metadata.is_file() {
         return Err(io_error(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -246,7 +267,9 @@ pub fn load_key_file(path: &Path) -> Result<ParsedKeyFile, KeyFileError> {
         return Err(too_large());
     }
 
-    // The file may grow after the size check; never read past the limit.
+    // The size check can be outdated or wrong (the file may grow, or report a
+    // size that is not its length). The read itself is bounded, so no stream
+    // can make it allocate more than the limit.
     let mut bytes = Vec::new();
     file.take(MAX_KEY_FILE_SIZE + 1)
         .read_to_end(&mut bytes)
@@ -431,6 +454,71 @@ mod tests {
         assert!(parsed.keys.is_empty());
     }
 
+    /// The text of the only warning `text` produces, which must be an
+    /// `UnknownName` one.
+    fn unknown_name_warning(text: &str) -> String {
+        let parsed = parse_key_file(text);
+        assert_eq!(parsed.warnings.len(), 1, "{:?}", parsed.warnings);
+        assert!(
+            matches!(parsed.warnings[0], KeyFileWarning::UnknownName { .. }),
+            "{:?}",
+            parsed.warnings
+        );
+        assert!(parsed.keys.is_empty());
+        parsed.warnings[0].to_string()
+    }
+
+    #[test]
+    fn unknown_name_with_separated_hex_is_redacted() {
+        // `00 01 02 … 0F` has no run of 16 digits, but it is still a key.
+        let spaced: Vec<String> = (0..16u8).map(|i| format!("{i:02X}")).collect();
+        let name = spaced.join(" ");
+        let message = unknown_name_warning(&format!("{name}=slot0x2CKeyX\n"));
+        assert_eq!(message, "line 1: unknown key name `<redacted>` ignored");
+        assert!(!message.contains("00 01"));
+    }
+
+    #[test]
+    fn unknown_name_with_control_characters_is_redacted() {
+        let message = unknown_name_warning("\u{1b}[31m=whatever\n");
+        assert_eq!(message, "line 1: unknown key name `<redacted>` ignored");
+        assert!(!message.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn unknown_name_length_limit_is_forty_eight_characters() {
+        // `z` is not a hex digit, so only the length decides.
+        let at_limit = unknown_name_warning(&format!("{}=x\n", "z".repeat(48)));
+        assert_eq!(
+            at_limit,
+            format!("line 1: unknown key name `{}` ignored", "z".repeat(48))
+        );
+        let over_limit = unknown_name_warning(&format!("{}=x\n", "z".repeat(49)));
+        assert_eq!(over_limit, "line 1: unknown key name `<redacted>` ignored");
+    }
+
+    #[test]
+    fn unknown_name_outside_the_plain_identifier_alphabet_is_redacted() {
+        for name in ["", "two words", "caf\u{e9}", "dash-ed", "dot.ted", "q?"] {
+            let message = unknown_name_warning(&format!("{name}=x\n"));
+            assert_eq!(
+                message, "line 1: unknown key name `<redacted>` ignored",
+                "name {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_unknown_names_are_shown() {
+        for name in ["otpKey", "nfcSecret0Phrase", "slot0x2CKeyZ", "_x_9"] {
+            let message = unknown_name_warning(&format!("{name}=x\n"));
+            assert_eq!(
+                message,
+                format!("line 1: unknown key name `{name}` ignored")
+            );
+        }
+    }
+
     #[test]
     fn hex_run_threshold_is_sixteen_digits() {
         assert!(has_hex_run(&"aB".repeat(8)));
@@ -457,7 +545,11 @@ mod tests {
             hex(0x10),
             GENERATOR_CONSTANT.to_hex_upper()
         );
-        assert_eq!(write_key_file(&sample(), KeyFileFormat::Azahar), expected);
+        // Not `assert_eq!`: a failure would print the generator constant.
+        assert!(
+            write_key_file(&sample(), KeyFileFormat::Azahar) == expected,
+            "key file text differs from the expected Azahar layout"
+        );
     }
 
     #[test]
@@ -468,7 +560,11 @@ mod tests {
             hex(0x10),
             GENERATOR_CONSTANT.to_hex_upper()
         );
-        assert_eq!(write_key_file(&sample(), KeyFileFormat::Legacy), expected);
+        // Not `assert_eq!`: a failure would print the generator constant.
+        assert!(
+            write_key_file(&sample(), KeyFileFormat::Legacy) == expected,
+            "key file text differs from the expected legacy layout"
+        );
     }
 
     #[test]
