@@ -3,8 +3,8 @@
 //! The procedure and every offset are documented in the design spec, section 13. Offsets are only
 //! used after the firmware's ARM9 section matches a pinned SHA-256.
 
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -27,6 +27,9 @@ const SAFE_PREFIX: &str = "firm_20000003_";
 const OLD_3DS_NATIVE_PREFIX: &str = "firm_00000002_";
 const KEY_LEN: usize = 16;
 const KEY_X_25_SECRET_LEN: usize = 64;
+
+/// The largest FIRM title `.app` [`ConsoleDump::load`] reads. Retail FIRM titles are about 1 MiB.
+pub const MAX_FIRM_APP_SIZE: u64 = 16 * 1024 * 1024;
 
 /// SHA-256 pins of the dump files a supported New 3DS dump must contain. Offsets in `Layout` are
 /// only trusted after every pin matches; a mismatch is an error, never a guess.
@@ -89,6 +92,8 @@ pub enum DeriveError {
         expected: usize,
         actual: usize,
     },
+    #[error("{name} is larger than {limit} bytes; this is not a FIRM title")]
+    TooLarge { name: String, limit: u64 },
     #[error("this is an Old 3DS dump; only New 3DS dumps are supported so far")]
     Old3dsNotSupported,
     #[error(
@@ -154,6 +159,9 @@ pub struct ConsoleDump {
 }
 
 impl ConsoleDump {
+    /// Reads the dump folder `dir`. Every file's size is checked before it is read: `boot9.bin`
+    /// and `sector0x96.bin` must have their exact sizes, each FIRM title at most
+    /// [`MAX_FIRM_APP_SIZE`] bytes.
     pub fn load(dir: &Path) -> Result<ConsoleDump, DeriveError> {
         let names = list_dir(dir)?;
         let native_name = match single_app(&names, NATIVE_PREFIX) {
@@ -172,8 +180,8 @@ impl ConsoleDump {
         Ok(ConsoleDump {
             boot9: read_exact_size(&boot9_path, BOOT9_FILE, BOOT9_LEN)?,
             sector0x96: read_exact_size(&sector_path, SECTOR_FILE, SECTOR_LEN)?,
-            native_app: read_file(&native_path)?,
-            safe_app: read_file(&safe_path)?,
+            native_app: read_firm_app(&native_path, native_name)?,
+            safe_app: read_firm_app(&safe_path, safe_name)?,
             native_name: native_name.to_string(),
             safe_name: safe_name.to_string(),
             inputs: vec![boot9_path, sector_path, native_path, safe_path],
@@ -219,32 +227,84 @@ fn single_app<'a>(names: &'a [String], prefix: &str) -> Result<&'a str, DeriveEr
     }
 }
 
-fn read_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, DeriveError> {
-    fs::read(path)
-        .map(Zeroizing::new)
-        .map_err(|source| DeriveError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
+fn io_error(path: &Path, source: io::Error) -> DeriveError {
+    DeriveError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
 }
 
+/// The size of the regular file at `path`, found without reading it. `name` is the file's name
+/// in the dump folder.
+fn file_size(path: &Path, name: &str) -> Result<u64, DeriveError> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(DeriveError::MissingFile {
+                name: name.to_string(),
+            });
+        }
+        Err(source) => return Err(io_error(path, source)),
+    };
+    // Directories and devices get the same error on every platform, and a FIFO is never opened.
+    if !metadata.is_file() {
+        return Err(io_error(
+            path,
+            io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
+        ));
+    }
+    Ok(metadata.len())
+}
+
+/// Reads at most `limit + 1` bytes of `path` into a buffer sized for `size` bytes, the size
+/// `file_size` found. The bound holds even if the file has grown since; the caller checks the
+/// length that was read.
+fn read_bounded(path: &Path, size: u64, limit: u64) -> Result<Zeroizing<Vec<u8>>, DeriveError> {
+    let file = File::open(path).map_err(|source| io_error(path, source))?;
+    let capacity = usize::try_from(size.min(limit) + 1).expect("dump file limits fit in memory");
+    let mut data = Zeroizing::new(Vec::with_capacity(capacity));
+    file.take(limit + 1)
+        .read_to_end(&mut data)
+        .map_err(|source| io_error(path, source))?;
+    Ok(data)
+}
+
+/// Reads `path`, which must be exactly `expected` bytes. The size is checked before reading.
 fn read_exact_size(
     path: &Path,
     name: &str,
     expected: usize,
 ) -> Result<Zeroizing<Vec<u8>>, DeriveError> {
-    if !path.exists() {
-        return Err(DeriveError::MissingFile {
-            name: name.to_string(),
-        });
+    let wrong_size = |actual: usize| DeriveError::WrongSize {
+        name: name.to_string(),
+        expected,
+        actual,
+    };
+    let size = file_size(path, name)?;
+    if size != expected as u64 {
+        return Err(wrong_size(usize::try_from(size).unwrap_or(usize::MAX)));
     }
-    let data = read_file(path)?;
+    let data = read_bounded(path, size, expected as u64)?;
     if data.len() != expected {
-        return Err(DeriveError::WrongSize {
-            name: name.to_string(),
-            expected,
-            actual: data.len(),
-        });
+        return Err(wrong_size(data.len()));
+    }
+    Ok(data)
+}
+
+/// Reads the FIRM title `path`, which must be at most [`MAX_FIRM_APP_SIZE`] bytes. The size is
+/// checked before reading.
+fn read_firm_app(path: &Path, name: &str) -> Result<Zeroizing<Vec<u8>>, DeriveError> {
+    let too_large = || DeriveError::TooLarge {
+        name: name.to_string(),
+        limit: MAX_FIRM_APP_SIZE,
+    };
+    let size = file_size(path, name)?;
+    if size > MAX_FIRM_APP_SIZE {
+        return Err(too_large());
+    }
+    let data = read_bounded(path, size, MAX_FIRM_APP_SIZE)?;
+    if data.len() as u64 > MAX_FIRM_APP_SIZE {
+        return Err(too_large());
     }
     Ok(data)
 }
@@ -792,6 +852,57 @@ mod tests {
             matches!(err, DeriveError::Old3dsNotSupported),
             "unexpected error: {err}"
         );
+    }
+
+    fn set_len(path: &Path, len: u64) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+    }
+
+    #[test]
+    fn oversized_firm_app_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        synthetic_dump(dir.path());
+        // Sparse: takes no disk space.
+        set_len(&dir.path().join(SAFE_APP), MAX_FIRM_APP_SIZE + 1);
+        let err = ConsoleDump::load(dir.path()).map(|_| ()).unwrap_err();
+        assert!(
+            matches!(&err, DeriveError::TooLarge { name, limit: MAX_FIRM_APP_SIZE } if name == SAFE_APP),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!("{SAFE_APP} is larger than 16777216 bytes; this is not a FIRM title")
+        );
+    }
+
+    #[test]
+    fn firm_app_of_exactly_the_limit_is_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        synthetic_dump(dir.path());
+        set_len(&dir.path().join(NATIVE_APP), MAX_FIRM_APP_SIZE);
+        assert!(ConsoleDump::load(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn dump_paths_that_are_not_files_are_rejected() {
+        for name in ["boot9.bin", "sector0x96.bin", SAFE_APP] {
+            let dir = tempfile::tempdir().unwrap();
+            synthetic_dump(dir.path());
+            let path = dir.path().join(name);
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            let err = ConsoleDump::load(dir.path()).map(|_| ()).unwrap_err();
+            assert!(
+                matches!(&err, DeriveError::Io { path: at, source }
+                    if *at == path && source.to_string() == "not a regular file"),
+                "unexpected error for {name}: {err}"
+            );
+        }
     }
 
     #[test]

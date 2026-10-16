@@ -15,7 +15,7 @@ pub use boot9::{
     BOOT9_KEY_SECTION, BOOT9_RSA_EXPONENT, BOOT9_RSA_MODULUS, BOOT9_SIZE, Boot9Error, boot9_keys,
     boot9_rsa_slot0,
 };
-pub use derive::{ConsoleDump, DERIVED_KEYS, DeriveError, derive_keys};
+pub use derive::{ConsoleDump, DERIVED_KEYS, DeriveError, MAX_FIRM_APP_SIZE, derive_keys};
 pub use keyfile::{
     KeyFileError, KeyFileFormat, KeyFileWarning, MAX_KEY_FILE_SIZE, ParsedKeyFile, load_key_file,
     parse_key_file, write_key_file,
