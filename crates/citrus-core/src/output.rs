@@ -85,7 +85,13 @@ where
             .map_err(io_error)?;
     }
 
-    {
+    if options.private {
+        // Private outputs (key files) are small. Writing them unbuffered keeps a plaintext copy
+        // out of a heap buffer that would be freed without being wiped.
+        let file = temp.as_file_mut();
+        write(file).map_err(io_error)?;
+        file.flush().map_err(io_error)?;
+    } else {
         let mut writer = BufWriter::new(temp.as_file_mut());
         write(&mut writer).map_err(io_error)?;
         writer.flush().map_err(io_error)?;

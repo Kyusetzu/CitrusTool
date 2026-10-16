@@ -8,10 +8,13 @@
 //! - `CITRUSTOOL_CTRTOOL_KEYBAG`: ctrtool's `src/KeyBag.cpp`
 //! - `CITRUSTOOL_CIA_DIR`: a folder with at least four test CIAs
 //!
-//! On the owner's machine:
+//! From the repository root, with the dump folder of your console:
 //!
 //! ```text
-//! CITRUSTOOL_DUMP_DIR="<dump-folder>" CITRUSTOOL_CTRTOOL_KEYBAG="<path>" CITRUSTOOL_CIA_DIR="<path>" cargo test -p citrus-core --test real_dump -- --ignored
+//! CITRUSTOOL_DUMP_DIR="$HOME/.config/citrustool/dumps/<dump-folder>" \
+//! CITRUSTOOL_CTRTOOL_KEYBAG="$PWD/Project_CTR/ctrtool/src/KeyBag.cpp" \
+//! CITRUSTOOL_CIA_DIR="$PWD" \
+//! cargo test -p citrus-core --test real_dump -- --ignored
 //! ```
 //!
 //! The tests only read the dump and never print key values: every comparison uses a fixed failure
