@@ -9,6 +9,7 @@ publish.workspace = true
 anyhow.workspace = true
 citrus-core.workspace = true
 clap.workspace = true
+thiserror.workspace = true
 ctrlc.workspace = true
 
 [dev-dependencies]

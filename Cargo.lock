@@ -189,6 +189,7 @@ dependencies = [
  "predicates",
  "sha2",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]

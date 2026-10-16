@@ -1,6 +1,7 @@
 mod extract_cmd;
 mod info_cmd;
 mod keys_cmd;
+mod verify_cmd;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -45,6 +46,15 @@ enum Command {
         /// Replace the project folder if it already exists
         #[arg(long)]
         force: bool,
+    },
+    /// Check the structure, every hash and every signature of a CIA file
+    Verify {
+        /// The CIA file to check
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// Key file to read instead of the default one in the config directory
+        #[arg(long, value_name = "FILE")]
+        keys: Option<PathBuf>,
     },
     /// Work with the key file
     #[command(subcommand)]
@@ -98,6 +108,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Info { file, keys } => info_cmd::run_info(&file, keys.as_deref()),
+        Command::Verify { file, keys } => verify_cmd::run_verify(&file, keys.as_deref()),
         Command::Extract {
             file,
             output,
@@ -119,10 +130,7 @@ fn main() -> ExitCode {
         Err(err) => {
             // Top-level message only: core errors already include their cause.
             eprintln!("error: {err}");
-            if matches!(
-                err.downcast_ref::<citrus_core::extract::ExtractError>(),
-                Some(citrus_core::extract::ExtractError::Cancelled)
-            ) {
+            if is_cancelled(&err) {
                 // The shell convention for a process stopped by SIGINT.
                 ExitCode::from(130)
             } else {
@@ -130,4 +138,19 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// Whether `err` is a cancellation by Ctrl+C or SIGTERM.
+fn is_cancelled(err: &anyhow::Error) -> bool {
+    use citrus_core::error::ReadError;
+    use citrus_core::extract::ExtractError;
+    match err.downcast_ref::<ExtractError>() {
+        Some(ExtractError::Cancelled) => return true,
+        Some(_) => return false,
+        None => {}
+    }
+    matches!(
+        err.downcast_ref::<ReadError>(),
+        Some(ReadError::Io { source, .. }) if source.kind() == std::io::ErrorKind::Interrupted
+    )
 }

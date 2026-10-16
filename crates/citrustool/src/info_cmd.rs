@@ -28,7 +28,7 @@ pub fn run_info(file: &Path, keys: Option<&Path>) -> Result<()> {
 }
 
 /// The keys to read with. Warnings go to stderr; a missing default key file is a note, not an error.
-fn load_keys(keys: Option<&Path>) -> Result<KeySet> {
+pub(crate) fn load_keys(keys: Option<&Path>) -> Result<KeySet> {
     let parsed = match keys {
         Some(path) => load_key_file(path)?,
         None => {
