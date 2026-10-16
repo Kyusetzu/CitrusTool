@@ -40,7 +40,9 @@ fn status_uses_config_dir_and_fails_without_key_file() {
         .args(["keys", "status"])
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("no key file at"));
+        .stderr(predicate::str::contains(no_key_file(
+            &dir.path().join("keys.txt"),
+        )));
 }
 
 #[test]
@@ -57,6 +59,14 @@ fn status_reports_warnings_without_values() {
             "line 1: invalid value for slot0x2CKeyX",
         ))
         .stdout(predicate::str::contains("NOTAKEY123").not());
+}
+
+/// The error for a missing key file at `path`.
+fn no_key_file(path: &std::path::Path) -> String {
+    format!(
+        "error: no key file at {}; run `citrustool keys derive <dump-dir>` or `citrustool keys import <file>` first",
+        path.display()
+    )
 }
 
 fn key_text() -> String {
@@ -332,7 +342,9 @@ fn export_uses_the_default_key_file_and_fails_without_one() {
         .arg(&output)
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("no key file at"));
+        .stderr(predicate::str::contains(no_key_file(
+            &dir.path().join("keys.txt"),
+        )));
     assert!(!output.exists());
 
     std::fs::write(dir.path().join("keys.txt"), key_text()).unwrap();

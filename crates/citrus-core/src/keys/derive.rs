@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::{AesKey, Boot9Error, KeyKind, KeyName, KeySet, boot9_keys, boot9_rsa_slot0};
+use super::{
+    AesKey, BOOT9_SIZE, Boot9Error, KeyKind, KeyName, KeySet, boot9_keys, boot9_rsa_slot0,
+};
 use crate::crypto::{CryptoError, aes_ecb_decrypt_block, rsa_pkcs1_sha256_sign};
 use crate::formats::FormatError;
 use crate::formats::exefs::exefs_file;
@@ -20,7 +22,6 @@ use crate::formats::sub_slice;
 
 const BOOT9_FILE: &str = "boot9.bin";
 const SECTOR_FILE: &str = "sector0x96.bin";
-const BOOT9_LEN: usize = 0x10000;
 const SECTOR_LEN: usize = 0x200;
 const NATIVE_PREFIX: &str = "firm_20000002_";
 const SAFE_PREFIX: &str = "firm_20000003_";
@@ -65,6 +66,10 @@ const fn slot(slot: u8, kind: KeyKind) -> KeyName {
 }
 
 /// The keys `derive_keys` produces, in this order.
+///
+/// `tests/real_dump.rs` checks every one of them against ctrtool's keys or by decrypting the test
+/// CIAs, except `slot0x31KeyY`: it is read with the same procedure as the common KeyYs, but it is
+/// not verified against an independent reference.
 pub const DERIVED_KEYS: [KeyName; 12] = [
     slot(0x2C, KeyKind::X),
     slot(0x3D, KeyKind::X),
@@ -178,7 +183,7 @@ impl ConsoleDump {
         let native_path = dir.join(native_name);
         let safe_path = dir.join(safe_name);
         Ok(ConsoleDump {
-            boot9: read_exact_size(&boot9_path, BOOT9_FILE, BOOT9_LEN)?,
+            boot9: read_exact_size(&boot9_path, BOOT9_FILE, BOOT9_SIZE)?,
             sector0x96: read_exact_size(&sector_path, SECTOR_FILE, SECTOR_LEN)?,
             native_app: read_firm_app(&native_path, native_name)?,
             safe_app: read_firm_app(&safe_path, safe_name)?,

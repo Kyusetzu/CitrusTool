@@ -190,12 +190,13 @@ fn show_warnings_and_require_keys(
     Ok(())
 }
 
-/// Loads CitrusTool's own key file, pointing at `keys import` when it is missing.
+/// Loads CitrusTool's own key file, pointing at `keys derive` and `keys import` when it is
+/// missing.
 fn load_own_key_file(path: &Path) -> Result<ParsedKeyFile> {
     match load_key_file(path) {
         Ok(parsed) => Ok(parsed),
         Err(KeyFileError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => bail!(
-            "no key file at {}; run `citrustool keys import <file>` first",
+            "no key file at {}; run `citrustool keys derive <dump-dir>` or `citrustool keys import <file>` first",
             path.display()
         ),
         Err(err) => Err(err.into()),
