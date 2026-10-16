@@ -8,6 +8,7 @@ pub mod exheader;
 pub mod firm;
 pub mod ivfc;
 pub mod ncch;
+pub mod romfs;
 pub mod ticket;
 pub mod tmd;
 
@@ -43,6 +44,10 @@ pub enum FormatError {
     Unsupported { what: &'static str },
     #[error("the file is not a {format} file")]
     WrongFormat { format: &'static str },
+    #[error("the name {path:?} cannot be written safely")]
+    UnsafeName { path: String },
+    #[error("{path:?} differs from a sibling only in letter case")]
+    CaseCollision { path: String },
 }
 
 /// Returns `data[start..start + len]`, or `OutOfBounds` when the range leaves `data`.
