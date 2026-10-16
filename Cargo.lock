@@ -187,6 +187,7 @@ dependencies = [
  "ctrlc",
  "libc",
  "predicates",
+ "sha2",
  "tempfile",
 ]
 
