@@ -68,7 +68,7 @@ where
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    fs::create_dir_all(parent).map_err(io_error)?;
+    create_parent_dirs(parent, options.private).map_err(io_error)?;
 
     // Dropping `temp` on any error path below deletes the temporary file.
     let mut temp = tempfile::Builder::new()
@@ -112,6 +112,21 @@ where
 ///
 /// The input check comes before the `force` check so that `force` can never
 /// override it.
+/// Creates `parent` and any missing ancestors. With `private`, directories created here get mode
+/// 0o700 on Unix; directories that already exist keep their mode.
+fn create_parent_dirs(parent: &Path, private: bool) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    builder.create(parent)
+}
+
 fn check_target(target: &Path, inputs: &[&Path], force: bool) -> Result<(), OutputError> {
     match fs::metadata(target) {
         Ok(metadata) if metadata.is_dir() => {
@@ -357,5 +372,44 @@ mod tests {
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_parent_directories_are_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a/b/keys.txt");
+        let private = WriteOptions {
+            force: false,
+            private: true,
+        };
+        write_file_atomic(&target, &[], private, |w| w.write_all(b"k")).unwrap();
+        assert_eq!(mode(&dir.path().join("a")), 0o700);
+        assert_eq!(mode(&dir.path().join("a/b")), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_parent_directory_mode_is_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("cfg");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let private = WriteOptions {
+            force: false,
+            private: true,
+        };
+        write_file_atomic(&parent.join("keys.txt"), &[], private, |w| {
+            w.write_all(b"k")
+        })
+        .unwrap();
+        assert_eq!(mode(&parent), 0o755);
     }
 }

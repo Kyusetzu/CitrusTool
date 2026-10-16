@@ -57,6 +57,15 @@ enum KeysCommand {
         #[arg(long)]
         force: bool,
     },
+    /// Derive the keys from a GodMode9 console dump (New 3DS) into the config directory
+    Derive {
+        /// The dump folder written by tools/gm9/CitrusToolDump.lua
+        #[arg(value_name = "DUMP_DIR")]
+        dump: PathBuf,
+        /// Replace the key file in the config directory if it already exists
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -70,6 +79,7 @@ fn main() -> ExitCode {
             keys,
             force,
         }) => keys_cmd::run_export(&output, format, keys.as_deref(), force),
+        Command::Keys(KeysCommand::Derive { dump, force }) => keys_cmd::run_derive(&dump, force),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -306,7 +306,7 @@ fn export_refuses_overwrite_without_force_and_prints_no_key_values() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Wrote 2 keys to"))
-        .stdout(predicate::str::ends_with("(azahar format)\n"))
+        .stdout(predicate::str::contains("(azahar format)\n"))
         .stdout(predicate::str::contains(hex(0)).not());
     citrustool(dir.path())
         .args(["keys", "export", "--keys"])
@@ -343,4 +343,76 @@ fn export_uses_the_default_key_file_and_fails_without_one() {
         .success()
         .stdout(predicate::str::contains("Wrote 2 keys to"));
     assert!(output.is_file());
+}
+
+/// A dump folder whose files have valid sizes but whose FIRM titles are not NCCHs.
+fn dump_with_invalid_firm_titles(dir: &std::path::Path) {
+    std::fs::write(dir.join("boot9.bin"), vec![0u8; 0x10000]).unwrap();
+    std::fs::write(dir.join("sector0x96.bin"), vec![0u8; 0x200]).unwrap();
+    std::fs::write(dir.join("firm_20000002_0.app"), vec![0u8; 0x400]).unwrap();
+    std::fs::write(dir.join("firm_20000003_0.app"), vec![0u8; 0x400]).unwrap();
+}
+
+#[test]
+fn derive_reports_missing_dump_files() {
+    let config = tempfile::tempdir().unwrap();
+    let dump = tempfile::tempdir().unwrap();
+    citrustool(config.path())
+        .args(["keys", "derive"])
+        .arg(dump.path())
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("the dump folder has no"));
+    assert!(!config.path().join("keys.txt").exists());
+}
+
+#[test]
+fn derive_rejects_a_dump_with_invalid_firm_titles() {
+    let config = tempfile::tempdir().unwrap();
+    let dump = tempfile::tempdir().unwrap();
+    dump_with_invalid_firm_titles(dump.path());
+    citrustool(config.path())
+        .args(["keys", "derive"])
+        .arg(dump.path())
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("has no valid magic"));
+    assert!(!config.path().join("keys.txt").exists());
+}
+
+#[test]
+fn failed_derive_leaves_existing_key_file_untouched() {
+    let config = tempfile::tempdir().unwrap();
+    let dump = tempfile::tempdir().unwrap();
+    dump_with_invalid_firm_titles(dump.path());
+    let key_file = config.path().join("keys.txt");
+    std::fs::write(&key_file, key_text()).unwrap();
+    citrustool(config.path())
+        .args(["keys", "derive", "--force"])
+        .arg(dump.path())
+        .assert()
+        .code(1);
+    assert_eq!(std::fs::read_to_string(&key_file).unwrap(), key_text());
+}
+
+#[test]
+fn export_azahar_prints_built_in_keys_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("keys.txt");
+    std::fs::write(&file, key_text()).unwrap();
+    let notice = "note: AzaharPlus replaces all of its built-in keys with this file; leave its sysdata alone unless you need these keys";
+    citrustool(dir.path())
+        .args(["keys", "export", "--keys"])
+        .arg(&file)
+        .arg(dir.path().join("out/keys.txt"))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(notice));
+    citrustool(dir.path())
+        .args(["keys", "export", "--format", "legacy", "--keys"])
+        .arg(&file)
+        .arg(dir.path().join("out/aes_keys.txt"))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(notice).not());
 }

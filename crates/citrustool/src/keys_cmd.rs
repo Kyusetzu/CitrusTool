@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 use citrus_core::keys::{
-    KeyFileError, KeyFileFormat, KeyFileWarning, KeyName, ParsedKeyFile, TITLE_KEYS,
-    default_key_file, load_key_file, write_key_file,
+    ConsoleDump, DERIVED_KEYS, KeyFileError, KeyFileFormat, KeyFileWarning, KeyName, ParsedKeyFile,
+    TITLE_KEYS, default_key_file, derive_keys, load_key_file, write_key_file,
 };
 use citrus_core::output::{WriteOptions, write_file_atomic};
 use clap::ValueEnum;
@@ -115,6 +115,45 @@ pub fn run_export(
         parsed.keys.len(),
         output.display()
     )?;
+    if format == ExportFormat::Azahar {
+        writeln!(stdout, "{AZAHAR_EXPORT_NOTICE}")?;
+    }
+    Ok(())
+}
+
+/// Shown after an Azahar export: such a file replaces AzaharPlus's built-in keys completely.
+const AZAHAR_EXPORT_NOTICE: &str = "note: AzaharPlus replaces all of its built-in keys with this file; leave its sysdata alone unless you need these keys";
+
+/// `citrustool keys derive`: derives the keys from the console dump in `dump_dir` and writes
+/// them to the default key file, in Azahar format.
+///
+/// The dump files are only read and are protected as inputs. Prints key names, never values.
+pub fn run_derive(dump_dir: &Path, force: bool) -> Result<()> {
+    // `keys derive` has no `--keys` flag: it always writes the default key file.
+    let target = default_key_file().ok_or_else(|| no_config_dir(false))?;
+    let dump = ConsoleDump::load(dump_dir)?;
+    let keys = derive_keys(&dump)?;
+    let text = write_key_file(&keys, KeyFileFormat::Azahar);
+    let inputs: Vec<&Path> = dump.input_paths().iter().map(PathBuf::as_path).collect();
+    write_file_atomic(
+        &target,
+        &inputs,
+        WriteOptions {
+            force,
+            private: true,
+        },
+        |w| w.write_all(text.as_bytes()),
+    )?;
+    let mut stdout = io::stdout();
+    writeln!(
+        stdout,
+        "Derived {} keys into {}:",
+        keys.len(),
+        target.display()
+    )?;
+    for name in DERIVED_KEYS {
+        writeln!(stdout, "  {name}")?;
+    }
     Ok(())
 }
 
