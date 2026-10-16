@@ -1,0 +1,589 @@
+//! Derives CitrusTool's keys from a New 3DS console dump made with `tools/gm9/CitrusToolDump.lua`.
+//!
+//! The procedure and every offset are documented in the design spec, section 13. Offsets are only
+//! used after the firmware's ARM9 section matches a pinned SHA-256.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use super::{AesKey, Boot9Error, KeyKind, KeyName, KeySet, boot9_keys, boot9_rsa_slot0};
+use crate::crypto::{aes_ecb_decrypt_block, rsa_pkcs1_sha256_sign};
+use crate::formats::FormatError;
+use crate::formats::exefs::exefs_file;
+use crate::formats::firm::{Arm9SectionHeader, FirmHeader, decrypt_arm9_binary};
+use crate::formats::ncch::decrypt_exefs;
+use crate::formats::sub_slice;
+
+const BOOT9_FILE: &str = "boot9.bin";
+const SECTOR_FILE: &str = "sector0x96.bin";
+const BOOT9_LEN: usize = 0x10000;
+const SECTOR_LEN: usize = 0x200;
+const NATIVE_PREFIX: &str = "firm_20000002_";
+const SAFE_PREFIX: &str = "firm_20000003_";
+const OLD_3DS_NATIVE_PREFIX: &str = "firm_00000002_";
+const KEY_LEN: usize = 16;
+const KEY_X_25_SECRET_LEN: usize = 64;
+
+/// SHA-256 of the encrypted ARM9 section of New 3DS NATIVE_FIRM 11.x (TMD v32673).
+pub(crate) const NATIVE_FIRM_PIN: [u8; 32] =
+    decode_hex32("72fba5d167234e6d54198967f04d1f3689673ccc04000cdc6251b2b79149d90c");
+/// SHA-256 of the encrypted ARM9 section of New 3DS SAFE_MODE_FIRM (TMD v16081).
+pub(crate) const SAFE_MODE_FIRM_PIN: [u8; 32] =
+    decode_hex32("3a09403e1889247aeebf2e7220029098979674b4b7d559f812f791cbce6c715e");
+
+const fn slot(slot: u8, kind: KeyKind) -> KeyName {
+    KeyName::Slot { slot, kind }
+}
+
+/// The keys `derive_keys` produces, in this order.
+pub const DERIVED_KEYS: [KeyName; 12] = [
+    slot(0x2C, KeyKind::X),
+    slot(0x3D, KeyKind::X),
+    KeyName::CommonY { index: 0 },
+    KeyName::CommonY { index: 1 },
+    KeyName::CommonY { index: 2 },
+    KeyName::CommonY { index: 3 },
+    KeyName::CommonY { index: 4 },
+    KeyName::CommonY { index: 5 },
+    slot(0x25, KeyKind::X),
+    slot(0x18, KeyKind::X),
+    slot(0x1B, KeyKind::X),
+    slot(0x31, KeyKind::Y),
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum DeriveError {
+    #[error("the dump folder has no {name}")]
+    MissingFile { name: String },
+    #[error("the dump folder has {count} files matching {pattern}; keep exactly one")]
+    AmbiguousFile { pattern: String, count: usize },
+    #[error("{name} must be {expected} bytes, found {actual}")]
+    WrongSize {
+        name: String,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("this is an Old 3DS dump; only New 3DS dumps are supported so far")]
+    Old3dsNotSupported,
+    #[error(
+        "unsupported {title} (ARM9 section SHA-256 {sha256}); this CitrusTool version knows only the New 3DS 11.x firmware"
+    )]
+    UnsupportedFirmware { title: &'static str, sha256: String },
+    #[error(transparent)]
+    Format(#[from] FormatError),
+    #[error(transparent)]
+    Boot9(#[from] Boot9Error),
+    #[error("cannot read {}: {source}", path.display())]
+    Io { path: PathBuf, source: io::Error },
+}
+
+/// Offsets inside the decrypted firmware; see the spec's derivation table.
+#[derive(Debug, Clone)]
+pub(crate) struct Layout {
+    /// KeyX 0x18 block, offset in the NATIVE_FIRM ARM9 section.
+    pub(crate) native_key_data_18: usize,
+    /// KeyX 0x19 base block, offset in the NATIVE_FIRM ARM9 section.
+    pub(crate) native_key_data_19: usize,
+    /// 64-byte KeyX 0x25 secret, offset in the decrypted NATIVE_FIRM ARM9 binary.
+    pub(crate) native_key_x_25_secret: usize,
+    /// First common KeyY, offset in the decrypted SAFE_MODE_FIRM ARM9 binary.
+    pub(crate) safe_common_key_y: usize,
+    pub(crate) safe_common_key_y_stride: usize,
+    /// KeyY 0x31, offset in the decrypted SAFE_MODE_FIRM ARM9 binary.
+    pub(crate) safe_key_y_31: usize,
+}
+
+impl Layout {
+    pub(crate) const NEW_3DS_V11: Layout = Layout {
+        native_key_data_18: 0x8A204,
+        native_key_data_19: 0x8A214,
+        native_key_x_25_secret: 0x7C8A8,
+        safe_common_key_y: 0x84189,
+        safe_common_key_y_stride: 0x14,
+        safe_key_y_31: 0x7E4F8,
+    };
+}
+
+/// The files of one console dump folder, read into memory.
+pub struct ConsoleDump {
+    boot9: Zeroizing<Vec<u8>>,
+    sector0x96: Zeroizing<Vec<u8>>,
+    native_app: Zeroizing<Vec<u8>>,
+    safe_app: Zeroizing<Vec<u8>>,
+    inputs: Vec<PathBuf>,
+}
+
+impl ConsoleDump {
+    pub fn load(dir: &Path) -> Result<ConsoleDump, DeriveError> {
+        let names = list_dir(dir)?;
+        let native_name = match single_app(&names, NATIVE_PREFIX) {
+            Err(DeriveError::MissingFile { .. })
+                if count_apps(&names, OLD_3DS_NATIVE_PREFIX) > 0 =>
+            {
+                return Err(DeriveError::Old3dsNotSupported);
+            }
+            other => other?,
+        };
+        let safe_name = single_app(&names, SAFE_PREFIX)?;
+        let boot9_path = dir.join(BOOT9_FILE);
+        let sector_path = dir.join(SECTOR_FILE);
+        let native_path = dir.join(native_name);
+        let safe_path = dir.join(safe_name);
+        Ok(ConsoleDump {
+            boot9: read_exact_size(&boot9_path, BOOT9_FILE, BOOT9_LEN)?,
+            sector0x96: read_exact_size(&sector_path, SECTOR_FILE, SECTOR_LEN)?,
+            native_app: read_file(&native_path)?,
+            safe_app: read_file(&safe_path)?,
+            inputs: vec![boot9_path, sector_path, native_path, safe_path],
+        })
+    }
+
+    /// The dump files that were read; outputs must never overwrite them.
+    pub fn input_paths(&self) -> &[PathBuf] {
+        &self.inputs
+    }
+}
+
+fn list_dir(dir: &Path) -> Result<Vec<String>, DeriveError> {
+    let io_error = |source| DeriveError::Io {
+        path: dir.to_path_buf(),
+        source,
+    };
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        if let Ok(name) = entry.file_name().into_string() {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+fn is_app(name: &str, prefix: &str) -> bool {
+    name.starts_with(prefix) && name.ends_with(".app")
+}
+
+fn count_apps(names: &[String], prefix: &str) -> usize {
+    names.iter().filter(|name| is_app(name, prefix)).count()
+}
+
+fn single_app<'a>(names: &'a [String], prefix: &str) -> Result<&'a str, DeriveError> {
+    let pattern = format!("{prefix}*.app");
+    let mut matches = names.iter().filter(|name| is_app(name, prefix));
+    match (matches.next(), count_apps(names, prefix)) {
+        (Some(name), 1) => Ok(name),
+        (None, _) => Err(DeriveError::MissingFile { name: pattern }),
+        (_, count) => Err(DeriveError::AmbiguousFile { pattern, count }),
+    }
+}
+
+fn read_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, DeriveError> {
+    fs::read(path)
+        .map(Zeroizing::new)
+        .map_err(|source| DeriveError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+fn read_exact_size(
+    path: &Path,
+    name: &str,
+    expected: usize,
+) -> Result<Zeroizing<Vec<u8>>, DeriveError> {
+    if !path.exists() {
+        return Err(DeriveError::MissingFile {
+            name: name.to_string(),
+        });
+    }
+    let data = read_file(path)?;
+    if data.len() != expected {
+        return Err(DeriveError::WrongSize {
+            name: name.to_string(),
+            expected,
+            actual: data.len(),
+        });
+    }
+    Ok(data)
+}
+
+/// Derives `DERIVED_KEYS` from a New 3DS dump whose firmware matches the pinned versions.
+pub fn derive_keys(dump: &ConsoleDump) -> Result<KeySet, DeriveError> {
+    derive_with(
+        dump,
+        &Layout::NEW_3DS_V11,
+        Some((&NATIVE_FIRM_PIN, &SAFE_MODE_FIRM_PIN)),
+    )
+}
+
+/// `pins` is (NATIVE_FIRM, SAFE_MODE_FIRM); `None` skips the firmware check (synthetic tests only).
+pub(crate) fn derive_with(
+    dump: &ConsoleDump,
+    layout: &Layout,
+    pins: Option<(&[u8; 32], &[u8; 32])>,
+) -> Result<KeySet, DeriveError> {
+    let boot9 = boot9_keys(&dump.boot9)?;
+    let boot9_key = |slot| {
+        boot9
+            .get(KeyName::Slot {
+                slot,
+                kind: KeyKind::X,
+            })
+            .cloned()
+            .expect("the boot9 table always contains this slot")
+    };
+    let key_x_2c = boot9_key(0x2C);
+    let key_x_3d = boot9_key(0x3D);
+    let (modulus, exponent) = boot9_rsa_slot0(&dump.boot9)?;
+    let key1 = AesKey::from_bytes(read16(&dump.sector0x96, 0, "secret sector")?);
+    let key2 = AesKey::from_bytes(read16(&dump.sector0x96, KEY_LEN, "secret sector")?);
+
+    let mut keys = KeySet::new();
+    let mut insert = |name: KeyName, key: AesKey| {
+        keys.insert(name, key).expect("derived key names are valid");
+    };
+    insert(slot(0x2C, KeyKind::X), key_x_2c.clone());
+    insert(slot(0x3D, KeyKind::X), key_x_3d);
+
+    // SAFE_MODE_FIRM: common KeyYs and KeyY 0x31.
+    let safe_firm = firm_image(&dump.safe_app, &key_x_2c)?;
+    let safe_section = arm9_section(&safe_firm, "SAFE_MODE_FIRM", pins.map(|(_, safe)| safe))?;
+    let safe_header = Arm9SectionHeader::parse(safe_section)?;
+    let key_x_15 = AesKey::from_bytes(aes_ecb_decrypt_block(&key1, &safe_header.enc_key_x_15));
+    let safe_binary = decrypt_arm9_binary(safe_section, &key_x_15)?;
+    for index in 0..6u8 {
+        let offset =
+            layout.safe_common_key_y + usize::from(index) * layout.safe_common_key_y_stride;
+        insert(
+            KeyName::CommonY { index },
+            AesKey::from_bytes(read16(&safe_binary, offset, "SAFE_MODE_FIRM common KeyY")?),
+        );
+    }
+    insert(
+        slot(0x31, KeyKind::Y),
+        AesKey::from_bytes(read16(
+            &safe_binary,
+            layout.safe_key_y_31,
+            "SAFE_MODE_FIRM KeyY 0x31",
+        )?),
+    );
+
+    // NATIVE_FIRM: KeyX 0x25 from Process9, KeyX 0x18 and 0x1B from the arm9loader.
+    let native_firm = firm_image(&dump.native_app, &key_x_2c)?;
+    let native_section = arm9_section(&native_firm, "NATIVE_FIRM", pins.map(|(native, _)| native))?;
+    let native_header = Arm9SectionHeader::parse(native_section)?;
+    let key_x_16 = AesKey::from_bytes(aes_ecb_decrypt_block(&key2, &native_header.enc_key_x_16));
+    let native_binary = decrypt_arm9_binary(native_section, &key_x_16)?;
+    let secret = sub_slice(
+        &native_binary,
+        layout.native_key_x_25_secret,
+        KEY_X_25_SECRET_LEN,
+        "NATIVE_FIRM KeyX 0x25 secret",
+    )?;
+    let signature = rsa_pkcs1_sha256_sign(secret, &modulus, &exponent);
+    let hash = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(&signature[..])));
+    insert(
+        slot(0x25, KeyKind::X),
+        AesKey::from_bytes(hash[KEY_LEN..].try_into().expect("16 bytes")),
+    );
+    let block_18 = read16(
+        native_section,
+        layout.native_key_data_18,
+        "NATIVE_FIRM KeyX 0x18 data",
+    )?;
+    insert(
+        slot(0x18, KeyKind::X),
+        AesKey::from_bytes(aes_ecb_decrypt_block(&key1, &block_18)),
+    );
+    let mut block_1b = read16(
+        native_section,
+        layout.native_key_data_19,
+        "NATIVE_FIRM KeyX 0x19 data",
+    )?;
+    block_1b[15] = block_1b[15].wrapping_add(0x1B - 0x19);
+    insert(
+        slot(0x1B, KeyKind::X),
+        AesKey::from_bytes(aes_ecb_decrypt_block(&key2, &block_1b)),
+    );
+
+    Ok(keys)
+}
+
+/// Decrypts the NCCH's ExeFS and returns its `.firm` file.
+fn firm_image(app: &[u8], key_x_2c: &AesKey) -> Result<Zeroizing<Vec<u8>>, DeriveError> {
+    let exefs = decrypt_exefs(app, key_x_2c)?;
+    Ok(Zeroizing::new(exefs_file(&exefs, ".firm")?.to_vec()))
+}
+
+/// Returns the ARM9 section of `firm`, checked against `pin` when one is given.
+fn arm9_section<'a>(
+    firm: &'a [u8],
+    title: &'static str,
+    pin: Option<&[u8; 32]>,
+) -> Result<&'a [u8], DeriveError> {
+    let section = FirmHeader::parse(firm)?.arm9_section(firm)?;
+    if let Some(pin) = pin {
+        let hash: [u8; 32] = Sha256::digest(section).into();
+        if &hash != pin {
+            let sha256 = hash.iter().map(|b| format!("{b:02x}")).collect();
+            return Err(DeriveError::UnsupportedFirmware { title, sha256 });
+        }
+    }
+    Ok(section)
+}
+
+fn read16(data: &[u8], offset: usize, what: &'static str) -> Result<[u8; 16], DeriveError> {
+    Ok(sub_slice(data, offset, KEY_LEN, what)?
+        .try_into()
+        .expect("16 bytes"))
+}
+
+const fn decode_hex32(hex: &str) -> [u8; 32] {
+    const fn nibble(c: u8) -> u8 {
+        match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            _ => panic!("pin must be lowercase hex"),
+        }
+    }
+    let bytes = hex.as_bytes();
+    assert!(bytes.len() == 64, "pin must be 64 hex digits");
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        out[i] = nibble(bytes[2 * i]) << 4 | nibble(bytes[2 * i + 1]);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{aes_ecb_encrypt_block, rsa_pkcs1_sha256_sign};
+    use crate::keys::{AesKey, KeyKind, KeyName};
+    use crate::test_support::{build_arm9_section, build_firm, build_ncch};
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    const NATIVE_APP: &str = "firm_20000002_0000003d.app";
+    const SAFE_APP: &str = "firm_20000003_00000002.app";
+
+    fn x(slot: u8) -> KeyName {
+        KeyName::Slot {
+            slot,
+            kind: KeyKind::X,
+        }
+    }
+
+    /// Writes a synthetic New 3DS dump and returns its layout and the keys derivation must yield.
+    fn synthetic_dump(dir: &Path) -> (Layout, Vec<(KeyName, AesKey)>) {
+        // boot9: read i of the key table holds [i + 1; 16], so KeyX 0x2C = [1; 16], KeyX 0x3D = [6; 16].
+        let mut boot9 = vec![0u8; 0x10000];
+        for i in 0..36 {
+            boot9[0xD9D0 + 16 * i..0xD9D0 + 16 * i + 16].fill(i as u8 + 1);
+        }
+        let modulus = [0xFFu8; 256];
+        let mut exponent = [0u8; 256];
+        exponent[255] = 1;
+        boot9[0xB3E0..0xB3E0 + 256].copy_from_slice(&modulus);
+        boot9[0xB4E0..0xB4E0 + 256].copy_from_slice(&exponent);
+        let key_x_2c = AesKey::from_bytes([1; 16]);
+
+        let mut sector = vec![0u8; 0x200];
+        sector[..16].fill(0x10);
+        sector[16..32].fill(0x20);
+        let key1 = AesKey::from_bytes([0x10; 16]);
+        let key2 = AesKey::from_bytes([0x20; 16]);
+
+        let (k15, k16, k18, k1b) = ([0x51u8; 16], [0x52u8; 16], [0x58u8; 16], [0x5Bu8; 16]);
+
+        // SAFE_MODE: common KeyY i = [0x60 + i; 16] at 0x10 + 0x14 * i, KeyY 0x31 = [0x71; 16] at 0x90.
+        let mut safe_binary = vec![0u8; 0x100];
+        for i in 0..6 {
+            safe_binary[0x10 + 0x14 * i..0x10 + 0x14 * i + 16].fill(0x60 + i as u8);
+        }
+        safe_binary[0x90..0xA0].fill(0x71);
+        let safe_section = build_arm9_section(
+            aes_ecb_encrypt_block(&key1, &k15),
+            [0x22; 16],
+            [0x33; 16],
+            [0; 16],
+            &safe_binary,
+            &AesKey::from_bytes(k15),
+            &[],
+        );
+
+        // NATIVE: 64-byte secret at 0x40; loader tail holds the 0x18 block and the 0x19 base block.
+        let mut native_binary = vec![0u8; 0x100];
+        native_binary[0x40..0x80].copy_from_slice(&[0x77; 64]);
+        let block_18 = aes_ecb_encrypt_block(&key1, &k18);
+        let mut block_19 = aes_ecb_encrypt_block(&key2, &k1b);
+        block_19[15] = block_19[15].wrapping_sub(2);
+        let tail = [block_18, block_19].concat();
+        let native_section = build_arm9_section(
+            [0; 16],
+            [0x23; 16],
+            [0x34; 16],
+            aes_ecb_encrypt_block(&key2, &k16),
+            &native_binary,
+            &AesKey::from_bytes(k16),
+            &tail,
+        );
+
+        for (name, section, partition_id) in [
+            (SAFE_APP, &safe_section, 0x0004_0138_2000_0003u64),
+            (NATIVE_APP, &native_section, 0x0004_0138_2000_0002u64),
+        ] {
+            let firm = build_firm(section);
+            let ncch = build_ncch(
+                &key_x_2c,
+                [0x44; 16],
+                partition_id,
+                &[(".firm", &firm)],
+                true,
+            );
+            fs::write(dir.join(name), ncch).unwrap();
+        }
+        fs::write(dir.join("boot9.bin"), &boot9).unwrap();
+        fs::write(dir.join("sector0x96.bin"), &sector).unwrap();
+        fs::write(dir.join("firm_20000002_00000008.tmd"), [0u8; 4]).unwrap();
+
+        let layout = Layout {
+            native_key_data_18: 0x900,
+            native_key_data_19: 0x910,
+            native_key_x_25_secret: 0x40,
+            safe_common_key_y: 0x10,
+            safe_common_key_y_stride: 0x14,
+            safe_key_y_31: 0x90,
+        };
+        let signature = rsa_pkcs1_sha256_sign(&[0x77; 64], &modulus, &exponent);
+        let hash = Sha256::digest(&signature[..]);
+        let mut expected = vec![(x(0x2C), key_x_2c), (x(0x3D), AesKey::from_bytes([6; 16]))];
+        for i in 0..6u8 {
+            expected.push((
+                KeyName::CommonY { index: i },
+                AesKey::from_bytes([0x60 + i; 16]),
+            ));
+        }
+        expected.push((
+            x(0x25),
+            AesKey::from_bytes(hash[16..32].try_into().unwrap()),
+        ));
+        expected.push((x(0x18), AesKey::from_bytes(k18)));
+        expected.push((x(0x1B), AesKey::from_bytes(k1b)));
+        expected.push((
+            KeyName::Slot {
+                slot: 0x31,
+                kind: KeyKind::Y,
+            },
+            AesKey::from_bytes([0x71; 16]),
+        ));
+        (layout, expected)
+    }
+
+    #[test]
+    fn derives_all_keys_from_a_synthetic_dump() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, expected) = synthetic_dump(dir.path());
+        let dump = ConsoleDump::load(dir.path()).unwrap();
+        let keys = derive_with(&dump, &layout, None).unwrap();
+        assert_eq!(keys.len(), DERIVED_KEYS.len());
+        assert_eq!(expected.len(), DERIVED_KEYS.len());
+        for (name, key) in &expected {
+            assert!(DERIVED_KEYS.contains(name), "{name} is not in DERIVED_KEYS");
+            assert!(
+                keys.get(*name) == Some(key),
+                "derived {name} differs from the expected value"
+            );
+        }
+        assert_eq!(dump.input_paths().len(), 4);
+    }
+
+    #[test]
+    fn unsupported_firmware_is_rejected_by_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, _) = synthetic_dump(dir.path());
+        let dump = ConsoleDump::load(dir.path()).unwrap();
+        let result = derive_with(
+            &dump,
+            &layout,
+            Some((&NATIVE_FIRM_PIN, &SAFE_MODE_FIRM_PIN)),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(DeriveError::UnsupportedFirmware {
+                    title: "SAFE_MODE_FIRM",
+                    ..
+                })
+            ),
+            "expected UnsupportedFirmware for SAFE_MODE_FIRM"
+        );
+    }
+
+    #[test]
+    fn missing_dump_file_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        synthetic_dump(dir.path());
+        fs::remove_file(dir.path().join(SAFE_APP)).unwrap();
+        let err = ConsoleDump::load(dir.path()).map(|_| ()).unwrap_err();
+        assert!(
+            matches!(&err, DeriveError::MissingFile { name } if name == "firm_20000003_*.app"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn ambiguous_firm_app_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        synthetic_dump(dir.path());
+        fs::copy(
+            dir.path().join(NATIVE_APP),
+            dir.path().join("firm_20000002_0000003e.app"),
+        )
+        .unwrap();
+        let err = ConsoleDump::load(dir.path()).map(|_| ()).unwrap_err();
+        assert!(
+            matches!(&err, DeriveError::AmbiguousFile { pattern, count: 2 } if pattern == "firm_20000002_*.app"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn old_3ds_dump_is_reported_as_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        synthetic_dump(dir.path());
+        fs::rename(
+            dir.path().join(NATIVE_APP),
+            dir.path().join("firm_00000002_x.app"),
+        )
+        .unwrap();
+        fs::rename(
+            dir.path().join(SAFE_APP),
+            dir.path().join("firm_00000003_x.app"),
+        )
+        .unwrap();
+        let err = ConsoleDump::load(dir.path()).map(|_| ()).unwrap_err();
+        assert!(
+            matches!(err, DeriveError::Old3dsNotSupported),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn wrong_sector_size_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        synthetic_dump(dir.path());
+        fs::write(dir.path().join("sector0x96.bin"), [0u8; 0x100]).unwrap();
+        let err = ConsoleDump::load(dir.path()).map(|_| ()).unwrap_err();
+        assert!(
+            matches!(&err, DeriveError::WrongSize { name, expected: 0x200, actual: 0x100 } if name == "sector0x96.bin"),
+            "unexpected error: {err}"
+        );
+    }
+}
