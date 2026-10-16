@@ -1,4 +1,7 @@
-//! `build`: an unchanged project back into its CIA, bit for bit.
+//! `build`: a project back into its CIA. Unchanged projects come back bit for bit; changed ones
+//! are rebuilt by [`modified`].
+
+pub mod modified;
 
 use std::io;
 use std::path::Path;
@@ -32,6 +35,15 @@ pub enum BuildError {
     Output(#[from] OutputError),
     #[error("citrus.toml cannot be read: {0}")]
     Manifest(String),
+    /// The project holds something `build` cannot turn into a title.
+    #[error("{0}")]
+    Invalid(String),
+    #[error(
+        "code.bin must keep its length of {expected} bytes, but is {actual} bytes after editing and patches"
+    )]
+    CodeSize { expected: u64, actual: u64 },
+    #[error("patch {name}: {source}")]
+    Patch { name: String, source: FormatError },
     #[error("{path} was changed; building changed projects comes in M4")]
     Modified { path: String },
     #[error("the rebuilt CIA differs from the source; this is a bug, please report it")]

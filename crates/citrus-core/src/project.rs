@@ -411,7 +411,7 @@ impl LoadedProject {
                     .map(|meta| meta.len())
                     .unwrap_or(0x800);
                 if size != 0x800 {
-                    return Err(BuildError::Manifest(format!(
+                    return Err(BuildError::Invalid(format!(
                         "{} must be exactly 0x800 bytes",
                         blob.file
                     )));
@@ -506,7 +506,7 @@ impl LoadedProject {
         }
         let (patches, patch_dirs) = listing(&root.join("patches"))?;
         if let Some(dir) = patch_dirs.iter().next() {
-            return Err(BuildError::Manifest(format!(
+            return Err(BuildError::Invalid(format!(
                 "patches/ may hold only patch files, not the folder patches/{dir}"
             )));
         }
@@ -563,7 +563,7 @@ impl LoadedProject {
 }
 
 fn exefs_set_error(folder: &str) -> BuildError {
-    BuildError::Manifest(format!(
+    BuildError::Invalid(format!(
         "{folder}/exefs: ExeFS files can be edited, but not added or removed"
     ))
 }
@@ -617,7 +617,7 @@ mod tests {
 
     fn manifest_error(root: &std::path::Path) -> String {
         match LoadedProject::load(root, &Cancel::default()) {
-            Err(BuildError::Manifest(message)) => message,
+            Err(BuildError::Invalid(message)) => message,
             other => panic!("unexpected {other:?}"),
         }
     }
