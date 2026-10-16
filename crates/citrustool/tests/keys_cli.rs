@@ -345,7 +345,7 @@ fn export_uses_the_default_key_file_and_fails_without_one() {
     assert!(output.is_file());
 }
 
-/// A dump folder whose files have valid sizes but whose FIRM titles are not NCCHs.
+/// A dump folder whose files have valid sizes but whose contents are not a retail New 3DS dump.
 fn dump_with_invalid_firm_titles(dir: &std::path::Path) {
     std::fs::write(dir.join("boot9.bin"), vec![0u8; 0x10000]).unwrap();
     std::fs::write(dir.join("sector0x96.bin"), vec![0u8; 0x200]).unwrap();
@@ -367,7 +367,7 @@ fn derive_reports_missing_dump_files() {
 }
 
 #[test]
-fn derive_rejects_a_dump_with_invalid_firm_titles() {
+fn derive_rejects_a_dump_that_is_not_a_retail_new_3ds_dump() {
     let config = tempfile::tempdir().unwrap();
     let dump = tempfile::tempdir().unwrap();
     dump_with_invalid_firm_titles(dump.path());
@@ -376,7 +376,10 @@ fn derive_rejects_a_dump_with_invalid_firm_titles() {
         .arg(dump.path())
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("has no valid magic"));
+        .stderr(predicate::str::contains("boot9.bin (SHA-256 "))
+        .stderr(predicate::str::contains(
+            "is not the expected retail New 3DS file",
+        ));
     assert!(!config.path().join("keys.txt").exists());
 }
 

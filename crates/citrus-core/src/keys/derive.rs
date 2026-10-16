@@ -28,12 +28,34 @@ const OLD_3DS_NATIVE_PREFIX: &str = "firm_00000002_";
 const KEY_LEN: usize = 16;
 const KEY_X_25_SECRET_LEN: usize = 64;
 
-/// SHA-256 of the encrypted ARM9 section of New 3DS NATIVE_FIRM 11.x (TMD v32673).
-pub(crate) const NATIVE_FIRM_PIN: [u8; 32] =
-    decode_hex32("72fba5d167234e6d54198967f04d1f3689673ccc04000cdc6251b2b79149d90c");
-/// SHA-256 of the encrypted ARM9 section of New 3DS SAFE_MODE_FIRM (TMD v16081).
-pub(crate) const SAFE_MODE_FIRM_PIN: [u8; 32] =
-    decode_hex32("3a09403e1889247aeebf2e7220029098979674b4b7d559f812f791cbce6c715e");
+/// SHA-256 pins of the dump files a supported New 3DS dump must contain. Offsets in `Layout` are
+/// only trusted after every pin matches; a mismatch is an error, never a guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Pins {
+    /// `boot9.bin` (the retail ARM9 bootrom).
+    pub(crate) boot9: [u8; 32],
+    /// `sector0x96.bin` as GodMode9 presents it (decrypted; GodMode9's own reference hash).
+    pub(crate) sector0x96: [u8; 32],
+    /// Encrypted ARM9 section of New 3DS NATIVE_FIRM 11.x (TMD v32673).
+    pub(crate) native_firm: [u8; 32],
+    /// Encrypted ARM9 section of New 3DS SAFE_MODE_FIRM (TMD v16081).
+    pub(crate) safe_mode_firm: [u8; 32],
+}
+
+impl Pins {
+    pub(crate) const NEW_3DS_V11: Pins = Pins {
+        boot9: decode_hex32("2f88744feed717856386400a44bba4b9ca62e76a32c715d4f309c399bf28166f"),
+        sector0x96: decode_hex32(
+            "82f2730d2c2da3f30165f987fdccac5cbab24b4e5f65c981cd7be6f438e6d9d3",
+        ),
+        native_firm: decode_hex32(
+            "72fba5d167234e6d54198967f04d1f3689673ccc04000cdc6251b2b79149d90c",
+        ),
+        safe_mode_firm: decode_hex32(
+            "3a09403e1889247aeebf2e7220029098979674b4b7d559f812f791cbce6c715e",
+        ),
+    };
+}
 
 const fn slot(slot: u8, kind: KeyKind) -> KeyName {
     KeyName::Slot { slot, kind }
@@ -73,6 +95,10 @@ pub enum DeriveError {
         "unsupported {title} (ARM9 section SHA-256 {sha256}); this CitrusTool version knows only the New 3DS 11.x firmware"
     )]
     UnsupportedFirmware { title: &'static str, sha256: String },
+    #[error(
+        "{name} (SHA-256 {sha256}) is not the expected retail New 3DS file; dump it again with tools/gm9/CitrusToolDump.lua"
+    )]
+    UnexpectedDumpFile { name: &'static str, sha256: String },
     #[error(transparent)]
     Format(#[from] FormatError),
     #[error(transparent)]
@@ -213,19 +239,19 @@ fn read_exact_size(
 
 /// Derives `DERIVED_KEYS` from a New 3DS dump whose firmware matches the pinned versions.
 pub fn derive_keys(dump: &ConsoleDump) -> Result<KeySet, DeriveError> {
-    derive_with(
-        dump,
-        &Layout::NEW_3DS_V11,
-        Some((&NATIVE_FIRM_PIN, &SAFE_MODE_FIRM_PIN)),
-    )
+    derive_with(dump, &Layout::NEW_3DS_V11, Some(&Pins::NEW_3DS_V11))
 }
 
-/// `pins` is (NATIVE_FIRM, SAFE_MODE_FIRM); `None` skips the firmware check (synthetic tests only).
+/// `pins: None` skips every pin check (synthetic tests only).
 pub(crate) fn derive_with(
     dump: &ConsoleDump,
     layout: &Layout,
-    pins: Option<(&[u8; 32], &[u8; 32])>,
+    pins: Option<&Pins>,
 ) -> Result<KeySet, DeriveError> {
+    if let Some(pins) = pins {
+        check_pin(&dump.boot9, &pins.boot9, BOOT9_FILE)?;
+        check_pin(&dump.sector0x96, &pins.sector0x96, SECTOR_FILE)?;
+    }
     let boot9 = boot9_keys(&dump.boot9)?;
     let boot9_key = |slot| {
         boot9
@@ -251,7 +277,11 @@ pub(crate) fn derive_with(
 
     // SAFE_MODE_FIRM: common KeyYs and KeyY 0x31.
     let safe_firm = firm_image(&dump.safe_app, &key_x_2c)?;
-    let safe_section = arm9_section(&safe_firm, "SAFE_MODE_FIRM", pins.map(|(_, safe)| safe))?;
+    let safe_section = arm9_section(
+        &safe_firm,
+        "SAFE_MODE_FIRM",
+        pins.map(|p| &p.safe_mode_firm),
+    )?;
     let safe_header = Arm9SectionHeader::parse(safe_section)?;
     let key_x_15 = AesKey::from_bytes(aes_ecb_decrypt_block(&key1, &safe_header.enc_key_x_15));
     let safe_binary = decrypt_arm9_binary(safe_section, &key_x_15)?;
@@ -274,7 +304,7 @@ pub(crate) fn derive_with(
 
     // NATIVE_FIRM: KeyX 0x25 from Process9, KeyX 0x18 and 0x1B from the arm9loader.
     let native_firm = firm_image(&dump.native_app, &key_x_2c)?;
-    let native_section = arm9_section(&native_firm, "NATIVE_FIRM", pins.map(|(native, _)| native))?;
+    let native_section = arm9_section(&native_firm, "NATIVE_FIRM", pins.map(|p| &p.native_firm))?;
     let native_header = Arm9SectionHeader::parse(native_section)?;
     let key_x_16 = AesKey::from_bytes(aes_ecb_decrypt_block(&key2, &native_header.enc_key_x_16));
     let native_binary = decrypt_arm9_binary(native_section, &key_x_16)?;
@@ -329,11 +359,30 @@ fn arm9_section<'a>(
     if let Some(pin) = pin {
         let hash: [u8; 32] = Sha256::digest(section).into();
         if &hash != pin {
-            let sha256 = hash.iter().map(|b| format!("{b:02x}")).collect();
-            return Err(DeriveError::UnsupportedFirmware { title, sha256 });
+            return Err(DeriveError::UnsupportedFirmware {
+                title,
+                sha256: lower_hex(&hash),
+            });
         }
     }
     Ok(section)
+}
+
+/// Fails with `UnexpectedDumpFile` unless SHA-256(`data`) equals `pin`.
+fn check_pin(data: &[u8], pin: &[u8; 32], name: &'static str) -> Result<(), DeriveError> {
+    let hash: [u8; 32] = Sha256::digest(data).into();
+    if &hash == pin {
+        Ok(())
+    } else {
+        Err(DeriveError::UnexpectedDumpFile {
+            name,
+            sha256: lower_hex(&hash),
+        })
+    }
+}
+
+fn lower_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn read16(data: &[u8], offset: usize, what: &'static str) -> Result<[u8; 16], DeriveError> {
@@ -381,7 +430,7 @@ mod tests {
     }
 
     /// Writes a synthetic New 3DS dump and returns its layout and the keys derivation must yield.
-    fn synthetic_dump(dir: &Path) -> (Layout, Vec<(KeyName, AesKey)>) {
+    fn synthetic_dump(dir: &Path) -> (Layout, Vec<(KeyName, AesKey)>, Pins) {
         // boot9: read i of the key table holds [i + 1; 16], so KeyX 0x2C = [1; 16], KeyX 0x3D = [6; 16].
         let mut boot9 = vec![0u8; 0x10000];
         for i in 0..36 {
@@ -483,13 +532,24 @@ mod tests {
             },
             AesKey::from_bytes([0x71; 16]),
         ));
-        (layout, expected)
+        let sha = |bytes: &[u8]| -> [u8; 32] { Sha256::digest(bytes).into() };
+        let pins = Pins {
+            boot9: sha(&boot9),
+            sector0x96: sha(&sector),
+            native_firm: sha(&native_section),
+            safe_mode_firm: sha(&safe_section),
+        };
+        (layout, expected, pins)
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     #[test]
     fn derives_all_keys_from_a_synthetic_dump() {
         let dir = tempfile::tempdir().unwrap();
-        let (layout, expected) = synthetic_dump(dir.path());
+        let (layout, expected, _) = synthetic_dump(dir.path());
         let dump = ConsoleDump::load(dir.path()).unwrap();
         let keys = derive_with(&dump, &layout, None).unwrap();
         assert_eq!(keys.len(), DERIVED_KEYS.len());
@@ -507,22 +567,74 @@ mod tests {
     #[test]
     fn unsupported_firmware_is_rejected_by_pin() {
         let dir = tempfile::tempdir().unwrap();
-        let (layout, _) = synthetic_dump(dir.path());
+        let (layout, _, pins) = synthetic_dump(dir.path());
         let dump = ConsoleDump::load(dir.path()).unwrap();
-        let result = derive_with(
-            &dump,
-            &layout,
-            Some((&NATIVE_FIRM_PIN, &SAFE_MODE_FIRM_PIN)),
+        let real_safe = Pins {
+            safe_mode_firm: Pins::NEW_3DS_V11.safe_mode_firm,
+            ..pins.clone()
+        };
+        let result = derive_with(&dump, &layout, Some(&real_safe));
+        assert!(
+            matches!(&result, Err(DeriveError::UnsupportedFirmware { title: "SAFE_MODE_FIRM", sha256 })
+                if *sha256 == hex(&pins.safe_mode_firm)),
+            "expected UnsupportedFirmware for SAFE_MODE_FIRM naming the observed hash"
         );
+        let real_native = Pins {
+            native_firm: Pins::NEW_3DS_V11.native_firm,
+            ..pins.clone()
+        };
+        let result = derive_with(&dump, &layout, Some(&real_native));
+        assert!(
+            matches!(&result, Err(DeriveError::UnsupportedFirmware { title: "NATIVE_FIRM", sha256 })
+                if *sha256 == hex(&pins.native_firm)),
+            "expected UnsupportedFirmware for NATIVE_FIRM naming the observed hash"
+        );
+    }
+
+    #[test]
+    fn matching_pins_derive_the_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, expected, pins) = synthetic_dump(dir.path());
+        let dump = ConsoleDump::load(dir.path()).unwrap();
+        let keys = derive_with(&dump, &layout, Some(&pins)).unwrap();
+        assert_eq!(keys.len(), expected.len());
+    }
+
+    #[test]
+    fn damaged_secret_sector_is_rejected_by_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, _, pins) = synthetic_dump(dir.path());
+        let mut sector = fs::read(dir.path().join("sector0x96.bin")).unwrap();
+        sector[0] ^= 0x01;
+        fs::write(dir.path().join("sector0x96.bin"), &sector).unwrap();
+        let dump = ConsoleDump::load(dir.path()).unwrap();
+        let observed: [u8; 32] = Sha256::digest(&sector).into();
+        let result = derive_with(&dump, &layout, Some(&pins));
+        assert!(
+            matches!(&result, Err(DeriveError::UnexpectedDumpFile { name: "sector0x96.bin", sha256 })
+                if *sha256 == hex(&observed)),
+            "expected UnexpectedDumpFile for sector0x96.bin naming the observed hash"
+        );
+    }
+
+    #[test]
+    fn damaged_boot9_is_rejected_by_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, _, pins) = synthetic_dump(dir.path());
+        let mut boot9 = fs::read(dir.path().join("boot9.bin")).unwrap();
+        boot9[0xB3E0] ^= 0x01;
+        fs::write(dir.path().join("boot9.bin"), &boot9).unwrap();
+        let dump = ConsoleDump::load(dir.path()).unwrap();
+        let result = derive_with(&dump, &layout, Some(&pins));
         assert!(
             matches!(
-                result,
-                Err(DeriveError::UnsupportedFirmware {
-                    title: "SAFE_MODE_FIRM",
+                &result,
+                Err(DeriveError::UnexpectedDumpFile {
+                    name: "boot9.bin",
                     ..
                 })
             ),
-            "expected UnsupportedFirmware for SAFE_MODE_FIRM"
+            "expected UnexpectedDumpFile for boot9.bin"
         );
     }
 
