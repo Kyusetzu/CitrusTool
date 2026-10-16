@@ -10,6 +10,7 @@ pub mod ivfc;
 pub mod ncch;
 pub mod patch;
 pub mod romfs;
+pub mod romfs_write;
 pub mod ticket;
 pub mod tmd;
 

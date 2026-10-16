@@ -2,6 +2,8 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::formats::romfs_write::{bucket_count, name_hash, sort_key};
+
 const BLOCK: usize = 0x1000;
 
 fn align(value: usize, to: usize) -> usize {
@@ -69,38 +71,6 @@ pub fn sample_romfs_files() -> Vec<(&'static str, Vec<u8>)> {
         ("dir2/empty.bin", vec![]),
         ("Z.bin", vec![0x5A; 0x21]),
     ]
-}
-
-/// makerom's hash bucket count for `n` entries.
-fn bucket_count(n: usize) -> usize {
-    if n < 3 {
-        3
-    } else if n < 19 {
-        n | 1
-    } else {
-        (n..)
-            .find(|m| [2, 3, 5, 7, 11, 13, 17].iter().all(|p| m % p != 0))
-            .expect("a bucket count exists")
-    }
-}
-
-fn name_hash(parent: u32, name: &[u16]) -> u32 {
-    name.iter().fold(parent ^ 123_456_789, |h, &unit| {
-        h.rotate_right(5) ^ u32::from(unit)
-    })
-}
-
-/// Sort key of Nintendo's sibling order: UTF-16 code units with ASCII a-z folded to A-Z.
-fn sort_key(name: &str) -> Vec<u16> {
-    name.encode_utf16()
-        .map(|u| {
-            if (0x61..=0x7A).contains(&u) {
-                u - 0x20
-            } else {
-                u
-            }
-        })
-        .collect()
 }
 
 #[derive(Default)]
