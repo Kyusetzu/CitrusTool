@@ -295,13 +295,13 @@ enum Section {
 }
 
 /// The new `.code` when it changed or patches apply; `None` keeps the stored one.
-struct NewCode {
-    bytes: Vec<u8>,
+pub(crate) struct NewCode {
+    pub(crate) bytes: Vec<u8>,
     /// The original `.code` was compressed, so the ExHeader bit must be cleared.
     was_compressed: bool,
 }
 
-fn code_bytes(
+pub(crate) fn code_bytes(
     project: &LoadedProject,
     content: &ContentPart,
     changes: &ContentChanges,
