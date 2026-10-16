@@ -5,6 +5,7 @@ pub mod formats;
 pub mod io;
 pub mod keys;
 pub mod output;
+pub mod reader;
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

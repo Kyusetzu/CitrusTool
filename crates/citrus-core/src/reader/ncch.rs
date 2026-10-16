@@ -1,0 +1,400 @@
+//! Reading the regions of an NCCH, decrypted with the right key for each byte.
+//!
+//! Key routing (secure crypto): keyslot 0 (KeyX 0x2C + the header's KeyY) decrypts the ExHeader,
+//! the ExeFS header and the ExeFS files `icon` and `banner`; keyslot 1 (the method's KeyX) decrypts
+//! the exact byte ranges of every other ExeFS file and the RomFS. Header, logo and plain region are
+//! never encrypted.
+
+use sha2::{Digest, Sha256};
+
+use crate::decrypt::{CtrReader, Decrypted, KeyMap, RegionReader};
+use crate::error::ReadError;
+use crate::formats::FormatError;
+use crate::formats::ncch::{NcchCrypto, NcchHeader, NcchRegion, NcchSection, secure_key_x_slot};
+use crate::io::{ReadAt, Window, read_bounded};
+use crate::keys::{AesKey, KeyKind, KeyName, KeySet, scramble};
+
+const HEADER_LEN: u64 = 0x200;
+const EXHEADER_HASHED_LEN: u64 = 0x400;
+
+fn key_x(slot: u8) -> KeyName {
+    KeyName::Slot {
+        slot,
+        kind: KeyKind::X,
+    }
+}
+
+/// How the regions of an NCCH are read.
+#[derive(Debug)]
+enum Access {
+    /// The NoCrypto flag is set.
+    Plain,
+    /// The flags say encrypted, but the data is plaintext (decrypted by another tool).
+    Stripped,
+    /// A crypto mode this version cannot read.
+    Unsupported(FormatError),
+    /// Secure crypto; a key is `None` when its KeyX is missing from the key set.
+    Secure {
+        key0: Option<AesKey>,
+        key1: Option<AesKey>,
+        key1_name: KeyName,
+    },
+}
+
+/// The key a region is decrypted with.
+#[derive(Clone, Copy)]
+enum Slot {
+    Original,
+    Method,
+}
+
+/// An NCCH whose regions can be read decrypted.
+#[derive(Debug)]
+pub struct NcchReader<S> {
+    source: S,
+    header: NcchHeader,
+    access: Access,
+}
+
+impl<S: ReadAt> NcchReader<S> {
+    /// Opens the NCCH in `source`. A missing key never fails here: only reading a region that
+    /// needs it does.
+    pub fn open(source: S, keys: &KeySet) -> Result<NcchReader<S>, ReadError> {
+        let header = NcchHeader::parse(&read_bounded(
+            &source,
+            0,
+            HEADER_LEN,
+            HEADER_LEN,
+            "NCCH header",
+        )?)?;
+        if header.content_size > source.len() {
+            return Err(FormatError::OutOfBounds {
+                what: "NCCH content",
+            }
+            .into());
+        }
+        let crypto = header.crypto();
+        let access = if crypto == NcchCrypto::None {
+            Access::Plain
+        } else if is_stripped(&source, &header)? {
+            Access::Stripped
+        } else {
+            match (crypto.required_keys(), crypto) {
+                (Err(err), _) => Access::Unsupported(err),
+                (Ok(_), NcchCrypto::Secure { method, .. }) => {
+                    let slot = secure_key_x_slot(method).expect("required_keys checked the method");
+                    let normal = |slot| keys.get(key_x(slot)).map(|x| scramble(x, &header.key_y));
+                    Access::Secure {
+                        key0: normal(0x2C),
+                        key1: normal(slot),
+                        key1_name: key_x(slot),
+                    }
+                }
+                (Ok(_), _) => Access::Plain,
+            }
+        };
+        Ok(NcchReader {
+            source,
+            header,
+            access,
+        })
+    }
+
+    pub fn header(&self) -> &NcchHeader {
+        &self.header
+    }
+
+    /// The flags say encrypted, but the data is already plaintext.
+    pub fn is_stripped(&self) -> bool {
+        matches!(self.access, Access::Stripped)
+    }
+
+    /// The KeyX names reading this NCCH needs but the key set lacks.
+    pub fn missing_keys(&self) -> Vec<KeyName> {
+        let Access::Secure {
+            key0,
+            key1,
+            key1_name,
+        } = &self.access
+        else {
+            return vec![];
+        };
+        let mut missing = Vec::new();
+        if key0.is_none() {
+            missing.push(key_x(0x2C));
+        }
+        if key1.is_none() && !missing.contains(key1_name) {
+            missing.push(*key1_name);
+        }
+        missing
+    }
+
+    pub fn logo(&self) -> Result<Option<Window<&S>>, ReadError> {
+        self.plain_window(self.header.logo, "NCCH logo")
+    }
+
+    pub fn plain_region(&self) -> Result<Option<Window<&S>>, ReadError> {
+        self.plain_window(self.header.plain, "NCCH plain region")
+    }
+
+    /// The ExHeader and its access descriptor (0x800 bytes), decrypted.
+    pub fn exheader(&self) -> Result<Option<Vec<u8>>, ReadError> {
+        let Some(range) = self.header.exheader_region() else {
+            return Ok(None);
+        };
+        let region = NcchRegion {
+            offset: range.start,
+            size: range.end - range.start,
+            hash_size: 0,
+        };
+        let reader = self.region(
+            region,
+            NcchSection::ExHeader,
+            Slot::Original,
+            "NCCH ExHeader",
+        )?;
+        Ok(Some(read_bounded(
+            &reader,
+            0,
+            region.size,
+            region.size,
+            "NCCH ExHeader",
+        )?))
+    }
+
+    /// The RomFS region, decrypted with keyslot 1.
+    pub fn romfs(&self) -> Result<Option<RegionReader<'_, S>>, ReadError> {
+        if !self.header.romfs.is_present() {
+            return Ok(None);
+        }
+        self.region(
+            self.header.romfs,
+            NcchSection::RomFs,
+            Slot::Method,
+            "NCCH RomFS",
+        )
+        .map(Some)
+    }
+
+    fn plain_window(
+        &self,
+        region: NcchRegion,
+        what: &'static str,
+    ) -> Result<Option<Window<&S>>, ReadError> {
+        if !region.is_present() {
+            return Ok(None);
+        }
+        Ok(Some(Window::new(
+            &self.source,
+            region.offset,
+            region.size,
+            what,
+        )?))
+    }
+
+    /// The key of `slot`, or the error that says why there is none.
+    fn key(&self, slot: Slot) -> Result<Option<AesKey>, ReadError> {
+        match &self.access {
+            Access::Plain | Access::Stripped => Ok(None),
+            Access::Unsupported(err) => Err(err.clone().into()),
+            Access::Secure {
+                key0,
+                key1,
+                key1_name,
+            } => {
+                let (key, name) = match slot {
+                    Slot::Original => (key0, key_x(0x2C)),
+                    Slot::Method => (key1, *key1_name),
+                };
+                key.clone()
+                    .map(Some)
+                    .ok_or(ReadError::MissingKeys { keys: vec![name] })
+            }
+        }
+    }
+
+    /// `region` decrypted with the key of `slot` everywhere.
+    fn region(
+        &self,
+        region: NcchRegion,
+        section: NcchSection,
+        slot: Slot,
+        what: &'static str,
+    ) -> Result<RegionReader<'_, S>, ReadError> {
+        let key = self.key(slot)?;
+        self.region_with(region, section, key.map(KeyMap::new), what)
+    }
+
+    /// `region` decrypted with `keys`, or plaintext when `keys` is `None`.
+    fn region_with(
+        &self,
+        region: NcchRegion,
+        section: NcchSection,
+        keys: Option<KeyMap>,
+        what: &'static str,
+    ) -> Result<RegionReader<'_, S>, ReadError> {
+        let window = Window::new(&self.source, region.offset, region.size, what)?;
+        Ok(match keys {
+            None => Decrypted::Plain(window),
+            Some(keys) => {
+                Decrypted::Ctr(CtrReader::new(window, keys, self.header.counter(section)))
+            }
+        })
+    }
+}
+
+/// ctrtool's heuristic: an NCCH whose raw ExHeader matches the header's hash is plaintext.
+fn is_stripped<S: ReadAt>(source: &S, header: &NcchHeader) -> Result<bool, ReadError> {
+    if u64::from(header.exheader_size) != EXHEADER_HASHED_LEN {
+        return Ok(false);
+    }
+    let raw = read_bounded(
+        source,
+        HEADER_LEN,
+        EXHEADER_HASHED_LEN,
+        EXHEADER_HASHED_LEN,
+        "NCCH ExHeader",
+    )?;
+    Ok(Sha256::digest(&raw)[..] == header.exheader_hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ReadError;
+    use crate::formats::FormatError;
+    use crate::io::ReadAt;
+    use crate::keys::{KeyKind, KeyName, KeySet};
+    use crate::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys, dummy_keys_without};
+
+    fn x(slot: u8) -> KeyName {
+        KeyName::Slot {
+            slot,
+            kind: KeyKind::X,
+        }
+    }
+
+    fn read_all(reader: &impl ReadAt) -> Vec<u8> {
+        let mut buf = vec![0u8; reader.len() as usize];
+        reader.read_exact_at(0, &mut buf).unwrap();
+        buf
+    }
+
+    #[test]
+    fn seven_x_regions_decrypt_with_the_split_keys() {
+        let spec = NcchSpec::sample_cxi();
+        let ncch = build_ncch_spec(&spec, &dummy_keys());
+        let reader = NcchReader::open(&ncch[..], &dummy_keys()).unwrap();
+        assert_eq!(reader.exheader().unwrap(), spec.exheader);
+        assert_eq!(read_all(&reader.romfs().unwrap().unwrap()), spec.romfs);
+        assert_eq!(read_all(&reader.logo().unwrap().unwrap()), spec.logo);
+        assert_eq!(
+            read_all(&reader.plain_region().unwrap().unwrap()),
+            spec.plain
+        );
+        assert!(reader.missing_keys().is_empty() && !reader.is_stripped());
+    }
+
+    #[test]
+    fn manual_cfa_counters_use_the_partition_id() {
+        // partition ID 0005… differs from program ID 0004…; a program-ID counter would garble the RomFS
+        let spec = NcchSpec::sample_cfa();
+        let ncch = build_ncch_spec(&spec, &dummy_keys());
+        let reader = NcchReader::open(&ncch[..], &dummy_keys()).unwrap();
+        assert_eq!(read_all(&reader.romfs().unwrap().unwrap()), spec.romfs);
+        assert_eq!(reader.exheader().unwrap(), None);
+    }
+
+    #[test]
+    fn new_3ds_methods_use_slots_0x18_and_0x1b() {
+        for method in [0x0A, 0x0B] {
+            let spec = NcchSpec {
+                method,
+                ..NcchSpec::sample_cxi()
+            };
+            let ncch = build_ncch_spec(&spec, &dummy_keys());
+            let reader = NcchReader::open(&ncch[..], &dummy_keys()).unwrap();
+            assert_eq!(
+                read_all(&reader.romfs().unwrap().unwrap()),
+                spec.romfs,
+                "method {method:#04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_method_key_locks_only_its_regions() {
+        let ncch = build_ncch_spec(&NcchSpec::sample_cxi(), &dummy_keys());
+        let reader = NcchReader::open(&ncch[..], &dummy_keys_without(&[x(0x25)])).unwrap();
+        assert!(reader.exheader().unwrap().is_some());
+        assert_eq!(reader.missing_keys(), [x(0x25)]);
+        assert!(
+            matches!(reader.romfs(), Err(ReadError::MissingKeys { keys }) if keys == [x(0x25)])
+        );
+    }
+
+    #[test]
+    fn missing_original_key_locks_the_exheader_but_not_the_logo() {
+        let spec = NcchSpec::sample_cxi();
+        let ncch = build_ncch_spec(&spec, &dummy_keys());
+        let reader = NcchReader::open(&ncch[..], &dummy_keys_without(&[x(0x2C)])).unwrap();
+        assert!(
+            matches!(reader.exheader(), Err(ReadError::MissingKeys { keys }) if keys == [x(0x2C)])
+        );
+        assert_eq!(read_all(&reader.logo().unwrap().unwrap()), spec.logo);
+    }
+
+    #[test]
+    fn no_crypto_flag_reads_plaintext_without_keys() {
+        let spec = NcchSpec {
+            other_flags: 0x04,
+            ..NcchSpec::sample_cxi()
+        };
+        let ncch = build_ncch_spec(&spec, &dummy_keys());
+        let reader = NcchReader::open(&ncch[..], &KeySet::new()).unwrap();
+        assert_eq!(read_all(&reader.romfs().unwrap().unwrap()), spec.romfs);
+    }
+
+    #[test]
+    fn stripped_ncch_is_read_as_plaintext() {
+        // a GodMode9-style decrypted copy: NoCrypto is clear, but the data is plaintext
+        let spec = NcchSpec {
+            other_flags: 0x04,
+            ..NcchSpec::sample_cxi()
+        };
+        let mut ncch = build_ncch_spec(&spec, &dummy_keys());
+        ncch[0x18F] = 0x00;
+        let reader = NcchReader::open(&ncch[..], &KeySet::new()).unwrap();
+        assert!(reader.is_stripped());
+        assert_eq!(reader.exheader().unwrap(), spec.exheader);
+    }
+
+    #[test]
+    fn seed_and_fixed_key_are_unsupported_but_the_header_reads() {
+        for (other_flags, what) in [(0x20, "seed crypto"), (0x01, "fixed-key NCCH crypto")] {
+            // no ExHeader, so the stripped check cannot claim the unencrypted builder output
+            let spec = NcchSpec {
+                other_flags,
+                exheader: None,
+                ..NcchSpec::sample_cxi()
+            };
+            let ncch = build_ncch_spec(&spec, &dummy_keys());
+            let reader = NcchReader::open(&ncch[..], &dummy_keys()).unwrap();
+            assert_eq!(reader.header().product_code, "CTR-P-CTST");
+            assert!(
+                matches!(reader.romfs(), Err(ReadError::Format(FormatError::Unsupported { what: w })) if w == what)
+            );
+        }
+    }
+
+    #[test]
+    fn content_shorter_than_its_header_says_is_an_error() {
+        let ncch = build_ncch_spec(&NcchSpec::sample_cfa(), &dummy_keys());
+        assert!(matches!(
+            NcchReader::open(&ncch[..ncch.len() - 0x200], &dummy_keys()),
+            Err(ReadError::Format(FormatError::OutOfBounds {
+                what: "NCCH content"
+            }))
+        ));
+    }
+}
