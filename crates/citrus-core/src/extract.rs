@@ -50,6 +50,10 @@ pub enum ExtractError {
     },
     #[error("{what} contains non-zero padding, which this version cannot keep")]
     NonZeroPadding { what: &'static str },
+    #[error("the CIA has {bytes} bytes after its last section, which this version cannot keep")]
+    TrailingData { bytes: u64 },
+    #[error("the input changed while it was being extracted")]
+    SourceChanged,
     #[error("cancelled")]
     Cancelled,
 }
@@ -137,12 +141,26 @@ impl Out<'_> {
         self.check_cancel()?;
         let mut hash = [0u8; 32];
         let cancel = self.cancel;
-        self.writer
-            .write_file(Path::new(rel), |w| {
-                hash = copy_range(source, offset, len, w, cancel)?;
-                Ok(())
-            })
-            .map_err(|err| self.output_error(err))?;
+        let source = Recording {
+            inner: source,
+            error: std::cell::RefCell::new(None),
+        };
+        let written = self.writer.write_file(Path::new(rel), |w| {
+            hash = copy_range(&source, offset, len, w, cancel)?;
+            Ok(())
+        });
+        if let Err(err) = written {
+            if let Some((kind, message)) = source.error.take() {
+                if !self.cancel.is_cancelled() {
+                    return Err(ReadError::Io {
+                        what: "input",
+                        source: io::Error::new(kind, message),
+                    }
+                    .into());
+                }
+            }
+            return Err(self.output_error(err));
+        }
         self.files += 1;
         self.bytes += len;
         Ok(hash)
@@ -157,6 +175,27 @@ impl Out<'_> {
         Ok(Blob {
             file: rel.to_string(),
             sha256: hex(&hash),
+        })
+    }
+}
+
+/// Passes reads through and remembers the first failure, so a failed copy can tell a read error
+/// from a write error.
+struct Recording<'a, S: ?Sized> {
+    inner: &'a S,
+    error: std::cell::RefCell<Option<(io::ErrorKind, String)>>,
+}
+
+impl<S: ReadAt + ?Sized> ReadAt for Recording<'_, S> {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.inner.read_exact_at(offset, buf).inspect_err(|err| {
+            self.error
+                .borrow_mut()
+                .get_or_insert_with(|| (err.kind(), err.to_string()));
         })
     }
 }
@@ -255,6 +294,12 @@ pub fn extract_cia<S: ReadAt>(
         content: contents,
     };
     out.bytes(MANIFEST, manifest.to_toml().as_bytes())?;
+    // Every part was verified when it was read, but files were read again to be written. The
+    // source must still be what was hashed at the start, or a written file may differ from the
+    // verified one.
+    if hash_range(source, 0, source.len(), cancel)? != source_sha {
+        return Err(ExtractError::SourceChanged);
+    }
     out.check_cancel()?;
     let summary = ExtractSummary {
         contents: cia.contents().len(),
@@ -299,8 +344,8 @@ fn extract_cia_level<S: ReadAt>(
     let source = cia.source();
     let (header, layout) = (cia.header(), cia.layout());
     if source.len() > layout.end {
-        return Err(ExtractError::NonZeroPadding {
-            what: "CIA trailing data",
+        return Err(ExtractError::TrailingData {
+            bytes: source.len() - layout.end,
         });
     }
     let mut spans = vec![
@@ -920,6 +965,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A source that flips one byte right after the first read that reaches its end.
+    struct Flipping {
+        data: std::sync::Mutex<Vec<u8>>,
+        at: usize,
+        done: std::sync::atomic::AtomicBool,
+    }
+
+    impl ReadAt for Flipping {
+        fn len(&self) -> u64 {
+            self.data.lock().unwrap().len() as u64
+        }
+
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            let mut data = self.data.lock().unwrap();
+            let start = offset as usize;
+            buf.copy_from_slice(&data[start..start + buf.len()]);
+            if start + buf.len() == data.len()
+                && !self.done.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let at = self.at;
+                data[at] ^= 1;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn source_changed_during_extraction_is_refused() {
+        let cia = sample_cia(false);
+        let len = cia.len();
+        let source = Flipping {
+            data: std::sync::Mutex::new(cia),
+            // Inside the meta section, which is the last section and covered by no hash.
+            at: len - 0x100,
+            done: std::sync::atomic::AtomicBool::new(true),
+        };
+        let reader = CiaReader::open(source).unwrap();
+        // Armed only now: opening the CIA reads up to its end too.
+        reader
+            .source()
+            .done
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let result = extract_cia(
+            &reader,
+            &dummy_keys(),
+            "sample.cia",
+            &dir.path().join("p"),
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        assert!(
+            matches!(result, Err(ExtractError::SourceChanged)),
+            "{result:?}"
+        );
+        assert!(names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn zero_trailing_data_is_named_as_trailing_data() {
+        let mut cia = sample_cia(false);
+        cia.extend_from_slice(&[0u8; 0x40]);
+        let dir = tempfile::tempdir().unwrap();
+        let err = run(
+            &cia,
+            &dummy_keys(),
+            &dir.path().join("p"),
+            &Cancel::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExtractError::TrailingData { bytes: 0x40 }),
+            "{err:?}"
+        );
+        assert!(!err.to_string().contains("non-zero"));
+    }
+
+    /// A source whose every read fails.
+    struct Broken;
+
+    impl ReadAt for Broken {
+        fn len(&self) -> u64 {
+            0x1000
+        }
+
+        fn read_exact_at(&self, _offset: u64, _buf: &mut [u8]) -> io::Result<()> {
+            Err(io::Error::other("disk on fire"))
+        }
+    }
+
+    #[test]
+    fn read_errors_while_copying_are_read_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = Cancel::default();
+        let mut out = Out {
+            writer: DirWriter::create(&dir.path().join("p"), &[], false).unwrap(),
+            cancel: &cancel,
+            files: 0,
+            bytes: 0,
+        };
+        let err = out.copy("a.bin", &Broken, 0, 0x1000).unwrap_err();
+        assert!(
+            matches!(err, ExtractError::Read(ReadError::Io { what: "input", .. })),
+            "{err:?}"
+        );
     }
 
     #[test]
