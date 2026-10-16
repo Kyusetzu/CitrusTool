@@ -104,14 +104,26 @@ fn display_path(parent: &[String], name: &str) -> String {
         .collect()
 }
 
-const DEVICE_NAMES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+const DEVICE_NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
 
 /// Checks that `name` can be written as one path component on Linux, Windows and macOS.
 pub fn check_entry_name(name: &str) -> Result<(), FormatError> {
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let numbered_device = (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && stem.len() == 4
-        && matches!(stem.as_bytes()[3], b'1'..=b'9');
+    // Windows ignores the extension and trailing spaces when it matches device names.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let numbered_device = ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|rest| {
+            let mut chars = rest.chars();
+            matches!(
+                (chars.next(), chars.next()),
+                (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+            )
+        })
+    });
     let unsafe_name = name.is_empty()
         || name == "."
         || name == ".."
@@ -159,14 +171,15 @@ fn entry_name(table: &[u8], at: usize, len: usize) -> Result<String, FormatError
         .map_err(|_| encoding)
 }
 
-/// Rejects a sibling that equals an earlier one under ASCII case folding.
+/// Rejects a sibling that equals an earlier one under Unicode case folding (upper, then lower
+/// case: stricter than any of the case-insensitive filesystems the project may land on).
 fn check_collision(
     seen: &mut HashSet<(usize, String)>,
     parent: usize,
     parent_path: &[String],
     name: &str,
 ) -> Result<(), FormatError> {
-    if !seen.insert((parent, name.to_ascii_uppercase())) {
+    if !seen.insert((parent, name.to_uppercase().to_lowercase())) {
         return Err(FormatError::CaseCollision {
             path: display_path(parent_path, name),
         });
@@ -333,6 +346,34 @@ mod tests {
             tree_of(&[("Dir/A.bin", b"x"), ("Dir/a.bin", b"y")]),
             Err(FormatError::CaseCollision { .. })
         ));
+    }
+
+    #[test]
+    fn unicode_case_twins_are_rejected() {
+        assert!(matches!(
+            tree_of(&[("Ärger.bin", b"x"), ("ärger.bin", b"y")]),
+            Err(FormatError::CaseCollision { .. })
+        ));
+    }
+
+    #[test]
+    fn all_windows_device_names_are_rejected() {
+        for name in [
+            "COM0",
+            "COM\u{b9}",
+            "com\u{b2}.txt",
+            "LPT\u{b3}",
+            "LPT0.bin",
+            "CONIN$",
+            "conout$.x",
+            "NUL .txt",
+        ] {
+            assert!(
+                matches!(check_entry_name(name), Err(FormatError::UnsafeName { .. })),
+                "{name:?} was accepted"
+            );
+        }
+        assert!(check_entry_name("COM10").is_ok() && check_entry_name("LPT\u{b9}0").is_ok());
     }
 
     #[test]

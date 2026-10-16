@@ -143,6 +143,18 @@ fn missing_keys_are_named() {
 #[cfg(unix)]
 #[test]
 fn sigint_leaves_nothing_behind() {
+    stopped_by(libc::SIGINT, 130);
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_leaves_nothing_behind_and_exits_143() {
+    stopped_by(libc::SIGTERM, 143);
+}
+
+/// Stops an extraction with `signal` and checks the exit code and that nothing is left behind.
+#[cfg(unix)]
+fn stopped_by(signal: libc::c_int, code: i32) {
     use std::os::unix::process::ExitStatusExt;
     use std::time::{Duration, Instant};
     // a large manual RomFS keeps the extraction busy long enough to interrupt it
@@ -179,9 +191,9 @@ fn sigint_leaves_nothing_behind() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    // SAFETY: sends SIGINT to the child we spawned.
-    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+    // SAFETY: sends a signal to the child we spawned.
+    unsafe { libc::kill(child.id() as libc::pid_t, signal) };
     let status = child.wait().unwrap();
-    assert_eq!((status.code(), status.signal()), (Some(130), None));
+    assert_eq!((status.code(), status.signal()), (Some(code), None));
     assert!(!out.exists() && leftovers(setup.dir.path()).is_empty());
 }

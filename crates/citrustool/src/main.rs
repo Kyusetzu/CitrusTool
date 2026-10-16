@@ -2,6 +2,7 @@ mod build_cmd;
 mod extract_cmd;
 mod info_cmd;
 mod keys_cmd;
+mod signals;
 mod verify_cmd;
 
 use std::path::PathBuf;
@@ -157,8 +158,8 @@ fn main() -> ExitCode {
             // Top-level message only: core errors already include their cause.
             eprintln!("error: {err}");
             if is_cancelled(&err) {
-                // The shell convention for a process stopped by SIGINT.
-                ExitCode::from(130)
+                // The shell convention: 128 + the signal number.
+                ExitCode::from(signals::exit_code())
             } else {
                 ExitCode::FAILURE
             }

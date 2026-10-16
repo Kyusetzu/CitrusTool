@@ -24,9 +24,7 @@ pub fn run_verify(file: &Path, keys: Option<&Path>) -> Result<()> {
     let cia = CiaReader::open(source)?;
     let keys = load_keys(keys)?;
     let cancel = Cancel::default();
-    let handler = cancel.clone();
-    ctrlc::set_handler(move || handler.cancel())
-        .map_err(|err| anyhow!("cannot install the Ctrl+C handler: {err}"))?;
+    crate::signals::install(&cancel)?;
     let report = verify_cia(&cia, &keys, &cancel)?;
     io::stdout().write_all(render_report(&report).as_bytes())?;
     if report.ok() {

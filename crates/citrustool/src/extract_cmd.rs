@@ -23,9 +23,7 @@ pub fn run_extract(file: &Path, output: &Path, keys: Option<&Path>, force: bool)
     io::stderr().write_all(render_warnings(&parsed.warnings).as_bytes())?;
 
     let cancel = Cancel::default();
-    let handler = cancel.clone();
-    ctrlc::set_handler(move || handler.cancel())
-        .map_err(|err| anyhow!("cannot install the Ctrl+C handler: {err}"))?;
+    crate::signals::install(&cancel)?;
 
     let name = file
         .file_name()

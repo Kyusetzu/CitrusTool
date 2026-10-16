@@ -27,9 +27,7 @@ pub fn run_build(
     let parsed = load_own_key_file(&key_file)?;
     io::stderr().write_all(render_warnings(&parsed.warnings).as_bytes())?;
     let cancel = Cancel::default();
-    let handler = cancel.clone();
-    ctrlc::set_handler(move || handler.cancel())
-        .map_err(|err| anyhow!("cannot install the Ctrl+C handler: {err}"))?;
+    crate::signals::install(&cancel)?;
 
     let loaded = LoadedProject::load(project, &cancel)?;
     let manifest = project.join(MANIFEST);
