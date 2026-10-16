@@ -123,6 +123,8 @@ pub struct Certificate {
     pub offset: usize,
     /// The public RSA modulus (big-endian); empty for an ECC key.
     pub modulus: Vec<u8>,
+    /// The public RSA exponent (0 for an ECC key).
+    pub exponent: u32,
     /// The signature over [`Certificate::signed_range`].
     pub signature: Vec<u8>,
 }
@@ -177,6 +179,11 @@ pub fn parse_certificate(bytes: &[u8]) -> Result<Certificate, FormatError> {
         len,
         offset: 0,
         modulus: bytes[header_end..header_end + modulus_len].to_vec(),
+        exponent: if modulus_len > 0 {
+            read_u32_be(bytes, header_end + modulus_len)
+        } else {
+            0
+        },
         signature: bytes[4..4 + signature_type.signature_len()].to_vec(),
     })
 }
@@ -218,6 +225,16 @@ mod tests {
         assert_eq!(
             (chain[0].signature_type, chain[1].key_type),
             (SignatureType::Rsa4096Sha256, PublicKeyType::Rsa2048)
+        );
+    }
+
+    #[test]
+    fn certificates_carry_their_public_exponent() {
+        let chain = parse_cert_chain(&build_cert_chain()).unwrap();
+        assert!(
+            chain
+                .iter()
+                .all(|c| c.exponent == 65537 && c.modulus.len() == 0x100)
         );
     }
 

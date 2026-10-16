@@ -65,7 +65,8 @@ fn not_checked(reason: impl Into<String>) -> SignatureStatus {
 /// The certificate chain as signers: modulus by "<issuer>-<subject>", names that occur twice, and
 /// the names whose certificate is trusted up to Root.
 struct Signers {
-    moduli: HashMap<String, Vec<u8>>,
+    /// Modulus and public exponent by "<issuer>-<subject>".
+    keys: HashMap<String, (Vec<u8>, u32)>,
     ambiguous: HashSet<String>,
     trusted: HashSet<String>,
 }
@@ -86,11 +87,11 @@ impl Signers {
         if self.ambiguous.contains(issuer) {
             return not_checked("ambiguous signer");
         }
-        let modulus = if issuer == "Root" {
-            ROOT_MODULUS.as_slice()
+        let (modulus, exponent) = if issuer == "Root" {
+            (ROOT_MODULUS.as_slice(), PUBLIC_EXPONENT)
         } else {
-            match self.moduli.get(issuer) {
-                Some(modulus) => modulus.as_slice(),
+            match self.keys.get(issuer) {
+                Some((modulus, exponent)) => (modulus.as_slice(), *exponent),
                 None => return not_checked("signer not in the certificate chain"),
             }
         };
@@ -98,10 +99,7 @@ impl Signers {
             return not_checked("signer key size does not match");
         }
         match status(rsa_pkcs1_sha256_verify(
-            message,
-            signature,
-            modulus,
-            PUBLIC_EXPONENT,
+            message, signature, modulus, exponent,
         )) {
             SignatureStatus::Valid if issuer != "Root" && !self.trusted.contains(issuer) => {
                 SignatureStatus::ValidUntrusted
@@ -134,14 +132,14 @@ pub fn check_signatures<S: ReadAt>(
     };
     let name = |c: &crate::formats::es::Certificate| format!("{}-{}", c.issuer, c.subject);
     let mut signers = Signers {
-        moduli: HashMap::new(),
+        keys: HashMap::new(),
         ambiguous: HashSet::new(),
         trusted: HashSet::new(),
     };
     for cert in cia.certificates().iter().filter(|c| !c.modulus.is_empty()) {
         if signers
-            .moduli
-            .insert(name(cert), cert.modulus.clone())
+            .keys
+            .insert(name(cert), (cert.modulus.clone(), cert.exponent))
             .is_some()
         {
             signers.ambiguous.insert(name(cert));
@@ -363,6 +361,16 @@ mod tests {
             status(&all, "ticket"),
             SignatureStatus::NotChecked("ambiguous signer".into())
         );
+    }
+
+    #[test]
+    fn the_signer_exponent_comes_from_its_certificate() {
+        let mut cia = signed_cia();
+        // XS0000000c is the second certificate: chain 0x2040 + 0x400, exponent after the
+        // 0x180 signature block, 0x48 header and 0x100 modulus
+        let exponent = 0x2040 + 0x400 + 0x180 + 0x48 + 0x100;
+        cia[exponent..exponent + 4].copy_from_slice(&3u32.to_be_bytes());
+        assert_eq!(status(&statuses(&cia), "ticket"), SignatureStatus::Invalid);
     }
 
     #[test]
