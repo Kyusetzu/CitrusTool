@@ -2,6 +2,7 @@ pub mod crypto;
 pub mod decrypt;
 pub mod error;
 pub mod formats;
+pub mod info;
 pub mod io;
 pub mod keys;
 pub mod output;

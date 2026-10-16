@@ -205,7 +205,7 @@ fn load_own_key_file(path: &Path) -> Result<ParsedKeyFile> {
 
 /// The warnings block of a report: a heading and one indented line per warning,
 /// or nothing when there are no warnings. Warnings never contain key values.
-fn render_warnings(warnings: &[KeyFileWarning]) -> String {
+pub(crate) fn render_warnings(warnings: &[KeyFileWarning]) -> String {
     if warnings.is_empty() {
         return String::new();
     }

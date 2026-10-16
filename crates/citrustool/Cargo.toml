@@ -11,6 +11,7 @@ citrus-core.workspace = true
 clap.workspace = true
 
 [dev-dependencies]
+citrus-core = { workspace = true, features = ["test-support"] }
 assert_cmd.workspace = true
 predicates.workspace = true
 tempfile.workspace = true

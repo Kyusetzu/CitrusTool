@@ -1,3 +1,4 @@
+mod info_cmd;
 mod keys_cmd;
 
 use std::path::PathBuf;
@@ -20,6 +21,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Show the structure, crypto and hash status of a CIA file
+    Info {
+        /// The CIA file to inspect
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// Key file to read instead of the default one in the config directory
+        #[arg(long, value_name = "FILE")]
+        keys: Option<PathBuf>,
+    },
     /// Work with the key file
     #[command(subcommand)]
     Keys(KeysCommand),
@@ -71,6 +81,7 @@ enum KeysCommand {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
+        Command::Info { file, keys } => info_cmd::run_info(&file, keys.as_deref()),
         Command::Keys(KeysCommand::Status { keys }) => keys_cmd::run_status(keys.as_deref()),
         Command::Keys(KeysCommand::Import { file, force }) => keys_cmd::run_import(&file, force),
         Command::Keys(KeysCommand::Export {

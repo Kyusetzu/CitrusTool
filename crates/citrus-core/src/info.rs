@@ -1,0 +1,86 @@
+//! The information `info` shows about a CIA, gathered in one model for every front end.
+
+use crate::error::ReadError;
+use crate::formats::cia::{CiaContent, CiaHeader, CiaLayout, CiaMeta};
+use crate::formats::es::Certificate;
+use crate::formats::exefs::ExeFsHeader;
+use crate::formats::exheader::ExHeader;
+use crate::formats::ncch::NcchHeader;
+use crate::formats::ticket::Ticket;
+use crate::formats::tmd::Tmd;
+use crate::io::ReadAt;
+use crate::keys::{KeyName, KeySet};
+use crate::reader::{CiaReader, HashCheck, NcchReader, check_ncch};
+
+/// Everything known about a CIA.
+#[derive(Debug)]
+pub struct CiaInfo {
+    pub header: CiaHeader,
+    pub layout: CiaLayout,
+    pub certificates: Vec<Certificate>,
+    pub ticket: Ticket,
+    pub tmd: Tmd,
+    pub meta: Option<CiaMeta>,
+    pub contents: Vec<ContentInfo>,
+}
+
+/// One content of the CIA and what could be read of its NCCH.
+#[derive(Debug)]
+pub struct ContentInfo {
+    pub content: CiaContent,
+    pub ncch: Result<NcchInfo, ReadError>,
+}
+
+/// What could be read of an NCCH. `exheader` and `exefs` are `None` when the NCCH has none.
+#[derive(Debug)]
+pub struct NcchInfo {
+    pub header: NcchHeader,
+    pub stripped: bool,
+    pub missing_keys: Vec<KeyName>,
+    pub exheader: Option<Result<ExHeader, ReadError>>,
+    pub exefs: Option<Result<ExeFsHeader, ReadError>>,
+    pub checks: Result<Vec<HashCheck>, ReadError>,
+}
+
+/// Reads everything `info` shows, as far as `keys` allow.
+pub fn inspect_cia<S: ReadAt>(cia: &CiaReader<S>, keys: &KeySet) -> CiaInfo {
+    CiaInfo {
+        header: cia.header().clone(),
+        layout: cia.layout().clone(),
+        certificates: cia.certificates().to_vec(),
+        ticket: cia.ticket().clone(),
+        tmd: cia.tmd().clone(),
+        meta: cia.meta().cloned(),
+        contents: cia
+            .contents()
+            .iter()
+            .map(|content| ContentInfo {
+                content: content.clone(),
+                ncch: cia.ncch(content, keys).map(|ncch| inspect_ncch(&ncch)),
+            })
+            .collect(),
+    }
+}
+
+fn inspect_ncch<S: ReadAt>(ncch: &NcchReader<S>) -> NcchInfo {
+    let header = ncch.header().clone();
+    let exheader = (header.exheader_size > 0).then(|| {
+        ncch.exheader().and_then(|bytes| {
+            Ok(ExHeader::parse(
+                &bytes.expect("the header has an ExHeader"),
+            )?)
+        })
+    });
+    let exefs = header.exefs.is_present().then(|| {
+        ncch.exefs()
+            .map(|exefs| exefs.expect("the header has an ExeFS").header().clone())
+    });
+    NcchInfo {
+        stripped: ncch.is_stripped(),
+        missing_keys: ncch.missing_keys(),
+        exheader,
+        exefs,
+        checks: check_ncch(ncch),
+        header,
+    }
+}
