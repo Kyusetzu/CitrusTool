@@ -1,5 +1,6 @@
 //! Parsers for Nintendo 3DS container formats.
 
+pub mod cia;
 pub mod es;
 pub mod exefs;
 pub mod firm;

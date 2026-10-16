@@ -138,3 +138,38 @@ pub fn build_tmd(
     put(&mut tmd, 0x1E4, &infos);
     tmd
 }
+
+/// A 0x2020-byte CIA header with the given section sizes; `included` sets the content index bits.
+pub fn build_cia_header(
+    cert: u32,
+    ticket: u32,
+    tmd: u32,
+    meta: u32,
+    content: u64,
+    included: &[u16],
+) -> Vec<u8> {
+    let mut header = vec![0u8; 0x2020];
+    put(&mut header, 0x00, &0x2020u32.to_le_bytes());
+    put(&mut header, 0x08, &cert.to_le_bytes());
+    put(&mut header, 0x0C, &ticket.to_le_bytes());
+    put(&mut header, 0x10, &tmd.to_le_bytes());
+    put(&mut header, 0x14, &meta.to_le_bytes());
+    put(&mut header, 0x18, &content.to_le_bytes());
+    for &index in included {
+        header[0x20 + usize::from(index) / 8] |= 0x80 >> (index % 8);
+    }
+    header
+}
+
+/// A CIA meta section: dependencies, core version and, with `icon`, a 0x36C0-byte SMDH.
+pub fn build_meta(dependencies: &[u64], core_version: u32, icon: bool) -> Vec<u8> {
+    let mut meta = vec![0u8; if icon { 0x400 + 0x36C0 } else { 0x400 }];
+    for (i, dependency) in dependencies.iter().enumerate() {
+        put(&mut meta, 8 * i, &dependency.to_le_bytes());
+    }
+    put(&mut meta, 0x300, &core_version.to_le_bytes());
+    if icon {
+        put(&mut meta, 0x400, b"SMDH");
+    }
+    meta
+}
