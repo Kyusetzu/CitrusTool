@@ -92,6 +92,9 @@ pub struct ContentPart {
     /// Content ID, 8 lowercase hex digits.
     pub id: String,
     pub type_flags: u16,
+    /// Whether the content is stored AES-CBC-encrypted; can differ from the TMD's bit when a tool
+    /// decrypted the content but left the bit set.
+    pub stored_encrypted: bool,
     pub size: u64,
     /// The TMD hash: SHA-256 of the content without the CIA's AES-CBC layer.
     pub sha256: String,
@@ -238,6 +241,7 @@ mod tests {
                     index: 0,
                     id: "00000002".into(),
                     type_flags: 1,
+                    stored_encrypted: true,
                     size: 0x7400,
                     sha256: "ef".repeat(32),
                     folder: "0000".into(),
@@ -247,6 +251,7 @@ mod tests {
                     index: 1,
                     id: "00000001".into(),
                     type_flags: 1,
+                    stored_encrypted: true,
                     size: 0x1600,
                     sha256: "01".repeat(32),
                     folder: "0001".into(),

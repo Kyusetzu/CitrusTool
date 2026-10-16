@@ -96,6 +96,31 @@ fn output_containing_the_input_is_refused() {
 }
 
 #[test]
+fn output_containing_the_key_file_is_refused() {
+    let setup = sample();
+    let project = setup.dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("citrus.toml"), b"").unwrap();
+    let keys = project.join("keys.txt");
+    fs::copy(&setup.keys, &keys).unwrap();
+    let mut cmd = Command::cargo_bin("citrustool").unwrap();
+    cmd.env("CITRUSTOOL_CONFIG_DIR", setup.dir.path())
+        .args([
+            "extract".as_ref(),
+            setup.cia.as_os_str(),
+            "-o".as_ref(),
+            project.as_os_str(),
+            "--keys".as_ref(),
+            keys.as_os_str(),
+            "--force".as_ref(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("contains one of the input files"));
+    assert!(keys.is_file());
+}
+
+#[test]
 fn missing_keys_are_named() {
     let setup = sample();
     let x25 = KeyName::Slot {

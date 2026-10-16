@@ -41,6 +41,13 @@ pub enum OutputError {
     /// An input lies inside the target folder, which `--force` would delete.
     #[error("{} contains one of the input files; refusing to replace it", .target.display())]
     ContainsInput { target: PathBuf },
+    /// `--force` would replace a folder that is neither empty nor a CitrusTool project.
+    #[error(
+        "{} is not empty and not a CitrusTool project (no {}); refusing to replace it",
+        .target.display(),
+        crate::project::MANIFEST
+    )]
+    NotAProject { target: PathBuf },
     /// The target of a folder output is an existing file.
     #[error("{} exists and is not a folder", .target.display())]
     NotADirectory { target: PathBuf },
@@ -364,10 +371,21 @@ fn check_dir_target(target: &Path, inputs: &[&Path], force: bool) -> Result<(), 
             target: target.to_path_buf(),
         });
     }
-    if force {
+    if !force {
+        return Err(OutputError::Exists {
+            target: target.to_path_buf(),
+        });
+    }
+    // `--force` replaces only an empty folder or an earlier project, never an arbitrary folder.
+    let io_error = |source| OutputError::Io {
+        target: target.to_path_buf(),
+        source,
+    };
+    let empty = fs::read_dir(target).map_err(io_error)?.next().is_none();
+    if empty || target.join(crate::project::MANIFEST).is_file() {
         Ok(())
     } else {
-        Err(OutputError::Exists {
+        Err(OutputError::NotAProject {
             target: target.to_path_buf(),
         })
     }
@@ -437,12 +455,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("project");
         std::fs::create_dir(&target).unwrap();
-        std::fs::write(target.join("old.bin"), b"old").unwrap();
+        std::fs::write(target.join("citrus.toml"), b"old").unwrap();
         assert!(matches!(
             DirWriter::create(&target, &[], false),
             Err(OutputError::Exists { .. })
         ));
-        assert_eq!(entries(&target), ["old.bin"]);
+        assert_eq!(entries(&target), ["citrus.toml"]);
         let writer = DirWriter::create(&target, &[], true).unwrap();
         writer
             .write_file(Path::new("new.bin"), |w| w.write_all(b"new"))
@@ -450,6 +468,25 @@ mod tests {
         writer.commit().unwrap();
         assert_eq!(entries(&target), ["new.bin"]);
         assert!(leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn force_replaces_only_empty_folders_and_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("documents");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("letter.txt"), b"mine").unwrap();
+        assert!(matches!(
+            DirWriter::create(&target, &[], true),
+            Err(OutputError::NotAProject { .. })
+        ));
+        assert_eq!(std::fs::read(target.join("letter.txt")).unwrap(), b"mine");
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        DirWriter::create(&empty, &[], true)
+            .unwrap()
+            .commit()
+            .unwrap();
     }
 
     #[test]
@@ -505,6 +542,7 @@ mod tests {
         let target = parent.join("project");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("old.bin"), b"old").unwrap();
+        std::fs::write(target.join("citrus.toml"), b"old").unwrap();
         let writer = DirWriter::create(&target, &[], true).unwrap();
         writer
             .write_file(Path::new("new.bin"), |w| w.write_all(b"new"))

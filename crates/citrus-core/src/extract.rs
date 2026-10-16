@@ -408,6 +408,7 @@ fn extract_content<S: ReadAt>(
         index: chunk.index,
         id: format!("{:08x}", chunk.id),
         type_flags: chunk.content_type,
+        stored_encrypted: cia.is_stored_encrypted(content),
         size: chunk.size,
         sha256: hex(&chunk.hash),
         ncch: extract_ncch(&ncch, &folder, out)?,
@@ -437,6 +438,10 @@ fn extract_ncch<S: ReadAt>(
         "NCCH",
         out.cancel,
     )?;
+    // Bytes of the content after the NCCH are not part of any file: they must be zero, so the
+    // build can restore them from the content size in the manifest.
+    let tail = header.content_size..ncch.source().len();
+    require_zero(ncch.source(), &[tail], "content", out.cancel)?;
     let raw_header = read_bounded(ncch.source(), 0, 0x200, 0x200, "NCCH header")?;
     let header_blob = out.bytes(&format!("{hidden}/ncch-header.bin"), &raw_header)?;
     let mut compressed = false;
@@ -890,6 +895,51 @@ mod tests {
             Err(ExtractError::NonZeroPadding { what: "CIA" })
         ));
         assert!(names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn content_tail_after_the_ncch_must_be_zero() {
+        let keys = dummy_keys();
+        for (tail, ok) in [(0u8, true), (1u8, false)] {
+            let mut spec = CiaSpec::sample_with_romfs(&keys, false);
+            spec.contents[1].data.extend_from_slice(&[tail; 0x200]);
+            let cia = build_cia(&spec, &keys);
+            let dir = tempfile::tempdir().unwrap();
+            let result = run(&cia, &keys, &dir.path().join("p"), &Cancel::default());
+            if ok {
+                result.unwrap();
+            } else {
+                match result {
+                    Err(ExtractError::InContent { index: 1, source }) => {
+                        assert!(matches!(
+                            *source,
+                            ExtractError::NonZeroPadding { what: "content" }
+                        ))
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_records_how_each_content_is_stored() {
+        let keys = dummy_keys();
+        let mut spec = CiaSpec::sample_with_romfs(&keys, false);
+        spec.contents[1].encrypted = false;
+        spec.contents[1].tmd_encrypted_flag = Some(true);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("p");
+        run(&build_cia(&spec, &keys), &keys, &target, &Cancel::default()).unwrap();
+        let manifest =
+            Manifest::from_toml(&std::fs::read_to_string(target.join("citrus.toml")).unwrap())
+                .unwrap();
+        let stored: Vec<(u16, bool)> = manifest
+            .content
+            .iter()
+            .map(|c| (c.type_flags, c.stored_encrypted))
+            .collect();
+        assert_eq!(stored, [(1, true), (1, false)]);
     }
 
     #[test]

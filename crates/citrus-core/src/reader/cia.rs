@@ -191,9 +191,7 @@ impl<S: ReadAt> CiaReader<S> {
             content.chunk.size,
             "CIA content",
         )?;
-        if !content.chunk.is_encrypted() || has_ncch_magic(&window) {
-            // Some tools decrypt a content but leave its TMD bit set; the plaintext NCCH magic
-            // shows it (a ciphertext matches it with a chance of 2^-32).
+        if !self.is_stored_encrypted(content) {
             return Ok(Decrypted::Plain(window));
         }
         let mut iv = [0u8; 16];
@@ -203,6 +201,24 @@ impl<S: ReadAt> CiaReader<S> {
             &self.title_key(keys)?,
             iv,
         )?))
+    }
+
+    /// Whether `content` is stored AES-CBC-encrypted. Some tools decrypt a content but leave its
+    /// TMD bit set; the plaintext NCCH magic shows it (a ciphertext matches it with a chance of
+    /// 2^-32).
+    pub fn is_stored_encrypted(&self, content: &CiaContent) -> bool {
+        if !content.chunk.is_encrypted() {
+            return false;
+        }
+        match Window::new(
+            &self.source,
+            content.offset,
+            content.chunk.size,
+            "CIA content",
+        ) {
+            Ok(window) => !has_ncch_magic(&window),
+            Err(_) => true,
+        }
     }
 
     /// `content` opened as an NCCH. A wrong title key shows as a missing NCCH magic.

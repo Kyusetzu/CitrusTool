@@ -31,7 +31,15 @@ pub fn run_extract(file: &Path, output: &Path, keys: Option<&Path>, force: bool)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let summary = extract_cia(&cia, &parsed.keys, &name, output, &[file], force, &cancel)?;
+    let summary = extract_cia(
+        &cia,
+        &parsed.keys,
+        &name,
+        output,
+        &[file, &key_file],
+        force,
+        &cancel,
+    )?;
     writeln!(
         io::stdout(),
         "extracted {} contents ({} files, {} bytes) to {}",
