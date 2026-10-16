@@ -18,7 +18,7 @@ use crate::keys::KeySet;
 use crate::output::Cancel;
 use crate::project::{ContentChanges, ContentPart, LoadedProject, RomFsChanges};
 
-use super::{BuildError, level_hashes, ncch_keys, open, read_all, region, romfs_region};
+use super::{BuildError, level_hashes, ncch_keys, open, open_lazy, read_all, region, romfs_region};
 
 /// RomFS regions start on an IVFC block boundary.
 const ROMFS_ALIGN: u64 = 0x1000;
@@ -361,15 +361,15 @@ fn changed_romfs(
     cancel: &Cancel,
 ) -> Result<(Composite, u64), BuildError> {
     let folder = format!("{}/romfs", content.folder);
-    let mut sources = Vec::new();
+    let mut sources = std::collections::HashMap::new();
     let mut input = RomFsInput {
         dirs: tree.dirs.clone(),
         files: Vec::new(),
     };
     for path in &tree.files {
-        let source = open(&project.root, &format!("{folder}/{path}"))?;
+        let source = open_lazy(&project.root, &format!("{folder}/{path}"))?;
         input.files.push((path.clone(), source.len()));
-        sources.push((path.clone(), source));
+        sources.insert(path.clone(), source);
     }
     let meta =
         build_romfs_meta(&input).map_err(|err| BuildError::Invalid(format!("{folder}: {err}")))?;
@@ -378,11 +378,9 @@ fn changed_romfs(
     let data_offset = meta.data_offset;
     level3.place(0, Segment::Bytes(meta.bytes))?;
     for file in meta.files.iter().filter(|f| f.size > 0) {
-        let position = sources
-            .iter()
-            .position(|(path, _)| *path == file.path)
+        let source = sources
+            .remove(&file.path)
             .expect("every built file has a source");
-        let (_, source) = sources.swap_remove(position);
         level3.place(
             data_offset + file.data_offset,
             Segment::Source(Box::new(source)),

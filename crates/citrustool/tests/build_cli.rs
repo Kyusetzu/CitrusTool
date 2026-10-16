@@ -225,3 +225,42 @@ fn encrypted_cia_without_a_key_file_names_the_missing_keys() {
                 .and(predicate::str::contains("missing keys")),
         );
 }
+
+#[cfg(unix)]
+#[test]
+fn many_romfs_files_build_under_a_low_open_file_limit() {
+    use std::os::unix::process::CommandExt;
+    let setup = setup();
+    let many = setup.project.join("0000/romfs/many");
+    fs::create_dir(&many).unwrap();
+    for i in 0..300 {
+        fs::write(many.join(format!("f{i:03}.bin")), [i as u8; 3]).unwrap();
+    }
+    let out = setup.dir.path().join("out.cia");
+    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("citrustool"));
+    cmd.env("CITRUSTOOL_CONFIG_DIR", setup.dir.path()).args([
+        "build".as_ref(),
+        setup.project.as_os_str(),
+        "-o".as_ref(),
+        out.as_os_str(),
+    ]);
+    // SAFETY: setrlimit is async-signal-safe and only affects the child.
+    unsafe {
+        cmd.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: 64,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

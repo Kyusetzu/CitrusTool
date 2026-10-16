@@ -114,6 +114,11 @@ fn open(root: &Path, rel: &str) -> Result<FileSource, BuildError> {
     FileSource::open(&root.join(rel)).map_err(|source| read_error("project file", source))
 }
 
+/// Like [`open`], but the file is opened only while it is read (see [`crate::io::LazyFile`]).
+fn open_lazy(root: &Path, rel: &str) -> Result<crate::io::LazyFile, BuildError> {
+    crate::io::LazyFile::open(&root.join(rel)).map_err(|source| read_error("project file", source))
+}
+
 /// Reads the project file `rel` whole; more than `cap` bytes is refused before reading.
 fn read_all(root: &Path, rel: &str, cap: u64) -> Result<Vec<u8>, BuildError> {
     let source = open(root, rel)?;
@@ -188,7 +193,7 @@ fn romfs_level3(
         let start = data_offset
             .checked_add(file.data_offset)
             .ok_or(FormatError::OutOfBounds { what: "RomFS file" })?;
-        let source = open(root, &format!("{folder}/romfs/{}", file.path))?;
+        let source = open_lazy(root, &format!("{folder}/romfs/{}", file.path))?;
         level3.place(start, Segment::Source(Box::new(source)))?;
     }
     Ok(level3)

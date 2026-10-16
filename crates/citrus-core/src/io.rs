@@ -124,6 +124,42 @@ impl ReadAt for FileSource {
     }
 }
 
+/// A file that is opened only for each read, so that thousands of them (RomFS files) can be
+/// placed in a [`Composite`] without holding a file descriptor each. A file whose length changed
+/// since [`LazyFile::open`] fails to read.
+#[derive(Debug)]
+pub struct LazyFile {
+    path: std::path::PathBuf,
+    len: u64,
+}
+
+impl LazyFile {
+    pub fn open(path: &Path) -> io::Result<LazyFile> {
+        let len = File::open(path)?.metadata()?.len();
+        Ok(LazyFile {
+            path: path.to_path_buf(),
+            len,
+        })
+    }
+}
+
+impl ReadAt for LazyFile {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let file = FileSource::open(&self.path)?;
+        if file.len() != self.len {
+            return Err(io::Error::other(format!(
+                "{} changed while it was being read",
+                self.path.display()
+            )));
+        }
+        file.read_exact_at(offset, buf)
+    }
+}
+
 /// A bounds-checked sub-range of another source. Reads are relative to its start.
 #[derive(Debug)]
 pub struct Window<S> {
