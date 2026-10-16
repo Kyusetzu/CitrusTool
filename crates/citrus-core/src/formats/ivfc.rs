@@ -86,6 +86,48 @@ impl IvfcHeader {
     }
 }
 
+impl IvfcHeader {
+    /// The header makerom writes for a level 2 (RomFS image) of `level3_size` bytes: 0x1000-byte
+    /// blocks, logical offsets 0 and then 0x1000-aligned.
+    pub fn for_level3(level3_size: u64) -> IvfcHeader {
+        let block_log = 12;
+        let hashes = |size: u64| size.div_ceil(REGION_ALIGN) * HASH_LEN;
+        let l1_size = hashes(level3_size);
+        let l0_size = hashes(l1_size);
+        let l1_offset = l0_size.next_multiple_of(REGION_ALIGN);
+        let l2_offset = (l1_offset + l1_size).next_multiple_of(REGION_ALIGN);
+        let level = |logical_offset, size| IvfcLevel {
+            logical_offset,
+            size,
+            block_log,
+        };
+        IvfcHeader {
+            master_hash_size: hashes(l0_size) as u32,
+            levels: [
+                level(0, l0_size),
+                level(l1_offset, l1_size),
+                level(l2_offset, level3_size),
+            ],
+        }
+    }
+
+    /// The header bytes, zero-padded to [`MASTER_HASH_OFFSET`].
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = vec![0u8; MASTER_HASH_OFFSET as usize];
+        bytes[..4].copy_from_slice(b"IVFC");
+        bytes[0x04..0x08].copy_from_slice(&TYPE_ROMFS.to_le_bytes());
+        bytes[0x08..0x0C].copy_from_slice(&self.master_hash_size.to_le_bytes());
+        for (i, level) in self.levels.iter().enumerate() {
+            let at = 0x0C + 0x18 * i;
+            bytes[at..at + 8].copy_from_slice(&level.logical_offset.to_le_bytes());
+            bytes[at + 8..at + 16].copy_from_slice(&level.size.to_le_bytes());
+            bytes[at + 16..at + 20].copy_from_slice(&level.block_log.to_le_bytes());
+        }
+        bytes[0x54..0x58].copy_from_slice(&(IVFC_HEADER_LEN as u32).to_le_bytes());
+        bytes
+    }
+}
+
 /// Physical positions of the IVFC parts inside the RomFS region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IvfcLayout {
@@ -131,6 +173,24 @@ impl IvfcLayout {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ivfc_header_matches_the_test_builder() {
+        for n in [0usize, 1, 0x1000, 0x1001, 0x12345] {
+            let image = crate::test_support::romfs::build_ivfc(&vec![0u8; n]);
+            let bytes = IvfcHeader::for_level3(n as u64).to_bytes();
+            assert_eq!(bytes.len(), 0x60);
+            assert_eq!(
+                &bytes[..IVFC_HEADER_LEN],
+                &image[..IVFC_HEADER_LEN],
+                "size {n:#x}"
+            );
+            assert_eq!(
+                IvfcHeader::parse(&bytes).unwrap(),
+                IvfcHeader::for_level3(n as u64)
+            );
+        }
+    }
+
     use super::*;
     use crate::formats::FormatError;
     use crate::test_support::romfs::build_ivfc;

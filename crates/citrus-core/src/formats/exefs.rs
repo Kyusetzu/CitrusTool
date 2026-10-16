@@ -99,6 +99,52 @@ impl ExeFsHeader {
         Ok(ExeFsHeader { entries })
     }
 
+    /// Lays out `files` (ASCII name of at most 8 bytes, size) one after another from offset 0,
+    /// each 0x200-aligned, in the given order. Hashes are zero until [`ExeFsHeader::to_bytes`].
+    pub fn layout(files: &[(String, u32)]) -> Result<ExeFsHeader, FormatError> {
+        if files.is_empty() || files.len() > MAX_ENTRIES {
+            return Err(FormatError::BadValue {
+                what: "ExeFS file count",
+            });
+        }
+        let mut entries = Vec::new();
+        let mut offset = 0u64;
+        for (name, size) in files {
+            if name.is_empty() || name.len() > NAME_LEN || !name.is_ascii() || *size == 0 {
+                return Err(FormatError::BadValue {
+                    what: "ExeFS file name or size",
+                });
+            }
+            let mut raw_name = [0u8; NAME_LEN];
+            raw_name[..name.len()].copy_from_slice(name.as_bytes());
+            entries.push(ExeFsEntry {
+                name: ascii_field(&raw_name),
+                offset: u32::try_from(offset).map_err(|_| FormatError::OutOfBounds {
+                    what: "ExeFS file offsets",
+                })?,
+                size: *size,
+                hash: [0; 32],
+                raw_name,
+            });
+            offset = (offset + u64::from(*size)).next_multiple_of(FILE_ALIGN);
+        }
+        Ok(ExeFsHeader { entries })
+    }
+
+    /// The 0x200-byte header with `hashes[i]` as the hash of entry `i`.
+    pub fn to_bytes(&self, hashes: &[[u8; 32]]) -> [u8; EXEFS_HEADER_LEN as usize] {
+        let mut bytes = [0u8; EXEFS_HEADER_LEN as usize];
+        for (slot, entry) in self.entries.iter().enumerate() {
+            let at = slot * ENTRY_LEN;
+            bytes[at..at + NAME_LEN].copy_from_slice(&entry.raw_name);
+            bytes[at + 8..at + 12].copy_from_slice(&entry.offset.to_le_bytes());
+            bytes[at + 12..at + 16].copy_from_slice(&entry.size.to_le_bytes());
+            let hash_at = 0x1E0 - 0x20 * slot;
+            bytes[hash_at..hash_at + 32].copy_from_slice(hashes.get(slot).unwrap_or(&entry.hash));
+        }
+        bytes
+    }
+
     /// The entry whose raw name is exactly `name`.
     pub fn find(&self, name: &str) -> Option<&ExeFsEntry> {
         self.entries
@@ -153,6 +199,32 @@ mod tests {
             header.find("icon").unwrap().uses_original_key()
                 && !header.find(".code").unwrap().uses_original_key()
         );
+    }
+
+    #[test]
+    fn exefs_layout_aligns_and_round_trips() {
+        let files = [
+            (".code".to_string(), 0x201),
+            ("icon".to_string(), 0x36C0),
+            ("banner".to_string(), 0x10),
+        ];
+        let header = ExeFsHeader::layout(&files).unwrap();
+        let offsets: Vec<u32> = header.entries.iter().map(|e| e.offset).collect();
+        assert_eq!(offsets, [0, 0x400, 0x3C00]);
+        let hashes = [[1u8; 32], [2u8; 32], [3u8; 32]];
+        let parsed = ExeFsHeader::parse(&header.to_bytes(&hashes)).unwrap();
+        let names: Vec<&[u8]> = parsed.entries.iter().map(|e| e.name_bytes()).collect();
+        assert_eq!(names, [b".code".as_slice(), b"icon", b"banner"]);
+        assert_eq!(parsed.entries[2].hash, [3u8; 32]);
+        assert_eq!(parsed.entries[1].size, 0x36C0);
+    }
+
+    #[test]
+    fn exefs_layout_refuses_nine_files_and_empty_files() {
+        let nine: Vec<(String, u32)> = (0..9).map(|i| (format!("f{i}"), 1)).collect();
+        assert!(ExeFsHeader::layout(&nine).is_err());
+        assert!(ExeFsHeader::layout(&[("icon".to_string(), 0)]).is_err());
+        assert!(ExeFsHeader::layout(&[("toolongname".to_string(), 1)]).is_err());
     }
 
     #[test]

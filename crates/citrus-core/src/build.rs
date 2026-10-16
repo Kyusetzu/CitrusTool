@@ -175,33 +175,19 @@ fn romfs_level3(
     Ok(level3)
 }
 
-/// SHA-256 of every zero-padded block of `level`.
+/// [`crate::reader::ivfc::level_hashes`] with a cancellation reported as `Cancelled`.
 fn level_hashes<S: ReadAt + ?Sized>(
     level: &S,
     info: IvfcLevel,
     cancel: &Cancel,
 ) -> Result<Vec<u8>, BuildError> {
-    let block = info.block_size() as usize;
-    let per_chunk = (CHUNK_LEN / block).max(1);
-    let mut buf = vec![0u8; per_chunk * block];
-    let mut hashes = Vec::with_capacity(info.blocks() as usize * 32);
-    let mut at = 0u64;
-    while at < info.size {
+    crate::reader::ivfc::level_hashes(level, info, cancel).map_err(|err| {
         if cancel.is_cancelled() {
-            return Err(BuildError::Cancelled);
+            BuildError::Cancelled
+        } else {
+            BuildError::Read(err)
         }
-        let n = (info.size - at).min(buf.len() as u64) as usize;
-        let padded = n.next_multiple_of(block);
-        buf[n..padded].fill(0);
-        level
-            .read_exact_at(at, &mut buf[..n])
-            .map_err(|source| read_error("RomFS", source))?;
-        for chunk in buf[..padded].chunks_exact(block) {
-            hashes.extend_from_slice(&Sha256::digest(chunk));
-        }
-        at += n as u64;
-    }
-    Ok(hashes)
+    })
 }
 
 /// The RomFS region: IVFC header and master hash from the blob, level 3 from the project,

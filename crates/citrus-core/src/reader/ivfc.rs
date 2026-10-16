@@ -29,6 +29,41 @@ impl<'a, S: ReadAt + ?Sized> VerifiedIvfc<'a, S> {
     }
 }
 
+/// SHA-256 of every zero-padded block of `level`: the level above it in the IVFC tree.
+pub fn level_hashes<S: ReadAt + ?Sized>(
+    level: &S,
+    info: IvfcLevel,
+    cancel: &Cancel,
+) -> Result<Vec<u8>, ReadError> {
+    let block = info.block_size() as usize;
+    let per_chunk = (CHUNK_LEN / block).max(1);
+    let mut buf = vec![0u8; per_chunk * block];
+    let mut hashes = Vec::with_capacity(info.blocks() as usize * 32);
+    let mut at = 0u64;
+    while at < info.size {
+        if cancel.is_cancelled() {
+            return Err(ReadError::Io {
+                what: "RomFS",
+                source: io::Error::new(io::ErrorKind::Interrupted, "cancelled"),
+            });
+        }
+        let n = (info.size - at).min(buf.len() as u64) as usize;
+        let padded = n.next_multiple_of(block);
+        buf[n..padded].fill(0);
+        level
+            .read_exact_at(at, &mut buf[..n])
+            .map_err(|source| ReadError::Io {
+                what: "RomFS",
+                source,
+            })?;
+        for chunk in buf[..padded].chunks_exact(block) {
+            hashes.extend_from_slice(&Sha256::digest(chunk));
+        }
+        at += n as u64;
+    }
+    Ok(hashes)
+}
+
 /// Checks the master hash, both hash levels and every block of the data level of the IVFC region
 /// in `romfs`.
 pub fn verify_ivfc<'a, S: ReadAt + ?Sized>(
