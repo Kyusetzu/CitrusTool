@@ -3,6 +3,8 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use zeroize::Zeroizing;
+
 use super::{AesKey, GENERATOR_CONSTANT, KeyName, KeySet};
 
 /// A problem found while reading a key file.
@@ -197,24 +199,40 @@ pub enum KeyFileFormat {
 /// Renders `keys` as key file text, followed by the built-in `generatorConstant`.
 ///
 /// Every line ends in `\n` and the keys come in [`KeyName`] order. This text
-/// holds the key bytes, so it must only go to the key file itself.
-pub fn write_key_file(keys: &KeySet, format: KeyFileFormat) -> String {
-    let mut out = String::new();
-    if format == KeyFileFormat::Azahar {
-        out.push_str("# CitrusTool key file. Keep it private.\n:AES\n");
-    }
-    for (name, key) in keys.iter() {
+/// holds the key bytes, so it must only go to the key file itself; it is wiped
+/// when dropped.
+pub fn write_key_file(keys: &KeySet, format: KeyFileFormat) -> Zeroizing<String> {
+    let header = match format {
+        KeyFileFormat::Azahar => "# CitrusTool key file. Keep it private.\n:AES\n",
+        KeyFileFormat::Legacy => "",
+    };
+    let entries = || {
+        keys.iter()
+            .chain([(KeyName::GeneratorConstant, &GENERATOR_CONSTANT)])
+    };
+    // Sized up front: growing the buffer would leave copies of the keys behind
+    // that nothing wipes.
+    let len = header.len() + entries().map(|(name, _)| entry_len(name)).sum::<usize>();
+    let mut out = Zeroizing::new(String::with_capacity(len));
+    out.push_str(header);
+    for (name, key) in entries() {
         push_entry(&mut out, name, key);
     }
-    push_entry(&mut out, KeyName::GeneratorConstant, &GENERATOR_CONSTANT);
+    debug_assert_eq!(out.len(), len, "entry_len disagrees with push_entry");
     out
+}
+
+/// The length of the line [`push_entry`] writes for `name`: the name, `=`, 32
+/// hex digits and `\n`.
+fn entry_len(name: KeyName) -> usize {
+    name.to_string().len() + 34
 }
 
 /// Appends one `name=HEX` line.
 fn push_entry(out: &mut String, name: KeyName, key: &AesKey) {
     out.push_str(&name.to_string());
     out.push('=');
-    out.push_str(&key.to_hex_upper());
+    out.push_str(&Zeroizing::new(key.to_hex_upper()));
     out.push('\n');
 }
 
@@ -547,7 +565,7 @@ mod tests {
         );
         // Not `assert_eq!`: a failure would print the generator constant.
         assert!(
-            write_key_file(&sample(), KeyFileFormat::Azahar) == expected,
+            *write_key_file(&sample(), KeyFileFormat::Azahar) == expected,
             "key file text differs from the expected Azahar layout"
         );
     }
@@ -562,9 +580,28 @@ mod tests {
         );
         // Not `assert_eq!`: a failure would print the generator constant.
         assert!(
-            write_key_file(&sample(), KeyFileFormat::Legacy) == expected,
+            *write_key_file(&sample(), KeyFileFormat::Legacy) == expected,
             "key file text differs from the expected legacy layout"
         );
+    }
+
+    #[test]
+    fn key_file_text_is_wiped_on_drop() {
+        let text: Zeroizing<String> = write_key_file(&sample(), KeyFileFormat::Azahar);
+        assert!(text.starts_with("# CitrusTool key file."));
+    }
+
+    #[test]
+    fn key_file_text_is_built_in_one_allocation() {
+        // Growing the buffer would leave copies of the keys behind that nothing wipes.
+        for format in [KeyFileFormat::Azahar, KeyFileFormat::Legacy] {
+            let text = write_key_file(&sample(), format);
+            assert_eq!(
+                text.capacity(),
+                text.len(),
+                "{format:?} text was reallocated"
+            );
+        }
     }
 
     #[test]
@@ -650,7 +687,11 @@ mod tests {
     fn load_key_file_parses_a_valid_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("keys.txt");
-        std::fs::write(&path, write_key_file(&sample(), KeyFileFormat::Azahar)).unwrap();
+        std::fs::write(
+            &path,
+            write_key_file(&sample(), KeyFileFormat::Azahar).as_bytes(),
+        )
+        .unwrap();
         assert_eq!(load_key_file(&path).unwrap().keys, sample());
     }
 }

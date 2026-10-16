@@ -126,15 +126,18 @@ pub fn rsa_pkcs1_sha256_sign(
     if modulus.iter().all(|&byte| byte == 0) {
         return Err(CryptoError::InvalidRsaModulus);
     }
-    let digest = Sha256::digest(message);
+    let digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(message)));
     let mut encoded = Zeroizing::new([0xFFu8; RSA_LEN]);
     encoded[0] = 0x00;
     encoded[1] = 0x01;
     let digest_info_start = RSA_LEN - SHA256_DIGEST_INFO.len() - digest.len();
     encoded[digest_info_start - 1] = 0x00;
     encoded[digest_info_start..RSA_LEN - digest.len()].copy_from_slice(&SHA256_DIGEST_INFO);
-    encoded[RSA_LEN - digest.len()..].copy_from_slice(&digest);
+    encoded[RSA_LEN - digest.len()..].copy_from_slice(&digest[..]);
 
+    // num-bigint 0.4 has no zeroize feature, so the BigUint values below (the encoded message,
+    // the exponent, the signature and modpow's intermediates) are freed without being wiped.
+    // Only the byte buffers around them are. Fixing that needs a different big-integer crate.
     let signature = BigUint::from_bytes_be(&encoded[..]).modpow(
         &BigUint::from_bytes_be(exponent),
         &BigUint::from_bytes_be(modulus),
@@ -219,6 +222,13 @@ mod tests {
             &h19("3031300d060960864801650304020105000420")
         );
         assert_eq!(&sig[224..], Sha256::digest(b"citrus").as_slice());
+    }
+
+    #[test]
+    fn aes_and_ctr_state_is_wiped_on_drop() {
+        fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        wiped_on_drop::<Aes128>();
+        wiped_on_drop::<ctr::Ctr128BE<Aes128>>();
     }
 
     #[test]
