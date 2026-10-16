@@ -99,8 +99,13 @@ pub enum DeriveError {
         "{name} (SHA-256 {sha256}) is not the expected retail New 3DS file; dump it again with tools/gm9/CitrusToolDump.lua"
     )]
     UnexpectedDumpFile { name: &'static str, sha256: String },
-    #[error(transparent)]
-    Format(#[from] FormatError),
+    /// A dump file is damaged or not what its name says; `file` is its name in the dump folder.
+    #[error("{file}: {source}")]
+    InFile {
+        file: String,
+        #[source]
+        source: FormatError,
+    },
     #[error(transparent)]
     Boot9(#[from] Boot9Error),
     #[error("cannot derive slot0x25KeyX with the RSA key from boot9.bin: {0}")]
@@ -142,6 +147,9 @@ pub struct ConsoleDump {
     sector0x96: Zeroizing<Vec<u8>>,
     native_app: Zeroizing<Vec<u8>>,
     safe_app: Zeroizing<Vec<u8>>,
+    /// File names of the two FIRM titles, for error messages.
+    native_name: String,
+    safe_name: String,
     inputs: Vec<PathBuf>,
 }
 
@@ -166,6 +174,8 @@ impl ConsoleDump {
             sector0x96: read_exact_size(&sector_path, SECTOR_FILE, SECTOR_LEN)?,
             native_app: read_file(&native_path)?,
             safe_app: read_file(&safe_path)?,
+            native_name: native_name.to_string(),
+            safe_name: safe_name.to_string(),
             inputs: vec![boot9_path, sector_path, native_path, safe_path],
         })
     }
@@ -267,8 +277,11 @@ pub(crate) fn derive_with(
     let key_x_2c = boot9_key(0x2C);
     let key_x_3d = boot9_key(0x3D);
     let (modulus, exponent) = boot9_rsa_slot0(&dump.boot9)?;
-    let key1 = AesKey::from_bytes(read16(&dump.sector0x96, 0, "secret sector")?);
-    let key2 = AesKey::from_bytes(read16(&dump.sector0x96, KEY_LEN, "secret sector")?);
+    let in_sector = in_file(SECTOR_FILE);
+    let key1 =
+        AesKey::from_bytes(read16(&dump.sector0x96, 0, "secret sector").map_err(&in_sector)?);
+    let key2 =
+        AesKey::from_bytes(read16(&dump.sector0x96, KEY_LEN, "secret sector").map_err(&in_sector)?);
 
     let mut keys = KeySet::new();
     let mut insert = |name: KeyName, key: AesKey| {
@@ -278,44 +291,46 @@ pub(crate) fn derive_with(
     insert(slot(0x3D, KeyKind::X), key_x_3d);
 
     // SAFE_MODE_FIRM: common KeyYs and KeyY 0x31.
-    let safe_firm = firm_image(&dump.safe_app, &key_x_2c)?;
-    let safe_section = arm9_section(
-        &safe_firm,
+    let in_safe = in_file(&dump.safe_name);
+    let safe_firm = firm_image(&dump.safe_app, &key_x_2c).map_err(&in_safe)?;
+    let safe_section = arm9_section(&safe_firm).map_err(&in_safe)?;
+    check_firmware_pin(
+        safe_section,
         "SAFE_MODE_FIRM",
         pins.map(|p| &p.safe_mode_firm),
     )?;
-    let safe_header = Arm9SectionHeader::parse(safe_section)?;
+    let safe_header = Arm9SectionHeader::parse(safe_section).map_err(&in_safe)?;
     let key_x_15 = AesKey::from_bytes(aes_ecb_decrypt_block(&key1, &safe_header.enc_key_x_15));
-    let safe_binary = decrypt_arm9_binary(safe_section, &key_x_15)?;
+    let safe_binary = decrypt_arm9_binary(safe_section, &key_x_15).map_err(&in_safe)?;
     for index in 0..6u8 {
         let offset =
             layout.safe_common_key_y + usize::from(index) * layout.safe_common_key_y_stride;
-        insert(
-            KeyName::CommonY { index },
-            AesKey::from_bytes(read16(&safe_binary, offset, "SAFE_MODE_FIRM common KeyY")?),
-        );
+        let key_y = read16(&safe_binary, offset, "SAFE_MODE_FIRM common KeyY").map_err(&in_safe)?;
+        insert(KeyName::CommonY { index }, AesKey::from_bytes(key_y));
     }
-    insert(
-        slot(0x31, KeyKind::Y),
-        AesKey::from_bytes(read16(
-            &safe_binary,
-            layout.safe_key_y_31,
-            "SAFE_MODE_FIRM KeyY 0x31",
-        )?),
-    );
+    let key_y_31 = read16(
+        &safe_binary,
+        layout.safe_key_y_31,
+        "SAFE_MODE_FIRM KeyY 0x31",
+    )
+    .map_err(&in_safe)?;
+    insert(slot(0x31, KeyKind::Y), AesKey::from_bytes(key_y_31));
 
     // NATIVE_FIRM: KeyX 0x25 from Process9, KeyX 0x18 and 0x1B from the arm9loader.
-    let native_firm = firm_image(&dump.native_app, &key_x_2c)?;
-    let native_section = arm9_section(&native_firm, "NATIVE_FIRM", pins.map(|p| &p.native_firm))?;
-    let native_header = Arm9SectionHeader::parse(native_section)?;
+    let in_native = in_file(&dump.native_name);
+    let native_firm = firm_image(&dump.native_app, &key_x_2c).map_err(&in_native)?;
+    let native_section = arm9_section(&native_firm).map_err(&in_native)?;
+    check_firmware_pin(native_section, "NATIVE_FIRM", pins.map(|p| &p.native_firm))?;
+    let native_header = Arm9SectionHeader::parse(native_section).map_err(&in_native)?;
     let key_x_16 = AesKey::from_bytes(aes_ecb_decrypt_block(&key2, &native_header.enc_key_x_16));
-    let native_binary = decrypt_arm9_binary(native_section, &key_x_16)?;
+    let native_binary = decrypt_arm9_binary(native_section, &key_x_16).map_err(&in_native)?;
     let secret = sub_slice(
         &native_binary,
         layout.native_key_x_25_secret,
         KEY_X_25_SECRET_LEN,
         "NATIVE_FIRM KeyX 0x25 secret",
-    )?;
+    )
+    .map_err(&in_native)?;
     let signature = rsa_pkcs1_sha256_sign(secret, modulus.as_bytes(), exponent.as_bytes())
         .map_err(DeriveError::Rsa)?;
     let hash = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(signature.as_bytes())));
@@ -327,7 +342,8 @@ pub(crate) fn derive_with(
         native_section,
         layout.native_key_data_18,
         "NATIVE_FIRM KeyX 0x18 data",
-    )?;
+    )
+    .map_err(&in_native)?;
     insert(
         slot(0x18, KeyKind::X),
         AesKey::from_bytes(aes_ecb_decrypt_block(&key1, &block_18)),
@@ -336,7 +352,8 @@ pub(crate) fn derive_with(
         native_section,
         layout.native_key_data_19,
         "NATIVE_FIRM KeyX 0x19 data",
-    )?;
+    )
+    .map_err(&in_native)?;
     block_1b[15] = block_1b[15].wrapping_add(0x1B - 0x19);
     insert(
         slot(0x1B, KeyKind::X),
@@ -346,19 +363,33 @@ pub(crate) fn derive_with(
     Ok(keys)
 }
 
+/// Turns a format error into one that names the dump file it was found in.
+///
+/// `DeriveError` has no `From<FormatError>`, so every format error has to pass through here.
+fn in_file(file: &str) -> impl Fn(FormatError) -> DeriveError {
+    move |source| DeriveError::InFile {
+        file: file.to_string(),
+        source,
+    }
+}
+
 /// Decrypts the NCCH's ExeFS and returns its `.firm` file.
-fn firm_image(app: &[u8], key_x_2c: &AesKey) -> Result<Zeroizing<Vec<u8>>, DeriveError> {
+fn firm_image(app: &[u8], key_x_2c: &AesKey) -> Result<Zeroizing<Vec<u8>>, FormatError> {
     let exefs = decrypt_exefs(app, key_x_2c)?;
     Ok(Zeroizing::new(exefs_file(&exefs, ".firm")?.to_vec()))
 }
 
-/// Returns the ARM9 section of `firm`, checked against `pin` when one is given.
-fn arm9_section<'a>(
-    firm: &'a [u8],
+/// Returns the ARM9 section of `firm`.
+fn arm9_section(firm: &[u8]) -> Result<&[u8], FormatError> {
+    FirmHeader::parse(firm)?.arm9_section(firm)
+}
+
+/// Fails with `UnsupportedFirmware` unless SHA-256(`section`) equals `pin`; `None` skips the check.
+fn check_firmware_pin(
+    section: &[u8],
     title: &'static str,
     pin: Option<&[u8; 32]>,
-) -> Result<&'a [u8], DeriveError> {
-    let section = FirmHeader::parse(firm)?.arm9_section(firm)?;
+) -> Result<(), DeriveError> {
     if let Some(pin) = pin {
         let hash: [u8; 32] = Sha256::digest(section).into();
         if &hash != pin {
@@ -368,7 +399,7 @@ fn arm9_section<'a>(
             });
         }
     }
-    Ok(section)
+    Ok(())
 }
 
 /// Fails with `UnexpectedDumpFile` unless SHA-256(`data`) equals `pin`.
@@ -388,7 +419,7 @@ fn lower_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn read16(data: &[u8], offset: usize, what: &'static str) -> Result<[u8; 16], DeriveError> {
+fn read16(data: &[u8], offset: usize, what: &'static str) -> Result<[u8; 16], FormatError> {
     Ok(sub_slice(data, offset, KEY_LEN, what)?
         .try_into()
         .expect("16 bytes"))
@@ -639,6 +670,64 @@ mod tests {
             ),
             "expected UnexpectedDumpFile for boot9.bin"
         );
+    }
+
+    #[test]
+    fn truncated_firm_app_errors_name_the_file() {
+        for app in [SAFE_APP, NATIVE_APP] {
+            let dir = tempfile::tempdir().unwrap();
+            let (layout, _, _) = synthetic_dump(dir.path());
+            fs::OpenOptions::new()
+                .write(true)
+                .open(dir.path().join(app))
+                .unwrap()
+                .set_len(0x300)
+                .unwrap();
+            let dump = ConsoleDump::load(dir.path()).unwrap();
+            let err = derive_with(&dump, &layout, None).map(|_| ()).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains(app) && message.contains("points outside the file"),
+                "unexpected error: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_offsets_outside_the_arm9_binaries_name_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, _, _) = synthetic_dump(dir.path());
+        let dump = ConsoleDump::load(dir.path()).unwrap();
+        let cases = [
+            (
+                Layout {
+                    safe_key_y_31: 0x1000,
+                    ..layout.clone()
+                },
+                SAFE_APP,
+                "SAFE_MODE_FIRM KeyY 0x31 points outside the file",
+            ),
+            (
+                Layout {
+                    native_key_x_25_secret: 0x1000,
+                    ..layout.clone()
+                },
+                NATIVE_APP,
+                "NATIVE_FIRM KeyX 0x25 secret points outside the file",
+            ),
+            (
+                Layout {
+                    native_key_data_19: 0x10000,
+                    ..layout.clone()
+                },
+                NATIVE_APP,
+                "NATIVE_FIRM KeyX 0x19 data points outside the file",
+            ),
+        ];
+        for (layout, app, what) in cases {
+            let err = derive_with(&dump, &layout, None).map(|_| ()).unwrap_err();
+            assert_eq!(err.to_string(), format!("{app}: {what}"));
+        }
     }
 
     #[test]
