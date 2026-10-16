@@ -1,10 +1,14 @@
 mod aes_key;
+mod keyset;
+mod name;
 mod scrambler;
 
 #[cfg(test)]
 pub(crate) mod test_util;
 
 pub use aes_key::AesKey;
+pub use keyset::KeySet;
+pub use name::{COMMON_KEY_COUNT, KeyKind, KeyName, SLOT_COUNT, TITLE_KEYS};
 pub use scrambler::{GENERATOR_CONSTANT, scramble};
 
 /// Errors raised while parsing, selecting or storing keys.
