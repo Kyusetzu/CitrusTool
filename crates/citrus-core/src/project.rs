@@ -229,6 +229,8 @@ pub struct LoadedProject {
     pub changes: Vec<ContentChanges>,
     /// The file names in `patches/`, in byte order.
     pub patches: Vec<String>,
+    /// Every file the build may read, as it was when `load` looked at it.
+    fingerprints: Seen,
 }
 
 /// Lowercase hex of a SHA-256.
@@ -251,7 +253,42 @@ fn inside(root: &Path, rel: &str) -> Result<PathBuf, BuildError> {
 }
 
 /// The SHA-256 of the project file `rel`, or `Modified` when it is missing.
-fn file_hash(root: &Path, rel: &str, cancel: &Cancel) -> Result<String, BuildError> {
+/// What identifies a file's content without reading it: if any of these changed, the file may
+/// have changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fingerprint {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl Fingerprint {
+    fn of(meta: &fs::Metadata) -> Fingerprint {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Fingerprint {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            inode: (meta.dev(), meta.ino()),
+            #[cfg(unix)]
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+/// Every project file `load` looked at, with its fingerprint from before it was read.
+type Seen = Vec<(String, Fingerprint)>;
+
+fn file_hash(
+    seen: &mut Seen,
+    root: &Path,
+    rel: &str,
+    cancel: &Cancel,
+) -> Result<String, BuildError> {
     let path = inside(root, rel)?;
     match fs::symlink_metadata(&path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(modified(rel)),
@@ -266,7 +303,7 @@ fn file_hash(root: &Path, rel: &str, cancel: &Cancel) -> Result<String, BuildErr
                 path: rel.to_string(),
             });
         }
-        Ok(_) => {}
+        Ok(meta) => seen.push((rel.to_string(), Fingerprint::of(&meta))),
     }
     let source = FileSource::open(&path).map_err(|source| BuildError::Unreadable {
         path: rel.to_string(),
@@ -285,8 +322,13 @@ fn file_hash(root: &Path, rel: &str, cancel: &Cancel) -> Result<String, BuildErr
     Ok(hex(&hash))
 }
 
-fn check_blob(root: &Path, blob: &Blob, cancel: &Cancel) -> Result<(), BuildError> {
-    if file_hash(root, &blob.file, cancel)? != blob.sha256 {
+fn check_blob(
+    seen: &mut Seen,
+    root: &Path,
+    blob: &Blob,
+    cancel: &Cancel,
+) -> Result<(), BuildError> {
+    if file_hash(seen, root, &blob.file, cancel)? != blob.sha256 {
         return Err(modified(&blob.file));
     }
     Ok(())
@@ -380,6 +422,7 @@ impl LoadedProject {
             }
             .into());
         }
+        let mut seen = Seen::new();
         let cia = &manifest.cia;
         for blob in [
             Some(&cia.header),
@@ -391,7 +434,7 @@ impl LoadedProject {
         .into_iter()
         .flatten()
         {
-            check_blob(root, blob, cancel)?;
+            check_blob(&mut seen, root, blob, cancel)?;
         }
         let mut romfs = Vec::new();
         let mut all_changes = Vec::new();
@@ -405,7 +448,7 @@ impl LoadedProject {
             }
             let ncch = &content.ncch;
             let mut changes = ContentChanges::default();
-            check_blob(root, &ncch.header, cancel)?;
+            check_blob(&mut seen, root, &ncch.header, cancel)?;
             if let Some(blob) = &ncch.exheader {
                 let size = fs::symlink_metadata(inside(root, &blob.file)?)
                     .map(|meta| meta.len())
@@ -423,11 +466,11 @@ impl LoadedProject {
                 (&ncch.plain, &mut changes.plain),
             ] {
                 if let Some(blob) = blob {
-                    *flag = file_hash(root, &blob.file, cancel)? != blob.sha256;
+                    *flag = file_hash(&mut seen, root, &blob.file, cancel)? != blob.sha256;
                 }
             }
             if let Some(exefs) = &ncch.exefs {
-                check_blob(root, &exefs.header, cancel)?;
+                check_blob(&mut seen, root, &exefs.header, cancel)?;
                 let mut expected = BTreeSet::new();
                 let (files, _) = listing(&root.join(&content.folder).join("exefs"))?;
                 for file in &exefs.files {
@@ -439,11 +482,11 @@ impl LoadedProject {
                     if !files.contains(name) {
                         return Err(exefs_set_error(&content.folder));
                     }
-                    if file_hash(root, &file.file.file, cancel)? != file.file.sha256 {
+                    if file_hash(&mut seen, root, &file.file.file, cancel)? != file.file.sha256 {
                         changes.exefs.push(file.name.clone());
                     }
                     if let Some(original) = &file.compressed {
-                        check_blob(root, original, cancel)?;
+                        check_blob(&mut seen, root, original, cancel)?;
                     }
                     let prefix = format!("{}/exefs/", content.folder);
                     expected.insert(
@@ -462,7 +505,7 @@ impl LoadedProject {
                 None => None,
                 Some(part) => {
                     for blob in [&part.ivfc, &part.meta, &part.index] {
-                        check_blob(root, blob, cancel)?;
+                        check_blob(&mut seen, root, blob, cancel)?;
                     }
                     let text = fs::read_to_string(inside(root, &part.index.file)?)
                         .map_err(|err| BuildError::Manifest(err.to_string()))?;
@@ -487,11 +530,21 @@ impl LoadedProject {
                     };
                     for file in index.files.iter().filter(|f| files.contains(&f.path)) {
                         let rel = format!("{prefix}/{}", file.path);
-                        if file_hash(root, &rel, cancel)? != file.sha256 {
+                        if file_hash(&mut seen, root, &rel, cancel)? != file.sha256 {
                             tree.changed.push(file.path.clone());
                         }
                     }
                     tree.changed.sort();
+                    for path in &tree.added {
+                        let rel = format!("{prefix}/{path}");
+                        let meta = fs::symlink_metadata(inside(root, &rel)?).map_err(|source| {
+                            BuildError::Unreadable {
+                                path: rel.clone(),
+                                source,
+                            }
+                        })?;
+                        seen.push((rel, Fingerprint::of(&meta)));
+                    }
                     let unchanged = tree.changed.is_empty()
                         && tree.added.is_empty()
                         && tree.removed.is_empty()
@@ -510,12 +563,30 @@ impl LoadedProject {
                 "patches/ may hold only patch files, not the folder patches/{dir}"
             )));
         }
+        for name in &patches {
+            let rel = format!("patches/{name}");
+            let meta =
+                fs::symlink_metadata(root.join(&rel)).map_err(|source| BuildError::Unreadable {
+                    path: rel.clone(),
+                    source,
+                })?;
+            seen.push((rel, Fingerprint::of(&meta)));
+        }
         Ok(LoadedProject {
             root: root.to_path_buf(),
             manifest,
             romfs,
             changes: all_changes,
             patches: patches.into_iter().collect(),
+            fingerprints: seen,
+        })
+    }
+
+    /// The first project file that changed since [`LoadedProject::load`] looked at it, if any.
+    pub fn changed_since_load(&self) -> Option<String> {
+        self.fingerprints.iter().find_map(|(rel, before)| {
+            let now = fs::symlink_metadata(self.root.join(rel)).ok();
+            (now.as_ref().map(Fingerprint::of).as_ref() != Some(before)).then(|| rel.clone())
         })
     }
 

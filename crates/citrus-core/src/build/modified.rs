@@ -170,7 +170,18 @@ pub fn build_modified_ncch(
                 let index = project.romfs[index_position]
                     .as_ref()
                     .expect("loaded with the RomFS part");
-                romfs_region(project, content, index, original.romfs.size, cancel)?
+                // The RomFS was unchanged at load; a master-hash mismatch now means a file
+                // changed since.
+                romfs_region(project, content, index, original.romfs.size, cancel).map_err(
+                    |err| match err {
+                        BuildError::NotIdentical => BuildError::ChangedDuringBuild {
+                            path: project
+                                .changed_since_load()
+                                .unwrap_or_else(|| format!("{}/romfs", content.folder)),
+                        },
+                        err => err,
+                    },
+                )?
             }
             Some(tree) => {
                 let (region, hash_size) = changed_romfs(project, content, tree, unit, cancel)?;

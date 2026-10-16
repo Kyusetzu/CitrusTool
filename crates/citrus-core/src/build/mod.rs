@@ -852,8 +852,8 @@ fn build_modified_cia_with_hook(
                 if hash != b.hash {
                     stop = Some(Stop::Changed {
                         path: project
-                            .first_change_in(b.position)
-                            .unwrap_or_else(|| format!("a file of {}", b.part.folder)),
+                            .changed_since_load()
+                            .unwrap_or_else(|| format!("a file of content {:04x}", b.part.index)),
                     });
                     return Err(io::Error::other("a content changed between the passes"));
                 }
@@ -863,6 +863,12 @@ fn build_modified_cia_with_hook(
                 out.write_all(blob)?;
             }
             pad_to(&mut out, layout.end)?;
+            // Hashes inside the NCCHs were computed from earlier reads than the two passes, so
+            // every file must still be what `load` saw.
+            if let Some(path) = project.changed_since_load() {
+                stop = Some(Stop::Changed { path });
+                return Err(io::Error::other("a project file changed during the build"));
+            }
             bytes = out.written;
             Ok(())
         },
@@ -1177,6 +1183,76 @@ mod tests {
             matches!(result, Err(BuildError::ChangedDuringBuild { .. })),
             "{result:?}"
         );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn file_changed_after_load_fails_and_names_the_file() {
+        let (dir, _cia, root) = edited();
+        let project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        std::fs::write(root.join("0000/exefs/icon.bin"), vec![0x55; 0x36C0]).unwrap();
+        let target = dir.path().join("modified.cia");
+        let result = build_modified_cia(
+            &project,
+            CryptoMode::NoCrypto,
+            &KeySet::new(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        assert!(
+            matches!(result, Err(BuildError::ChangedDuringBuild { ref path }) if path == "0000/exefs/icon.bin"),
+            "{result:?}"
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn unchanged_romfs_edited_after_load_is_not_called_a_bug() {
+        let (dir, _cia, root) = edited();
+        let project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        let file = root
+            .join("0001/romfs")
+            .join(&project.romfs[1].as_ref().unwrap().files[0].path);
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&file, bytes).unwrap();
+        let target = dir.path().join("modified.cia");
+        let result = build_modified_cia(
+            &project,
+            CryptoMode::NoCrypto,
+            &KeySet::new(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        assert!(
+            matches!(result, Err(BuildError::ChangedDuringBuild { .. })),
+            "{result:?}"
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn cancel_during_the_write_pass_leaves_no_output() {
+        let (dir, _cia, root) = edited();
+        let project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        let target = dir.path().join("modified.cia");
+        let cancel = Cancel::default();
+        let trigger = cancel.clone();
+        let result = build_modified_cia_with_hook(
+            &project,
+            CryptoMode::NoCrypto,
+            &KeySet::new(),
+            &target,
+            &[],
+            false,
+            &cancel,
+            &mut || trigger.cancel(),
+        );
+        assert!(matches!(result, Err(BuildError::Cancelled)), "{result:?}");
         assert!(!target.exists());
     }
 
