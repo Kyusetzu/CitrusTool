@@ -622,7 +622,7 @@ pub fn build_cia(
 }
 
 /// Largest patch file read from `patches/`.
-pub(crate) const MAX_PATCH: u64 = 0x800_0000;
+pub const MAX_PATCH: u64 = 0x800_0000;
 
 /// Builds the changed `project` (or, with `NoCrypto`, an unencrypted copy of an unchanged one) at
 /// `target`: every content is rebuilt by [`modified::build_modified_ncch`], the TMD gets the new

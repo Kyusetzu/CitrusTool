@@ -1,4 +1,5 @@
 mod build_cmd;
+mod export_elf_cmd;
 mod extract_cmd;
 mod info_cmd;
 mod keys_cmd;
@@ -87,6 +88,21 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Export the game code as an ARM ELF for Ghidra
+    ExportElf {
+        /// A project folder, a CXI or a CIA
+        #[arg(value_name = "INPUT")]
+        input: PathBuf,
+        /// The ELF file to write
+        #[arg(short, long, value_name = "FILE")]
+        output: PathBuf,
+        /// Key file to read instead of the default one in the config directory
+        #[arg(long, value_name = "FILE")]
+        keys: Option<PathBuf>,
+        /// Replace FILE if it already exists
+        #[arg(long)]
+        force: bool,
+    },
     /// Check the structure, every hash and every signature of a CIA file
     Verify {
         /// The CIA file to check
@@ -168,6 +184,12 @@ fn main() -> ExitCode {
             },
         ),
         Command::Verify { file, keys } => verify_cmd::run_verify(&file, keys.as_deref()),
+        Command::ExportElf {
+            input,
+            output,
+            keys,
+            force,
+        } => export_elf_cmd::run_export_elf(&input, &output, keys.as_deref(), force),
         Command::Layeredfs {
             project,
             output,

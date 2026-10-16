@@ -1,6 +1,7 @@
 pub mod build;
 pub mod crypto;
 pub mod decrypt;
+pub mod elf_export;
 pub mod error;
 pub mod extract;
 pub mod formats;

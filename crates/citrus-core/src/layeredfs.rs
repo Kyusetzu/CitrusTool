@@ -58,8 +58,33 @@ pub struct LayeredFsSummary {
     pub title_dir: String,
 }
 
+/// The patches of `project` as (name, bytes), in byte order of their names.
+pub(crate) fn read_patches(project: &LoadedProject) -> Result<Vec<(String, Vec<u8>)>, BuildError> {
+    project
+        .patches
+        .iter()
+        .map(|name| {
+            let rel = format!("patches/{name}");
+            let source = FileSource::open(&project.root.join(&rel)).map_err(|source| {
+                BuildError::Unreadable {
+                    path: rel.clone(),
+                    source,
+                }
+            })?;
+            let bytes = crate::io::read_bounded(
+                &source,
+                0,
+                source.len(),
+                crate::build::MAX_PATCH,
+                "patch",
+            )?;
+            Ok((name.clone(), bytes))
+        })
+        .collect()
+}
+
 /// The content whose ExeFS holds `.code`, with its manifest position.
-fn code_content(project: &LoadedProject) -> Option<(usize, &ContentPart)> {
+pub(crate) fn code_content(project: &LoadedProject) -> Option<(usize, &ContentPart)> {
     project
         .manifest
         .content
@@ -263,17 +288,7 @@ pub fn export_layeredfs(
         None => {}
         Some(CodeExport::Patch { name, source }) => copy(&mut summary, source, name)?,
         Some(CodeExport::Bin) => {
-            let mut patches = Vec::new();
-            for name in &project.patches {
-                let bytes =
-                    std::fs::read(project.root.join("patches").join(name)).map_err(|source| {
-                        BuildError::Unreadable {
-                            path: format!("patches/{name}"),
-                            source,
-                        }
-                    })?;
-                patches.push((name.clone(), bytes));
-            }
+            let patches = read_patches(project)?;
             let code = code_bytes(project, content, &project.changes[code_index], &patches)?
                 .expect("the plan saw a code change");
             writer
