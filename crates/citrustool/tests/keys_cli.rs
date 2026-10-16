@@ -176,6 +176,14 @@ fn export_writes_both_formats() {
     assert!(azahar_text.contains("\n:AES\n") && azahar_text.contains("generatorConstant="));
     let legacy_text = std::fs::read_to_string(&legacy).unwrap();
     assert!(!legacy_text.contains(":AES") && legacy_text.contains("generatorConstant="));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for output in [&azahar, &legacy] {
+            let mode = std::fs::metadata(output).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", output.display());
+        }
+    }
 }
 
 #[test]
@@ -191,6 +199,58 @@ fn export_refuses_to_overwrite_its_own_key_file() {
         .code(1)
         .stderr(predicate::str::contains("is one of the input files"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), key_text());
+}
+
+#[test]
+fn export_refuses_key_file_without_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("keys.txt");
+    std::fs::write(&file, "# nothing here\nbad line\n").unwrap();
+    let output = dir.path().join("out/keys.txt");
+    citrustool(dir.path())
+        .args(["keys", "export", "--keys"])
+        .arg(&file)
+        .arg(&output)
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("Warnings:"))
+        .stdout(predicate::str::contains("  line 2: expected name=value"))
+        .stderr(predicate::str::contains(format!(
+            "no keys found in {}",
+            file.display()
+        )));
+    assert!(!output.exists());
+}
+
+#[test]
+fn export_reports_warnings_and_still_exports_valid_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("keys.txt");
+    std::fs::write(
+        &file,
+        format!("{}slot0x25KeyX=NOTAKEY123\nbad line\n", key_text()),
+    )
+    .unwrap();
+    let output = dir.path().join("out.txt");
+    citrustool(dir.path())
+        .args(["keys", "export", "--keys"])
+        .arg(&file)
+        .arg(&output)
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("Warnings:\n"))
+        .stdout(predicate::str::contains(
+            "  line 3: invalid value for slot0x25KeyX",
+        ))
+        .stdout(predicate::str::contains("  line 4: expected name=value"))
+        .stdout(predicate::str::contains("Wrote 2 keys to"))
+        .stdout(predicate::str::contains("NOTAKEY123").not())
+        .stdout(predicate::str::contains(hex(0)).not())
+        .stdout(predicate::str::contains(hex(0x10)).not())
+        .stderr(predicate::str::is_empty());
+    let written = std::fs::read_to_string(&output).unwrap();
+    assert!(written.contains(&format!("slot0x2CKeyX={}\n", hex(0))));
+    assert!(written.contains(&format!("common0={}\n", hex(0x10))));
 }
 
 #[test]

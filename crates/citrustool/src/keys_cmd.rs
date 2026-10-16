@@ -60,13 +60,11 @@ pub fn run_status(keys: Option<&Path>) -> Result<()> {
 ///
 /// `file` is only read. Its warnings are shown, but never any key value.
 pub fn run_import(file: &Path, force: bool) -> Result<()> {
-    let target = resolve_key_file(None)?;
+    // `keys import` has no `--keys` flag: it always writes the default key file.
+    let target = default_key_file().ok_or_else(|| no_config_dir(false))?;
     let parsed = load_key_file(file)?;
     let mut stdout = io::stdout();
-    stdout.write_all(render_warnings(&parsed.warnings).as_bytes())?;
-    if parsed.keys.is_empty() {
-        bail!("no keys found in {}", file.display());
-    }
+    show_warnings_and_require_keys(&mut stdout, file, &parsed)?;
     let text = write_key_file(&parsed.keys, KeyFileFormat::Azahar);
     write_file_atomic(
         &target,
@@ -89,7 +87,8 @@ pub fn run_import(file: &Path, force: bool) -> Result<()> {
 /// `citrustool keys export`: writes the keys of `keys` (default: the key file in
 /// the config directory) to `output` in the chosen format.
 ///
-/// The key file is only read, and `output` is never allowed to be that file.
+/// The key file is only read, and `output` is never allowed to be that file. Its
+/// warnings are shown, but never any key value.
 pub fn run_export(
     output: &Path,
     format: ExportFormat,
@@ -98,6 +97,8 @@ pub fn run_export(
 ) -> Result<()> {
     let key_file = resolve_key_file(keys)?;
     let parsed = load_own_key_file(&key_file)?;
+    let mut stdout = io::stdout();
+    show_warnings_and_require_keys(&mut stdout, &key_file, &parsed)?;
     let text = write_key_file(&parsed.keys, format.into());
     write_file_atomic(
         output,
@@ -109,7 +110,7 @@ pub fn run_export(
         |w| w.write_all(text.as_bytes()),
     )?;
     writeln!(
-        io::stdout(),
+        stdout,
         "Wrote {} keys to {} ({format} format)",
         parsed.keys.len(),
         output.display()
@@ -119,13 +120,35 @@ pub fn run_export(
 
 /// The key file to use: `keys` if given, otherwise the default one.
 fn resolve_key_file(keys: Option<&Path>) -> Result<PathBuf> {
-    keys.map(Path::to_path_buf)
-        .or_else(default_key_file)
-        .ok_or_else(|| {
-            anyhow!(
-                "cannot determine the config directory; use --keys or set CITRUSTOOL_CONFIG_DIR"
-            )
-        })
+    match keys {
+        Some(path) => Ok(path.to_path_buf()),
+        None => default_key_file().ok_or_else(|| no_config_dir(true)),
+    }
+}
+
+/// The error for a platform without a config directory. `offer_keys_flag` says
+/// whether the command has a `--keys` flag to point at.
+fn no_config_dir(offer_keys_flag: bool) -> anyhow::Error {
+    let advice = if offer_keys_flag {
+        "use --keys or set CITRUSTOOL_CONFIG_DIR"
+    } else {
+        "set CITRUSTOOL_CONFIG_DIR"
+    };
+    anyhow!("cannot determine the config directory; {advice}")
+}
+
+/// Shows the warnings from reading the key file `source` and fails if it holds
+/// no usable key, so that nothing is written from it.
+fn show_warnings_and_require_keys(
+    out: &mut impl Write,
+    source: &Path,
+    parsed: &ParsedKeyFile,
+) -> Result<()> {
+    out.write_all(render_warnings(&parsed.warnings).as_bytes())?;
+    if parsed.keys.is_empty() {
+        bail!("no keys found in {}", source.display());
+    }
+    Ok(())
 }
 
 /// Loads CitrusTool's own key file, pointing at `keys import` when it is missing.
@@ -253,6 +276,19 @@ Warnings:
         assert_eq!(
             KeyFileFormat::from(ExportFormat::Legacy),
             KeyFileFormat::Legacy
+        );
+    }
+
+    #[test]
+    fn missing_config_dir_error_only_offers_flags_the_command_has() {
+        assert_eq!(
+            no_config_dir(true).to_string(),
+            "cannot determine the config directory; use --keys or set CITRUSTOOL_CONFIG_DIR"
+        );
+        // `keys import` has no `--keys` flag.
+        assert_eq!(
+            no_config_dir(false).to_string(),
+            "cannot determine the config directory; set CITRUSTOOL_CONFIG_DIR"
         );
     }
 
