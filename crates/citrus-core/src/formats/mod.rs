@@ -8,6 +8,7 @@ pub mod exheader;
 pub mod firm;
 pub mod ivfc;
 pub mod ncch;
+pub mod patch;
 pub mod romfs;
 pub mod ticket;
 pub mod tmd;
