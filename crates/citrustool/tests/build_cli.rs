@@ -183,3 +183,45 @@ fn output_onto_the_project_manifest_is_refused() {
         .stderr(predicate::str::contains("inside the project"));
     assert_eq!(fs::read(&manifest).unwrap(), before);
 }
+
+#[test]
+fn unencrypted_build_extracts_without_a_key_file() {
+    let setup = setup();
+    let out = setup.dir.path().join("plain.cia");
+    build(&setup, &out).arg("--no-crypto").assert().success();
+    let empty = tempfile::tempdir().unwrap();
+    let again = setup.dir.path().join("again");
+    citrustool(empty.path())
+        .args([
+            "extract".as_ref(),
+            out.as_os_str(),
+            "-o".as_ref(),
+            again.as_os_str(),
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read(again.join("0000/romfs/a.txt")).unwrap(),
+        fs::read(setup.project.join("0000/romfs/a.txt")).unwrap()
+    );
+}
+
+#[test]
+fn encrypted_cia_without_a_key_file_names_the_missing_keys() {
+    let setup = setup();
+    let cia = setup.dir.path().join("sample.cia");
+    let empty = tempfile::tempdir().unwrap();
+    citrustool(empty.path())
+        .args([
+            "extract".as_ref(),
+            cia.as_os_str(),
+            "-o".as_ref(),
+            setup.dir.path().join("x").as_os_str(),
+        ])
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("no key file at")
+                .and(predicate::str::contains("missing keys")),
+        );
+}

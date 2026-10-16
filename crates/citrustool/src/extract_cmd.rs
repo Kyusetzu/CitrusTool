@@ -19,8 +19,19 @@ pub fn run_extract(file: &Path, output: &Path, keys: Option<&Path>, force: bool)
         FileSource::open(file).map_err(|err| anyhow!("cannot open {}: {err}", file.display()))?;
     let cia = CiaReader::open(source)?;
     let key_file = resolve_key_file(keys)?;
-    let parsed = load_own_key_file(&key_file)?;
-    io::stderr().write_all(render_warnings(&parsed.warnings).as_bytes())?;
+    // Without --keys a missing key file is fine: an unencrypted CIA needs none, and an encrypted
+    // one fails before anything is written, naming the keys it needs.
+    let key_set = if keys.is_none() && !key_file.exists() {
+        eprintln!(
+            "note: no key file at {}; only unencrypted CIAs can be extracted",
+            key_file.display()
+        );
+        citrus_core::keys::KeySet::new()
+    } else {
+        let parsed = load_own_key_file(&key_file)?;
+        io::stderr().write_all(render_warnings(&parsed.warnings).as_bytes())?;
+        parsed.keys
+    };
 
     let cancel = Cancel::default();
     crate::signals::install(&cancel)?;
@@ -31,7 +42,7 @@ pub fn run_extract(file: &Path, output: &Path, keys: Option<&Path>, force: bool)
         .unwrap_or_default();
     let summary = extract_cia(
         &cia,
-        &parsed.keys,
+        &key_set,
         &name,
         output,
         &[file, &key_file],
