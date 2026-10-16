@@ -1,4 +1,5 @@
 mod aes_key;
+mod boot9;
 mod keyfile;
 mod keyset;
 mod location;
@@ -9,6 +10,10 @@ mod scrambler;
 pub(crate) mod test_util;
 
 pub use aes_key::AesKey;
+pub use boot9::{
+    BOOT9_KEY_SECTION, BOOT9_RSA_EXPONENT, BOOT9_RSA_MODULUS, BOOT9_SIZE, Boot9Error, boot9_keys,
+    boot9_rsa_slot0,
+};
 pub use keyfile::{
     KeyFileError, KeyFileFormat, KeyFileWarning, MAX_KEY_FILE_SIZE, ParsedKeyFile, load_key_file,
     parse_key_file, write_key_file,
