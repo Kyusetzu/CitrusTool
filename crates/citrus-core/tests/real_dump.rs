@@ -1,8 +1,21 @@
 //! Opt-in verification of key derivation against the owner's real console dump.
 //!
-//! Set `CITRUSTOOL_DUMP_DIR`, `CITRUSTOOL_CTRTOOL_KEYBAG` and `CITRUSTOOL_CIA_DIR` to run these
-//! tests; without them they print a note and pass. They never print key values: every comparison
-//! uses a fixed failure message.
+//! Both tests are ignored by default, so a plain `cargo test` reports them as ignored. Run them
+//! with `-- --ignored` and these variables set; a test fails and names the variable when one is
+//! missing:
+//!
+//! - `CITRUSTOOL_DUMP_DIR`: the dump folder made by `tools/gm9/CitrusToolDump.lua`
+//! - `CITRUSTOOL_CTRTOOL_KEYBAG`: ctrtool's `src/KeyBag.cpp`
+//! - `CITRUSTOOL_CIA_DIR`: a folder with at least four test CIAs
+//!
+//! On the owner's machine:
+//!
+//! ```text
+//! CITRUSTOOL_DUMP_DIR="<dump-folder>" CITRUSTOOL_CTRTOOL_KEYBAG="<path>" CITRUSTOOL_CIA_DIR="<path>" cargo test -p citrus-core --test real_dump -- --ignored
+//! ```
+//!
+//! The tests only read the dump and never print key values: every comparison uses a fixed failure
+//! message.
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -15,19 +28,12 @@ use citrus_core::keys::{
 };
 use zeroize::Zeroizing;
 
-/// Returns the paths of all `names`, or prints a skip note naming the first missing one.
-fn env_paths<const N: usize>(test: &str, names: [&str; N]) -> Option<[PathBuf; N]> {
-    let mut paths = Vec::with_capacity(N);
-    for name in names {
-        match std::env::var_os(name) {
-            Some(value) if !value.is_empty() => paths.push(PathBuf::from(value)),
-            _ => {
-                eprintln!("skipping {test}: {name} is not set");
-                return None;
-            }
-        }
-    }
-    paths.try_into().ok()
+/// Returns the paths of all `names`; fails the test naming the first one that is not set.
+fn env_paths<const N: usize>(names: [&str; N]) -> [PathBuf; N] {
+    names.map(|name| match std::env::var_os(name) {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => panic!("{name} is not set; see the documentation of tests/real_dump.rs"),
+    })
 }
 
 fn derived_keys(dump_dir: &Path) -> KeySet {
@@ -100,13 +106,9 @@ fn ctrtool_secure_x(keys: &CtrtoolKeys, name: &str) -> AesKey {
 }
 
 #[test]
+#[ignore = "needs CITRUSTOOL_DUMP_DIR (and the other CITRUSTOOL_* vars); run with -- --ignored"]
 fn derived_keys_match_ctrtool() {
-    let Some([dump_dir, keybag]) = env_paths(
-        "derived_keys_match_ctrtool",
-        ["CITRUSTOOL_DUMP_DIR", "CITRUSTOOL_CTRTOOL_KEYBAG"],
-    ) else {
-        return;
-    };
+    let [dump_dir, keybag] = env_paths(["CITRUSTOOL_DUMP_DIR", "CITRUSTOOL_CTRTOOL_KEYBAG"]);
     let keys = derived_keys(&dump_dir);
     assert_eq!(keys.len(), DERIVED_KEYS.len());
     let ctrtool = ctrtool_retail_keys(&fs::read_to_string(keybag).expect("KeyBag.cpp is readable"));
@@ -177,13 +179,9 @@ fn cia_title_key_and_first_block(cia: &Path, common_normal: &[AesKey; 6]) -> Ncc
 }
 
 #[test]
+#[ignore = "needs CITRUSTOOL_DUMP_DIR (and the other CITRUSTOOL_* vars); run with -- --ignored"]
 fn derived_keys_decrypt_all_test_cias() {
-    let Some([dump_dir, cia_dir]) = env_paths(
-        "derived_keys_decrypt_all_test_cias",
-        ["CITRUSTOOL_DUMP_DIR", "CITRUSTOOL_CIA_DIR"],
-    ) else {
-        return;
-    };
+    let [dump_dir, cia_dir] = env_paths(["CITRUSTOOL_DUMP_DIR", "CITRUSTOOL_CIA_DIR"]);
     let keys = derived_keys(&dump_dir);
     let key_x_3d = key(&keys, slot(0x3D, KeyKind::X));
     let common_normal: [AesKey; 6] = std::array::from_fn(|i| {
