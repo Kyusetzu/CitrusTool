@@ -179,12 +179,31 @@ impl CiaMeta {
     }
 }
 
+/// Sets the content section size (0x18, u64 LE) of a raw CIA header.
+pub fn patch_cia_content_size(header: &mut [u8], content_size: u64) -> Result<(), FormatError> {
+    header
+        .get_mut(0x18..0x20)
+        .ok_or(FormatError::OutOfBounds { what: "CIA header" })?
+        .copy_from_slice(&content_size.to_le_bytes());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::formats::FormatError;
     use crate::formats::tmd::{ContentChunk, Tmd};
     use crate::test_support::cia::{build_cia_header, build_meta, build_tmd};
+
+    #[test]
+    fn cia_content_size_patch() {
+        let mut bytes = build_cia_header(0xA00, 0x350, 0xB94, 0, 0x1040, &[0, 2]);
+        patch_cia_content_size(&mut bytes, 0x2_0000_0040).unwrap();
+        assert_eq!(
+            CiaHeader::parse(&bytes).unwrap().content_size,
+            0x2_0000_0040
+        );
+    }
 
     #[test]
     fn layout_matches_the_observed_retail_offsets() {

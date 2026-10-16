@@ -72,10 +72,30 @@ impl ExHeader {
     }
 }
 
+/// Sets or clears the "code compressed" bit (bit 0 of the flags at 0x00D) of a raw ExHeader.
+pub fn set_code_compressed(exheader: &mut [u8], compressed: bool) -> Result<(), FormatError> {
+    let flags = exheader
+        .get_mut(0x00D)
+        .ok_or(FormatError::OutOfBounds { what: "ExHeader" })?;
+    *flags = (*flags & !1) | u8::from(compressed);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::ncch::build_exheader;
+
+    #[test]
+    fn code_compressed_bit_toggles() {
+        let mut exheader = build_exheader("citrus", true, 1);
+        set_code_compressed(&mut exheader, false).unwrap();
+        assert_eq!(exheader[0x00D], 0x02);
+        assert!(!ExHeader::parse(&exheader).unwrap().is_code_compressed());
+        set_code_compressed(&mut exheader, true).unwrap();
+        assert_eq!(exheader[0x00D], 0x03);
+        assert!(set_code_compressed(&mut [0u8; 4], true).is_err());
+    }
 
     #[test]
     fn parses_the_exheader_fields() {

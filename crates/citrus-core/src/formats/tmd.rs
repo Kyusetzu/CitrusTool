@@ -118,11 +118,70 @@ impl Tmd {
     }
 }
 
+/// Sets size, hash and encrypted bit of the listed contents (by content index) in a raw TMD,
+/// then recomputes the content info record hashes and their hash. The signature is untouched.
+pub fn patch_tmd(
+    tmd: &mut [u8],
+    contents: &[(u16, u64, [u8; 32], bool)],
+) -> Result<(), FormatError> {
+    let count = usize::from(read_u16_be(header_bytes(tmd, CHUNK_RECORDS, "TMD")?, 0x1DE));
+    header_bytes(tmd, CHUNK_RECORDS + CHUNK_RECORD_LEN * count, "TMD")?;
+    for &(index, size, hash, encrypted) in contents {
+        let at = (0..count)
+            .map(|i| CHUNK_RECORDS + CHUNK_RECORD_LEN * i)
+            .find(|&at| read_u16_be(tmd, at + 4) == index)
+            .ok_or(FormatError::Mismatch {
+                what: "content index and TMD",
+            })?;
+        let content_type = (read_u16_be(tmd, at + 6) & !1) | u16::from(encrypted);
+        tmd[at + 6..at + 8].copy_from_slice(&content_type.to_be_bytes());
+        tmd[at + 8..at + 0x10].copy_from_slice(&size.to_be_bytes());
+        tmd[at + 0x10..at + 0x30].copy_from_slice(&hash);
+    }
+    for i in 0..INFO_RECORD_COUNT {
+        let at = INFO_RECORDS + INFO_RECORD_LEN * i;
+        let first = usize::from(read_u16_be(tmd, at));
+        let records = usize::from(read_u16_be(tmd, at + 2));
+        if records == 0 {
+            continue;
+        }
+        if first + records > count {
+            return Err(FormatError::BadValue {
+                what: "TMD content info record",
+            });
+        }
+        let start = CHUNK_RECORDS + CHUNK_RECORD_LEN * first;
+        let digest = Sha256::digest(&tmd[start..start + CHUNK_RECORD_LEN * records]);
+        tmd[at + 4..at + INFO_RECORD_LEN].copy_from_slice(&digest);
+    }
+    let digest = Sha256::digest(&tmd[INFO_RECORDS..CHUNK_RECORDS]);
+    tmd[0x1E4..0x204].copy_from_slice(&digest);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::formats::FormatError;
     use crate::test_support::cia::build_tmd;
+
+    #[test]
+    fn patched_tmd_parses_with_new_values() {
+        let mut tmd = build_tmd(0x0004_0000_00AB_C000, 0, 0, &chunks());
+        patch_tmd(&mut tmd, &[(1, 0x3000, [0xEE; 32], false)]).unwrap();
+        let parsed = Tmd::parse(&tmd).unwrap();
+        assert_eq!(parsed.contents[0], chunks()[0]);
+        let changed = &parsed.contents[1];
+        assert_eq!((changed.size, changed.hash), (0x3000, [0xEE; 32]));
+        assert_eq!(changed.content_type, 0x4000);
+        assert!(!changed.is_encrypted() && changed.is_optional());
+    }
+
+    #[test]
+    fn patched_tmd_with_unknown_index_is_refused() {
+        let mut tmd = build_tmd(0x0004_0000_00AB_C000, 0, 0, &chunks());
+        assert!(patch_tmd(&mut tmd, &[(7, 1, [0; 32], false)]).is_err());
+    }
 
     fn chunks() -> Vec<ContentChunk> {
         vec![

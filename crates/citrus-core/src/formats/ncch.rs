@@ -302,6 +302,87 @@ impl fmt::Display for NcchCrypto {
     }
 }
 
+/// Where the regions of a rebuilt NCCH go, in bytes (like [`NcchRegion`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NcchLayout {
+    pub content_size: u64,
+    pub plain: NcchRegion,
+    pub logo: NcchRegion,
+    pub exefs: NcchRegion,
+    pub romfs: NcchRegion,
+}
+
+impl NcchLayout {
+    /// The layout `header` describes.
+    pub fn of(header: &NcchHeader) -> NcchLayout {
+        NcchLayout {
+            content_size: header.content_size,
+            plain: header.plain,
+            logo: header.logo,
+            exefs: header.exefs,
+            romfs: header.romfs,
+        }
+    }
+}
+
+/// New region hashes for [`patch_ncch_header`]; `None` keeps the stored hash.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NcchHashes {
+    pub exheader: Option<[u8; 32]>,
+    pub logo: Option<[u8; 32]>,
+    pub exefs: Option<[u8; 32]>,
+    pub romfs: Option<[u8; 32]>,
+}
+
+/// Writes `layout` and `hashes` into a raw NCCH header. With `no_crypto` the header is marked
+/// unencrypted: NoCrypto set, fixed-key and seed bits cleared, crypto method 0. The signature
+/// (0x000-0x100) is left as it is.
+pub fn patch_ncch_header(
+    header: &mut [u8; 0x200],
+    layout: &NcchLayout,
+    hashes: &NcchHashes,
+    no_crypto: bool,
+) -> Result<(), FormatError> {
+    let unit = BASE_UNIT << header[0x188 + 6].min(MAX_UNIT_LOG);
+    let units = |bytes: u64| -> Result<[u8; 4], FormatError> {
+        if bytes % unit != 0 {
+            return Err(FormatError::BadValue {
+                what: "NCCH region alignment",
+            });
+        }
+        u32::try_from(bytes / unit)
+            .map(u32::to_le_bytes)
+            .map_err(|_| FormatError::OutOfBounds { what: "NCCH size" })
+    };
+    let mut put = |at: usize, value: [u8; 4]| header[at..at + 4].copy_from_slice(&value);
+    put(0x104, units(layout.content_size)?);
+    put(0x190, units(layout.plain.offset)?);
+    put(0x194, units(layout.plain.size)?);
+    put(0x198, units(layout.logo.offset)?);
+    put(0x19C, units(layout.logo.size)?);
+    put(0x1A0, units(layout.exefs.offset)?);
+    put(0x1A4, units(layout.exefs.size)?);
+    put(0x1A8, units(layout.exefs.hash_size)?);
+    put(0x1B0, units(layout.romfs.offset)?);
+    put(0x1B4, units(layout.romfs.size)?);
+    put(0x1B8, units(layout.romfs.hash_size)?);
+    for (hash, at) in [
+        (hashes.logo, 0x130),
+        (hashes.exheader, 0x160),
+        (hashes.exefs, 0x1C0),
+        (hashes.romfs, 0x1E0),
+    ] {
+        if let Some(hash) = hash {
+            header[at..at + 32].copy_from_slice(&hash);
+        }
+    }
+    if no_crypto {
+        header[0x188 + 7] = (header[0x188 + 7] & !0x21) | 0x04;
+        header[0x188 + 3] = 0;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +392,57 @@ mod tests {
 
     fn sample() -> NcchHeader {
         NcchHeader::parse(&build_ncch_spec(&NcchSpec::sample_cxi(), &dummy_keys())).unwrap()
+    }
+
+    fn sample_bytes() -> [u8; 0x200] {
+        build_ncch_spec(&NcchSpec::sample_cxi_with_romfs(false), &dummy_keys())[..0x200]
+            .try_into()
+            .unwrap()
+    }
+
+    #[test]
+    fn ncch_header_patch_round_trips() {
+        let mut bytes = sample_bytes();
+        let before = NcchHeader::parse(&bytes).unwrap();
+        let mut layout = NcchLayout::of(&before);
+        layout.romfs.offset += 0x10000;
+        layout.content_size += 0x10000;
+        let hashes = NcchHashes {
+            exheader: Some([1; 32]),
+            logo: None,
+            exefs: Some([3; 32]),
+            romfs: Some([4; 32]),
+        };
+        patch_ncch_header(&mut bytes, &layout, &hashes, true).unwrap();
+        let after = NcchHeader::parse(&bytes).unwrap();
+        assert_eq!(after.romfs.offset, before.romfs.offset + 0x10000);
+        assert_eq!(after.content_size, before.content_size + 0x10000);
+        assert_eq!(after.exheader_hash, [1; 32]);
+        assert_eq!(after.logo_hash, before.logo_hash);
+        assert_eq!((after.exefs_hash, after.romfs_hash), ([3; 32], [4; 32]));
+        assert_eq!(after.crypto(), NcchCrypto::None);
+        assert_eq!(
+            bytes[..0x100],
+            build_ncch_spec(&NcchSpec::sample_cxi_with_romfs(false), &dummy_keys())[..0x100]
+        );
+    }
+
+    #[test]
+    fn no_crypto_clears_fixed_key_and_seed_bits() {
+        let mut bytes = sample_bytes();
+        bytes[0x188 + 7] = 0x21;
+        bytes[0x188 + 3] = 0x0B;
+        let layout = NcchLayout::of(&NcchHeader::parse(&bytes).unwrap());
+        patch_ncch_header(&mut bytes, &layout, &NcchHashes::default(), true).unwrap();
+        assert_eq!((bytes[0x188 + 7], bytes[0x188 + 3]), (0x04, 0));
+    }
+
+    #[test]
+    fn unaligned_layout_is_refused() {
+        let mut bytes = sample_bytes();
+        let mut layout = NcchLayout::of(&NcchHeader::parse(&bytes).unwrap());
+        layout.romfs.offset += 1;
+        assert!(patch_ncch_header(&mut bytes, &layout, &NcchHashes::default(), false).is_err());
     }
 
     fn x(slot: u8) -> KeyName {
