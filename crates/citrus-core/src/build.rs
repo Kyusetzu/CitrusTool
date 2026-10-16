@@ -41,8 +41,43 @@ pub enum BuildError {
         crate::error::names(keys)
     )]
     WrongKeys { what: String, keys: Vec<KeyName> },
+    #[error("{path} is a symbolic link; a project may hold only regular files")]
+    Symlink { path: String },
+    #[error("cannot read {path}: {source}")]
+    Unreadable { path: String, source: io::Error },
+    #[error("{} lies inside the project; write the CIA somewhere else", .target.display())]
+    TargetInsideProject { target: std::path::PathBuf },
     #[error("cancelled")]
     Cancelled,
+}
+
+/// Whether `target` (which may not exist yet) lies inside the folder `root`.
+fn is_inside(root: &Path, target: &Path) -> bool {
+    let Ok(root) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    let Ok(absolute) = std::path::absolute(target) else {
+        return false;
+    };
+    // Canonicalize the deepest existing ancestor and append the rest.
+    let mut probe = absolute.as_path();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(probe) {
+            let full = rest
+                .iter()
+                .rev()
+                .fold(canonical, |path, name| path.join(name));
+            return full.starts_with(&root);
+        }
+        match (probe.parent(), probe.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                probe = parent;
+            }
+            _ => return false,
+        }
+    }
 }
 
 impl From<FormatError> for BuildError {
@@ -404,6 +439,11 @@ pub fn build_cia(
     cancel: &Cancel,
 ) -> Result<BuildSummary, BuildError> {
     let root = &project.root;
+    if is_inside(root, target) {
+        return Err(BuildError::TargetInsideProject {
+            target: target.to_path_buf(),
+        });
+    }
     let cia = &project.manifest.cia;
     let header_bytes = read_all(root, &cia.header.file, 0x2020)?;
     let header = CiaHeader::parse(&header_bytes)?;
@@ -765,6 +805,31 @@ mod tests {
         );
         assert!(matches!(result, Err(BuildError::Manifest(_))), "{result:?}");
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn target_inside_the_project_is_refused() {
+        let (_dir, _cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), false));
+        let project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        for target in [
+            root.join("rebuilt.cia"),
+            root.join(".citrus/cia/header.bin"),
+        ] {
+            let before = std::fs::read(&target).ok();
+            let result = build_cia(
+                &project,
+                &dummy_keys(),
+                &target,
+                &[],
+                true,
+                &Cancel::default(),
+            );
+            assert!(
+                matches!(result, Err(BuildError::TargetInsideProject { .. })),
+                "{result:?}"
+            );
+            assert_eq!(std::fs::read(&target).ok(), before);
+        }
     }
 
     #[test]

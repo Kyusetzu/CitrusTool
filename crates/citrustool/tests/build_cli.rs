@@ -100,6 +100,6 @@ fn output_onto_the_project_manifest_is_refused() {
         .arg("--force")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("input"));
+        .stderr(predicate::str::contains("inside the project"));
     assert_eq!(fs::read(&manifest).unwrap(), before);
 }

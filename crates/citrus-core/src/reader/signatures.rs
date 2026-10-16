@@ -306,7 +306,11 @@ mod tests {
             "TMD",
         ] {
             // the test "CA" is not signed by the real Root, so everything below it is untrusted
-            assert_eq!(status(&all, object), SignatureStatus::ValidUntrusted, "{object}");
+            assert_eq!(
+                status(&all, object),
+                SignatureStatus::ValidUntrusted,
+                "{object}"
+            );
         }
         assert_ne!(
             status(&all, "certificate CA00000003"),

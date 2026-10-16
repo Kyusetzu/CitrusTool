@@ -225,15 +225,33 @@ fn inside(root: &Path, rel: &str) -> Result<PathBuf, BuildError> {
 /// The SHA-256 of the project file `rel`, or `Modified` when it is missing.
 fn file_hash(root: &Path, rel: &str, cancel: &Cancel) -> Result<String, BuildError> {
     let path = inside(root, rel)?;
-    let source = FileSource::open(&path).map_err(|_| modified(rel))?;
+    match fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(modified(rel)),
+        Err(source) => {
+            return Err(BuildError::Unreadable {
+                path: rel.to_string(),
+                source,
+            });
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(BuildError::Symlink {
+                path: rel.to_string(),
+            });
+        }
+        Ok(_) => {}
+    }
+    let source = FileSource::open(&path).map_err(|source| BuildError::Unreadable {
+        path: rel.to_string(),
+        source,
+    })?;
     let hash = copy_range(&source, 0, source.len(), &mut io::sink(), cancel).map_err(|source| {
         if cancel.is_cancelled() {
             BuildError::Cancelled
         } else {
-            BuildError::Read(crate::error::ReadError::Io {
-                what: "project file",
+            BuildError::Unreadable {
+                path: rel.to_string(),
                 source,
-            })
+            }
         }
     })?;
     Ok(hex(&hash))
@@ -246,7 +264,20 @@ fn check_blob(root: &Path, blob: &Blob, cancel: &Cancel) -> Result<(), BuildErro
     Ok(())
 }
 
-/// Relative paths ('/'-separated) of all files and directories below `dir`, sorted.
+/// Carries the relative path of a symlink out of `listing`'s walk.
+#[derive(Debug)]
+struct SymlinkFound(String);
+
+impl std::fmt::Display for SymlinkFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "symbolic link {}", self.0)
+    }
+}
+
+impl std::error::Error for SymlinkFound {}
+
+/// Relative paths ('/'-separated) of all files and directories below `dir`, sorted. A symlink
+/// anywhere below `dir` gives `BuildError::Symlink`.
 fn listing(dir: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>), BuildError> {
     fn walk(
         root: &Path,
@@ -263,7 +294,11 @@ fn listing(dir: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>), BuildErro
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join("/");
-            if fs::symlink_metadata(&path)?.is_dir() {
+            let kind = fs::symlink_metadata(&path)?.file_type();
+            if kind.is_symlink() {
+                return Err(io::Error::other(SymlinkFound(rel)));
+            }
+            if kind.is_dir() {
                 dirs.insert(rel);
                 walk(root, &path, files, dirs)?;
             } else {
@@ -275,13 +310,33 @@ fn listing(dir: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>), BuildErro
     let (mut files, mut dirs) = (BTreeSet::new(), BTreeSet::new());
     if dir.exists() {
         walk(dir, dir, &mut files, &mut dirs).map_err(|source| {
-            BuildError::Read(crate::error::ReadError::Io {
-                what: "project folder",
-                source,
-            })
+            let prefix = dir.strip_prefix(project_root_hint(dir)).unwrap_or(dir);
+            match source
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<SymlinkFound>())
+            {
+                Some(SymlinkFound(rel)) => BuildError::Symlink {
+                    path: format!("{}/{rel}", prefix.display()),
+                },
+                None => BuildError::Read(crate::error::ReadError::Io {
+                    what: "project folder",
+                    source,
+                }),
+            }
         })?;
     }
     Ok((files, dirs))
+}
+
+/// The project-relative prefix of a listed folder: its last two components (`<idx>/romfs`,
+/// `<idx>/exefs`) or `patches`.
+fn project_root_hint(dir: &Path) -> &Path {
+    let depth = if dir.ends_with("patches") { 1 } else { 2 };
+    let mut root = dir;
+    for _ in 0..depth {
+        root = root.parent().unwrap_or(root);
+    }
+    root
 }
 
 /// Fails with `Modified` for the first entry of `actual` not in `expected`, or the reverse.
@@ -492,6 +547,39 @@ mod tests {
             LoadedProject::load(&root, &Cancel::default()),
             Err(BuildError::Manifest(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_refused() {
+        let (dir, root) = extracted();
+        let outside = dir.path().join("outside.txt");
+        std::fs::copy(root.join("0000/romfs/a.txt"), &outside).unwrap();
+        std::fs::remove_file(root.join("0000/romfs/a.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("0000/romfs/a.txt")).unwrap();
+        assert!(matches!(
+            LoadedProject::load(&root, &Cancel::default()),
+            Err(BuildError::Symlink { ref path }) if path == "0000/romfs/a.txt"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_file_is_not_reported_as_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root can read anything
+        }
+        let (_dir, root) = extracted();
+        let file = root.join("0000/romfs/a.txt");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = LoadedProject::load(&root, &Cancel::default());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            matches!(result, Err(BuildError::Unreadable { ref path, .. }) if path == "0000/romfs/a.txt"),
+            "{result:?}"
+        );
     }
 
     #[test]
