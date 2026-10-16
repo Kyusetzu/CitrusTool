@@ -1,16 +1,12 @@
-//! NCCH header parsing, the crypto mode, and ExeFS decryption for system titles.
+//! NCCH header parsing and the crypto mode.
 
 use std::fmt;
 use std::ops::Range;
 
-use zeroize::Zeroizing;
-
 use super::{
     FormatError, ascii_field, header_bytes, read_array16, read_u16_le, read_u32_le, read_u64_le,
-    sub_slice,
 };
-use crate::crypto::aes_ctr_apply;
-use crate::keys::{AesKey, KeyKind, KeyName, scramble};
+use crate::keys::{AesKey, KeyKind, KeyName};
 
 const HEADER_LEN: usize = 0x200;
 const BASE_UNIT: u64 = 0x200;
@@ -306,60 +302,12 @@ impl fmt::Display for NcchCrypto {
     }
 }
 
-/// Returns the plaintext ExeFS of `ncch`. Encrypted NCCHs must use the original crypto (slot 0x2C).
-pub fn decrypt_exefs(ncch: &[u8], key_x_2c: &AesKey) -> Result<Zeroizing<Vec<u8>>, FormatError> {
-    let header = NcchHeader::parse(ncch)?;
-    let (Ok(offset), Ok(size)) = (
-        usize::try_from(header.exefs.offset),
-        usize::try_from(header.exefs.size),
-    ) else {
-        return Err(FormatError::OutOfBounds { what: "NCCH ExeFS" });
-    };
-    let mut exefs = Zeroizing::new(sub_slice(ncch, offset, size, "NCCH ExeFS")?.to_vec());
-    match header.crypto() {
-        NcchCrypto::None => {}
-        NcchCrypto::Secure {
-            method: 0,
-            seeded: false,
-        } => {
-            let key = scramble(key_x_2c, &header.key_y);
-            aes_ctr_apply(&key, &header.counter(NcchSection::ExeFs), &mut exefs);
-        }
-        _ => {
-            return Err(FormatError::UnsupportedCrypto {
-                method: header.flags[3],
-            });
-        }
-    }
-    Ok(exefs)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::formats::FormatError;
-    use crate::formats::exefs::exefs_file;
-    use crate::keys::{AesKey, KeyKind, KeyName};
-    use crate::test_support::build_ncch;
+    use crate::keys::{KeyKind, KeyName};
     use crate::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
-
-    const KEY_Y: [u8; 16] = [0x11; 16];
-    const PARTITION_ID: u64 = 0x0004_0138_2000_0003;
-    const FIRM: [u8; 16] = [0xAB; 16];
-
-    fn key_x() -> AesKey {
-        AesKey::from_bytes([0x5C; 16])
-    }
-
-    fn ncch(encrypted: bool) -> Vec<u8> {
-        build_ncch(
-            &key_x(),
-            KEY_Y,
-            PARTITION_ID,
-            &[(".firm", &FIRM)],
-            encrypted,
-        )
-    }
 
     fn sample() -> NcchHeader {
         NcchHeader::parse(&build_ncch_spec(&NcchSpec::sample_cxi(), &dummy_keys())).unwrap()
@@ -581,40 +529,6 @@ mod tests {
         assert!(
             !debug.contains("90, 90, 90") && !debug.contains("5a5a5a"),
             "NCCH header Debug output shows the KeyY"
-        );
-    }
-
-    #[test]
-    fn decrypts_original_crypto_exefs() {
-        let exefs = decrypt_exefs(&ncch(true), &key_x()).unwrap();
-        assert!(
-            exefs_file(&exefs, ".firm").unwrap() == FIRM,
-            "decrypted .firm differs from the original"
-        );
-    }
-
-    #[test]
-    fn plaintext_ncch_is_returned_unchanged() {
-        let ncch = ncch(false);
-        let exefs = decrypt_exefs(&ncch, &key_x()).unwrap();
-        assert!(*exefs == ncch[0x200..], "plaintext ExeFS was altered");
-    }
-
-    #[test]
-    fn truncated_ncch_is_an_error() {
-        assert_eq!(
-            decrypt_exefs(&ncch(true)[..0x300], &key_x()).map(|_| ()),
-            Err(FormatError::OutOfBounds { what: "NCCH ExeFS" })
-        );
-    }
-
-    #[test]
-    fn seven_x_crypto_is_unsupported_here() {
-        let mut ncch = ncch(true);
-        ncch[0x18B] = 1;
-        assert_eq!(
-            decrypt_exefs(&ncch, &key_x()).map(|_| ()),
-            Err(FormatError::UnsupportedCrypto { method: 1 })
         );
     }
 }

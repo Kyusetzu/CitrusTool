@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::{FormatError, ascii_field, header_bytes, read_u32_le, sub_slice};
+use super::{FormatError, ascii_field, header_bytes, read_u32_le};
 
 pub const EXEFS_HEADER_LEN: u64 = 0x200;
 const ENTRY_LEN: usize = 16;
@@ -116,23 +116,6 @@ impl ExeFsHeader {
     }
 }
 
-/// Returns the data of the ExeFS file `name` from a plaintext ExeFS.
-pub fn exefs_file<'a>(exefs: &'a [u8], name: &str) -> Result<&'a [u8], FormatError> {
-    let header = ExeFsHeader::parse(exefs)?;
-    let entry = header
-        .find(name)
-        .ok_or_else(|| FormatError::MissingExeFsFile {
-            name: name.to_string(),
-        })?;
-    let range = entry.data_range();
-    sub_slice(
-        exefs,
-        range.start as usize,
-        entry.size as usize,
-        "ExeFS file",
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,18 +192,6 @@ mod tests {
                 header.entries[0].name_bytes()
             ),
             (".co?de", &b".co\x1bde"[..])
-        );
-    }
-
-    #[test]
-    fn exefs_file_finds_firm() {
-        let exefs = build_exefs(&[(".firm", &[1, 2, 3, 4])]);
-        assert_eq!(exefs_file(&exefs, ".firm").unwrap(), &[1, 2, 3, 4]);
-        assert_eq!(
-            exefs_file(&exefs, ".code"),
-            Err(FormatError::MissingExeFsFile {
-                name: ".code".into()
-            })
         );
     }
 }

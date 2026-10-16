@@ -14,11 +14,12 @@ use super::{
     AesKey, BOOT9_SIZE, Boot9Error, KeyKind, KeyName, KeySet, boot9_keys, boot9_rsa_slot0,
 };
 use crate::crypto::{CryptoError, aes_ecb_decrypt_block, rsa_pkcs1_sha256_sign};
+use crate::error::ReadError;
 use crate::formats::FormatError;
-use crate::formats::exefs::exefs_file;
 use crate::formats::firm::{Arm9SectionHeader, FirmHeader, decrypt_arm9_binary};
-use crate::formats::ncch::decrypt_exefs;
 use crate::formats::sub_slice;
+use crate::io::ReadAt;
+use crate::reader::NcchReader;
 
 const BOOT9_FILE: &str = "boot9.bin";
 const SECTOR_FILE: &str = "sector0x96.bin";
@@ -114,7 +115,7 @@ pub enum DeriveError {
     InFile {
         file: String,
         #[source]
-        source: FormatError,
+        source: ReadError,
     },
     #[error(transparent)]
     Boot9(#[from] Boot9Error),
@@ -357,7 +358,7 @@ pub(crate) fn derive_with(
 
     // SAFE_MODE_FIRM: common KeyYs and KeyY 0x31.
     let in_safe = in_file(&dump.safe_name);
-    let safe_firm = firm_image(&dump.safe_app, &key_x_2c).map_err(&in_safe)?;
+    let safe_firm = firm_image(&dump.safe_app, &key_x_2c).map_err(read_in_file(&dump.safe_name))?;
     let safe_section = arm9_section(&safe_firm).map_err(&in_safe)?;
     check_firmware_pin(
         safe_section,
@@ -383,7 +384,8 @@ pub(crate) fn derive_with(
 
     // NATIVE_FIRM: KeyX 0x25 from Process9, KeyX 0x18 and 0x1B from the arm9loader.
     let in_native = in_file(&dump.native_name);
-    let native_firm = firm_image(&dump.native_app, &key_x_2c).map_err(&in_native)?;
+    let native_firm =
+        firm_image(&dump.native_app, &key_x_2c).map_err(read_in_file(&dump.native_name))?;
     let native_section = arm9_section(&native_firm).map_err(&in_native)?;
     check_firmware_pin(native_section, "NATIVE_FIRM", pins.map(|p| &p.native_firm))?;
     let native_header = Arm9SectionHeader::parse(native_section).map_err(&in_native)?;
@@ -434,14 +436,38 @@ pub(crate) fn derive_with(
 fn in_file(file: &str) -> impl Fn(FormatError) -> DeriveError {
     move |source| DeriveError::InFile {
         file: file.to_string(),
+        source: source.into(),
+    }
+}
+
+/// Like [`in_file`], for errors of the NCCH read path.
+fn read_in_file(file: &str) -> impl Fn(ReadError) -> DeriveError {
+    move |source| DeriveError::InFile {
+        file: file.to_string(),
         source,
     }
 }
 
 /// Decrypts the NCCH's ExeFS and returns its `.firm` file.
-fn firm_image(app: &[u8], key_x_2c: &AesKey) -> Result<Zeroizing<Vec<u8>>, FormatError> {
-    let exefs = decrypt_exefs(app, key_x_2c)?;
-    Ok(Zeroizing::new(exefs_file(&exefs, ".firm")?.to_vec()))
+fn firm_image(app: &[u8], key_x_2c: &AesKey) -> Result<Zeroizing<Vec<u8>>, ReadError> {
+    let mut keys = KeySet::new();
+    keys.insert(slot(0x2C, KeyKind::X), key_x_2c.clone())
+        .expect("slot0x2CKeyX is a valid key name");
+    let missing = || FormatError::MissingExeFsFile {
+        name: ".firm".to_string(),
+    };
+    let ncch = NcchReader::open(app, &keys)?;
+    let exefs = ncch.exefs()?.ok_or_else(missing)?;
+    let entry = exefs.header().find(".firm").ok_or_else(missing)?;
+    let file = exefs.file(entry)?;
+    // The .app was read under MAX_FIRM_APP_SIZE, so its .firm is smaller still.
+    Ok(Zeroizing::new(crate::io::read_bounded(
+        &file,
+        0,
+        file.len(),
+        MAX_FIRM_APP_SIZE,
+        ".firm",
+    )?))
 }
 
 /// Returns the ARM9 section of `firm`.
@@ -734,6 +760,36 @@ mod tests {
                 })
             ),
             "expected UnexpectedDumpFile for boot9.bin"
+        );
+    }
+
+    #[test]
+    fn firm_title_with_7x_crypto_names_the_missing_key() {
+        use crate::error::ReadError;
+        use crate::keys::KeySet;
+        use crate::test_support::ncch::{NcchSpec, build_ncch_spec};
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, _, _) = synthetic_dump(dir.path());
+        let mut keys = KeySet::new();
+        keys.insert(x(0x2C), AesKey::from_bytes([1; 16])).unwrap();
+        keys.insert(x(0x25), AesKey::from_bytes([0x25; 16]))
+            .unwrap();
+        let spec = NcchSpec {
+            method: 0x01,
+            exheader: None,
+            logo: vec![],
+            plain: vec![],
+            romfs: vec![],
+            exefs_files: vec![(".firm".into(), vec![0xEE; 0x200])],
+            ..NcchSpec::sample_cxi()
+        };
+        fs::write(dir.path().join(SAFE_APP), build_ncch_spec(&spec, &keys)).unwrap();
+        let err = derive_with(&ConsoleDump::load(dir.path()).unwrap(), &layout, None)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(&err, DeriveError::InFile { file, source: ReadError::MissingKeys { keys } }
+            if file == SAFE_APP && keys == &[x(0x25)])
         );
     }
 
