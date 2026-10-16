@@ -1,4 +1,7 @@
 use std::fmt;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 use super::{AesKey, GENERATOR_CONSTANT, KeyName, KeySet};
 
@@ -161,6 +164,102 @@ fn has_hex_run(text: &str) -> bool {
         }
     }
     false
+}
+
+/// The dialect [`write_key_file`] produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyFileFormat {
+    /// Azahar's `keys.txt`: a comment, the `:AES` section header, then the entries.
+    Azahar,
+    /// Citra's `aes_keys.txt`: the entries alone, with no comment or section line.
+    Legacy,
+}
+
+/// Renders `keys` as key file text, followed by the built-in `generatorConstant`.
+///
+/// Every line ends in `\n` and the keys come in [`KeyName`] order. This text
+/// holds the key bytes, so it must only go to the key file itself.
+pub fn write_key_file(keys: &KeySet, format: KeyFileFormat) -> String {
+    let mut out = String::new();
+    if format == KeyFileFormat::Azahar {
+        out.push_str("# CitrusTool key file. Keep it private.\n:AES\n");
+    }
+    for (name, key) in keys.iter() {
+        push_entry(&mut out, name, key);
+    }
+    push_entry(&mut out, KeyName::GeneratorConstant, &GENERATOR_CONSTANT);
+    out
+}
+
+/// Appends one `name=HEX` line.
+fn push_entry(out: &mut String, name: KeyName, key: &AesKey) {
+    out.push_str(&name.to_string());
+    out.push('=');
+    out.push_str(&key.to_hex_upper());
+    out.push('\n');
+}
+
+/// The largest file [`load_key_file`] accepts. Real key files are a few KiB.
+pub const MAX_KEY_FILE_SIZE: u64 = 1024 * 1024;
+
+/// Why a key file could not be read.
+///
+/// No variant carries file content: only the path and, for `Io`, the operating
+/// system's error.
+#[derive(Debug, thiserror::Error)]
+pub enum KeyFileError {
+    #[error("cannot read key file {}: {source}", path.display())]
+    Io { path: PathBuf, source: io::Error },
+    #[error("{} is larger than 1 MiB; this is not a key file", path.display())]
+    TooLarge { path: PathBuf },
+    #[error("{} is not UTF-8 text; this is not a key file", path.display())]
+    NotText { path: PathBuf },
+}
+
+/// Reads and parses the key file at `path`.
+///
+/// The file is opened read-only and its size is checked before anything is
+/// read, so pointing this at a large file (a ROM, a `boot9.bin` dump) costs
+/// nothing. Only a regular file of at most [`MAX_KEY_FILE_SIZE`] bytes holding
+/// UTF-8 text is parsed; bad lines inside it become warnings, see
+/// [`parse_key_file`].
+pub fn load_key_file(path: &Path) -> Result<ParsedKeyFile, KeyFileError> {
+    let io_error = |source| KeyFileError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let too_large = || KeyFileError::TooLarge {
+        path: path.to_path_buf(),
+    };
+
+    let file = File::open(path).map_err(io_error)?;
+    let metadata = file.metadata().map_err(io_error)?;
+    // Directories and pipes have no meaningful size to check, and reading a
+    // pipe could block forever.
+    if !metadata.is_file() {
+        return Err(io_error(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        )));
+    }
+    if metadata.len() > MAX_KEY_FILE_SIZE {
+        return Err(too_large());
+    }
+
+    // The file may grow after the size check; never read past the limit.
+    let mut bytes = Vec::new();
+    file.take(MAX_KEY_FILE_SIZE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes.len() as u64 > MAX_KEY_FILE_SIZE {
+        return Err(too_large());
+    }
+
+    // The conversion error would hand the bytes back; it is dropped on purpose.
+    let text = String::from_utf8(bytes).map_err(|_| KeyFileError::NotText {
+        path: path.to_path_buf(),
+    })?;
+    Ok(parse_key_file(&text))
 }
 
 #[cfg(test)]
@@ -340,5 +439,122 @@ mod tests {
         // A non-hex character resets the run.
         assert!(!has_hex_run("0123456789ABCDE-0123456789ABCDE"));
         assert!(!has_hex_run("nfcSecret0Phrase"));
+    }
+
+    fn sample() -> KeySet {
+        let mut keys = KeySet::new();
+        keys.insert(KeyName::CommonY { index: 0 }, counting(0x10))
+            .unwrap();
+        keys.insert(X_2C, counting(0x00)).unwrap();
+        keys
+    }
+
+    #[test]
+    fn azahar_output_is_exact() {
+        let expected = format!(
+            "# CitrusTool key file. Keep it private.\n:AES\nslot0x2CKeyX={}\ncommon0={}\ngeneratorConstant={}\n",
+            hex(0x00),
+            hex(0x10),
+            GENERATOR_CONSTANT.to_hex_upper()
+        );
+        assert_eq!(write_key_file(&sample(), KeyFileFormat::Azahar), expected);
+    }
+
+    #[test]
+    fn legacy_output_has_no_header() {
+        let expected = format!(
+            "slot0x2CKeyX={}\ncommon0={}\ngeneratorConstant={}\n",
+            hex(0x00),
+            hex(0x10),
+            GENERATOR_CONSTANT.to_hex_upper()
+        );
+        assert_eq!(write_key_file(&sample(), KeyFileFormat::Legacy), expected);
+    }
+
+    #[test]
+    fn written_files_parse_back_identically() {
+        for format in [KeyFileFormat::Azahar, KeyFileFormat::Legacy] {
+            let parsed = parse_key_file(&write_key_file(&sample(), format));
+            assert_eq!(parsed.warnings, vec![]);
+            assert_eq!(parsed.keys, sample());
+        }
+    }
+
+    #[test]
+    fn load_key_file_reports_unusable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            load_key_file(&dir.path().join("missing.txt")),
+            Err(KeyFileError::Io { .. })
+        ));
+        assert!(matches!(
+            load_key_file(dir.path()),
+            Err(KeyFileError::Io { .. })
+        ));
+
+        let big = dir.path().join("big.txt");
+        std::fs::write(&big, vec![b'#'; (MAX_KEY_FILE_SIZE + 1) as usize]).unwrap();
+        assert!(matches!(
+            load_key_file(&big),
+            Err(KeyFileError::TooLarge { .. })
+        ));
+
+        let binary = dir.path().join("boot9.bin");
+        std::fs::write(&binary, [0xFF, 0xFE, 0x00, 0x80]).unwrap();
+        assert!(matches!(
+            load_key_file(&binary),
+            Err(KeyFileError::NotText { .. })
+        ));
+    }
+
+    #[test]
+    fn error_messages_show_the_path_and_never_the_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.txt");
+
+        let missing = load_key_file(&path).unwrap_err();
+        let message = missing.to_string();
+        assert!(message.starts_with(&format!("cannot read key file {}: ", path.display())));
+
+        // Text that looks like key material, followed by bytes that are not UTF-8.
+        let mut content = hex(0).into_bytes();
+        content.extend([0xFF, 0xFE]);
+        std::fs::write(&path, content).unwrap();
+        let message = load_key_file(&path).unwrap_err().to_string();
+        assert_eq!(
+            message,
+            format!(
+                "{} is not UTF-8 text; this is not a key file",
+                path.display()
+            )
+        );
+        assert!(!message.contains(&hex(0)));
+
+        std::fs::write(&path, vec![b'#'; (MAX_KEY_FILE_SIZE + 1) as usize]).unwrap();
+        assert_eq!(
+            load_key_file(&path).unwrap_err().to_string(),
+            format!(
+                "{} is larger than 1 MiB; this is not a key file",
+                path.display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_file_of_exactly_the_limit_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.txt");
+        std::fs::write(&path, vec![b'#'; MAX_KEY_FILE_SIZE as usize]).unwrap();
+        let parsed = load_key_file(&path).unwrap();
+        assert!(parsed.keys.is_empty());
+        assert_eq!(parsed.warnings, vec![]);
+    }
+
+    #[test]
+    fn load_key_file_parses_a_valid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.txt");
+        std::fs::write(&path, write_key_file(&sample(), KeyFileFormat::Azahar)).unwrap();
+        assert_eq!(load_key_file(&path).unwrap().keys, sample());
     }
 }

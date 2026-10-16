@@ -8,7 +8,10 @@ mod scrambler;
 pub(crate) mod test_util;
 
 pub use aes_key::AesKey;
-pub use keyfile::{KeyFileWarning, ParsedKeyFile, parse_key_file};
+pub use keyfile::{
+    KeyFileError, KeyFileFormat, KeyFileWarning, MAX_KEY_FILE_SIZE, ParsedKeyFile, load_key_file,
+    parse_key_file, write_key_file,
+};
 pub use keyset::KeySet;
 pub use name::{COMMON_KEY_COUNT, KeyKind, KeyName, SLOT_COUNT, TITLE_KEYS};
 pub use scrambler::{GENERATOR_CONSTANT, scramble};
