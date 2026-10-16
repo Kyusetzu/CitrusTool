@@ -3,6 +3,7 @@
 pub mod cia;
 pub mod ncch;
 pub mod romfs;
+pub mod rsa;
 
 use crate::crypto::aes_ctr_apply;
 use crate::keys::{AesKey, KeyKind, KeyName, KeySet, scramble};

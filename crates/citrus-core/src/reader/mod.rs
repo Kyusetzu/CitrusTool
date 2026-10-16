@@ -4,6 +4,7 @@ pub mod check;
 pub mod cia;
 pub mod ivfc;
 pub mod ncch;
+pub mod signatures;
 
 pub use check::{CheckOutcome, CheckedRegion, HashCheck, check_ncch};
 pub use cia::CiaReader;

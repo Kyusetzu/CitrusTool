@@ -32,6 +32,23 @@ impl SignatureType {
         })
     }
 
+    /// Length of the signature itself (after the 4-byte type).
+    pub fn signature_len(self) -> usize {
+        match self {
+            SignatureType::Rsa4096Sha1 | SignatureType::Rsa4096Sha256 => 0x200,
+            SignatureType::Rsa2048Sha1 | SignatureType::Rsa2048Sha256 => 0x100,
+            SignatureType::EccSha1 | SignatureType::EccSha256 => 0x3C,
+        }
+    }
+
+    /// RSA with SHA-256: the only kinds CitrusTool (like ctrtool) can check.
+    pub fn is_rsa_sha256(self) -> bool {
+        matches!(
+            self,
+            SignatureType::Rsa4096Sha256 | SignatureType::Rsa2048Sha256
+        )
+    }
+
     /// Length of the signature block: type, signature, padding and the 0x40-byte issuer.
     pub fn block_len(self) -> usize {
         match self {
@@ -102,6 +119,19 @@ pub struct Certificate {
     pub key_type: PublicKeyType,
     /// Length of the whole certificate in bytes.
     pub len: usize,
+    /// Position of the certificate in its chain (0 for a lone certificate).
+    pub offset: usize,
+    /// The public RSA modulus (big-endian); empty for an ECC key.
+    pub modulus: Vec<u8>,
+    /// The signature over [`Certificate::signed_range`].
+    pub signature: Vec<u8>,
+}
+
+impl Certificate {
+    /// The signed bytes, relative to the start of the certificate: issuer to end.
+    pub fn signed_range(&self) -> std::ops::Range<usize> {
+        self.signature_type.block_len() - ISSUER_LEN..self.len
+    }
 }
 
 fn too_short(needed: usize, actual: usize) -> FormatError {
@@ -134,12 +164,20 @@ pub fn parse_certificate(bytes: &[u8]) -> Result<Certificate, FormatError> {
     if bytes.len() < len {
         return Err(too_short(len, bytes.len()));
     }
+    let modulus_len = match key_type {
+        PublicKeyType::Rsa4096 => 0x200,
+        PublicKeyType::Rsa2048 => 0x100,
+        PublicKeyType::Ecc => 0,
+    };
     Ok(Certificate {
         signature_type,
         issuer: ascii_field(&bytes[block - ISSUER_LEN..block]),
         subject: ascii_field(&bytes[block + 4..block + 4 + 0x40]),
         key_type,
         len,
+        offset: 0,
+        modulus: bytes[header_end..header_end + modulus_len].to_vec(),
+        signature: bytes[4..4 + signature_type.signature_len()].to_vec(),
     })
 }
 
@@ -148,7 +186,8 @@ pub fn parse_cert_chain(bytes: &[u8]) -> Result<Vec<Certificate>, FormatError> {
     let mut chain = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
-        let cert = parse_certificate(&bytes[at..])?;
+        let mut cert = parse_certificate(&bytes[at..])?;
+        cert.offset = at;
         at += cert.len;
         chain.push(cert);
     }

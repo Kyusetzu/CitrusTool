@@ -51,6 +51,35 @@ pub fn build_cert(signature_type: u32, issuer: &str, key_type: u32, subject: &st
     cert
 }
 
+/// Signs `message` with the test key into the RSA-2048 signature slot (offset 4) of `object`.
+fn sign_with_test_key(object: &mut [u8], message_range: std::ops::Range<usize>) {
+    let (modulus, private) = crate::test_support::rsa::test_rsa_key();
+    let signature =
+        crate::crypto::rsa_pkcs1_sha256_sign(&object[message_range], &modulus, &private)
+            .expect("valid test key");
+    object[4..0x104].copy_from_slice(signature.as_bytes());
+}
+
+/// The retail-shaped chain with the test key as the modulus of all three certificates. XS and CP
+/// are signed by the "CA" (the test key); the CA's own Root signature stays zero.
+pub fn build_signed_cert_chain() -> Vec<u8> {
+    let (modulus, _) = crate::test_support::rsa::test_rsa_key();
+    let with_key = |signature_type, issuer, subject| {
+        let mut cert = build_cert(signature_type, issuer, 1, subject);
+        let block = signature_block_len(signature_type);
+        cert[block + 0x48..block + 0x48 + 0x100].copy_from_slice(&modulus);
+        if signature_type == RSA2048_SHA256 {
+            let len = cert.len();
+            sign_with_test_key(&mut cert, block - 0x40..len);
+        }
+        cert
+    };
+    let mut chain = with_key(0x10003, "Root", "CA00000003");
+    chain.extend(with_key(RSA2048_SHA256, "Root-CA00000003", "XS0000000c"));
+    chain.extend(with_key(RSA2048_SHA256, "Root-CA00000003", "CP0000000b"));
+    chain
+}
+
 /// The retail-shaped chain: CA00000003 (0x400), XS0000000c and CP0000000b (0x300 each).
 pub fn build_cert_chain() -> Vec<u8> {
     let mut chain = build_cert(0x10003, "Root", 1, "CA00000003");
@@ -200,6 +229,8 @@ pub struct CiaSpec {
     pub contents: Vec<CiaContentSpec>,
     pub included: Vec<u16>,
     pub meta: Option<Vec<u8>>,
+    /// Sign the chain, ticket and TMD with the test key (see [`build_signed_cert_chain`]).
+    pub sign: bool,
 }
 
 impl CiaSpec {
@@ -236,6 +267,7 @@ impl CiaSpec {
             ],
             included: vec![0, 1],
             meta: Some(build_meta(&[0x0004_0130_0000_2402], 2, true)),
+            sign: false,
         }
     }
 }
@@ -280,7 +312,7 @@ pub fn build_cia(spec: &CiaSpec, keys: &KeySet) -> Vec<u8> {
         &mut encrypted_title_key,
     )
     .expect("one block");
-    let ticket = build_ticket(&TicketSpec {
+    let mut ticket = build_ticket(&TicketSpec {
         encrypted_title_key,
         ..spec.ticket.clone()
     });
@@ -295,12 +327,17 @@ pub fn build_cia(spec: &CiaSpec, keys: &KeySet) -> Vec<u8> {
             hash: Sha256::digest(&content.data).into(),
         })
         .collect();
-    let tmd = build_tmd(
+    let mut tmd = build_tmd(
         spec.ticket.title_id,
         spec.title_version,
         spec.save_data_size,
         &chunks,
     );
+    if spec.sign {
+        let len = ticket.len();
+        sign_with_test_key(&mut ticket, 0x140..len);
+        sign_with_test_key(&mut tmd, 0x140..0x204);
+    }
     let title_key = AesKey::from_bytes(spec.title_key);
     let mut content_section = Vec::new();
     let mut sum = 0usize;
@@ -319,7 +356,11 @@ pub fn build_cia(spec: &CiaSpec, keys: &KeySet) -> Vec<u8> {
         content_section.extend_from_slice(&data);
         sum += data.len();
     }
-    let certs = build_cert_chain();
+    let certs = if spec.sign {
+        build_signed_cert_chain()
+    } else {
+        build_cert_chain()
+    };
     let meta = spec.meta.clone().unwrap_or_default();
     let mut cia = build_cia_header(
         certs.len() as u32,
