@@ -12,6 +12,9 @@ pub const BOOT9_RSA_EXPONENT: usize = 0xB4E0;
 const KEY_LEN: usize = 16;
 const RSA_LEN: usize = 256;
 
+/// A 2048-bit RSA modulus or exponent, big-endian, wiped on drop.
+pub type RsaKeyBytes = Zeroizing<[u8; RSA_LEN]>;
+
 /// The bootrom key table in read order, as runs of (kind, first slot, slot count): the first
 /// slot of a run reads the next 16 bytes, the remaining slots of the run reuse that key.
 const KEY_TABLE: [(KeyKind, u8, u8); 36] = [
@@ -86,9 +89,7 @@ pub fn boot9_keys(boot9: &[u8]) -> Result<KeySet, Boot9Error> {
 }
 
 /// Returns RSA slot 0 as (modulus, exponent), both big-endian.
-pub fn boot9_rsa_slot0(
-    boot9: &[u8],
-) -> Result<(Zeroizing<[u8; RSA_LEN]>, Zeroizing<[u8; RSA_LEN]>), Boot9Error> {
+pub fn boot9_rsa_slot0(boot9: &[u8]) -> Result<(RsaKeyBytes, RsaKeyBytes), Boot9Error> {
     check_size(boot9)?;
     let read = |at: usize| {
         let mut out = Zeroizing::new([0u8; RSA_LEN]);
