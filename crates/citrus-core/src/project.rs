@@ -327,6 +327,13 @@ impl LoadedProject {
         }
         let mut romfs = Vec::new();
         for content in &manifest.content {
+            if content.folder != content_folder(content.index) {
+                return Err(BuildError::Manifest(format!(
+                    "content {:04x} must live in the folder {}",
+                    content.index,
+                    content_folder(content.index)
+                )));
+            }
             let ncch = &content.ncch;
             check_blob(root, &ncch.header, cancel)?;
             for blob in [&ncch.exheader, &ncch.logo, &ncch.plain]
@@ -471,6 +478,20 @@ mod tests {
         bytes[0x150] ^= 1;
         std::fs::write(&ticket, bytes).unwrap();
         assert_eq!(modified(&root), ".citrus/cia/ticket.bin");
+    }
+
+    #[test]
+    fn content_folder_must_match_its_index() {
+        let (_dir, root) = extracted();
+        let manifest = root.join("citrus.toml");
+        let text = std::fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("folder = \"0001\"", "folder = \"../..\"");
+        std::fs::write(&manifest, text).unwrap();
+        assert!(matches!(
+            LoadedProject::load(&root, &Cancel::default()),
+            Err(BuildError::Manifest(_))
+        ));
     }
 
     #[test]

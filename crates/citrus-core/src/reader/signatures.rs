@@ -3,8 +3,12 @@
 //! Signers are looked up as ctrtool does: first in the CIA's own certificate chain (by
 //! "<issuer>-<subject>"), with the embedded Root key for issuer "Root". An invalid signature is
 //! information (the file needs signature patches to install), not an error.
+//!
+//! Unlike ctrtool, a signature only counts as valid when its signer is trusted: the signer's
+//! certificate must itself be valid, up to the embedded Root key. A chain with two certificates
+//! of the same name is ambiguous and not checked.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::crypto::rsa_pkcs1_sha256_verify;
@@ -21,6 +25,8 @@ use crate::reader::cia::{CERT_CHAIN_CAP, TICKET_CAP, TMD_CAP};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignatureStatus {
     Valid,
+    /// The signature is correct, but its signer's certificate is not trusted up to Root.
+    ValidUntrusted,
     Invalid,
     NotChecked(String),
 }
@@ -29,6 +35,9 @@ impl fmt::Display for SignatureStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SignatureStatus::Valid => f.write_str("valid"),
+            SignatureStatus::ValidUntrusted => {
+                f.write_str("valid, but its signer is not trusted (certificate chain broken)")
+            }
             SignatureStatus::Invalid => f.write_str("invalid (needs signature patches to install)"),
             SignatureStatus::NotChecked(reason) => write!(f, "not checked: {reason}"),
         }
@@ -53,34 +62,53 @@ fn not_checked(reason: impl Into<String>) -> SignatureStatus {
     SignatureStatus::NotChecked(reason.into())
 }
 
-/// Checks a signature of `signature_type` made by `issuer` over `message`.
-fn check(
-    signers: &HashMap<String, Vec<u8>>,
-    issuer: &str,
-    signature_type: u32,
-    signature: &[u8],
-    message: &[u8],
-) -> SignatureStatus {
-    let Some(kind) = SignatureType::from_u32(signature_type).filter(|k| k.is_rsa_sha256()) else {
-        return not_checked("unsupported signature type");
-    };
-    let modulus = if issuer == "Root" {
-        ROOT_MODULUS.as_slice()
-    } else {
-        match signers.get(issuer) {
-            Some(modulus) => modulus.as_slice(),
-            None => return not_checked("signer not in the certificate chain"),
+/// The certificate chain as signers: modulus by "<issuer>-<subject>", names that occur twice, and
+/// the names whose certificate is trusted up to Root.
+struct Signers {
+    moduli: HashMap<String, Vec<u8>>,
+    ambiguous: HashSet<String>,
+    trusted: HashSet<String>,
+}
+
+impl Signers {
+    /// Checks a signature of `signature_type` made by `issuer` over `message`.
+    fn check(
+        &self,
+        issuer: &str,
+        signature_type: u32,
+        signature: &[u8],
+        message: &[u8],
+    ) -> SignatureStatus {
+        let Some(kind) = SignatureType::from_u32(signature_type).filter(|k| k.is_rsa_sha256())
+        else {
+            return not_checked("unsupported signature type");
+        };
+        if self.ambiguous.contains(issuer) {
+            return not_checked("ambiguous signer");
         }
-    };
-    if modulus.len() != kind.signature_len() || signature.len() != kind.signature_len() {
-        return not_checked("signer key size does not match");
+        let modulus = if issuer == "Root" {
+            ROOT_MODULUS.as_slice()
+        } else {
+            match self.moduli.get(issuer) {
+                Some(modulus) => modulus.as_slice(),
+                None => return not_checked("signer not in the certificate chain"),
+            }
+        };
+        if modulus.len() != kind.signature_len() || signature.len() != kind.signature_len() {
+            return not_checked("signer key size does not match");
+        }
+        match status(rsa_pkcs1_sha256_verify(
+            message,
+            signature,
+            modulus,
+            PUBLIC_EXPONENT,
+        )) {
+            SignatureStatus::Valid if issuer != "Root" && !self.trusted.contains(issuer) => {
+                SignatureStatus::ValidUntrusted
+            }
+            other => other,
+        }
     }
-    status(rsa_pkcs1_sha256_verify(
-        message,
-        signature,
-        modulus,
-        PUBLIC_EXPONENT,
-    ))
 }
 
 /// Checks every signature of `cia`. Contents that cannot be decrypted with `keys` get
@@ -104,26 +132,46 @@ pub fn check_signatures<S: ReadAt>(
     } else {
         Vec::new()
     };
-    let signers: HashMap<String, Vec<u8>> = cia
-        .certificates()
-        .iter()
-        .filter(|c| !c.modulus.is_empty())
-        .map(|c| (format!("{}-{}", c.issuer, c.subject), c.modulus.clone()))
-        .collect();
-    for cert in cia.certificates() {
-        let bytes = &chain[cert.offset..cert.offset + cert.len];
-        let signature_type = read_u32_be(bytes, 0);
-        let range = cert.signed_range();
-        push(
-            format!("certificate {}", cert.subject),
-            check(
-                &signers,
+    let name = |c: &crate::formats::es::Certificate| format!("{}-{}", c.issuer, c.subject);
+    let mut signers = Signers {
+        moduli: HashMap::new(),
+        ambiguous: HashSet::new(),
+        trusted: HashSet::new(),
+    };
+    for cert in cia.certificates().iter().filter(|c| !c.modulus.is_empty()) {
+        if signers
+            .moduli
+            .insert(name(cert), cert.modulus.clone())
+            .is_some()
+        {
+            signers.ambiguous.insert(name(cert));
+        }
+    }
+    // Trust grows from Root down the chain; repeat until no certificate is added.
+    let mut statuses = vec![SignatureStatus::Invalid; cia.certificates().len()];
+    loop {
+        let mut added = false;
+        for (i, cert) in cia.certificates().iter().enumerate() {
+            let bytes = &chain[cert.offset..cert.offset + cert.len];
+            statuses[i] = signers.check(
                 &cert.issuer,
-                signature_type,
+                read_u32_be(bytes, 0),
                 &cert.signature,
-                &bytes[range],
-            ),
-        );
+                &bytes[cert.signed_range()],
+            );
+            if statuses[i] == SignatureStatus::Valid
+                && !cert.modulus.is_empty()
+                && signers.trusted.insert(name(cert))
+            {
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    for (cert, status) in cia.certificates().iter().zip(statuses) {
+        push(format!("certificate {}", cert.subject), status);
     }
 
     let ticket = read_bounded(
@@ -135,8 +183,7 @@ pub fn check_signatures<S: ReadAt>(
     )?;
     push(
         "ticket".to_string(),
-        check(
-            &signers,
+        signers.check(
             &cia.ticket().issuer,
             read_u32_be(&ticket, 0),
             &ticket[4..0x104],
@@ -152,8 +199,7 @@ pub fn check_signatures<S: ReadAt>(
     )?;
     push(
         "TMD".to_string(),
-        check(
-            &signers,
+        signers.check(
             &cia.tmd().issuer,
             read_u32_be(&tmd, 0),
             &tmd[4..0x104],
@@ -259,7 +305,8 @@ mod tests {
             "ticket",
             "TMD",
         ] {
-            assert_eq!(status(&all, object), SignatureStatus::Valid, "{object}");
+            // the test "CA" is not signed by the real Root, so everything below it is untrusted
+            assert_eq!(status(&all, object), SignatureStatus::ValidUntrusted, "{object}");
         }
         assert_ne!(
             status(&all, "certificate CA00000003"),
@@ -292,12 +339,26 @@ mod tests {
             let mut cia = signed_cia();
             cia[at] ^= 1;
             let expected = if valid {
-                SignatureStatus::Valid
+                SignatureStatus::ValidUntrusted
             } else {
                 SignatureStatus::Invalid
             };
             assert_eq!(status(&statuses(&cia), object), expected, "flip at {at:#x}");
         }
+    }
+
+    #[test]
+    fn duplicate_signer_is_ambiguous() {
+        let keys = dummy_keys();
+        let mut spec = CiaSpec::sample(&keys);
+        spec.sign = true;
+        spec.extra_certs =
+            crate::test_support::cia::build_cert(0x10004, "Root-CA00000003", 1, "XS0000000c");
+        let all = statuses(&build_cia(&spec, &keys));
+        assert_eq!(
+            status(&all, "ticket"),
+            SignatureStatus::NotChecked("ambiguous signer".into())
+        );
     }
 
     #[test]

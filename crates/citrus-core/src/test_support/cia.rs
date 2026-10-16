@@ -231,6 +231,8 @@ pub struct CiaSpec {
     pub meta: Option<Vec<u8>>,
     /// Sign the chain, ticket and TMD with the test key (see [`build_signed_cert_chain`]).
     pub sign: bool,
+    /// Certificates appended to the chain (for signer-lookup tests).
+    pub extra_certs: Vec<u8>,
 }
 
 impl CiaSpec {
@@ -268,6 +270,7 @@ impl CiaSpec {
             included: vec![0, 1],
             meta: Some(build_meta(&[0x0004_0130_0000_2402], 2, true)),
             sign: false,
+            extra_certs: Vec::new(),
         }
     }
 }
@@ -356,11 +359,12 @@ pub fn build_cia(spec: &CiaSpec, keys: &KeySet) -> Vec<u8> {
         content_section.extend_from_slice(&data);
         sum += data.len();
     }
-    let certs = if spec.sign {
+    let mut certs = if spec.sign {
         build_signed_cert_chain()
     } else {
         build_cert_chain()
     };
+    certs.extend_from_slice(&spec.extra_certs);
     let meta = spec.meta.clone().unwrap_or_default();
     let mut cia = build_cia_header(
         certs.len() as u32,

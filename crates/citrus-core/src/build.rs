@@ -36,6 +36,11 @@ pub enum BuildError {
     Modified { path: String },
     #[error("the rebuilt CIA differs from the source; this is a bug, please report it")]
     NotIdentical,
+    #[error(
+        "{what} does not match the source; check {} or the project is damaged",
+        crate::error::names(keys)
+    )]
+    WrongKeys { what: String, keys: Vec<KeyName> },
     #[error("cancelled")]
     Cancelled,
 }
@@ -55,8 +60,10 @@ fn open(root: &Path, rel: &str) -> Result<FileSource, BuildError> {
     FileSource::open(&root.join(rel)).map_err(|source| read_error("project file", source))
 }
 
-fn read_all(root: &Path, rel: &str) -> Result<Vec<u8>, BuildError> {
-    std::fs::read(root.join(rel)).map_err(|source| read_error("project file", source))
+/// Reads the project file `rel` whole; more than `cap` bytes is refused before reading.
+fn read_all(root: &Path, rel: &str, cap: u64) -> Result<Vec<u8>, BuildError> {
+    let source = open(root, rel)?;
+    crate::io::read_bounded(&source, 0, source.len(), cap, "project file").map_err(BuildError::Read)
 }
 
 fn key_x(slot: u8) -> KeyName {
@@ -119,7 +126,7 @@ fn romfs_level3(
     index: &RomFsIndex,
     size: u64,
 ) -> Result<Composite, BuildError> {
-    let meta_bytes = read_all(root, meta)?;
+    let meta_bytes = read_all(root, meta, crate::formats::romfs::MAX_ROMFS_META)?;
     let data_offset = u64::from(RomFsHeader::parse(&meta_bytes)?.data_offset);
     let mut level3 = Composite::new(size);
     level3.place(0, Segment::Bytes(meta_bytes))?;
@@ -176,9 +183,19 @@ fn romfs_region(
         .romfs
         .as_ref()
         .expect("the caller checked the RomFS");
-    let ivfc = read_all(&project.root, &part.ivfc.file)?;
+    let ivfc = read_all(
+        &project.root,
+        &part.ivfc.file,
+        MASTER_HASH_OFFSET + crate::reader::ivfc::MAX_HASH_LEVEL,
+    )?;
     let header = IvfcHeader::parse(&ivfc)?;
     let layout = IvfcLayout::compute(&header)?;
+    if layout.end > size {
+        return Err(FormatError::OutOfBounds {
+            what: "IVFC levels",
+        }
+        .into());
+    }
     let [l0, l1, l2] = header.levels;
     let level3 = romfs_level3(
         &project.root,
@@ -215,15 +232,21 @@ pub fn build_ncch_image(
 ) -> Result<Box<dyn ReadAt + Send>, BuildError> {
     let root = &project.root;
     let ncch = &content.ncch;
-    let header_bytes = read_all(root, &ncch.header.file)?;
+    let header_bytes = read_all(root, &ncch.header.file, 0x200)?;
     let header = NcchHeader::parse(&header_bytes)?;
+    if header.content_size > content.size {
+        return Err(BuildError::Manifest(format!(
+            "content {:04x}: the NCCH is larger than the content",
+            content.index
+        )));
+    }
     let crypto_keys = ncch_keys(&header, ncch.stripped, keys)?;
     let mut image = Composite::new(content.size);
     image.place(0, Segment::Bytes(header_bytes))?;
 
     if let (Some(blob), Some(range)) = (&ncch.exheader, header.exheader_region()) {
         let mut plain = Composite::new(range.end - range.start);
-        plain.place(0, Segment::Bytes(read_all(root, &blob.file)?))?;
+        plain.place(0, Segment::Bytes(read_all(root, &blob.file, 0x800)?))?;
         let map = crypto_keys
             .as_ref()
             .map(|(key0, _)| KeyMap::new(key0.clone()));
@@ -241,7 +264,7 @@ pub fn build_ncch_image(
         }
     }
     if let Some(exefs) = &ncch.exefs {
-        let exefs_header_bytes = read_all(root, &exefs.header.file)?;
+        let exefs_header_bytes = read_all(root, &exefs.header.file, 0x200)?;
         let exefs_header = ExeFsHeader::parse(&exefs_header_bytes)?;
         let mut plain = Composite::new(header.exefs.size);
         plain.place(0, Segment::Bytes(exefs_header_bytes))?;
@@ -318,6 +341,7 @@ impl io::Write for Tee<'_> {
 enum Stop {
     Cancelled,
     NotIdentical,
+    WrongKeys { what: String, keys: Vec<KeyName> },
 }
 
 fn copy_all<S: ReadAt + ?Sized>(
@@ -325,7 +349,8 @@ fn copy_all<S: ReadAt + ?Sized>(
     out: &mut dyn io::Write,
     cancel: &Cancel,
     stop: &mut Option<Stop>,
-) -> io::Result<()> {
+) -> io::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
     let mut buf = vec![0u8; CHUNK_LEN];
     let mut at = 0u64;
     while at < source.len() {
@@ -335,10 +360,28 @@ fn copy_all<S: ReadAt + ?Sized>(
         }
         let n = (source.len() - at).min(CHUNK_LEN as u64) as usize;
         source.read_exact_at(at, &mut buf[..n])?;
+        hasher.update(&buf[..n]);
         out.write_all(&buf[..n])?;
         at += n as u64;
     }
-    Ok(())
+    Ok(hasher.finalize().into())
+}
+
+/// The NCCH keys to suspect when a rebuilt content does not match its TMD hash.
+fn ncch_suspects(project: &LoadedProject, part: &ContentPart) -> Vec<KeyName> {
+    let Ok(bytes) = read_all(&project.root, &part.ncch.header.file, 0x200) else {
+        return vec![];
+    };
+    match NcchHeader::parse(&bytes).map(|h| h.crypto()) {
+        Ok(NcchCrypto::Secure { method, .. }) if !part.ncch.stripped => {
+            let mut keys = vec![key_x(0x2C)];
+            if let Some(slot) = secure_key_x_slot(method).filter(|&slot| slot != 0x2C) {
+                keys.push(key_x(slot));
+            }
+            keys
+        }
+        _ => vec![],
+    }
 }
 
 fn pad_to(out: &mut Tee, offset: u64) -> io::Result<()> {
@@ -362,15 +405,36 @@ pub fn build_cia(
 ) -> Result<BuildSummary, BuildError> {
     let root = &project.root;
     let cia = &project.manifest.cia;
-    let header_bytes = read_all(root, &cia.header.file)?;
+    let header_bytes = read_all(root, &cia.header.file, 0x2020)?;
     let header = CiaHeader::parse(&header_bytes)?;
     let layout = CiaLayout::compute(&header)?;
-    let tmd_bytes = read_all(root, &cia.tmd.file)?;
+    let tmd_bytes = read_all(root, &cia.tmd.file, crate::reader::cia::TMD_CAP)?;
     let tmd = Tmd::parse(&tmd_bytes)?;
-    let ticket_bytes = read_all(root, &cia.ticket.file)?;
+    let ticket_bytes = read_all(root, &cia.ticket.file, crate::reader::cia::TICKET_CAP)?;
     let ticket = Ticket::parse(&ticket_bytes)?;
     let placed = place_contents(&header, &layout, &tmd)?;
+    let common_key_index = ticket.common_key_index;
 
+    // Sizes from the project must agree with each other before anything is written, so a crafted
+    // project cannot make build write an arbitrarily large file.
+    if layout.end != project.manifest.source.size {
+        return Err(BuildError::Manifest(
+            "the CIA layout does not match the source size".to_string(),
+        ));
+    }
+    for content in &placed {
+        let matches = project
+            .manifest
+            .content
+            .iter()
+            .any(|part| part.index == content.chunk.index && part.size == content.chunk.size);
+        if !matches {
+            return Err(BuildError::Manifest(format!(
+                "content {:04x} does not match the TMD",
+                content.chunk.index
+            )));
+        }
+    }
     // Every content image first: missing keys or a changed RomFS fail before anything is written.
     let mut contents = Vec::new();
     let mut title_key = None;
@@ -398,10 +462,16 @@ pub fn build_cia(
         (layout.tmd_offset, tmd_bytes),
     ];
     if let Some(certs) = &cia.certs {
-        blobs.push((layout.cert_offset, read_all(root, &certs.file)?));
+        blobs.push((
+            layout.cert_offset,
+            read_all(root, &certs.file, crate::reader::cia::CERT_CHAIN_CAP)?,
+        ));
     }
     let meta = match (&cia.meta, layout.meta_offset) {
-        (Some(blob), Some(offset)) => Some((offset, read_all(root, &blob.file)?)),
+        (Some(blob), Some(offset)) => Some((
+            offset,
+            read_all(root, &blob.file, crate::reader::cia::META_CAP)?,
+        )),
         _ => None,
     };
     blobs.sort_by_key(|(offset, _)| *offset);
@@ -428,15 +498,26 @@ pub fn build_cia(
             }
             for (offset, part, image) in &contents {
                 pad_to(&mut out, *offset)?;
-                if part.stored_encrypted {
+                let hash = if part.stored_encrypted {
                     let mut iv = [0u8; 16];
                     iv[..2].copy_from_slice(&part.index.to_be_bytes());
                     let key = title_key.as_ref().expect("derived above");
                     let mut cbc = CbcEncryptWriter::new(&mut out, key, iv);
-                    copy_all(&**image, &mut cbc, cancel, &mut stop)?;
+                    let hash = copy_all(&**image, &mut cbc, cancel, &mut stop)?;
                     cbc.finish()?;
+                    hash
                 } else {
-                    copy_all(&**image, &mut out, cancel, &mut stop)?;
+                    copy_all(&**image, &mut out, cancel, &mut stop)?
+                };
+                let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+                if hex != part.sha256 {
+                    stop = Some(Stop::WrongKeys {
+                        what: format!("content {:04x}", part.index),
+                        keys: ncch_suspects(project, part),
+                    });
+                    return Err(io::Error::other(
+                        "a rebuilt content differs from its TMD hash",
+                    ));
                 }
             }
             if let Some((offset, blob)) = &meta {
@@ -448,7 +529,22 @@ pub fn build_cia(
             let hash: [u8; 32] = out.hasher.finalize().into();
             let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
             if hex != expected {
-                stop = Some(Stop::NotIdentical);
+                // Every content matched its TMD hash, so the CBC layer is the likely culprit.
+                stop = Some(
+                    if contents.iter().any(|(_, part, _)| part.stored_encrypted) {
+                        Stop::WrongKeys {
+                            what: "CIA".to_string(),
+                            keys: vec![
+                                key_x(0x3D),
+                                KeyName::CommonY {
+                                    index: common_key_index,
+                                },
+                            ],
+                        }
+                    } else {
+                        Stop::NotIdentical
+                    },
+                );
                 return Err(io::Error::other("the rebuilt CIA differs from the source"));
             }
             Ok(())
@@ -461,6 +557,7 @@ pub fn build_cia(
         }),
         (Err(_), Some(Stop::Cancelled)) => Err(BuildError::Cancelled),
         (Err(_), Some(Stop::NotIdentical)) => Err(BuildError::NotIdentical),
+        (Err(_), Some(Stop::WrongKeys { what, keys })) => Err(BuildError::WrongKeys { what, keys }),
         (Err(err), None) => Err(err.into()),
     }
 }
@@ -593,6 +690,80 @@ mod tests {
             matches!(result, Err(BuildError::Read(ReadError::MissingKeys { ref keys })) if keys == &[x25]),
             "{result:?}"
         );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn wrong_keys_are_named() {
+        let (dir, _cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), false));
+        let project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        let target = dir.path().join("rebuilt.cia");
+        let x = |slot| crate::keys::KeyName::Slot {
+            slot,
+            kind: crate::keys::KeyKind::X,
+        };
+        let mut wrong_ncch = dummy_keys();
+        wrong_ncch
+            .insert(x(0x25), crate::keys::AesKey::from_bytes([0x99; 16]))
+            .unwrap();
+        let result = build_cia(
+            &project,
+            &wrong_ncch,
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        assert!(
+            matches!(result, Err(BuildError::WrongKeys { ref what, ref keys }) if what == "content 0000" && keys == &[x(0x2C), x(0x25)]),
+            "{result:?}"
+        );
+        let common0 = crate::keys::KeyName::CommonY { index: 0 };
+        let mut wrong_common = dummy_keys();
+        wrong_common
+            .insert(common0, crate::keys::AesKey::from_bytes([0x99; 16]))
+            .unwrap();
+        let result = build_cia(
+            &project,
+            &wrong_common,
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        assert!(
+            matches!(result, Err(BuildError::WrongKeys { ref what, ref keys }) if what == "CIA" && keys == &[x(0x3D), common0]),
+            "{result:?}"
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn crafted_sizes_are_refused_before_writing() {
+        let (dir, _cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), false));
+        let mut project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        project.manifest.content[0].size = 1 << 50;
+        let target = dir.path().join("rebuilt.cia");
+        let result = build_cia(
+            &project,
+            &dummy_keys(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        assert!(matches!(result, Err(BuildError::Manifest(_))), "{result:?}");
+        let mut project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        project.manifest.source.size += 1;
+        let result = build_cia(
+            &project,
+            &dummy_keys(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        assert!(matches!(result, Err(BuildError::Manifest(_))), "{result:?}");
         assert!(!target.exists());
     }
 
