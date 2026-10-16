@@ -194,13 +194,41 @@ impl RomFsIndex {
     }
 }
 
-/// A project whose every file and blob still has its manifest hash.
+/// What the user changed in one content, compared with the manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContentChanges {
+    pub exheader: bool,
+    pub logo: bool,
+    pub plain: bool,
+    /// ExeFS names (as in the ExeFS header) whose file changed.
+    pub exefs: Vec<String>,
+    /// `None` when the RomFS tree is unchanged.
+    pub romfs: Option<RomFsChanges>,
+}
+
+/// A changed RomFS: the whole current tree plus what differs from `romfs.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RomFsChanges {
+    /// Every file of the tree now, '/'-joined, sorted.
+    pub files: Vec<String>,
+    /// Every directory of the tree now (empty ones included, the root not), sorted.
+    pub dirs: Vec<String>,
+    pub changed: Vec<String>,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+/// A project whose `.citrus/` blobs still have their manifest hashes, with the user's changes.
 #[derive(Debug)]
 pub struct LoadedProject {
     pub root: PathBuf,
     pub manifest: Manifest,
     /// The RomFS index of each content (same order as `manifest.content`).
     pub romfs: Vec<Option<RomFsIndex>>,
+    /// The changes of each content (same order as `manifest.content`).
+    pub changes: Vec<ContentChanges>,
+    /// The file names in `patches/`, in byte order.
+    pub patches: Vec<String>,
 }
 
 /// Lowercase hex of a SHA-256.
@@ -339,21 +367,6 @@ fn project_root_hint(dir: &Path) -> &Path {
     root
 }
 
-/// Fails with `Modified` for the first entry of `actual` not in `expected`, or the reverse.
-fn same_set(
-    prefix: &str,
-    actual: &BTreeSet<String>,
-    expected: &BTreeSet<String>,
-) -> Result<(), BuildError> {
-    if let Some(extra) = actual.difference(expected).next() {
-        return Err(modified(format!("{prefix}/{extra}")));
-    }
-    if let Some(missing) = expected.difference(actual).next() {
-        return Err(modified(format!("{prefix}/{missing}")));
-    }
-    Ok(())
-}
-
 impl LoadedProject {
     /// Loads the project at `root` and checks that nothing in it was changed.
     pub fn load(root: &Path, cancel: &Cancel) -> Result<LoadedProject, BuildError> {
@@ -381,6 +394,7 @@ impl LoadedProject {
             check_blob(root, blob, cancel)?;
         }
         let mut romfs = Vec::new();
+        let mut all_changes = Vec::new();
         for content in &manifest.content {
             if content.folder != content_folder(content.index) {
                 return Err(BuildError::Manifest(format!(
@@ -390,18 +404,44 @@ impl LoadedProject {
                 )));
             }
             let ncch = &content.ncch;
+            let mut changes = ContentChanges::default();
             check_blob(root, &ncch.header, cancel)?;
-            for blob in [&ncch.exheader, &ncch.logo, &ncch.plain]
-                .into_iter()
-                .flatten()
-            {
-                check_blob(root, blob, cancel)?;
+            if let Some(blob) = &ncch.exheader {
+                let size = fs::symlink_metadata(inside(root, &blob.file)?)
+                    .map(|meta| meta.len())
+                    .unwrap_or(0x800);
+                if size != 0x800 {
+                    return Err(BuildError::Manifest(format!(
+                        "{} must be exactly 0x800 bytes",
+                        blob.file
+                    )));
+                }
+            }
+            for (blob, flag) in [
+                (&ncch.exheader, &mut changes.exheader),
+                (&ncch.logo, &mut changes.logo),
+                (&ncch.plain, &mut changes.plain),
+            ] {
+                if let Some(blob) = blob {
+                    *flag = file_hash(root, &blob.file, cancel)? != blob.sha256;
+                }
             }
             if let Some(exefs) = &ncch.exefs {
                 check_blob(root, &exefs.header, cancel)?;
                 let mut expected = BTreeSet::new();
+                let (files, _) = listing(&root.join(&content.folder).join("exefs"))?;
                 for file in &exefs.files {
-                    check_blob(root, &file.file, cancel)?;
+                    let name = file
+                        .file
+                        .file
+                        .strip_prefix(&format!("{}/exefs/", content.folder))
+                        .unwrap_or(&file.file.file);
+                    if !files.contains(name) {
+                        return Err(exefs_set_error(&content.folder));
+                    }
+                    if file_hash(root, &file.file.file, cancel)? != file.file.sha256 {
+                        changes.exefs.push(file.name.clone());
+                    }
                     if let Some(original) = &file.compressed {
                         check_blob(root, original, cancel)?;
                     }
@@ -414,8 +454,9 @@ impl LoadedProject {
                             .to_string(),
                     );
                 }
-                let (files, _) = listing(&root.join(&content.folder).join("exefs"))?;
-                same_set(&format!("{}/exefs", content.folder), &files, &expected)?;
+                if files != expected {
+                    return Err(exefs_set_error(&content.folder));
+                }
             }
             romfs.push(match &ncch.romfs {
                 None => None,
@@ -437,28 +478,94 @@ impl LoadedProject {
                         .collect();
                     let expected_files: BTreeSet<String> =
                         index.files.iter().map(|f| f.path.clone()).collect();
-                    same_set(&prefix, &files, &expected_files)?;
-                    same_set(&prefix, &dirs, &expected_dirs)?;
-                    for file in &index.files {
+                    let mut tree = RomFsChanges {
+                        files: files.iter().cloned().collect(),
+                        dirs: dirs.iter().cloned().collect(),
+                        changed: Vec::new(),
+                        added: files.difference(&expected_files).cloned().collect(),
+                        removed: expected_files.difference(&files).cloned().collect(),
+                    };
+                    for file in index.files.iter().filter(|f| files.contains(&f.path)) {
                         let rel = format!("{prefix}/{}", file.path);
                         if file_hash(root, &rel, cancel)? != file.sha256 {
-                            return Err(modified(rel));
+                            tree.changed.push(file.path.clone());
                         }
+                    }
+                    tree.changed.sort();
+                    let unchanged = tree.changed.is_empty()
+                        && tree.added.is_empty()
+                        && tree.removed.is_empty()
+                        && dirs == expected_dirs;
+                    if !unchanged {
+                        changes.romfs = Some(tree);
                     }
                     Some(index)
                 }
             });
+            all_changes.push(changes);
         }
         let (patches, patch_dirs) = listing(&root.join("patches"))?;
-        if let Some(entry) = patches.iter().chain(patch_dirs.iter()).next() {
-            return Err(modified(format!("patches/{entry}")));
+        if let Some(dir) = patch_dirs.iter().next() {
+            return Err(BuildError::Manifest(format!(
+                "patches/ may hold only patch files, not the folder patches/{dir}"
+            )));
         }
         Ok(LoadedProject {
             root: root.to_path_buf(),
             manifest,
             romfs,
+            changes: all_changes,
+            patches: patches.into_iter().collect(),
         })
     }
+
+    /// No file differs from the manifest and `patches/` is empty.
+    pub fn is_unchanged(&self) -> bool {
+        self.first_change().is_none()
+    }
+
+    /// The project-relative path of the first change, for messages.
+    pub fn first_change(&self) -> Option<String> {
+        for (content, changes) in self.manifest.content.iter().zip(&self.changes) {
+            let folder = &content.folder;
+            for (changed, name) in [
+                (changes.exheader, "exheader.bin"),
+                (changes.logo, "logo.bin"),
+                (changes.plain, "plain.bin"),
+            ] {
+                if changed {
+                    return Some(format!("{folder}/{name}"));
+                }
+            }
+            if let Some(name) = changes.exefs.first() {
+                let file = content
+                    .ncch
+                    .exefs
+                    .iter()
+                    .flat_map(|exefs| &exefs.files)
+                    .find(|file| &file.name == name)
+                    .map(|file| file.file.file.clone());
+                return file.or_else(|| Some(format!("{folder}/exefs")));
+            }
+            if let Some(romfs) = &changes.romfs {
+                let path = [&romfs.changed, &romfs.added, &romfs.removed]
+                    .into_iter()
+                    .flatten()
+                    .next();
+                return Some(match path {
+                    Some(path) => format!("{folder}/romfs/{path}"),
+                    None => format!("{folder}/romfs"),
+                });
+            }
+        }
+        self.patches.first().map(|name| format!("patches/{name}"))
+    }
+}
+
+fn exefs_set_error(folder: &str) -> BuildError {
+    BuildError::Manifest(format!(
+        "{folder}/exefs: ExeFS files can be edited, but not added or removed"
+    ))
 }
 
 #[cfg(test)]
@@ -504,25 +611,111 @@ mod tests {
         assert!(project.romfs.iter().all(Option::is_some));
     }
 
+    fn load(root: &std::path::Path) -> LoadedProject {
+        LoadedProject::load(root, &Cancel::default()).unwrap()
+    }
+
+    fn manifest_error(root: &std::path::Path) -> String {
+        match LoadedProject::load(root, &Cancel::default()) {
+            Err(BuildError::Manifest(message)) => message,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
     #[test]
-    fn edited_file_is_refused() {
+    fn unchanged_project_has_no_changes() {
+        let (_dir, root) = extracted();
+        let project = load(&root);
+        assert!(project.is_unchanged());
+        assert_eq!(project.first_change(), None);
+        assert!(
+            project
+                .changes
+                .iter()
+                .all(|c| *c == ContentChanges::default())
+        );
+    }
+
+    #[test]
+    fn edited_file_is_reported() {
         let (_dir, root) = extracted();
         std::fs::write(root.join("0000/romfs/a.txt"), b"hellO").unwrap();
-        assert_eq!(modified(&root), "0000/romfs/a.txt");
+        let project = load(&root);
+        let romfs = project.changes[0].romfs.as_ref().unwrap();
+        assert_eq!(romfs.changed, ["a.txt"]);
+        assert!(romfs.added.is_empty() && romfs.removed.is_empty());
+        assert!(romfs.files.contains(&"a.txt".to_string()));
+        assert!(!project.is_unchanged());
+        assert_eq!(project.first_change().as_deref(), Some("0000/romfs/a.txt"));
     }
 
     #[test]
-    fn extra_romfs_file_is_refused() {
+    fn added_romfs_file_is_reported() {
         let (_dir, root) = extracted();
         std::fs::write(root.join("0000/romfs/new.bin"), b"new").unwrap();
-        assert_eq!(modified(&root), "0000/romfs/new.bin");
+        let project = load(&root);
+        assert_eq!(
+            project.changes[0].romfs.as_ref().unwrap().added,
+            ["new.bin"]
+        );
     }
 
     #[test]
-    fn missing_file_is_refused() {
+    fn removed_romfs_file_is_reported() {
+        let (_dir, root) = extracted();
+        std::fs::remove_file(root.join("0000/romfs/a.txt")).unwrap();
+        let project = load(&root);
+        let romfs = project.changes[0].romfs.as_ref().unwrap();
+        assert_eq!(romfs.removed, ["a.txt"]);
+        assert!(!romfs.files.contains(&"a.txt".to_string()));
+    }
+
+    #[test]
+    fn empty_romfs_dir_is_kept_in_the_tree() {
+        let (_dir, root) = extracted();
+        std::fs::create_dir(root.join("0000/romfs/empty")).unwrap();
+        let project = load(&root);
+        let romfs = project.changes[0].romfs.as_ref().unwrap();
+        assert!(romfs.dirs.contains(&"empty".to_string()));
+    }
+
+    #[test]
+    fn edited_icon_is_reported() {
+        let (_dir, root) = extracted();
+        std::fs::write(root.join("0000/exefs/icon.bin"), b"icon").unwrap();
+        assert_eq!(load(&root).changes[0].exefs, ["icon"]);
+    }
+
+    #[test]
+    fn edited_exheader_is_reported() {
+        let (_dir, root) = extracted();
+        let path = root.join("0000/exheader.bin");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let changes = &load(&root).changes[0];
+        assert!(changes.exheader && !changes.logo && !changes.plain);
+    }
+
+    #[test]
+    fn removed_exefs_file_is_refused() {
         let (_dir, root) = extracted();
         std::fs::remove_file(root.join("0000/exefs/icon.bin")).unwrap();
-        assert_eq!(modified(&root), "0000/exefs/icon.bin");
+        assert!(manifest_error(&root).contains("ExeFS"));
+    }
+
+    #[test]
+    fn added_exefs_file_is_refused() {
+        let (_dir, root) = extracted();
+        std::fs::write(root.join("0000/exefs/extra.bin"), b"x").unwrap();
+        assert!(manifest_error(&root).contains("ExeFS"));
+    }
+
+    #[test]
+    fn exheader_must_keep_its_size() {
+        let (_dir, root) = extracted();
+        std::fs::write(root.join("0000/exheader.bin"), vec![0u8; 0x7FF]).unwrap();
+        assert!(manifest_error(&root).contains("0x800"));
     }
 
     #[test]
@@ -583,10 +776,21 @@ mod tests {
     }
 
     #[test]
-    fn patches_must_be_empty() {
+    fn patches_are_listed() {
         let (_dir, root) = extracted();
-        std::fs::write(root.join("patches/code.ips"), b"PATCH").unwrap();
-        assert_eq!(modified(&root), "patches/code.ips");
+        std::fs::write(root.join("patches/b.ips"), b"PATCH").unwrap();
+        std::fs::write(root.join("patches/a.bps"), b"BPS1").unwrap();
+        let project = load(&root);
+        assert_eq!(project.patches, ["a.bps", "b.ips"]);
+        assert!(!project.is_unchanged());
+        assert_eq!(project.first_change().as_deref(), Some("patches/a.bps"));
+    }
+
+    #[test]
+    fn subdirectory_in_patches_is_refused() {
+        let (_dir, root) = extracted();
+        std::fs::create_dir(root.join("patches/sub")).unwrap();
+        assert!(manifest_error(&root).contains("patches"));
     }
 
     use super::*;

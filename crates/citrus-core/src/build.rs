@@ -439,6 +439,9 @@ pub fn build_cia(
     cancel: &Cancel,
 ) -> Result<BuildSummary, BuildError> {
     let root = &project.root;
+    if let Some(path) = project.first_change() {
+        return Err(BuildError::Modified { path });
+    }
     if is_inside(root, target) {
         return Err(BuildError::TargetInsideProject {
             target: target.to_path_buf(),
@@ -851,6 +854,26 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    }
+
+    #[test]
+    fn build_cia_refuses_changed_project() {
+        let (dir, _cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), false));
+        std::fs::write(root.join("0000/romfs/a.txt"), b"changed").unwrap();
+        let project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        let result = build_cia(
+            &project,
+            &dummy_keys(),
+            &dir.path().join("out.cia"),
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        assert!(
+            matches!(result, Err(BuildError::Modified { ref path }) if path == "0000/romfs/a.txt"),
+            "{result:?}"
+        );
+        assert!(!dir.path().join("out.cia").exists());
     }
 
     #[test]
