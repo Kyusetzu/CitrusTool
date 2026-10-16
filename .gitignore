@@ -25,9 +25,11 @@ sector0x96.mem
 seeddb.bin
 movable.sed
 aes_keys.txt
+keys.txt
 encTitleKeys.bin
 decTitleKeys.bin
 /keys/
+dumps/
 citrustool-[0-9]*/
 
 # Extracted game content
