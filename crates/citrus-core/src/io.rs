@@ -239,6 +239,109 @@ pub fn copy_range<S: ReadAt + ?Sized>(
     Ok(hasher.finalize().into())
 }
 
+/// One placed part of a [`Composite`].
+pub enum Segment {
+    /// `len` zero bytes.
+    Zero(u64),
+    /// Bytes held in memory (blobs, headers, hash levels).
+    Bytes(Vec<u8>),
+    /// Bytes read from another source (project files, nested composites, decryption views).
+    Source(Box<dyn ReadAt + Send>),
+}
+
+impl Segment {
+    fn len(&self) -> u64 {
+        match self {
+            Segment::Zero(len) => *len,
+            Segment::Bytes(bytes) => bytes.len() as u64,
+            Segment::Source(source) => source.len(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Segment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Segment::Zero(len) => write!(f, "Zero({len:#x})"),
+            Segment::Bytes(bytes) => write!(f, "Bytes({:#x} bytes)", bytes.len()),
+            Segment::Source(source) => write!(f, "Source({:#x} bytes)", source.len()),
+        }
+    }
+}
+
+/// A virtual file of a fixed length stitched from segments; unplaced bytes read as zero.
+#[derive(Debug)]
+pub struct Composite {
+    len: u64,
+    /// Sorted by offset, never overlapping.
+    segments: Vec<(u64, Segment)>,
+}
+
+impl Composite {
+    pub fn new(len: u64) -> Composite {
+        Composite {
+            len,
+            segments: Vec::new(),
+        }
+    }
+
+    /// Places `segment` at `offset`; overlaps and segments past the end are rejected.
+    pub fn place(&mut self, offset: u64, segment: Segment) -> Result<(), FormatError> {
+        let bad = FormatError::BadValue {
+            what: "composite layout",
+        };
+        let end = offset.checked_add(segment.len()).ok_or(bad.clone())?;
+        if end > self.len {
+            return Err(bad);
+        }
+        if segment.len() == 0 {
+            return Ok(());
+        }
+        let at = self.segments.partition_point(|(start, _)| *start < offset);
+        let overlaps_previous = at > 0 && {
+            let (start, previous) = &self.segments[at - 1];
+            start + previous.len() > offset
+        };
+        let overlaps_next = self.segments.get(at).is_some_and(|(start, _)| *start < end);
+        if overlaps_previous || overlaps_next {
+            return Err(bad);
+        }
+        self.segments.insert(at, (offset, segment));
+        Ok(())
+    }
+}
+
+impl ReadAt for Composite {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        check_range(offset, buf.len(), self.len)?;
+        buf.fill(0);
+        let end = offset + buf.len() as u64;
+        let first = self
+            .segments
+            .partition_point(|(start, segment)| start + segment.len() <= offset);
+        for (start, segment) in &self.segments[first..] {
+            if *start >= end {
+                break;
+            }
+            let from = offset.max(*start);
+            let to = end.min(start + segment.len());
+            let out = &mut buf[(from - offset) as usize..(to - offset) as usize];
+            match segment {
+                Segment::Zero(_) => {}
+                Segment::Bytes(bytes) => {
+                    out.copy_from_slice(&bytes[(from - start) as usize..(to - start) as usize])
+                }
+                Segment::Source(source) => source.read_exact_at(from - start, out)?,
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,6 +413,35 @@ mod tests {
         cancel.cancel();
         let err = copy_range(&data[..], 0, 4, &mut Vec::new(), &cancel).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn composite_reads_across_segments() {
+        let mut composite = Composite::new(0x40);
+        composite.place(0, Segment::Bytes(vec![1; 0x10])).unwrap();
+        let tail: Vec<u8> = (0..0x10).collect();
+        composite
+            .place(0x20, Segment::Source(Box::new(tail.clone())))
+            .unwrap();
+        let mut buf = vec![0xEEu8; 0x30];
+        composite.read_exact_at(0x08, &mut buf).unwrap();
+        let mut expected = vec![1u8; 8];
+        expected.extend([0u8; 0x10]);
+        expected.extend(&tail);
+        expected.extend([0u8; 0x8]);
+        assert_eq!(buf, expected);
+        assert_eq!(
+            composite.place(0x0F, Segment::Zero(2)),
+            Err(FormatError::BadValue {
+                what: "composite layout"
+            })
+        );
+        assert_eq!(
+            composite.place(0x3F, Segment::Zero(2)),
+            Err(FormatError::BadValue {
+                what: "composite layout"
+            })
+        );
     }
 
     #[test]

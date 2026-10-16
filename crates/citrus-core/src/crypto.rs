@@ -124,6 +124,74 @@ pub fn aes_cbc_encrypt(key: &AesKey, iv: &[u8; 16], data: &mut [u8]) -> Result<(
     Ok(())
 }
 
+/// Streams AES-128-CBC encryption into `inner`: full 16-byte blocks are encrypted as they arrive,
+/// at most 15 bytes wait in a buffer. [`CbcEncryptWriter::finish`] fails if bytes remain.
+pub struct CbcEncryptWriter<W: std::io::Write> {
+    inner: W,
+    cipher: Box<Aes128>,
+    chain: [u8; 16],
+    pending: Vec<u8>,
+}
+
+impl<W: std::io::Write> CbcEncryptWriter<W> {
+    pub fn new(inner: W, key: &AesKey, iv: [u8; 16]) -> CbcEncryptWriter<W> {
+        CbcEncryptWriter {
+            inner,
+            cipher: Box::new(cipher(key)),
+            chain: iv,
+            pending: Vec::with_capacity(BLOCK_LEN),
+        }
+    }
+
+    fn encrypt_block(&mut self, block: &[u8]) -> std::io::Result<()> {
+        let mut data = [0u8; 16];
+        for (out, (plain, chain)) in data.iter_mut().zip(block.iter().zip(self.chain)) {
+            *out = plain ^ chain;
+        }
+        let mut out = data.into();
+        self.cipher.encrypt_block(&mut out);
+        self.chain = out.into();
+        self.inner.write_all(&self.chain)
+    }
+
+    /// Returns the inner writer; fails with `InvalidInput` when the data was not block-aligned.
+    pub fn finish(mut self) -> std::io::Result<W> {
+        if !self.pending.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "AES-CBC data is not a multiple of 16 bytes",
+            ));
+        }
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for CbcEncryptWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut rest = buf;
+        if !self.pending.is_empty() {
+            let take = (BLOCK_LEN - self.pending.len()).min(rest.len());
+            self.pending.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.pending.len() == BLOCK_LEN {
+                let block = std::mem::take(&mut self.pending);
+                self.encrypt_block(&block)?;
+            }
+        }
+        let full = rest.len() / BLOCK_LEN * BLOCK_LEN;
+        for block in rest[..full].chunks_exact(BLOCK_LEN) {
+            self.encrypt_block(block)?;
+        }
+        self.pending.extend_from_slice(&rest[full..]);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Checks an RSA PKCS#1 v1.5 signature over SHA-256(`message`) against a public key (big-endian
 /// modulus of 256 or 512 bytes, small public exponent). Any malformed input gives `false`.
 pub fn rsa_pkcs1_sha256_verify(
@@ -193,6 +261,27 @@ pub fn rsa_pkcs1_sha256_sign(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cbc_writer_matches_whole_buffer_encryption() {
+        let key = AesKey::from_bytes([0x33; 16]);
+        let data: Vec<u8> = (0..80).map(|i| (i * 5) as u8).collect();
+        let mut expected = data.clone();
+        aes_cbc_encrypt(&key, &[7; 16], &mut expected).unwrap();
+        let mut writer = CbcEncryptWriter::new(Vec::new(), &key, [7; 16]);
+        let mut at = 0;
+        for piece in [1, 15, 17, 40, 7] {
+            std::io::Write::write_all(&mut writer, &data[at..at + piece]).unwrap();
+            at += piece;
+        }
+        assert!(writer.finish().unwrap() == expected, "streamed CBC differs");
+        let mut partial = CbcEncryptWriter::new(Vec::new(), &key, [7; 16]);
+        std::io::Write::write_all(&mut partial, &data[..73]).unwrap();
+        assert_eq!(
+            partial.finish().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
     #[test]
     fn verify_accepts_its_own_encoding_and_rejects_changes() {
         let mut e1 = [0u8; 256];
