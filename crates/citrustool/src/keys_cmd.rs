@@ -1,29 +1,156 @@
+use std::fmt;
 use std::io::{self, ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use citrus_core::keys::{
-    KeyFileError, KeyName, ParsedKeyFile, TITLE_KEYS, default_key_file, load_key_file,
+    KeyFileError, KeyFileFormat, KeyFileWarning, KeyName, ParsedKeyFile, TITLE_KEYS,
+    default_key_file, load_key_file, write_key_file,
 };
+use citrus_core::output::{WriteOptions, write_file_atomic};
+use clap::ValueEnum;
+
+/// The key file format `citrustool keys export` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ExportFormat {
+    /// Azahar's `keys.txt`, with the `:AES` section
+    Azahar,
+    /// Citra's `aes_keys.txt`, without sections
+    Legacy,
+}
+
+impl ExportFormat {
+    /// The name the format has on the command line.
+    fn name(self) -> &'static str {
+        match self {
+            ExportFormat::Azahar => "azahar",
+            ExportFormat::Legacy => "legacy",
+        }
+    }
+}
+
+impl fmt::Display for ExportFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl From<ExportFormat> for KeyFileFormat {
+    fn from(format: ExportFormat) -> KeyFileFormat {
+        match format {
+            ExportFormat::Azahar => KeyFileFormat::Azahar,
+            ExportFormat::Legacy => KeyFileFormat::Legacy,
+        }
+    }
+}
 
 /// `citrustool keys status`: reports which keys for 3DS titles a key file has.
 ///
 /// Prints key names and states only, never key values. Without `keys`, the
 /// default key file in the config directory is read.
 pub fn run_status(keys: Option<&Path>) -> Result<()> {
-    let Some(path) = keys.map(Path::to_path_buf).or_else(default_key_file) else {
-        bail!("cannot determine the config directory; use --keys or set CITRUSTOOL_CONFIG_DIR");
-    };
-    let parsed = match load_key_file(&path) {
-        Ok(parsed) => parsed,
+    let path = resolve_key_file(keys)?;
+    let parsed = load_own_key_file(&path)?;
+    io::stdout().write_all(render_status(&path, &parsed).as_bytes())?;
+    Ok(())
+}
+
+/// `citrustool keys import`: copies the keys of `file` (an Azahar `keys.txt` or
+/// a legacy Citra `aes_keys.txt`) into the default key file, in Azahar format.
+///
+/// `file` is only read. Its warnings are shown, but never any key value.
+pub fn run_import(file: &Path, force: bool) -> Result<()> {
+    let target = resolve_key_file(None)?;
+    let parsed = load_key_file(file)?;
+    let mut stdout = io::stdout();
+    stdout.write_all(render_warnings(&parsed.warnings).as_bytes())?;
+    if parsed.keys.is_empty() {
+        bail!("no keys found in {}", file.display());
+    }
+    let text = write_key_file(&parsed.keys, KeyFileFormat::Azahar);
+    write_file_atomic(
+        &target,
+        &[file],
+        WriteOptions {
+            force,
+            private: true,
+        },
+        |w| w.write_all(text.as_bytes()),
+    )?;
+    writeln!(
+        stdout,
+        "Imported {} keys into {}",
+        parsed.keys.len(),
+        target.display()
+    )?;
+    Ok(())
+}
+
+/// `citrustool keys export`: writes the keys of `keys` (default: the key file in
+/// the config directory) to `output` in the chosen format.
+///
+/// The key file is only read, and `output` is never allowed to be that file.
+pub fn run_export(
+    output: &Path,
+    format: ExportFormat,
+    keys: Option<&Path>,
+    force: bool,
+) -> Result<()> {
+    let key_file = resolve_key_file(keys)?;
+    let parsed = load_own_key_file(&key_file)?;
+    let text = write_key_file(&parsed.keys, format.into());
+    write_file_atomic(
+        output,
+        &[&key_file],
+        WriteOptions {
+            force,
+            private: true,
+        },
+        |w| w.write_all(text.as_bytes()),
+    )?;
+    writeln!(
+        io::stdout(),
+        "Wrote {} keys to {} ({format} format)",
+        parsed.keys.len(),
+        output.display()
+    )?;
+    Ok(())
+}
+
+/// The key file to use: `keys` if given, otherwise the default one.
+fn resolve_key_file(keys: Option<&Path>) -> Result<PathBuf> {
+    keys.map(Path::to_path_buf)
+        .or_else(default_key_file)
+        .ok_or_else(|| {
+            anyhow!(
+                "cannot determine the config directory; use --keys or set CITRUSTOOL_CONFIG_DIR"
+            )
+        })
+}
+
+/// Loads CitrusTool's own key file, pointing at `keys import` when it is missing.
+fn load_own_key_file(path: &Path) -> Result<ParsedKeyFile> {
+    match load_key_file(path) {
+        Ok(parsed) => Ok(parsed),
         Err(KeyFileError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => bail!(
             "no key file at {}; run `citrustool keys import <file>` first",
             path.display()
         ),
-        Err(err) => return Err(err.into()),
-    };
-    io::stdout().write_all(render_status(&path, &parsed).as_bytes())?;
-    Ok(())
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// The warnings block of a report: a heading and one indented line per warning,
+/// or nothing when there are no warnings. Warnings never contain key values.
+fn render_warnings(warnings: &[KeyFileWarning]) -> String {
+    if warnings.is_empty() {
+        return String::new();
+    }
+    let lines: String = warnings
+        .iter()
+        .map(|warning| format!("  {warning}\n"))
+        .collect();
+    format!("Warnings:\n{lines}")
 }
 
 /// The status report for the key file at `path`, which was read as `parsed`.
@@ -49,13 +176,9 @@ fn render_status(path: &Path, parsed: &ParsedKeyFile) -> String {
         .count();
     lines.push(format!("Other keys in file: {other}"));
 
-    if !parsed.warnings.is_empty() {
-        lines.push("Warnings:".to_string());
-        lines.extend(parsed.warnings.iter().map(|warning| format!("  {warning}")));
-    }
-
     let mut report = lines.join("\n");
     report.push('\n');
+    report.push_str(&render_warnings(&parsed.warnings));
     report
 }
 
@@ -111,6 +234,31 @@ Warnings:
   line 2: invalid value for slot0x2CKeyX (expected 32 hex digits)
 ";
         assert_eq!(report, expected);
+    }
+
+    #[test]
+    fn export_format_names_match_the_command_line_values() {
+        for format in ExportFormat::value_variants() {
+            let value = format.to_possible_value().expect("variant is not skipped");
+            assert_eq!(format.to_string(), value.get_name());
+        }
+    }
+
+    #[test]
+    fn export_formats_map_to_the_matching_key_file_formats() {
+        assert_eq!(
+            KeyFileFormat::from(ExportFormat::Azahar),
+            KeyFileFormat::Azahar
+        );
+        assert_eq!(
+            KeyFileFormat::from(ExportFormat::Legacy),
+            KeyFileFormat::Legacy
+        );
+    }
+
+    #[test]
+    fn warnings_block_is_empty_without_warnings() {
+        assert_eq!(render_warnings(&[]), "");
     }
 
     #[test]

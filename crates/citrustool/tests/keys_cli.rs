@@ -58,3 +58,229 @@ fn status_reports_warnings_without_values() {
         ))
         .stdout(predicate::str::contains("NOTAKEY123").not());
 }
+
+fn key_text() -> String {
+    format!("slot0x2CKeyX={}\ncommon0={}\n", hex(0), hex(0x10))
+}
+
+#[test]
+fn import_writes_normalized_private_key_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let source = dir.path().join("aes_keys.txt");
+    std::fs::write(&source, key_text()).unwrap();
+    citrustool(&config)
+        .args(["keys", "import"])
+        .arg(&source)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Imported 2 keys into"));
+    let written = std::fs::read_to_string(config.join("keys.txt")).unwrap();
+    assert!(written.starts_with("# CitrusTool key file. Keep it private.\n:AES\n"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(config.join("keys.txt"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn import_creates_missing_config_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("does/not/exist");
+    let source = dir.path().join("aes_keys.txt");
+    std::fs::write(&source, key_text()).unwrap();
+    citrustool(&config)
+        .args(["keys", "import"])
+        .arg(&source)
+        .assert()
+        .success();
+    assert!(config.join("keys.txt").is_file());
+}
+
+#[test]
+fn import_refuses_overwrite_without_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("aes_keys.txt");
+    std::fs::write(&source, key_text()).unwrap();
+    citrustool(dir.path())
+        .args(["keys", "import"])
+        .arg(&source)
+        .assert()
+        .success();
+    citrustool(dir.path())
+        .args(["keys", "import"])
+        .arg(&source)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("use --force"));
+    citrustool(dir.path())
+        .args(["keys", "import", "--force"])
+        .arg(&source)
+        .assert()
+        .success();
+}
+
+#[test]
+fn import_of_binary_file_fails_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("boot9.bin");
+    std::fs::write(&source, vec![0xFFu8; 65536]).unwrap();
+    citrustool(dir.path())
+        .args(["keys", "import"])
+        .arg(&source)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("is not UTF-8 text"));
+    assert!(!dir.path().join("keys.txt").exists());
+}
+
+#[test]
+fn import_without_keys_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("empty.txt");
+    std::fs::write(&source, "# nothing\n").unwrap();
+    citrustool(dir.path())
+        .args(["keys", "import"])
+        .arg(&source)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("no keys found in"));
+}
+
+#[test]
+fn export_writes_both_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("keys.txt");
+    std::fs::write(&file, key_text()).unwrap();
+    let azahar = dir.path().join("out/keys.txt");
+    let legacy = dir.path().join("out/aes_keys.txt");
+    citrustool(dir.path())
+        .args(["keys", "export", "--keys"])
+        .arg(&file)
+        .arg(&azahar)
+        .assert()
+        .success();
+    citrustool(dir.path())
+        .args(["keys", "export", "--format", "legacy", "--keys"])
+        .arg(&file)
+        .arg(&legacy)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("(legacy format)"));
+    let azahar_text = std::fs::read_to_string(&azahar).unwrap();
+    assert!(azahar_text.contains("\n:AES\n") && azahar_text.contains("generatorConstant="));
+    let legacy_text = std::fs::read_to_string(&legacy).unwrap();
+    assert!(!legacy_text.contains(":AES") && legacy_text.contains("generatorConstant="));
+}
+
+#[test]
+fn export_refuses_to_overwrite_its_own_key_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("keys.txt");
+    std::fs::write(&file, key_text()).unwrap();
+    citrustool(dir.path())
+        .args(["keys", "export", "--force", "--keys"])
+        .arg(&file)
+        .arg(&file)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("is one of the input files"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), key_text());
+}
+
+#[test]
+fn import_reports_warnings_and_prints_no_key_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("aes_keys.txt");
+    std::fs::write(
+        &source,
+        format!("{}slot0x25KeyX=NOTAKEY123\nbad line\n", key_text()),
+    )
+    .unwrap();
+    citrustool(dir.path())
+        .args(["keys", "import"])
+        .arg(&source)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Imported 2 keys into"))
+        .stdout(predicate::str::contains("Warnings:"))
+        .stdout(predicate::str::contains(
+            "  line 3: invalid value for slot0x25KeyX",
+        ))
+        .stdout(predicate::str::contains("  line 4: expected name=value"))
+        .stdout(predicate::str::contains("NOTAKEY123").not())
+        .stdout(predicate::str::contains(hex(0)).not())
+        .stdout(predicate::str::contains(hex(0x10)).not())
+        .stderr(predicate::str::contains(hex(0)).not());
+}
+
+#[test]
+fn import_refuses_its_own_key_file_as_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("keys.txt");
+    std::fs::write(&file, key_text()).unwrap();
+    citrustool(dir.path())
+        .args(["keys", "import", "--force"])
+        .arg(&file)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("is one of the input files"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), key_text());
+}
+
+#[test]
+fn export_refuses_overwrite_without_force_and_prints_no_key_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("keys.txt");
+    std::fs::write(&file, key_text()).unwrap();
+    let output = dir.path().join("out.txt");
+    citrustool(dir.path())
+        .args(["keys", "export", "--keys"])
+        .arg(&file)
+        .arg(&output)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Wrote 2 keys to"))
+        .stdout(predicate::str::ends_with("(azahar format)\n"))
+        .stdout(predicate::str::contains(hex(0)).not());
+    citrustool(dir.path())
+        .args(["keys", "export", "--keys"])
+        .arg(&file)
+        .arg(&output)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("use --force"));
+    citrustool(dir.path())
+        .args(["keys", "export", "--force", "--keys"])
+        .arg(&file)
+        .arg(&output)
+        .assert()
+        .success();
+}
+
+#[test]
+fn export_uses_the_default_key_file_and_fails_without_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.txt");
+    citrustool(dir.path())
+        .args(["keys", "export"])
+        .arg(&output)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("no key file at"));
+    assert!(!output.exists());
+
+    std::fs::write(dir.path().join("keys.txt"), key_text()).unwrap();
+    citrustool(dir.path())
+        .args(["keys", "export"])
+        .arg(&output)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Wrote 2 keys to"));
+    assert!(output.is_file());
+}

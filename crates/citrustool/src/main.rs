@@ -5,6 +5,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+use crate::keys_cmd::ExportFormat;
+
 #[derive(Parser)]
 #[command(
     name = "citrustool",
@@ -31,12 +33,43 @@ enum KeysCommand {
         #[arg(long, value_name = "FILE")]
         keys: Option<PathBuf>,
     },
+    /// Import the keys of an Azahar or legacy Citra key file into the config directory
+    Import {
+        /// The key file to import
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// Replace the key file in the config directory if it already exists
+        #[arg(long)]
+        force: bool,
+    },
+    /// Write the keys of the key file to a file other emulators can use
+    Export {
+        /// Where to write the exported key file
+        #[arg(value_name = "OUTPUT")]
+        output: PathBuf,
+        /// The format to write
+        #[arg(long, value_enum, default_value_t = ExportFormat::Azahar)]
+        format: ExportFormat,
+        /// Key file to read instead of the default one in the config directory
+        #[arg(long, value_name = "FILE")]
+        keys: Option<PathBuf>,
+        /// Replace OUTPUT if it already exists
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Keys(KeysCommand::Status { keys }) => keys_cmd::run_status(keys.as_deref()),
+        Command::Keys(KeysCommand::Import { file, force }) => keys_cmd::run_import(&file, force),
+        Command::Keys(KeysCommand::Export {
+            output,
+            format,
+            keys,
+            force,
+        }) => keys_cmd::run_export(&output, format, keys.as_deref(), force),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
