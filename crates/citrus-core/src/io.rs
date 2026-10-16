@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::ReadError;
 use crate::formats::FormatError;
+use crate::output::Cancel;
 
 /// Size of the buffer used for streaming reads (hashing, copying).
 pub const CHUNK_LEN: usize = 1 << 20;
@@ -209,6 +210,35 @@ pub fn sha256_range<S: ReadAt + ?Sized>(
     Ok(hasher.finalize().into())
 }
 
+/// Copies the `len` bytes at `offset` to `out` in [`CHUNK_LEN`] pieces and returns their
+/// SHA-256. A cancel between pieces stops the copy with [`io::ErrorKind::Interrupted`].
+pub fn copy_range<S: ReadAt + ?Sized>(
+    source: &S,
+    offset: u64,
+    len: u64,
+    out: &mut dyn io::Write,
+    cancel: &Cancel,
+) -> io::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; CHUNK_LEN.min(usize::try_from(len).unwrap_or(CHUNK_LEN))];
+    let mut done = 0u64;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        if done >= len {
+            break;
+        }
+        let n = (len - done).min(buf.len() as u64) as usize;
+        let at = offset.checked_add(done).ok_or_else(eof)?;
+        source.read_exact_at(at, &mut buf[..n])?;
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+        done += n as u64;
+    }
+    Ok(hasher.finalize().into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +289,27 @@ mod tests {
             read_bounded(&data[..], 12, 8, 16, "ticket"),
             Err(ReadError::Io { what: "ticket", .. })
         ));
+    }
+
+    #[test]
+    fn copy_range_hashes_and_honours_cancel() {
+        use crate::output::Cancel;
+        let data: Vec<u8> = (0..CHUNK_LEN + 3).map(|i| i as u8).collect();
+        let mut out = Vec::new();
+        let hash = copy_range(
+            &data[..],
+            0,
+            data.len() as u64,
+            &mut out,
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert_eq!(hash, <[u8; 32]>::from(Sha256::digest(&data)));
+        assert_eq!(out, data);
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let err = copy_range(&data[..], 0, 4, &mut Vec::new(), &cancel).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]

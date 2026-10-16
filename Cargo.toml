@@ -15,6 +15,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 ctr = { version = "0.9", features = ["zeroize"] }
 directories = "6"
+libc = "0.2"
 num-bigint = "0.4"
 same-file = "1"
 tempfile = "3"

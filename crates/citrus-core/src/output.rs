@@ -7,7 +7,12 @@
 
 use std::fs;
 use std::io::{self, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Prefix of every temporary file or folder CitrusTool creates next to a target.
+const TEMP_PREFIX: &str = ".citrustool-";
 
 /// How [`write_file_atomic`] treats an existing target and the new file's mode.
 #[derive(Debug, Clone, Copy, Default)]
@@ -33,6 +38,15 @@ pub enum OutputError {
     /// The target is a directory.
     #[error("{} is a directory", .target.display())]
     IsDirectory { target: PathBuf },
+    /// An input lies inside the target folder, which `--force` would delete.
+    #[error("{} contains one of the input files; refusing to replace it", .target.display())]
+    ContainsInput { target: PathBuf },
+    /// The target of a folder output is an existing file.
+    #[error("{} exists and is not a folder", .target.display())]
+    NotADirectory { target: PathBuf },
+    /// A path inside a project is empty, absolute or leaves the project.
+    #[error("{} is not a valid path inside the project", .path.display())]
+    BadPath { path: PathBuf },
     /// Creating, writing or moving the file failed.
     #[error("cannot write {}: {source}", .target.display())]
     Io { target: PathBuf, source: io::Error },
@@ -70,20 +84,17 @@ where
     };
     create_parent_dirs(parent, options.private).map_err(io_error)?;
 
-    // Dropping `temp` on any error path below deletes the temporary file.
-    let mut temp = tempfile::Builder::new()
-        .prefix(".citrustool-")
-        .tempfile_in(parent)
-        .map_err(io_error)?;
-
+    // Dropping `temp` on any error path below deletes the temporary file. The mode is set at
+    // creation, so the umask applies (0o666 & !umask, or 0o600 for private files).
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(TEMP_PREFIX);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = if options.private { 0o600 } else { 0o644 };
-        temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(mode))
-            .map_err(io_error)?;
+        let mode = if options.private { 0o600 } else { 0o666 };
+        builder.permissions(fs::Permissions::from_mode(mode));
     }
+    let mut temp = builder.tempfile_in(parent).map_err(io_error)?;
 
     if options.private {
         // Private outputs (key files) are small. Writing them unbuffered keeps a plaintext copy
@@ -180,6 +191,188 @@ fn check_target(target: &Path, inputs: &[&Path], force: bool) -> Result<(), Outp
     }
 }
 
+/// A flag that asks a long-running operation to stop; cheap to clone and share with a signal
+/// handler.
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Builds a folder atomically: everything goes into `<parent>/.citrustool-XXXXXX` (mode 0o700),
+/// which [`DirWriter::commit`] renames to the target. Dropping the writer without a commit removes
+/// the temporary folder, so a failed or cancelled operation leaves nothing behind.
+#[derive(Debug)]
+pub struct DirWriter {
+    target: PathBuf,
+    parent: PathBuf,
+    temp: tempfile::TempDir,
+    force: bool,
+}
+
+impl DirWriter {
+    /// Prepares a folder output at `target`. It is never an input and never contains one, not even
+    /// with `force`; an existing target needs `force`.
+    pub fn create(target: &Path, inputs: &[&Path], force: bool) -> Result<DirWriter, OutputError> {
+        check_dir_target(target, inputs, force)?;
+        let parent = match target.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let io_error = |source| OutputError::Io {
+            target: target.to_path_buf(),
+            source,
+        };
+        create_parent_dirs(&parent, false).map_err(io_error)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(TEMP_PREFIX);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let temp = builder.tempdir_in(&parent).map_err(io_error)?;
+        Ok(DirWriter {
+            target: target.to_path_buf(),
+            parent,
+            temp,
+            force,
+        })
+    }
+
+    /// The temporary location of `rel`, which must consist of normal components only.
+    fn path(&self, rel: &Path) -> Result<PathBuf, OutputError> {
+        let valid = rel.components().next().is_some()
+            && rel.components().all(|c| matches!(c, Component::Normal(_)));
+        if !valid {
+            return Err(OutputError::BadPath {
+                path: rel.to_path_buf(),
+            });
+        }
+        Ok(self.temp.path().join(rel))
+    }
+
+    fn io_error(&self, source: io::Error) -> OutputError {
+        OutputError::Io {
+            target: self.target.clone(),
+            source,
+        }
+    }
+
+    /// Creates the folder `rel` and its parents.
+    pub fn create_dir(&self, rel: &Path) -> Result<(), OutputError> {
+        let path = self.path(rel)?;
+        fs::create_dir_all(path).map_err(|err| self.io_error(err))
+    }
+
+    /// Writes the new file `rel` (mode 0o666 & !umask) with the content `write` produces.
+    pub fn write_file<F>(&self, rel: &Path, write: F) -> Result<(), OutputError>
+    where
+        F: FnOnce(&mut dyn Write) -> io::Result<()>,
+    {
+        let path = self.path(rel)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| self.io_error(err))?;
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o666);
+        }
+        let file = options.open(&path).map_err(|err| self.io_error(err))?;
+        let mut writer = BufWriter::new(file);
+        write(&mut writer).map_err(|err| self.io_error(err))?;
+        writer.flush().map_err(|err| self.io_error(err))
+    }
+
+    /// Moves the finished folder to the target. With `force`, an existing target is moved aside
+    /// first and restored if the final rename fails.
+    pub fn commit(self) -> Result<(), OutputError> {
+        let exists = fs::symlink_metadata(&self.target).is_ok();
+        if !exists {
+            fs::rename(self.temp.path(), &self.target).map_err(|err| self.io_error(err))?;
+            // The folder now lives at the target; there is nothing left to remove.
+            let _ = self.temp.keep();
+            return Ok(());
+        }
+        if !self.force {
+            return Err(OutputError::Exists {
+                target: self.target.clone(),
+            });
+        }
+        // Reserve a unique name for the old target next to it.
+        let old = tempfile::Builder::new()
+            .prefix(".citrustool-old-")
+            .tempdir_in(&self.parent)
+            .map_err(|err| self.io_error(err))?
+            .keep();
+        fs::remove_dir(&old).map_err(|err| self.io_error(err))?;
+        fs::rename(&self.target, &old).map_err(|err| self.io_error(err))?;
+        if let Err(err) = fs::rename(self.temp.path(), &self.target) {
+            // Put the old target back; the temporary folder is removed on drop.
+            let _ = fs::rename(&old, &self.target);
+            return Err(self.io_error(err));
+        }
+        let _ = self.temp.keep();
+        // Best effort: the new folder is in place even if the old one cannot be fully removed.
+        let _ = fs::remove_dir_all(&old);
+        Ok(())
+    }
+}
+
+/// Checks a folder target: never an input, never containing one, existing only with `force`.
+fn check_dir_target(target: &Path, inputs: &[&Path], force: bool) -> Result<(), OutputError> {
+    let metadata = match fs::metadata(target) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(OutputError::Io {
+                target: target.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let canonical_target = fs::canonicalize(target).map_err(|source| OutputError::Io {
+        target: target.to_path_buf(),
+        source,
+    })?;
+    for input in inputs {
+        if let Ok(true) = same_file::is_same_file(target, input) {
+            return Err(OutputError::OverlapsInput {
+                target: target.to_path_buf(),
+            });
+        }
+        if let Ok(canonical_input) = fs::canonicalize(input) {
+            if metadata.is_dir() && canonical_input.starts_with(&canonical_target) {
+                return Err(OutputError::ContainsInput {
+                    target: target.to_path_buf(),
+                });
+            }
+        }
+    }
+    if !metadata.is_dir() {
+        return Err(OutputError::NotADirectory {
+            target: target.to_path_buf(),
+        });
+    }
+    if force {
+        Ok(())
+    } else {
+        Err(OutputError::Exists {
+            target: target.to_path_buf(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +396,125 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        entries(dir)
+            .into_iter()
+            .filter(|name| name.starts_with(".citrustool-"))
+            .collect()
+    }
+
+    #[test]
+    fn dir_writer_commits_a_complete_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("project");
+        let writer = DirWriter::create(&target, &[], false).unwrap();
+        writer
+            .write_file(Path::new("a/b.bin"), |w| w.write_all(b"abc"))
+            .unwrap();
+        writer.create_dir(Path::new("empty")).unwrap();
+        writer.commit().unwrap();
+        assert_eq!(entries(&target), ["a", "empty"]);
+        assert_eq!(std::fs::read(target.join("a/b.bin")).unwrap(), b"abc");
+        assert!(leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn dropped_writer_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("project");
+        let writer = DirWriter::create(&target, &[], false).unwrap();
+        writer
+            .write_file(Path::new("x.bin"), |w| w.write_all(b"x"))
+            .unwrap();
+        drop(writer);
+        assert!(entries(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn existing_target_needs_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("project");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("old.bin"), b"old").unwrap();
+        assert!(matches!(
+            DirWriter::create(&target, &[], false),
+            Err(OutputError::Exists { .. })
+        ));
+        assert_eq!(entries(&target), ["old.bin"]);
+        let writer = DirWriter::create(&target, &[], true).unwrap();
+        writer
+            .write_file(Path::new("new.bin"), |w| w.write_all(b"new"))
+            .unwrap();
+        writer.commit().unwrap();
+        assert_eq!(entries(&target), ["new.bin"]);
+        assert!(leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn target_containing_an_input_is_refused_even_with_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("project");
+        std::fs::create_dir(&target).unwrap();
+        let input = target.join("x.cia");
+        std::fs::write(&input, b"cia").unwrap();
+        assert!(matches!(
+            DirWriter::create(&target, &[&input], true),
+            Err(OutputError::ContainsInput { .. })
+        ));
+        assert!(matches!(
+            DirWriter::create(&input, &[&input], true),
+            Err(OutputError::OverlapsInput { .. })
+        ));
+        assert_eq!(std::fs::read(&input).unwrap(), b"cia");
+    }
+
+    #[test]
+    fn existing_file_target_is_not_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("file");
+        std::fs::write(&target, b"x").unwrap();
+        assert!(matches!(
+            DirWriter::create(&target, &[], true),
+            Err(OutputError::NotADirectory { .. })
+        ));
+    }
+
+    #[test]
+    fn bad_relative_paths_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = DirWriter::create(&dir.path().join("p"), &[], false).unwrap();
+        for bad in ["../x", "/abs", "a/../b", ""] {
+            assert!(
+                matches!(
+                    writer.write_file(Path::new(bad), |_| Ok(())),
+                    Err(OutputError::BadPath { .. })
+                ),
+                "{bad:?} was accepted"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_commit_keeps_the_old_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        let target = parent.join("project");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("old.bin"), b"old").unwrap();
+        let writer = DirWriter::create(&target, &[], true).unwrap();
+        writer
+            .write_file(Path::new("new.bin"), |w| w.write_all(b"new"))
+            .unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = writer.commit();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(target.join("old.bin")).unwrap(), b"old");
+        assert!(!target.join("new.bin").exists());
     }
 
     #[test]

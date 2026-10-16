@@ -150,6 +150,7 @@ dependencies = [
  "aes",
  "ctr",
  "directories",
+ "libc",
  "num-bigint",
  "same-file",
  "sha2",
