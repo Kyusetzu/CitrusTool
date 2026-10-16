@@ -1,3 +1,4 @@
+mod extract_cmd;
 mod info_cmd;
 mod keys_cmd;
 
@@ -29,6 +30,21 @@ enum Command {
         /// Key file to read instead of the default one in the config directory
         #[arg(long, value_name = "FILE")]
         keys: Option<PathBuf>,
+    },
+    /// Unpack a CIA file into a new project folder
+    Extract {
+        /// The CIA file to unpack
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// The project folder to create
+        #[arg(short, long, value_name = "DIR")]
+        output: PathBuf,
+        /// Key file to read instead of the default one in the config directory
+        #[arg(long, value_name = "FILE")]
+        keys: Option<PathBuf>,
+        /// Replace the project folder if it already exists
+        #[arg(long)]
+        force: bool,
     },
     /// Work with the key file
     #[command(subcommand)]
@@ -82,6 +98,12 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Info { file, keys } => info_cmd::run_info(&file, keys.as_deref()),
+        Command::Extract {
+            file,
+            output,
+            keys,
+            force,
+        } => extract_cmd::run_extract(&file, &output, keys.as_deref(), force),
         Command::Keys(KeysCommand::Status { keys }) => keys_cmd::run_status(keys.as_deref()),
         Command::Keys(KeysCommand::Import { file, force }) => keys_cmd::run_import(&file, force),
         Command::Keys(KeysCommand::Export {
@@ -97,7 +119,15 @@ fn main() -> ExitCode {
         Err(err) => {
             // Top-level message only: core errors already include their cause.
             eprintln!("error: {err}");
-            ExitCode::FAILURE
+            if matches!(
+                err.downcast_ref::<citrus_core::extract::ExtractError>(),
+                Some(citrus_core::extract::ExtractError::Cancelled)
+            ) {
+                // The shell convention for a process stopped by SIGINT.
+                ExitCode::from(130)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

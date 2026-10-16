@@ -158,7 +158,7 @@ pub fn run_derive(dump_dir: &Path, force: bool) -> Result<()> {
 }
 
 /// The key file to use: `keys` if given, otherwise the default one.
-fn resolve_key_file(keys: Option<&Path>) -> Result<PathBuf> {
+pub(crate) fn resolve_key_file(keys: Option<&Path>) -> Result<PathBuf> {
     match keys {
         Some(path) => Ok(path.to_path_buf()),
         None => default_key_file().ok_or_else(|| no_config_dir(true)),
@@ -192,7 +192,7 @@ fn show_warnings_and_require_keys(
 
 /// Loads CitrusTool's own key file, pointing at `keys derive` and `keys import` when it is
 /// missing.
-fn load_own_key_file(path: &Path) -> Result<ParsedKeyFile> {
+pub(crate) fn load_own_key_file(path: &Path) -> Result<ParsedKeyFile> {
     match load_key_file(path) {
         Ok(parsed) => Ok(parsed),
         Err(KeyFileError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => bail!(
