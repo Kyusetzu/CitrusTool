@@ -118,6 +118,32 @@ impl NcchSpec {
         }
     }
 
+    /// [`NcchSpec::sample_cxi`] with a real IVFC/RomFS ([`sample_romfs_files`]). With
+    /// `compressed`, the ExHeader says so and `.code` is [`crate::test_support::BLZ_VECTOR`];
+    /// otherwise the ExHeader says uncompressed.
+    pub fn sample_cxi_with_romfs(compressed: bool) -> NcchSpec {
+        let mut spec = NcchSpec::sample_cxi();
+        spec.exheader = Some(build_exheader("citrus", compressed, spec.program_id));
+        if compressed {
+            spec.exefs_files[0].1 = crate::test_support::BLZ_VECTOR.to_vec();
+        }
+        let files = crate::test_support::romfs::sample_romfs_files();
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+        spec.romfs = crate::test_support::romfs::build_ivfc(
+            &crate::test_support::romfs::build_romfs(&files),
+        );
+        spec
+    }
+
+    /// [`NcchSpec::sample_cfa`] with a real IVFC/RomFS holding `Manual.bcma`.
+    pub fn sample_cfa_with_romfs() -> NcchSpec {
+        let mut spec = NcchSpec::sample_cfa();
+        spec.romfs = crate::test_support::romfs::build_ivfc(
+            &crate::test_support::romfs::build_romfs(&[("Manual.bcma", &[0x4D; 0x300])]),
+        );
+        spec
+    }
+
     /// A manual CFA: original crypto, RomFS only, partition ID different from the program ID.
     pub fn sample_cfa() -> NcchSpec {
         NcchSpec {

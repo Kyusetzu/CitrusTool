@@ -122,15 +122,7 @@ mod tests {
     use super::*;
     use crate::formats::FormatError;
 
-    /// Raw prefix `XY`, then literals `A B C` and one back-reference (length 18, distance 3):
-    /// `"XY" + "ABC" * 7`.
-    pub(crate) const VECTOR: [u8; 16] = [
-        b'X', b'Y', // raw prefix, P = 2
-        0x00, 0xF0, b'A', b'B', b'C',
-        0x10, // stream: ref (v = 0xF000), literals, flag 0b0001_0000
-        0x0E, 0x00, 0x00, 0x08, // w0: E = 14 (N - P), H = 8
-        0x07, 0x00, 0x00, 0x00, // delta = 23 - 16
-    ];
+    use crate::test_support::BLZ_VECTOR as VECTOR;
 
     #[test]
     fn decodes_literals_and_overlapping_back_references() {

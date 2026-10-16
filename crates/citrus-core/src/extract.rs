@@ -1,0 +1,944 @@
+//! `extract`: a CIA into a verified project folder.
+//!
+//! Order of work: preflight every content (keys, crypto) before anything is created; then write
+//! into a temporary folder while checking every hash and every gap, and commit the folder only
+//! at the end. Any error, a cancel or a panic leaves nothing behind.
+
+use std::io;
+use std::ops::Range;
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+
+use crate::error::{ReadError, names};
+use crate::formats::FormatError;
+use crate::formats::blz::{MAX_CODE, MAX_COMPRESSED_CODE, blz_decompress};
+use crate::formats::cia::{CIA_HEADER_LEN, CiaContent};
+use crate::formats::exefs::EXEFS_HEADER_LEN;
+use crate::formats::exheader::ExHeader;
+use crate::formats::ivfc::MASTER_HASH_OFFSET;
+use crate::formats::romfs::{MAX_ROMFS_META, RomFsHeader, RomFsTree};
+use crate::io::{CHUNK_LEN, ReadAt, copy_range, read_bounded};
+use crate::keys::{KeyName, KeySet};
+use crate::output::{Cancel, DirWriter, OutputError};
+use crate::project::{
+    Blob, CiaPart, ContentPart, ExeFsFilePart, ExeFsPart, MANIFEST, Manifest, NcchPart,
+    RomFsFilePart, RomFsIndex, RomFsPart, SCHEMA, Source, content_folder, exefs_file_name, gaps,
+};
+use crate::reader::cia::{CERT_CHAIN_CAP, META_CAP, TICKET_CAP, TMD_CAP};
+use crate::reader::ivfc::{MAX_HASH_LEVEL, verify_ivfc};
+use crate::reader::{CheckOutcome, CiaReader, NcchReader, check_ncch};
+
+const ROMFS_HEADER_LEN: u64 = 0x28;
+
+/// Why `extract` stopped. Nothing was written when it returns one.
+#[derive(Debug, thiserror::Error)]
+pub enum ExtractError {
+    #[error(transparent)]
+    Read(#[from] ReadError),
+    #[error(transparent)]
+    Output(#[from] OutputError),
+    #[error("content {index:04x}: {source}")]
+    InContent {
+        index: u16,
+        source: Box<ExtractError>,
+    },
+    #[error("{region} hash does not match{}", suspect_hint(suspect))]
+    CheckFailed {
+        region: String,
+        suspect: Vec<KeyName>,
+    },
+    #[error("{what} contains non-zero padding, which this version cannot keep")]
+    NonZeroPadding { what: &'static str },
+    #[error("cancelled")]
+    Cancelled,
+}
+
+fn suspect_hint(suspect: &[KeyName]) -> String {
+    if suspect.is_empty() {
+        String::new()
+    } else {
+        format!("; check {} or the file is damaged", names(suspect))
+    }
+}
+
+impl From<FormatError> for ExtractError {
+    fn from(err: FormatError) -> ExtractError {
+        ExtractError::Read(err.into())
+    }
+}
+
+/// What `extract` wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtractSummary {
+    pub contents: usize,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+/// Lowercase hex of a SHA-256.
+pub(crate) fn hex(hash: &[u8; 32]) -> String {
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The project writer plus the counters of the summary.
+struct Out<'a> {
+    writer: DirWriter,
+    cancel: &'a Cancel,
+    files: usize,
+    bytes: u64,
+}
+
+impl Out<'_> {
+    fn check_cancel(&self) -> Result<(), ExtractError> {
+        if self.cancel.is_cancelled() {
+            Err(ExtractError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn output_error(&self, err: OutputError) -> ExtractError {
+        if self.cancel.is_cancelled() {
+            ExtractError::Cancelled
+        } else {
+            ExtractError::Output(err)
+        }
+    }
+
+    fn dir(&mut self, rel: &str) -> Result<(), ExtractError> {
+        self.writer
+            .create_dir(Path::new(rel))
+            .map_err(|err| self.output_error(err))
+    }
+
+    /// Writes `data` to `rel` and returns its blob record.
+    fn bytes(&mut self, rel: &str, data: &[u8]) -> Result<Blob, ExtractError> {
+        self.check_cancel()?;
+        self.writer
+            .write_file(Path::new(rel), |w| w.write_all(data))
+            .map_err(|err| self.output_error(err))?;
+        self.files += 1;
+        self.bytes += data.len() as u64;
+        Ok(Blob {
+            file: rel.to_string(),
+            sha256: hex(&Sha256::digest(data).into()),
+        })
+    }
+
+    /// Streams `len` bytes at `offset` of `source` to `rel` and returns their SHA-256.
+    fn copy<S: ReadAt + ?Sized>(
+        &mut self,
+        rel: &str,
+        source: &S,
+        offset: u64,
+        len: u64,
+    ) -> Result<[u8; 32], ExtractError> {
+        self.check_cancel()?;
+        let mut hash = [0u8; 32];
+        let cancel = self.cancel;
+        self.writer
+            .write_file(Path::new(rel), |w| {
+                hash = copy_range(source, offset, len, w, cancel)?;
+                Ok(())
+            })
+            .map_err(|err| self.output_error(err))?;
+        self.files += 1;
+        self.bytes += len;
+        Ok(hash)
+    }
+
+    fn copy_blob<S: ReadAt + ?Sized>(
+        &mut self,
+        rel: &str,
+        source: &S,
+    ) -> Result<Blob, ExtractError> {
+        let hash = self.copy(rel, source, 0, source.len())?;
+        Ok(Blob {
+            file: rel.to_string(),
+            sha256: hex(&hash),
+        })
+    }
+}
+
+/// SHA-256 of the `len` bytes at `offset`, cancellable.
+fn hash_range<S: ReadAt + ?Sized>(
+    source: &S,
+    offset: u64,
+    len: u64,
+    cancel: &Cancel,
+) -> Result<[u8; 32], ExtractError> {
+    copy_range(source, offset, len, &mut io::sink(), cancel).map_err(|source| {
+        if cancel.is_cancelled() {
+            ExtractError::Cancelled
+        } else {
+            ReadError::Io {
+                what: "input",
+                source,
+            }
+            .into()
+        }
+    })
+}
+
+/// Fails with `NonZeroPadding { what }` unless every byte of `ranges` in `source` is zero.
+fn require_zero<S: ReadAt + ?Sized>(
+    source: &S,
+    ranges: &[Range<u64>],
+    what: &'static str,
+    cancel: &Cancel,
+) -> Result<(), ExtractError> {
+    let mut buf = vec![0u8; CHUNK_LEN];
+    for range in ranges {
+        let mut at = range.start;
+        while at < range.end {
+            if cancel.is_cancelled() {
+                return Err(ExtractError::Cancelled);
+            }
+            let n = (range.end - at).min(CHUNK_LEN as u64) as usize;
+            source
+                .read_exact_at(at, &mut buf[..n])
+                .map_err(|source| ReadError::Io { what, source })?;
+            if buf[..n].iter().any(|&b| b != 0) {
+                return Err(ExtractError::NonZeroPadding { what });
+            }
+            at += n as u64;
+        }
+    }
+    Ok(())
+}
+
+fn span(offset: u64, len: u64) -> Range<u64> {
+    offset..offset.saturating_add(len)
+}
+
+/// Unpacks `cia` into a new project folder at `target`. `source_name` is the input's file name
+/// for the manifest; `inputs` are protected from being replaced. Nothing appears at `target`
+/// unless every check passed.
+pub fn extract_cia<S: ReadAt>(
+    cia: &CiaReader<S>,
+    keys: &KeySet,
+    source_name: &str,
+    target: &Path,
+    inputs: &[&Path],
+    force: bool,
+    cancel: &Cancel,
+) -> Result<ExtractSummary, ExtractError> {
+    for content in cia.contents() {
+        preflight(cia, content, keys).map_err(|err| in_content(content, err))?;
+    }
+    let source = cia.source();
+    let source_sha = hash_range(source, 0, source.len(), cancel)?;
+    let mut out = Out {
+        writer: DirWriter::create(target, inputs, force)?,
+        cancel,
+        files: 0,
+        bytes: 0,
+    };
+    let cia_part = extract_cia_level(cia, &mut out)?;
+    let mut contents = Vec::new();
+    for content in cia.contents() {
+        let part = extract_content(cia, content, keys, &mut out)
+            .map_err(|err| in_content(content, err))?;
+        contents.push(part);
+    }
+    out.dir("patches")?;
+    let manifest = Manifest {
+        schema: SCHEMA,
+        generator: format!("citrustool {}", env!("CARGO_PKG_VERSION")),
+        source: Source {
+            name: source_name.to_string(),
+            size: source.len(),
+            sha256: hex(&source_sha),
+        },
+        cia: cia_part,
+        content: contents,
+    };
+    out.bytes(MANIFEST, manifest.to_toml().as_bytes())?;
+    out.check_cancel()?;
+    let summary = ExtractSummary {
+        contents: cia.contents().len(),
+        files: out.files,
+        bytes: out.bytes,
+    };
+    out.writer.commit()?;
+    Ok(summary)
+}
+
+fn in_content(content: &CiaContent, err: ExtractError) -> ExtractError {
+    match err {
+        ExtractError::Cancelled => ExtractError::Cancelled,
+        err => ExtractError::InContent {
+            index: content.chunk.index,
+            source: Box::new(err),
+        },
+    }
+}
+
+/// Everything that can fail for lack of keys or support, checked before anything is written.
+fn preflight<S: ReadAt>(
+    cia: &CiaReader<S>,
+    content: &CiaContent,
+    keys: &KeySet,
+) -> Result<(), ExtractError> {
+    let ncch = cia.ncch(content, keys)?;
+    let missing = ncch.missing_keys();
+    if !missing.is_empty() {
+        return Err(ReadError::MissingKeys { keys: missing }.into());
+    }
+    if !ncch.is_stripped() {
+        ncch.header().crypto().required_keys()?;
+    }
+    Ok(())
+}
+
+fn extract_cia_level<S: ReadAt>(
+    cia: &CiaReader<S>,
+    out: &mut Out,
+) -> Result<CiaPart, ExtractError> {
+    let source = cia.source();
+    let (header, layout) = (cia.header(), cia.layout());
+    if source.len() > layout.end {
+        return Err(ExtractError::NonZeroPadding {
+            what: "CIA trailing data",
+        });
+    }
+    let mut spans = vec![
+        0..CIA_HEADER_LEN as u64,
+        span(layout.cert_offset, header.cert_size.into()),
+        span(layout.ticket_offset, header.ticket_size.into()),
+        span(layout.tmd_offset, header.tmd_size.into()),
+    ];
+    spans.extend(cia.contents().iter().map(|c| span(c.offset, c.chunk.size)));
+    if let Some(offset) = layout.meta_offset {
+        spans.push(span(offset, header.meta_size.into()));
+    }
+    require_zero(source, &gaps(layout.end, &spans)?, "CIA", out.cancel)?;
+    let blob = |out: &mut Out, rel: &str, offset: u64, len: u64, cap: u64, what| {
+        let data = read_bounded(source, offset, len, cap, what)?;
+        out.bytes(rel, &data)
+    };
+    let header_len = CIA_HEADER_LEN as u64;
+    Ok(CiaPart {
+        header: blob(
+            out,
+            ".citrus/cia/header.bin",
+            0,
+            header_len,
+            header_len,
+            "CIA header",
+        )?,
+        certs: match header.cert_size {
+            0 => None,
+            size => Some(blob(
+                out,
+                ".citrus/cia/certs.bin",
+                layout.cert_offset,
+                size.into(),
+                CERT_CHAIN_CAP,
+                "certificate chain",
+            )?),
+        },
+        ticket: blob(
+            out,
+            ".citrus/cia/ticket.bin",
+            layout.ticket_offset,
+            header.ticket_size.into(),
+            TICKET_CAP,
+            "ticket",
+        )?,
+        tmd: blob(
+            out,
+            ".citrus/cia/tmd.bin",
+            layout.tmd_offset,
+            header.tmd_size.into(),
+            TMD_CAP,
+            "TMD",
+        )?,
+        meta: match layout.meta_offset {
+            None => None,
+            Some(offset) => Some(blob(
+                out,
+                ".citrus/cia/meta.bin",
+                offset,
+                header.meta_size.into(),
+                META_CAP,
+                "CIA meta",
+            )?),
+        },
+    })
+}
+
+fn extract_content<S: ReadAt>(
+    cia: &CiaReader<S>,
+    content: &CiaContent,
+    keys: &KeySet,
+    out: &mut Out,
+) -> Result<ContentPart, ExtractError> {
+    let chunk = &content.chunk;
+    let reader = cia.content_reader(content, keys)?;
+    if hash_range(&reader, 0, reader.len(), out.cancel)? != chunk.hash {
+        let suspect = if chunk.is_encrypted() {
+            cia.title_key_names().to_vec()
+        } else {
+            vec![]
+        };
+        return Err(ExtractError::CheckFailed {
+            region: "content".to_string(),
+            suspect,
+        });
+    }
+    let ncch = cia.ncch(content, keys)?;
+    for check in check_ncch(&ncch)? {
+        match check.outcome {
+            CheckOutcome::Good => {}
+            CheckOutcome::Bad { suspect } => {
+                return Err(ExtractError::CheckFailed {
+                    region: check.region.to_string(),
+                    suspect,
+                });
+            }
+            CheckOutcome::Locked { missing } => {
+                return Err(ReadError::MissingKeys { keys: missing }.into());
+            }
+        }
+    }
+    let folder = content_folder(chunk.index);
+    Ok(ContentPart {
+        index: chunk.index,
+        id: format!("{:08x}", chunk.id),
+        type_flags: chunk.content_type,
+        size: chunk.size,
+        sha256: hex(&chunk.hash),
+        ncch: extract_ncch(&ncch, &folder, out)?,
+        folder,
+    })
+}
+
+fn extract_ncch<S: ReadAt>(
+    ncch: &NcchReader<S>,
+    folder: &str,
+    out: &mut Out,
+) -> Result<NcchPart, ExtractError> {
+    let header = ncch.header();
+    let hidden = format!(".citrus/{folder}");
+    let region = |r: crate::formats::ncch::NcchRegion| span(r.offset, r.size);
+    let mut spans = vec![
+        0..0x200,
+        region(header.logo),
+        region(header.plain),
+        region(header.exefs),
+        region(header.romfs),
+    ];
+    spans.extend(header.exheader_region());
+    require_zero(
+        ncch.source(),
+        &gaps(header.content_size, &spans)?,
+        "NCCH",
+        out.cancel,
+    )?;
+    let raw_header = read_bounded(ncch.source(), 0, 0x200, 0x200, "NCCH header")?;
+    let header_blob = out.bytes(&format!("{hidden}/ncch-header.bin"), &raw_header)?;
+    let mut compressed = false;
+    let exheader = match ncch.exheader()? {
+        None => None,
+        Some(bytes) => {
+            compressed = ExHeader::parse(&bytes)?.is_code_compressed();
+            Some(out.bytes(&format!("{folder}/exheader.bin"), &bytes)?)
+        }
+    };
+    let logo = match ncch.logo()? {
+        None => None,
+        Some(logo) => Some(out.copy_blob(&format!("{folder}/logo.bin"), &logo)?),
+    };
+    let plain = match ncch.plain_region()? {
+        None => None,
+        Some(plain) => Some(out.copy_blob(&format!("{folder}/plain.bin"), &plain)?),
+    };
+    let exefs = extract_exefs(ncch, folder, &hidden, compressed, out)?;
+    let romfs = extract_romfs(ncch, folder, &hidden, out)?;
+    Ok(NcchPart {
+        header: header_blob,
+        kind: header.kind_name().to_string(),
+        crypto: header.crypto().to_string(),
+        stripped: ncch.is_stripped(),
+        exheader,
+        logo,
+        plain,
+        exefs,
+        romfs,
+    })
+}
+
+fn extract_exefs<S: ReadAt>(
+    ncch: &NcchReader<S>,
+    folder: &str,
+    hidden: &str,
+    compressed: bool,
+    out: &mut Out,
+) -> Result<Option<ExeFsPart>, ExtractError> {
+    let Some(exefs) = ncch.exefs()? else {
+        return Ok(None);
+    };
+    let size = ncch.header().exefs.size;
+    let mut spans = vec![span(0, EXEFS_HEADER_LEN)];
+    spans.extend(exefs.header().entries.iter().map(|e| e.data_range()));
+    for gap in gaps(size, &spans)? {
+        let mut at = gap.start;
+        while at < gap.end {
+            out.check_cancel()?;
+            let end = gap.end.min(at + CHUNK_LEN as u64);
+            if exefs
+                .read_range(at..end, CHUNK_LEN as u64)?
+                .iter()
+                .any(|&b| b != 0)
+            {
+                return Err(ExtractError::NonZeroPadding { what: "ExeFS" });
+            }
+            at = end;
+        }
+    }
+    let header = exefs.read_range(0..EXEFS_HEADER_LEN, EXEFS_HEADER_LEN)?;
+    let header_blob = out.bytes(&format!("{hidden}/exefs-header.bin"), &header)?;
+    let mut files = Vec::new();
+    for entry in &exefs.header().entries {
+        let rel = format!("{folder}/exefs/{}", exefs_file_name(&entry.name)?);
+        let region = format!("ExeFS {}", entry.name);
+        let (file, original) = if entry.name_bytes() == b".code" && compressed {
+            let data = exefs.read_range(entry.data_range(), MAX_COMPRESSED_CODE)?;
+            if Sha256::digest(&data)[..] != entry.hash {
+                return Err(ExtractError::CheckFailed {
+                    region,
+                    suspect: vec![],
+                });
+            }
+            let original = out.bytes(&format!("{hidden}/code.lz"), &data)?;
+            (
+                out.bytes(&rel, &blz_decompress(&data, MAX_CODE)?)?,
+                Some(original),
+            )
+        } else {
+            let data = exefs.file(entry)?;
+            let hash = out.copy(&rel, &data, 0, data.len())?;
+            if hash != entry.hash {
+                return Err(ExtractError::CheckFailed {
+                    region,
+                    suspect: vec![],
+                });
+            }
+            (
+                Blob {
+                    file: rel,
+                    sha256: hex(&hash),
+                },
+                None,
+            )
+        };
+        files.push(ExeFsFilePart {
+            name: entry.name.clone(),
+            size: entry.size,
+            file,
+            compressed: original,
+        });
+    }
+    Ok(Some(ExeFsPart {
+        header: header_blob,
+        files,
+    }))
+}
+
+fn extract_romfs<S: ReadAt>(
+    ncch: &NcchReader<S>,
+    folder: &str,
+    hidden: &str,
+    out: &mut Out,
+) -> Result<Option<RomFsPart>, ExtractError> {
+    let Some(romfs) = ncch.romfs()? else {
+        return Ok(None);
+    };
+    let ivfc = verify_ivfc(&romfs, out.cancel).map_err(|err| match err {
+        ReadError::Io { ref source, .. } if source.kind() == io::ErrorKind::Interrupted => {
+            ExtractError::Cancelled
+        }
+        err => err.into(),
+    })?;
+    let [l0, l1, l2] = ivfc.header.levels;
+    let layout = ivfc.layout;
+    let head_len = MASTER_HASH_OFFSET + u64::from(ivfc.header.master_hash_size);
+    let spans = [
+        0..head_len,
+        span(layout.data_offset, l2.size),
+        span(layout.level0_offset, l0.size),
+        span(layout.level1_offset, l1.size),
+    ];
+    require_zero(&romfs, &gaps(romfs.len(), &spans)?, "IVFC", out.cancel)?;
+    let ivfc_bytes = read_bounded(
+        &romfs,
+        0,
+        head_len,
+        MASTER_HASH_OFFSET + MAX_HASH_LEVEL,
+        "IVFC header",
+    )?;
+    let ivfc_blob = out.bytes(&format!("{hidden}/ivfc.bin"), &ivfc_bytes)?;
+
+    let data = ivfc.data();
+    let head = read_bounded(data, 0, ROMFS_HEADER_LEN, ROMFS_HEADER_LEN, "RomFS header")?;
+    let data_offset = u64::from(RomFsHeader::parse(&head)?.data_offset);
+    let meta = read_bounded(data, 0, data_offset, MAX_ROMFS_META, "RomFS metadata")?;
+    let tree = RomFsTree::parse(&meta)?;
+    let meta_blob = out.bytes(&format!("{hidden}/romfs-meta.bin"), &meta)?;
+    let mut spans = vec![span(0, data_offset)];
+    let mut starts = Vec::new();
+    for file in &tree.files {
+        let start = data_offset
+            .checked_add(file.data_offset)
+            .ok_or(FormatError::OutOfBounds { what: "RomFS file" })?;
+        starts.push(start);
+        spans.push(span(start, file.size));
+    }
+    require_zero(data, &gaps(data.len(), &spans)?, "RomFS", out.cancel)?;
+    let root = format!("{folder}/romfs");
+    out.dir(&root)?;
+    for dir in tree.dirs.iter().skip(1) {
+        out.dir(&format!("{root}/{}", dir.path.join("/")))?;
+    }
+    let mut index = RomFsIndex {
+        dirs: tree.dirs.iter().map(|d| d.path.join("/")).collect(),
+        files: Vec::new(),
+    };
+    for (file, start) in tree.files.iter().zip(starts) {
+        let path = file.path.join("/");
+        let hash = out.copy(&format!("{root}/{path}"), data, start, file.size)?;
+        index.files.push(RomFsFilePart {
+            path,
+            data_offset: file.data_offset,
+            size: file.size,
+            sha256: hex(&hash),
+        });
+    }
+    let index_blob = out.bytes(&format!("{hidden}/romfs.toml"), index.to_toml().as_bytes())?;
+    Ok(Some(RomFsPart {
+        ivfc: ivfc_blob,
+        meta: meta_blob,
+        index: index_blob,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::FormatError;
+    use crate::keys::{KeyKind, KeyName, KeySet};
+    use crate::project::{Blob, Manifest};
+    use crate::reader::CiaReader;
+    use crate::test_support::BLZ_VECTOR;
+    use crate::test_support::cia::{CiaSpec, build_cia};
+    use crate::test_support::ncch::{NcchSpec, dummy_keys, dummy_keys_without};
+    use crate::test_support::romfs::sample_romfs_files;
+    use sha2::{Digest, Sha256};
+    use std::path::{Path, PathBuf};
+
+    fn sample_cia(compressed: bool) -> Vec<u8> {
+        let keys = dummy_keys();
+        build_cia(&CiaSpec::sample_with_romfs(&keys, compressed), &keys)
+    }
+
+    fn run(
+        cia: &[u8],
+        keys: &KeySet,
+        target: &Path,
+        cancel: &Cancel,
+    ) -> Result<ExtractSummary, ExtractError> {
+        let reader = CiaReader::open(cia)?;
+        extract_cia(&reader, keys, "sample.cia", target, &[], false, cancel)
+    }
+
+    /// Relative paths of all files below `dir`, sorted, '/'-separated.
+    fn files(dir: &Path) -> Vec<String> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    let rel = path.strip_prefix(root).unwrap();
+                    out.push(
+                        rel.components()
+                            .map(|c| c.as_os_str().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/"),
+                    );
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn check_blob(root: &Path, blob: &Blob) {
+        let data = std::fs::read(root.join(&blob.file)).unwrap();
+        assert_eq!(
+            blob.sha256,
+            hex(&Sha256::digest(&data).into()),
+            "{}",
+            blob.file
+        );
+    }
+
+    #[test]
+    fn extracts_the_sample_cia() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("project");
+        let cia = sample_cia(false);
+        let summary = run(&cia, &dummy_keys(), &target, &Cancel::default()).unwrap();
+        assert_eq!(summary.contents, 2);
+        assert_eq!(
+            files(&target),
+            [
+                ".citrus/0000/exefs-header.bin",
+                ".citrus/0000/ivfc.bin",
+                ".citrus/0000/ncch-header.bin",
+                ".citrus/0000/romfs-meta.bin",
+                ".citrus/0000/romfs.toml",
+                ".citrus/0001/ivfc.bin",
+                ".citrus/0001/ncch-header.bin",
+                ".citrus/0001/romfs-meta.bin",
+                ".citrus/0001/romfs.toml",
+                ".citrus/cia/certs.bin",
+                ".citrus/cia/header.bin",
+                ".citrus/cia/meta.bin",
+                ".citrus/cia/ticket.bin",
+                ".citrus/cia/tmd.bin",
+                "0000/exefs/banner.bin",
+                "0000/exefs/code.bin",
+                "0000/exefs/icon.bin",
+                "0000/exheader.bin",
+                "0000/logo.bin",
+                "0000/plain.bin",
+                "0000/romfs/Dir/Sub/c.bin",
+                "0000/romfs/Dir/b.bin",
+                "0000/romfs/Z.bin",
+                "0000/romfs/a.txt",
+                "0000/romfs/dir2/empty.bin",
+                "0001/romfs/Manual.bcma",
+                "citrus.toml",
+            ]
+        );
+        assert!(target.join("patches").is_dir() && names(&target.join("patches")).is_empty());
+        let spec = NcchSpec::sample_cxi_with_romfs(false);
+        assert_eq!(
+            std::fs::read(target.join("0000/exefs/code.bin")).unwrap(),
+            spec.exefs_files[0].1
+        );
+        for (path, data) in sample_romfs_files() {
+            assert_eq!(
+                std::fs::read(target.join("0000/romfs").join(path)).unwrap(),
+                data,
+                "{path}"
+            );
+        }
+        let manifest =
+            Manifest::from_toml(&std::fs::read_to_string(target.join("citrus.toml")).unwrap())
+                .unwrap();
+        assert_eq!(manifest.source.sha256, hex(&Sha256::digest(&cia).into()));
+        let cia_part = &manifest.cia;
+        for blob in [
+            Some(&cia_part.header),
+            cia_part.certs.as_ref(),
+            Some(&cia_part.ticket),
+            Some(&cia_part.tmd),
+            cia_part.meta.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            check_blob(&target, blob);
+        }
+        for content in &manifest.content {
+            let ncch = &content.ncch;
+            check_blob(&target, &ncch.header);
+            for blob in [&ncch.exheader, &ncch.logo, &ncch.plain]
+                .into_iter()
+                .flatten()
+            {
+                check_blob(&target, blob);
+            }
+            if let Some(exefs) = &ncch.exefs {
+                check_blob(&target, &exefs.header);
+                exefs
+                    .files
+                    .iter()
+                    .for_each(|file| check_blob(&target, &file.file));
+            }
+            if let Some(romfs) = &ncch.romfs {
+                [&romfs.ivfc, &romfs.meta, &romfs.index]
+                    .into_iter()
+                    .for_each(|blob| check_blob(&target, blob));
+            }
+        }
+        assert!(
+            names(dir.path()) == ["project"],
+            "temporary entries are left"
+        );
+    }
+
+    #[test]
+    fn compressed_code_is_decompressed_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("project");
+        run(
+            &sample_cia(true),
+            &dummy_keys(),
+            &target,
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(target.join("0000/exefs/code.bin")).unwrap(),
+            [b"XY".as_slice(), &b"ABC".repeat(7)].concat()
+        );
+        assert_eq!(
+            std::fs::read(target.join(".citrus/0000/code.lz")).unwrap(),
+            BLZ_VECTOR
+        );
+    }
+
+    #[test]
+    fn extraction_is_deterministic() {
+        let dir = tempfile::tempdir().unwrap();
+        let cia = sample_cia(true);
+        let (a, b): (PathBuf, PathBuf) = (dir.path().join("a"), dir.path().join("b"));
+        run(&cia, &dummy_keys(), &a, &Cancel::default()).unwrap();
+        run(&cia, &dummy_keys(), &b, &Cancel::default()).unwrap();
+        assert_eq!(files(&a), files(&b));
+        for file in files(&a) {
+            assert!(
+                std::fs::read(a.join(&file)).unwrap() == std::fs::read(b.join(&file)).unwrap(),
+                "{file} differs"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_keys_fail_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let x25 = KeyName::Slot {
+            slot: 0x25,
+            kind: KeyKind::X,
+        };
+        let result = run(
+            &sample_cia(false),
+            &dummy_keys_without(&[x25]),
+            &dir.path().join("p"),
+            &Cancel::default(),
+        );
+        match result {
+            Err(ExtractError::InContent { index: 0, source }) => {
+                assert!(
+                    matches!(*source, ExtractError::Read(ReadError::MissingKeys { ref keys }) if keys == &[x25])
+                )
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn tampered_romfs_leaves_no_folder() {
+        let keys = dummy_keys();
+        let mut spec = CiaSpec::sample_with_romfs(&keys, false);
+        let mut cxi = NcchSpec::sample_cxi_with_romfs(false);
+        cxi.romfs[0x1010] ^= 1; // inside level 2, outside the NCCH's RomFS superblock hash
+        spec.contents[0].data = crate::test_support::ncch::build_ncch_spec(&cxi, &keys);
+        let cia = build_cia(&spec, &keys);
+        let dir = tempfile::tempdir().unwrap();
+        match run(&cia, &keys, &dir.path().join("p"), &Cancel::default()) {
+            Err(ExtractError::InContent { index: 0, source }) => assert!(matches!(
+                *source,
+                ExtractError::Read(ReadError::Format(FormatError::HashMismatch {
+                    what: "IVFC level 2"
+                }))
+            )),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn non_zero_padding_is_refused() {
+        let mut cia = sample_cia(false);
+        cia[0x2030] = 1;
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            run(
+                &cia,
+                &dummy_keys(),
+                &dir.path().join("p"),
+                &Cancel::default()
+            ),
+            Err(ExtractError::NonZeroPadding { what: "CIA" })
+        ));
+        assert!(names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn cancel_leaves_nothing() {
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            run(
+                &sample_cia(false),
+                &dummy_keys(),
+                &dir.path().join("p"),
+                &cancel
+            ),
+            Err(ExtractError::Cancelled)
+        ));
+        assert!(names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn manifest_has_no_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("p");
+        run(
+            &sample_cia(false),
+            &dummy_keys(),
+            &target,
+            &Cancel::default(),
+        )
+        .unwrap();
+        for file in [
+            "citrus.toml",
+            ".citrus/0000/romfs.toml",
+            ".citrus/0001/romfs.toml",
+        ] {
+            let text = std::fs::read_to_string(target.join(file))
+                .unwrap()
+                .to_lowercase();
+            for secret in [
+                "7e7e7e7e",
+                "5a5a5a5a",
+                "6b6b6b6b",
+                "1122334455667788",
+                "a1b2c3d4",
+                "0badf00d",
+                "0df0ad0b",
+            ] {
+                assert!(!text.contains(secret), "{file} shows a secret value");
+            }
+        }
+    }
+}

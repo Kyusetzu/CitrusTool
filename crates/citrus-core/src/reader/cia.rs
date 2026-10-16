@@ -116,6 +116,11 @@ impl<S: ReadAt> CiaReader<S> {
         &self.header
     }
 
+    /// The whole file.
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
     pub fn layout(&self) -> &CiaLayout {
         &self.layout
     }

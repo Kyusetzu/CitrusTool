@@ -240,6 +240,17 @@ impl CiaSpec {
     }
 }
 
+impl CiaSpec {
+    /// [`CiaSpec::sample`] with real RomFS images in both contents; `compressed` as in
+    /// [`NcchSpec::sample_cxi_with_romfs`].
+    pub fn sample_with_romfs(keys: &KeySet, compressed: bool) -> CiaSpec {
+        let mut spec = CiaSpec::sample(keys);
+        spec.contents[0].data = build_ncch_spec(&NcchSpec::sample_cxi_with_romfs(compressed), keys);
+        spec.contents[1].data = build_ncch_spec(&NcchSpec::sample_cfa_with_romfs(), keys);
+        spec
+    }
+}
+
 fn common_normal_key(keys: &KeySet, index: u8) -> AesKey {
     let x = keys
         .get(KeyName::Slot {

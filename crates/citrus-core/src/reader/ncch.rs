@@ -107,6 +107,12 @@ impl<S: ReadAt> NcchReader<S> {
         &self.header
     }
 
+    /// The NCCH as stored (regions still encrypted); header, logo, plain region and the gaps
+    /// between regions are plaintext.
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
     /// The flags say encrypted, but the data is already plaintext.
     pub fn is_stripped(&self) -> bool {
         matches!(self.access, Access::Stripped)
@@ -370,6 +376,18 @@ impl<'a, S: ReadAt> ExeFsReader<'a, S> {
             &self.region,
             range.start,
             range.end - range.start,
+            "NCCH ExeFS",
+        )
+    }
+
+    /// `range` of the decrypted ExeFS (header included), at most `cap` bytes.
+    pub fn read_range(&self, range: Range<u64>, cap: u64) -> Result<Vec<u8>, ReadError> {
+        self.guard(&range)?;
+        read_bounded(
+            &self.region,
+            range.start,
+            range.end - range.start,
+            cap,
             "NCCH ExeFS",
         )
     }

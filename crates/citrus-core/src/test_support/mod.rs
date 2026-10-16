@@ -9,6 +9,16 @@ use crate::keys::{AesKey, KeyKind, KeyName, KeySet, scramble};
 
 pub use ncch::{dummy_keys, dummy_keys_without};
 
+/// A BLZ-compressed `.code`: raw prefix `XY`, then literals `A B C` and one back-reference
+/// (length 18, distance 3), which decompresses to `"XY" + "ABC" * 7`.
+pub const BLZ_VECTOR: [u8; 16] = [
+    b'X', b'Y', // raw prefix, P = 2
+    0x00, 0xF0, b'A', b'B', b'C',
+    0x10, // stream: ref (v = 0xF000), literals, flag 0b0001_0000
+    0x0E, 0x00, 0x00, 0x08, // w0: E = 14 (N - P), H = 8
+    0x07, 0x00, 0x00, 0x00, // delta = 23 - 16
+];
+
 /// Builds an NCCH (format version 2, crypto method 0) whose ExeFS holds `exefs_files`.
 pub fn build_ncch(
     key_x_2c: &AesKey,
