@@ -1,6 +1,7 @@
 mod aes_key;
 mod keyfile;
 mod keyset;
+mod location;
 mod name;
 mod scrambler;
 
@@ -13,6 +14,9 @@ pub use keyfile::{
     parse_key_file, write_key_file,
 };
 pub use keyset::KeySet;
+pub use location::{
+    CONFIG_DIR_ENV, KEY_FILE_NAME, config_dir_from, default_config_dir, default_key_file,
+};
 pub use name::{COMMON_KEY_COUNT, KeyKind, KeyName, SLOT_COUNT, TITLE_KEYS};
 pub use scrambler::{GENERATOR_CONSTANT, scramble};
 
