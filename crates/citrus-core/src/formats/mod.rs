@@ -26,6 +26,16 @@ pub enum FormatError {
     BadSizeField { what: &'static str },
     #[error("FIRM has no ARM9 section")]
     MissingArm9Section,
+    #[error("{what} has an invalid value")]
+    BadValue { what: &'static str },
+    #[error("{what} do not match")]
+    Mismatch { what: &'static str },
+    #[error("{what} hash does not match")]
+    HashMismatch { what: &'static str },
+    #[error("{what} is not supported yet")]
+    Unsupported { what: &'static str },
+    #[error("the file is not a {format} file")]
+    WrongFormat { format: &'static str },
 }
 
 /// Returns `data[start..start + len]`, or `OutOfBounds` when the range leaves `data`.

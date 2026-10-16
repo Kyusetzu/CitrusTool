@@ -1,0 +1,289 @@
+//! Positional, read-only data sources.
+//!
+//! Every reader in the read path works on a [`ReadAt`] source: it reads at an absolute offset and
+//! keeps no cursor, so nested views (content, NCCH region, ExeFS file) never disturb each other.
+
+use std::fs::File;
+use std::io;
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+
+use crate::error::ReadError;
+use crate::formats::FormatError;
+
+/// Size of the buffer used for streaming reads (hashing, copying).
+pub const CHUNK_LEN: usize = 1 << 20;
+
+/// A byte source that reads at absolute offsets.
+pub trait ReadAt {
+    /// Length of the source in bytes.
+    fn len(&self) -> u64;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Fills `buf` with the bytes at `offset`. A read that does not fit inside [`ReadAt::len`]
+    /// fails with [`io::ErrorKind::UnexpectedEof`].
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+}
+
+/// The error for a read that leaves its source.
+pub(crate) fn eof() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "read past the end of the source",
+    )
+}
+
+/// Checks that `offset..offset + len` lies inside a source of `total` bytes.
+pub(crate) fn check_range(offset: u64, len: usize, total: u64) -> io::Result<()> {
+    match offset.checked_add(len as u64) {
+        Some(end) if end <= total => Ok(()),
+        _ => Err(eof()),
+    }
+}
+
+impl ReadAt for [u8] {
+    fn len(&self) -> u64 {
+        <[u8]>::len(self) as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        check_range(offset, buf.len(), ReadAt::len(self))?;
+        let start = offset as usize;
+        buf.copy_from_slice(&self[start..start + buf.len()]);
+        Ok(())
+    }
+}
+
+impl ReadAt for Vec<u8> {
+    fn len(&self) -> u64 {
+        ReadAt::len(self.as_slice())
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.as_slice().read_exact_at(offset, buf)
+    }
+}
+
+impl<T: ReadAt + ?Sized> ReadAt for &T {
+    fn len(&self) -> u64 {
+        (**self).len()
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        (**self).read_exact_at(offset, buf)
+    }
+}
+
+/// A file opened read-only.
+#[derive(Debug)]
+pub struct FileSource {
+    file: File,
+    len: u64,
+}
+
+impl FileSource {
+    /// Opens `path` for reading only; the file is never created or modified.
+    pub fn open(path: &Path) -> io::Result<FileSource> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(FileSource { file, len })
+    }
+}
+
+impl ReadAt for FileSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    #[cfg(unix)]
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        check_range(offset, buf.len(), self.len)?;
+        self.file.read_exact_at(buf, offset)
+    }
+
+    #[cfg(windows)]
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        check_range(offset, buf.len(), self.len)?;
+        let mut done = 0;
+        while done < buf.len() {
+            match self.file.seek_read(&mut buf[done..], offset + done as u64) {
+                Ok(0) => return Err(eof()),
+                Ok(n) => done += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A bounds-checked sub-range of another source. Reads are relative to its start.
+#[derive(Debug)]
+pub struct Window<S> {
+    inner: S,
+    start: u64,
+    len: u64,
+}
+
+impl<S: ReadAt> Window<S> {
+    /// The `len` bytes of `inner` at `start`; `OutOfBounds { what }` when they leave `inner`.
+    pub fn new(
+        inner: S,
+        start: u64,
+        len: u64,
+        what: &'static str,
+    ) -> Result<Window<S>, FormatError> {
+        match start.checked_add(len) {
+            Some(end) if end <= inner.len() => Ok(Window { inner, start, len }),
+            _ => Err(FormatError::OutOfBounds { what }),
+        }
+    }
+}
+
+impl<S: ReadAt> ReadAt for Window<S> {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        check_range(offset, buf.len(), self.len)?;
+        self.inner.read_exact_at(self.start + offset, buf)
+    }
+}
+
+/// Reads `len` bytes at `offset`, refusing with `TooLarge` before allocating when `len > cap`.
+pub fn read_bounded<S: ReadAt + ?Sized>(
+    source: &S,
+    offset: u64,
+    len: u64,
+    cap: u64,
+    what: &'static str,
+) -> Result<Vec<u8>, ReadError> {
+    if len > cap {
+        return Err(ReadError::TooLarge {
+            what,
+            size: len,
+            cap,
+        });
+    }
+    let len = usize::try_from(len).map_err(|_| ReadError::TooLarge {
+        what,
+        size: len,
+        cap,
+    })?;
+    let mut buf = vec![0u8; len];
+    source
+        .read_exact_at(offset, &mut buf)
+        .map_err(|source| ReadError::Io { what, source })?;
+    Ok(buf)
+}
+
+/// SHA-256 of the `len` bytes at `offset`, read in [`CHUNK_LEN`] pieces.
+pub fn sha256_range<S: ReadAt + ?Sized>(
+    source: &S,
+    offset: u64,
+    len: u64,
+    what: &'static str,
+) -> Result<[u8; 32], ReadError> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; CHUNK_LEN.min(usize::try_from(len).unwrap_or(CHUNK_LEN))];
+    let mut done = 0u64;
+    while done < len {
+        let n = (len - done).min(buf.len() as u64) as usize;
+        let at = offset.checked_add(done).ok_or_else(|| ReadError::Io {
+            what,
+            source: eof(),
+        })?;
+        source
+            .read_exact_at(at, &mut buf[..n])
+            .map_err(|source| ReadError::Io { what, source })?;
+        hasher.update(&buf[..n]);
+        done += n as u64;
+    }
+    Ok(hasher.finalize().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ReadError;
+    use crate::formats::FormatError;
+    use sha2::{Digest, Sha256};
+    use std::{fs, io};
+
+    #[test]
+    fn slices_and_windows_read_at_offsets() {
+        let data: Vec<u8> = (0..=255).collect();
+        let window = Window::new(&data[..], 16, 32, "test window").unwrap();
+        let mut buf = [0u8; 2];
+        window.read_exact_at(30, &mut buf).unwrap();
+        assert_eq!(buf, [46, 47]);
+        assert_eq!(window.len(), 32);
+        assert_eq!(
+            window.read_exact_at(31, &mut buf).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn window_outside_its_source_is_an_error() {
+        let data = [0u8; 64];
+        assert_eq!(
+            Window::new(&data[..], 60, 8, "region").err(),
+            Some(FormatError::OutOfBounds { what: "region" })
+        );
+        assert_eq!(
+            Window::new(&data[..], u64::MAX, 2, "region").err(),
+            Some(FormatError::OutOfBounds { what: "region" })
+        );
+    }
+
+    #[test]
+    fn read_bounded_refuses_oversized_reads_before_allocating() {
+        let data = [7u8; 16];
+        assert!(matches!(
+            read_bounded(&data[..], 0, 1 << 40, 1 << 20, "ticket"),
+            Err(ReadError::TooLarge { what: "ticket", size, cap }) if size == 1 << 40 && cap == 1 << 20
+        ));
+        assert_eq!(
+            read_bounded(&data[..], 4, 8, 16, "ticket").unwrap(),
+            vec![7u8; 8]
+        );
+        assert!(matches!(
+            read_bounded(&data[..], 12, 8, 16, "ticket"),
+            Err(ReadError::Io { what: "ticket", .. })
+        ));
+    }
+
+    #[test]
+    fn sha256_range_hashes_across_chunks() {
+        let data: Vec<u8> = (0..CHUNK_LEN * 2 + 5).map(|i| i as u8).collect();
+        let expected: [u8; 32] = Sha256::digest(&data[3..]).into();
+        assert_eq!(
+            sha256_range(&data[..], 3, data.len() as u64 - 3, "data").unwrap(),
+            expected
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_source_reads_a_read_only_file_without_changing_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.bin");
+        fs::write(&path, b"citrus input").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let source = FileSource::open(&path).unwrap();
+        let mut buf = [0u8; 5];
+        source.read_exact_at(7, &mut buf).unwrap();
+        assert_eq!((&buf, source.len()), (b"input", 12));
+        drop(source);
+        assert_eq!(fs::read(&path).unwrap(), b"citrus input");
+    }
+}
