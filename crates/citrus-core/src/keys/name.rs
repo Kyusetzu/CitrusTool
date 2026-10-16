@@ -47,6 +47,22 @@ const fn slot_x(slot: u8) -> KeyName {
 }
 
 impl KeyName {
+    /// A slot key name; fails for slots above 0x3F.
+    pub fn slot(slot: u8, kind: KeyKind) -> Result<KeyName, super::KeyError> {
+        if slot >= SLOT_COUNT {
+            return Err(super::KeyError::SlotOutOfRange { slot });
+        }
+        Ok(KeyName::Slot { slot, kind })
+    }
+
+    /// A common KeyY name; fails for indices above 5.
+    pub fn common(index: u8) -> Result<KeyName, super::KeyError> {
+        if index >= COMMON_KEY_COUNT {
+            return Err(super::KeyError::CommonIndexOutOfRange { index });
+        }
+        Ok(KeyName::CommonY { index })
+    }
+
     /// Parses a key file name such as `slot0x2CKeyX` or `common0`.
     ///
     /// The slot number is hex and case-insensitive; the rest is case-sensitive.
@@ -105,6 +121,20 @@ impl fmt::Display for KeyName {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn key_name_constructors_validate() {
+        use crate::keys::KeyError;
+        assert_eq!(
+            KeyName::slot(0x40, KeyKind::X),
+            Err(KeyError::SlotOutOfRange { slot: 0x40 })
+        );
+        assert_eq!(
+            KeyName::common(6),
+            Err(KeyError::CommonIndexOutOfRange { index: 6 })
+        );
+        assert_eq!(KeyName::common(5), Ok(KeyName::CommonY { index: 5 }));
+    }
+
     use super::*;
 
     #[test]

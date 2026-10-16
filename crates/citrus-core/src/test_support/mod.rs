@@ -4,13 +4,9 @@ pub mod cia;
 pub mod ncch;
 
 use crate::crypto::aes_ctr_apply;
-use crate::keys::{AesKey, scramble};
+use crate::keys::{AesKey, KeyKind, KeyName, KeySet, scramble};
 
-const MEDIA_UNIT: usize = 0x200;
-
-fn align_media(len: usize) -> usize {
-    len.div_ceil(MEDIA_UNIT) * MEDIA_UNIT
-}
+pub use ncch::{dummy_keys, dummy_keys_without};
 
 /// Builds an NCCH (format version 2, crypto method 0) whose ExeFS holds `exefs_files`.
 pub fn build_ncch(
@@ -20,44 +16,38 @@ pub fn build_ncch(
     exefs_files: &[(&str, &[u8])],
     encrypted: bool,
 ) -> Vec<u8> {
-    let mut exefs = vec![0u8; MEDIA_UNIT];
-    let mut data_offset = 0usize;
-    for (i, (name, data)) in exefs_files.iter().enumerate() {
-        let entry = &mut exefs[i * 16..i * 16 + 16];
-        entry[..name.len()].copy_from_slice(name.as_bytes());
-        entry[8..12].copy_from_slice(&(data_offset as u32).to_le_bytes());
-        entry[12..16].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        data_offset += align_media(data.len());
-    }
-    for (_, data) in exefs_files {
-        let start = exefs.len();
-        exefs.extend_from_slice(data);
-        exefs.resize(start + align_media(data.len()), 0);
-    }
-    if encrypted {
-        let mut counter = [0u8; 16];
-        counter[..8].copy_from_slice(&partition_id.to_be_bytes());
-        counter[8] = 2;
-        aes_ctr_apply(
-            &scramble(key_x_2c, &AesKey::from_bytes(key_y)),
-            &counter,
-            &mut exefs,
-        );
-    }
-
-    let mut ncch = vec![0u8; MEDIA_UNIT];
-    ncch[..16].copy_from_slice(&key_y);
-    ncch[0x100..0x104].copy_from_slice(b"NCCH");
-    ncch[0x108..0x110].copy_from_slice(&partition_id.to_le_bytes());
-    ncch[0x112..0x114].copy_from_slice(&2u16.to_le_bytes());
-    ncch[0x118..0x120].copy_from_slice(&partition_id.to_le_bytes());
-    ncch[0x18F] = if encrypted { 0x00 } else { 0x04 };
-    ncch[0x1A0..0x1A4].copy_from_slice(&1u32.to_le_bytes());
-    ncch[0x1A4..0x1A8].copy_from_slice(&((exefs.len() / MEDIA_UNIT) as u32).to_le_bytes());
-    ncch.extend_from_slice(&exefs);
-    ncch
+    let mut keys = KeySet::new();
+    keys.insert(
+        KeyName::Slot {
+            slot: 0x2C,
+            kind: KeyKind::X,
+        },
+        key_x_2c.clone(),
+    )
+    .expect("valid key name");
+    let spec = ncch::NcchSpec {
+        key_y,
+        partition_id,
+        program_id: partition_id,
+        format_version: 2,
+        method: 0,
+        other_flags: if encrypted { 0x00 } else { 0x04 },
+        form_and_type: 0x03,
+        media_unit_log: 0,
+        product_code: String::new(),
+        exheader: None,
+        logo: vec![],
+        plain: vec![],
+        exefs_files: exefs_files
+            .iter()
+            .map(|(name, data)| (name.to_string(), data.to_vec()))
+            .collect(),
+        romfs: vec![],
+    };
+    ncch::build_ncch_spec(&spec, &keys)
 }
 
+const MEDIA_UNIT: usize = 0x200;
 const ARM9_HEADER_LEN: usize = 0x800;
 
 /// Builds an ARM9 section: a 0x800 header, `binary` encrypted with `scramble(binary_key_x, key_y)`
