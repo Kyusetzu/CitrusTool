@@ -3,7 +3,7 @@
 use std::fmt;
 
 use aes::Aes128;
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, KeyIvInit, StreamCipher};
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, KeyIvInit, StreamCipher, StreamCipherSeek};
 use num_bigint::BigUint;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -76,6 +76,15 @@ pub fn aes_ecb_encrypt_block(key: &AesKey, block: &[u8; 16]) -> [u8; 16] {
 /// AES-128-CTR with a 128-bit big-endian counter. Encryption and decryption are the same operation.
 pub fn aes_ctr_apply(key: &AesKey, counter: &[u8; 16], data: &mut [u8]) {
     let mut ctr = ctr::Ctr128BE::<Aes128>::new(key.as_bytes().into(), counter.into());
+    ctr.apply_keystream(data);
+}
+
+/// [`aes_ctr_apply`] starting `byte_offset` bytes into the key stream of `counter`.
+///
+/// The counter is a 128-bit big-endian number, so the carry runs across both 64-bit halves.
+pub fn aes_ctr_apply_at(key: &AesKey, counter: &[u8; 16], byte_offset: u64, data: &mut [u8]) {
+    let mut ctr = ctr::Ctr128BE::<Aes128>::new(key.as_bytes().into(), counter.into());
+    ctr.seek(byte_offset);
     ctr.apply_keystream(data);
 }
 

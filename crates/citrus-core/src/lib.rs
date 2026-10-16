@@ -1,4 +1,5 @@
 pub mod crypto;
+pub mod decrypt;
 pub mod error;
 pub mod formats;
 pub mod io;
