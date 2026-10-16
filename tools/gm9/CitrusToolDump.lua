@@ -57,13 +57,10 @@ local function basename(path)
     return path:match("[^/]+$") or path
 end
 
+-- Creates a new file. GodMode9's io.open cannot create files (its write mode
+-- truncates first, which fails for missing files); fs.write_file creates them.
 local function write_file(path, data)
-    local file, err = io.open(path, "wb")
-    if not file then
-        error("could not create " .. path .. ": " .. tostring(err))
-    end
-    file:write(data)
-    file:close()
+    fs.write_file(path, 0, data)
 end
 
 -- Copies src to OUT/name and records its size and SHA-256. Returns true on success.
