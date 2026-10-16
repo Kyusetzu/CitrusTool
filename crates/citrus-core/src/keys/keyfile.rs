@@ -12,7 +12,8 @@ pub enum KeyFileWarning {
     MalformedLine { line: usize },
     /// The value is not 32 hex digits.
     InvalidValue { line: usize, name: String },
-    /// The name is not a key CitrusTool knows.
+    /// The name is not a key CitrusTool knows. A name that looks like key
+    /// material (a long run of hex digits) is shown as `<redacted>`.
     UnknownName { line: usize, name: String },
     /// The key was already defined on an earlier line.
     Duplicate { line: usize, name: KeyName },
@@ -100,10 +101,7 @@ fn parse_entry(line: usize, text: &str, parsed: &mut ParsedKeyFile) {
 
     // The name is checked first, so the value of an unknown entry is never looked at.
     let Some(key_name) = KeyName::parse(name) else {
-        parsed.warnings.push(KeyFileWarning::UnknownName {
-            line,
-            name: name.to_owned(),
-        });
+        parsed.warnings.push(unknown_name(line, name));
         return;
     };
     let Ok(key) = AesKey::from_hex(value) else {
@@ -130,11 +128,39 @@ fn parse_entry(line: usize, text: &str, parsed: &mut ParsedKeyFile) {
         }),
         // `KeyName::parse` only returns names a `KeySet` accepts, so this is not
         // expected; if it ever happens the entry is not a key we can use.
-        Err(_) => parsed.warnings.push(KeyFileWarning::UnknownName {
-            line,
-            name: name.to_owned(),
-        }),
+        Err(_) => parsed.warnings.push(unknown_name(line, name)),
     }
+}
+
+/// A run of this many hex digits in a name is treated as key material.
+const KEY_MATERIAL_RUN: usize = 16;
+
+/// An `UnknownName` warning that never echoes key material.
+///
+/// A file with its sides swapped (`<key>=slot0x2CKeyX`) would otherwise put the
+/// key into the warning.
+fn unknown_name(line: usize, name: &str) -> KeyFileWarning {
+    let name = if has_hex_run(name) {
+        "<redacted>"
+    } else {
+        name
+    };
+    KeyFileWarning::UnknownName {
+        line,
+        name: name.to_owned(),
+    }
+}
+
+/// Whether `text` holds [`KEY_MATERIAL_RUN`] or more consecutive ASCII hex digits.
+fn has_hex_run(text: &str) -> bool {
+    let mut run = 0;
+    for byte in text.bytes() {
+        run = if byte.is_ascii_hexdigit() { run + 1 } else { 0 };
+        if run >= KEY_MATERIAL_RUN {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -288,5 +314,31 @@ mod tests {
             }]
         );
         assert_eq!(parsed.keys.get(X_2C), Some(&counting(0)));
+    }
+
+    #[test]
+    fn unknown_name_that_looks_like_key_material_is_redacted() {
+        // A file with its sides swapped puts the key where the name belongs.
+        let text = format!("{}=slot0x2CKeyX\n", hex(0));
+        let parsed = parse_key_file(&text);
+        assert_eq!(
+            parsed.warnings,
+            vec![KeyFileWarning::UnknownName {
+                line: 1,
+                name: "<redacted>".into()
+            }]
+        );
+        assert!(!parsed.warnings[0].to_string().contains(&hex(0)));
+        assert!(parsed.keys.is_empty());
+    }
+
+    #[test]
+    fn hex_run_threshold_is_sixteen_digits() {
+        assert!(has_hex_run(&"aB".repeat(8)));
+        assert!(has_hex_run("name0123456789ABCDEFname"));
+        assert!(!has_hex_run(&"aB".repeat(7)));
+        // A non-hex character resets the run.
+        assert!(!has_hex_run("0123456789ABCDE-0123456789ABCDE"));
+        assert!(!has_hex_run("nfcSecret0Phrase"));
     }
 }
