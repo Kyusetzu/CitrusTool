@@ -108,6 +108,40 @@ fn modified_project_builds_without_a_key_file() {
 }
 
 #[test]
+fn modified_project_builds_past_an_unreadable_key_file() {
+    let setup = setup();
+    fs::write(setup.project.join("0000/romfs/a.txt"), b"hellO").unwrap();
+    let config = tempfile::tempdir().unwrap();
+    fs::create_dir(config.path().join("keys.txt")).unwrap();
+    let out = setup.dir.path().join("out.cia");
+    citrustool(config.path())
+        .args([
+            "build".as_ref(),
+            setup.project.as_os_str(),
+            "-o".as_ref(),
+            out.as_os_str(),
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("cannot use the key file"))
+        .stdout(predicate::str::contains("result: ok\n"));
+}
+
+#[test]
+fn finder_files_are_ignored_with_a_note() {
+    let setup = setup();
+    fs::write(setup.project.join("patches/.DS_Store"), b"junk").unwrap();
+    let out = setup.dir.path().join("out.cia");
+    build(&setup, &out)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "note: ignored 1 OS or editor file: patches/.DS_Store",
+        ))
+        .stdout(predicate::str::contains("identical to the source"));
+}
+
+#[test]
 fn no_crypto_copy_of_an_unchanged_project() {
     let setup = setup();
     let out = setup.dir.path().join("out.cia");

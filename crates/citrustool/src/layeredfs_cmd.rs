@@ -13,6 +13,7 @@ pub fn run_layeredfs(project: &Path, output: &Path, force: bool) -> Result<()> {
     let cancel = Cancel::default();
     crate::signals::install(&cancel)?;
     let loaded = LoadedProject::load(project, &cancel)?;
+    crate::build_cmd::note_ignored(&loaded);
     let plan = plan_layeredfs(&loaded)?;
     let mut err = io::stderr();
     for line in &plan.not_exported {

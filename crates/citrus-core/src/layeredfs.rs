@@ -176,12 +176,11 @@ pub fn plan_layeredfs(project: &LoadedProject) -> Result<LayeredFsPlan, BuildErr
         content.ncch.exheader.as_ref().ok_or_else(|| {
             BuildError::Invalid(format!("{} has no exheader.bin", content.folder))
         })?;
-    let bytes = std::fs::read(project.root.join(&exheader.file)).map_err(|source| {
-        BuildError::Unreadable {
-            path: exheader.file.clone(),
-            source,
-        }
-    })?;
+    let bytes =
+        crate::build::read_all(&project.root, &exheader.file, 0x800).map_err(|err| match err {
+            BuildError::Read(err) => BuildError::Invalid(format!("{}: {err}", exheader.file)),
+            other => other,
+        })?;
     let mut plan = LayeredFsPlan {
         title_id: ExHeader::parse(&bytes)?.program_id,
         romfs: Vec::new(),
@@ -496,6 +495,18 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let title = export(dir.path(), &root);
         assert_eq!(std::fs::read(title.join("exheader.bin")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn exheader_grown_after_load_is_refused() {
+        let (_dir, root) = extracted();
+        let project = load(&root);
+        let path = root.join("0000/exheader.bin");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.resize(0x10_0000, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        let err = plan_layeredfs(&project).unwrap_err();
+        assert!(err.to_string().contains("exheader.bin"), "{err}");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::formats::exheader::ExHeader;
 use crate::io::{FileSource, ReadAt, read_bounded};
 use crate::keys::KeySet;
 use crate::layeredfs::{code_content, read_patches};
-use crate::output::{WriteOptions, write_file_atomic};
+use crate::output::{Cancel, WriteOptions, write_file_atomic};
 use crate::project::LoadedProject;
 use crate::reader::{CiaReader, NcchReader};
 
@@ -106,12 +106,14 @@ fn code_of(source: &ElfSource, keys: &KeySet) -> Result<(Vec<u8>, ExHeader), Bui
 }
 
 /// Writes the ARM ELF of `source`'s code to `target` (atomically; `inputs` are never replaced).
+/// A `cancel` before the commit leaves nothing behind.
 pub fn export_elf(
     source: ElfSource,
     keys: &KeySet,
     target: &Path,
     inputs: &[&Path],
     force: bool,
+    cancel: &Cancel,
 ) -> Result<ElfSummary, BuildError> {
     if let ElfSource::Project(project) = &source {
         if crate::build::is_inside(&project.root, target) {
@@ -122,6 +124,9 @@ pub fn export_elf(
     }
     let (code, exheader) = code_of(&source, keys)?;
     let elf = build_arm_elf(&code, &exheader)?;
+    if cancel.is_cancelled() {
+        return Err(BuildError::Cancelled);
+    }
     if let ElfSource::Project(project) = &source {
         if let Some(path) = project.changed_since_load() {
             return Err(BuildError::ChangedDuringBuild { path });
@@ -134,8 +139,21 @@ pub fn export_elf(
             force,
             private: false,
         },
-        |w| w.write_all(&elf),
-    )?;
+        |w| {
+            w.write_all(&elf)?;
+            if cancel.is_cancelled() {
+                return Err(std::io::Error::other("cancelled"));
+            }
+            Ok(())
+        },
+    )
+    .map_err(|err| {
+        if cancel.is_cancelled() {
+            BuildError::Cancelled
+        } else {
+            err.into()
+        }
+    })?;
     Ok(ElfSummary {
         bytes: elf.len() as u64,
         text: exheader.text.address,
@@ -143,4 +161,52 @@ pub fn export_elf(
         data: exheader.data.address,
         entry: exheader.text.address,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::cia::{CiaSpec, build_cia};
+    use crate::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
+
+    /// A CIA whose code fills the sample ExHeader's code set.
+    fn cia(dir: &Path) -> CiaReader<FileSource> {
+        let keys = dummy_keys();
+        let mut ncch = NcchSpec::sample_cxi_with_romfs(false);
+        ncch.exefs_files[0].1 = vec![0x5A; 0x13000];
+        let mut spec = CiaSpec::sample_with_romfs(&keys, false);
+        spec.contents[0].data = build_ncch_spec(&ncch, &keys);
+        let path = dir.join("sample.cia");
+        std::fs::write(&path, build_cia(&spec, &keys)).unwrap();
+        CiaReader::open(FileSource::open(&path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn cancelled_export_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cia = cia(dir.path());
+        let target = dir.path().join("code.elf");
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let result = export_elf(
+            ElfSource::Cia(&cia),
+            &dummy_keys(),
+            &target,
+            &[],
+            false,
+            &cancel,
+        );
+        assert!(matches!(result, Err(BuildError::Cancelled)), "{result:?}");
+        assert!(!target.exists());
+        export_elf(
+            ElfSource::Cia(&cia),
+            &dummy_keys(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert!(target.exists());
+    }
 }

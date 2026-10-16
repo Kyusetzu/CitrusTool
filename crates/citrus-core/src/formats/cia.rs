@@ -8,7 +8,8 @@ const SECTION_ALIGN: u64 = 64;
 const CONTENT_ALIGN: u64 = 16;
 const CONTENT_INDEX: usize = 0x20;
 const META_HEADER_LEN: usize = 0x400;
-const SMDH_LEN: usize = 0x36C0;
+/// The size of an SMDH icon.
+pub const SMDH_LEN: usize = 0x36C0;
 
 /// The CIA header: section sizes and the content index bitarray.
 #[derive(Debug, Clone)]
@@ -177,6 +178,19 @@ impl CiaMeta {
                 && &bytes[META_HEADER_LEN..META_HEADER_LEN + 4] == b"SMDH",
         })
     }
+}
+
+/// Puts `icon` (an SMDH, [`SMDH_LEN`] bytes) into the icon slot of the raw meta section `meta`.
+/// A meta without an icon is left alone (`Ok(false)`).
+pub fn set_meta_icon(meta: &mut [u8], icon: &[u8]) -> Result<bool, FormatError> {
+    if !CiaMeta::parse(meta)?.has_icon {
+        return Ok(false);
+    }
+    if icon.len() != SMDH_LEN {
+        return Err(FormatError::BadValue { what: "icon size" });
+    }
+    meta[META_HEADER_LEN..META_HEADER_LEN + SMDH_LEN].copy_from_slice(icon);
+    Ok(true)
 }
 
 /// Sets the content section size (0x18, u64 LE) of a raw CIA header.

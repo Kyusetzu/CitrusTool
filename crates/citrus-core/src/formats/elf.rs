@@ -56,6 +56,23 @@ pub fn build_arm_elf(code: &[u8], exheader: &ExHeader) -> Result<Vec<u8>, Format
     {
         return Err(bad());
     }
+    // Each segment starts on a page, ends inside the 32-bit address space and before the next.
+    let spans = [
+        (text.address, pages(text.pages)?),
+        (rodata.address, pages(rodata.pages)?),
+        (
+            data.address,
+            u64::from(data.size) + u64::from(exheader.bss_size),
+        ),
+    ];
+    let mut previous_end = 0;
+    for (address, len) in spans {
+        let start = u64::from(address);
+        if start % PAGE != 0 || start < previous_end || start + len > 1 << 32 {
+            return Err(bad());
+        }
+        previous_end = start + len;
+    }
     let parts = [
         Part {
             name: ".text",
@@ -172,7 +189,7 @@ pub fn build_arm_elf(code: &[u8], exheader: &ExHeader) -> Result<Vec<u8>, Format
             exheader.bss_size,
             0,
             0,
-            4,
+            if bss_address % 4 == 0 { 4 } else { 1 },
             0,
         ],
     );
@@ -228,22 +245,7 @@ mod tests {
     /// text 0x100000 / 2 pages / 0x1800, rodata 0x102000 / 1 page / 0x800, data 0x103000 / 1 page /
     /// 0x10, bss 0x20.
     fn exheader() -> ExHeader {
-        let mut bytes = build_exheader("citrus", false, 1);
-        for (at, value) in [
-            (0x10, 0x100000u32),
-            (0x14, 2),
-            (0x18, 0x1800),
-            (0x20, 0x102000),
-            (0x24, 1),
-            (0x28, 0x800),
-            (0x30, 0x103000),
-            (0x34, 1),
-            (0x38, 0x10),
-            (0x3C, 0x20),
-        ] {
-            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-        }
-        ExHeader::parse(&bytes).unwrap()
+        exheader_with(&[])
     }
 
     fn code() -> Vec<u8> {
@@ -297,6 +299,62 @@ mod tests {
         bytes[0x14..0x18].copy_from_slice(&u32::MAX.to_le_bytes());
         let exheader = ExHeader::parse(&bytes).unwrap();
         assert!(build_arm_elf(&code(), &exheader).is_err());
+    }
+
+    fn exheader_with(changes: &[(usize, u32)]) -> ExHeader {
+        let mut bytes = build_exheader("citrus", false, 1);
+        for (at, value) in [
+            (0x10, 0x100000u32),
+            (0x14, 2),
+            (0x18, 0x1800),
+            (0x20, 0x102000),
+            (0x24, 1),
+            (0x28, 0x800),
+            (0x30, 0x103000),
+            (0x34, 1),
+            (0x38, 0x10),
+            (0x3C, 0x20),
+        ]
+        .into_iter()
+        .chain(changes.iter().copied())
+        {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        ExHeader::parse(&bytes).unwrap()
+    }
+
+    #[test]
+    fn unaligned_segment_address_is_refused() {
+        for (at, address) in [(0x10, 0x100010), (0x20, 0x102010), (0x30, 0x103010)] {
+            let exheader = exheader_with(&[(at, address)]);
+            assert!(build_arm_elf(&code(), &exheader).is_err(), "{at:#x}");
+        }
+    }
+
+    #[test]
+    fn segment_past_the_address_space_is_refused() {
+        // data at 0xFFFFF000, 0x10 bytes + bss 0x1000 runs past 4 GiB
+        let exheader = exheader_with(&[(0x30, 0xFFFF_F000), (0x3C, 0x1000)]);
+        assert!(build_arm_elf(&code(), &exheader).is_err());
+    }
+
+    #[test]
+    fn overlapping_segments_are_refused() {
+        // rodata starts inside the two text pages
+        let exheader = exheader_with(&[(0x20, 0x101000)]);
+        assert!(build_arm_elf(&code(), &exheader).is_err());
+    }
+
+    /// sh_addralign of `.bss` (section 4).
+    fn bss_align(elf: &[u8]) -> u32 {
+        u32_at(elf, u32_at(elf, 0x20) as usize + 40 * 4 + 32)
+    }
+
+    #[test]
+    fn bss_alignment_fits_its_address() {
+        assert_eq!(bss_align(&build_arm_elf(&code(), &exheader()).unwrap()), 4);
+        let odd = exheader_with(&[(0x38, 0x11)]);
+        assert_eq!(bss_align(&build_arm_elf(&code(), &odd).unwrap()), 1);
     }
 
     #[test]

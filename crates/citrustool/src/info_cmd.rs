@@ -1,17 +1,17 @@
 //! `citrustool info`: the structure of a CIA, its crypto and the state of its hashes.
 
 use std::fmt::Display;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Result, anyhow};
 use citrus_core::formats::exheader::CodeSegment;
 use citrus_core::info::{CiaInfo, ContentInfo, NcchInfo, inspect_cia};
 use citrus_core::io::FileSource;
-use citrus_core::keys::{KeyFileError, KeyName, KeySet, default_key_file, load_key_file};
+use citrus_core::keys::{KeyName, KeySet};
 use citrus_core::reader::CiaReader;
 
-use crate::keys_cmd::render_warnings;
+use crate::keys_cmd::optional_keys;
 
 /// `citrustool info`: prints the structure of the CIA at `file`.
 ///
@@ -27,31 +27,10 @@ pub fn run_info(file: &Path, keys: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// The keys to read with. Warnings go to stderr; a missing default key file is a note, not an error.
+/// The keys to read with: see [`optional_keys`]; without them encrypted contents are shown as
+/// locked.
 pub(crate) fn load_keys(keys: Option<&Path>) -> Result<KeySet> {
-    let parsed = match keys {
-        Some(path) => load_key_file(path)?,
-        None => {
-            let path = default_key_file().ok_or_else(|| {
-                anyhow!(
-                    "cannot determine the config directory; use --keys or set CITRUSTOOL_CONFIG_DIR"
-                )
-            })?;
-            match load_key_file(&path) {
-                Ok(parsed) => parsed,
-                Err(KeyFileError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-                    eprintln!(
-                        "note: no key file at {}; encrypted contents are shown as locked",
-                        path.display()
-                    );
-                    return Ok(KeySet::new());
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-    };
-    io::stderr().write_all(render_warnings(&parsed.warnings).as_bytes())?;
-    Ok(parsed.keys)
+    Ok(optional_keys(keys, false, "encrypted contents are shown as locked")?.keys)
 }
 
 /// One labelled line of the report.

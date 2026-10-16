@@ -17,7 +17,9 @@ use crate::crypto::CbcEncryptWriter;
 use crate::decrypt::{CtrReader, KeyMap};
 use crate::error::ReadError;
 use crate::formats::FormatError;
-use crate::formats::cia::{CiaHeader, CiaLayout, patch_cia_content_size, place_contents};
+use crate::formats::cia::{
+    CiaHeader, CiaLayout, SMDH_LEN, patch_cia_content_size, place_contents, set_meta_icon,
+};
 use crate::formats::exefs::ExeFsHeader;
 use crate::formats::ivfc::{IvfcHeader, IvfcLayout, IvfcLevel, MASTER_HASH_OFFSET};
 use crate::formats::ncch::{NcchCrypto, NcchHeader, NcchSection, secure_key_x_slot};
@@ -51,7 +53,7 @@ pub enum BuildError {
     Patch { name: String, source: FormatError },
     #[error("{path} differs from the extracted original, so the build cannot be identical")]
     Modified { path: String },
-    #[error("{path} changed while the CIA was being built; run build again")]
+    #[error("{path} changed during the run; nothing was written, run the command again")]
     ChangedDuringBuild { path: String },
     #[error("the rebuilt CIA differs from the source; this is a bug, please report it")]
     NotIdentical,
@@ -120,7 +122,7 @@ fn open_lazy(root: &Path, rel: &str) -> Result<crate::io::LazyFile, BuildError> 
 }
 
 /// Reads the project file `rel` whole; more than `cap` bytes is refused before reading.
-fn read_all(root: &Path, rel: &str, cap: u64) -> Result<Vec<u8>, BuildError> {
+pub(crate) fn read_all(root: &Path, rel: &str, cap: u64) -> Result<Vec<u8>, BuildError> {
     let source = open(root, rel)?;
     crate::io::read_bounded(&source, 0, source.len(), cap, "project file").map_err(BuildError::Read)
 }
@@ -648,6 +650,29 @@ pub fn build_modified_cia(
     )
 }
 
+/// The project path of content 0's `icon.bin` when it was edited.
+fn edited_icon(project: &LoadedProject) -> Option<&str> {
+    let position = project
+        .manifest
+        .content
+        .iter()
+        .position(|part| part.index == 0)?;
+    if !project.changes[position]
+        .exefs
+        .iter()
+        .any(|name| name == "icon")
+    {
+        return None;
+    }
+    project.manifest.content[position]
+        .ncch
+        .exefs
+        .iter()
+        .flat_map(|exefs| &exefs.files)
+        .find(|file| file.name == "icon")
+        .map(|file| file.file.file.as_str())
+}
+
 /// [`build_modified_cia`] with `between` called after the hashing pass, before the writing pass.
 #[allow(clippy::too_many_arguments)]
 fn build_modified_cia_with_hook(
@@ -812,13 +837,23 @@ fn build_modified_cia_with_hook(
             read_all(root, &certs.file, crate::reader::cia::CERT_CHAIN_CAP)?,
         ));
     }
-    let meta = match (&cia.meta, layout.meta_offset) {
+    let mut meta = match (&cia.meta, layout.meta_offset) {
         (Some(blob), Some(offset)) => Some((
             offset,
             read_all(root, &blob.file, crate::reader::cia::META_CAP)?,
         )),
         _ => None,
     };
+    // The meta section carries a copy of the main content's icon: an edited icon replaces it.
+    if let (Some((_, blob)), Some(icon)) = (&mut meta, edited_icon(project)) {
+        let bytes = read_all(root, icon, SMDH_LEN as u64 + 1)?;
+        set_meta_icon(blob, &bytes).map_err(|_| {
+            BuildError::Invalid(format!(
+                "{icon} is {:#x} bytes; an SMDH icon is {SMDH_LEN:#x} bytes",
+                bytes.len()
+            ))
+        })?;
+    }
     blobs.sort_by_key(|(offset, _)| *offset);
     between();
 
@@ -1189,6 +1224,43 @@ mod tests {
             "{result:?}"
         );
         assert!(!target.exists());
+    }
+
+    /// The icon copy in the meta section of the CIA at `path`.
+    fn meta_icon(path: &std::path::Path) -> Vec<u8> {
+        let bytes = std::fs::read(path).unwrap();
+        let layout = CiaLayout::compute(&CiaHeader::parse(&bytes[..0x2020]).unwrap()).unwrap();
+        let at = layout.meta_offset.unwrap() as usize + 0x400;
+        bytes[at..at + 0x36C0].to_vec()
+    }
+
+    #[test]
+    fn edited_icon_is_copied_into_the_meta_section() {
+        let (dir, _cia, root) = edited();
+        let target = dir.path().join("modified.cia");
+        build_modified(&root, &target, CryptoMode::NoCrypto, &KeySet::new()).unwrap();
+        assert!(meta_icon(&target) == vec![0x66; 0x36C0]);
+    }
+
+    #[test]
+    fn icon_that_is_no_smdh_is_refused() {
+        let (dir, _cia, root) = edited();
+        std::fs::write(root.join("0000/exefs/icon.bin"), vec![0x66; 0x100]).unwrap();
+        let target = dir.path().join("modified.cia");
+        let err = build_modified(&root, &target, CryptoMode::NoCrypto, &KeySet::new()).unwrap_err();
+        assert!(err.to_string().contains("0000/exefs/icon.bin"), "{err}");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn changed_during_build_message_fits_build_and_exports() {
+        let err = BuildError::ChangedDuringBuild {
+            path: "0000/exefs/icon.bin".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "0000/exefs/icon.bin changed during the run; nothing was written, run the command again"
+        );
     }
 
     #[test]

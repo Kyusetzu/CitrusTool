@@ -408,6 +408,26 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
             return Err(err);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c = |path: &Path| {
+            CString::new(path.as_os_str().as_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))
+        };
+        let (c_from, c_to) = (c(from)?, c(to)?);
+        // SAFETY: both arguments are valid NUL-terminated paths that outlive the call.
+        let result = unsafe { libc::renamex_np(c_from.as_ptr(), c_to.as_ptr(), libc::RENAME_EXCL) };
+        if result == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        // Volumes without RENAME_EXCL (some network shares) fall back to check-then-rename below.
+        if !matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOTSUP)) {
+            return Err(err);
+        }
+    }
     if fs::symlink_metadata(to).is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,

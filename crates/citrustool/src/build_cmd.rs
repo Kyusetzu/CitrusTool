@@ -10,9 +10,9 @@ use citrus_core::keys::KeySet;
 use citrus_core::output::Cancel;
 use citrus_core::project::{LoadedProject, MANIFEST};
 use citrus_core::reader::CiaReader;
-use citrus_core::verify::verify_cia;
+use citrus_core::verify::{VerifyReport, verify_cia};
 
-use crate::keys_cmd::{load_own_key_file, render_warnings, resolve_key_file};
+use crate::keys_cmd::{OptionalKeys, optional_keys};
 use crate::verify_cmd::{VerifyFailed, render_report};
 
 /// The flags of `citrustool build`.
@@ -22,6 +22,34 @@ pub struct BuildOptions {
     pub no_verify: bool,
     pub no_crypto: bool,
     pub keep_crypto: bool,
+}
+
+/// Verifies the CIA just built at `output`. A cancel now still exits as cancelled, but the
+/// message says that the CIA itself is complete.
+fn verify_built(output: &Path, keys: &KeySet, cancel: &Cancel) -> Result<VerifyReport> {
+    let source = FileSource::open(output)
+        .map_err(|err| anyhow!("cannot open {}: {err}", output.display()))?;
+    match verify_cia(&CiaReader::open(source)?, keys, cancel) {
+        Ok(report) => Ok(report),
+        Err(err) if cancel.is_cancelled() => Err(anyhow::Error::new(err).context(format!(
+            "{} is complete, but its verification was cancelled",
+            output.display()
+        ))),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Names the OS and editor files `load` skipped, on stderr.
+pub(crate) fn note_ignored(project: &LoadedProject) {
+    let ignored = &project.ignored;
+    if !ignored.is_empty() {
+        let plural = if ignored.len() == 1 { "" } else { "s" };
+        eprintln!(
+            "note: ignored {} OS or editor file{plural}: {}",
+            ignored.len(),
+            ignored.join(", ")
+        );
+    }
 }
 
 /// `citrustool build`: builds the project at `project` into `output` and, unless
@@ -40,6 +68,7 @@ pub fn run_build(
     let cancel = Cancel::default();
     crate::signals::install(&cancel)?;
     let loaded = LoadedProject::load(project, &cancel)?;
+    note_ignored(&loaded);
     let mode = if options.no_crypto || (!loaded.is_unchanged() && !options.keep_crypto) {
         Some(CryptoMode::NoCrypto)
     } else if loaded.is_unchanged() {
@@ -48,20 +77,19 @@ pub fn run_build(
         Some(CryptoMode::KeepCrypto)
     };
 
-    // An unencrypted build needs no keys: a missing key file is fine then.
-    let key_file = resolve_key_file(keys)?;
-    let needs_keys = mode != Some(CryptoMode::NoCrypto);
-    let key_set = if needs_keys || keys.is_some() || key_file.exists() {
-        let parsed = load_own_key_file(&key_file)?;
-        io::stderr().write_all(render_warnings(&parsed.warnings).as_bytes())?;
-        parsed.keys
-    } else {
-        KeySet::new()
-    };
+    // An unencrypted build needs no keys: without a usable key file it is still built.
+    let OptionalKeys {
+        keys: key_set,
+        file: key_file,
+    } = optional_keys(
+        keys,
+        mode != Some(CryptoMode::NoCrypto),
+        "an unencrypted build needs none",
+    )?;
     let manifest = project.join(MANIFEST);
     let mut inputs: Vec<&Path> = vec![&manifest];
-    if key_file.exists() {
-        inputs.push(&key_file);
+    if let Some(key_file) = &key_file {
+        inputs.push(key_file);
     }
 
     let summary = match mode {
@@ -111,13 +139,38 @@ pub fn run_build(
     if options.no_verify {
         return Ok(());
     }
-    let source = FileSource::open(output)
-        .map_err(|err| anyhow!("cannot open {}: {err}", output.display()))?;
-    let report = verify_cia(&CiaReader::open(source)?, &key_set, &cancel)?;
+    let report = verify_built(output, &key_set, &cancel)?;
     out.write_all(render_report(&report).as_bytes())?;
     if report.ok() {
         Ok(())
     } else {
         Err(VerifyFailed(report.findings.len()).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use citrus_core::test_support::cia::{CiaSpec, build_cia};
+    use citrus_core::test_support::ncch::dummy_keys;
+
+    #[test]
+    fn cancelled_verification_says_the_cia_was_built() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.cia");
+        let keys = dummy_keys();
+        let cia = build_cia(&CiaSpec::sample_with_romfs(&keys, false), &keys);
+        std::fs::write(&path, cia).unwrap();
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let err = verify_built(&path, &keys, &cancel).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{} is complete, but its verification was cancelled",
+                path.display()
+            )
+        );
+        assert!(crate::is_cancelled(&err));
     }
 }

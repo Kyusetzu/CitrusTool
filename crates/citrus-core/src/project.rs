@@ -229,6 +229,9 @@ pub struct LoadedProject {
     pub changes: Vec<ContentChanges>,
     /// The file names in `patches/`, in byte order.
     pub patches: Vec<String>,
+    /// Project-relative paths of the OS and editor files that `load` skipped, sorted (see
+    /// [`is_os_or_editor_file`]).
+    pub ignored: Vec<String>,
     /// Every file the build may read, as it was when `load` looked at it.
     fingerprints: Seen,
 }
@@ -348,6 +351,38 @@ impl std::error::Error for SymlinkFound {}
 
 /// Relative paths ('/'-separated) of all files and directories below `dir`, sorted. A symlink
 /// anywhere below `dir` gives `BuildError::Symlink`.
+/// Files that operating systems and editors leave in folders: Finder (`.DS_Store`, `._*`),
+/// Explorer (`Thumbs.db`, `desktop.ini`), editor backups (`*~`) and swap files (`.*.swp`,
+/// `.*.swo`). A project ignores them unless its manifest lists them.
+pub fn is_os_or_editor_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    [".DS_Store", "Thumbs.db", "desktop.ini"]
+        .iter()
+        .any(|junk| name.eq_ignore_ascii_case(junk))
+        || name.starts_with("._")
+        || name.ends_with('~')
+        || (name.starts_with('.') && (name.ends_with(".swp") || name.ends_with(".swo")))
+}
+
+/// Moves the OS and editor files of `files` that `known` does not list into `ignored`, as
+/// `<prefix>/<file>`.
+fn drop_os_files(
+    files: &mut BTreeSet<String>,
+    known: &BTreeSet<String>,
+    prefix: &str,
+    ignored: &mut Vec<String>,
+) {
+    let dropped: Vec<String> = files
+        .iter()
+        .filter(|file| is_os_or_editor_file(file) && !known.contains(*file))
+        .cloned()
+        .collect();
+    for file in dropped {
+        files.remove(&file);
+        ignored.push(format!("{prefix}/{file}"));
+    }
+}
+
 fn listing(dir: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>), BuildError> {
     fn walk(
         root: &Path,
@@ -438,6 +473,7 @@ impl LoadedProject {
         }
         let mut romfs = Vec::new();
         let mut all_changes = Vec::new();
+        let mut ignored = Vec::new();
         for content in &manifest.content {
             if content.folder != content_folder(content.index) {
                 return Err(BuildError::Manifest(format!(
@@ -472,7 +508,19 @@ impl LoadedProject {
             if let Some(exefs) = &ncch.exefs {
                 check_blob(&mut seen, root, &exefs.header, cancel)?;
                 let mut expected = BTreeSet::new();
-                let (files, _) = listing(&root.join(&content.folder).join("exefs"))?;
+                let (mut files, _) = listing(&root.join(&content.folder).join("exefs"))?;
+                let prefix = format!("{}/exefs", content.folder);
+                let known: BTreeSet<String> = exefs
+                    .files
+                    .iter()
+                    .map(|file| {
+                        let file = &file.file.file;
+                        file.strip_prefix(&format!("{prefix}/"))
+                            .unwrap_or(file)
+                            .to_string()
+                    })
+                    .collect();
+                drop_os_files(&mut files, &known, &prefix, &mut ignored);
                 for file in &exefs.files {
                     let name = file
                         .file
@@ -512,7 +560,7 @@ impl LoadedProject {
                     let index = RomFsIndex::from_toml(&text)
                         .map_err(|err| BuildError::Manifest(err.to_string()))?;
                     let prefix = format!("{}/romfs", content.folder);
-                    let (files, dirs) = listing(&root.join(&content.folder).join("romfs"))?;
+                    let (mut files, dirs) = listing(&root.join(&content.folder).join("romfs"))?;
                     let expected_dirs: BTreeSet<String> = index
                         .dirs
                         .iter()
@@ -521,6 +569,7 @@ impl LoadedProject {
                         .collect();
                     let expected_files: BTreeSet<String> =
                         index.files.iter().map(|f| f.path.clone()).collect();
+                    drop_os_files(&mut files, &expected_files, &prefix, &mut ignored);
                     let mut tree = RomFsChanges {
                         files: files.iter().cloned().collect(),
                         dirs: dirs.iter().cloned().collect(),
@@ -557,7 +606,9 @@ impl LoadedProject {
             });
             all_changes.push(changes);
         }
-        let (patches, patch_dirs) = listing(&root.join("patches"))?;
+        let (mut patches, patch_dirs) = listing(&root.join("patches"))?;
+        drop_os_files(&mut patches, &BTreeSet::new(), "patches", &mut ignored);
+        ignored.sort();
         if let Some(dir) = patch_dirs.iter().next() {
             return Err(BuildError::Invalid(format!(
                 "patches/ may hold only patch files, not the folder patches/{dir}"
@@ -578,6 +629,7 @@ impl LoadedProject {
             romfs,
             changes: all_changes,
             patches: patches.into_iter().collect(),
+            ignored,
             fingerprints: seen,
         })
     }
@@ -852,6 +904,52 @@ mod tests {
             matches!(result, Err(BuildError::Unreadable { ref path, .. }) if path == "0000/romfs/a.txt"),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn os_and_editor_files_are_ignored() {
+        let (_dir, root) = extracted();
+        for rel in [
+            "patches/.DS_Store",
+            "0000/exefs/Thumbs.db",
+            "0000/romfs/desktop.ini",
+            "0000/romfs/Dir/._a.txt",
+            "0000/romfs/a.txt~",
+            "0000/romfs/.a.txt.swp",
+        ] {
+            std::fs::write(root.join(rel), b"junk").unwrap();
+        }
+        let project = load(&root);
+        assert!(project.is_unchanged(), "{:?}", project.first_change());
+        assert_eq!(
+            project.ignored,
+            [
+                "0000/exefs/Thumbs.db",
+                "0000/romfs/.a.txt.swp",
+                "0000/romfs/Dir/._a.txt",
+                "0000/romfs/a.txt~",
+                "0000/romfs/desktop.ini",
+                "patches/.DS_Store",
+            ]
+        );
+    }
+
+    #[test]
+    fn os_files_are_recognised_by_name() {
+        for name in [
+            ".DS_Store",
+            "thumbs.db",
+            "Desktop.ini",
+            "._x",
+            "x~",
+            ".x.swp",
+            "d/.x.swo",
+        ] {
+            assert!(is_os_or_editor_file(name), "{name}");
+        }
+        for name in ["DS_Store", "a.swp", "x.bin", "~x", "_x"] {
+            assert!(!is_os_or_editor_file(name), "{name}");
+        }
     }
 
     #[test]

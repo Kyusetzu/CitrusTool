@@ -9,7 +9,7 @@ use citrus_core::io::FileSource;
 use citrus_core::output::Cancel;
 use citrus_core::reader::CiaReader;
 
-use crate::keys_cmd::{load_own_key_file, render_warnings, resolve_key_file};
+use crate::keys_cmd::{OptionalKeys, optional_keys};
 
 /// `citrustool extract`: unpacks the CIA at `file` into the new folder `output`.
 ///
@@ -18,20 +18,16 @@ pub fn run_extract(file: &Path, output: &Path, keys: Option<&Path>, force: bool)
     let source =
         FileSource::open(file).map_err(|err| anyhow!("cannot open {}: {err}", file.display()))?;
     let cia = CiaReader::open(source)?;
-    let key_file = resolve_key_file(keys)?;
     // Without --keys a missing key file is fine: an unencrypted CIA needs none, and an encrypted
     // one fails before anything is written, naming the keys it needs.
-    let key_set = if keys.is_none() && !key_file.exists() {
-        eprintln!(
-            "note: no key file at {}; only unencrypted CIAs can be extracted",
-            key_file.display()
-        );
-        citrus_core::keys::KeySet::new()
-    } else {
-        let parsed = load_own_key_file(&key_file)?;
-        io::stderr().write_all(render_warnings(&parsed.warnings).as_bytes())?;
-        parsed.keys
-    };
+    let OptionalKeys {
+        keys: key_set,
+        file: key_file,
+    } = optional_keys(keys, false, "only unencrypted CIAs can be extracted")?;
+    let mut inputs: Vec<&Path> = vec![file];
+    if let Some(key_file) = &key_file {
+        inputs.push(key_file);
+    }
 
     let cancel = Cancel::default();
     crate::signals::install(&cancel)?;
@@ -40,15 +36,7 @@ pub fn run_extract(file: &Path, output: &Path, keys: Option<&Path>, force: bool)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let summary = extract_cia(
-        &cia,
-        &key_set,
-        &name,
-        output,
-        &[file, &key_file],
-        force,
-        &cancel,
-    )?;
+    let summary = extract_cia(&cia, &key_set, &name, output, &inputs, force, &cancel)?;
     writeln!(
         io::stdout(),
         "extracted {} contents ({} files, {} bytes) to {}",

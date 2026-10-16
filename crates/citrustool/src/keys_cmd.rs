@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 use citrus_core::keys::{
-    ConsoleDump, DERIVED_KEYS, KeyFileError, KeyFileFormat, KeyFileWarning, KeyName, ParsedKeyFile,
-    TITLE_KEYS, default_key_file, derive_keys, load_key_file, write_key_file,
+    ConsoleDump, DERIVED_KEYS, KeyFileError, KeyFileFormat, KeyFileWarning, KeyName, KeySet,
+    ParsedKeyFile, TITLE_KEYS, default_key_file, derive_keys, load_key_file, write_key_file,
 };
 use citrus_core::output::{WriteOptions, write_file_atomic};
 use clap::ValueEnum;
@@ -165,6 +165,78 @@ pub(crate) fn resolve_key_file(keys: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
+/// The keys of a command that can also work without them, and the key file they came from.
+#[derive(Debug)]
+pub(crate) struct OptionalKeys {
+    pub keys: KeySet,
+    pub file: Option<PathBuf>,
+}
+
+/// Loads the keys for a command that needs them only for some inputs (`needed` false) or always.
+/// `--keys` must load. Without it, when no keys are needed, a missing config directory and a
+/// missing or unusable default key file give an empty set and a note on stderr ending in
+/// `without`, which says what that means for the command.
+pub(crate) fn optional_keys(
+    explicit: Option<&Path>,
+    needed: bool,
+    without: &str,
+) -> Result<OptionalKeys> {
+    optional_keys_from(
+        explicit,
+        default_key_file(),
+        needed,
+        without,
+        &mut io::stderr(),
+    )
+}
+
+fn optional_keys_from(
+    explicit: Option<&Path>,
+    default: Option<PathBuf>,
+    needed: bool,
+    without: &str,
+    err: &mut impl Write,
+) -> Result<OptionalKeys> {
+    let none = || OptionalKeys {
+        keys: KeySet::new(),
+        file: None,
+    };
+    let path = match (explicit, default) {
+        (Some(path), _) => path.to_path_buf(),
+        (None, Some(path)) => path,
+        (None, None) if needed => return Err(no_config_dir(true)),
+        (None, None) => {
+            writeln!(
+                err,
+                "note: cannot determine the config directory; {without}"
+            )?;
+            return Ok(none());
+        }
+    };
+    match load_own_key_file(&path) {
+        Ok(parsed) => {
+            err.write_all(render_warnings(&parsed.warnings).as_bytes())?;
+            Ok(OptionalKeys {
+                keys: parsed.keys,
+                file: Some(path),
+            })
+        }
+        Err(_) if explicit.is_none() && !needed && !path.exists() => {
+            writeln!(err, "note: no key file at {}; {without}", path.display())?;
+            Ok(none())
+        }
+        Err(error) if explicit.is_none() && !needed => {
+            writeln!(
+                err,
+                "note: cannot use the key file at {}: {error}; {without}",
+                path.display()
+            )?;
+            Ok(none())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// The error for a platform without a config directory. `offer_keys_flag` says
 /// whether the command has a `--keys` flag to point at.
 fn no_config_dir(offer_keys_flag: bool) -> anyhow::Error {
@@ -258,6 +330,50 @@ mod tests {
 
     fn name(text: &str) -> KeyName {
         KeyName::parse(text).expect("valid key name")
+    }
+
+    fn optional(
+        explicit: Option<&Path>,
+        default: Option<PathBuf>,
+        needed: bool,
+    ) -> (Result<OptionalKeys>, String) {
+        let mut err = Vec::new();
+        let result =
+            optional_keys_from(explicit, default, needed, "going on without keys", &mut err);
+        (result, String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn no_config_dir_gives_no_keys_when_none_are_needed() {
+        let (result, note) = optional(None, None, false);
+        let keys = result.unwrap();
+        assert!(keys.keys.is_empty() && keys.file.is_none());
+        assert!(note.contains("going on without keys"), "{note}");
+        let (result, _) = optional(None, None, true);
+        assert!(result.unwrap_err().to_string().contains("config directory"));
+    }
+
+    #[test]
+    fn unreadable_default_key_file_is_a_note_when_no_keys_are_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("keys.txt");
+        std::fs::create_dir(&file).unwrap();
+        let (result, note) = optional(None, Some(file.clone()), false);
+        assert!(result.unwrap().file.is_none());
+        assert!(note.contains("cannot use the key file"), "{note}");
+        assert!(optional(None, Some(file.clone()), true).0.is_err());
+        assert!(optional(Some(&file), None, false).0.is_err());
+    }
+
+    #[test]
+    fn missing_default_key_file_is_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("keys.txt");
+        let (result, note) = optional(None, Some(file.clone()), false);
+        assert!(result.unwrap().file.is_none());
+        assert!(note.contains("no key file at"), "{note}");
+        let (result, _) = optional(None, Some(file), true);
+        assert!(result.unwrap_err().to_string().contains("no key file at"));
     }
 
     #[test]
