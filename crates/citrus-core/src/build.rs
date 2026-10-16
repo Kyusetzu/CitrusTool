@@ -5,17 +5,23 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
+use crate::crypto::CbcEncryptWriter;
 use crate::decrypt::{CtrReader, KeyMap};
 use crate::error::ReadError;
 use crate::formats::FormatError;
+use crate::formats::cia::{CiaHeader, CiaLayout, place_contents};
 use crate::formats::exefs::ExeFsHeader;
 use crate::formats::ivfc::{IvfcHeader, IvfcLayout, IvfcLevel, MASTER_HASH_OFFSET};
 use crate::formats::ncch::{NcchCrypto, NcchHeader, NcchSection, secure_key_x_slot};
 use crate::formats::romfs::RomFsHeader;
+use crate::formats::ticket::Ticket;
+use crate::formats::tmd::Tmd;
 use crate::io::{CHUNK_LEN, Composite, FileSource, ReadAt, Segment};
 use crate::keys::{AesKey, KeyKind, KeyName, KeySet, scramble};
 use crate::output::{Cancel, OutputError};
+use crate::output::{WriteOptions, write_file_atomic};
 use crate::project::{ContentPart, LoadedProject, RomFsIndex};
+use crate::reader::cia::decrypt_title_key;
 
 /// Why `build` stopped. Nothing was written when it returns one.
 #[derive(Debug, thiserror::Error)]
@@ -280,6 +286,185 @@ pub fn build_ncch_image(
     Ok(Box::new(image))
 }
 
+/// What `build` wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildSummary {
+    pub bytes: u64,
+    /// The output equals the source (always true in M3, which builds only unchanged projects).
+    pub identical: bool,
+}
+
+/// Passes writes through to `inner` while hashing them.
+struct Tee<'a> {
+    inner: &'a mut dyn io::Write,
+    hasher: Sha256,
+    written: u64,
+}
+
+impl io::Write for Tee<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Why the writer closure stopped, carried out of the `io::Result` it must return.
+enum Stop {
+    Cancelled,
+    NotIdentical,
+}
+
+fn copy_all<S: ReadAt + ?Sized>(
+    source: &S,
+    out: &mut dyn io::Write,
+    cancel: &Cancel,
+    stop: &mut Option<Stop>,
+) -> io::Result<()> {
+    let mut buf = vec![0u8; CHUNK_LEN];
+    let mut at = 0u64;
+    while at < source.len() {
+        if cancel.is_cancelled() {
+            *stop = Some(Stop::Cancelled);
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let n = (source.len() - at).min(CHUNK_LEN as u64) as usize;
+        source.read_exact_at(at, &mut buf[..n])?;
+        out.write_all(&buf[..n])?;
+        at += n as u64;
+    }
+    Ok(())
+}
+
+fn pad_to(out: &mut Tee, offset: u64) -> io::Result<()> {
+    if offset < out.written {
+        return Err(io::Error::other("sections overlap"));
+    }
+    io::copy(&mut io::repeat(0).take(offset - out.written), out).map(|_| ())
+}
+
+use std::io::{Read as _, Write as _};
+
+/// Builds the CIA of the unchanged `project` at `target`, re-encrypted like the original. The
+/// file appears only when its SHA-256 equals the source's.
+pub fn build_cia(
+    project: &LoadedProject,
+    keys: &KeySet,
+    target: &Path,
+    inputs: &[&Path],
+    force: bool,
+    cancel: &Cancel,
+) -> Result<BuildSummary, BuildError> {
+    let root = &project.root;
+    let cia = &project.manifest.cia;
+    let header_bytes = read_all(root, &cia.header.file)?;
+    let header = CiaHeader::parse(&header_bytes)?;
+    let layout = CiaLayout::compute(&header)?;
+    let tmd_bytes = read_all(root, &cia.tmd.file)?;
+    let tmd = Tmd::parse(&tmd_bytes)?;
+    let ticket_bytes = read_all(root, &cia.ticket.file)?;
+    let ticket = Ticket::parse(&ticket_bytes)?;
+    let placed = place_contents(&header, &layout, &tmd)?;
+
+    // Every content image first: missing keys or a changed RomFS fail before anything is written.
+    let mut contents = Vec::new();
+    let mut title_key = None;
+    for content in &placed {
+        let part = project
+            .manifest
+            .content
+            .iter()
+            .find(|part| part.index == content.chunk.index)
+            .ok_or_else(|| {
+                BuildError::Manifest(format!("content {:04x} is missing", content.chunk.index))
+            })?;
+        if part.stored_encrypted && title_key.is_none() {
+            title_key = Some(decrypt_title_key(&ticket, keys)?);
+        }
+        contents.push((
+            content.offset,
+            part,
+            build_ncch_image(project, part, keys, cancel)?,
+        ));
+    }
+    let mut blobs = vec![
+        (0u64, header_bytes),
+        (layout.ticket_offset, ticket_bytes),
+        (layout.tmd_offset, tmd_bytes),
+    ];
+    if let Some(certs) = &cia.certs {
+        blobs.push((layout.cert_offset, read_all(root, &certs.file)?));
+    }
+    let meta = match (&cia.meta, layout.meta_offset) {
+        (Some(blob), Some(offset)) => Some((offset, read_all(root, &blob.file)?)),
+        _ => None,
+    };
+    blobs.sort_by_key(|(offset, _)| *offset);
+    let expected = project.manifest.source.sha256.clone();
+
+    let mut stop = None;
+    let mut bytes = 0;
+    let result = write_file_atomic(
+        target,
+        inputs,
+        WriteOptions {
+            force,
+            private: false,
+        },
+        |w| {
+            let mut out = Tee {
+                inner: w,
+                hasher: Sha256::new(),
+                written: 0,
+            };
+            for (offset, blob) in &blobs {
+                pad_to(&mut out, *offset)?;
+                out.write_all(blob)?;
+            }
+            for (offset, part, image) in &contents {
+                pad_to(&mut out, *offset)?;
+                if part.stored_encrypted {
+                    let mut iv = [0u8; 16];
+                    iv[..2].copy_from_slice(&part.index.to_be_bytes());
+                    let key = title_key.as_ref().expect("derived above");
+                    let mut cbc = CbcEncryptWriter::new(&mut out, key, iv);
+                    copy_all(&**image, &mut cbc, cancel, &mut stop)?;
+                    cbc.finish()?;
+                } else {
+                    copy_all(&**image, &mut out, cancel, &mut stop)?;
+                }
+            }
+            if let Some((offset, blob)) = &meta {
+                pad_to(&mut out, *offset)?;
+                out.write_all(blob)?;
+            }
+            pad_to(&mut out, layout.end)?;
+            bytes = out.written;
+            let hash: [u8; 32] = out.hasher.finalize().into();
+            let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+            if hex != expected {
+                stop = Some(Stop::NotIdentical);
+                return Err(io::Error::other("the rebuilt CIA differs from the source"));
+            }
+            Ok(())
+        },
+    );
+    match (result, stop) {
+        (Ok(()), _) => Ok(BuildSummary {
+            bytes,
+            identical: true,
+        }),
+        (Err(_), Some(Stop::Cancelled)) => Err(BuildError::Cancelled),
+        (Err(_), Some(Stop::NotIdentical)) => Err(BuildError::NotIdentical),
+        (Err(err), None) => Err(err.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,13 +473,13 @@ mod tests {
     use crate::output::Cancel;
     use crate::project::LoadedProject;
     use crate::reader::CiaReader;
-    use crate::test_support::cia::{CiaSpec, build_cia};
+    use crate::test_support::cia::{CiaSpec, build_cia as build_sample_cia};
     use crate::test_support::ncch::dummy_keys;
     use std::path::PathBuf;
 
     fn extracted(spec: CiaSpec) -> (tempfile::TempDir, Vec<u8>, PathBuf) {
         let keys = dummy_keys();
-        let cia = build_cia(&spec, &keys);
+        let cia = build_sample_cia(&spec, &keys);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
         extract_cia(
@@ -338,6 +523,98 @@ mod tests {
     fn compressed_code_is_rebuilt_from_code_lz() {
         let (_dir, cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), true));
         assert_ncch_images_match(&cia, &root);
+    }
+
+    fn roundtrip(spec: CiaSpec) {
+        let (dir, cia, root) = extracted(spec);
+        let project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        let target = dir.path().join("rebuilt.cia");
+        let summary = build_cia(
+            &project,
+            &dummy_keys(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert!(summary.identical);
+        assert!(
+            std::fs::read(&target).unwrap() == cia,
+            "rebuilt CIA differs"
+        );
+    }
+
+    #[test]
+    fn sample_roundtrips_bit_identically() {
+        roundtrip(CiaSpec::sample_with_romfs(&dummy_keys(), false));
+        roundtrip(CiaSpec::sample_with_romfs(&dummy_keys(), true));
+    }
+
+    #[test]
+    fn odd_storage_rebuilds_bit_identically() {
+        let keys = dummy_keys();
+        let mut plain_stored = CiaSpec::sample_with_romfs(&keys, false);
+        plain_stored.contents[1].encrypted = false;
+        plain_stored.contents[1].tmd_encrypted_flag = Some(true);
+        roundtrip(plain_stored);
+
+        let mut stripped = CiaSpec::sample_with_romfs(&keys, false);
+        let cxi = crate::test_support::ncch::NcchSpec {
+            other_flags: 0x04,
+            ..crate::test_support::ncch::NcchSpec::sample_cxi_with_romfs(false)
+        };
+        let mut data = crate::test_support::ncch::build_ncch_spec(&cxi, &keys);
+        data[0x18F] = 0;
+        stripped.contents[0].data = data;
+        roundtrip(stripped);
+
+        let mut tail = CiaSpec::sample_with_romfs(&keys, false);
+        tail.contents[1].data.extend_from_slice(&[0; 0x200]);
+        roundtrip(tail);
+
+        let mut no_meta = CiaSpec::sample_with_romfs(&keys, false);
+        no_meta.meta = None;
+        roundtrip(no_meta);
+    }
+
+    #[test]
+    fn missing_keys_leave_no_output() {
+        let (dir, _cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), false));
+        let project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        let target = dir.path().join("rebuilt.cia");
+        let x25 = crate::keys::KeyName::Slot {
+            slot: 0x25,
+            kind: crate::keys::KeyKind::X,
+        };
+        let keys = crate::test_support::ncch::dummy_keys_without(&[x25]);
+        let result = build_cia(&project, &keys, &target, &[], false, &Cancel::default());
+        assert!(
+            matches!(result, Err(BuildError::Read(ReadError::MissingKeys { ref keys })) if keys == &[x25]),
+            "{result:?}"
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn build_refuses_an_existing_target_without_force() {
+        let (dir, _cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), false));
+        let project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        let target = dir.path().join("rebuilt.cia");
+        std::fs::write(&target, b"old").unwrap();
+        let result = build_cia(
+            &project,
+            &dummy_keys(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        assert!(
+            matches!(result, Err(BuildError::Output(OutputError::Exists { .. }))),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
     }
 
     #[test]

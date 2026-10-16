@@ -27,6 +27,32 @@ fn has_ncch_magic<S: ReadAt>(source: &S) -> bool {
     source.read_exact_at(0x100, &mut magic).is_ok() && &magic == b"NCCH"
 }
 
+/// The title key of `ticket`, decrypted with the common key it names (IV = title ID, big-endian,
+/// then zeros). Missing keys are named.
+pub fn decrypt_title_key(ticket: &Ticket, keys: &KeySet) -> Result<AesKey, ReadError> {
+    let x_name = KeyName::Slot {
+        slot: 0x3D,
+        kind: KeyKind::X,
+    };
+    let y_name = KeyName::CommonY {
+        index: ticket.common_key_index,
+    };
+    let (Some(x), Some(y)) = (keys.get(x_name), keys.get(y_name)) else {
+        let missing = [x_name, y_name]
+            .into_iter()
+            .filter(|&name| !keys.contains(name))
+            .collect();
+        return Err(ReadError::MissingKeys { keys: missing });
+    };
+    let mut iv = [0u8; 16];
+    iv[..8].copy_from_slice(&ticket.title_id.to_be_bytes());
+    let mut title_key = *ticket.encrypted_title_key.as_bytes();
+    aes_cbc_decrypt(&scramble(x, y), &iv, &mut title_key)?;
+    let key = AesKey::from_bytes(title_key);
+    zeroize::Zeroize::zeroize(&mut title_key);
+    Ok(key)
+}
+
 /// A CIA whose metadata is parsed and whose contents can be read decrypted.
 #[derive(Debug)]
 pub struct CiaReader<S> {
@@ -162,21 +188,7 @@ impl<S: ReadAt> CiaReader<S> {
 
     /// The decrypted title key.
     pub fn title_key(&self, keys: &KeySet) -> Result<AesKey, ReadError> {
-        let [x_name, y_name] = self.title_key_names();
-        let (Some(x), Some(y)) = (keys.get(x_name), keys.get(y_name)) else {
-            let missing = [x_name, y_name]
-                .into_iter()
-                .filter(|&name| !keys.contains(name))
-                .collect();
-            return Err(ReadError::MissingKeys { keys: missing });
-        };
-        let mut iv = [0u8; 16];
-        iv[..8].copy_from_slice(&self.ticket.title_id.to_be_bytes());
-        let mut title_key = *self.ticket.encrypted_title_key.as_bytes();
-        aes_cbc_decrypt(&scramble(x, y), &iv, &mut title_key)?;
-        let key = AesKey::from_bytes(title_key);
-        zeroize::Zeroize::zeroize(&mut title_key);
-        Ok(key)
+        decrypt_title_key(&self.ticket, keys)
     }
 
     /// `content` without the CIA's AES-CBC layer (IV = content index, big-endian, then zeros).
