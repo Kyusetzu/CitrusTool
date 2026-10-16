@@ -80,16 +80,95 @@ fn build_roundtrips_the_sample() {
 }
 
 #[test]
-fn changed_project_is_refused() {
+fn modified_project_builds_without_a_key_file() {
+    let setup = setup();
+    fs::write(setup.project.join("0000/romfs/a.txt"), b"hellO").unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    let out = setup.dir.path().join("out.cia");
+    citrustool(empty.path())
+        .args([
+            "build".as_ref(),
+            setup.project.as_os_str(),
+            "-o".as_ref(),
+            out.as_os_str(),
+        ])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("modified, unencrypted")
+                .and(predicate::str::contains(
+                    "signatures that no longer match: TMD",
+                ))
+                .and(predicate::str::contains(
+                    "installing on a console needs signature patches (Luma3DS)",
+                ))
+                .and(predicate::str::contains("result: ok\n")),
+        );
+    assert!(out.exists());
+}
+
+#[test]
+fn no_crypto_copy_of_an_unchanged_project() {
+    let setup = setup();
+    let out = setup.dir.path().join("out.cia");
+    build(&setup, &out)
+        .arg("--no-crypto")
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("modified, unencrypted")
+                .and(predicate::str::contains("result: ok\n")),
+        );
+    assert!(fs::read(&out).unwrap() != setup.cia);
+}
+
+#[test]
+fn no_crypto_and_keep_crypto_conflict() {
+    let setup = setup();
+    let out = setup.dir.path().join("out.cia");
+    build(&setup, &out)
+        .args(["--no-crypto", "--keep-crypto"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with"));
+}
+
+#[test]
+fn keep_crypto_without_keys_names_the_missing_keys() {
+    let setup = setup();
+    fs::write(setup.project.join("0000/romfs/a.txt"), b"hellO").unwrap();
+    let empty_keys = setup.dir.path().join("empty.txt");
+    fs::write(&empty_keys, b"").unwrap();
+    let out = setup.dir.path().join("out.cia");
+    citrustool(setup.dir.path())
+        .args([
+            "build".as_ref(),
+            setup.project.as_os_str(),
+            "-o".as_ref(),
+            out.as_os_str(),
+            "--keep-crypto".as_ref(),
+            "--keys".as_ref(),
+            empty_keys.as_os_str(),
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("missing keys: slot0x3DKeyX"));
+    assert!(!out.exists());
+}
+
+#[test]
+fn keep_crypto_build_is_encrypted_like_the_original() {
     let setup = setup();
     fs::write(setup.project.join("0000/romfs/a.txt"), b"hellO").unwrap();
     let out = setup.dir.path().join("out.cia");
-    build(&setup, &out).assert().failure().stderr(
-        predicate::str::contains("0000/romfs/a.txt").and(predicate::str::contains(
-            "differs from the extracted original",
-        )),
-    );
-    assert!(!out.exists());
+    build(&setup, &out)
+        .arg("--keep-crypto")
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("modified, encrypted like the original")
+                .and(predicate::str::contains("result: ok\n")),
+        );
 }
 
 #[test]

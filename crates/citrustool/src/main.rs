@@ -66,6 +66,13 @@ enum Command {
         /// Do not verify the built file
         #[arg(long)]
         no_verify: bool,
+        /// Write the NCCH and CIA unencrypted, even for an unchanged project (the default for
+        /// changed projects; needs no keys)
+        #[arg(long, conflicts_with = "keep_crypto")]
+        no_crypto: bool,
+        /// Encrypt a changed project like the original (needs the keys)
+        #[arg(long)]
+        keep_crypto: bool,
     },
     /// Check the structure, every hash and every signature of a CIA file
     Verify {
@@ -134,7 +141,19 @@ fn main() -> ExitCode {
             keys,
             force,
             no_verify,
-        } => build_cmd::run_build(&project, &output, keys.as_deref(), force, no_verify),
+            no_crypto,
+            keep_crypto,
+        } => build_cmd::run_build(
+            &project,
+            &output,
+            keys.as_deref(),
+            build_cmd::BuildOptions {
+                force,
+                no_verify,
+                no_crypto,
+                keep_crypto,
+            },
+        ),
         Command::Verify { file, keys } => verify_cmd::run_verify(&file, keys.as_deref()),
         Command::Extract {
             file,
