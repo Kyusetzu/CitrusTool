@@ -6,5 +6,6 @@ pub mod io;
 pub mod keys;
 pub mod output;
 
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;

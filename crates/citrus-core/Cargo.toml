@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Synthetic 3DS builders for tests in other crates of the workspace.
+test-support = []
+
 [dependencies]
 aes.workspace = true
 ctr.workspace = true

@@ -1,5 +1,7 @@
 //! Builders for synthetic 3DS structures used by unit tests. Test-only.
 
+pub mod cia;
+
 use crate::crypto::aes_ctr_apply;
 use crate::keys::{AesKey, scramble};
 
@@ -10,7 +12,7 @@ fn align_media(len: usize) -> usize {
 }
 
 /// Builds an NCCH (format version 2, crypto method 0) whose ExeFS holds `exefs_files`.
-pub(crate) fn build_ncch(
+pub fn build_ncch(
     key_x_2c: &AesKey,
     key_y: [u8; 16],
     partition_id: u64,
@@ -59,7 +61,7 @@ const ARM9_HEADER_LEN: usize = 0x800;
 
 /// Builds an ARM9 section: a 0x800 header, `binary` encrypted with `scramble(binary_key_x, key_y)`
 /// and `ctr`, then `tail` unencrypted (the loader region).
-pub(crate) fn build_arm9_section(
+pub fn build_arm9_section(
     enc_key_x_15: [u8; 16],
     key_y: [u8; 16],
     ctr: [u8; 16],
@@ -88,7 +90,7 @@ pub(crate) fn build_arm9_section(
 
 /// Builds a FIRM image: two dummy ARM11 sections (copy method 1) and `arm9_section` at offset
 /// 0x200 (copy method 0) as section 2.
-pub(crate) fn build_firm(arm9_section: &[u8]) -> Vec<u8> {
+pub fn build_firm(arm9_section: &[u8]) -> Vec<u8> {
     let mut firm = vec![0u8; MEDIA_UNIT];
     firm[..4].copy_from_slice(b"FIRM");
     firm[0x08..0x0C].copy_from_slice(&0x1FF0_0000u32.to_le_bytes());
