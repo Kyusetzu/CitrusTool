@@ -1,0 +1,105 @@
+//! CLI tests of `citrustool build` on synthetic CIAs.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use assert_cmd::Command;
+use citrus_core::keys::{KeyFileFormat, write_key_file};
+use citrus_core::test_support::cia::{CiaSpec, build_cia};
+use citrus_core::test_support::ncch::dummy_keys;
+use predicates::prelude::*;
+
+struct Setup {
+    dir: tempfile::TempDir,
+    cia: Vec<u8>,
+    project: PathBuf,
+    keys: PathBuf,
+}
+
+fn citrustool(dir: &Path) -> Command {
+    let mut cmd = Command::cargo_bin("citrustool").unwrap();
+    cmd.env("CITRUSTOOL_CONFIG_DIR", dir);
+    cmd
+}
+
+/// Writes the sample CIA and a key file, and extracts the CIA into `project`.
+fn setup() -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dummy_keys();
+    let cia = build_cia(&CiaSpec::sample_with_romfs(&keys, true), &keys);
+    let cia_path = dir.path().join("sample.cia");
+    fs::write(&cia_path, &cia).unwrap();
+    let key_file = dir.path().join("keys.txt");
+    fs::write(
+        &key_file,
+        write_key_file(&keys, KeyFileFormat::Azahar).as_bytes(),
+    )
+    .unwrap();
+    let project = dir.path().join("project");
+    citrustool(dir.path())
+        .args([
+            "extract".as_ref(),
+            cia_path.as_os_str(),
+            "-o".as_ref(),
+            project.as_os_str(),
+            "--keys".as_ref(),
+            key_file.as_os_str(),
+        ])
+        .assert()
+        .success();
+    Setup {
+        dir,
+        cia,
+        project,
+        keys: key_file,
+    }
+}
+
+fn build(setup: &Setup, out: &Path) -> Command {
+    let mut cmd = citrustool(setup.dir.path());
+    cmd.args([
+        "build".as_ref(),
+        setup.project.as_os_str(),
+        "-o".as_ref(),
+        out.as_os_str(),
+        "--keys".as_ref(),
+        setup.keys.as_os_str(),
+    ]);
+    cmd
+}
+
+#[test]
+fn build_roundtrips_the_sample() {
+    let setup = setup();
+    let out = setup.dir.path().join("out.cia");
+    build(&setup, &out).assert().success().stdout(
+        predicate::str::contains("identical to the source")
+            .and(predicate::str::contains("result: ok")),
+    );
+    assert!(fs::read(&out).unwrap() == setup.cia, "rebuilt CIA differs");
+}
+
+#[test]
+fn changed_project_is_refused() {
+    let setup = setup();
+    fs::write(setup.project.join("0000/romfs/a.txt"), b"hellO").unwrap();
+    let out = setup.dir.path().join("out.cia");
+    build(&setup, &out)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("0000/romfs/a.txt").and(predicate::str::contains("M4")));
+    assert!(!out.exists());
+}
+
+#[test]
+fn output_onto_the_project_manifest_is_refused() {
+    let setup = setup();
+    let manifest = setup.project.join("citrus.toml");
+    let before = fs::read(&manifest).unwrap();
+    build(&setup, &manifest)
+        .arg("--force")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("input"));
+    assert_eq!(fs::read(&manifest).unwrap(), before);
+}

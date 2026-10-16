@@ -1,3 +1,4 @@
+mod build_cmd;
 mod extract_cmd;
 mod info_cmd;
 mod keys_cmd;
@@ -46,6 +47,24 @@ enum Command {
         /// Replace the project folder if it already exists
         #[arg(long)]
         force: bool,
+    },
+    /// Build an unchanged project back into its CIA file, bit for bit
+    Build {
+        /// The project folder made by `extract`
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// The CIA file to write
+        #[arg(short, long, value_name = "FILE")]
+        output: PathBuf,
+        /// Key file to read instead of the default one in the config directory
+        #[arg(long, value_name = "FILE")]
+        keys: Option<PathBuf>,
+        /// Replace FILE if it already exists
+        #[arg(long)]
+        force: bool,
+        /// Do not verify the built file
+        #[arg(long)]
+        no_verify: bool,
     },
     /// Check the structure, every hash and every signature of a CIA file
     Verify {
@@ -108,6 +127,13 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Info { file, keys } => info_cmd::run_info(&file, keys.as_deref()),
+        Command::Build {
+            project,
+            output,
+            keys,
+            force,
+            no_verify,
+        } => build_cmd::run_build(&project, &output, keys.as_deref(), force, no_verify),
         Command::Verify { file, keys } => verify_cmd::run_verify(&file, keys.as_deref()),
         Command::Extract {
             file,
@@ -144,6 +170,9 @@ fn main() -> ExitCode {
 fn is_cancelled(err: &anyhow::Error) -> bool {
     use citrus_core::error::ReadError;
     use citrus_core::extract::ExtractError;
+    if let Some(err) = err.downcast_ref::<citrus_core::build::BuildError>() {
+        return matches!(err, citrus_core::build::BuildError::Cancelled);
+    }
     match err.downcast_ref::<ExtractError>() {
         Some(ExtractError::Cancelled) => return true,
         Some(_) => return false,
