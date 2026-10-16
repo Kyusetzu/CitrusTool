@@ -12,8 +12,21 @@ use crate::build::modified::code_bytes;
 use crate::error::ReadError;
 use crate::formats::exheader::ExHeader;
 use crate::io::{FileSource, ReadAt, copy_range};
-use crate::output::{Cancel, DirWriter};
+use crate::output::{Cancel, DirWriter, Replaceable};
 use crate::project::{ContentPart, LoadedProject};
+
+/// An earlier export: a folder that holds nothing but `luma/`.
+pub const EXPORT: Replaceable = Replaceable {
+    what: "an earlier LayeredFS export (only a luma folder)",
+    is: |target| {
+        std::fs::read_dir(target).is_ok_and(|entries| {
+            let names: Vec<_> = entries
+                .filter_map(|e| e.ok().map(|e| e.file_name()))
+                .collect();
+            names.len() == 1 && names[0] == "luma"
+        })
+    },
+};
 
 /// How the code goes into the export.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,7 +215,7 @@ pub fn export_layeredfs(
 ) -> Result<LayeredFsSummary, BuildError> {
     let title_dir = format!("luma/titles/{:016X}", plan.title_id);
     let (code_index, content) = code_content(project).expect("planned from this project");
-    let writer = DirWriter::create(target, inputs, force)?;
+    let writer = DirWriter::create_replacing(target, inputs, force, &EXPORT)?;
     let mut summary = LayeredFsSummary {
         files: 0,
         bytes: 0,

@@ -2,6 +2,7 @@ mod build_cmd;
 mod extract_cmd;
 mod info_cmd;
 mod keys_cmd;
+mod layeredfs_cmd;
 mod signals;
 mod verify_cmd;
 
@@ -73,6 +74,18 @@ enum Command {
         /// Encrypt a changed project like the original (needs the keys)
         #[arg(long)]
         keep_crypto: bool,
+    },
+    /// Export a project's changes as a Luma3DS game-patching folder (luma/titles/<TitleID>/)
+    Layeredfs {
+        /// The project folder
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// The folder to create; it receives luma/titles/<TitleID>/
+        #[arg(short, long, value_name = "DIR")]
+        output: PathBuf,
+        /// Replace DIR if it is an earlier export
+        #[arg(long)]
+        force: bool,
     },
     /// Check the structure, every hash and every signature of a CIA file
     Verify {
@@ -155,6 +168,11 @@ fn main() -> ExitCode {
             },
         ),
         Command::Verify { file, keys } => verify_cmd::run_verify(&file, keys.as_deref()),
+        Command::Layeredfs {
+            project,
+            output,
+            force,
+        } => layeredfs_cmd::run_layeredfs(&project, &output, force),
         Command::Extract {
             file,
             output,

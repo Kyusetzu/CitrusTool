@@ -41,13 +41,10 @@ pub enum OutputError {
     /// An input lies inside the target folder, which `--force` would delete.
     #[error("{} contains one of the input files; refusing to replace it", .target.display())]
     ContainsInput { target: PathBuf },
-    /// `--force` would replace a folder that is neither empty nor a CitrusTool project.
-    #[error(
-        "{} is not empty and not a CitrusTool project (no {}); refusing to replace it",
-        .target.display(),
-        crate::project::MANIFEST
-    )]
-    NotAProject { target: PathBuf },
+    /// `--force` would replace a folder that is neither empty nor an earlier output of the
+    /// same kind (`what`, e.g. "a CitrusTool project (no citrus.toml)").
+    #[error("{} is not empty and not {what}; refusing to replace it", .target.display())]
+    NotAProject { target: PathBuf, what: &'static str },
     /// The target of a folder output is an existing file.
     #[error("{} exists and is not a folder", .target.display())]
     NotADirectory { target: PathBuf },
@@ -239,7 +236,18 @@ impl DirWriter {
     /// Prepares a folder output at `target`. It is never an input and never contains one, not even
     /// with `force`; an existing target needs `force`.
     pub fn create(target: &Path, inputs: &[&Path], force: bool) -> Result<DirWriter, OutputError> {
-        check_dir_target(target, inputs, force)?;
+        DirWriter::create_replacing(target, inputs, force, &PROJECT)
+    }
+
+    /// [`DirWriter::create`] for another kind of folder output: with `force`, an existing
+    /// folder is replaced only when it is empty or `replaceable` recognises it.
+    pub fn create_replacing(
+        target: &Path,
+        inputs: &[&Path],
+        force: bool,
+        replaceable: &Replaceable,
+    ) -> Result<DirWriter, OutputError> {
+        check_dir_target(target, inputs, force, replaceable)?;
         let parent = match target.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),
@@ -410,7 +418,24 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Checks a folder target: never an input, never containing one, existing only with `force`.
-fn check_dir_target(target: &Path, inputs: &[&Path], force: bool) -> Result<(), OutputError> {
+/// Which existing folders `--force` may replace: a description for messages and a check.
+pub struct Replaceable {
+    pub what: &'static str,
+    pub is: fn(&Path) -> bool,
+}
+
+/// An earlier CitrusTool project.
+pub const PROJECT: Replaceable = Replaceable {
+    what: "a CitrusTool project (no citrus.toml)",
+    is: |target| target.join(crate::project::MANIFEST).is_file(),
+};
+
+fn check_dir_target(
+    target: &Path,
+    inputs: &[&Path],
+    force: bool,
+    replaceable: &Replaceable,
+) -> Result<(), OutputError> {
     let metadata = match fs::metadata(target) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -449,16 +474,17 @@ fn check_dir_target(target: &Path, inputs: &[&Path], force: bool) -> Result<(), 
             target: target.to_path_buf(),
         });
     }
-    // `--force` replaces only an empty folder or an earlier project, never an arbitrary folder.
+    // `--force` replaces only an empty folder or an earlier output, never an arbitrary folder.
     let io_error = |source| OutputError::Io {
         target: target.to_path_buf(),
         source,
     };
     let empty = fs::read_dir(target).map_err(io_error)?.next().is_none();
-    if empty || target.join(crate::project::MANIFEST).is_file() {
+    if empty || (replaceable.is)(target) {
         Ok(())
     } else {
         Err(OutputError::NotAProject {
+            what: replaceable.what,
             target: target.to_path_buf(),
         })
     }
