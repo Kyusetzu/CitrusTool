@@ -3,6 +3,11 @@
 
 pub mod modified;
 
+pub use modified::CryptoMode;
+
+/// Contents of a CIA start at multiples of 0x40.
+const CONTENT_ALIGN: u64 = 0x40;
+
 use std::io;
 use std::path::Path;
 
@@ -12,14 +17,14 @@ use crate::crypto::CbcEncryptWriter;
 use crate::decrypt::{CtrReader, KeyMap};
 use crate::error::ReadError;
 use crate::formats::FormatError;
-use crate::formats::cia::{CiaHeader, CiaLayout, place_contents};
+use crate::formats::cia::{CiaHeader, CiaLayout, patch_cia_content_size, place_contents};
 use crate::formats::exefs::ExeFsHeader;
 use crate::formats::ivfc::{IvfcHeader, IvfcLayout, IvfcLevel, MASTER_HASH_OFFSET};
 use crate::formats::ncch::{NcchCrypto, NcchHeader, NcchSection, secure_key_x_slot};
 use crate::formats::romfs::RomFsHeader;
 use crate::formats::ticket::Ticket;
-use crate::formats::tmd::Tmd;
-use crate::io::{CHUNK_LEN, Composite, FileSource, ReadAt, Segment};
+use crate::formats::tmd::{Tmd, patch_tmd};
+use crate::io::{CHUNK_LEN, Composite, FileSource, ReadAt, Segment, copy_range};
 use crate::keys::{AesKey, KeyKind, KeyName, KeySet, scramble};
 use crate::output::{Cancel, OutputError};
 use crate::output::{WriteOptions, write_file_atomic};
@@ -44,8 +49,10 @@ pub enum BuildError {
     CodeSize { expected: u64, actual: u64 },
     #[error("patch {name}: {source}")]
     Patch { name: String, source: FormatError },
-    #[error("{path} was changed; building changed projects comes in M4")]
+    #[error("{path} differs from the extracted original, so the build cannot be identical")]
     Modified { path: String },
+    #[error("{path} changed while the CIA was being built; run build again")]
+    ChangedDuringBuild { path: String },
     #[error("the rebuilt CIA differs from the source; this is a bug, please report it")]
     NotIdentical,
     #[error(
@@ -343,11 +350,14 @@ pub fn build_ncch_image(
 }
 
 /// What `build` wrote.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildSummary {
     pub bytes: u64,
-    /// The output equals the source (always true in M3, which builds only unchanged projects).
+    /// The output equals the source.
     pub identical: bool,
+    /// Signatures whose signed data changed: `"TMD"`, `"content XXXX NCCH header"`,
+    /// `"content XXXX access descriptor"`. Empty for identical builds.
+    pub broken_signatures: Vec<String>,
 }
 
 /// Passes writes through to `inner` while hashing them.
@@ -375,6 +385,7 @@ enum Stop {
     Cancelled,
     NotIdentical,
     WrongKeys { what: String, keys: Vec<KeyName> },
+    Changed { path: String },
 }
 
 fn copy_all<S: ReadAt + ?Sized>(
@@ -595,19 +606,296 @@ pub fn build_cia(
         (Ok(()), _) => Ok(BuildSummary {
             bytes,
             identical: true,
+            broken_signatures: Vec::new(),
         }),
         (Err(_), Some(Stop::Cancelled)) => Err(BuildError::Cancelled),
         (Err(_), Some(Stop::NotIdentical)) => Err(BuildError::NotIdentical),
         (Err(_), Some(Stop::WrongKeys { what, keys })) => Err(BuildError::WrongKeys { what, keys }),
+        (Err(_), Some(Stop::Changed { path })) => Err(BuildError::ChangedDuringBuild { path }),
         (Err(err), None) => Err(err.into()),
+    }
+}
+
+/// Largest patch file read from `patches/`.
+const MAX_PATCH: u64 = 0x800_0000;
+
+/// Builds the changed `project` (or, with `NoCrypto`, an unencrypted copy of an unchanged one) at
+/// `target`: every content is rebuilt by [`modified::build_modified_ncch`], the TMD gets the new
+/// sizes and hashes, and the original ticket, certificates and meta section are copied over.
+pub fn build_modified_cia(
+    project: &LoadedProject,
+    mode: CryptoMode,
+    keys: &KeySet,
+    target: &Path,
+    inputs: &[&Path],
+    force: bool,
+    cancel: &Cancel,
+) -> Result<BuildSummary, BuildError> {
+    build_modified_cia_with_hook(
+        project,
+        mode,
+        keys,
+        target,
+        inputs,
+        force,
+        cancel,
+        &mut || {},
+    )
+}
+
+/// [`build_modified_cia`] with `between` called after the hashing pass, before the writing pass.
+#[allow(clippy::too_many_arguments)]
+fn build_modified_cia_with_hook(
+    project: &LoadedProject,
+    mode: CryptoMode,
+    keys: &KeySet,
+    target: &Path,
+    inputs: &[&Path],
+    force: bool,
+    cancel: &Cancel,
+    between: &mut dyn FnMut(),
+) -> Result<BuildSummary, BuildError> {
+    let root = &project.root;
+    if is_inside(root, target) {
+        return Err(BuildError::TargetInsideProject {
+            target: target.to_path_buf(),
+        });
+    }
+    if cancel.is_cancelled() {
+        return Err(BuildError::Cancelled);
+    }
+    let cia = &project.manifest.cia;
+    let mut header_bytes = read_all(root, &cia.header.file, 0x2020)?;
+    let header = CiaHeader::parse(&header_bytes)?;
+    let layout = CiaLayout::compute(&header)?;
+    let mut tmd_bytes = read_all(root, &cia.tmd.file, crate::reader::cia::TMD_CAP)?;
+    let tmd = Tmd::parse(&tmd_bytes)?;
+    let ticket_bytes = read_all(root, &cia.ticket.file, crate::reader::cia::TICKET_CAP)?;
+    let ticket = Ticket::parse(&ticket_bytes)?;
+    let placed = place_contents(&header, &layout, &tmd)?;
+
+    let mut patches = Vec::new();
+    for name in &project.patches {
+        patches.push((
+            name.clone(),
+            read_all(root, &format!("patches/{name}"), MAX_PATCH)?,
+        ));
+    }
+    let code_content = project.manifest.content.iter().position(|part| {
+        part.ncch
+            .exefs
+            .iter()
+            .flat_map(|exefs| &exefs.files)
+            .any(|file| file.name == ".code")
+    });
+    if !patches.is_empty() && code_content.is_none() {
+        return Err(BuildError::Invalid(
+            "patches/ holds patches, but no content has code".to_string(),
+        ));
+    }
+
+    struct Built<'a> {
+        position: usize,
+        part: &'a ContentPart,
+        image: Box<dyn ReadAt + Send>,
+        size: u64,
+        stored_encrypted: bool,
+        tmd_encrypted: bool,
+        hash: [u8; 32],
+    }
+    let mut built = Vec::new();
+    let mut title_key = None;
+    for content in &placed {
+        let position = project
+            .manifest
+            .content
+            .iter()
+            .position(|part| part.index == content.chunk.index)
+            .ok_or_else(|| {
+                BuildError::Manifest(format!("content {:04x} is missing", content.chunk.index))
+            })?;
+        let part = &project.manifest.content[position];
+        let keep = mode == CryptoMode::KeepCrypto;
+        let stored_encrypted = keep && part.stored_encrypted;
+        if stored_encrypted && title_key.is_none() {
+            title_key = Some(decrypt_title_key(&ticket, keys)?);
+        }
+        let ncch = modified::build_modified_ncch(
+            project,
+            part,
+            &project.changes[position],
+            if code_content == Some(position) {
+                &patches
+            } else {
+                &[]
+            },
+            mode,
+            keys,
+            cancel,
+        )?;
+        let hash =
+            copy_range(&*ncch.image, 0, ncch.size, &mut io::sink(), cancel).map_err(|source| {
+                if cancel.is_cancelled() {
+                    BuildError::Cancelled
+                } else {
+                    read_error("project", source)
+                }
+            })?;
+        built.push(Built {
+            position,
+            part,
+            image: ncch.image,
+            size: ncch.size,
+            stored_encrypted,
+            tmd_encrypted: keep && content.chunk.is_encrypted(),
+            hash,
+        });
+    }
+
+    let original_tmd = tmd_bytes.clone();
+    let entries: Vec<(u16, u64, [u8; 32], bool)> = built
+        .iter()
+        .map(|b| (b.part.index, b.size, b.hash, b.tmd_encrypted))
+        .collect();
+    patch_tmd(&mut tmd_bytes, &entries)?;
+    let mut content_size = 0u64;
+    for b in &built {
+        content_size = content_size.next_multiple_of(CONTENT_ALIGN) + b.size;
+    }
+    patch_cia_content_size(&mut header_bytes, content_size)?;
+    let header = CiaHeader::parse(&header_bytes)?;
+    let layout = CiaLayout::compute(&header)?;
+    let placed = place_contents(&header, &layout, &Tmd::parse(&tmd_bytes)?)?;
+
+    let mut broken_signatures = Vec::new();
+    if tmd_bytes != original_tmd {
+        broken_signatures.push("TMD".to_string());
+    }
+    for b in &built {
+        let mut new_header = vec![0u8; 0x200];
+        b.image
+            .read_exact_at(0, &mut new_header)
+            .map_err(|source| read_error("project", source))?;
+        let old_header = read_all(root, &b.part.ncch.header.file, 0x200)?;
+        if new_header[0x100..] != old_header[0x100..] {
+            broken_signatures.push(format!("content {:04x} NCCH header", b.part.index));
+        }
+        // Only the edited ExHeader's bytes are kept, not the original ones, so the access
+        // descriptor (which signs 0x500..0x800) is checked directly.
+        if let (true, Some(blob)) = (project.changes[b.position].exheader, &b.part.ncch.exheader) {
+            let exheader = read_all(root, &blob.file, 0x800)?;
+            let valid = crate::crypto::rsa_pkcs1_sha256_verify(
+                &exheader[0x500..0x800],
+                &exheader[0x400..0x500],
+                &crate::pki::ACCESS_DESC_MODULUS,
+                crate::pki::PUBLIC_EXPONENT,
+            );
+            if !valid {
+                broken_signatures.push(format!("content {:04x} access descriptor", b.part.index));
+            }
+        }
+    }
+
+    let mut blobs = vec![
+        (0u64, header_bytes),
+        (layout.ticket_offset, ticket_bytes),
+        (layout.tmd_offset, tmd_bytes),
+    ];
+    if let Some(certs) = &cia.certs {
+        blobs.push((
+            layout.cert_offset,
+            read_all(root, &certs.file, crate::reader::cia::CERT_CHAIN_CAP)?,
+        ));
+    }
+    let meta = match (&cia.meta, layout.meta_offset) {
+        (Some(blob), Some(offset)) => Some((
+            offset,
+            read_all(root, &blob.file, crate::reader::cia::META_CAP)?,
+        )),
+        _ => None,
+    };
+    blobs.sort_by_key(|(offset, _)| *offset);
+    between();
+
+    let mut stop = None;
+    let mut bytes = 0;
+    let result = write_file_atomic(
+        target,
+        inputs,
+        WriteOptions {
+            force,
+            private: false,
+        },
+        |w| {
+            let mut out = Tee {
+                inner: w,
+                hasher: Sha256::new(),
+                written: 0,
+            };
+            for (offset, blob) in &blobs {
+                pad_to(&mut out, *offset)?;
+                out.write_all(blob)?;
+            }
+            for (content, b) in placed.iter().zip(&built) {
+                pad_to(&mut out, content.offset)?;
+                let hash = if b.stored_encrypted {
+                    let mut iv = [0u8; 16];
+                    iv[..2].copy_from_slice(&b.part.index.to_be_bytes());
+                    let key = title_key.as_ref().expect("derived above");
+                    let mut cbc = CbcEncryptWriter::new(&mut out, key, iv);
+                    let hash = copy_all(&*b.image, &mut cbc, cancel, &mut stop)?;
+                    cbc.finish()?;
+                    hash
+                } else {
+                    copy_all(&*b.image, &mut out, cancel, &mut stop)?
+                };
+                if hash != b.hash {
+                    stop = Some(Stop::Changed {
+                        path: project
+                            .first_change_in(b.position)
+                            .unwrap_or_else(|| format!("a file of {}", b.part.folder)),
+                    });
+                    return Err(io::Error::other("a content changed between the passes"));
+                }
+            }
+            if let Some((offset, blob)) = &meta {
+                pad_to(&mut out, *offset)?;
+                out.write_all(blob)?;
+            }
+            pad_to(&mut out, layout.end)?;
+            bytes = out.written;
+            Ok(())
+        },
+    );
+    match (result, stop) {
+        (Ok(()), _) => Ok(BuildSummary {
+            bytes,
+            identical: false,
+            broken_signatures,
+        }),
+        (Err(_), Some(Stop::Cancelled)) => Err(BuildError::Cancelled),
+        (Err(_), Some(Stop::Changed { path })) => Err(BuildError::ChangedDuringBuild { path }),
+        (Err(_), Some(Stop::NotIdentical | Stop::WrongKeys { .. })) => {
+            unreachable!("only the identical build sets these")
+        }
+        (Err(err), None) => {
+            if cancel.is_cancelled() {
+                Err(BuildError::Cancelled)
+            } else {
+                Err(err.into())
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build::modified::CryptoMode;
     use crate::extract::extract_cia;
+    use crate::io::FileSource;
     use crate::io::{ReadAt, sha256_range};
+    use crate::keys::KeySet;
     use crate::output::Cancel;
     use crate::project::LoadedProject;
     use crate::reader::CiaReader;
@@ -680,6 +968,228 @@ mod tests {
         assert!(
             std::fs::read(&target).unwrap() == cia,
             "rebuilt CIA differs"
+        );
+    }
+
+    fn ips(offset: u32, data: &[u8]) -> Vec<u8> {
+        let mut patch = b"PATCH".to_vec();
+        patch.extend_from_slice(&offset.to_be_bytes()[1..]);
+        patch.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        patch.extend_from_slice(data);
+        patch.extend_from_slice(b"EOF");
+        patch
+    }
+
+    /// Criterion 2's edit set: RomFS edit, add and remove, an icon edit and an IPS patch.
+    fn edited() -> (tempfile::TempDir, Vec<u8>, PathBuf) {
+        let (dir, cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), true));
+        std::fs::write(root.join("0000/romfs/a.txt"), b"a longer greeting").unwrap();
+        std::fs::write(root.join("0000/romfs/Dir/added.bin"), vec![9u8; 0x777]).unwrap();
+        std::fs::remove_file(root.join("0000/romfs/Z.bin")).unwrap();
+        std::fs::write(root.join("0000/exefs/icon.bin"), vec![0x66; 0x36C0]).unwrap();
+        std::fs::write(root.join("patches/fix.ips"), ips(0x10, &[0xEE])).unwrap();
+        (dir, cia, root)
+    }
+
+    fn build_modified(
+        root: &std::path::Path,
+        target: &std::path::Path,
+        mode: CryptoMode,
+        keys: &KeySet,
+    ) -> Result<BuildSummary, BuildError> {
+        let project = LoadedProject::load(root, &Cancel::default()).unwrap();
+        build_modified_cia(&project, mode, keys, target, &[], false, &Cancel::default())
+    }
+
+    fn verify_file(path: &std::path::Path, keys: &KeySet) -> crate::verify::VerifyReport {
+        let reader = CiaReader::open(FileSource::open(path).unwrap()).unwrap();
+        crate::verify::verify_cia(&reader, keys, &Cancel::default()).unwrap()
+    }
+
+    /// Relative paths and bytes of every file below `dir`.
+    fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn walk(
+            root: &std::path::Path,
+            dir: &std::path::Path,
+            out: &mut std::collections::BTreeMap<String, Vec<u8>>,
+        ) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    out.insert(rel, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    #[test]
+    fn modified_cia_verifies_without_keys() {
+        let (dir, cia, root) = edited();
+        let target = dir.path().join("modified.cia");
+        let summary = build_modified(&root, &target, CryptoMode::NoCrypto, &KeySet::new()).unwrap();
+        assert!(!summary.identical);
+        let report = verify_file(&target, &KeySet::new());
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+        assert_eq!(report.skipped(), 0);
+        let (original, output) = (
+            CiaReader::open(&cia[..]).unwrap(),
+            CiaReader::open(FileSource::open(&target).unwrap()).unwrap(),
+        );
+        let out_bytes = std::fs::read(&target).unwrap();
+        for (a, b, len) in [
+            (
+                original.layout().ticket_offset,
+                output.layout().ticket_offset,
+                original.header().ticket_size,
+            ),
+            (
+                original.layout().cert_offset,
+                output.layout().cert_offset,
+                original.header().cert_size,
+            ),
+        ] {
+            let (a, b, len) = (a as usize, b as usize, len as usize);
+            assert_eq!(cia[a..a + len], out_bytes[b..b + len]);
+        }
+    }
+
+    #[test]
+    fn modified_cia_re_extracts_to_the_edited_tree() {
+        let (dir, _cia, root) = edited();
+        let target = dir.path().join("modified.cia");
+        build_modified(&root, &target, CryptoMode::NoCrypto, &KeySet::new()).unwrap();
+        let again = dir.path().join("again");
+        extract_cia(
+            &CiaReader::open(FileSource::open(&target).unwrap()).unwrap(),
+            &KeySet::new(),
+            "modified.cia",
+            &again,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        for folder in ["0000/romfs", "0001/romfs"] {
+            assert!(
+                tree(&root.join(folder)) == tree(&again.join(folder)),
+                "{folder} differs"
+            );
+        }
+        let read = |root: &std::path::Path, rel: &str| std::fs::read(root.join(rel)).unwrap();
+        assert_eq!(
+            read(&again, "0000/exefs/icon.bin"),
+            read(&root, "0000/exefs/icon.bin")
+        );
+        let mut code = read(&root, "0000/exefs/code.bin");
+        code[0x10] = 0xEE;
+        assert_eq!(read(&again, "0000/exefs/code.bin"), code);
+        let (old, new) = (
+            read(&root, "0000/exheader.bin"),
+            read(&again, "0000/exheader.bin"),
+        );
+        let differing: Vec<usize> = (0..old.len()).filter(|&i| old[i] != new[i]).collect();
+        assert_eq!(differing, [0x00D]);
+    }
+
+    #[test]
+    fn no_crypto_copy_of_unchanged_project() {
+        let (dir, _cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), false));
+        let target = dir.path().join("plain.cia");
+        build_modified(&root, &target, CryptoMode::NoCrypto, &dummy_keys()).unwrap();
+        let output = CiaReader::open(FileSource::open(&target).unwrap()).unwrap();
+        assert!(output.tmd().contents.iter().all(|c| !c.is_encrypted()));
+        let report = verify_file(&target, &KeySet::new());
+        assert!(
+            report.findings.is_empty() && report.skipped() == 0,
+            "{:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn keep_crypto_cia_needs_keys() {
+        let (dir, _cia, root) = edited();
+        std::fs::remove_file(root.join("patches/fix.ips")).unwrap();
+        let target = dir.path().join("encrypted.cia");
+        build_modified(&root, &target, CryptoMode::KeepCrypto, &dummy_keys()).unwrap();
+        assert!(verify_file(&target, &KeySet::new()).skipped() > 0);
+        let report = verify_file(&target, &dummy_keys());
+        assert!(
+            report.findings.is_empty() && report.skipped() == 0,
+            "{:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn modified_build_failure_leaves_no_output() {
+        let (dir, _cia, root) = edited();
+        let project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let target = dir.path().join("modified.cia");
+        let result = build_modified_cia(
+            &project,
+            CryptoMode::NoCrypto,
+            &KeySet::new(),
+            &target,
+            &[],
+            false,
+            &cancel,
+        );
+        assert!(matches!(result, Err(BuildError::Cancelled)), "{result:?}");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn file_changed_between_passes_fails() {
+        let (dir, _cia, root) = edited();
+        let project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        let target = dir.path().join("modified.cia");
+        let file = root
+            .join("0001/romfs")
+            .join(project.romfs[1].as_ref().unwrap().files[0].path.clone());
+        let result = build_modified_cia_with_hook(
+            &project,
+            CryptoMode::NoCrypto,
+            &KeySet::new(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+            &mut || {
+                let mut bytes = std::fs::read(&file).unwrap();
+                bytes[0] ^= 1;
+                std::fs::write(&file, bytes).unwrap();
+            },
+        );
+        assert!(
+            matches!(result, Err(BuildError::ChangedDuringBuild { .. })),
+            "{result:?}"
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn broken_signatures_are_named() {
+        let (dir, _cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), false));
+        std::fs::write(root.join("0000/romfs/a.txt"), b"changed").unwrap();
+        let target = dir.path().join("modified.cia");
+        let summary =
+            build_modified(&root, &target, CryptoMode::KeepCrypto, &dummy_keys()).unwrap();
+        assert_eq!(
+            summary.broken_signatures,
+            ["TMD", "content 0000 NCCH header"]
         );
     }
 

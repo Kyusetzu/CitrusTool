@@ -84,10 +84,11 @@ fn changed_project_is_refused() {
     let setup = setup();
     fs::write(setup.project.join("0000/romfs/a.txt"), b"hellO").unwrap();
     let out = setup.dir.path().join("out.cia");
-    build(&setup, &out)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("0000/romfs/a.txt").and(predicate::str::contains("M4")));
+    build(&setup, &out).assert().failure().stderr(
+        predicate::str::contains("0000/romfs/a.txt").and(predicate::str::contains(
+            "differs from the extracted original",
+        )),
+    );
     assert!(!out.exists());
 }
 

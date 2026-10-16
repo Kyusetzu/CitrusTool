@@ -526,7 +526,15 @@ impl LoadedProject {
 
     /// The project-relative path of the first change, for messages.
     pub fn first_change(&self) -> Option<String> {
-        for (content, changes) in self.manifest.content.iter().zip(&self.changes) {
+        (0..self.manifest.content.len())
+            .find_map(|i| self.first_change_in(i))
+            .or_else(|| self.patches.first().map(|name| format!("patches/{name}")))
+    }
+
+    /// The first change in content `i` (manifest order), patches not included.
+    pub fn first_change_in(&self, i: usize) -> Option<String> {
+        {
+            let (content, changes) = (&self.manifest.content[i], &self.changes[i]);
             let folder = &content.folder;
             for (changed, name) in [
                 (changes.exheader, "exheader.bin"),
@@ -558,7 +566,7 @@ impl LoadedProject {
                 });
             }
         }
-        self.patches.first().map(|name| format!("patches/{name}"))
+        None
     }
 }
 
