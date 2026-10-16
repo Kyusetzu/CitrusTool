@@ -6,6 +6,7 @@ pub mod info;
 pub mod io;
 pub mod keys;
 pub mod output;
+pub mod project;
 pub mod reader;
 
 #[cfg(any(test, feature = "test-support"))]
