@@ -7,7 +7,6 @@ pub(crate) fn counting(start: u8) -> AesKey {
 }
 
 /// Upper-case hex of [`counting`].
-#[allow(dead_code)]
 pub(crate) fn hex(start: u8) -> String {
     counting(start).to_hex_upper()
 }
