@@ -108,10 +108,6 @@ where
     }
 }
 
-/// Checks an existing `target` in this order: directory, input, `force`.
-///
-/// The input check comes before the `force` check so that `force` can never
-/// override it.
 /// Creates `parent` and any missing ancestors. With `private`, directories created here get mode
 /// 0o700 on Unix; directories that already exist keep their mode.
 fn create_parent_dirs(parent: &Path, private: bool) -> io::Result<()> {
@@ -127,6 +123,10 @@ fn create_parent_dirs(parent: &Path, private: bool) -> io::Result<()> {
     builder.create(parent)
 }
 
+/// Checks an existing `target` in this order: directory, input, `force`.
+///
+/// The input check comes before the `force` check so that `force` can never
+/// override it.
 fn check_target(target: &Path, inputs: &[&Path], force: bool) -> Result<(), OutputError> {
     match fs::metadata(target) {
         Ok(metadata) if metadata.is_dir() => {
