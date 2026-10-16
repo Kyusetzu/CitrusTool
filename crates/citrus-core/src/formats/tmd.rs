@@ -76,6 +76,11 @@ impl Tmd {
             .filter(|&(_, count, _)| count > 0)
             .collect();
         let count: usize = records.iter().map(|&(_, count, _)| count).sum();
+        if usize::from(read_u16_be(header, 0x1DE)) != count {
+            return Err(FormatError::Mismatch {
+                what: "TMD content count and content info records",
+            });
+        }
         let tmd = header_bytes(bytes, CHUNK_RECORDS + CHUNK_RECORD_LEN * count, "TMD")?;
         for (first, records_count, hash) in records {
             if first + records_count > count {
@@ -173,6 +178,18 @@ mod tests {
             Tmd::parse(&info).unwrap_err(),
             FormatError::HashMismatch {
                 what: "TMD content info records"
+            }
+        );
+    }
+
+    #[test]
+    fn content_count_must_match_the_info_records() {
+        let mut tmd = build_tmd(0x0004_0000_00AB_C000, 0, 0, &chunks());
+        tmd[0x1DF] = 3;
+        assert_eq!(
+            Tmd::parse(&tmd).unwrap_err(),
+            FormatError::Mismatch {
+                what: "TMD content count and content info records"
             }
         );
     }

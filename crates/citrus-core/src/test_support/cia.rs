@@ -184,6 +184,9 @@ pub struct CiaContentSpec {
     pub id: u32,
     pub data: Vec<u8>,
     pub encrypted: bool,
+    /// The TMD's encrypted bit when it differs from `encrypted` (a tool decrypted the data but
+    /// left the bit set).
+    pub tmd_encrypted_flag: Option<bool>,
 }
 
 /// Everything a synthetic CIA is built from. `ticket.encrypted_title_key` is ignored:
@@ -221,12 +224,14 @@ impl CiaSpec {
                     id: 2,
                     data: build_ncch_spec(&NcchSpec::sample_cxi(), keys),
                     encrypted: true,
+                    tmd_encrypted_flag: None,
                 },
                 CiaContentSpec {
                     index: 1,
                     id: 1,
                     data: build_ncch_spec(&NcchSpec::sample_cfa(), keys),
                     encrypted: true,
+                    tmd_encrypted_flag: None,
                 },
             ],
             included: vec![0, 1],
@@ -274,7 +279,7 @@ pub fn build_cia(spec: &CiaSpec, keys: &KeySet) -> Vec<u8> {
         .map(|content| ContentChunk {
             id: content.id,
             index: content.index,
-            content_type: u16::from(content.encrypted),
+            content_type: u16::from(content.tmd_encrypted_flag.unwrap_or(content.encrypted)),
             size: content.data.len() as u64,
             hash: Sha256::digest(&content.data).into(),
         })

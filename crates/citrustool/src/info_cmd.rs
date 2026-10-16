@@ -144,11 +144,17 @@ fn render_info(info: &CiaInfo) -> String {
     out += &field("Save data size", format!("{:#X}", info.tmd.save_data_size));
     out += &field("Contents", info.tmd.contents.len());
 
-    if let Some(meta) = &info.meta {
-        out += "\nMeta\n";
-        out += &field("Core version", meta.core_version);
-        out += &field("Dependencies", meta.dependencies.len());
-        out += &field("Icon", yes_no(meta.has_icon));
+    match &info.meta {
+        None => {}
+        Some(Err(err)) => {
+            out += &format!("\nMeta\n{}", field("Meta", format!("unavailable: {err}")))
+        }
+        Some(Ok(meta)) => {
+            out += "\nMeta\n";
+            out += &field("Core version", meta.core_version);
+            out += &field("Dependencies", meta.dependencies.len());
+            out += &field("Icon", yes_no(meta.has_icon));
+        }
     }
 
     for content in &info.contents {

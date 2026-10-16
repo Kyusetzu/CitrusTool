@@ -19,6 +19,13 @@ pub const TICKET_CAP: u64 = 0x1_0000;
 pub const TMD_CAP: u64 = 0xB04 + 0x30 * 0x1_0000;
 pub const META_CAP: u64 = 0x10_0000;
 const TWL_TITLE_BIT: u64 = 1 << 47;
+const NCCH_HEADER_LEN: u64 = 0x200;
+
+/// Whether `source` holds the NCCH magic at 0x100.
+fn has_ncch_magic<S: ReadAt>(source: &S) -> bool {
+    let mut magic = [0u8; 4];
+    source.read_exact_at(0x100, &mut magic).is_ok() && &magic == b"NCCH"
+}
 
 /// A CIA whose metadata is parsed and whose contents can be read decrypted.
 #[derive(Debug)]
@@ -29,7 +36,7 @@ pub struct CiaReader<S> {
     certificates: Vec<Certificate>,
     ticket: Ticket,
     tmd: Tmd,
-    meta: Option<CiaMeta>,
+    meta: Option<Result<CiaMeta, FormatError>>,
     contents: Vec<CiaContent>,
 }
 
@@ -72,6 +79,7 @@ impl<S: ReadAt> CiaReader<S> {
             TMD_CAP,
             "TMD",
         )?)?;
+        // The meta section is optional: a damaged one is reported, not fatal.
         let meta = match layout.meta_offset {
             Some(offset) => Some(CiaMeta::parse(&read_bounded(
                 &source,
@@ -79,7 +87,7 @@ impl<S: ReadAt> CiaReader<S> {
                 header.meta_size.into(),
                 META_CAP,
                 "CIA meta",
-            )?)?),
+            )?)),
             None => None,
         };
         if ticket.title_id != tmd.title_id {
@@ -124,7 +132,8 @@ impl<S: ReadAt> CiaReader<S> {
         &self.tmd
     }
 
-    pub fn meta(&self) -> Option<&CiaMeta> {
+    /// The meta section, or why it could not be parsed; `None` when the CIA has none.
+    pub fn meta(&self) -> Option<&Result<CiaMeta, FormatError>> {
         self.meta.as_ref()
     }
 
@@ -177,7 +186,9 @@ impl<S: ReadAt> CiaReader<S> {
             content.chunk.size,
             "CIA content",
         )?;
-        if !content.chunk.is_encrypted() {
+        if !content.chunk.is_encrypted() || has_ncch_magic(&window) {
+            // Some tools decrypt a content but leave its TMD bit set; the plaintext NCCH magic
+            // shows it (a ciphertext matches it with a chance of 2^-32).
             return Ok(Decrypted::Plain(window));
         }
         let mut iv = [0u8; 16];
@@ -196,9 +207,15 @@ impl<S: ReadAt> CiaReader<S> {
         keys: &KeySet,
     ) -> Result<NcchReader<RegionReader<'_, S>>, ReadError> {
         let reader = self.content_reader(content, keys)?;
-        let mut magic = [0u8; 4];
-        let has_magic = reader.read_exact_at(0x100, &mut magic).is_ok() && &magic == b"NCCH";
-        if !has_magic {
+        if reader.len() < NCCH_HEADER_LEN {
+            return Err(FormatError::TooShort {
+                what: "NCCH header",
+                needed: NCCH_HEADER_LEN as usize,
+                actual: reader.len() as usize,
+            }
+            .into());
+        }
+        if !has_ncch_magic(&reader) {
             return Err(if content.chunk.is_encrypted() {
                 ReadError::WrongKey {
                     what: "CIA content",
@@ -280,7 +297,10 @@ mod tests {
             .map(|c| (c.chunk.index, c.chunk.id))
             .collect();
         assert_eq!(
-            (contents.as_slice(), reader.meta().unwrap().core_version),
+            (
+                contents.as_slice(),
+                reader.meta().unwrap().as_ref().unwrap().core_version
+            ),
             (&[(0, 2), (1, 1)][..], 2)
         );
     }
@@ -361,6 +381,57 @@ mod tests {
         let reader = CiaReader::open(&cia[..]).unwrap();
         let ncch = reader.ncch(&reader.contents()[1], &KeySet::new()).unwrap();
         assert_eq!(ncch.missing_keys(), [x(0x2C)]); // the NCCH layer is still encrypted
+    }
+
+    #[test]
+    fn decrypted_content_with_the_encrypt_bit_still_set_reads_without_keys() {
+        let keys = dummy_keys();
+        let mut spec = CiaSpec::sample(&keys);
+        spec.contents[1].encrypted = false;
+        spec.contents[1].tmd_encrypted_flag = Some(true);
+        let cia = build_cia(&spec, &keys);
+        let reader = CiaReader::open(&cia[..]).unwrap();
+        let content = &reader.contents()[1];
+        assert!(content.chunk.is_encrypted());
+        assert!(
+            reader.content_hash(content, &KeySet::new()).unwrap() == content.chunk.hash,
+            "TMD hash"
+        );
+        assert!(reader.ncch(content, &KeySet::new()).is_ok());
+    }
+
+    #[test]
+    fn content_too_small_for_an_ncch_is_a_format_error() {
+        let keys = dummy_keys();
+        let mut spec = CiaSpec::sample(&keys);
+        spec.contents[1].data = vec![];
+        let cia = build_cia(&spec, &keys);
+        let reader = CiaReader::open(&cia[..]).unwrap();
+        assert!(matches!(
+            reader.ncch(&reader.contents()[1], &keys),
+            Err(ReadError::Format(FormatError::TooShort {
+                what: "NCCH header",
+                needed: 0x200,
+                actual: 0
+            }))
+        ));
+    }
+
+    #[test]
+    fn damaged_meta_is_reported_without_failing_the_cia() {
+        let keys = dummy_keys();
+        let mut spec = CiaSpec::sample(&keys);
+        spec.meta = Some(vec![0; 0x100]);
+        let cia = build_cia(&spec, &keys);
+        let reader = CiaReader::open(&cia[..]).unwrap();
+        assert!(matches!(
+            reader.meta(),
+            Some(Err(FormatError::TooShort {
+                what: "CIA meta",
+                needed: 0x400,
+                actual: 0x100
+            }))
+        ));
     }
 
     #[test]

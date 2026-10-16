@@ -1,6 +1,7 @@
 //! The information `info` shows about a CIA, gathered in one model for every front end.
 
 use crate::error::ReadError;
+use crate::formats::FormatError;
 use crate::formats::cia::{CiaContent, CiaHeader, CiaLayout, CiaMeta};
 use crate::formats::es::Certificate;
 use crate::formats::exefs::ExeFsHeader;
@@ -20,7 +21,7 @@ pub struct CiaInfo {
     pub certificates: Vec<Certificate>,
     pub ticket: Ticket,
     pub tmd: Tmd,
-    pub meta: Option<CiaMeta>,
+    pub meta: Option<Result<CiaMeta, FormatError>>,
     pub contents: Vec<ContentInfo>,
 }
 
