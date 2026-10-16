@@ -1,6 +1,7 @@
 //! Parsers for Nintendo 3DS container formats.
 
 pub mod exefs;
+pub mod firm;
 pub mod ncch;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -23,6 +24,8 @@ pub enum FormatError {
     MissingExeFsFile { name: String },
     #[error("{what} has an invalid size field")]
     BadSizeField { what: &'static str },
+    #[error("FIRM has no ARM9 section")]
+    MissingArm9Section,
 }
 
 /// Returns `data[start..start + len]`, or `OutOfBounds` when the range leaves `data`.
