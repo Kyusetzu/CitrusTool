@@ -10,9 +10,12 @@ publish = false
 
 [workspace.dependencies]
 citrus-core = { path = "crates/citrus-core" }
+aes = "0.8"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+ctr = "0.9"
 directories = "6"
+num-bigint = "0.4"
 same-file = "1"
 tempfile = "3"
 thiserror = "2"

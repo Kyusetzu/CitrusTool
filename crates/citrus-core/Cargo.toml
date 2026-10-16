@@ -6,11 +6,13 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+aes.workspace = true
+ctr.workspace = true
 directories.workspace = true
+num-bigint.workspace = true
 same-file.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 
-[dev-dependencies]
-sha2.workspace = true

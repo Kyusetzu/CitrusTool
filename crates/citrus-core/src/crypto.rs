@@ -1,0 +1,182 @@
+//! Cryptographic primitives used to derive and apply 3DS keys.
+
+use aes::Aes128;
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, KeyIvInit, StreamCipher};
+use num_bigint::BigUint;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::keys::AesKey;
+
+const BLOCK_LEN: usize = 16;
+const RSA_LEN: usize = 256;
+/// DER prefix of a PKCS#1 v1.5 DigestInfo for SHA-256 (RFC 8017, section 9.2).
+const SHA256_DIGEST_INFO: [u8; 19] = [
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+    0x00, 0x04, 0x20,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CryptoError {
+    #[error("data length {len} is not a multiple of 16")]
+    NotBlockAligned { len: usize },
+}
+
+fn cipher(key: &AesKey) -> Aes128 {
+    Aes128::new(key.as_bytes().into())
+}
+
+pub fn aes_ecb_decrypt_block(key: &AesKey, block: &[u8; 16]) -> [u8; 16] {
+    let mut out = (*block).into();
+    cipher(key).decrypt_block(&mut out);
+    out.into()
+}
+
+pub fn aes_ecb_encrypt_block(key: &AesKey, block: &[u8; 16]) -> [u8; 16] {
+    let mut out = (*block).into();
+    cipher(key).encrypt_block(&mut out);
+    out.into()
+}
+
+/// AES-128-CTR with a 128-bit big-endian counter. Encryption and decryption are the same operation.
+pub fn aes_ctr_apply(key: &AesKey, counter: &[u8; 16], data: &mut [u8]) {
+    let mut ctr = ctr::Ctr128BE::<Aes128>::new(key.as_bytes().into(), counter.into());
+    ctr.apply_keystream(data);
+}
+
+fn check_block_aligned(data: &[u8]) -> Result<(), CryptoError> {
+    if data.len() % BLOCK_LEN == 0 {
+        Ok(())
+    } else {
+        Err(CryptoError::NotBlockAligned { len: data.len() })
+    }
+}
+
+pub fn aes_cbc_decrypt(key: &AesKey, iv: &[u8; 16], data: &mut [u8]) -> Result<(), CryptoError> {
+    check_block_aligned(data)?;
+    let mut previous = *iv;
+    for chunk in data.chunks_exact_mut(BLOCK_LEN) {
+        let ciphertext: [u8; BLOCK_LEN] = (&*chunk).try_into().expect("chunk is one block");
+        let plaintext = aes_ecb_decrypt_block(key, &ciphertext);
+        for ((out, p), prev) in chunk.iter_mut().zip(plaintext).zip(previous) {
+            *out = p ^ prev;
+        }
+        previous = ciphertext;
+    }
+    Ok(())
+}
+
+pub fn aes_cbc_encrypt(key: &AesKey, iv: &[u8; 16], data: &mut [u8]) -> Result<(), CryptoError> {
+    check_block_aligned(data)?;
+    let mut previous = *iv;
+    for chunk in data.chunks_exact_mut(BLOCK_LEN) {
+        let mut block = [0u8; BLOCK_LEN];
+        for ((b, p), prev) in block.iter_mut().zip(&*chunk).zip(previous) {
+            *b = p ^ prev;
+        }
+        previous = aes_ecb_encrypt_block(key, &block);
+        chunk.copy_from_slice(&previous);
+    }
+    Ok(())
+}
+
+/// RSA-2048 PKCS#1 v1.5 signature over SHA-256(`message`) with a raw modulus and exponent, both big-endian.
+pub fn rsa_pkcs1_sha256_sign(
+    message: &[u8],
+    modulus: &[u8; 256],
+    exponent: &[u8; 256],
+) -> Zeroizing<[u8; 256]> {
+    let digest = Sha256::digest(message);
+    let mut encoded = Zeroizing::new([0xFFu8; RSA_LEN]);
+    encoded[0] = 0x00;
+    encoded[1] = 0x01;
+    let digest_info_start = RSA_LEN - SHA256_DIGEST_INFO.len() - digest.len();
+    encoded[digest_info_start - 1] = 0x00;
+    encoded[digest_info_start..RSA_LEN - digest.len()].copy_from_slice(&SHA256_DIGEST_INFO);
+    encoded[RSA_LEN - digest.len()..].copy_from_slice(&digest);
+
+    let signature = BigUint::from_bytes_be(&encoded[..]).modpow(
+        &BigUint::from_bytes_be(exponent),
+        &BigUint::from_bytes_be(modulus),
+    );
+    let bytes = Zeroizing::new(signature.to_bytes_be());
+    let mut out = Zeroizing::new([0u8; RSA_LEN]);
+    out[RSA_LEN - bytes.len()..].copy_from_slice(&bytes);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::AesKey;
+    use sha2::{Digest, Sha256};
+
+    fn hex_bytes<const N: usize>(s: &str) -> [u8; N] {
+        assert_eq!(s.len(), N * 2, "test vector has the wrong length");
+        std::array::from_fn(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+    }
+
+    fn h(s: &str) -> [u8; 16] {
+        hex_bytes(s)
+    }
+
+    fn h19(s: &str) -> [u8; 19] {
+        hex_bytes(s)
+    }
+
+    #[test]
+    fn ecb_matches_fips197_c1() {
+        let key = AesKey::from_bytes(h("000102030405060708090a0b0c0d0e0f"));
+        let ct = aes_ecb_encrypt_block(&key, &h("00112233445566778899aabbccddeeff"));
+        assert_eq!(ct, h("69c4e0d86a7b0430d8cdb78070b4c55a"));
+        assert_eq!(
+            aes_ecb_decrypt_block(&key, &ct),
+            h("00112233445566778899aabbccddeeff")
+        );
+    }
+
+    #[test]
+    fn ctr_matches_sp800_38a_f51_first_block() {
+        let key = AesKey::from_bytes(h("2b7e151628aed2a6abf7158809cf4f3c"));
+        let mut data = h("6bc1bee22e409f96e93d7e117393172a").to_vec();
+        aes_ctr_apply(&key, &h("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"), &mut data);
+        assert_eq!(data, h("874d6191b620e3261bef6864990db6ce").to_vec());
+    }
+
+    #[test]
+    fn cbc_matches_sp800_38a_f22_first_block() {
+        let key = AesKey::from_bytes(h("2b7e151628aed2a6abf7158809cf4f3c"));
+        let mut data = h("7649abac8119b246cee98e9b12e9197d").to_vec();
+        aes_cbc_decrypt(&key, &h("000102030405060708090a0b0c0d0e0f"), &mut data).unwrap();
+        assert_eq!(data, h("6bc1bee22e409f96e93d7e117393172a").to_vec());
+    }
+
+    #[test]
+    fn cbc_round_trips_and_rejects_partial_blocks() {
+        let key = AesKey::from_bytes([7; 16]);
+        let mut data = vec![0x5Au8; 48];
+        aes_cbc_encrypt(&key, &[1; 16], &mut data).unwrap();
+        assert_ne!(data, vec![0x5Au8; 48]);
+        aes_cbc_decrypt(&key, &[1; 16], &mut data).unwrap();
+        assert_eq!(data, vec![0x5Au8; 48]);
+        assert_eq!(
+            aes_cbc_decrypt(&key, &[1; 16], &mut [0u8; 15]),
+            Err(CryptoError::NotBlockAligned { len: 15 })
+        );
+    }
+
+    #[test]
+    fn rsa_sign_with_exponent_one_returns_the_pkcs1_encoding() {
+        let mut exponent = [0u8; 256];
+        exponent[255] = 1;
+        let sig = rsa_pkcs1_sha256_sign(b"citrus", &[0xFF; 256], &exponent);
+        assert_eq!(&sig[..2], &[0x00, 0x01]);
+        assert!(sig[2..204].iter().all(|&b| b == 0xFF));
+        assert_eq!(sig[204], 0x00);
+        assert_eq!(
+            &sig[205..224],
+            &h19("3031300d060960864801650304020105000420")
+        );
+        assert_eq!(&sig[224..], Sha256::digest(b"citrus").as_slice());
+    }
+}
