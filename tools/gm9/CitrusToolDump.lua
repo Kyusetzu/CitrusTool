@@ -2,7 +2,8 @@
 --
 -- Copies the console files CitrusTool needs to derive its keys onto the SD card:
 --   * boot9.bin                 (ARM9 bootrom, from M:)
---   * NATIVE_FIRM .app and .tmd (from SysNAND CTRNAND, titles 00040138/00000002 and 00040138/20000002)
+--   * NATIVE_FIRM and SAFE_MODE_FIRM .app and .tmd (from SysNAND CTRNAND, titles 00040138/00000002,
+--     00040138/00000003 on Old 3DS and 00040138/20000002, 00040138/20000003 on New 3DS)
 --   * sector0x96.bin            (New 3DS secret sector, as GodMode9 presents it, from S:)
 --   * sector0x96_raw.bin        (the same sector read raw from S:/nand.bin)
 --   * seeddb.bin                (seeds of installed seed-encrypted titles, if any)
@@ -28,7 +29,13 @@ local BOOT9_SIZE = 0x10000
 -- sample script resources/sample/HelloBranching.gm9. Used for information only.
 local SECTOR_0X96_REFERENCE_SHA256 = "82F2730D2C2DA3F30165F987FDCCAC5CBAB24B4E5F65C981CD7BE6F438E6D9D3"
 
-local NATIVE_FIRM_TITLES = { "00000002", "20000002" } -- Old 3DS, New 3DS
+-- FIRM titles under 1:/title/00040138/. The ones matching the console type are required.
+local FIRM_TITLES = {
+    { tid = "00000002", name = "NATIVE_FIRM", console = "O3DS" },
+    { tid = "00000003", name = "SAFE_MODE_FIRM", console = "O3DS" },
+    { tid = "20000002", name = "NATIVE_FIRM", console = "N3DS" },
+    { tid = "20000003", name = "SAFE_MODE_FIRM", console = "N3DS" },
+}
 
 local report = {}
 local problems = {}
@@ -79,27 +86,26 @@ local function grab(src, name, expected_size)
     return true
 end
 
-local function dump_native_firm()
-    local found_for_console = false
-    for _, tid in ipairs(NATIVE_FIRM_TITLES) do
-        local dir = "1:/title/00040138/" .. tid .. "/content"
+local function dump_firm_titles()
+    for _, firm in ipairs(FIRM_TITLES) do
+        local dir = "1:/title/00040138/" .. firm.tid .. "/content"
+        local required = firm.console == CONSOLE_TYPE
+        local found_app = false
         if fs.exists(dir) then
             for _, pattern in ipairs({ "*.app", "*.tmd" }) do
                 for _, entry in ipairs(fs.find_all(dir, pattern)) do
                     local src = entry:find(":") and entry or (dir .. "/" .. entry)
-                    if grab(src, "native_firm_" .. tid .. "_" .. basename(src)) and pattern == "*.app" then
-                        if (tid == "20000002") == (CONSOLE_TYPE == "N3DS") then
-                            found_for_console = true
-                        end
+                    if grab(src, "firm_" .. firm.tid .. "_" .. basename(src)) and pattern == "*.app" then
+                        found_app = true
                     end
                 end
             end
         else
             note(dir .. " does not exist")
         end
-    end
-    if not found_for_console then
-        problem("no NATIVE_FIRM .app found for this console type (" .. CONSOLE_TYPE .. ")")
+        if required and not found_app then
+            problem("no " .. firm.name .. " .app found in " .. dir)
+        end
     end
 end
 
@@ -162,7 +168,7 @@ local function write_report()
 end
 
 local function main()
-    ui.echo("CitrusTool dump\n\nCopies boot9.bin, NATIVE_FIRM, the secret sector\nand seeddb.bin to:\n"
+    ui.echo("CitrusTool dump\n\nCopies boot9.bin, NATIVE_FIRM, SAFE_MODE_FIRM,\nthe secret sector and seeddb.bin to:\n"
         .. OUT .. "\n\nNothing on the console is changed.")
     if not ui.ask("Start the dump?") then
         return
@@ -178,7 +184,7 @@ local function main()
     fs.mkdir(OUT)
 
     grab("M:/boot9.bin", "boot9.bin", BOOT9_SIZE)
-    dump_native_firm()
+    dump_firm_titles()
     dump_secret_sector()
     dump_seeddb()
     write_report()
