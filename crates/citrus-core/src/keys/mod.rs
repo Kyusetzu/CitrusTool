@@ -1,9 +1,11 @@
 mod aes_key;
+mod scrambler;
 
 #[cfg(test)]
 pub(crate) mod test_util;
 
 pub use aes_key::AesKey;
+pub use scrambler::{GENERATOR_CONSTANT, scramble};
 
 /// Errors raised while parsing, selecting or storing keys.
 ///
