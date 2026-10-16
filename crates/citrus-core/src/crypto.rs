@@ -53,6 +53,8 @@ impl fmt::Debug for RsaBytes {
 pub enum CryptoError {
     #[error("data length {len} is not a multiple of 16")]
     NotBlockAligned { len: usize },
+    #[error("RSA modulus is zero")]
+    InvalidRsaModulus,
 }
 
 fn cipher(key: &AesKey) -> Aes128 {
@@ -114,11 +116,16 @@ pub fn aes_cbc_encrypt(key: &AesKey, iv: &[u8; 16], data: &mut [u8]) -> Result<(
 }
 
 /// RSA-2048 PKCS#1 v1.5 signature over SHA-256(`message`) with a raw modulus and exponent, both big-endian.
+///
+/// Fails with [`CryptoError::InvalidRsaModulus`] when the modulus is zero; it never panics.
 pub fn rsa_pkcs1_sha256_sign(
     message: &[u8],
     modulus: &[u8; 256],
     exponent: &[u8; 256],
-) -> RsaBytes {
+) -> Result<RsaBytes, CryptoError> {
+    if modulus.iter().all(|&byte| byte == 0) {
+        return Err(CryptoError::InvalidRsaModulus);
+    }
     let digest = Sha256::digest(message);
     let mut encoded = Zeroizing::new([0xFFu8; RSA_LEN]);
     encoded[0] = 0x00;
@@ -135,7 +142,7 @@ pub fn rsa_pkcs1_sha256_sign(
     let bytes = Zeroizing::new(signature.to_bytes_be());
     let mut out = RsaBytes::zeroed();
     out.as_mut_bytes()[RSA_LEN - bytes.len()..].copy_from_slice(&bytes);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -202,7 +209,7 @@ mod tests {
     fn rsa_sign_with_exponent_one_returns_the_pkcs1_encoding() {
         let mut exponent = [0u8; 256];
         exponent[255] = 1;
-        let sig = rsa_pkcs1_sha256_sign(b"citrus", &[0xFF; 256], &exponent);
+        let sig = rsa_pkcs1_sha256_sign(b"citrus", &[0xFF; 256], &exponent).unwrap();
         let sig = sig.as_bytes();
         assert_eq!(&sig[..2], &[0x00, 0x01]);
         assert!(sig[2..204].iter().all(|&b| b == 0xFF));
@@ -212,6 +219,21 @@ mod tests {
             &h19("3031300d060960864801650304020105000420")
         );
         assert_eq!(&sig[224..], Sha256::digest(b"citrus").as_slice());
+    }
+
+    #[test]
+    fn rsa_sign_with_zero_modulus_is_an_error() {
+        let mut exponent = [0u8; 256];
+        exponent[255] = 1;
+        let result = rsa_pkcs1_sha256_sign(b"citrus", &[0; 256], &exponent);
+        assert!(
+            matches!(result, Err(CryptoError::InvalidRsaModulus)),
+            "expected InvalidRsaModulus"
+        );
+        assert_eq!(
+            CryptoError::InvalidRsaModulus.to_string(),
+            "RSA modulus is zero"
+        );
     }
 
     #[test]
@@ -228,7 +250,7 @@ mod tests {
     fn rsa_signature_debug_output_is_redacted() {
         let mut exponent = [0u8; 256];
         exponent[255] = 1;
-        let sig = rsa_pkcs1_sha256_sign(b"citrus", &[0xFF; 256], &exponent);
+        let sig = rsa_pkcs1_sha256_sign(b"citrus", &[0xFF; 256], &exponent).unwrap();
         assert!(
             format!("{sig:?}") == "RsaBytes(<redacted>)",
             "signature Debug output is not redacted"

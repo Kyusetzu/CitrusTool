@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::{AesKey, Boot9Error, KeyKind, KeyName, KeySet, boot9_keys, boot9_rsa_slot0};
-use crate::crypto::{aes_ecb_decrypt_block, rsa_pkcs1_sha256_sign};
+use crate::crypto::{CryptoError, aes_ecb_decrypt_block, rsa_pkcs1_sha256_sign};
 use crate::formats::FormatError;
 use crate::formats::exefs::exefs_file;
 use crate::formats::firm::{Arm9SectionHeader, FirmHeader, decrypt_arm9_binary};
@@ -103,6 +103,8 @@ pub enum DeriveError {
     Format(#[from] FormatError),
     #[error(transparent)]
     Boot9(#[from] Boot9Error),
+    #[error("cannot derive slot0x25KeyX with the RSA key from boot9.bin: {0}")]
+    Rsa(#[source] CryptoError),
     #[error("cannot read {}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
 }
@@ -314,7 +316,8 @@ pub(crate) fn derive_with(
         KEY_X_25_SECRET_LEN,
         "NATIVE_FIRM KeyX 0x25 secret",
     )?;
-    let signature = rsa_pkcs1_sha256_sign(secret, modulus.as_bytes(), exponent.as_bytes());
+    let signature = rsa_pkcs1_sha256_sign(secret, modulus.as_bytes(), exponent.as_bytes())
+        .map_err(DeriveError::Rsa)?;
     let hash = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(signature.as_bytes())));
     insert(
         slot(0x25, KeyKind::X),
@@ -510,7 +513,7 @@ mod tests {
             safe_common_key_y_stride: 0x14,
             safe_key_y_31: 0x90,
         };
-        let signature = rsa_pkcs1_sha256_sign(&[0x77; 64], &modulus, &exponent);
+        let signature = rsa_pkcs1_sha256_sign(&[0x77; 64], &modulus, &exponent).unwrap();
         let hash = Sha256::digest(signature.as_bytes());
         let mut expected = vec![(x(0x2C), key_x_2c), (x(0x3D), AesKey::from_bytes([6; 16]))];
         for i in 0..6u8 {
@@ -635,6 +638,21 @@ mod tests {
                 })
             ),
             "expected UnexpectedDumpFile for boot9.bin"
+        );
+    }
+
+    #[test]
+    fn zero_rsa_modulus_is_an_error_not_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, _, _) = synthetic_dump(dir.path());
+        let mut boot9 = fs::read(dir.path().join("boot9.bin")).unwrap();
+        boot9[0xB3E0..0xB3E0 + 256].fill(0);
+        fs::write(dir.path().join("boot9.bin"), &boot9).unwrap();
+        let dump = ConsoleDump::load(dir.path()).unwrap();
+        let err = derive_with(&dump, &layout, None).map(|_| ()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "cannot derive slot0x25KeyX with the RSA key from boot9.bin: RSA modulus is zero"
         );
     }
 
