@@ -2,6 +2,7 @@
 
 pub mod check;
 pub mod cia;
+pub mod ivfc;
 pub mod ncch;
 
 pub use check::{CheckOutcome, CheckedRegion, HashCheck, check_ncch};

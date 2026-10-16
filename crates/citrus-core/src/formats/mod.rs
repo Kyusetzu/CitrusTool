@@ -6,6 +6,7 @@ pub mod es;
 pub mod exefs;
 pub mod exheader;
 pub mod firm;
+pub mod ivfc;
 pub mod ncch;
 pub mod ticket;
 pub mod tmd;
