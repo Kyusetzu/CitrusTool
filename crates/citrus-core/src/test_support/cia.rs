@@ -2,7 +2,10 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::crypto::aes_cbc_encrypt;
 use crate::formats::tmd::ContentChunk;
+use crate::keys::{AesKey, KeyKind, KeyName, KeySet, scramble};
+use crate::test_support::ncch::{NcchSpec, build_ncch_spec};
 
 const RSA2048_SHA256: u32 = 0x10004;
 
@@ -172,4 +175,149 @@ pub fn build_meta(dependencies: &[u64], core_version: u32, icon: bool) -> Vec<u8
         put(&mut meta, 0x400, b"SMDH");
     }
     meta
+}
+
+/// One content of a synthetic CIA.
+#[derive(Debug, Clone)]
+pub struct CiaContentSpec {
+    pub index: u16,
+    pub id: u32,
+    pub data: Vec<u8>,
+    pub encrypted: bool,
+}
+
+/// Everything a synthetic CIA is built from. `ticket.encrypted_title_key` is ignored:
+/// [`build_cia`] encrypts `title_key` with the common key.
+#[derive(Debug, Clone)]
+pub struct CiaSpec {
+    pub ticket: TicketSpec,
+    pub title_key: [u8; 16],
+    pub title_version: u16,
+    pub save_data_size: u32,
+    pub contents: Vec<CiaContentSpec>,
+    pub included: Vec<u16>,
+    pub meta: Option<Vec<u8>>,
+}
+
+impl CiaSpec {
+    /// Two encrypted contents: a 7.x CXI at index 0 (ID 2) and a manual CFA at index 1 (ID 1).
+    pub fn sample(keys: &KeySet) -> CiaSpec {
+        CiaSpec {
+            ticket: TicketSpec {
+                title_id: 0x0004_0000_00AB_C000,
+                ticket_version: 0x0830,
+                common_key_index: 0,
+                encrypted_title_key: [0; 16],
+                ticket_id: 0x1122_3344_5566_7788,
+                device_id: 0xA1B2_C3D4,
+                account_id: 0x0BAD_F00D,
+            },
+            title_key: [0x7E; 16],
+            title_version: 0x0830,
+            save_data_size: 0x40_0000,
+            contents: vec![
+                CiaContentSpec {
+                    index: 0,
+                    id: 2,
+                    data: build_ncch_spec(&NcchSpec::sample_cxi(), keys),
+                    encrypted: true,
+                },
+                CiaContentSpec {
+                    index: 1,
+                    id: 1,
+                    data: build_ncch_spec(&NcchSpec::sample_cfa(), keys),
+                    encrypted: true,
+                },
+            ],
+            included: vec![0, 1],
+            meta: Some(build_meta(&[0x0004_0130_0000_2402], 2, true)),
+        }
+    }
+}
+
+fn common_normal_key(keys: &KeySet, index: u8) -> AesKey {
+    let x = keys
+        .get(KeyName::Slot {
+            slot: 0x3D,
+            kind: KeyKind::X,
+        })
+        .expect("the builder needs slot0x3DKeyX");
+    let y = keys
+        .get(KeyName::CommonY { index })
+        .expect("the builder needs the common KeyY");
+    scramble(x, y)
+}
+
+fn pad_to(file: &mut Vec<u8>, align: usize) {
+    let len = file.len().next_multiple_of(align);
+    file.resize(len, 0);
+}
+
+/// Builds the CIA described by `spec`; see the M2a plan, Task 10.
+pub fn build_cia(spec: &CiaSpec, keys: &KeySet) -> Vec<u8> {
+    let mut title_key_iv = [0u8; 16];
+    title_key_iv[..8].copy_from_slice(&spec.ticket.title_id.to_be_bytes());
+    let mut encrypted_title_key = spec.title_key;
+    aes_cbc_encrypt(
+        &common_normal_key(keys, spec.ticket.common_key_index),
+        &title_key_iv,
+        &mut encrypted_title_key,
+    )
+    .expect("one block");
+    let ticket = build_ticket(&TicketSpec {
+        encrypted_title_key,
+        ..spec.ticket.clone()
+    });
+    let chunks: Vec<ContentChunk> = spec
+        .contents
+        .iter()
+        .map(|content| ContentChunk {
+            id: content.id,
+            index: content.index,
+            content_type: u16::from(content.encrypted),
+            size: content.data.len() as u64,
+            hash: Sha256::digest(&content.data).into(),
+        })
+        .collect();
+    let tmd = build_tmd(
+        spec.ticket.title_id,
+        spec.title_version,
+        spec.save_data_size,
+        &chunks,
+    );
+    let title_key = AesKey::from_bytes(spec.title_key);
+    let mut content_section = Vec::new();
+    let mut sum = 0usize;
+    for content in spec
+        .contents
+        .iter()
+        .filter(|c| spec.included.contains(&c.index))
+    {
+        content_section.resize(sum.next_multiple_of(16), 0);
+        let mut data = content.data.clone();
+        if content.encrypted {
+            let mut iv = [0u8; 16];
+            iv[..2].copy_from_slice(&content.index.to_be_bytes());
+            aes_cbc_encrypt(&title_key, &iv, &mut data).expect("contents are whole blocks");
+        }
+        content_section.extend_from_slice(&data);
+        sum += data.len();
+    }
+    let certs = build_cert_chain();
+    let meta = spec.meta.clone().unwrap_or_default();
+    let mut cia = build_cia_header(
+        certs.len() as u32,
+        ticket.len() as u32,
+        tmd.len() as u32,
+        meta.len() as u32,
+        content_section.len() as u64,
+        &spec.included,
+    );
+    for section in [&certs, &ticket, &tmd, &content_section, &meta] {
+        if !section.is_empty() {
+            pad_to(&mut cia, 64);
+            cia.extend_from_slice(section);
+        }
+    }
+    cia
 }
