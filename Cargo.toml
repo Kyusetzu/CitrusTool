@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+citrus-core = { path = "crates/citrus-core" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+same-file = "1"
+tempfile = "3"
+thiserror = "2"
+zeroize = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+assert_cmd = "2"
+predicates = "3"

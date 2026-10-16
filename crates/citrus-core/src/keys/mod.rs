@@ -1,0 +1,23 @@
+mod aes_key;
+
+#[cfg(test)]
+pub(crate) mod test_util;
+
+pub use aes_key::AesKey;
+
+/// Errors raised while parsing, selecting or storing keys.
+///
+/// No variant carries key bytes, so every message is safe to log or show.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KeyError {
+    #[error("expected 32 hex digits, found {len} characters")]
+    InvalidHexLength { len: usize },
+    #[error("key contains a character that is not a hex digit")]
+    InvalidHexDigit,
+    #[error("key slot {slot:#04X} is out of range (0x00-0x3F)")]
+    SlotOutOfRange { slot: u8 },
+    #[error("common key index {index} is out of range (0-5)")]
+    CommonIndexOutOfRange { index: u8 },
+    #[error("generatorConstant is built into CitrusTool and is not stored")]
+    BuiltInKey,
+}
