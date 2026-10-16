@@ -6,7 +6,16 @@
 
 use std::ops::Range;
 
+use std::collections::BTreeSet;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
+
+use crate::build::BuildError;
+use crate::io::{FileSource, ReadAt, copy_range};
+use crate::output::Cancel;
 
 use crate::formats::FormatError;
 use crate::formats::romfs::check_entry_name;
@@ -185,8 +194,292 @@ impl RomFsIndex {
     }
 }
 
+/// A project whose every file and blob still has its manifest hash.
+#[derive(Debug)]
+pub struct LoadedProject {
+    pub root: PathBuf,
+    pub manifest: Manifest,
+    /// The RomFS index of each content (same order as `manifest.content`).
+    pub romfs: Vec<Option<RomFsIndex>>,
+}
+
+/// Lowercase hex of a SHA-256.
+fn hex(hash: &[u8; 32]) -> String {
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn modified(path: impl Into<String>) -> BuildError {
+    BuildError::Modified { path: path.into() }
+}
+
+/// `rel` inside `root`, refusing anything but plain components ('/'-separated).
+fn inside(root: &Path, rel: &str) -> Result<PathBuf, BuildError> {
+    let path = Path::new(rel);
+    let plain = !rel.is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)));
+    if !plain {
+        return Err(modified(rel));
+    }
+    Ok(root.join(path))
+}
+
+/// The SHA-256 of the project file `rel`, or `Modified` when it is missing.
+fn file_hash(root: &Path, rel: &str, cancel: &Cancel) -> Result<String, BuildError> {
+    let path = inside(root, rel)?;
+    let source = FileSource::open(&path).map_err(|_| modified(rel))?;
+    let hash = copy_range(&source, 0, source.len(), &mut io::sink(), cancel).map_err(|source| {
+        if cancel.is_cancelled() {
+            BuildError::Cancelled
+        } else {
+            BuildError::Read(crate::error::ReadError::Io {
+                what: "project file",
+                source,
+            })
+        }
+    })?;
+    Ok(hex(&hash))
+}
+
+fn check_blob(root: &Path, blob: &Blob, cancel: &Cancel) -> Result<(), BuildError> {
+    if file_hash(root, &blob.file, cancel)? != blob.sha256 {
+        return Err(modified(&blob.file));
+    }
+    Ok(())
+}
+
+/// Relative paths ('/'-separated) of all files and directories below `dir`, sorted.
+fn listing(dir: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>), BuildError> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        files: &mut BTreeSet<String>,
+        dirs: &mut BTreeSet<String>,
+    ) -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            let rel = path
+                .strip_prefix(root)
+                .expect("below root")
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if fs::symlink_metadata(&path)?.is_dir() {
+                dirs.insert(rel);
+                walk(root, &path, files, dirs)?;
+            } else {
+                files.insert(rel);
+            }
+        }
+        Ok(())
+    }
+    let (mut files, mut dirs) = (BTreeSet::new(), BTreeSet::new());
+    if dir.exists() {
+        walk(dir, dir, &mut files, &mut dirs).map_err(|source| {
+            BuildError::Read(crate::error::ReadError::Io {
+                what: "project folder",
+                source,
+            })
+        })?;
+    }
+    Ok((files, dirs))
+}
+
+/// Fails with `Modified` for the first entry of `actual` not in `expected`, or the reverse.
+fn same_set(
+    prefix: &str,
+    actual: &BTreeSet<String>,
+    expected: &BTreeSet<String>,
+) -> Result<(), BuildError> {
+    if let Some(extra) = actual.difference(expected).next() {
+        return Err(modified(format!("{prefix}/{extra}")));
+    }
+    if let Some(missing) = expected.difference(actual).next() {
+        return Err(modified(format!("{prefix}/{missing}")));
+    }
+    Ok(())
+}
+
+impl LoadedProject {
+    /// Loads the project at `root` and checks that nothing in it was changed.
+    pub fn load(root: &Path, cancel: &Cancel) -> Result<LoadedProject, BuildError> {
+        let text = fs::read_to_string(root.join(MANIFEST))
+            .map_err(|err| BuildError::Manifest(err.to_string()))?;
+        let manifest =
+            Manifest::from_toml(&text).map_err(|err| BuildError::Manifest(err.to_string()))?;
+        if manifest.schema != SCHEMA {
+            return Err(FormatError::Unsupported {
+                what: "manifest schema",
+            }
+            .into());
+        }
+        let cia = &manifest.cia;
+        for blob in [
+            Some(&cia.header),
+            cia.certs.as_ref(),
+            Some(&cia.ticket),
+            Some(&cia.tmd),
+            cia.meta.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            check_blob(root, blob, cancel)?;
+        }
+        let mut romfs = Vec::new();
+        for content in &manifest.content {
+            let ncch = &content.ncch;
+            check_blob(root, &ncch.header, cancel)?;
+            for blob in [&ncch.exheader, &ncch.logo, &ncch.plain]
+                .into_iter()
+                .flatten()
+            {
+                check_blob(root, blob, cancel)?;
+            }
+            if let Some(exefs) = &ncch.exefs {
+                check_blob(root, &exefs.header, cancel)?;
+                let mut expected = BTreeSet::new();
+                for file in &exefs.files {
+                    check_blob(root, &file.file, cancel)?;
+                    if let Some(original) = &file.compressed {
+                        check_blob(root, original, cancel)?;
+                    }
+                    let prefix = format!("{}/exefs/", content.folder);
+                    expected.insert(
+                        file.file
+                            .file
+                            .strip_prefix(&prefix)
+                            .unwrap_or(&file.file.file)
+                            .to_string(),
+                    );
+                }
+                let (files, _) = listing(&root.join(&content.folder).join("exefs"))?;
+                same_set(&format!("{}/exefs", content.folder), &files, &expected)?;
+            }
+            romfs.push(match &ncch.romfs {
+                None => None,
+                Some(part) => {
+                    for blob in [&part.ivfc, &part.meta, &part.index] {
+                        check_blob(root, blob, cancel)?;
+                    }
+                    let text = fs::read_to_string(inside(root, &part.index.file)?)
+                        .map_err(|err| BuildError::Manifest(err.to_string()))?;
+                    let index = RomFsIndex::from_toml(&text)
+                        .map_err(|err| BuildError::Manifest(err.to_string()))?;
+                    let prefix = format!("{}/romfs", content.folder);
+                    let (files, dirs) = listing(&root.join(&content.folder).join("romfs"))?;
+                    let expected_dirs: BTreeSet<String> = index
+                        .dirs
+                        .iter()
+                        .filter(|d| !d.is_empty())
+                        .cloned()
+                        .collect();
+                    let expected_files: BTreeSet<String> =
+                        index.files.iter().map(|f| f.path.clone()).collect();
+                    same_set(&prefix, &files, &expected_files)?;
+                    same_set(&prefix, &dirs, &expected_dirs)?;
+                    for file in &index.files {
+                        let rel = format!("{prefix}/{}", file.path);
+                        if file_hash(root, &rel, cancel)? != file.sha256 {
+                            return Err(modified(rel));
+                        }
+                    }
+                    Some(index)
+                }
+            });
+        }
+        let (patches, patch_dirs) = listing(&root.join("patches"))?;
+        if let Some(entry) = patches.iter().chain(patch_dirs.iter()).next() {
+            return Err(modified(format!("patches/{entry}")));
+        }
+        Ok(LoadedProject {
+            root: root.to_path_buf(),
+            manifest,
+            romfs,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::build::BuildError;
+    use crate::extract::extract_cia;
+    use crate::output::Cancel;
+    use crate::reader::CiaReader;
+    use crate::test_support::cia::{CiaSpec, build_cia};
+    use crate::test_support::ncch::dummy_keys;
+    use std::path::PathBuf;
+
+    fn extracted() -> (tempfile::TempDir, PathBuf) {
+        let keys = dummy_keys();
+        let cia = build_cia(&CiaSpec::sample_with_romfs(&keys, true), &keys);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        extract_cia(
+            &CiaReader::open(&cia[..]).unwrap(),
+            &keys,
+            "sample.cia",
+            &root,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        (dir, root)
+    }
+
+    fn modified(root: &std::path::Path) -> String {
+        match LoadedProject::load(root, &Cancel::default()) {
+            Err(BuildError::Modified { path }) => path,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unchanged_project_loads() {
+        let (_dir, root) = extracted();
+        let project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        assert_eq!(project.manifest.content.len(), 2);
+        assert!(project.romfs.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn edited_file_is_refused() {
+        let (_dir, root) = extracted();
+        std::fs::write(root.join("0000/romfs/a.txt"), b"hellO").unwrap();
+        assert_eq!(modified(&root), "0000/romfs/a.txt");
+    }
+
+    #[test]
+    fn extra_romfs_file_is_refused() {
+        let (_dir, root) = extracted();
+        std::fs::write(root.join("0000/romfs/new.bin"), b"new").unwrap();
+        assert_eq!(modified(&root), "0000/romfs/new.bin");
+    }
+
+    #[test]
+    fn missing_file_is_refused() {
+        let (_dir, root) = extracted();
+        std::fs::remove_file(root.join("0000/exefs/icon.bin")).unwrap();
+        assert_eq!(modified(&root), "0000/exefs/icon.bin");
+    }
+
+    #[test]
+    fn edited_blob_is_refused() {
+        let (_dir, root) = extracted();
+        let ticket = root.join(".citrus/cia/ticket.bin");
+        let mut bytes = std::fs::read(&ticket).unwrap();
+        bytes[0x150] ^= 1;
+        std::fs::write(&ticket, bytes).unwrap();
+        assert_eq!(modified(&root), ".citrus/cia/ticket.bin");
+    }
+
+    #[test]
+    fn patches_must_be_empty() {
+        let (_dir, root) = extracted();
+        std::fs::write(root.join("patches/code.ips"), b"PATCH").unwrap();
+        assert_eq!(modified(&root), "patches/code.ips");
+    }
+
     use super::*;
     use crate::formats::FormatError;
 

@@ -1,3 +1,4 @@
+pub mod build;
 pub mod crypto;
 pub mod decrypt;
 pub mod error;
