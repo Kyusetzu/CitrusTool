@@ -108,3 +108,40 @@ fn layeredfs_target_needs_force() {
         .assert()
         .success();
 }
+
+#[test]
+fn force_does_not_replace_a_real_luma_folder() {
+    let (dir, project) = setup();
+    fs::write(project.join("0000/romfs/a.txt"), b"edited").unwrap();
+    let sd = dir.path().join("sd");
+    fs::create_dir_all(sd.join("luma/titles/0004000000055D00/romfs")).unwrap();
+    fs::write(sd.join("luma/config.ini"), b"keep me").unwrap();
+    layeredfs(dir.path(), &project, &sd)
+        .arg("--force")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("earlier LayeredFS export"));
+    assert_eq!(fs::read(sd.join("luma/config.ini")).unwrap(), b"keep me");
+}
+
+#[test]
+fn layeredfs_into_the_project_is_refused() {
+    let (dir, project) = setup();
+    fs::write(project.join("0000/romfs/a.txt"), b"edited").unwrap();
+    layeredfs(dir.path(), &project, &project.join("0000/romfs/sd"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("inside the project"));
+    assert!(!project.join("0000/romfs/sd").exists());
+}
+
+#[test]
+fn invalid_single_patch_is_refused() {
+    let (dir, project) = setup();
+    fs::write(project.join("patches/x.ips"), b"garbage").unwrap();
+    layeredfs(dir.path(), &project, &dir.path().join("sd"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("patch x.ips"));
+    assert!(!dir.path().join("sd").exists());
+}

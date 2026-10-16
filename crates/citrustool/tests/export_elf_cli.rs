@@ -154,3 +154,16 @@ fn unknown_input_is_refused() {
         .failure()
         .stderr(predicate::str::contains("project folder, a CXI or a CIA"));
 }
+
+#[test]
+fn elf_output_into_the_project_is_refused() {
+    let setup = setup();
+    let code = setup.project.join("0000/exefs/code.bin");
+    let before = fs::read(&code).unwrap();
+    export(&setup, &setup.project, &code)
+        .arg("--force")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("inside the project"));
+    assert!(fs::read(&code).unwrap() == before);
+}

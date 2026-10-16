@@ -113,6 +113,13 @@ pub fn export_elf(
     inputs: &[&Path],
     force: bool,
 ) -> Result<ElfSummary, BuildError> {
+    if let ElfSource::Project(project) = &source {
+        if crate::build::is_inside(&project.root, target) {
+            return Err(BuildError::TargetInsideProject {
+                target: target.to_path_buf(),
+            });
+        }
+    }
     let (code, exheader) = code_of(&source, keys)?;
     let elf = build_arm_elf(&code, &exheader)?;
     if let ElfSource::Project(project) = &source {

@@ -64,14 +64,14 @@ pub enum BuildError {
     Symlink { path: String },
     #[error("cannot read {path}: {source}")]
     Unreadable { path: String, source: io::Error },
-    #[error("{} lies inside the project; write the CIA somewhere else", .target.display())]
+    #[error("{} lies inside the project; write the output somewhere else", .target.display())]
     TargetInsideProject { target: std::path::PathBuf },
     #[error("cancelled")]
     Cancelled,
 }
 
 /// Whether `target` (which may not exist yet) lies inside the folder `root`.
-fn is_inside(root: &Path, target: &Path) -> bool {
+pub(crate) fn is_inside(root: &Path, target: &Path) -> bool {
     let Ok(root) = std::fs::canonicalize(root) else {
         return false;
     };

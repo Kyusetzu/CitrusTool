@@ -15,18 +15,43 @@ use crate::io::{FileSource, ReadAt, copy_range};
 use crate::output::{Cancel, DirWriter, Replaceable};
 use crate::project::{ContentPart, LoadedProject};
 
-/// An earlier export: a folder that holds nothing but `luma/`.
+/// An earlier export: exactly the shape `export_layeredfs` writes, `luma/titles/<16 hex digits>/`,
+/// with real folders (no symlinks) and nothing else, so `--force` never replaces a Luma folder
+/// that holds a configuration, payloads or other mods.
 pub const EXPORT: Replaceable = Replaceable {
-    what: "an earlier LayeredFS export (only a luma folder)",
-    is: |target| {
-        std::fs::read_dir(target).is_ok_and(|entries| {
-            let names: Vec<_> = entries
-                .filter_map(|e| e.ok().map(|e| e.file_name()))
-                .collect();
-            names.len() == 1 && names[0] == "luma"
-        })
-    },
+    what: "an earlier LayeredFS export (only luma/titles/<TitleID>/)",
+    is: is_earlier_export,
 };
+
+fn is_earlier_export(target: &Path) -> bool {
+    /// The entries of `dir` if it is a real folder.
+    fn entries(dir: &Path) -> Option<Vec<(String, std::fs::FileType)>> {
+        if !std::fs::symlink_metadata(dir).ok()?.is_dir() {
+            return None;
+        }
+        std::fs::read_dir(dir)
+            .ok()?
+            .map(|entry| {
+                let entry = entry.ok()?;
+                Some((
+                    entry.file_name().into_string().ok()?,
+                    entry.file_type().ok()?,
+                ))
+            })
+            .collect()
+    }
+    let only_dir = |dir: &Path, name: &str| {
+        entries(dir).is_some_and(|e| e.len() == 1 && e[0].0 == name && e[0].1.is_dir())
+    };
+    only_dir(target, "luma")
+        && only_dir(&target.join("luma"), "titles")
+        && entries(&target.join("luma/titles")).is_some_and(|titles| {
+            titles.len() == 1
+                && titles.iter().all(|(name, kind)| {
+                    kind.is_dir() && name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        })
+}
 
 /// How the code goes into the export.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +245,10 @@ pub fn plan_layeredfs(project: &LoadedProject) -> Result<LayeredFsPlan, BuildErr
         [] if !code_edited => None,
         _ => Some(CodeExport::Bin),
     };
+    // A copied patch must apply as `build` would apply it, or it would only fail on the console.
+    if let Some(CodeExport::Patch { .. }) = &plan.code {
+        code_bytes(project, content, changes, &read_patches(project)?)?;
+    }
     if plan.romfs.is_empty() && plan.code.is_none() && !plan.exheader {
         let mut message = "nothing in the project can be exported to LayeredFS".to_string();
         if !plan.not_exported.is_empty() {
@@ -238,6 +267,11 @@ pub fn export_layeredfs(
     force: bool,
     cancel: &Cancel,
 ) -> Result<LayeredFsSummary, BuildError> {
+    if crate::build::is_inside(&project.root, target) {
+        return Err(BuildError::TargetInsideProject {
+            target: target.to_path_buf(),
+        });
+    }
     let title_dir = format!("luma/titles/{:016X}", plan.title_id);
     let (code_index, content) = code_content(project).expect("planned from this project");
     let writer = DirWriter::create_replacing(target, inputs, force, &EXPORT)?;
