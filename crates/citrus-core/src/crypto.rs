@@ -1,5 +1,7 @@
 //! Cryptographic primitives used to derive and apply 3DS keys.
 
+use std::fmt;
+
 use aes::Aes128;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, KeyIvInit, StreamCipher};
 use num_bigint::BigUint;
@@ -15,6 +17,37 @@ const SHA256_DIGEST_INFO: [u8; 19] = [
     0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
     0x00, 0x04, 0x20,
 ];
+
+/// A 2048-bit RSA value (modulus, exponent or signature), big-endian.
+///
+/// The bytes are wiped on drop and never appear in `Debug` output; there is no `Display`.
+pub struct RsaBytes(Zeroizing<[u8; RSA_LEN]>);
+
+impl RsaBytes {
+    pub fn from_bytes(bytes: [u8; RSA_LEN]) -> RsaBytes {
+        RsaBytes(Zeroizing::new(bytes))
+    }
+
+    /// All zero bytes, to be filled in place through [`RsaBytes::as_mut_bytes`] so that no
+    /// unwiped copy of the value is left behind.
+    pub(crate) fn zeroed() -> RsaBytes {
+        RsaBytes(Zeroizing::new([0; RSA_LEN]))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; RSA_LEN] {
+        &self.0
+    }
+
+    pub(crate) fn as_mut_bytes(&mut self) -> &mut [u8; RSA_LEN] {
+        &mut self.0
+    }
+}
+
+impl fmt::Debug for RsaBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RsaBytes(<redacted>)")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CryptoError {
@@ -85,7 +118,7 @@ pub fn rsa_pkcs1_sha256_sign(
     message: &[u8],
     modulus: &[u8; 256],
     exponent: &[u8; 256],
-) -> Zeroizing<[u8; 256]> {
+) -> RsaBytes {
     let digest = Sha256::digest(message);
     let mut encoded = Zeroizing::new([0xFFu8; RSA_LEN]);
     encoded[0] = 0x00;
@@ -100,8 +133,8 @@ pub fn rsa_pkcs1_sha256_sign(
         &BigUint::from_bytes_be(modulus),
     );
     let bytes = Zeroizing::new(signature.to_bytes_be());
-    let mut out = Zeroizing::new([0u8; RSA_LEN]);
-    out[RSA_LEN - bytes.len()..].copy_from_slice(&bytes);
+    let mut out = RsaBytes::zeroed();
+    out.as_mut_bytes()[RSA_LEN - bytes.len()..].copy_from_slice(&bytes);
     out
 }
 
@@ -170,6 +203,7 @@ mod tests {
         let mut exponent = [0u8; 256];
         exponent[255] = 1;
         let sig = rsa_pkcs1_sha256_sign(b"citrus", &[0xFF; 256], &exponent);
+        let sig = sig.as_bytes();
         assert_eq!(&sig[..2], &[0x00, 0x01]);
         assert!(sig[2..204].iter().all(|&b| b == 0xFF));
         assert_eq!(sig[204], 0x00);
@@ -178,5 +212,26 @@ mod tests {
             &h19("3031300d060960864801650304020105000420")
         );
         assert_eq!(&sig[224..], Sha256::digest(b"citrus").as_slice());
+    }
+
+    #[test]
+    fn rsa_bytes_debug_is_redacted() {
+        let bytes = RsaBytes::from_bytes([0xA5; 256]);
+        assert_eq!(format!("{bytes:?}"), "RsaBytes(<redacted>)");
+        assert!(
+            *bytes.as_bytes() == [0xA5; 256],
+            "as_bytes returns other bytes"
+        );
+    }
+
+    #[test]
+    fn rsa_signature_debug_output_is_redacted() {
+        let mut exponent = [0u8; 256];
+        exponent[255] = 1;
+        let sig = rsa_pkcs1_sha256_sign(b"citrus", &[0xFF; 256], &exponent);
+        assert!(
+            format!("{sig:?}") == "RsaBytes(<redacted>)",
+            "signature Debug output is not redacted"
+        );
     }
 }

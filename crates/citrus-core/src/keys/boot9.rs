@@ -1,8 +1,7 @@
 //! Keys and RSA slot 0 as set up by the ARM9 bootrom (`boot9.bin`).
 
-use zeroize::Zeroizing;
-
 use super::{AesKey, KeyKind, KeyName, KeySet};
+use crate::crypto::RsaBytes;
 
 pub const BOOT9_SIZE: usize = 0x10000;
 pub const BOOT9_KEY_SECTION: usize = 0xD9D0;
@@ -11,9 +10,6 @@ pub const BOOT9_RSA_EXPONENT: usize = 0xB4E0;
 
 const KEY_LEN: usize = 16;
 const RSA_LEN: usize = 256;
-
-/// A 2048-bit RSA modulus or exponent, big-endian, wiped on drop.
-pub type RsaKeyBytes = Zeroizing<[u8; RSA_LEN]>;
 
 /// The bootrom key table in read order, as runs of (kind, first slot, slot count): the first
 /// slot of a run reads the next 16 bytes, the remaining slots of the run reuse that key.
@@ -89,11 +85,11 @@ pub fn boot9_keys(boot9: &[u8]) -> Result<KeySet, Boot9Error> {
 }
 
 /// Returns RSA slot 0 as (modulus, exponent), both big-endian.
-pub fn boot9_rsa_slot0(boot9: &[u8]) -> Result<(RsaKeyBytes, RsaKeyBytes), Boot9Error> {
+pub fn boot9_rsa_slot0(boot9: &[u8]) -> Result<(RsaBytes, RsaBytes), Boot9Error> {
     check_size(boot9)?;
     let read = |at: usize| {
-        let mut out = Zeroizing::new([0u8; RSA_LEN]);
-        out.copy_from_slice(&boot9[at..at + RSA_LEN]);
+        let mut out = RsaBytes::zeroed();
+        out.as_mut_bytes().copy_from_slice(&boot9[at..at + RSA_LEN]);
         out
     };
     Ok((read(BOOT9_RSA_MODULUS), read(BOOT9_RSA_EXPONENT)))
@@ -159,8 +155,21 @@ mod tests {
     #[test]
     fn rsa_slot0_reads_modulus_and_exponent() {
         let (modulus, exponent) = boot9_rsa_slot0(&synthetic_boot9()).unwrap();
-        assert!(*modulus == [0xA1; 256], "modulus differs");
-        assert!(*exponent == [0xB2; 256], "exponent differs");
+        assert!(*modulus.as_bytes() == [0xA1; 256], "modulus differs");
+        assert!(*exponent.as_bytes() == [0xB2; 256], "exponent differs");
+    }
+
+    #[test]
+    fn rsa_slot0_debug_output_is_redacted() {
+        let (modulus, exponent) = boot9_rsa_slot0(&synthetic_boot9()).unwrap();
+        assert!(
+            format!("{modulus:?}") == "RsaBytes(<redacted>)",
+            "modulus Debug output is not redacted"
+        );
+        assert!(
+            format!("{exponent:?}") == "RsaBytes(<redacted>)",
+            "exponent Debug output is not redacted"
+        );
     }
 
     #[test]

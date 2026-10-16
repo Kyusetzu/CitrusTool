@@ -12,8 +12,8 @@ pub(crate) mod test_util;
 
 pub use aes_key::AesKey;
 pub use boot9::{
-    BOOT9_KEY_SECTION, BOOT9_RSA_EXPONENT, BOOT9_RSA_MODULUS, BOOT9_SIZE, Boot9Error, RsaKeyBytes,
-    boot9_keys, boot9_rsa_slot0,
+    BOOT9_KEY_SECTION, BOOT9_RSA_EXPONENT, BOOT9_RSA_MODULUS, BOOT9_SIZE, Boot9Error, boot9_keys,
+    boot9_rsa_slot0,
 };
 pub use derive::{ConsoleDump, DERIVED_KEYS, DeriveError, derive_keys};
 pub use keyfile::{

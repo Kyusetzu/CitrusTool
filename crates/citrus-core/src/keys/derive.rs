@@ -314,8 +314,8 @@ pub(crate) fn derive_with(
         KEY_X_25_SECRET_LEN,
         "NATIVE_FIRM KeyX 0x25 secret",
     )?;
-    let signature = rsa_pkcs1_sha256_sign(secret, &modulus, &exponent);
-    let hash = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(&signature[..])));
+    let signature = rsa_pkcs1_sha256_sign(secret, modulus.as_bytes(), exponent.as_bytes());
+    let hash = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(signature.as_bytes())));
     insert(
         slot(0x25, KeyKind::X),
         AesKey::from_bytes(hash[KEY_LEN..].try_into().expect("16 bytes")),
@@ -511,7 +511,7 @@ mod tests {
             safe_key_y_31: 0x90,
         };
         let signature = rsa_pkcs1_sha256_sign(&[0x77; 64], &modulus, &exponent);
-        let hash = Sha256::digest(&signature[..]);
+        let hash = Sha256::digest(signature.as_bytes());
         let mut expected = vec![(x(0x2C), key_x_2c), (x(0x3D), AesKey::from_bytes([6; 16]))];
         for i in 0..6u8 {
             expected.push((
