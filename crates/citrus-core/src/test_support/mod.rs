@@ -1,6 +1,7 @@
 //! Builders for synthetic 3DS structures used by unit tests. Test-only.
 
 pub mod cia;
+pub mod ncch;
 
 use crate::crypto::aes_ctr_apply;
 use crate::keys::{AesKey, scramble};
