@@ -1,5 +1,6 @@
 //! Builders for synthetic 3DS structures used by unit tests. Test-only.
 
+pub mod cci;
 pub mod cia;
 pub mod ncch;
 pub mod romfs;

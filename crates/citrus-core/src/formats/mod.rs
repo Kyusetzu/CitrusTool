@@ -9,6 +9,7 @@ pub mod exheader;
 pub mod firm;
 pub mod ivfc;
 pub mod ncch;
+pub mod ncsd;
 pub mod patch;
 pub mod romfs;
 pub mod romfs_write;
