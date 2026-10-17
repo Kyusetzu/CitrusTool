@@ -67,6 +67,12 @@ pub fn list(dir: &Path) -> Vec<Entry> {
                         kind,
                     });
                 }
+                // FIFOs and devices are never opened: opening one can block or have side effects
+                Ok(meta) if !meta.is_file() => files.push(Entry {
+                    name,
+                    path,
+                    kind: EntryKind::Unreadable("not a regular file".into()),
+                }),
                 Ok(_) => {
                     let kind = match kind_of(&path) {
                         Ok(Target::File(kind)) => EntryKind::Title(kind),
@@ -355,5 +361,34 @@ pub(crate) mod tests {
         assert!(text.contains("b build"), "{text}");
         assert!(text.contains("project/"), "{text}");
         assert!(text.contains("CIA"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifos_are_listed_without_being_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let path = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(list(&path)).unwrap());
+        let entries = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("listing a folder with a FIFO blocked");
+        let pipe = entries.iter().find(|e| e.name == "pipe").unwrap();
+        assert_eq!(
+            pipe.kind,
+            EntryKind::Unreadable("not a regular file".into())
+        );
+        assert!(matches!(
+            citrustool::ops::kind_of(&fifo).unwrap(),
+            citrustool::ops::Target::Other
+        ));
     }
 }

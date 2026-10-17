@@ -135,6 +135,13 @@ pub fn kind_of(path: &Path) -> Result<Target> {
             Target::Folder
         });
     }
+    // a FIFO or device is not opened: that can block or have side effects
+    let is_file = std::fs::metadata(path)
+        .map_err(|err| anyhow::anyhow!("cannot read {}: {err}", path.display()))?
+        .is_file();
+    if !is_file {
+        return Ok(Target::Other);
+    }
     let source = FileSource::open(path)
         .map_err(|err| anyhow::anyhow!("cannot open {}: {err}", path.display()))?;
     Ok(detect(&source)?.map_or(Target::Other, Target::File))

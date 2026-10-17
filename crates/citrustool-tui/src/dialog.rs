@@ -59,12 +59,26 @@ impl TextField {
         self.cursor = self.chars.len();
     }
 
-    /// The text with a cursor mark, for drawing.
-    fn shown(&self) -> String {
-        let mut text: String = self.chars[..self.cursor].iter().collect();
-        text.push('▏');
-        text.extend(&self.chars[self.cursor..]);
-        text
+    /// The text with a cursor mark, at most `width` characters (at least 3), scrolled so that
+    /// the cursor is visible; a cut start is marked with '…'.
+    pub fn shown(&self, width: usize) -> String {
+        let width = width.max(3);
+        let mut all: Vec<char> = self.chars[..self.cursor].to_vec();
+        all.push('▏');
+        all.extend(&self.chars[self.cursor..]);
+        if all.len() <= width {
+            return all.into_iter().collect();
+        }
+        let marker = self.cursor;
+        let start = (marker + 2)
+            .saturating_sub(width)
+            .min(all.len() - width + 1);
+        if start == 0 {
+            return all[..width].iter().collect();
+        }
+        std::iter::once('…')
+            .chain(all[start..start + width - 1].iter().copied())
+            .collect()
     }
 }
 
@@ -270,8 +284,15 @@ impl Dialog {
         }
     }
 
-    /// The work this dialog starts, with the key file `keys`.
-    pub fn action(&self, keys: Option<PathBuf>) -> Action {
+    /// Where the output goes: a relative path is taken in `base`, the browsed folder.
+    pub fn output_in(&self, base: &Path) -> PathBuf {
+        base.join(self.output())
+    }
+
+    /// The work this dialog starts, with the key file `keys`; a relative output is taken in
+    /// `base`.
+    pub fn action(&self, keys: Option<PathBuf>, base: &Path) -> Action {
+        let resolved = self.output_in(base);
         match self {
             Dialog::Extract {
                 source,
@@ -310,7 +331,8 @@ impl Dialog {
                     as_cia: *kind == BuildKind::Cia,
                     as_cci: *kind == BuildKind::Cci,
                 };
-                let (project, output) = (project.clone(), PathBuf::from(output.value()));
+                let _ = output;
+                let (project, output) = (project.clone(), resolved);
                 let name = project
                     .file_name()
                     .unwrap_or_default()
@@ -327,6 +349,8 @@ impl Dialog {
     }
 
     pub fn draw(&self, frame: &mut Frame, area: Rect) {
+        // borders, the focus mark and the label column
+        let field_width = usize::from(area.width).saturating_sub(2 + 2 + 9);
         let mut rows: Vec<(String, String)> = Vec::new();
         let (title, focus) = match self {
             Dialog::Extract {
@@ -335,7 +359,7 @@ impl Dialog {
                 replace,
                 focus,
             } => {
-                rows.push(("into".into(), output.shown()));
+                rows.push(("into".into(), output.shown(field_width)));
                 rows.push(("replace".into(), check(*replace)));
                 (format!(" extract {} ", source.display()), *focus)
             }
@@ -349,7 +373,7 @@ impl Dialog {
                 focus,
                 ..
             } => {
-                rows.push(("output".into(), output.shown()));
+                rows.push(("output".into(), output.shown(field_width)));
                 rows.push((
                     "crypto".into(),
                     match mode {
@@ -573,7 +597,7 @@ mod tests {
     fn cancelled_extract_writes_nothing() {
         let f = fixture();
         let dialog = Dialog::extract(&f.dir.path().join("game.cia"));
-        let (_, action) = dialog.action(Some(f.keys.clone()));
+        let (_, action) = dialog.action(Some(f.keys.clone()), f.dir.path());
         let cancel = citrus_core::output::Cancel::default();
         cancel.cancel();
         assert!(action(&cancel).is_err());
@@ -607,5 +631,45 @@ mod tests {
             f.dir.path().join("game.cia"),
             "the default build output is the source"
         );
+    }
+
+    #[test]
+    fn relative_output_lands_in_the_browsed_folder() {
+        let f = fixture();
+        let mut app = app_at(f.dir.path(), &f.keys, "project/");
+        app.handle(key(KeyCode::Char('b')));
+        for _ in 0..400 {
+            app.handle(key(KeyCode::Backspace));
+        }
+        for c in "mod.cia".chars() {
+            app.handle(key(KeyCode::Char(c)));
+        }
+        app.handle(key(KeyCode::Enter));
+        assert!(
+            f.dir.path().join("mod.cia").exists(),
+            "{}",
+            screen(&app, 120, 40)
+        );
+        app.handle(key(KeyCode::Esc));
+        assert_eq!(app.browser.selected().unwrap().name, "mod.cia");
+    }
+
+    #[test]
+    fn long_output_keeps_the_cursor_visible() {
+        let long = format!("/{}/game-build.cia", "x".repeat(200));
+        let mut field = TextField::new(&long);
+        let shown = field.shown(40);
+        assert_eq!(shown.chars().count(), 40);
+        assert!(
+            shown.starts_with('…') && shown.ends_with("game-build.cia▏"),
+            "{shown}"
+        );
+        field.home();
+        let shown = field.shown(40);
+        assert!(
+            shown.starts_with('▏') && shown.chars().count() == 40,
+            "{shown}"
+        );
+        assert_eq!(TextField::new("short").shown(40), "short▏");
     }
 }

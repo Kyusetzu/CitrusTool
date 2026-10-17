@@ -228,9 +228,9 @@ impl App {
         let Screen::Dialog(dialog) = &self.screen else {
             return;
         };
-        let output = PathBuf::from(dialog.output());
+        let output = dialog.output_in(&self.browser.dir);
         self.select_after = Some(output);
-        let (what, action) = dialog.action(self.keys.clone());
+        let (what, action) = dialog.action(self.keys.clone(), &self.browser.dir);
         self.start(what, action);
     }
 
