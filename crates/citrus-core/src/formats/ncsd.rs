@@ -156,6 +156,166 @@ pub fn patch_ncsd_layout(
     Ok(())
 }
 
+/// Where a title goes on a card: makerom's defaults for a title without an RSF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardLayout {
+    /// 1 = Card1, 2 = Card2.
+    pub media_type: u8,
+    pub media_size: u64,
+    /// 1 = NOR flash, 2 = none.
+    pub card_device: u8,
+    /// Start of the Card2 save area in bytes; `0xFFFF_FFFF` blocks for Card1.
+    pub writable_region: u64,
+}
+
+/// makerom's card choice for `used` bytes of partitions and a save of `save_size` bytes.
+pub fn card_layout(used: u64, save_size: u64) -> Result<CardLayout, FormatError> {
+    const MIB: u64 = 1024 * 1024;
+    const SIZES: [u64; 7] = [
+        128 * MIB,
+        256 * MIB,
+        512 * MIB,
+        1024 * MIB,
+        2048 * MIB,
+        4096 * MIB,
+        8192 * MIB,
+    ];
+    let card2 = save_size >= MIB;
+    let card_device = if save_size == 0 || card2 { 2 } else { 1 };
+    // makerom's GetCciUnusedSize for Card2: space the card keeps for itself at its end
+    let unused = |size: u64| match size / MIB {
+        512 => Some(37_224_448u64),
+        1024 => Some(73_924_608),
+        2048 => Some(147_324_928),
+        4096 => Some(294_649_856),
+        8192 => Some(587_202_560),
+        _ => None,
+    };
+    for size in SIZES {
+        if used > size {
+            continue;
+        }
+        if !card2 {
+            return Ok(CardLayout {
+                media_type: 1,
+                media_size: size,
+                card_device,
+                writable_region: 0xFFFF_FFFF * 0x200,
+            });
+        }
+        let Some(unused) = unused(size) else {
+            continue;
+        };
+        let Some(writable) = size.checked_sub(unused + save_size) else {
+            continue;
+        };
+        if used > writable {
+            continue;
+        }
+        if save_size > size / 2 {
+            return Err(FormatError::BadValue {
+                what: "save data size (more than half the card)",
+            });
+        }
+        return Ok(CardLayout {
+            media_type: 2,
+            media_size: size,
+            card_device,
+            writable_region: writable,
+        });
+    }
+    Err(FormatError::BadValue {
+        what: "title size (no card of up to 8 GiB holds it)",
+    })
+}
+
+/// Everything [`build_cci_header`] writes. `partitions` are `(index, offset, size, partition ID)`.
+#[derive(Debug, Clone)]
+pub struct CciHeaderSpec<'a> {
+    pub media_id: u64,
+    pub partitions: &'a [(u8, u64, u64, u64)],
+    pub layout: CardLayout,
+    pub used: u64,
+    pub title_version: u16,
+    pub partition0_header: &'a [u8; 0x100],
+    pub program_id: u64,
+}
+
+/// A CCI header for `spec` as makerom writes one without signing keys.
+pub fn build_cci_header(spec: &CciHeaderSpec) -> Result<Vec<u8>, FormatError> {
+    const BLOCK: u64 = 0x200;
+    let mut header = vec![0u8; CCI_HEADER_LEN as usize];
+    // no signing key: makerom fills the signature with 0xFF
+    header[..0x100].fill(0xFF);
+    header[0x100..0x104].copy_from_slice(b"NCSD");
+    let blocks = |bytes: u64, what| {
+        if bytes % BLOCK != 0 {
+            return Err(FormatError::BadValue { what });
+        }
+        u32::try_from(bytes / BLOCK).map_err(|_| FormatError::BadValue { what })
+    };
+    header[0x104..0x108]
+        .copy_from_slice(&blocks(spec.layout.media_size, "media size")?.to_le_bytes());
+    header[0x108..0x110].copy_from_slice(&spec.media_id.to_le_bytes());
+    for &(index, offset, size, id) in spec.partitions {
+        let i = usize::from(index);
+        if i >= 8 {
+            return Err(FormatError::BadValue {
+                what: "NCSD partition index",
+            });
+        }
+        header[0x120 + 8 * i..0x124 + 8 * i]
+            .copy_from_slice(&blocks(offset, "NCSD partition offset")?.to_le_bytes());
+        header[0x124 + 8 * i..0x128 + 8 * i]
+            .copy_from_slice(&blocks(size, "NCSD partition size")?.to_le_bytes());
+        header[0x190 + 8 * i..0x198 + 8 * i].copy_from_slice(&id.to_le_bytes());
+    }
+    // flags: card device, platform CTR, media type, block size 0x200
+    header[0x188 + 3] = spec.layout.card_device;
+    header[0x188 + 4] = 1;
+    header[0x188 + 5] = spec.layout.media_type;
+    let writable = if spec.layout.media_type == 2 {
+        blocks(spec.layout.writable_region, "writable region")?
+    } else {
+        u32::MAX
+    };
+    header[0x200..0x204].copy_from_slice(&writable.to_le_bytes());
+    // card info bitmask (BE): crypto type 3 (fixed zero key), card type S1
+    header[0x204..0x208].copy_from_slice(&(3u32 << 6).to_be_bytes());
+    header[0x300..0x308].copy_from_slice(&spec.used.to_le_bytes());
+    header[0x310..0x312].copy_from_slice(&spec.title_version.to_le_bytes());
+    // initial data: key Y = program ID; a zero title key, CCM-encrypted under the zero key
+    header[0x1000..0x1008].copy_from_slice(&spec.program_id.to_le_bytes());
+    let (ciphertext, mac) = crate::crypto::aes_ccm_encrypt(
+        &crate::keys::AesKey::from_bytes([0; 16]),
+        &[0; 12],
+        &[],
+        &[0; 16],
+        16,
+    )
+    .expect("fixed CCM parameters are valid");
+    header[0x1010..0x1020].copy_from_slice(&ciphertext);
+    header[0x1020..0x1030].copy_from_slice(&mac);
+    header[0x1100..0x1200].copy_from_slice(spec.partition0_header);
+    header[0x1200..].fill(0xFF);
+    Ok(header)
+}
+
+/// For a card of crypto type 3 (fixed zero key): whether the initial data's MAC checks out.
+/// `None` for crypto types 0–2, whose key is not available.
+pub fn initial_data_ok(header: &[u8]) -> Option<bool> {
+    if header.len() < 0x1040 || (header[0x207] >> 6) & 3 != 3 {
+        return None;
+    }
+    let key = crate::keys::AesKey::from_bytes([0; 16]);
+    let nonce = &header[0x1030..0x103C];
+    let ccm = |data: &[u8]| crate::crypto::aes_ccm_encrypt(&key, nonce, &[], data, 16).ok();
+    // CTR is its own inverse: "encrypting" the ciphertext gives the title key back
+    let (title_key, _) = ccm(&header[0x1010..0x1020])?;
+    let (_, mac) = ccm(&title_key)?;
+    Some(mac == header[0x1020..0x1030])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +400,97 @@ mod tests {
             image[0x124 + 8 * i..0x128 + 8 * i].copy_from_slice(&u32::MAX.to_le_bytes());
         }
         assert!(NcsdHeader::parse(&image[..0x4000]).is_err());
+    }
+
+    #[test]
+    fn owner_cartridge_rule_reproduces_its_save_area() {
+        let layout = card_layout(0x6BB9_4000, 0x10_0000).unwrap();
+        assert_eq!(
+            layout,
+            CardLayout {
+                media_type: 2,
+                media_size: 0x8000_0000,
+                card_device: 2,
+                writable_region: 0x7728_0000,
+            }
+        );
+    }
+
+    #[test]
+    fn small_save_is_card1_with_nor_flash() {
+        let layout = card_layout(0x0800_0000, 0x8_0000).unwrap();
+        assert_eq!(
+            layout,
+            CardLayout {
+                media_type: 1,
+                media_size: 0x0800_0000,
+                card_device: 1,
+                writable_region: 0xFFFF_FFFF * 0x200,
+            }
+        );
+    }
+
+    #[test]
+    fn media_size_grows_for_the_save_area() {
+        let layout = card_layout(0x7730_0000, 0x10_0000).unwrap();
+        assert_eq!((layout.media_type, layout.media_size), (2, 0x1_0000_0000));
+    }
+
+    #[test]
+    fn too_large_save_is_refused() {
+        assert!(card_layout(0x100_0000, 0x5000_0000).is_err());
+        assert!(card_layout(0x2_0000_0001, 0).is_err(), "past 8 GiB");
+    }
+
+    #[test]
+    fn built_header_parses_and_its_initial_data_checks_out() {
+        let copy = [0x5Au8; 0x100];
+        let table = [
+            (0u8, 0x4000u64, 0x10_0000u64, 0x0004_0000_00AB_C000u64),
+            (1, 0x10_4000, 0x2000, 0x0005_0000_00AB_C000),
+        ];
+        let layout = card_layout(0x10_6000, 0x10_0000).unwrap();
+        let header = build_cci_header(&CciHeaderSpec {
+            media_id: 0x0004_0000_00AB_C000,
+            partitions: &table,
+            layout,
+            used: 0x10_6000,
+            title_version: 0x0410,
+            partition0_header: &copy,
+            program_id: 0x0004_0000_00AB_C000,
+        })
+        .unwrap();
+        assert_eq!(header.len(), 0x4000);
+        let parsed = NcsdHeader::parse(&header).unwrap();
+        assert_eq!(parsed.media_id, 0x0004_0000_00AB_C000);
+        assert_eq!(
+            parsed.partitions[1],
+            Some(Partition {
+                index: 1,
+                offset: 0x10_4000,
+                size: 0x2000
+            })
+        );
+        assert_eq!(parsed.partition_ids[1], 0x0005_0000_00AB_C000);
+        assert_eq!(parsed.media_size(), layout.media_size);
+        assert_eq!(
+            u64::from(parsed.writable_region) * 0x200,
+            layout.writable_region
+        );
+        assert_eq!(
+            (parsed.media_size_used, parsed.title_version),
+            (0x10_6000, 0x0410)
+        );
+        assert_eq!(&header[0x1100..0x1200], &copy[..]);
+        assert!(header[..0x100].iter().all(|&b| b == 0xFF));
+        assert!(header[0x1200..].iter().all(|&b| b == 0xFF));
+        assert_eq!(initial_data_ok(&header), Some(true));
+        let mut broken = header.clone();
+        broken[0x1015] ^= 1;
+        assert_eq!(initial_data_ok(&broken), Some(false));
+        let mut retail = header;
+        retail[0x207] = 0;
+        assert_eq!(initial_data_ok(&retail), None);
     }
 
     #[test]
