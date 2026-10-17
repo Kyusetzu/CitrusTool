@@ -190,6 +190,14 @@ fn dialog(ui: &mut Ui, state: &mut GuiState) {
                             .response
                             .labelled_by(label.id);
                         ui.end_row();
+                        ui.label("");
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(request.mode.outcome()).color(p.on_surface_variant),
+                            )
+                            .wrap(),
+                        );
+                        ui.end_row();
                         let label = ui.label(field::BUILD_AS);
                         let mut kind = request.kind;
                         egui::ComboBox::from_id_salt("build-as")
@@ -609,8 +617,13 @@ fn tone_colour(p: &Palette, tone: Tone) -> Color32 {
     }
 }
 
-/// The report pane before any report: the selected title's file name and title ID (which keyboard
-/// users never see in a tooltip), or how to start.
+/// The selected entry's file name and title ID, which keyboard users never see in a tooltip.
+fn selection_line(entry: &citrustool::front::listing::Entry) -> String {
+    format!("Selected: {}", row_tooltip(entry))
+}
+
+/// The report pane before any report: what the selected title is, the two answers Info gives,
+/// and its file name and title ID; or how to start.
 fn empty_report(ui: &mut Ui, p: &Palette, state: &GuiState) {
     let selected = state.listing.selected().filter(|e| e.title.is_some());
     let Some(entry) = selected else {
@@ -623,8 +636,25 @@ fn empty_report(ui: &mut Ui, p: &Palette, state: &GuiState) {
         );
         return;
     };
+    let (name, detail) = row_texts(entry);
+    let check = "Press Info (I) to check".to_string();
+    answer_card(
+        ui,
+        p,
+        [
+            ("What", name, p.on_surface, detail.unwrap_or_default()),
+            (
+                "Emulator",
+                check.clone(),
+                p.on_surface_variant,
+                String::new(),
+            ),
+            ("Console", check, p.on_surface_variant, String::new()),
+        ],
+    );
+    ui.add_space(8.0);
     ui.add(
-        egui::Label::new(RichText::new(row_tooltip(entry)).color(p.on_surface_variant)).truncate(),
+        egui::Label::new(RichText::new(selection_line(entry)).color(p.on_surface_variant)).wrap(),
     );
 }
 
@@ -636,6 +666,18 @@ fn report(ui: &mut Ui, state: &mut GuiState) {
         return;
     };
     let mut clicked = None;
+    // a keyboard user moving on from the reported entry still reads what is selected
+    let elsewhere = state
+        .listing
+        .selected()
+        .filter(|e| e.title.is_some() && report.subject.as_deref() != Some(e.path.as_path()));
+    if let Some(entry) = elsewhere {
+        ui.add(
+            egui::Label::new(RichText::new(selection_line(entry)).color(p.on_surface_variant))
+                .wrap(),
+        );
+        ui.add_space(4.0);
+    }
     egui::Sides::new().shrink_left().truncate().show(
         ui,
         |ui| {
@@ -754,28 +796,40 @@ fn report(ui: &mut Ui, state: &mut GuiState) {
 
 /// The three answers above a title's report: what it is, the emulator, the console.
 fn summary_card(ui: &mut Ui, p: &Palette, summary: &Summary) {
-    let medium = FontFamily::Name(MEDIUM.into());
     let tone = |ready: Ready| match ready {
         Ready::Yes => p.ok,
         Ready::No => p.warn,
         Ready::Unknown => p.on_surface_variant,
     };
-    let detail = summary.title.detail();
-    let rows = [
-        ("What", summary.title.name.clone(), p.on_surface, detail),
-        (
-            "Emulator",
-            summary.emulator.headline.clone(),
-            tone(summary.emulator.ready),
-            summary.emulator.reason.clone(),
-        ),
-        (
-            "Console",
-            summary.console.headline.clone(),
-            tone(summary.console.ready),
-            summary.console.reason.clone(),
-        ),
-    ];
+    answer_card(
+        ui,
+        p,
+        [
+            (
+                "What",
+                summary.title.name.clone(),
+                p.on_surface,
+                summary.title.detail(),
+            ),
+            (
+                "Emulator",
+                summary.emulator.headline.clone(),
+                tone(summary.emulator.ready),
+                summary.emulator.reason.clone(),
+            ),
+            (
+                "Console",
+                summary.console.headline.clone(),
+                tone(summary.console.ready),
+                summary.console.reason.clone(),
+            ),
+        ],
+    );
+}
+
+/// A card of three answers: label, headline in its tone, and the reason below it.
+fn answer_card(ui: &mut Ui, p: &Palette, rows: [(&str, String, Color32, String); 3]) {
+    let medium = FontFamily::Name(MEDIUM.into());
     Frame::new()
         .fill(p.container)
         .corner_radius(CornerRadius::same(12))
@@ -885,6 +939,7 @@ pub(crate) mod tests {
 
     use citrus_core::output::Cancel;
 
+    use citrustool::front::requests::BuildMode;
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
 
@@ -1223,7 +1278,7 @@ pub(crate) mod tests {
     fn selected_file_name_is_readable_without_hovering() {
         let f = fixture();
         let harness = harness(state_at(&f, "game.cia"));
-        harness.get_by_label("game.cia\nTitle ID 0004000000ABC000");
+        harness.get_by_label("Selected: game.cia\nTitle ID 0004000000ABC000");
     }
 
     #[test]
@@ -1267,6 +1322,90 @@ pub(crate) mod tests {
         state.info();
         let cli = citrustool::ops::info(&game, Some(&f.keys)).unwrap();
         assert_eq!(state.report.unwrap().text(), cli.text);
+    }
+
+    fn sample_summary() -> citrustool::front::summary::Summary {
+        use citrustool::front::summary::{Readiness, Ready, Summary};
+        use citrustool::front::title::{TitleKind, TitleLine};
+        let answer = |ready, headline: &str| Readiness {
+            ready,
+            headline: headline.into(),
+            reason: "because".into(),
+        };
+        Summary {
+            title: TitleLine {
+                name: "huge".into(),
+                kind: Some(TitleKind::Game),
+                title_id: Some(0x0004_0000_0000_1000),
+                version: Some(0),
+                region: None,
+                project: false,
+            },
+            emulator: answer(Ready::Yes, "Runs in the emulator"),
+            console: answer(Ready::No, "Not installable as is"),
+        }
+    }
+
+    #[test]
+    fn huge_title_report_with_headings_scrolls_to_its_end() {
+        let mut state = GuiState::new(".".into(), None);
+        state.run_now = true;
+        let text: String = (0..70_000)
+            .map(|i| {
+                if i % 100 == 0 {
+                    format!("Section {i}\n")
+                } else {
+                    format!("  line {i}\n")
+                }
+            })
+            .collect();
+        state.start("info huge", move |_| {
+            Ok(citrustool::ops::Outcome {
+                text,
+                summary: Some(sample_summary()),
+                ..Default::default()
+            })
+        });
+        let mut harness = harness(state);
+        harness.get_by_label("What");
+        harness.get_by_label("Bottom").click();
+        harness.run_steps(20);
+        harness.get_by_label("  line 69999");
+    }
+
+    #[test]
+    fn selection_shows_what_before_info() {
+        let f = fixture();
+        let harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("What");
+        harness.get_by_label("Game · v2.3.0");
+        assert_eq!(
+            harness
+                .query_all_by_label("Press Info (I) to check")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn selection_is_named_after_a_report() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Info").click();
+        harness.run();
+        harness.key_press(egui::Key::ArrowUp);
+        harness.run();
+        assert_eq!(harness.state().listing.selected().unwrap().name, "app.cxi");
+        harness.get_by_label_contains("Selected: app.cxi");
+    }
+
+    #[test]
+    fn build_dialog_says_what_the_emulator_gets() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label("Build…").click();
+        harness.run();
+        harness.get_by_label(BuildMode::Auto.outcome());
     }
 
     #[test]

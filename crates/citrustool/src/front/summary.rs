@@ -104,7 +104,7 @@ fn emulator<'a, E: std::fmt::Display + 'a>(
         }
     }
     match unreadable {
-        Some(err) => Readiness::new(Ready::Unknown, "Emulator: unknown", err),
+        Some(err) => Readiness::new(Ready::Unknown, "Unknown", err),
         None => Readiness::new(
             Ready::Yes,
             "Runs in the emulator",
@@ -121,7 +121,7 @@ pub fn cia_summary(
 ) -> Summary {
     let encrypted_layer = info.contents.iter().any(|c| c.content.chunk.is_encrypted());
     let console = match signatures {
-        Err(err) => Readiness::new(Ready::Unknown, "Console: unknown", err),
+        Err(err) => Readiness::new(Ready::Unknown, "Unknown", err),
         Ok(checks) => {
             let failing: Vec<&str> = checks
                 .iter()
@@ -236,8 +236,20 @@ mod tests {
         let cia = CiaReader::open(bytes.as_slice()).unwrap();
         let summary = cia_summary("game.cia", &inspect_cia(&cia, &keys), Err("cut short"));
         assert_eq!(summary.console.ready, Ready::Unknown);
-        assert_eq!(summary.console.headline, "Console: unknown");
-        assert_eq!(summary.console.reason, "cut short");
+        assert_eq!(summary.lines()[2], "Console: Unknown: cut short");
+    }
+
+    #[test]
+    fn a_cia_without_keys_still_gets_its_answers() {
+        let keys = dummy_keys();
+        let bytes = build_cia(&CiaSpec::sample_with_romfs(&keys, false), &keys);
+        let cia = CiaReader::open(bytes.as_slice()).unwrap();
+        let none = citrus_core::keys::KeySet::default();
+        let signatures = check_signatures(&cia, &none).unwrap();
+        let summary = cia_summary("game.cia", &inspect_cia(&cia, &none), Ok(&signatures));
+        assert_eq!(summary.title.detail(), "Game · v2.3.0");
+        assert_eq!(summary.emulator.ready, Ready::No);
+        assert_ne!(summary.console.ready, Ready::Unknown);
     }
 
     #[test]

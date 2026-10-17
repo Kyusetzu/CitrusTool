@@ -392,10 +392,14 @@ mod tests {
         std::fs::write(dir.path().join(name), &bytes[..0x3000]).unwrap();
         let entries = list(dir.path());
         let entry = entries.iter().find(|e| e.name == name).unwrap();
-        if let Some(line) = &entry.title {
-            assert_eq!(line.name, "Cut Short");
-            assert_eq!(line.region.as_deref(), Some("Europe"));
-        }
+        assert_eq!(entry.kind, EntryKind::Title(FileKind::Cia));
+        let line = entry
+            .title
+            .as_ref()
+            .expect("a title line from the file name");
+        assert_eq!(line.name, "Cut Short");
+        assert_eq!(line.region.as_deref(), Some("Europe"));
+        assert_eq!(line.title_id, None);
     }
 
     fn names_and_kinds(entries: &[Entry]) -> Vec<(String, EntryKind)> {

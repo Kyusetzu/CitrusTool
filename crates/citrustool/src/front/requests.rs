@@ -34,6 +34,19 @@ impl BuildMode {
             BuildMode::KeepCrypto => "Encrypted like the source",
         }
     }
+    /// What a build in this mode gives the emulator, as one sentence for the dialog.
+    pub fn outcome(self) -> &'static str {
+        match self {
+            BuildMode::Auto => {
+                "Changed projects build unencrypted and run in the emulator; an unchanged one \
+                 builds encrypted like the source, which the emulator cannot load."
+            }
+            BuildMode::NoCrypto => "Runs in the emulator.",
+            BuildMode::KeepCrypto => {
+                "Encrypted like the source: for a console; the emulator cannot load it."
+            }
+        }
+    }
 }
 
 impl BuildKind {
@@ -224,6 +237,19 @@ impl BuildRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crypto_choices_say_what_the_emulator_gets() {
+        assert_eq!(
+            BuildMode::Auto.outcome(),
+            "Changed projects build unencrypted and run in the emulator; an unchanged one builds encrypted like the source, which the emulator cannot load."
+        );
+        assert_eq!(BuildMode::NoCrypto.outcome(), "Runs in the emulator.");
+        assert_eq!(
+            BuildMode::KeepCrypto.outcome(),
+            "Encrypted like the source: for a console; the emulator cannot load it."
+        );
+    }
 
     #[test]
     fn build_choices_have_one_label_for_every_front_end() {

@@ -33,6 +33,8 @@ pub struct Report {
     pub result: ResultLine,
     /// What the title is and where it runs (info and verify of a title).
     pub summary: Option<Summary>,
+    /// The file or folder the report is about, when it is about one.
+    pub subject: Option<PathBuf>,
 }
 
 impl Report {
@@ -47,6 +49,7 @@ impl Report {
                 tones: Vec::new(),
                 result: ResultLine::Failed(format!("{err:#}")),
                 summary: None,
+                subject: None,
             },
             Ok(outcome) => {
                 notes.extend(outcome.notes);
@@ -69,6 +72,7 @@ impl Report {
                     tones,
                     result,
                     summary: outcome.summary,
+                    subject: None,
                 }
             }
         }
@@ -160,6 +164,8 @@ pub struct GuiState {
     /// Where the theme choice is remembered (none in tests).
     pub theme_file: Option<PathBuf>,
     job: Option<(Job, Instant)>,
+    /// The entry the running action reports on (info and verify).
+    subject: Option<PathBuf>,
     /// After the running action succeeds, select this new entry.
     select_after: Option<PathBuf>,
     /// The window was asked to close while an action ran; when.
@@ -193,6 +199,7 @@ impl GuiState {
             theme: eframe::egui::ThemePreference::System,
             theme_file: None,
             job: None,
+            subject: None,
             select_after: None,
             closing: None,
         }
@@ -240,12 +247,16 @@ impl GuiState {
             Err(err) => {
                 self.select_after = None;
                 self.status = Some(Status::Error(format!("{}: failed", job.what)));
-                self.report = Some(Report::new(job.what, Err(err), notes));
+                let mut report = Report::new(job.what, Err(err), notes);
+                report.subject = self.subject.take();
+                self.report = Some(report);
             }
             Ok(outcome) => {
                 self.status = None;
                 self.reselect();
-                self.report = Some(Report::new(job.what, Ok(outcome), notes));
+                let mut report = Report::new(job.what, Ok(outcome), notes);
+                report.subject = self.subject.take();
+                self.report = Some(report);
             }
         }
     }
@@ -312,6 +323,9 @@ impl GuiState {
             return;
         };
         let keys = self.keys.clone();
+        if self.job.is_none() {
+            self.subject = Some(entry.path.clone());
+        }
         match entry.kind {
             EntryKind::Title(_) => self.start(format!("info {}", entry.name), move |_| {
                 citrustool::ops::info(&entry.path, keys.as_deref())
@@ -331,6 +345,9 @@ impl GuiState {
         };
         if let EntryKind::Title(_) = entry.kind {
             let keys = self.keys.clone();
+            if self.job.is_none() {
+                self.subject = Some(entry.path.clone());
+            }
             self.start(format!("verify {}", entry.name), move |cancel| {
                 citrustool::ops::verify(&entry.path, keys.as_deref(), cancel)
             });
@@ -377,11 +394,15 @@ impl GuiState {
             ),
         };
         self.select_after = Some(output);
+        self.subject = None;
         self.start(what, action);
     }
 
     /// The key status of the key file in use.
     pub fn keys_status(&mut self) {
+        if self.job.is_none() {
+            self.subject = None;
+        }
         let keys = self.keys.clone();
         self.start("key status", move |_| {
             citrustool::ops::keys_status(keys.as_deref())
