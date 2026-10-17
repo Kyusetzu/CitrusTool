@@ -118,7 +118,7 @@ fn header_ids<S: ReadAt + ?Sized>(source: &S, kind: FileKind) -> (Option<u64>, O
 }
 
 /// A `v1.2.3` tag as a title version.
-fn version_from_tag(tag: &str) -> Option<u16> {
+pub fn version_from_tag(tag: &str) -> Option<u16> {
     let mut numbers = tag
         .strip_prefix('v')?
         .split('.')

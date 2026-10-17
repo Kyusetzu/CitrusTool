@@ -40,7 +40,7 @@ impl Target {
     pub fn next_step(self) -> &'static str {
         match self {
             Target::Emulator => {
-                "Install it in AzaharPlus: File → Install CIA…, then start it from the game list."
+                "Install it in AzaharPlus: File > Install CIA…, then start it from the game list."
             }
             Target::Console => {
                 "Copy it to the SD card and install it with FBI. Changed titles need signature \
@@ -158,7 +158,7 @@ pub fn setup_sections(key_file: &Path, keys: Option<usize>, seeddb: bool) -> Vec
             lines: vec![
                 "Needed to unpack encrypted games and apps (most dumps from a console).".into(),
                 "Get them from your own 3DS: put tools/gm9/CitrusToolDump.lua into \
-                 0:/gm9/luascripts/ on the SD card, run it in GodMode9 (HOME → Lua scripts…), \
+                 0:/gm9/luascripts/ on the SD card, run it in GodMode9 (HOME menu > Lua scripts…), \
                  then copy 0:/gm9/out/citrustool-… to this computer."
                     .into(),
                 format!(

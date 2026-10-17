@@ -76,6 +76,33 @@ pub const BUILD_MODES: [BuildMode; 3] =
 /// The action a request starts: its title and the work.
 pub type Action = (String, Box<dyn FnOnce(&Cancel) -> Result<Outcome> + Send>);
 
+/// The folder name a title unpacks into: its clean name, its kind when it is no game, and its
+/// version, with characters file systems reject replaced by `-`.
+pub fn project_folder_name(line: &crate::front::title::TitleLine) -> String {
+    use crate::front::title::{TitleKind, version_text};
+    let mut name = line.name.clone();
+    if let Some(kind @ (TitleKind::Update | TitleKind::Dlc | TitleKind::Demo)) = line.kind {
+        name = format!("{name} {}", kind.label());
+    }
+    if let Some(version) = line.version {
+        name = format!("{name} {}", version_text(version));
+    }
+    let name: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            c if c.is_control() => '-',
+            c => c,
+        })
+        .collect();
+    let name = name.trim_end_matches(['.', ' ']).trim_start();
+    if name.is_empty() {
+        "project".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
 /// Extracting a title into a project folder.
 #[derive(Debug, Clone)]
 pub struct ExtractRequest {
@@ -86,12 +113,34 @@ pub struct ExtractRequest {
 }
 
 impl ExtractRequest {
-    /// Extracting `source` into `<stem>` beside it.
+    /// Extracting `source` into a folder beside it named after the title: its clean name, its
+    /// kind when it is no game, and its version ("Tomodachi Life Update v3.4.0").
     pub fn new(source: &Path) -> ExtractRequest {
-        let stem = source.file_stem().unwrap_or_default();
+        let line = match crate::ops::kind_of(source) {
+            Ok(crate::ops::Target::File(kind)) => crate::front::listing::title_line(source, kind),
+            _ => {
+                let name = source.file_name().unwrap_or_default().to_string_lossy();
+                let parts = crate::front::title::parse_file_name(&name);
+                let version = parts
+                    .version_tag
+                    .as_deref()
+                    .and_then(crate::front::listing::version_from_tag);
+                crate::front::title::TitleLine {
+                    name: parts.name,
+                    kind: None,
+                    title_id: None,
+                    version,
+                    region: parts.region,
+                    project: false,
+                }
+            }
+        };
         ExtractRequest {
             source: source.to_path_buf(),
-            output: source.with_file_name(stem).display().to_string(),
+            output: source
+                .with_file_name(project_folder_name(&line))
+                .display()
+                .to_string(),
             replace: false,
         }
     }
@@ -275,6 +324,22 @@ mod tests {
         let request = ExtractRequest::new(Path::new("/x/game.cia"));
         assert_eq!(request.output, "/x/game");
         assert!(!request.replace);
+    }
+
+    #[test]
+    fn unpacking_names_the_folder_after_the_title() {
+        let request = ExtractRequest::new(Path::new(
+            "/x/000400000008C400 Tomodachi Life (CTR-P-EC6P) (v2.3.0) (E).legit.cia",
+        ));
+        assert_eq!(request.output, "/x/Tomodachi Life v2.3.0");
+        let f = fixture();
+        let request = ExtractRequest::new(&f.dir.path().join("game.cia"));
+        assert_eq!(
+            request.output,
+            f.dir.path().join("game v2.3.0").display().to_string()
+        );
+        let request = ExtractRequest::new(Path::new("/x/A: B? (v1.0.0).cia"));
+        assert_eq!(request.output, "/x/A- B- v1.0.0");
     }
 
     #[test]

@@ -45,6 +45,9 @@ fn main() -> ExitCode {
         ..Default::default()
     };
     let mut state = GuiState::new(dir, cli.keys);
+    // the app reads the default key file when none is given (tests never do)
+    state.default_keys = true;
+    state.reread_keys();
     state.theme_file = citrus_core::keys::default_config_dir().map(|d| d.join(THEME_FILE));
     if let Some(file) = &state.theme_file {
         state.theme = citrustool_gui::theme::load_preference(file);

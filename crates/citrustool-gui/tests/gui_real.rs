@@ -18,7 +18,9 @@ use std::time::Instant;
 
 use citrus_core::keys::{ConsoleDump, KeyFileFormat, derive_keys, write_key_file};
 use citrus_core::output::{WriteOptions, write_file_atomic};
-use citrustool_gui::state::{GuiState, ResultLine};
+use citrustool::front::guide::Target;
+use citrustool::front::listing::EntryKind;
+use citrustool_gui::state::{Form, GuiState, ResultLine};
 
 fn env_path(name: &str) -> PathBuf {
     match std::env::var_os(name) {
@@ -80,15 +82,21 @@ fn gui_handles_a_real_title() {
     report_ok(&state, "info");
     state.verify();
     report_ok(&state, "verify");
-    state.extract_dialog();
-    state.run_dialog();
+    state.unpack();
     report_ok(&state, "extract");
-    assert_eq!(state.listing.selected().unwrap().name, "update/");
-    state.build_dialog();
-    state.run_dialog();
+    let project = state.listing.selected().unwrap().clone();
+    assert_eq!(project.kind, EntryKind::Project, "{}", project.name);
+    // an unchanged project built for the console is the source again
+    state.sync_form();
+    match state.form.as_mut() {
+        Some(Form::Build(request)) => Target::Console.apply(request),
+        _ => panic!("no build form for {}", project.name),
+    }
+    state.build();
     report_ok(&state, "build");
+    let built = state.built.clone().expect("a finished build");
     assert!(
-        fs::read(dir.join("update-build.cia")).unwrap() == fs::read(&cia).unwrap(),
+        fs::read(&built.output).unwrap() == fs::read(&cia).unwrap(),
         "the build differs from the source"
     );
     println!(

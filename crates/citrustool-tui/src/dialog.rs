@@ -378,21 +378,21 @@ mod tests {
         let text = screen(&app, 100, 30);
         assert!(text.contains("extract"), "{text}");
         assert!(
-            text.contains(&f.dir.path().join("game").display().to_string()),
+            text.contains(&f.dir.path().join("game v2.3.0").display().to_string()),
             "{text}"
         );
         app.handle(key(KeyCode::Enter));
-        assert!(f.dir.path().join("game/citrus.toml").exists());
+        assert!(f.dir.path().join("game v2.3.0/citrus.toml").exists());
         assert!(screen(&app, 100, 30).contains("extracted"));
         app.handle(key(KeyCode::Esc));
         assert!(matches!(app.screen, Screen::Browser));
-        assert_eq!(app.browser.selected().unwrap().name, "game/");
+        assert_eq!(app.browser.selected().unwrap().name, "game v2.3.0/");
     }
 
     #[test]
     fn extract_into_existing_folder_needs_replace() {
         let f = fixture();
-        let target = f.dir.path().join("game");
+        let target = f.dir.path().join("game v2.3.0");
         std::fs::create_dir(&target).unwrap();
         let mut app = app_at(f.dir.path(), &f.keys, "game.cia");
         app.handle(key(KeyCode::Char('x')));
@@ -466,7 +466,7 @@ mod tests {
         let mut app = app_at(f.dir.path(), &f.keys, "game.cia");
         app.handle(key(KeyCode::Char('x')));
         app.handle(key(KeyCode::Enter));
-        let dialog = Dialog::build(&f.dir.path().join("game")).unwrap();
+        let dialog = Dialog::build(&f.dir.path().join("game v2.3.0")).unwrap();
         assert_ne!(
             PathBuf::from(dialog.output()),
             f.dir.path().join("game.cia"),
@@ -536,7 +536,7 @@ mod tests {
             Screen::Dialog(dialog) => assert_eq!(dialog.output(), format!("{before}-ab")),
             _ => panic!("a paste with a newline ran the action"),
         }
-        assert!(!f.dir.path().join("game").exists());
+        assert!(!f.dir.path().join("game v2.3.0").exists());
     }
 
     #[test]

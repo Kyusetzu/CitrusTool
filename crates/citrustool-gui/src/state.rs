@@ -1,14 +1,16 @@
 //! The GUI's model: the folder listing, the report on show, the running action and the open
-//! dialog. Drawing is in [`crate::ui`]; everything here works without a window.
+//! workbench form. Drawing is in [`crate::ui`]; everything here works without a window.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::Result;
 use citrus_core::output::Cancel;
+use citrustool::front::guide::{self, Target};
 use citrustool::front::jobs::Job;
 use citrustool::front::listing::{DETECT_PER_TICK, DETECT_TIME_PER_TICK, EntryKind, Listing};
 use citrustool::front::requests::{BuildRequest, ExtractRequest};
+use citrustool::front::setup;
 use citrustool::front::summary::Summary;
 use citrustool::front::tone::{Tone, exceptions, verify_tones};
 use citrustool::ops::Outcome;
@@ -138,18 +140,48 @@ pub enum Status {
     Error(String),
 }
 
-/// An open dialog.
+/// The workbench form of the selection: unpacking a title or building a project.
 #[derive(Debug, Clone)]
-pub enum GuiDialog {
-    Extract(ExtractRequest),
+pub enum Form {
+    Unpack(ExtractRequest),
     Build(BuildRequest),
+}
+
+impl Form {
+    /// The title file or project folder the form is for.
+    pub fn subject(&self) -> &Path {
+        match self {
+            Form::Unpack(request) => &request.source,
+            Form::Build(request) => &request.project,
+        }
+    }
+}
+
+/// A finished build: where its file went and what it was built for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Built {
+    pub project: PathBuf,
+    pub output: PathBuf,
+    pub target: Option<Target>,
 }
 
 pub struct GuiState {
     pub listing: Listing,
     pub keys: Option<PathBuf>,
     pub report: Option<Report>,
-    pub dialog: Option<GuiDialog>,
+    /// The workbench form of the selected title or project.
+    pub form: Option<Form>,
+    /// The setup sheet is open.
+    pub setup_open: bool,
+    /// Setup may replace an existing key file.
+    pub replace_keys: bool,
+    /// Use the default key file when no `keys` is given (the app; tests leave it off so they
+    /// never read the real config).
+    pub default_keys: bool,
+    /// How many keys the key file in use holds; `None` when it is missing or unreadable.
+    pub keys_count: Option<usize>,
+    /// The last successful build.
+    pub built: Option<Built>,
     pub status: Option<Status>,
     /// Run actions on the UI thread (tests and headless use).
     pub run_now: bool,
@@ -168,6 +200,10 @@ pub struct GuiState {
     subject: Option<PathBuf>,
     /// After the running action succeeds, select this new entry.
     select_after: Option<PathBuf>,
+    /// The running action is a build; on success it becomes [`GuiState::built`].
+    building: Option<Built>,
+    /// The running action changes the key file: count the keys again when it ends.
+    rereads_keys: bool,
     /// The window was asked to close while an action ran; when.
     closing: Option<Instant>,
 }
@@ -190,7 +226,12 @@ impl GuiState {
             listing: Listing::new(dir),
             keys,
             report: None,
-            dialog: None,
+            form: None,
+            setup_open: false,
+            replace_keys: false,
+            default_keys: false,
+            keys_count: None,
+            built: None,
             status: None,
             run_now: false,
             scroll_to: None,
@@ -201,8 +242,48 @@ impl GuiState {
             job: None,
             subject: None,
             select_after: None,
+            building: None,
+            rereads_keys: false,
             closing: None,
         }
+    }
+
+    /// The key file in use: the one given, or the default one when the app allows it.
+    pub fn key_file(&self) -> Option<PathBuf> {
+        self.keys.clone().or_else(|| {
+            self.default_keys
+                .then(citrus_core::keys::default_key_file)
+                .flatten()
+        })
+    }
+
+    /// Counts the keys of the key file in use again.
+    pub fn reread_keys(&mut self) {
+        self.keys_count = self.key_file().as_deref().and_then(setup::keys_ready);
+    }
+
+    /// Makes the workbench form follow the selection: a title gets an unpack form, a project a
+    /// build form (for the emulator), anything else none. A form for the selection is kept.
+    pub fn sync_form(&mut self) {
+        let Some(entry) = self.listing.selected() else {
+            self.form = None;
+            return;
+        };
+        if self
+            .form
+            .as_ref()
+            .is_some_and(|f| f.subject() == entry.path)
+        {
+            return;
+        }
+        self.form = match entry.kind {
+            EntryKind::Title(_) => Some(Form::Unpack(ExtractRequest::new(&entry.path))),
+            EntryKind::Project => BuildRequest::new(&entry.path).ok().map(|mut request| {
+                Target::Emulator.apply(&mut request);
+                Form::Build(request)
+            }),
+            _ => None,
+        };
     }
 
     /// Switches to `theme` and remembers it; a theme that cannot be remembered still applies.
@@ -239,6 +320,13 @@ impl GuiState {
             return;
         };
         let (job, _) = self.job.take().expect("checked above");
+        if std::mem::take(&mut self.rereads_keys) {
+            self.reread_keys();
+        }
+        let building = self.building.take();
+        if result.is_ok() {
+            self.built = building;
+        }
         match result {
             Err(err) if job.is_cancelled() && citrustool::is_cancelled(&err) => {
                 self.select_after = None;
@@ -322,7 +410,7 @@ impl GuiState {
         let Some(entry) = self.listing.selected().cloned() else {
             return;
         };
-        let keys = self.keys.clone();
+        let keys = self.key_file();
         if self.job.is_none() {
             self.subject = Some(entry.path.clone());
         }
@@ -344,7 +432,7 @@ impl GuiState {
             return;
         };
         if let EntryKind::Title(_) = entry.kind {
-            let keys = self.keys.clone();
+            let keys = self.key_file();
             if self.job.is_none() {
                 self.subject = Some(entry.path.clone());
             }
@@ -354,48 +442,77 @@ impl GuiState {
         }
     }
 
-    /// Opens the extract dialog for the selected title.
-    pub fn extract_dialog(&mut self) {
+    /// Unpacks the selected title as its workbench form says.
+    pub fn unpack(&mut self) {
         self.listing.resolve_selected();
-        if let Some(entry) = self.listing.selected()
-            && let EntryKind::Title(_) = entry.kind
-        {
-            self.dialog = Some(GuiDialog::Extract(ExtractRequest::new(&entry.path)));
+        self.sync_form();
+        if matches!(self.form, Some(Form::Unpack(_))) {
+            self.run_form();
         }
     }
 
-    /// Opens the build dialog for the selected project.
-    pub fn build_dialog(&mut self) {
-        if let Some(entry) = self.listing.selected()
-            && let EntryKind::Project = entry.kind
-        {
-            match BuildRequest::new(&entry.path) {
-                Ok(request) => self.dialog = Some(GuiDialog::Build(request)),
-                Err(err) => self.status = Some(Status::Error(format!("{err:#}"))),
-            }
+    /// Builds the selected project as its workbench form says.
+    pub fn build(&mut self) {
+        self.sync_form();
+        if matches!(self.form, Some(Form::Build(_))) {
+            self.run_form();
         }
     }
 
-    /// Runs the open dialog's action; a relative output is taken in the browsed folder, and the
-    /// new entry is selected when it succeeds.
-    pub fn run_dialog(&mut self) {
-        let Some(dialog) = self.dialog.take() else {
+    /// Runs the workbench form; a relative output is taken in the browsed folder, and the new
+    /// entry is selected when it succeeds.
+    pub fn run_form(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(form) = self.form.clone() else {
             return;
         };
         let dir = self.listing.dir.clone();
-        let (output, (what, action)) = match &dialog {
-            GuiDialog::Extract(request) => (
-                request.output_in(&dir),
-                request.action(self.keys.clone(), &dir),
-            ),
-            GuiDialog::Build(request) => (
-                request.output_in(&dir),
-                request.action(self.keys.clone(), &dir),
-            ),
+        let keys = self.key_file();
+        let (output, (what, action)) = match &form {
+            Form::Unpack(request) => (request.output_in(&dir), request.action(keys, &dir)),
+            Form::Build(request) => {
+                let output = request.output_in(&dir);
+                self.building = Some(Built {
+                    project: request.project.clone(),
+                    output: output.clone(),
+                    target: guide::target_of(request),
+                });
+                (output, request.action(keys, &dir))
+            }
         };
         self.select_after = Some(output);
         self.subject = None;
         self.start(what, action);
+    }
+
+    /// Derives the keys from the console dump folder `dump` into the key file in use.
+    pub fn setup_from_dump(&mut self, dump: PathBuf) {
+        let Some(target) = self.key_file() else {
+            self.status = Some(Status::Error("no key file to write to".into()));
+            return;
+        };
+        let force = self.replace_keys;
+        self.rereads_keys = self.job.is_none();
+        self.subject = None;
+        self.start("keys from the console dump", move |_| {
+            setup::derive_from_dump(&dump, &target, force)
+        });
+    }
+
+    /// Imports the Azahar or Citra key file `file` into the key file in use.
+    pub fn setup_import(&mut self, file: PathBuf) {
+        let Some(target) = self.key_file() else {
+            self.status = Some(Status::Error("no key file to write to".into()));
+            return;
+        };
+        let force = self.replace_keys;
+        self.rereads_keys = self.job.is_none();
+        self.subject = None;
+        self.start("key import", move |_| {
+            setup::import_key_file(&file, &target, force)
+        });
     }
 
     /// The key status of the key file in use.
@@ -403,7 +520,7 @@ impl GuiState {
         if self.job.is_none() {
             self.subject = None;
         }
-        let keys = self.keys.clone();
+        let keys = self.key_file();
         self.start("key status", move |_| {
             citrustool::ops::keys_status(keys.as_deref())
         });
@@ -461,11 +578,11 @@ impl GuiState {
     }
 
     /// A path dropped on the window: a folder is opened, a file is selected in its folder. While
-    /// a dialog is open, drops are ignored: its relative output depends on the folder.
+    /// Setup is open, drops are ignored.
     pub fn drop_path(&mut self, path: &Path) {
-        if self.dialog.is_some() {
+        if self.setup_open {
             self.status = Some(Status::Info(
-                "close the dialog before dropping files".to_string(),
+                "close Setup before dropping files".to_string(),
             ));
             return;
         }

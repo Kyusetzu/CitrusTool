@@ -1,0 +1,224 @@
+//! The report of Info, Verify and the other actions: the summary card, the verdict, and the
+//! report text with its tones and headings.
+
+use eframe::egui::{self, Color32, CornerRadius, FontFamily, Frame, Margin, RichText, Ui};
+
+use super::{outlined, palette};
+use crate::state::{GuiState, ResultLine, ScrollTo};
+use crate::theme::{MEDIUM, Palette};
+use citrustool::front::summary::{Ready, Summary};
+use citrustool::front::tone::{Tone, exception_suffix};
+
+/// The height of one report line, the same in drawing and in `show_rows` (as for the folder
+/// list), so long reports scroll exactly: one and a half monospace sizes.
+pub fn report_row_height(style: &egui::Style) -> f32 {
+    let size = style
+        .text_styles
+        .get(&egui::TextStyle::Monospace)
+        .map_or(13.0, |font| font.size);
+    (size * 1.5).round()
+}
+
+/// The colour of a report row of `tone`.
+fn tone_colour(p: &Palette, tone: Tone) -> Color32 {
+    match tone {
+        Tone::Plain => p.on_surface,
+        Tone::Warn => p.warn,
+        Tone::Error | Tone::Failed => p.error,
+        Tone::Ok => p.ok,
+    }
+}
+
+pub(super) fn report(ui: &mut Ui, state: &mut GuiState) {
+    let p = palette(ui);
+    let jump = state.scroll_to.take();
+    let Some(report) = &state.report else {
+        return;
+    };
+    // a report about one entry shows only while that entry is selected
+    let selected = state.listing.selected().map(|e| e.path.as_path());
+    if report.subject.is_some() && report.subject.as_deref() != selected {
+        return;
+    }
+    let mut clicked = None;
+    egui::Sides::new().shrink_left().truncate().show(
+        ui,
+        |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(report.heading()).family(FontFamily::Name(MEDIUM.into())),
+                )
+                .truncate(),
+            );
+        },
+        |ui| {
+            if ui.add(outlined(&p, "Bottom")).clicked() {
+                clicked = Some(ScrollTo::Bottom);
+            }
+            if ui.add(outlined(&p, "Top")).clicked() {
+                clicked = Some(ScrollTo::Top);
+            }
+            if ui.add(outlined(&p, "Copy")).clicked() {
+                ui.ctx().copy_text(report.text());
+            }
+        },
+    );
+    ui.add_space(4.0);
+    for note in &report.notes {
+        ui.label(RichText::new(note).color(p.warn));
+    }
+    if let Some(summary) = &report.summary {
+        summary_card(ui, &p, summary);
+        ui.add_space(8.0);
+    }
+    // the verdict and its count of exceptions read as one line, as in the TUI; the count jumps
+    // to the first exception
+    let suffix = exception_suffix(report.exceptions());
+    let verdict = match &report.result {
+        ResultLine::None => None,
+        ResultLine::Verified => Some(("verified".to_string(), p.ok)),
+        ResultLine::Problems(problem) => Some((format!("problems found: {problem}"), p.error)),
+        ResultLine::Failed(error) => Some((error.clone(), p.error)),
+    };
+    if let Some((verdict, colour)) = verdict {
+        let size = egui::TextStyle::Body.resolve(ui.style()).size;
+        let format = |family: FontFamily, color| egui::TextFormat {
+            font_id: egui::FontId::new(size, family),
+            color,
+            ..Default::default()
+        };
+        let mut job = egui::text::LayoutJob::default();
+        let family = if report.result == ResultLine::Verified
+            || matches!(report.result, ResultLine::Problems(_))
+        {
+            FontFamily::Name(MEDIUM.into())
+        } else {
+            FontFamily::Proportional
+        };
+        job.append(&verdict, 0.0, format(family, colour));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(job);
+            if !suffix.is_empty() {
+                let link = egui::Button::new(RichText::new(&suffix).color(p.warn).underline())
+                    .frame(false);
+                if ui
+                    .add(link)
+                    .on_hover_text("Show the first exception")
+                    .clicked()
+                {
+                    clicked = report.first_exception().map(ScrollTo::Line);
+                }
+            }
+        });
+    }
+    ui.add_space(8.0);
+    // only the visible rows are laid out, so a report of any length draws quickly
+    let row = report_row_height(ui.style());
+    Frame::new()
+        .fill(p.container_low)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            // rows sit flush, like lines of text; show_rows reads this spacing too
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut area = egui::ScrollArea::both().auto_shrink(false);
+            match jump {
+                Some(ScrollTo::Top) => area = area.vertical_scroll_offset(0.0),
+                Some(ScrollTo::Bottom) => {
+                    area = area.vertical_scroll_offset(row * report.lines.len() as f32);
+                }
+                Some(ScrollTo::Line(line)) => {
+                    area = area.vertical_scroll_offset(row * line as f32);
+                }
+                None => {}
+            }
+            area.show_rows(ui, row, report.lines.len(), |ui, rows| {
+                // rows are lower than controls, so horizontal rows must not grow to a control
+                ui.spacing_mut().interact_size.y = row;
+                for i in rows {
+                    let tone = report.tones.get(i).copied().unwrap_or(Tone::Plain);
+                    let text = if report.is_heading(i) {
+                        // section headings in the UI face, at the same row height
+                        RichText::new(&report.lines[i])
+                            .family(FontFamily::Name(MEDIUM.into()))
+                            .color(p.on_surface)
+                    } else {
+                        RichText::new(&report.lines[i])
+                            .monospace()
+                            .color(tone_colour(&p, tone))
+                    };
+                    ui.horizontal(|ui| {
+                        ui.set_height(row);
+                        ui.label(text);
+                    });
+                }
+            });
+        });
+    // a jump clicked now is applied on the next frame
+    if clicked.is_some() {
+        state.scroll_to = clicked;
+        ui.ctx().request_repaint();
+    }
+}
+
+/// The three answers above a title's report: what it is, the emulator, the console.
+fn summary_card(ui: &mut Ui, p: &Palette, summary: &Summary) {
+    let tone = |ready: Ready| match ready {
+        Ready::Yes => p.ok,
+        Ready::No => p.warn,
+        Ready::Unknown => p.on_surface_variant,
+    };
+    answer_card(
+        ui,
+        p,
+        [
+            (
+                "What",
+                summary.title.name.clone(),
+                p.on_surface,
+                summary.title.detail(),
+            ),
+            (
+                "Emulator",
+                summary.emulator.headline.clone(),
+                tone(summary.emulator.ready),
+                summary.emulator.reason.clone(),
+            ),
+            (
+                "Console",
+                summary.console.headline.clone(),
+                tone(summary.console.ready),
+                summary.console.reason.clone(),
+            ),
+        ],
+    );
+}
+
+/// A card of three answers: label, headline in its tone, and the reason below it.
+pub(super) fn answer_card(ui: &mut Ui, p: &Palette, rows: [(&str, String, Color32, String); 3]) {
+    let medium = FontFamily::Name(MEDIUM.into());
+    Frame::new()
+        .fill(p.container)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Grid::new("summary")
+                .num_columns(2)
+                .spacing([24.0, 10.0])
+                .show(ui, |ui| {
+                    for (label, headline, colour, reason) in rows {
+                        ui.label(RichText::new(label).color(p.on_surface_variant));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(headline).color(colour).family(medium.clone()));
+                            if !reason.is_empty() {
+                                ui.label(RichText::new(reason).color(p.on_surface_variant));
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+        });
+}

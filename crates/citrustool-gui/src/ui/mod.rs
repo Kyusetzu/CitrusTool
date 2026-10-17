@@ -1,0 +1,1136 @@
+//! Drawing the GUI state in monochrome Material 3 (see [`crate::theme`]), around the two jobs:
+//! unpacking a title and building a project back. The folder list sits on the left, the workbench
+//! for the selection in the middle ([`workbench`]), Setup for keys in a sheet ([`setup`]), and the
+//! running action at the bottom.
+
+mod list;
+mod report;
+mod setup;
+mod workbench;
+
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui,
+};
+
+use crate::state::{GuiState, Status};
+use crate::theme::{self, Palette};
+
+pub use list::{folder_row_height, row_texts};
+pub use report::report_row_height;
+
+/// The widest share of the window the folder list may take.
+pub const FOLDER_SHARE: f32 = 0.34;
+
+/// The room the Browse… button and its gap take beside the output field.
+const BROWSE_WIDTH: f32 = 102.0;
+
+/// A fully rounded corner, for buttons and list rows.
+const PILL: CornerRadius = CornerRadius::same(255);
+
+/// The palette of the theme `ui` is drawn in.
+fn palette(ui: &Ui) -> Palette {
+    theme::palette(if ui.visuals().dark_mode {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    })
+}
+
+/// The one primary action of a view: filled with the strongest neutral.
+fn filled(p: &Palette, text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_string()).color(p.on_primary))
+        .fill(p.primary)
+        .stroke(Stroke::NONE)
+        .corner_radius(PILL)
+}
+
+/// The Material state layer over a filled control: its content colour at 8 % while hovered and
+/// 12 % while pressed, so a fill that never changes still answers the pointer.
+pub fn state_layer(content: Color32, hovered: bool, pressed: bool) -> Option<Color32> {
+    let opacity = match (hovered, pressed) {
+        (_, true) => 0.12,
+        (true, false) => 0.08,
+        (false, false) => return None,
+    };
+    Some(content.gamma_multiply(opacity))
+}
+
+/// Paints the state layer of a filled control drawn as `response`.
+fn paint_state_layer(
+    ui: &Ui,
+    response: &egui::Response,
+    content: Color32,
+    corner: impl Into<CornerRadius>,
+) {
+    let pressed = response.is_pointer_button_down_on();
+    if let Some(layer) = state_layer(content, response.hovered(), pressed) {
+        ui.painter().rect_filled(response.rect, corner, layer);
+    }
+}
+
+/// An ordinary action: a tonal pill.
+fn tonal(text: &str) -> egui::Button<'static> {
+    egui::Button::new(text.to_string())
+        .stroke(Stroke::NONE)
+        .corner_radius(PILL)
+}
+
+/// A secondary action next to content: an outlined pill.
+fn outlined(p: &Palette, text: &str) -> egui::Button<'static> {
+    egui::Button::new(text.to_string())
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.0, p.outline))
+        .corner_radius(PILL)
+}
+
+/// The last part of `path`, for headings (the whole path is shown below them).
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// A segmented button of `choices`: joined outlined segments with pill ends. The selected one
+/// shows by tone, outline and weight, never by the ink fill (that stays the primary action's).
+/// The choice clicked this frame, if it is a new one.
+fn segmented<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    p: &Palette,
+    choices: &[(T, &str)],
+    current: Option<T>,
+) -> Option<T> {
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let last = choices.len().saturating_sub(1);
+        for (i, (value, label)) in choices.iter().enumerate() {
+            let end = |cond: bool| if cond { 255 } else { 0 };
+            let corner = CornerRadius {
+                nw: end(i == 0),
+                sw: end(i == 0),
+                ne: end(i == last),
+                se: end(i == last),
+            };
+            let selected = current == Some(*value);
+            let mut text = RichText::new(*label).color(p.on_surface);
+            if selected {
+                text = text.family(egui::FontFamily::Name(theme::MEDIUM.into()));
+            }
+            let button = egui::Button::selectable(selected, text)
+                .fill(if selected {
+                    p.container_highest
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if selected { p.on_surface } else { p.outline },
+                ))
+                .corner_radius(corner);
+            if ui.add(button).clicked() && !selected {
+                chosen = Some(*value);
+            }
+        }
+    });
+    chosen
+}
+
+/// Draws `state` into `ui` and applies what the user clicked, typed or dropped.
+pub fn draw(ui: &mut Ui, state: &mut GuiState) {
+    input(ui, state);
+    state.sync_form();
+    let p = palette(ui);
+    let bar = |fill| {
+        Frame::new()
+            .fill(fill)
+            .inner_margin(Margin::symmetric(16, 10))
+    };
+    egui::Panel::top("top")
+        .frame(bar(p.surface))
+        .show(ui, |ui| top_bar(ui, state));
+    egui::Panel::bottom("bottom")
+        .frame(bar(p.container_low))
+        .show(ui, |ui| bottom_bar(ui, state));
+    let widest = (ui.available_width() * FOLDER_SHARE).max(200.0);
+    egui::Panel::left("folder")
+        .resizable(true)
+        .default_size(widest)
+        .size_range(200.0..=widest)
+        .frame(
+            Frame::new()
+                .fill(p.container_low)
+                .inner_margin(Margin::same(8)),
+        )
+        .show(ui, |ui| list::folder_list(ui, state));
+    egui::CentralPanel::default()
+        .frame(
+            Frame::new()
+                .fill(p.surface)
+                .inner_margin(Margin::symmetric(24, 16)),
+        )
+        .show(ui, |ui| workbench::workbench(ui, state));
+    setup::setup(ui, state);
+}
+
+/// Dropped files, the folder list's keys and the action letters (as in the TUI: X unpack,
+/// B build, I info, V verify, S setup, K key details). Keys only act while Setup is closed and no
+/// text field has the focus.
+fn input(ui: &mut Ui, state: &mut GuiState) {
+    let dropped: Vec<std::path::PathBuf> = ui.ctx().input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .map(|f| f.path().to_path_buf())
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect()
+    });
+    if let Some(path) = dropped.first() {
+        state.drop_path(path);
+    }
+    if state.setup_open || ui.ctx().text_edit_focused() {
+        return;
+    }
+    let pressed = |key| ui.ctx().input(|i| i.key_pressed(key));
+    let navigation = [
+        egui::Key::ArrowDown,
+        egui::Key::ArrowUp,
+        egui::Key::PageDown,
+        egui::Key::PageUp,
+        egui::Key::Home,
+        egui::Key::End,
+    ];
+    if navigation.into_iter().any(pressed) {
+        state.reveal_selection = true;
+    }
+    if pressed(egui::Key::ArrowDown) {
+        state.listing.move_by(1);
+    }
+    if pressed(egui::Key::ArrowUp) {
+        state.listing.move_by(-1);
+    }
+    if pressed(egui::Key::PageDown) {
+        state.listing.move_by(20);
+    }
+    if pressed(egui::Key::PageUp) {
+        state.listing.move_by(-20);
+    }
+    if pressed(egui::Key::Home) {
+        state.listing.home();
+    }
+    if pressed(egui::Key::End) {
+        state.listing.end();
+    }
+    if pressed(egui::Key::Enter) {
+        let at = state.listing.selected;
+        state.activate(at);
+    }
+    let (info, verify, extract, build) = state.enabled();
+    if extract && pressed(egui::Key::X) {
+        state.unpack();
+    }
+    if build && pressed(egui::Key::B) {
+        state.build();
+    }
+    if info && pressed(egui::Key::I) {
+        state.info();
+    }
+    if verify && pressed(egui::Key::V) {
+        state.verify();
+    }
+    if pressed(egui::Key::S) {
+        state.setup_open = true;
+    }
+    if state.running().is_none() && pressed(egui::Key::K) {
+        state.keys_status();
+    }
+}
+
+/// The folder to work in, and Setup with the state of the keys.
+fn top_bar(ui: &mut Ui, state: &mut GuiState) {
+    let p = palette(ui);
+    ui.horizontal(|ui| {
+        if ui
+            .add(tonal("Up"))
+            .on_hover_text("The parent folder")
+            .clicked()
+        {
+            state.up();
+        }
+        if ui.add(tonal("Open folder…")).clicked()
+            && let Some(dir) = rfd::FileDialog::new()
+                .set_directory(&state.listing.dir)
+                .pick_folder()
+        {
+            state.open(dir);
+        }
+        // a typed path also works where no native folder dialog is available
+        let label = ui.label("Folder");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (word, colour) = match state.keys_count {
+                Some(_) => ("Keys ready", p.on_surface_variant),
+                None => ("Keys missing", p.warn),
+            };
+            ui.label(RichText::new(word).color(colour));
+            if ui
+                .add(outlined(&p, "Setup"))
+                .on_hover_text("Keys, seeds and how to play what you build (S)")
+                .clicked()
+            {
+                state.setup_open = true;
+            }
+            ui.add_space(8.0);
+            let field = ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.path_input)
+                        .desired_width(ui.available_width()),
+                )
+                .labelled_by(label.id);
+            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                state.open_typed();
+            } else if !field.has_focus() {
+                state.path_input = state.listing.dir.display().to_string();
+            }
+        });
+    });
+}
+
+/// The running action with Cancel, the last status, or the keys that drive the workbench.
+fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
+    let p = palette(ui);
+    ui.horizontal(|ui| {
+        ui.set_min_height(ui.spacing().interact_size.y);
+        if let Some((what, elapsed)) = state.running() {
+            ui.spinner();
+            let closing = if state.is_closing() {
+                " (cancelling to close)"
+            } else {
+                ""
+            };
+            ui.label(format!("{what} … {}s{closing}", elapsed.as_secs()));
+            if ui.add(outlined(&p, "Cancel")).clicked() {
+                state.cancel();
+            }
+        } else if let Some(status) = &state.status {
+            let (text, colour) = match status {
+                Status::Info(text) => (text, p.on_surface_variant),
+                Status::Error(text) => (text, p.error),
+            };
+            ui.add(egui::Label::new(RichText::new(text).color(colour)).truncate());
+        } else {
+            ui.label(
+                RichText::new("X unpack · B build · I info · V verify · S setup · Up/Down select")
+                    .color(p.on_surface_variant),
+            );
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    use citrus_core::output::Cancel;
+
+    use crate::state::{Form, ResultLine};
+    use citrustool::front::guide::Target;
+    use citrustool::front::listing::EntryKind;
+    use citrustool::front::requests::BuildMode;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    pub(crate) use citrustool::front::testing::{Fixture, fixture};
+
+    pub(crate) fn harness(state: GuiState) -> Harness<'static, GuiState> {
+        let theme = state.theme;
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1100.0, 700.0))
+            .with_context_setup(move |ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::install_style(ctx, theme);
+            })
+            .build_ui_state(|ui, state: &mut GuiState| draw(ui, state), state);
+        harness.run();
+        harness
+    }
+
+    pub(crate) fn state_at(f: &Fixture, name: &str) -> GuiState {
+        let mut state = GuiState::new(f.dir.path().into(), Some(f.keys.clone()));
+        state.run_now = true;
+        state.listing.selected = state
+            .listing
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap();
+        state.reread_keys();
+        state
+    }
+
+    #[test]
+    fn window_lists_the_folder() {
+        let f = fixture();
+        let harness = harness(state_at(&f, ".."));
+        // rows are named by their file names; what they show is in folder_rows_show_titles
+        for label in ["game.cia", "project/", "notes.txt", "app.cxi"] {
+            harness.get_by_label(label);
+        }
+    }
+
+    #[test]
+    fn cards_follow_the_selection() {
+        let f = fixture();
+        let harness = harness(state_at(&f, "game.cia"));
+        for label in ["Unpack", "Info", "Verify"] {
+            harness.get_by_label(label);
+        }
+        assert!(harness.query_by_label("Build").is_none());
+        let harness = super::tests::harness(state_at(&f, "project/"));
+        for label in ["Build", "Info", "For the emulator", "For the console"] {
+            harness.get_by_label(label);
+        }
+        assert!(harness.query_by_label("Unpack").is_none());
+        assert!(harness.query_by_label("Verify").is_none());
+        let harness = super::tests::harness(state_at(&f, ".."));
+        for label in ["Unpack a game or app", "Build it again", "What you need"] {
+            harness.get_by_label(label);
+        }
+    }
+
+    #[test]
+    fn key_details_show_a_missing_key_file() {
+        let f = fixture();
+        let mut state = state_at(&f, "..");
+        state.keys = Some(f.dir.path().join("nope/keys.txt"));
+        state.reread_keys();
+        let mut harness = harness(state);
+        harness.get_by_label("Keys missing");
+        harness.key_press(egui::Key::K);
+        harness.run();
+        harness.get_by_label_contains("no key file at");
+    }
+
+    #[test]
+    fn double_click_opens_and_up_returns() {
+        let f = fixture();
+        let mut state = state_at(&f, "project/");
+        let at = state.listing.selected;
+        state.activate(at);
+        assert_eq!(state.listing.dir, f.dir.path().join("project"));
+        let mut harness = harness(state);
+        harness.get_by_label("Up").click();
+        harness.run();
+        assert_eq!(harness.state().listing.dir, f.dir.path());
+        assert_eq!(harness.state().listing.selected().unwrap().name, "project/");
+    }
+
+    #[test]
+    fn keys_move_the_selection() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, ".."));
+        harness.key_press(egui::Key::ArrowDown);
+        harness.run();
+        assert_eq!(harness.state().listing.selected().unwrap().name, "keys/");
+        harness.key_press(egui::Key::End);
+        harness.run();
+        assert_eq!(
+            harness.state().listing.selected().unwrap().name,
+            "notes.txt"
+        );
+    }
+
+    #[test]
+    fn dropped_file_is_selected() {
+        let f = fixture();
+        let mut state = GuiState::new(f.dir.path().join("keys"), None);
+        state.drop_path(&f.dir.path().join("game.cia"));
+        assert_eq!(state.listing.dir, f.dir.path());
+        assert_eq!(state.listing.selected().unwrap().name, "game.cia");
+        state.drop_path(&f.dir.path().join("project"));
+        assert_eq!(state.listing.dir, f.dir.path().join("project"));
+    }
+
+    #[test]
+    fn large_and_odd_folders_stay_responsive() {
+        use citrustool::front::listing::DETECT_AT_ONCE;
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..(DETECT_AT_ONCE + 300) {
+            std::fs::write(dir.path().join(format!("f{i:04}.bin")), b"x").unwrap();
+        }
+        #[cfg(unix)]
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(dir.path().join("pipe"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let started = std::time::Instant::now();
+        let mut state = GuiState::new(dir.path().into(), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        #[cfg(unix)]
+        assert!(
+            state.listing.entries.iter().any(|e| e.name == "pipe"
+                && e.kind == EntryKind::Unreadable("not a regular file".into()))
+        );
+        assert!(state.is_busy());
+        while state.listing.has_pending() {
+            state.tick();
+        }
+        assert!(!state.is_busy());
+    }
+
+    #[test]
+    fn info_report_shows_the_cli_text() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Info").click();
+        harness.run();
+        assert!(
+            harness
+                .query_all_by_label_contains("0004000000ABC000")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("Title ID")
+                .next()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn verify_marks_problems() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Verify").click();
+        harness.run();
+        // the verdict may carry a count of exceptions after it
+        harness.get_by_label_contains("verified");
+        let mut bytes = std::fs::read(f.dir.path().join("game.cia")).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xFF;
+        std::fs::write(f.dir.path().join("game.cia"), bytes).unwrap();
+        harness.get_by_label("Verify").click();
+        harness.run();
+        harness.get_by_label_contains("problems found");
+    }
+
+    fn verify_outcome(text: &str) -> GuiState {
+        let mut state = GuiState::new(".".into(), None);
+        state.run_now = true;
+        let text = text.to_string();
+        state.start("verify x.cia", move |_| {
+            Ok(citrustool::ops::Outcome {
+                text,
+                notes: Vec::new(),
+                failure: None,
+                summary: None,
+            })
+        });
+        state
+    }
+
+    #[test]
+    fn verify_verdict_counts_its_exceptions() {
+        let text = format!(
+            "Signatures\n  {:<32}  valid\n  {:<32}  invalid (needs signature patches to install)\nresult: ok\n",
+            "TMD", "ticket"
+        );
+        let harness = harness(verify_outcome(&text));
+        // the verdict, then its count as a link to the first exception
+        harness.get_by_label("verified");
+        harness.get_by_label(", 1 exception");
+        let clean = format!("Hashes\n  {:<32}  good\nresult: ok\n", "content 0");
+        let harness = super::tests::harness(verify_outcome(&clean));
+        harness.get_by_label("verified");
+        assert!(harness.query_by_label_contains("exception").is_none());
+    }
+
+    #[test]
+    fn letters_run_the_cards() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.key_press(egui::Key::I);
+        harness.run();
+        assert_eq!(
+            harness.state().report.as_ref().unwrap().title,
+            "info game.cia"
+        );
+        harness.key_press(egui::Key::V);
+        harness.run();
+        assert_eq!(
+            harness.state().report.as_ref().unwrap().title,
+            "verify game.cia"
+        );
+        harness.key_press(egui::Key::K);
+        harness.run();
+        assert_eq!(harness.state().report.as_ref().unwrap().title, "key status");
+        harness.key_press(egui::Key::X);
+        harness.run();
+        assert!(f.dir.path().join("game v2.3.0/citrus.toml").exists());
+
+        let mut harness = super::tests::harness(state_at(&f, "project/"));
+        harness.key_press(egui::Key::B);
+        harness.run();
+        assert!(f.dir.path().join("project-build.cia").exists());
+        harness.key_press(egui::Key::S);
+        harness.run();
+        assert!(harness.state().setup_open);
+    }
+
+    #[test]
+    fn enter_in_the_output_runs_the_card() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Output").focus();
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert!(f.dir.path().join("game v2.3.0/citrus.toml").exists());
+    }
+
+    #[test]
+    fn setup_opens_and_escape_closes() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Setup").click();
+        harness.run();
+        assert!(harness.state().setup_open);
+        for label in [
+            "Keys",
+            "Seeds",
+            "Playing",
+            "Use console dump…",
+            "Import key file…",
+        ] {
+            harness.get_by_label(label);
+        }
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        assert!(!harness.state().setup_open);
+    }
+
+    #[test]
+    fn setup_imports_a_key_file() {
+        let f = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_at(&f, "game.cia");
+        state.keys = Some(dir.path().join("cfg/keys.txt"));
+        state.reread_keys();
+        assert_eq!(state.keys_count, None);
+        state.setup_import(f.keys.clone());
+        assert!(state.keys_count.is_some(), "{:?}", state.status);
+        let harness = harness(state);
+        harness.get_by_label("Keys ready");
+    }
+
+    #[test]
+    fn unpack_warns_without_keys() {
+        let f = fixture();
+        let mut state = state_at(&f, "game.cia");
+        state.keys = None;
+        state.reread_keys();
+        let harness = harness(state);
+        harness.get_by_label("Encrypted titles need your console's keys.");
+        harness.get_by_label("Setup…");
+    }
+
+    #[test]
+    fn filled_controls_answer_the_pointer() {
+        let content = Color32::WHITE;
+        assert_eq!(state_layer(content, false, false), None);
+        let hovered = state_layer(content, true, false).unwrap();
+        let pressed = state_layer(content, true, true).unwrap();
+        assert!(
+            hovered.a() > 0 && pressed.a() > hovered.a(),
+            "{hovered:?} {pressed:?}"
+        );
+    }
+
+    #[test]
+    fn folder_drawer_opens_at_its_cap() {
+        let f = fixture();
+        let harness = harness(state_at(&f, ".."));
+        let row = harness.get_by_label("game.cia").rect();
+        assert!(
+            row.max.x > 1100.0 * FOLDER_SHARE - 80.0,
+            "drawer row ends at {}",
+            row.max.x
+        );
+    }
+
+    #[test]
+    fn folder_rows_show_titles() {
+        let f = fixture();
+        let state = state_at(&f, "..");
+        let texts = |name: &str| {
+            row_texts(
+                state
+                    .listing
+                    .entries
+                    .iter()
+                    .find(|e| e.name == name)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            texts("game.cia"),
+            ("game".into(), Some("Game · v2.3.0".into()))
+        );
+        assert_eq!(
+            texts("project/"),
+            ("game".into(), Some("Project · Game · v2.3.0".into()))
+        );
+        assert_eq!(texts("sub/"), ("sub/".into(), None));
+        let harness = harness(state);
+        assert!(harness.query_by_label("CIA").is_none());
+    }
+
+    #[test]
+    fn selected_file_name_is_readable_without_hovering() {
+        let f = fixture();
+        let harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("game.cia · Title ID 0004000000ABC000");
+    }
+
+    #[test]
+    fn info_opens_with_the_three_answers() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Info").click();
+        harness.run();
+        for label in [
+            "What",
+            "Emulator",
+            "Console",
+            "Not for the emulator yet",
+            "Installs only with signature patches",
+            "game · Info",
+        ] {
+            harness.get_by_label(label);
+        }
+    }
+
+    #[test]
+    fn exception_link_jumps_to_the_first_exception() {
+        let mut text = String::from("Hashes\n");
+        for i in 0..1000 {
+            let status = if i == 600 { "BAD" } else { "good" };
+            text += &format!("  {:<32}  {status}\n", format!("line {i}"));
+        }
+        text += "result: ok\n";
+        let mut harness = harness(verify_outcome(&text));
+        assert!(harness.query_by_label_contains("line 600 ").is_none());
+        harness.get_by_label(", 1 exception").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label_contains("line 600 ").is_some());
+    }
+
+    #[test]
+    fn copy_text_is_unchanged() {
+        let f = fixture();
+        let game = f.dir.path().join("game.cia");
+        let mut state = state_at(&f, "game.cia");
+        state.info();
+        let cli = citrustool::ops::info(&game, Some(&f.keys)).unwrap();
+        assert_eq!(state.report.unwrap().text(), cli.text);
+    }
+
+    fn sample_summary() -> citrustool::front::summary::Summary {
+        use citrustool::front::summary::{Readiness, Ready, Summary};
+        use citrustool::front::title::{TitleKind, TitleLine};
+        let answer = |ready, headline: &str| Readiness {
+            ready,
+            headline: headline.into(),
+            reason: "because".into(),
+        };
+        Summary {
+            title: TitleLine {
+                name: "huge".into(),
+                kind: Some(TitleKind::Game),
+                title_id: Some(0x0004_0000_0000_1000),
+                version: Some(0),
+                region: None,
+                project: false,
+            },
+            emulator: answer(Ready::Yes, "Runs in the emulator"),
+            console: answer(Ready::No, "Not installable as is"),
+        }
+    }
+
+    #[test]
+    fn huge_title_report_with_headings_scrolls_to_its_end() {
+        let mut state = GuiState::new(".".into(), None);
+        state.run_now = true;
+        let text: String = (0..70_000)
+            .map(|i| {
+                if i % 100 == 0 {
+                    format!("Section {i}\n")
+                } else {
+                    format!("  line {i}\n")
+                }
+            })
+            .collect();
+        state.start("info huge", move |_| {
+            Ok(citrustool::ops::Outcome {
+                text,
+                summary: Some(sample_summary()),
+                ..Default::default()
+            })
+        });
+        let mut harness = harness(state);
+        harness.get_by_label("What");
+        harness.get_by_label("Bottom").click();
+        harness.run_steps(20);
+        harness.get_by_label("  line 69999");
+    }
+
+    #[test]
+    fn title_shows_the_unpack_card() {
+        let f = fixture();
+        let harness = harness(state_at(&f, "game.cia"));
+        for label in [
+            "game",
+            "Game · v2.3.0",
+            "Unpack into a project folder you can edit.",
+            "Unpack",
+        ] {
+            harness.get_by_label(label);
+        }
+    }
+
+    #[test]
+    fn reports_follow_the_selection() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Info").click();
+        harness.run();
+        harness.get_by_label("game · Info");
+        harness.key_press(egui::Key::ArrowUp);
+        harness.run();
+        assert_eq!(harness.state().listing.selected().unwrap().name, "app.cxi");
+        assert!(harness.query_by_label("game · Info").is_none());
+    }
+
+    #[test]
+    fn build_card_says_what_each_target_gives() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label(Target::Emulator.explain());
+        harness.get_by_label("For the console").click();
+        harness.run();
+        harness.get_by_label(Target::Console.explain());
+        harness.get_by_label("Advanced").click();
+        harness.run();
+        harness.get_by_label(BuildMode::Auto.outcome());
+    }
+
+    #[test]
+    fn theme_switch_is_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gui-theme");
+        let mut state = GuiState::new(".".into(), None);
+        state.theme_file = Some(file.clone());
+        let mut harness = harness(state);
+        harness.key_press(egui::Key::S);
+        harness.run();
+        // Appearance sits at the end of the setup sheet
+        harness.get_by_label("Dark").scroll_to_me();
+        harness.run();
+        harness.get_by_label("Dark").click();
+        harness.run();
+        assert_eq!(harness.state().theme, egui::ThemePreference::Dark);
+        assert_eq!(harness.ctx.theme(), egui::Theme::Dark);
+        assert_eq!(
+            crate::theme::load_preference(&file),
+            egui::ThemePreference::Dark
+        );
+        harness.get_by_label("Light").click();
+        harness.run();
+        assert_eq!(harness.ctx.theme(), egui::Theme::Light);
+    }
+
+    #[test]
+    fn long_names_leave_room_for_the_report() {
+        let f = fixture();
+        let long = format!(
+            "{}.txt",
+            "a very long No-Intro style name (Europe) (En,Fr,De) ".repeat(4)
+        );
+        std::fs::write(f.dir.path().join(&long), b"x").unwrap();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Info").click();
+        harness.run();
+        let row = harness.get_by_label(&long).rect();
+        assert!(
+            row.max.x <= 1100.0 * 0.4 + 1.0,
+            "folder row reaches {}",
+            row.max.x
+        );
+        for button in ["Copy", "Top", "Bottom"] {
+            let rect = harness.get_by_label(button).rect();
+            assert!(rect.max.x <= 1100.0, "{button} at {rect:?} is off-screen");
+        }
+    }
+
+    #[test]
+    fn notes_come_first() {
+        let mut state = GuiState::new(".".into(), None);
+        state.run_now = true;
+        state.start("noting", |_| {
+            citrustool::notes::note("note: from the action");
+            Ok(citrustool::ops::Outcome {
+                text: "done".into(),
+                notes: Vec::new(),
+                failure: None,
+                summary: None,
+            })
+        });
+        let report = state.report.as_ref().unwrap();
+        assert_eq!(report.notes, ["note: from the action"]);
+        assert_eq!(report.lines, ["done"]);
+        let harness = harness(state);
+        harness.get_by_label("note: from the action");
+    }
+
+    #[test]
+    fn worker_panic_is_an_error_report() {
+        let mut state = GuiState::new(".".into(), None);
+        state.start("boom", |_| panic!("kaputt"));
+        for _ in 0..400 {
+            state.tick();
+            if state.running().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        match &state.report.as_ref().unwrap().result {
+            ResultLine::Failed(text) => assert!(text.contains("kaputt"), "{text}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn huge_report_scrolls_to_its_end() {
+        let mut state = GuiState::new(".".into(), None);
+        state.run_now = true;
+        let text: String = (0..70_000).map(|i| format!("line {i}\n")).collect();
+        state.start("huge", move |_| {
+            Ok(citrustool::ops::Outcome {
+                text,
+                notes: Vec::new(),
+                failure: None,
+                summary: None,
+            })
+        });
+        let mut harness = harness(state);
+        assert!(harness.query_by_label("line 69999").is_none());
+        harness.get_by_label("Bottom").click();
+        // the jump scrolls with an animation over a few frames
+        harness.run_steps(20);
+        harness.get_by_label("line 69999");
+        let started = std::time::Instant::now();
+        harness.step();
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    }
+
+    #[test]
+    fn closing_cancels_the_running_action() {
+        let mut state = GuiState::new(".".into(), None);
+        state.start("waiting", |cancel: &Cancel| {
+            while !cancel.is_cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(citrus_core::build::BuildError::Cancelled.into())
+        });
+        assert!(!state.can_close());
+        state.request_close();
+        for _ in 0..400 {
+            state.tick();
+            if state.can_close() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(state.can_close());
+    }
+
+    #[test]
+    fn unpack_card_extracts_the_sample() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        let default = f.dir.path().join("game v2.3.0").display().to_string();
+        assert_eq!(
+            harness.get_by_label("Output").value().as_deref(),
+            Some(default.as_str())
+        );
+        harness.get_by_label("Unpack").click();
+        harness.run();
+        assert!(f.dir.path().join("game v2.3.0/citrus.toml").exists());
+        assert!(
+            harness
+                .query_all_by_label_contains("extracted")
+                .next()
+                .is_some()
+        );
+        assert_eq!(
+            harness.state().listing.selected().unwrap().name,
+            "game v2.3.0/"
+        );
+        assert!(matches!(harness.state().form, Some(Form::Build(_))));
+    }
+
+    #[test]
+    fn console_target_builds_identically() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label("For the console").click();
+        harness.run();
+        harness.get_by_label("Build").click();
+        harness.run();
+        assert!(
+            harness
+                .query_all_by_label_contains("identical to the source")
+                .next()
+                .is_some()
+        );
+        assert!(
+            std::fs::read(f.dir.path().join("project-build.cia")).unwrap()
+                == std::fs::read(f.dir.path().join("game.cia")).unwrap()
+        );
+    }
+
+    #[test]
+    fn emulator_target_builds_unencrypted_and_says_what_next() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label("Build").click();
+        harness.run();
+        let built = std::fs::read(f.dir.path().join("project-build.cia")).unwrap();
+        assert!(built != std::fs::read(f.dir.path().join("game.cia")).unwrap());
+        // the build selects the new file; the project card tells what to do with it
+        let mut state = state_at(&f, "project/");
+        state.built = harness.state().built.clone();
+        let harness = super::tests::harness(state);
+        harness.get_by_label("Built project-build.cia");
+        harness.get_by_label(Target::Emulator.next_step());
+    }
+
+    #[test]
+    fn card_targets_follow_the_cli_rules() {
+        let f = fixture();
+        std::fs::create_dir(f.dir.path().join("game v2.3.0")).unwrap();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Unpack").click();
+        harness.run();
+        assert!(matches!(
+            harness.state().report.as_ref().unwrap().result,
+            ResultLine::Failed(_)
+        ));
+        assert!(!f.dir.path().join("game v2.3.0/citrus.toml").exists());
+        harness.get_by_label("Replace if it exists").click();
+        harness.run();
+        harness.get_by_label("Unpack").click();
+        harness.run();
+        assert!(f.dir.path().join("game v2.3.0/citrus.toml").exists());
+
+        let mut state = state_at(&f, "game v2.3.0/");
+        state.sync_form();
+        match state.form.as_mut().unwrap() {
+            Form::Build(request) => {
+                assert_ne!(
+                    std::path::PathBuf::from(&request.output),
+                    f.dir.path().join("game.cia")
+                );
+                request.output = "mod.cia".into();
+            }
+            Form::Unpack(_) => panic!("no build form"),
+        }
+        state.run_form();
+        assert!(f.dir.path().join("mod.cia").exists());
+        assert_eq!(state.listing.selected().unwrap().name, "mod.cia");
+    }
+
+    #[test]
+    fn folder_rows_have_the_height_show_rows_assumes() {
+        let f = fixture();
+        let harness = harness(state_at(&f, ".."));
+        let first = harness.get_by_label("..").rect();
+        let second = harness.get_by_label("keys/").rect();
+        let style = harness.ctx.global_style();
+        let pitch = folder_row_height(&style) + style.spacing.item_spacing.y;
+        assert!(
+            ((second.min.y - first.min.y) - pitch).abs() < 0.5,
+            "rows are {} apart, show_rows assumes {pitch}",
+            second.min.y - first.min.y
+        );
+    }
+
+    #[test]
+    fn keyboard_selection_scrolls_into_view() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..200 {
+            std::fs::write(dir.path().join(format!("f{i:04}.bin")), b"x").unwrap();
+        }
+        let mut harness = harness(GuiState::new(dir.path().into(), None));
+        assert!(harness.query_by_label("f0199.bin").is_none());
+        harness.key_press(egui::Key::End);
+        harness.run_steps(20);
+        assert!(harness.query_by_label("f0199.bin").is_some());
+        harness.key_press(egui::Key::Home);
+        harness.run_steps(20);
+        assert!(harness.query_by_label("f0000.bin").is_some());
+    }
+
+    #[test]
+    fn drop_is_ignored_while_setup_is_open() {
+        let f = fixture();
+        let mut state = state_at(&f, "game.cia");
+        state.setup_open = true;
+        state.drop_path(&f.dir.path().join("keys"));
+        assert_eq!(state.listing.dir, f.dir.path());
+        assert!(matches!(state.status, Some(Status::Info(_))));
+    }
+
+    #[test]
+    fn a_typed_path_opens_a_folder() {
+        let f = fixture();
+        let mut state = state_at(&f, "..");
+        state.path_input = f.dir.path().join("keys").display().to_string();
+        state.open_typed();
+        assert_eq!(state.listing.dir, f.dir.path().join("keys"));
+        state.path_input = f.dir.path().join("nope").display().to_string();
+        state.open_typed();
+        assert_eq!(state.listing.dir, f.dir.path().join("keys"));
+        assert!(matches!(state.status, Some(Status::Error(_))));
+        let harness = harness(state);
+        harness.get_by_label("Folder");
+    }
+
+    #[test]
+    fn report_lines_have_the_height_show_rows_assumes() {
+        let mut state = GuiState::new(".".into(), None);
+        state.run_now = true;
+        state.start("lines", |_| {
+            Ok(citrustool::ops::Outcome {
+                text: "first line\nsecond line\n".into(),
+                notes: Vec::new(),
+                failure: None,
+                summary: None,
+            })
+        });
+        let harness = harness(state);
+        let first = harness.get_by_label("first line").rect();
+        let second = harness.get_by_label("second line").rect();
+        let style = harness.ctx.global_style();
+        // report rows sit flush, like lines of text
+        let pitch = report_row_height(&style);
+        assert!(
+            ((second.min.y - first.min.y) - pitch).abs() < 0.01,
+            "lines are {} apart, show_rows assumes {pitch}",
+            second.min.y - first.min.y
+        );
+    }
+}
