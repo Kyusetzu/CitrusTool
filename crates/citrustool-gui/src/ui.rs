@@ -20,9 +20,6 @@ pub const FOLDER_SHARE: f32 = 0.34;
 /// The room the Browse… button and its gap take beside the output field.
 const BROWSE_WIDTH: f32 = 102.0;
 
-/// The width of the folder list's kind column.
-const KIND_WIDTH: f32 = 56.0;
-
 /// A fully rounded corner, for buttons and list rows.
 const PILL: CornerRadius = CornerRadius::same(255);
 
@@ -468,28 +465,40 @@ fn theme_switch(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     }
 }
 
-/// The kind column of the folder list.
-pub fn kind_label(kind: &EntryKind) -> String {
-    match kind {
-        EntryKind::Parent | EntryKind::Folder | EntryKind::Other => String::new(),
-        EntryKind::Project => "project".into(),
-        EntryKind::Title(FileKind::Ncsd) => "CCI".into(),
-        EntryKind::Title(FileKind::Ncch) => "NCCH".into(),
-        EntryKind::Title(kind) => kind.to_string(),
-        EntryKind::Unreadable(_) => "error".into(),
-        EntryKind::Pending => "…".into(),
-    }
+/// The height of one folder-list row: a name line and a detail line with padding, the same for
+/// every row so that `show_rows` lays rows out exactly where they are drawn.
+pub fn folder_row_height(style: &egui::Style) -> f32 {
+    let body = egui::TextStyle::Body.resolve(style).size;
+    (body * 1.3 * 2.0 + 10.0).round()
 }
 
-/// The height of one folder-list row: what a row button takes, so `show_rows` lays rows out
-/// exactly where they are drawn.
-pub fn folder_row_height(spacing: &egui::style::Spacing) -> f32 {
-    spacing.interact_size.y
+/// What a row shows: the title's clean name (or the file name), and the muted line under it with
+/// what is known about the title or why it cannot be read.
+pub fn row_texts(entry: &citrustool::front::listing::Entry) -> (String, Option<String>) {
+    let name = entry
+        .title
+        .as_ref()
+        .map_or_else(|| entry.name.clone(), |t| t.name.clone());
+    let detail = match (&entry.kind, &entry.title) {
+        (EntryKind::Unreadable(reason), _) => Some(reason.clone()),
+        (EntryKind::Pending, _) => Some("…".into()),
+        (_, Some(title)) => Some(title.detail()).filter(|d| !d.is_empty()),
+        _ => None,
+    };
+    (name, detail)
+}
+
+/// The tooltip of a row: the file name, and the title ID when known.
+fn row_tooltip(entry: &citrustool::front::listing::Entry) -> String {
+    match entry.title.as_ref().and_then(|t| t.title_id) {
+        Some(id) => format!("{}\nTitle ID {id:016X}", entry.name),
+        None => entry.name.clone(),
+    }
 }
 
 fn folder_list(ui: &mut Ui, state: &mut GuiState) {
     let p = palette(ui);
-    let row = folder_row_height(ui.spacing());
+    let row = folder_row_height(ui.style());
     let mut clicked = None;
     let mut activated = None;
     let mut area = egui::ScrollArea::vertical().auto_shrink(false);
@@ -503,54 +512,72 @@ fn folder_list(ui: &mut Ui, state: &mut GuiState) {
     area.show_rows(ui, row, state.listing.entries.len(), |ui, rows| {
         for i in rows {
             let entry = &state.listing.entries[i];
-            let kind_colour = match entry.kind {
-                EntryKind::Title(_) => p.on_surface,
-                EntryKind::Unreadable(_) => p.error,
-                _ => p.on_surface_variant,
-            };
-            let mut name = RichText::new(&entry.name);
-            if entry.kind == EntryKind::Project {
-                name = name.family(FontFamily::Name(MEDIUM.into()));
-            }
             let selected = state.listing.selected == i;
-            let mut response = None;
-            ui.horizontal(|ui| {
-                ui.set_height(row);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // a left-aligned column: the kinds start where the column starts
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(KIND_WIDTH, row),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.set_min_width(KIND_WIDTH);
-                            ui.label(RichText::new(kind_label(&entry.kind)).color(kind_colour));
-                        },
-                    );
-                    if selected {
-                        name = name.color(p.on_primary);
-                    }
-                    // the growing atom keeps the name at the left edge
-                    let mut button = egui::Button::selectable(selected, (name, egui::Atom::grow()))
-                        .stroke(Stroke::NONE)
-                        .truncate()
-                        .min_size(egui::vec2(ui.available_width(), row))
-                        .corner_radius(PILL);
-                    if selected {
-                        button = button.fill(p.primary);
-                    }
-                    let drawn = ui.add(button);
-                    if selected {
-                        paint_state_layer(ui, &drawn, p.on_primary, PILL);
-                    }
-                    response = Some(drawn);
-                });
-            });
-            let mut response = response.expect("drawn above");
-            if let EntryKind::Unreadable(reason) = &entry.kind {
-                response = response.on_hover_text(reason);
-            } else {
-                response = response.on_hover_text(&entry.name);
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), row), egui::Sense::click());
+            // the selection shows by tone and outline; the only ink fill stays the primary action
+            if selected {
+                ui.painter().rect(
+                    rect,
+                    CornerRadius::same(12),
+                    p.container_highest,
+                    Stroke::new(1.0, p.on_surface),
+                    egui::StrokeKind::Inside,
+                );
+            } else if response.hovered() {
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(12), p.container_high);
             }
+            // painted, not labelled: the row itself is the one accessible node, named by its file
+            let (name, detail) = row_texts(entry);
+            let family = if selected || entry.kind == EntryKind::Project {
+                FontFamily::Name(MEDIUM.into())
+            } else {
+                FontFamily::Proportional
+            };
+            let inner = rect.shrink2(egui::vec2(12.0, 5.0));
+            let line = |text: String, family: FontFamily| {
+                egui::WidgetText::from(RichText::new(text).family(family)).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    inner.width(),
+                    egui::TextStyle::Body,
+                )
+            };
+            let name = line(name, family);
+            match detail {
+                None => {
+                    let top = inner.center().y - name.size().y / 2.0;
+                    ui.painter()
+                        .galley(egui::pos2(inner.left(), top), name, p.on_surface);
+                }
+                Some(detail) => {
+                    let colour = if matches!(entry.kind, EntryKind::Unreadable(_)) {
+                        p.error
+                    } else {
+                        p.on_surface_variant
+                    };
+                    let detail = line(detail, FontFamily::Proportional);
+                    let gap = (inner.height() - name.size().y - detail.size().y).max(0.0) / 2.0;
+                    let below = inner.top() + gap + name.size().y;
+                    ui.painter().galley(
+                        egui::pos2(inner.left(), inner.top() + gap),
+                        name,
+                        p.on_surface,
+                    );
+                    ui.painter()
+                        .galley(egui::pos2(inner.left(), below), detail, colour);
+                }
+            }
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::Role::ListItem,
+                    true,
+                    selected,
+                    &entry.name,
+                )
+            });
+            let response = response.on_hover_text(row_tooltip(entry));
             if response.double_clicked() {
                 activated = Some(i);
             } else if response.clicked() {
@@ -587,10 +614,11 @@ fn tone_colour(p: &Palette, tone: Tone) -> Color32 {
     }
 }
 
-fn report(ui: &mut Ui, state: &mut GuiState) {
-    let p = palette(ui);
-    let jump = state.scroll_to.take();
-    let Some(report) = &state.report else {
+/// The report pane before any report: the selected title's file name and title ID (which keyboard
+/// users never see in a tooltip), or how to start.
+fn empty_report(ui: &mut Ui, p: &Palette, state: &GuiState) {
+    let selected = state.listing.selected().filter(|e| e.title.is_some());
+    let Some(entry) = selected else {
         ui.label(
             RichText::new(
                 "Select a title or a project, then choose an action below. \
@@ -598,6 +626,18 @@ fn report(ui: &mut Ui, state: &mut GuiState) {
             )
             .color(p.on_surface_variant),
         );
+        return;
+    };
+    ui.add(
+        egui::Label::new(RichText::new(row_tooltip(entry)).color(p.on_surface_variant)).truncate(),
+    );
+}
+
+fn report(ui: &mut Ui, state: &mut GuiState) {
+    let p = palette(ui);
+    let jump = state.scroll_to.take();
+    let Some(report) = &state.report else {
+        empty_report(ui, &p, state);
         return;
     };
     let mut clicked = None;
@@ -808,14 +848,8 @@ pub(crate) mod tests {
     fn window_lists_the_folder() {
         let f = fixture();
         let harness = harness(state_at(&f, ".."));
-        for label in [
-            "game.cia",
-            "project/",
-            "notes.txt",
-            "CIA",
-            "project",
-            "NCCH",
-        ] {
+        // rows are named by their file names; what they show is in folder_rows_show_titles
+        for label in ["game.cia", "project/", "notes.txt", "app.cxi"] {
             harness.get_by_label(label);
         }
     }
@@ -1089,6 +1123,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn folder_rows_show_titles() {
+        let f = fixture();
+        let state = state_at(&f, "..");
+        let texts = |name: &str| {
+            row_texts(
+                state
+                    .listing
+                    .entries
+                    .iter()
+                    .find(|e| e.name == name)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            texts("game.cia"),
+            ("game".into(), Some("Game · v2.3.0".into()))
+        );
+        assert_eq!(texts("project/"), ("game".into(), Some("Project".into())));
+        assert_eq!(texts("sub/"), ("sub/".into(), None));
+        let harness = harness(state);
+        assert!(harness.query_by_label("CIA").is_none());
+    }
+
+    #[test]
+    fn selected_file_name_is_readable_without_hovering() {
+        let f = fixture();
+        let harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("game.cia\nTitle ID 0004000000ABC000");
+    }
+
+    #[test]
     fn theme_switch_is_remembered() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("gui-theme");
@@ -1315,7 +1380,7 @@ pub(crate) mod tests {
         let first = harness.get_by_label("..").rect();
         let second = harness.get_by_label("keys/").rect();
         let style = harness.ctx.global_style();
-        let pitch = folder_row_height(&style.spacing) + style.spacing.item_spacing.y;
+        let pitch = folder_row_height(&style) + style.spacing.item_spacing.y;
         assert!(
             ((second.min.y - first.min.y) - pitch).abs() < 0.5,
             "rows are {} apart, show_rows assumes {pitch}",
