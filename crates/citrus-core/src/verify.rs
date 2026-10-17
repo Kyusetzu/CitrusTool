@@ -158,7 +158,7 @@ pub fn verify_cia<S: ReadAt>(
                 format!("{name}: NCCH program ID does not match the TMD title ID"),
             );
         }
-        verify_ncch_into(&mut report, &name, &ncch, cancel)?;
+        verify_ncch_into(&mut report, &name, &format!("{name} "), &ncch, cancel)?;
     }
     let mut signatures = check_signatures(cia, keys)?;
     signatures.append(&mut report.signatures);
@@ -167,9 +167,13 @@ pub fn verify_cia<S: ReadAt>(
 }
 
 /// The hash checks of one NCCH (every `check_ncch` region and the IVFC tree), named `name`.
+/// `name` prefixes hash regions and findings ("content 0000", "NCCH"); `signature_prefix`
+/// prefixes signature objects the way the container names its other NCCH signatures
+/// ("content 0000 ", "partition 1 ", "" for a standalone NCCH).
 fn verify_ncch_into<S: ReadAt>(
     report: &mut VerifyReport,
     name: &str,
+    signature_prefix: &str,
     ncch: &NcchReader<S>,
     cancel: &Cancel,
 ) -> Result<(), ReadError> {
@@ -202,7 +206,7 @@ fn verify_ncch_into<S: ReadAt>(
         Ok(Some(romfs)) => match verify_ivfc(&romfs, cancel) {
             Ok(ivfc) => {
                 report.hashes.push((region, CheckOutcome::Good));
-                title_crr(report, name, ivfc.data())?;
+                title_crr(report, name, signature_prefix, ivfc.data())?;
             }
             Err(err) if cancelled(&err) => return Err(err),
             Err(ReadError::Format(err @ FormatError::HashMismatch { .. })) => {
@@ -218,12 +222,13 @@ fn verify_ncch_into<S: ReadAt>(
 }
 
 /// The CRR signatures of a title whose verified RomFS level 3 is `data`, when its RomFS holds
-/// `.crr/static.crr`: `"<name> CRR certificate"` and `"<name> CRR body"`. A CRR that cannot be read
+/// `.crr/static.crr`: `"<signature_prefix>CRR certificate"` and `"<signature_prefix>CRR body"`. A CRR that cannot be read
 /// is a structure finding; a RomFS whose tables cannot be read gets no CRR lines here (the
 /// extract and the RomFS checks report it).
 fn title_crr<D: ReadAt + ?Sized>(
     report: &mut VerifyReport,
     name: &str,
+    signature_prefix: &str,
     data: &D,
 ) -> Result<(), ReadError> {
     let Ok((data_offset, tree)) = crate::standalone::romfs_tables(data) else {
@@ -263,7 +268,7 @@ fn title_crr<D: ReadAt + ?Sized>(
         Ok(checks) => {
             for check in checks {
                 report.signatures.push(SignatureCheck {
-                    object: format!("{name} {}", check.object),
+                    object: format!("{signature_prefix}{}", check.object),
                     status: check.status,
                 });
             }
@@ -284,7 +289,7 @@ pub fn verify_ncch<S: ReadAt>(
         hashes: Vec::new(),
         findings: Vec::new(),
     };
-    verify_ncch_into(&mut report, "NCCH", ncch, cancel)?;
+    verify_ncch_into(&mut report, "NCCH", "", ncch, cancel)?;
     let mut signatures = check_ncch_signatures("", Ok(ncch))?;
     signatures.append(&mut report.signatures);
     report.signatures = signatures;
@@ -366,7 +371,7 @@ pub fn verify_cci<S: ReadAt>(
                 );
             }
         }
-        verify_ncch_into(&mut report, &name, &ncch, cancel)?;
+        verify_ncch_into(&mut report, &name, &format!("{name} "), &ncch, cancel)?;
         report
             .signatures
             .extend(check_ncch_signatures(&format!("{name} "), Ok(&ncch))?);
@@ -440,8 +445,9 @@ mod tests {
             .iter()
             .map(|c| c.object.as_str())
             .collect();
-        assert!(objects.contains(&"NCCH CRR certificate"), "{objects:?}");
-        assert!(objects.contains(&"NCCH CRR body"), "{objects:?}");
+        // named like the NCCH's other signatures ("NCCH header", "access descriptor")
+        assert!(objects.contains(&"CRR certificate"), "{objects:?}");
+        assert!(objects.contains(&"CRR body"), "{objects:?}");
     }
 
     #[test]
