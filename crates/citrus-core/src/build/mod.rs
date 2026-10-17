@@ -6,7 +6,7 @@ mod convert;
 pub mod modified;
 
 pub use cci::{build_cci_file, build_modified_cci_file};
-pub use convert::build_cia_from_cci_project;
+pub use convert::{build_cci_from_cia_project, build_cia_from_cci_project};
 pub use modified::CryptoMode;
 
 /// Contents of a CIA start at multiples of 0x40.
@@ -1891,6 +1891,150 @@ mod tests {
             "{:?}",
             report.findings
         );
+    }
+
+    fn cci_from(
+        root: &std::path::Path,
+        target: &std::path::Path,
+        mode: Option<CryptoMode>,
+        keys: &KeySet,
+    ) -> Result<BuildSummary, BuildError> {
+        build_cci_from_cia_project(
+            &load_project(root),
+            mode,
+            keys,
+            target,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+    }
+
+    /// The bytes of `partition` of the CCI at `path`.
+    fn partition_bytes(path: &std::path::Path, index: u8) -> Vec<u8> {
+        let image = std::fs::read(path).unwrap();
+        let header = NcsdHeader::parse(&image[..0x4000]).unwrap();
+        let p = header.partitions[usize::from(index)].unwrap();
+        image[p.offset as usize..(p.offset + p.size) as usize].to_vec()
+    }
+
+    #[test]
+    fn cia_project_builds_a_cci() {
+        let keys = dummy_keys();
+        let spec = CiaSpec::sample_with_romfs(&keys, true);
+        let (dir, _cia, root) = extracted(spec.clone());
+        let target = dir.path().join("x.cci");
+        let summary = cci_from(&root, &target, None, &keys).unwrap();
+        assert_eq!(summary.broken_signatures, ["NCSD header"]);
+        let image = std::fs::read(&target).unwrap();
+        let cci = CciReader::open(&image[..]).unwrap();
+        let indices: Vec<u8> = cci.partitions().iter().map(|p| p.index).collect();
+        assert_eq!(indices, [0, 1]);
+        let ncch = &spec.contents[0].data;
+        assert!(partition_bytes(&target, 0)[..ncch.len()] == ncch[..]);
+        let report = crate::verify::verify_cci(&cci, &keys, &Cancel::default()).unwrap();
+        assert!(report.ok(), "{:?}", report.findings);
+        let ncsd = report
+            .signatures
+            .iter()
+            .find(|c| c.object == "NCSD header")
+            .unwrap();
+        assert_eq!(
+            ncsd.status,
+            crate::reader::signatures::SignatureStatus::Invalid
+        );
+    }
+
+    #[test]
+    fn no_crypto_cci_from_cia_needs_no_keys() {
+        let (dir, _cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), true));
+        let target = dir.path().join("x.cci");
+        cci_from(&root, &target, Some(CryptoMode::NoCrypto), &KeySet::new()).unwrap();
+        let image = std::fs::read(&target).unwrap();
+        let cci = CciReader::open(&image[..]).unwrap();
+        let report = crate::verify::verify_cci(&cci, &KeySet::new(), &Cancel::default()).unwrap();
+        assert!(
+            report.ok() && report.skipped() == 0,
+            "{:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn update_cia_is_refused() {
+        let keys = dummy_keys();
+        let mut spec = CiaSpec::sample_with_romfs(&keys, true);
+        spec.ticket.title_id = 0x0004_000E_00AB_C000;
+        let (dir, _cia, root) = extracted(spec);
+        let target = dir.path().join("x.cci");
+        let err = cci_from(&root, &target, None, &keys).unwrap_err();
+        assert!(matches!(err, BuildError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("update"), "{err}");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn mismatching_manual_id_is_refused() {
+        let keys = dummy_keys();
+        let mut spec = CiaSpec::sample_with_romfs(&keys, true);
+        let manual = crate::test_support::ncch::NcchSpec {
+            partition_id: 0x0006_0000_00AB_C000,
+            ..NcchSpec::sample_cfa_with_romfs()
+        };
+        spec.contents[1].data = build_ncch_spec(&manual, &keys);
+        let (dir, _cia, root) = extracted(spec);
+        let target = dir.path().join("x.cci");
+        let err = cci_from(&root, &target, None, &keys).unwrap_err();
+        assert!(err.to_string().contains("content 0001"), "{err}");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn cci_from_cia_is_deterministic() {
+        let (dir, _cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), true));
+        let (a, b) = (dir.path().join("a.cci"), dir.path().join("b.cci"));
+        cci_from(&root, &a, Some(CryptoMode::NoCrypto), &KeySet::new()).unwrap();
+        cci_from(&root, &b, Some(CryptoMode::NoCrypto), &KeySet::new()).unwrap();
+        assert!(std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap());
+    }
+
+    #[test]
+    fn cci_round_trip_keeps_the_partitions() {
+        let keys = dummy_keys();
+        let (dir, image, root) = extracted_cci(&CciSpec::sample(&keys));
+        let cia = dir.path().join("x.cia");
+        cia_from_cci(&root, &cia, None, &keys);
+        let cia_root = dir.path().join("cia-project");
+        extract_cia(
+            &CiaReader::open(FileSource::open(&cia).unwrap()).unwrap(),
+            &keys,
+            "x.cia",
+            &cia_root,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        let target = dir.path().join("back.cci");
+        cci_from(&cia_root, &target, None, &keys).unwrap();
+        let (before, after) = (
+            NcsdHeader::parse(&image[..0x4000]).unwrap(),
+            NcsdHeader::parse(&std::fs::read(&target).unwrap()[..0x4000]).unwrap(),
+        );
+        for index in [0usize, 1] {
+            assert_eq!(
+                after.partitions[index], before.partitions[index],
+                "partition {index}"
+            );
+            let p = before.partitions[index].unwrap();
+            assert!(
+                partition_bytes(&target, index as u8)
+                    == image[p.offset as usize..(p.offset + p.size) as usize],
+                "partition {index} bytes"
+            );
+        }
+        assert!(after.partitions[7].is_none());
+        assert_eq!(after.media_id, before.media_id);
     }
 
     #[test]

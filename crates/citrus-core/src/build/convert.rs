@@ -12,7 +12,9 @@ use crate::formats::cia::{
     CiaHeader, CiaLayout, SMDH_LEN, build_cia_header, build_cia_meta, place_contents,
 };
 use crate::formats::ncch::NcchHeader;
-use crate::formats::ncsd::{CCI_HEADER_LEN, NcsdHeader};
+use crate::formats::ncsd::{
+    CCI_HEADER_LEN, CciHeaderSpec, NcsdHeader, build_cci_header, card_layout,
+};
 use crate::formats::ticket::build_ticket;
 use crate::formats::tmd::{Tmd, build_tmd};
 use crate::io::{Composite, ReadAt, Segment, Window, copy_range};
@@ -219,5 +221,177 @@ pub fn build_cia_from_cci_project(
         bytes,
         identical: false,
         broken_signatures: vec!["ticket".to_string(), "TMD".to_string()],
+    })
+}
+
+/// The NCCH partition ID makerom gives partition `index` (1–7) of a card whose partition 0 has
+/// `program_id` (`GetNewNcchIdForCci`).
+fn card_partition_id(program_id: u64, index: u16) -> u64 {
+    (program_id & 0xFFFF_FFFF_FFFF) | (u64::from(index) + 4) << 48
+}
+
+/// Builds the CIA `project` of a game as a CCI at `target` (makerom's `-ciatocci`): each content
+/// becomes the partition of the same index, back to back from 0x4000, under a header made by
+/// makerom's card rules (see [`card_layout`]). With `mode` `None` (an unchanged project) each NCCH
+/// is rebuilt exactly; with `Some`, by the modified build. The initial data uses the fixed zero
+/// key (card crypto type 3) and the header carries no signature. The output ends after the last
+/// partition.
+pub fn build_cci_from_cia_project(
+    project: &LoadedProject,
+    mode: Option<CryptoMode>,
+    keys: &KeySet,
+    target: &Path,
+    inputs: &[&Path],
+    force: bool,
+    cancel: &Cancel,
+) -> Result<BuildSummary, BuildError> {
+    if project.manifest.container != Container::Cia {
+        return Err(BuildError::Invalid(format!(
+            "this is a {} project; only a CIA project can be built as a CCI",
+            project.manifest.container.name().to_uppercase()
+        )));
+    }
+    if is_inside(&project.root, target) {
+        return Err(BuildError::TargetInsideProject {
+            target: target.to_path_buf(),
+        });
+    }
+    if cancel.is_cancelled() {
+        return Err(BuildError::Cancelled);
+    }
+    if mode.is_none() {
+        if let Some(path) = project.first_change() {
+            return Err(BuildError::Modified { path });
+        }
+    }
+    let root = &project.root;
+    let cia = project.manifest.cia_part()?;
+    let tmd = Tmd::parse(&read_all(root, &cia.tmd.file, crate::reader::cia::TMD_CAP)?)?;
+    let kind = match tmd.title_id >> 32 {
+        0x0004_0000 => None,
+        0x0004_000E => Some("an update".to_string()),
+        0x0004_008C => Some("a DLC".to_string()),
+        category => Some(format!("of title category {category:08X}")),
+    };
+    if let Some(kind) = kind {
+        return Err(BuildError::Invalid(format!(
+            "this CIA is {kind}; only games can be built as a CCI"
+        )));
+    }
+    let contents = &project.manifest.content;
+    if contents.len() > 8 {
+        return Err(BuildError::Invalid(
+            "a CCI holds at most 8 contents".to_string(),
+        ));
+    }
+    if let Some(content) = contents.iter().find(|content| content.index >= 8) {
+        return Err(BuildError::Invalid(format!(
+            "content {:04x} has no partition on a card (indices 0 to 7)",
+            content.index
+        )));
+    }
+    let header_of = |position: usize| -> Result<NcchHeader, BuildError> {
+        Ok(NcchHeader::parse(&read_all(
+            root,
+            &contents[position].ncch.header.file,
+            0x200,
+        )?)?)
+    };
+    let Some(first) = contents.iter().position(|content| content.index == 0) else {
+        return Err(BuildError::Invalid(
+            "content 0000 is missing; it becomes partition 0".to_string(),
+        ));
+    };
+    let program_id = header_of(first)?.program_id;
+    let mut positions: Vec<usize> = (0..contents.len()).collect();
+    positions.sort_by_key(|&i| contents[i].index);
+    for &position in &positions {
+        let content = &contents[position];
+        if content.index == 0 {
+            continue;
+        }
+        let header = header_of(position)?;
+        let expected = card_partition_id(program_id, content.index);
+        if header.partition_id != expected || header.program_id != program_id {
+            return Err(BuildError::Invalid(format!(
+                "content {:04x}: its NCCH IDs do not follow the card layout (partition ID {:016X}, \
+                 expected {expected:016X}); rewriting them is not supported",
+                content.index, header.partition_id
+            )));
+        }
+    }
+    let patches = crate::layeredfs::read_patches(project)?;
+    let code = crate::layeredfs::code_content(project).map(|(position, _)| position);
+    if !patches.is_empty() && code.is_none() {
+        return Err(BuildError::Invalid(
+            "patches/ holds patches, but no content has code".to_string(),
+        ));
+    }
+
+    let mut table = Vec::new();
+    let mut parts = Vec::new();
+    let mut offset = CCI_HEADER_LEN;
+    let mut partition0 = [0u8; 0x100];
+    for &position in &positions {
+        let content = &contents[position];
+        let image = match mode {
+            None => build_ncch_image(project, content, keys, cancel)?,
+            Some(mode) => {
+                modified::build_modified_ncch(
+                    project,
+                    content,
+                    &project.changes[position],
+                    if code == Some(position) {
+                        &patches
+                    } else {
+                        &[]
+                    },
+                    mode,
+                    keys,
+                    cancel,
+                )?
+                .image
+            }
+        };
+        let mut raw = vec![0u8; 0x200];
+        image
+            .read_exact_at(0, &mut raw)
+            .map_err(|source| read_error("project", source))?;
+        let header = NcchHeader::parse(&raw)?;
+        if content.index == 0 {
+            partition0.copy_from_slice(&raw[0x100..0x200]);
+        }
+        // the partition is the NCCH itself, its block padding zero
+        let image = Window::new(image, 0, header.content_size, "NCCH")?;
+        let size = image.len().next_multiple_of(0x200);
+        table.push((content.index as u8, offset, size, header.partition_id));
+        parts.push((offset, image));
+        offset += size;
+    }
+    let used = offset;
+    let layout = card_layout(used, u64::from(tmd.save_data_size))?;
+    let header = build_cci_header(&CciHeaderSpec {
+        media_id: program_id,
+        partitions: &table,
+        layout,
+        used,
+        title_version: tmd.title_version,
+        partition0_header: &partition0,
+        program_id,
+    })?;
+    let mut image = Composite::new(used);
+    image.place(0, Segment::Bytes(header))?;
+    for (offset, part) in parts {
+        image.place(offset, Segment::Source(Box::new(part)))?;
+    }
+    let bytes = write_image(&image, target, inputs, force, cancel, &mut |_| {
+        project
+            .changed_since_load()
+            .map(|path| Stop::Changed { path })
+    })?;
+    Ok(BuildSummary {
+        bytes,
+        identical: false,
+        broken_signatures: vec!["NCSD header".to_string()],
     })
 }
