@@ -48,6 +48,8 @@ pub struct NcchHeader {
     /// Size of the whole NCCH in bytes.
     pub content_size: u64,
     pub partition_id: u64,
+    /// The first 4 bytes of SHA-256(seed ‖ program ID LE) for seed crypto (0x114).
+    pub seed_check: [u8; 4],
     pub maker_code: String,
     pub format_version: u16,
     pub program_id: u64,
@@ -111,6 +113,7 @@ impl NcchHeader {
             key_y: AesKey::from_bytes(read_array16(header, 0x000)),
             content_size,
             partition_id: read_u64_le(header, 0x108),
+            seed_check: header[0x114..0x118].try_into().expect("4 bytes"),
             maker_code: ascii_field(&header[0x110..0x112]),
             format_version,
             program_id: read_u64_le(header, 0x118),
@@ -262,22 +265,25 @@ fn key_x(slot: u8) -> KeyName {
 }
 
 impl NcchCrypto {
-    /// The keys reading this NCCH needs, or why this mode cannot be read yet.
-    pub fn required_keys(&self) -> Result<Vec<KeyName>, FormatError> {
+    /// The keys reading an NCCH of `program_id` in this mode needs, or why the mode cannot be
+    /// read: the KeyXs of secure crypto (and the title's seed when seeded), the system fixed key
+    /// for a system title with fixed-key crypto, nothing for the application fixed key.
+    pub fn required_keys(&self, program_id: u64) -> Result<Vec<KeyName>, FormatError> {
         match *self {
             NcchCrypto::None => Ok(vec![]),
-            NcchCrypto::FixedKey { .. } => Err(FormatError::Unsupported {
-                what: "fixed-key NCCH crypto",
-            }),
-            NcchCrypto::Secure { seeded: true, .. } => Err(FormatError::Unsupported {
-                what: "seed crypto",
-            }),
-            NcchCrypto::Secure { method, .. } => {
+            NcchCrypto::FixedKey { system: false } => Ok(vec![]),
+            NcchCrypto::FixedKey { system: true } => Ok(vec![KeyName::FixedSystem]),
+            NcchCrypto::Secure { method, seeded } => {
                 let slot =
                     secure_key_x_slot(method).ok_or(FormatError::UnsupportedCrypto { method })?;
                 let mut keys = vec![key_x(0x2C)];
                 if slot != 0x2C {
                     keys.push(key_x(slot));
+                }
+                if seeded {
+                    keys.push(KeyName::Seed {
+                        title_id: program_id,
+                    });
                 }
                 Ok(keys)
             }
@@ -539,6 +545,7 @@ mod tests {
                 method,
                 other_flags,
                 partition_id,
+                seed: Some([0x5E; 16]),
                 ..NcchSpec::sample_cfa()
             };
             NcchHeader::parse(&build_ncch_spec(&spec, &dummy_keys()))
@@ -564,17 +571,18 @@ mod tests {
     }
 
     #[test]
-    fn required_keys_name_slots_and_reject_unsupported_modes() {
+    fn required_keys_name_slots_seeds_and_fixed_keys() {
+        let id = 0x0004_0000_00AB_C000;
         let secure = |method| NcchCrypto::Secure {
             method,
             seeded: false,
         };
-        assert_eq!(secure(0x01).required_keys(), Ok(vec![x(0x2C), x(0x25)]));
-        assert_eq!(secure(0x00).required_keys(), Ok(vec![x(0x2C)]));
-        assert_eq!(secure(0x0A).required_keys(), Ok(vec![x(0x2C), x(0x18)]));
-        assert_eq!(secure(0x0B).required_keys(), Ok(vec![x(0x2C), x(0x1B)]));
+        assert_eq!(secure(0x01).required_keys(id), Ok(vec![x(0x2C), x(0x25)]));
+        assert_eq!(secure(0x00).required_keys(id), Ok(vec![x(0x2C)]));
+        assert_eq!(secure(0x0A).required_keys(id), Ok(vec![x(0x2C), x(0x18)]));
+        assert_eq!(secure(0x0B).required_keys(id), Ok(vec![x(0x2C), x(0x1B)]));
         assert_eq!(
-            secure(0x02).required_keys(),
+            secure(0x02).required_keys(id),
             Err(FormatError::UnsupportedCrypto { method: 0x02 })
         );
         assert_eq!(
@@ -582,19 +590,27 @@ mod tests {
                 method: 0x01,
                 seeded: true
             }
-            .required_keys(),
-            Err(FormatError::Unsupported {
-                what: "seed crypto"
-            })
+            .required_keys(id),
+            Ok(vec![x(0x2C), x(0x25), KeyName::Seed { title_id: id }])
         );
+        assert_eq!(NcchCrypto::FixedKey { system: false }.required_keys(id), Ok(vec![]));
         assert_eq!(
-            NcchCrypto::FixedKey { system: false }.required_keys(),
-            Err(FormatError::Unsupported {
-                what: "fixed-key NCCH crypto"
-            })
+            NcchCrypto::FixedKey { system: true }.required_keys(id),
+            Ok(vec![KeyName::FixedSystem])
         );
-        assert_eq!(NcchCrypto::None.required_keys(), Ok(vec![]));
+        assert_eq!(NcchCrypto::None.required_keys(id), Ok(vec![]));
         assert_eq!(secure(0x01).to_string(), "secure, method 0x01 (7.x)");
+    }
+
+    #[test]
+    fn seed_check_is_read() {
+        let spec = NcchSpec {
+            other_flags: 0x20,
+            seed: Some([0x5E; 16]),
+            ..NcchSpec::sample_cxi()
+        };
+        let header = NcchHeader::parse(&build_ncch_spec(&spec, &dummy_keys())).unwrap();
+        assert_ne!(header.seed_check, [0; 4]);
     }
 
     #[test]

@@ -36,12 +36,113 @@ enum Access {
     Stripped,
     /// A crypto mode this version cannot read.
     Unsupported(FormatError),
-    /// Secure crypto; a key is `None` when its KeyX is missing from the key set.
-    Secure {
-        key0: Option<AesKey>,
-        key1: Option<AesKey>,
-        key1_name: KeyName,
-    },
+    /// Encrypted with the normal keys of keyslot 0 and keyslot 1.
+    Keyed { key0: SlotKey, key1: SlotKey },
+}
+
+/// The normal key of one keyslot, or what the key set lacks to derive it, and the key names to
+/// suspect when a region decrypted with it fails its hash.
+#[derive(Debug, Clone)]
+pub(crate) struct SlotKey {
+    pub(crate) key: Option<AesKey>,
+    pub(crate) missing: Vec<KeyName>,
+    pub(crate) suspect: Vec<KeyName>,
+}
+
+/// What reading an NCCH takes, from its header and a key set.
+#[derive(Debug, Clone)]
+pub(crate) enum NcchKeyState {
+    /// The NoCrypto flag is set.
+    Plain,
+    Keyed { key0: SlotKey, key1: SlotKey },
+    /// A mode or seed that cannot be used.
+    Bad(FormatError),
+}
+
+/// The one place that turns an NCCH header and `keys` into its two normal keys, with ctrtool's
+/// rules (`NcchProcess.cpp`):
+/// - fixed key: zero for applications; for system titles (partition ID bit 0x10_0000_0000) the
+///   `ncchFixedSystemKey` from the key set, the same key for both keyslots;
+/// - secure: keyslot 0 = KeyX 0x2C + the header's KeyY; keyslot 1 = the method's KeyX + the same
+///   KeyY, or for seed crypto SHA-256(KeyY ‖ seed)[0..16], after the seed passed its check
+///   (SHA-256(seed ‖ program ID LE)[0..4] = header 0x114).
+pub(crate) fn ncch_key_state(header: &NcchHeader, keys: &KeySet) -> NcchKeyState {
+    let fixed = |key: Option<AesKey>, missing: Vec<KeyName>, suspect: Vec<KeyName>| {
+        let slot = SlotKey {
+            key,
+            missing,
+            suspect,
+        };
+        NcchKeyState::Keyed {
+            key0: slot.clone(),
+            key1: slot,
+        }
+    };
+    match header.crypto() {
+        NcchCrypto::None => NcchKeyState::Plain,
+        NcchCrypto::FixedKey { system: false } => {
+            fixed(Some(AesKey::from_bytes([0; 16])), vec![], vec![])
+        }
+        NcchCrypto::FixedKey { system: true } => match keys.get(KeyName::FixedSystem) {
+            Some(key) => fixed(Some(key.clone()), vec![], vec![KeyName::FixedSystem]),
+            None => fixed(None, vec![KeyName::FixedSystem], vec![KeyName::FixedSystem]),
+        },
+        NcchCrypto::Secure { method, seeded } => {
+            let Some(slot) = secure_key_x_slot(method) else {
+                return NcchKeyState::Bad(FormatError::UnsupportedCrypto { method });
+            };
+            let x0 = keys.get(key_x(0x2C));
+            let key0 = SlotKey {
+                key: x0.map(|x| scramble(x, &header.key_y)),
+                missing: if x0.is_none() { vec![key_x(0x2C)] } else { vec![] },
+                suspect: vec![key_x(0x2C)],
+            };
+            let mut missing1 = Vec::new();
+            let mut suspect1 = vec![key_x(slot)];
+            let y1 = if seeded {
+                let name = KeyName::Seed {
+                    title_id: header.program_id,
+                };
+                suspect1.push(name);
+                match keys.get(name) {
+                    None => {
+                        missing1.push(name);
+                        None
+                    }
+                    Some(seed) => {
+                        let mut check = Sha256::new();
+                        check.update(seed.as_bytes());
+                        check.update(header.program_id.to_le_bytes());
+                        if check.finalize()[..4] != header.seed_check {
+                            return NcchKeyState::Bad(FormatError::Mismatch {
+                                what: "seed and title (the seed does not belong to this title)",
+                            });
+                        }
+                        let mut y = Sha256::new();
+                        y.update(header.key_y.as_bytes());
+                        y.update(seed.as_bytes());
+                        let y: [u8; 32] = y.finalize().into();
+                        Some(AesKey::from_bytes(y[..16].try_into().expect("16 bytes")))
+                    }
+                }
+            } else {
+                Some(header.key_y.clone())
+            };
+            let x1 = keys.get(key_x(slot));
+            if x1.is_none() {
+                missing1.insert(0, key_x(slot));
+            }
+            let key1 = SlotKey {
+                key: match (x1, &y1) {
+                    (Some(x), Some(y)) => Some(scramble(x, y)),
+                    _ => None,
+                },
+                missing: missing1,
+                suspect: suspect1,
+            };
+            NcchKeyState::Keyed { key0, key1 }
+        }
+    }
 }
 
 /// The key a region is decrypted with.
@@ -76,24 +177,17 @@ impl<S: ReadAt> NcchReader<S> {
             }
             .into());
         }
-        let crypto = header.crypto();
-        let access = if crypto == NcchCrypto::None {
+        let access = if header.crypto() == NcchCrypto::None {
             Access::Plain
         } else if is_stripped(&source, &header)? {
             Access::Stripped
         } else {
-            match (crypto.required_keys(), crypto) {
-                (Err(err), _) => Access::Unsupported(err),
-                (Ok(_), NcchCrypto::Secure { method, .. }) => {
-                    let slot = secure_key_x_slot(method).expect("required_keys checked the method");
-                    let normal = |slot| keys.get(key_x(slot)).map(|x| scramble(x, &header.key_y));
-                    Access::Secure {
-                        key0: normal(0x2C),
-                        key1: normal(slot),
-                        key1_name: key_x(slot),
-                    }
-                }
-                (Ok(_), _) => Access::Plain,
+            match ncch_key_state(&header, keys) {
+                NcchKeyState::Plain => Access::Plain,
+                NcchKeyState::Keyed { key0, key1 } => Access::Keyed { key0, key1 },
+                // a seed that does not belong to the title is never used
+                NcchKeyState::Bad(err @ FormatError::Mismatch { .. }) => return Err(err.into()),
+                NcchKeyState::Bad(err) => Access::Unsupported(err),
             }
         };
         Ok(NcchReader {
@@ -118,22 +212,16 @@ impl<S: ReadAt> NcchReader<S> {
         matches!(self.access, Access::Stripped)
     }
 
-    /// The KeyX names reading this NCCH needs but the key set lacks.
+    /// The key names (KeyX, seed, system fixed key) reading this NCCH needs but the key set lacks.
     pub fn missing_keys(&self) -> Vec<KeyName> {
-        let Access::Secure {
-            key0,
-            key1,
-            key1_name,
-        } = &self.access
-        else {
+        let Access::Keyed { key0, key1 } = &self.access else {
             return vec![];
         };
-        let mut missing = Vec::new();
-        if key0.is_none() {
-            missing.push(key_x(0x2C));
-        }
-        if key1.is_none() && !missing.contains(key1_name) {
-            missing.push(*key1_name);
+        let mut missing = key0.missing.clone();
+        for name in &key1.missing {
+            if !missing.contains(name) {
+                missing.push(*name);
+            }
         }
         missing
     }
@@ -258,8 +346,8 @@ impl<S: ReadAt> NcchReader<S> {
     /// the region was not decrypted.
     pub(crate) fn suspect(&self, slot: Slot) -> Vec<KeyName> {
         match (&self.access, slot) {
-            (Access::Secure { .. }, Slot::Original) => vec![key_x(0x2C)],
-            (Access::Secure { key1_name, .. }, Slot::Method) => vec![*key1_name],
+            (Access::Keyed { key0, .. }, Slot::Original) => key0.suspect.clone(),
+            (Access::Keyed { key1, .. }, Slot::Method) => key1.suspect.clone(),
             _ => vec![],
         }
     }
@@ -295,18 +383,14 @@ impl<S: ReadAt> NcchReader<S> {
         match &self.access {
             Access::Plain | Access::Stripped => Ok(None),
             Access::Unsupported(err) => Err(err.clone().into()),
-            Access::Secure {
-                key0,
-                key1,
-                key1_name,
-            } => {
-                let (key, name) = match slot {
-                    Slot::Original => (key0, key_x(0x2C)),
-                    Slot::Method => (key1, *key1_name),
+            Access::Keyed { key0, key1 } => {
+                let slot_key = match slot {
+                    Slot::Original => key0,
+                    Slot::Method => key1,
                 };
-                key.clone()
-                    .map(Some)
-                    .ok_or(ReadError::MissingKeys { keys: vec![name] })
+                slot_key.key.clone().map(Some).ok_or(ReadError::MissingKeys {
+                    keys: slot_key.missing.clone(),
+                })
             }
         }
     }
@@ -438,6 +522,7 @@ mod tests {
     use crate::formats::FormatError;
     use crate::io::ReadAt;
     use crate::keys::{AesKey, KeyKind, KeyName, KeySet};
+    use crate::reader::{CheckOutcome, check_ncch};
     use crate::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys, dummy_keys_without};
 
     fn x(slot: u8) -> KeyName {
@@ -542,25 +627,81 @@ mod tests {
         assert_eq!(reader.exheader().unwrap(), spec.exheader);
     }
 
-    #[test]
-    fn seed_and_fixed_key_are_unsupported_but_the_header_reads() {
-        for (other_flags, what) in [(0x20, "seed crypto"), (0x01, "fixed-key NCCH crypto")] {
-            // the builder leaves these modes unencrypted: without an ExeFS and with a wrong RomFS
-            // superblock hash, the stripped check cannot claim that plaintext
-            let spec = NcchSpec {
-                other_flags,
-                exheader: None,
-                exefs_files: vec![],
-                ..NcchSpec::sample_cxi()
-            };
-            let mut ncch = build_ncch_spec(&spec, &dummy_keys());
-            ncch[0x1E0] ^= 1;
-            let reader = NcchReader::open(&ncch[..], &dummy_keys()).unwrap();
-            assert_eq!(reader.header().product_code, "CTR-P-CTST");
-            assert!(
-                matches!(reader.romfs(), Err(ReadError::Format(FormatError::Unsupported { what: w })) if w == what)
-            );
+    fn all_good(ncch: &[u8], keys: &KeySet) -> bool {
+        let reader = NcchReader::open(ncch, keys).unwrap();
+        let checks = check_ncch(&reader).unwrap();
+        !checks.is_empty() && checks.iter().all(|c| c.outcome == CheckOutcome::Good)
+    }
+
+    fn seeded() -> NcchSpec {
+        NcchSpec {
+            other_flags: 0x20,
+            seed: Some(crate::test_support::ncch::SAMPLE_SEED),
+            ..NcchSpec::sample_cxi_with_romfs(false)
         }
+    }
+
+    #[test]
+    fn seeded_ncch_reads_all_regions() {
+        let ncch = build_ncch_spec(&seeded(), &dummy_keys());
+        assert!(all_good(&ncch, &dummy_keys()));
+        let reader = NcchReader::open(&ncch[..], &dummy_keys()).unwrap();
+        assert!(reader.romfs().unwrap().is_some());
+    }
+
+    #[test]
+    fn missing_seed_is_named() {
+        let ncch = build_ncch_spec(&seeded(), &dummy_keys());
+        let keys = dummy_keys_without(&[KeyName::Seed {
+            title_id: 0x0004_0000_00AB_C000,
+        }]);
+        let reader = NcchReader::open(&ncch[..], &keys).unwrap();
+        assert_eq!(
+            reader.missing_keys(),
+            [KeyName::Seed {
+                title_id: 0x0004_0000_00AB_C000
+            }]
+        );
+        // keyslot 0 still reads: the ExHeader is not seeded
+        assert!(reader.exheader().unwrap().is_some());
+    }
+
+    #[test]
+    fn wrong_seed_is_refused() {
+        let ncch = build_ncch_spec(&seeded(), &dummy_keys());
+        let mut keys = dummy_keys();
+        keys.insert(
+            KeyName::Seed {
+                title_id: 0x0004_0000_00AB_C000,
+            },
+            AesKey::from_bytes([0x11; 16]),
+        )
+        .unwrap();
+        let err = NcchReader::open(&ncch[..], &keys).unwrap_err();
+        assert!(err.to_string().contains("seed"), "{err}");
+    }
+
+    #[test]
+    fn application_fixed_key_reads_without_keys() {
+        let spec = NcchSpec {
+            other_flags: 0x01,
+            ..NcchSpec::sample_cxi_with_romfs(false)
+        };
+        let ncch = build_ncch_spec(&spec, &dummy_keys());
+        assert!(all_good(&ncch, &KeySet::new()));
+    }
+
+    #[test]
+    fn system_fixed_key_is_named_when_missing() {
+        let spec = NcchSpec {
+            other_flags: 0x01,
+            partition_id: 0x0004_0010_00AB_C000,
+            ..NcchSpec::sample_cxi_with_romfs(false)
+        };
+        let ncch = build_ncch_spec(&spec, &dummy_keys());
+        let reader = NcchReader::open(&ncch[..], &KeySet::new()).unwrap();
+        assert_eq!(reader.missing_keys(), [KeyName::FixedSystem]);
+        assert!(all_good(&ncch, &dummy_keys()));
     }
 
     #[test]

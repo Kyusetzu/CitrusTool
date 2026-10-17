@@ -31,11 +31,12 @@ use crate::formats::romfs::RomFsHeader;
 use crate::formats::ticket::Ticket;
 use crate::formats::tmd::{Tmd, patch_tmd};
 use crate::io::{CHUNK_LEN, Composite, FileSource, ReadAt, Segment, copy_range};
-use crate::keys::{AesKey, KeyKind, KeyName, KeySet, scramble};
+use crate::keys::{AesKey, KeyKind, KeyName, KeySet};
 use crate::output::{Cancel, OutputError};
 use crate::output::{WriteOptions, write_file_atomic};
 use crate::project::{Container, ContentPart, LoadedProject, RomFsIndex};
 use crate::reader::cia::decrypt_title_key;
+use crate::reader::ncch::{NcchKeyState, ncch_key_state};
 
 /// Why `build` stopped. Nothing was written when it returns one.
 #[derive(Debug, thiserror::Error)]
@@ -138,32 +139,32 @@ fn key_x(slot: u8) -> KeyName {
     }
 }
 
-/// The two NCCH keys, or `None` when the NCCH is stored without NCCH encryption.
+/// The two NCCH keys, or `None` when the NCCH is stored without NCCH encryption. Same rules as
+/// reading: [`crate::reader::ncch::ncch_key_state`].
 fn ncch_keys(
     header: &NcchHeader,
     stripped: bool,
     keys: &KeySet,
 ) -> Result<Option<(AesKey, AesKey)>, BuildError> {
-    let crypto = header.crypto();
-    if crypto == NcchCrypto::None || stripped {
+    if header.crypto() == NcchCrypto::None || stripped {
         return Ok(None);
     }
-    crypto.required_keys()?;
-    let NcchCrypto::Secure { method, .. } = crypto else {
-        return Ok(None);
-    };
-    let slot = secure_key_x_slot(method).expect("required_keys checked the method");
-    let missing: Vec<KeyName> = [key_x(0x2C), key_x(slot)]
-        .into_iter()
-        .filter(|name| !keys.contains(*name))
-        .collect();
-    if !missing.is_empty() {
-        let mut missing = missing;
-        missing.dedup();
-        return Err(ReadError::MissingKeys { keys: missing }.into());
+    match ncch_key_state(header, keys) {
+        NcchKeyState::Plain => Ok(None),
+        NcchKeyState::Bad(err) => Err(err.into()),
+        NcchKeyState::Keyed { key0, key1 } => match (key0.key, key1.key) {
+            (Some(k0), Some(k1)) => Ok(Some((k0, k1))),
+            _ => {
+                let mut missing = key0.missing;
+                for name in key1.missing {
+                    if !missing.contains(&name) {
+                        missing.push(name);
+                    }
+                }
+                Err(ReadError::MissingKeys { keys: missing }.into())
+            }
+        },
     }
-    let normal = |slot| scramble(keys.get(key_x(slot)).expect("checked above"), &header.key_y);
-    Ok(Some((normal(0x2C), normal(slot))))
 }
 
 /// A region of the NCCH, CTR-encrypted with `keys` when given.

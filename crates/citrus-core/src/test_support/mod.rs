@@ -56,6 +56,7 @@ pub fn build_ncch(
             .map(|(name, data)| (name.to_string(), data.to_vec()))
             .collect(),
         romfs: vec![],
+        seed: None,
     };
     ncch::build_ncch_spec(&spec, &keys)
 }

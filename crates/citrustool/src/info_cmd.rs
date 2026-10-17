@@ -237,7 +237,7 @@ fn render_ncch(ncch: &NcchInfo) -> String {
     out += &field("Crypto", format!("{crypto}{stripped}"));
     out += &field(
         "Needs keys",
-        match crypto.required_keys() {
+        match crypto.required_keys(header.program_id) {
             Ok(keys) => names(&keys),
             Err(err) => format!("unsupported: {err}"),
         },

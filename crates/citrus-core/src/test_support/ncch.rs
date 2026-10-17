@@ -89,6 +89,8 @@ pub struct NcchSpec {
     pub plain: Vec<u8>,
     pub exefs_files: Vec<(String, Vec<u8>)>,
     pub romfs: Vec<u8>,
+    /// The seed for flags[7] 0x20 (seed crypto); its check goes to header 0x114.
+    pub seed: Option<[u8; 16]>,
 }
 
 impl NcchSpec {
@@ -115,6 +117,7 @@ impl NcchSpec {
                 ("icon".into(), vec![0x1C; 0x36C0]),
             ],
             romfs: (0..0x400).map(|i| (i * 13) as u8).collect(),
+            seed: None,
         }
     }
 
@@ -161,11 +164,13 @@ impl NcchSpec {
             plain: vec![],
             exefs_files: vec![],
             romfs: (0..0x600).map(|i| (i * 17) as u8).collect(),
+            seed: None,
         }
     }
 }
 
-/// KeyX of slots 0x3D, 0x2C, 0x25, 0x18 and 0x1B = `[slot; 16]`; common KeyY i = `[0xC0 + i; 16]`.
+/// KeyX of slots 0x3D, 0x2C, 0x25, 0x18 and 0x1B = `[slot; 16]`; common KeyY i = `[0xC0 + i; 16]`;
+/// the system fixed key `[0xF5; 16]`; the seed of title 0004000000ABC000 = [`SAMPLE_SEED`].
 pub fn dummy_keys() -> KeySet {
     let mut keys = KeySet::new();
     for slot in [0x3D, 0x2C, 0x25, 0x18, 0x1B] {
@@ -185,8 +190,20 @@ pub fn dummy_keys() -> KeySet {
         )
         .expect("valid key name");
     }
+    keys.insert(KeyName::FixedSystem, AesKey::from_bytes([0xF5; 16]))
+        .expect("valid key name");
+    keys.insert(
+        KeyName::Seed {
+            title_id: 0x0004_0000_00AB_C000,
+        },
+        AesKey::from_bytes(SAMPLE_SEED),
+    )
+    .expect("valid key name");
     keys
 }
+
+/// The seed of the sample title 0004000000ABC000 in [`dummy_keys`].
+pub const SAMPLE_SEED: [u8; 16] = [0x5E; 16];
 
 /// [`dummy_keys`] without the keys in `missing`.
 pub fn dummy_keys_without(missing: &[KeyName]) -> KeySet {
@@ -296,7 +313,7 @@ pub fn build_ncch_spec(spec: &NcchSpec, keys: &KeySet) -> Vec<u8> {
         put(&mut ncch[..0x200], 0x1E0, &Sha256::digest(&hashed));
     }
 
-    if spec.other_flags & 0x25 != 0 {
+    if spec.other_flags & 0x04 != 0 {
         return ncch;
     }
     let key_y = AesKey::from_bytes(spec.key_y);
@@ -307,8 +324,37 @@ pub fn build_ncch_spec(spec: &NcchSpec, keys: &KeySet) -> Vec<u8> {
         })
         .expect("the builder needs the KeyX")
     };
-    let key0 = scramble(key_x(0x2C), &key_y);
-    let key1 = scramble(key_x(method_slot(spec.method)), &key_y);
+    let (key0, key1) = if spec.other_flags & 0x01 != 0 {
+        // fixed key: zero for applications, the system fixed key for system titles
+        let key = if spec.partition_id & 0x0000_0010_0000_0000 != 0 {
+            keys.get(KeyName::FixedSystem)
+                .expect("the builder needs the system fixed key")
+                .clone()
+        } else {
+            AesKey::from_bytes([0; 16])
+        };
+        (key.clone(), key)
+    } else {
+        let key1_y = if spec.other_flags & 0x20 != 0 {
+            let seed = spec.seed.expect("a seeded spec needs its seed");
+            let mut check = Sha256::new();
+            check.update(seed);
+            check.update(spec.program_id.to_le_bytes());
+            let check = check.finalize();
+            ncch[0x114..0x118].copy_from_slice(&check[..4]);
+            let mut y = Sha256::new();
+            y.update(spec.key_y);
+            y.update(seed);
+            let y: [u8; 32] = y.finalize().into();
+            AesKey::from_bytes(y[..16].try_into().expect("16 bytes"))
+        } else {
+            key_y.clone()
+        };
+        (
+            scramble(key_x(0x2C), &key_y),
+            scramble(key_x(method_slot(spec.method)), &key1_y),
+        )
+    };
     if spec.exheader.is_some() {
         aes_ctr_apply(
             &key0,
