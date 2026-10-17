@@ -9,8 +9,12 @@ use citrus_core::formats::ncch::NcchCrypto;
 use citrus_core::info::{
     CciInfo, CiaInfo, ContentInfo, NcchInfo, inspect_cci, inspect_cia, inspect_ncch_file,
 };
-use citrus_core::io::ReadAt;
+use citrus_core::io::{FileSource, ReadAt};
 use citrus_core::keys::{KeyName, KeySet};
+use citrus_core::reader::CiaReader;
+use citrus_core::reader::signatures::{SignatureCheck, check_signatures};
+
+use crate::front::summary::{Summary, cci_summary, cia_summary, ncch_summary};
 
 use crate::keys_cmd::optional_keys;
 use crate::open_cmd::{Opened, is_container, open_input, supported_kind};
@@ -23,20 +27,50 @@ pub fn run_info(file: &Path, keys: Option<&Path>) -> Result<()> {
     crate::ops::print(crate::ops::info(file, keys)?)
 }
 
-/// The report `citrustool info` prints for `file`.
-pub(crate) fn info_text(file: &Path, keys: Option<&Path>) -> Result<String> {
+/// The report `citrustool info` prints for `file`, and the summary of the same inspection (for
+/// a CIA, CCI or NCCH).
+pub(crate) fn info_parts(file: &Path, keys: Option<&Path>) -> Result<(String, Option<Summary>)> {
     let kind = supported_kind(file)?;
     if !is_container(kind) {
         crate::plain_cmd::note_unused_keys(keys, kind);
-        return crate::plain_cmd::info(file, kind);
+        return Ok((crate::plain_cmd::info(file, kind)?, None));
     }
     let (opened, keys) = open_input(file, || load_keys(keys), |keys| keys)?;
-    let text = match opened {
-        Opened::Cia(cia) => render_info(&inspect_cia(&cia, &keys)),
-        Opened::Ncch(ncch) => render_ncch_file(ncch.source().len(), &inspect_ncch_file(&ncch)),
-        Opened::Cci(cci) => render_cci(&inspect_cci(&cci, &keys)),
-    };
-    Ok(text)
+    Ok(inspect_opened(file, &opened, &keys, |cia| {
+        check_signatures(cia, &keys).map_err(|err| format!("{err}"))
+    }))
+}
+
+/// The info text and the summary of an opened container; `signatures` checks a CIA's.
+pub(crate) fn inspect_opened(
+    file: &Path,
+    opened: &Opened,
+    keys: &KeySet,
+    signatures: impl FnOnce(&CiaReader<FileSource>) -> Result<Vec<SignatureCheck>, String>,
+) -> (String, Option<Summary>) {
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match opened {
+        Opened::Cia(cia) => {
+            let info = inspect_cia(cia, keys);
+            let checks = signatures(cia);
+            let summary = cia_summary(&name, &info, checks.as_deref().map_err(String::as_str));
+            (render_info(&info), Some(summary))
+        }
+        Opened::Ncch(ncch) => {
+            let info = inspect_ncch_file(ncch);
+            (
+                render_ncch_file(ncch.source().len(), &info),
+                Some(ncch_summary(&name, &info)),
+            )
+        }
+        Opened::Cci(cci) => {
+            let info = inspect_cci(cci, keys);
+            (render_cci(&info), Some(cci_summary(&name, &info)))
+        }
+    }
 }
 
 /// The report for a game card image: header fields, then each partition. Initial data and card

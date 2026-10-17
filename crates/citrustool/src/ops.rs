@@ -15,11 +15,13 @@ pub use crate::build_cmd::BuildOptions;
 /// What a command reports: the text the CLI prints on stdout, the notes it prints on stderr, and
 /// the failure it then exits with, if any (problems found by a verification, or a verification
 /// cancelled after the file was built).
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Outcome {
     pub text: String,
     pub notes: Vec<String>,
     pub failure: Option<anyhow::Error>,
+    /// What the title is and where it runs, for front ends (info and verify of a CIA, CCI or NCCH).
+    pub summary: Option<crate::front::summary::Summary>,
 }
 
 impl Outcome {
@@ -36,8 +38,8 @@ fn with_notes(f: impl FnOnce() -> Result<(String, Option<anyhow::Error>)>) -> Re
         let (text, failure) = f()?;
         return Ok(Outcome {
             text,
-            notes: Vec::new(),
             failure,
+            ..Outcome::default()
         });
     }
     let (result, notes) = crate::notes::capture(f);
@@ -46,6 +48,7 @@ fn with_notes(f: impl FnOnce() -> Result<(String, Option<anyhow::Error>)>) -> Re
             text,
             notes,
             failure,
+            summary: None,
         }),
         Err(err) => {
             for line in notes {
@@ -70,12 +73,26 @@ pub fn print(outcome: Outcome) -> Result<()> {
 
 /// `citrustool info <file>`.
 pub fn info(file: &Path, keys: Option<&Path>) -> Result<Outcome> {
-    with_notes(|| Ok((crate::info_cmd::info_text(file, keys)?, None)))
+    let mut summary = None;
+    let mut outcome = with_notes(|| {
+        let (text, found) = crate::info_cmd::info_parts(file, keys)?;
+        summary = found;
+        Ok((text, None))
+    })?;
+    outcome.summary = summary;
+    Ok(outcome)
 }
 
 /// `citrustool verify <file>`.
 pub fn verify(file: &Path, keys: Option<&Path>, cancel: &Cancel) -> Result<Outcome> {
-    with_notes(|| crate::verify_cmd::verify_outcome(file, keys, cancel))
+    let mut summary = None;
+    let mut outcome = with_notes(|| {
+        let (text, failure, found) = crate::verify_cmd::verify_parts(file, keys, cancel)?;
+        summary = found;
+        Ok((text, failure))
+    })?;
+    outcome.summary = summary;
+    Ok(outcome)
 }
 
 /// `citrustool extract <file> -o <output>`.

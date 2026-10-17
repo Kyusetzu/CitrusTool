@@ -432,6 +432,7 @@ fn manifest_text(project: &std::path::Path) -> Result<Outcome> {
         text,
         notes: Vec::new(),
         failure: None,
+        summary: None,
     })
 }
 
@@ -623,6 +624,7 @@ pub(crate) mod tests {
                     text: "done".into(),
                     notes: Vec::new(),
                     failure: None,
+                    summary: None,
                 })
             });
             wait_until_done(&mut app);

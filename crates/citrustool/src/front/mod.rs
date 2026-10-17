@@ -4,6 +4,7 @@
 pub mod jobs;
 pub mod listing;
 pub mod requests;
+pub mod summary;
 pub mod title;
 pub mod tone;
 

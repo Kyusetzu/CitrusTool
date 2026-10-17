@@ -149,6 +149,7 @@ mod tests {
                 text: "done".into(),
                 notes: Vec::new(),
                 failure: None,
+                summary: None,
             })
         });
         let (result, notes) = finish(&job);
@@ -176,6 +177,7 @@ mod tests {
                 text: std::thread::current().name().unwrap_or("").to_string(),
                 notes: Vec::new(),
                 failure: None,
+                summary: None,
             })
         });
         assert_eq!(finish(&job).0.unwrap().text, JOB_THREAD);

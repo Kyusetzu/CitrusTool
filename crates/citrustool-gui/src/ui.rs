@@ -960,6 +960,7 @@ pub(crate) mod tests {
                 text,
                 notes: Vec::new(),
                 failure: None,
+                summary: None,
             })
         });
         state
@@ -1140,6 +1141,7 @@ pub(crate) mod tests {
                 text: "done".into(),
                 notes: Vec::new(),
                 failure: None,
+                summary: None,
             })
         });
         let report = state.report.as_ref().unwrap();
@@ -1176,6 +1178,7 @@ pub(crate) mod tests {
                 text,
                 notes: Vec::new(),
                 failure: None,
+                summary: None,
             })
         });
         let mut harness = harness(state);
@@ -1370,6 +1373,7 @@ pub(crate) mod tests {
                 text: "first line\nsecond line\n".into(),
                 notes: Vec::new(),
                 failure: None,
+                summary: None,
             })
         });
         let harness = harness(state);

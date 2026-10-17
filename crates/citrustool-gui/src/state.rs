@@ -452,5 +452,6 @@ fn manifest_text(project: &Path) -> Result<Outcome> {
         text,
         notes: Vec::new(),
         failure: None,
+        summary: None,
     })
 }

@@ -156,6 +156,7 @@ mod tests {
                 text,
                 notes: vec![],
                 failure: None,
+                summary: None,
             }),
         );
         let first = screen(&app, 80, 24);
@@ -182,6 +183,7 @@ mod tests {
             text,
             notes: vec![],
             failure: None,
+            summary: None,
         });
         let lines = super::lines("verify x.cia", &outcome);
         assert_eq!(lines[0].to_string(), "verified, 1 exception");
@@ -210,6 +212,7 @@ mod tests {
                 text: "x\n".into(),
                 notes: vec![],
                 failure: None,
+                summary: None,
             }),
         );
         let text = screen(&app, 40, 13);
@@ -239,6 +242,7 @@ mod tests {
                 text,
                 notes: vec![],
                 failure: None,
+                summary: None,
             }),
         );
         screen(&app, 80, 24);

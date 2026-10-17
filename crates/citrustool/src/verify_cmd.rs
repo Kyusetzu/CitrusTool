@@ -6,7 +6,8 @@ use anyhow::Result;
 use citrus_core::output::Cancel;
 use citrus_core::verify::VerifyReport;
 
-use crate::info_cmd::load_keys;
+use crate::front::summary::Summary;
+use crate::info_cmd::{inspect_opened, load_keys};
 use crate::open_cmd::{is_container, open_input, supported_kind, verify_opened};
 
 /// Why `verify` exits with a failure: the report found problems.
@@ -22,22 +23,27 @@ pub fn run_verify(file: &Path, keys: Option<&Path>) -> Result<()> {
     crate::ops::print(crate::ops::verify(file, keys, &cancel)?)
 }
 
-/// The report `citrustool verify` prints for `file`, and the failure it then exits with.
-pub(crate) fn verify_outcome(
+/// The report `citrustool verify` prints for `file`, the failure it then exits with, and the
+/// summary of the title (for a CIA, CCI or NCCH); a CIA's summary takes its signatures from the
+/// verification.
+pub(crate) fn verify_parts(
     file: &Path,
     keys: Option<&Path>,
     cancel: &Cancel,
-) -> Result<(String, Option<anyhow::Error>)> {
+) -> Result<(String, Option<anyhow::Error>, Option<Summary>)> {
     let kind = supported_kind(file)?;
-    let report = if is_container(kind) {
+    let (report, summary) = if is_container(kind) {
         let (opened, keys) = open_input(file, || load_keys(keys), |keys| keys)?;
-        verify_opened(&opened, &keys, cancel)?
+        let report = verify_opened(&opened, &keys, cancel)?;
+        let signatures = report.signatures.clone();
+        let (_, summary) = inspect_opened(file, &opened, &keys, |_| Ok(signatures));
+        (report, summary)
     } else {
         crate::plain_cmd::note_unused_keys(keys, kind);
-        crate::plain_cmd::verify(file, kind, cancel)?
+        (crate::plain_cmd::verify(file, kind, cancel)?, None)
     };
     let failure = (!report.ok()).then(|| VerifyFailed(report.findings.len()).into());
-    Ok((render_report(&report), failure))
+    Ok((render_report(&report), failure, summary))
 }
 
 /// The text report: signatures, hashes, findings, then the result line. A check row is the object
