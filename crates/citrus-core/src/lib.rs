@@ -4,6 +4,7 @@ pub mod decrypt;
 pub mod detect;
 pub mod elf_export;
 pub mod error;
+pub mod es_file;
 pub mod extract;
 pub mod formats;
 pub mod info;

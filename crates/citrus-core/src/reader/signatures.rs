@@ -13,7 +13,7 @@ use std::fmt;
 
 use crate::crypto::rsa_pkcs1_sha256_verify;
 use crate::error::{ReadError, names};
-use crate::formats::es::SignatureType;
+use crate::formats::es::{Certificate, SignatureType, parse_cert_chain};
 use crate::formats::read_u32_be;
 use crate::io::{ReadAt, read_bounded};
 use crate::keys::KeySet;
@@ -64,16 +64,16 @@ fn not_checked(reason: impl Into<String>) -> SignatureStatus {
 
 /// The certificate chain as signers: modulus by "<issuer>-<subject>", names that occur twice, and
 /// the names whose certificate is trusted up to Root.
-struct Signers {
+pub(crate) struct ChainSigners {
     /// Modulus and public exponent by "<issuer>-<subject>".
     keys: HashMap<String, (Vec<u8>, u32)>,
     ambiguous: HashSet<String>,
     trusted: HashSet<String>,
 }
 
-impl Signers {
+impl ChainSigners {
     /// Checks a signature of `signature_type` made by `issuer` over `message`.
-    fn check(
+    pub(crate) fn check(
         &self,
         issuer: &str,
         signature_type: u32,
@@ -109,6 +109,73 @@ impl Signers {
     }
 }
 
+/// Signers from the certificate chains `chains` (raw bytes, each a sequence of certificates): trust
+/// grows from Root down until no certificate is added. Two certificates of the same name inside one
+/// chain make that name ambiguous; a later chain only adds names the earlier ones lack (so a file's
+/// own chain can be checked next to the embedded retail one). Returns the signers and one check per
+/// certificate of the first chain, named `"certificate <subject>"`.
+pub(crate) fn chain_signers(
+    chains: &[&[u8]],
+) -> Result<(ChainSigners, Vec<SignatureCheck>), ReadError> {
+    let name = |c: &Certificate| format!("{}-{}", c.issuer, c.subject);
+    let mut signers = ChainSigners {
+        keys: HashMap::new(),
+        ambiguous: HashSet::new(),
+        trusted: HashSet::new(),
+    };
+    // (chain index, certificate)
+    let mut all: Vec<(usize, Certificate)> = Vec::new();
+    for (n, chain) in chains.iter().enumerate() {
+        let certificates = parse_cert_chain(chain)?;
+        let mut seen_here = HashSet::new();
+        for cert in certificates {
+            if !cert.modulus.is_empty() {
+                let key = name(&cert);
+                if !seen_here.insert(key.clone()) {
+                    signers.ambiguous.insert(key);
+                } else if n == 0 || !signers.keys.contains_key(&key) {
+                    signers
+                        .keys
+                        .insert(key, (cert.modulus.clone(), cert.exponent));
+                }
+            }
+            all.push((n, cert));
+        }
+    }
+    let mut statuses = vec![SignatureStatus::Invalid; all.len()];
+    loop {
+        let mut added = false;
+        for (i, (n, cert)) in all.iter().enumerate() {
+            let bytes = &chains[*n][cert.offset..cert.offset + cert.len];
+            statuses[i] = signers.check(
+                &cert.issuer,
+                read_u32_be(bytes, 0),
+                &cert.signature,
+                &bytes[cert.signed_range()],
+            );
+            if statuses[i] == SignatureStatus::Valid
+                && !cert.modulus.is_empty()
+                && signers.trusted.insert(name(cert))
+            {
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    let checks = all
+        .iter()
+        .zip(statuses)
+        .filter(|((n, _), _)| *n == 0)
+        .map(|((_, cert), status)| SignatureCheck {
+            object: format!("certificate {}", cert.subject),
+            status,
+        })
+        .collect();
+    Ok((signers, checks))
+}
+
 /// Checks every signature of `cia`. Contents that cannot be decrypted with `keys` get
 /// `NotChecked` for their NCCH signatures.
 pub fn check_signatures<S: ReadAt>(
@@ -130,46 +197,9 @@ pub fn check_signatures<S: ReadAt>(
     } else {
         Vec::new()
     };
-    let name = |c: &crate::formats::es::Certificate| format!("{}-{}", c.issuer, c.subject);
-    let mut signers = Signers {
-        keys: HashMap::new(),
-        ambiguous: HashSet::new(),
-        trusted: HashSet::new(),
-    };
-    for cert in cia.certificates().iter().filter(|c| !c.modulus.is_empty()) {
-        if signers
-            .keys
-            .insert(name(cert), (cert.modulus.clone(), cert.exponent))
-            .is_some()
-        {
-            signers.ambiguous.insert(name(cert));
-        }
-    }
-    // Trust grows from Root down the chain; repeat until no certificate is added.
-    let mut statuses = vec![SignatureStatus::Invalid; cia.certificates().len()];
-    loop {
-        let mut added = false;
-        for (i, cert) in cia.certificates().iter().enumerate() {
-            let bytes = &chain[cert.offset..cert.offset + cert.len];
-            statuses[i] = signers.check(
-                &cert.issuer,
-                read_u32_be(bytes, 0),
-                &cert.signature,
-                &bytes[cert.signed_range()],
-            );
-            if statuses[i] == SignatureStatus::Valid
-                && !cert.modulus.is_empty()
-                && signers.trusted.insert(name(cert))
-            {
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
-    }
-    for (cert, status) in cia.certificates().iter().zip(statuses) {
-        push(format!("certificate {}", cert.subject), status);
+    let (signers, certificate_checks) = chain_signers(&[&chain])?;
+    for check in certificate_checks {
+        push(check.object, check.status);
     }
 
     let ticket = read_bounded(
