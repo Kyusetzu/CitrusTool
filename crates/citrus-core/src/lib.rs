@@ -7,6 +7,7 @@ pub mod error;
 pub mod es_file;
 pub mod extract;
 pub mod formats;
+pub mod homebrew;
 pub mod info;
 pub mod io;
 pub mod keys;
