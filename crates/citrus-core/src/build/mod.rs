@@ -30,7 +30,7 @@ use crate::io::{CHUNK_LEN, Composite, FileSource, ReadAt, Segment, copy_range};
 use crate::keys::{AesKey, KeyKind, KeyName, KeySet, scramble};
 use crate::output::{Cancel, OutputError};
 use crate::output::{WriteOptions, write_file_atomic};
-use crate::project::{ContentPart, LoadedProject, RomFsIndex};
+use crate::project::{Container, ContentPart, LoadedProject, RomFsIndex};
 use crate::reader::cia::decrypt_title_key;
 
 /// Why `build` stopped. Nothing was written when it returns one.
@@ -650,6 +650,191 @@ pub fn build_modified_cia(
     )
 }
 
+/// The NCCH signatures of content `position` whose signed data the rebuilt `image` changed:
+/// `"<prefix>NCCH header"` and `"<prefix>access descriptor"`.
+fn broken_ncch_signatures(
+    project: &LoadedProject,
+    position: usize,
+    image: &dyn ReadAt,
+    prefix: &str,
+) -> Result<Vec<String>, BuildError> {
+    let part = &project.manifest.content[position];
+    let mut broken = Vec::new();
+    let mut new_header = vec![0u8; 0x200];
+    image
+        .read_exact_at(0, &mut new_header)
+        .map_err(|source| read_error("project", source))?;
+    let old_header = read_all(&project.root, &part.ncch.header.file, 0x200)?;
+    if new_header[0x100..] != old_header[0x100..] {
+        broken.push(format!("{prefix}NCCH header"));
+    }
+    // Only the edited ExHeader's bytes are kept, not the original ones, so the access
+    // descriptor (which signs 0x500..0x800) is checked directly.
+    if let (true, Some(blob)) = (project.changes[position].exheader, &part.ncch.exheader) {
+        let exheader = read_all(&project.root, &blob.file, 0x800)?;
+        let valid = crate::crypto::rsa_pkcs1_sha256_verify(
+            &exheader[0x500..0x800],
+            &exheader[0x400..0x500],
+            &crate::pki::ACCESS_DESC_MODULUS,
+            crate::pki::PUBLIC_EXPONENT,
+        );
+        if !valid {
+            broken.push(format!("{prefix}access descriptor"));
+        }
+    }
+    Ok(broken)
+}
+
+/// The single content of an NCCH project, after the checks every NCCH build makes first.
+fn ncch_project_part<'a>(
+    project: &'a LoadedProject,
+    target: &Path,
+    cancel: &Cancel,
+) -> Result<&'a ContentPart, BuildError> {
+    if project.manifest.container != Container::Ncch {
+        return Err(BuildError::Invalid(
+            "this is a CIA project; build it as a CIA".to_string(),
+        ));
+    }
+    if is_inside(&project.root, target) {
+        return Err(BuildError::TargetInsideProject {
+            target: target.to_path_buf(),
+        });
+    }
+    if cancel.is_cancelled() {
+        return Err(BuildError::Cancelled);
+    }
+    Ok(&project.manifest.content[0])
+}
+
+/// Streams `image` into `target` atomically; `check` runs after the last byte and may stop the
+/// commit. Returns the bytes written.
+fn write_image(
+    image: &dyn ReadAt,
+    target: &Path,
+    inputs: &[&Path],
+    force: bool,
+    cancel: &Cancel,
+    check: &mut dyn FnMut(&[u8; 32]) -> Option<Stop>,
+) -> Result<u64, BuildError> {
+    let mut stop = None;
+    let result = write_file_atomic(
+        target,
+        inputs,
+        WriteOptions {
+            force,
+            private: false,
+        },
+        |w| {
+            let hash = copy_all(image, w, cancel, &mut stop)?;
+            if let Some(reason) = check(&hash) {
+                stop = Some(reason);
+                return Err(io::Error::other("the NCCH was not committed"));
+            }
+            Ok(())
+        },
+    );
+    match (result, stop) {
+        (Ok(()), _) => Ok(image.len()),
+        (Err(_), Some(Stop::Cancelled)) => Err(BuildError::Cancelled),
+        (Err(_), Some(Stop::NotIdentical)) => Err(BuildError::NotIdentical),
+        (Err(_), Some(Stop::WrongKeys { what, keys })) => Err(BuildError::WrongKeys { what, keys }),
+        (Err(_), Some(Stop::Changed { path })) => Err(BuildError::ChangedDuringBuild { path }),
+        (Err(err), None) => {
+            if cancel.is_cancelled() {
+                Err(BuildError::Cancelled)
+            } else {
+                Err(err.into())
+            }
+        }
+    }
+}
+
+/// Builds the NCCH file of the unchanged NCCH `project` at `target`, encrypted like the original.
+/// The file appears only when its SHA-256 equals the source's.
+pub fn build_ncch_file(
+    project: &LoadedProject,
+    keys: &KeySet,
+    target: &Path,
+    inputs: &[&Path],
+    force: bool,
+    cancel: &Cancel,
+) -> Result<BuildSummary, BuildError> {
+    let part = ncch_project_part(project, target, cancel)?;
+    if let Some(path) = project.first_change() {
+        return Err(BuildError::Modified { path });
+    }
+    let image = build_ncch_image(project, part, keys, cancel)?;
+    let bytes = write_image(&*image, target, inputs, force, cancel, &mut |hash| {
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        if hex == part.sha256 {
+            None
+        } else {
+            let suspects = ncch_suspects(project, part);
+            Some(if suspects.is_empty() {
+                Stop::NotIdentical
+            } else {
+                Stop::WrongKeys {
+                    what: "NCCH".to_string(),
+                    keys: suspects,
+                }
+            })
+        }
+    })?;
+    Ok(BuildSummary {
+        bytes,
+        identical: true,
+        broken_signatures: Vec::new(),
+    })
+}
+
+/// Builds the changed NCCH `project` (or, with `NoCrypto`, an unencrypted copy of an unchanged
+/// one) at `target` with [`modified::build_modified_ncch`]. Nothing is committed when a project
+/// file changed since `load`.
+pub fn build_modified_ncch_file(
+    project: &LoadedProject,
+    mode: CryptoMode,
+    keys: &KeySet,
+    target: &Path,
+    inputs: &[&Path],
+    force: bool,
+    cancel: &Cancel,
+) -> Result<BuildSummary, BuildError> {
+    let part = ncch_project_part(project, target, cancel)?;
+    let patches = crate::layeredfs::read_patches(project)?;
+    let has_code = part
+        .ncch
+        .exefs
+        .iter()
+        .flat_map(|exefs| &exefs.files)
+        .any(|file| file.name == ".code");
+    if !patches.is_empty() && !has_code {
+        return Err(BuildError::Invalid(
+            "patches/ holds patches, but the NCCH has no code".to_string(),
+        ));
+    }
+    let ncch = modified::build_modified_ncch(
+        project,
+        part,
+        &project.changes[0],
+        &patches,
+        mode,
+        keys,
+        cancel,
+    )?;
+    let broken_signatures = broken_ncch_signatures(project, 0, &*ncch.image, "")?;
+    let bytes = write_image(&*ncch.image, target, inputs, force, cancel, &mut |_| {
+        project
+            .changed_since_load()
+            .map(|path| Stop::Changed { path })
+    })?;
+    Ok(BuildSummary {
+        bytes,
+        identical: false,
+        broken_signatures,
+    })
+}
+
 /// The project path of content 0's `icon.bin` when it was edited.
 fn edited_icon(project: &LoadedProject) -> Option<&str> {
     let position = project
@@ -802,28 +987,12 @@ fn build_modified_cia_with_hook(
         broken_signatures.push("TMD".to_string());
     }
     for b in &built {
-        let mut new_header = vec![0u8; 0x200];
-        b.image
-            .read_exact_at(0, &mut new_header)
-            .map_err(|source| read_error("project", source))?;
-        let old_header = read_all(root, &b.part.ncch.header.file, 0x200)?;
-        if new_header[0x100..] != old_header[0x100..] {
-            broken_signatures.push(format!("content {:04x} NCCH header", b.part.index));
-        }
-        // Only the edited ExHeader's bytes are kept, not the original ones, so the access
-        // descriptor (which signs 0x500..0x800) is checked directly.
-        if let (true, Some(blob)) = (project.changes[b.position].exheader, &b.part.ncch.exheader) {
-            let exheader = read_all(root, &blob.file, 0x800)?;
-            let valid = crate::crypto::rsa_pkcs1_sha256_verify(
-                &exheader[0x500..0x800],
-                &exheader[0x400..0x500],
-                &crate::pki::ACCESS_DESC_MODULUS,
-                crate::pki::PUBLIC_EXPONENT,
-            );
-            if !valid {
-                broken_signatures.push(format!("content {:04x} access descriptor", b.part.index));
-            }
-        }
+        broken_signatures.extend(broken_ncch_signatures(
+            project,
+            b.position,
+            &*b.image,
+            &format!("content {:04x} ", b.part.index),
+        )?);
     }
 
     let mut blobs = vec![
@@ -945,8 +1114,9 @@ mod tests {
     use crate::output::Cancel;
     use crate::project::LoadedProject;
     use crate::reader::CiaReader;
+    use crate::reader::NcchReader;
     use crate::test_support::cia::{CiaSpec, build_cia as build_sample_cia};
-    use crate::test_support::ncch::dummy_keys;
+    use crate::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
     use std::path::PathBuf;
 
     fn extracted(spec: CiaSpec) -> (tempfile::TempDir, Vec<u8>, PathBuf) {
@@ -965,6 +1135,31 @@ mod tests {
         )
         .unwrap();
         (dir, cia, root)
+    }
+
+    /// Writes `ncch` as a file and extracts it into `<dir>/project`.
+    fn extracted_ncch(ncch: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.cxi");
+        std::fs::write(&path, ncch).unwrap();
+        let root = dir.path().join("project");
+        let reader = NcchReader::open(FileSource::open(&path).unwrap(), &dummy_keys()).unwrap();
+        crate::extract::extract_ncch_file(&reader, "x.cxi", &root, &[], false, &Cancel::default())
+            .unwrap();
+        (dir, root)
+    }
+
+    fn sample_ncch(spec: NcchSpec) -> Vec<u8> {
+        build_ncch_spec(&spec, &dummy_keys())
+    }
+
+    fn plain(mut spec: NcchSpec) -> NcchSpec {
+        spec.other_flags |= 0x04;
+        spec
+    }
+
+    fn load_project(root: &std::path::Path) -> LoadedProject {
+        LoadedProject::load(root, &Cancel::default()).unwrap()
     }
 
     /// Checks every content's rebuilt NCCH against the CIA's content without its CBC layer.
@@ -1249,6 +1444,172 @@ mod tests {
         let target = dir.path().join("modified.cia");
         let err = build_modified(&root, &target, CryptoMode::NoCrypto, &KeySet::new()).unwrap_err();
         assert!(err.to_string().contains("0000/exefs/icon.bin"), "{err}");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn ncch_project_rebuilds_identically() {
+        for ncch in [
+            sample_ncch(NcchSpec::sample_cxi_with_romfs(true)),
+            sample_ncch(plain(NcchSpec::sample_cxi_with_romfs(false))),
+            sample_ncch(NcchSpec::sample_cfa_with_romfs()),
+        ] {
+            let (dir, root) = extracted_ncch(&ncch);
+            let target = dir.path().join("rebuilt.cxi");
+            let summary = build_ncch_file(
+                &load_project(&root),
+                &dummy_keys(),
+                &target,
+                &[],
+                false,
+                &Cancel::default(),
+            )
+            .unwrap();
+            assert!(summary.identical);
+            assert!(std::fs::read(&target).unwrap() == ncch);
+        }
+    }
+
+    fn edit_ncch_project(root: &std::path::Path) {
+        std::fs::write(root.join("0000/romfs/a.txt"), b"a longer greeting").unwrap();
+        std::fs::write(root.join("patches/fix.ips"), ips(0x10, &[0xEE])).unwrap();
+    }
+
+    fn all_good(path: &std::path::Path, keys: &KeySet) -> bool {
+        let reader = NcchReader::open(FileSource::open(path).unwrap(), keys).unwrap();
+        crate::reader::check_ncch(&reader)
+            .unwrap()
+            .iter()
+            .all(|check| matches!(check.outcome, crate::reader::CheckOutcome::Good))
+    }
+
+    #[test]
+    fn modified_ncch_project_builds_unencrypted() {
+        let (dir, root) = extracted_ncch(&sample_ncch(NcchSpec::sample_cxi_with_romfs(true)));
+        edit_ncch_project(&root);
+        let target = dir.path().join("modified.cxi");
+        let summary = build_modified_ncch_file(
+            &load_project(&root),
+            CryptoMode::NoCrypto,
+            &KeySet::new(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert!(!summary.identical);
+        assert_eq!(summary.broken_signatures, ["NCCH header"]);
+        assert!(all_good(&target, &KeySet::new()));
+    }
+
+    #[test]
+    fn keep_crypto_ncch_needs_keys() {
+        let (dir, root) = extracted_ncch(&sample_ncch(NcchSpec::sample_cxi_with_romfs(true)));
+        edit_ncch_project(&root);
+        let target = dir.path().join("modified.cxi");
+        build_modified_ncch_file(
+            &load_project(&root),
+            CryptoMode::KeepCrypto,
+            &dummy_keys(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        let reader = NcchReader::open(FileSource::open(&target).unwrap(), &KeySet::new()).unwrap();
+        assert!(
+            !reader.missing_keys().is_empty(),
+            "the output must stay encrypted"
+        );
+        assert!(all_good(&target, &dummy_keys()));
+    }
+
+    #[test]
+    fn cia_build_of_an_ncch_project_is_refused() {
+        let (dir, root) = extracted_ncch(&sample_ncch(NcchSpec::sample_cxi_with_romfs(true)));
+        let target = dir.path().join("x.cia");
+        let project = load_project(&root);
+        let identical = build_cia(
+            &project,
+            &dummy_keys(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        assert!(
+            matches!(identical, Err(BuildError::Invalid(_))),
+            "{identical:?}"
+        );
+        let modified = build_modified_cia(
+            &project,
+            CryptoMode::NoCrypto,
+            &KeySet::new(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        assert!(
+            matches!(modified, Err(BuildError::Invalid(_))),
+            "{modified:?}"
+        );
+    }
+
+    #[test]
+    fn ncch_build_of_a_cia_project_is_refused() {
+        let (dir, _cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), true));
+        let target = dir.path().join("x.cxi");
+        let project = load_project(&root);
+        let identical = build_ncch_file(
+            &project,
+            &dummy_keys(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        assert!(
+            matches!(identical, Err(BuildError::Invalid(_))),
+            "{identical:?}"
+        );
+        let modified = build_modified_ncch_file(
+            &project,
+            CryptoMode::NoCrypto,
+            &KeySet::new(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        assert!(
+            matches!(modified, Err(BuildError::Invalid(_))),
+            "{modified:?}"
+        );
+    }
+
+    #[test]
+    fn ncch_file_changed_after_load_fails() {
+        let (dir, root) = extracted_ncch(&sample_ncch(NcchSpec::sample_cxi_with_romfs(true)));
+        edit_ncch_project(&root);
+        let project = load_project(&root);
+        std::fs::write(root.join("0000/exefs/icon.bin"), vec![0x55; 0x36C0]).unwrap();
+        let target = dir.path().join("modified.cxi");
+        let result = build_modified_ncch_file(
+            &project,
+            CryptoMode::NoCrypto,
+            &KeySet::new(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        assert!(
+            matches!(result, Err(BuildError::ChangedDuringBuild { ref path }) if path == "0000/exefs/icon.bin"),
+            "{result:?}"
+        );
         assert!(!target.exists());
     }
 
