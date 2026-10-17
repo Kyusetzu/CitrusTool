@@ -69,7 +69,9 @@ impl NcsdHeader {
                     what: "NCSD partition offsets",
                 });
             }
-            end = offset + size;
+            end = offset.checked_add(size).ok_or(FormatError::OutOfBounds {
+                what: "NCSD partitions",
+            })?;
             partitions[i] = Some(Partition {
                 index: i as u8,
                 offset,
@@ -226,6 +228,18 @@ mod tests {
         let mut bad = image[..0x4000].to_vec();
         bad[0x100] = b'X';
         assert!(NcsdHeader::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn overflowing_partition_table_is_refused_not_panicking() {
+        let (_, mut image) = sample();
+        image[0x188 + 6] = 23; // 2^32-byte blocks
+        image[0x104..0x108].copy_from_slice(&u32::MAX.to_le_bytes());
+        for i in 0..8 {
+            image[0x120 + 8 * i..0x124 + 8 * i].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
+            image[0x124 + 8 * i..0x128 + 8 * i].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        assert!(NcsdHeader::parse(&image[..0x4000]).is_err());
     }
 
     #[test]
