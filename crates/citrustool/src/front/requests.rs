@@ -193,7 +193,7 @@ impl BuildRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::fixture::fixture;
+    use crate::front::testing::fixture;
     use citrus_core::test_support::cci::{CciSpec, build_cci};
     use citrus_core::test_support::ncch::dummy_keys;
 

@@ -542,4 +542,23 @@ mod tests {
         }
         assert!(!f.dir.path().join("game").exists());
     }
+
+    #[test]
+    fn relative_extract_output_lands_in_the_browsed_folder() {
+        let f = fixture();
+        let mut app = app_at(f.dir.path(), &f.keys, "game.cia");
+        app.handle(key(KeyCode::Char('x')));
+        for _ in 0..400 {
+            app.handle(key(KeyCode::Backspace));
+        }
+        for c in "relative".chars() {
+            app.handle(key(KeyCode::Char(c)));
+        }
+        app.handle(key(KeyCode::Enter));
+        assert!(
+            f.dir.path().join("relative/citrus.toml").exists(),
+            "{}",
+            screen(&app, 120, 40)
+        );
+    }
 }

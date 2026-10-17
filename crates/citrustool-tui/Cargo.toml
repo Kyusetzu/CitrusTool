@@ -14,5 +14,6 @@ clap.workspace = true
 ratatui.workspace = true
 
 [dev-dependencies]
+citrustool = { workspace = true, features = ["test-support"] }
 citrus-core = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

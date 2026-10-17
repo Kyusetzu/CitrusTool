@@ -15,6 +15,7 @@ eframe.workspace = true
 rfd.workspace = true
 
 [dev-dependencies]
+citrustool = { workspace = true, features = ["test-support"] }
 citrus-core = { workspace = true, features = ["test-support"] }
 egui_kittest.workspace = true
 tempfile.workspace = true

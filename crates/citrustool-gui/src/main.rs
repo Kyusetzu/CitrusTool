@@ -1,5 +1,8 @@
 //! `citrustool-gui`: a desktop UI for CitrusTool's info, verify, extract and build.
 
+// no console window next to the GUI on Windows; startup errors are shown in a dialog instead
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -27,7 +30,7 @@ fn main() -> ExitCode {
     let dir = match cli.dir.map_or_else(std::env::current_dir, Ok) {
         Ok(dir) => dir,
         Err(err) => {
-            eprintln!("error: cannot determine the folder to start in: {err}");
+            startup_error(&format!("cannot determine the folder to start in: {err}"));
             return ExitCode::FAILURE;
         }
     };
@@ -45,8 +48,22 @@ fn main() -> ExitCode {
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: cannot open the window: {err}");
+            startup_error(&format!("cannot open the window: {err}"));
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Reports an error before or instead of the window: on stderr, and on Windows (where release
+/// builds have no console) in a message box.
+fn startup_error(message: &str) {
+    eprintln!("error: {message}");
+    #[cfg(windows)]
+    {
+        let _ = rfd::MessageDialog::new()
+            .set_title("CitrusTool")
+            .set_description(message)
+            .set_level(rfd::MessageLevel::Error)
+            .show();
     }
 }

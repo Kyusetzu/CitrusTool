@@ -26,6 +26,10 @@ pub enum EntryKind {
 pub const DETECT_AT_ONCE: usize = 256;
 /// How many pending files one UI tick detects.
 pub const DETECT_PER_TICK: usize = 64;
+/// How long a listing may spend detecting at once, and one UI tick: slow (network) folders then
+/// fill in over several frames instead of freezing the UI.
+pub const DETECT_TIME_AT_ONCE: std::time::Duration = std::time::Duration::from_millis(100);
+pub const DETECT_TIME_PER_TICK: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// The kind of the regular file at `path`.
 pub fn file_kind(path: &Path) -> EntryKind {
@@ -144,16 +148,24 @@ impl Listing {
 
     /// Detects up to `budget` pending entries, the selected one first. Returns whether any remain.
     pub fn detect_pending(&mut self, budget: usize) -> bool {
+        self.detect_pending_within(budget, std::time::Duration::MAX)
+    }
+
+    /// Detects up to `budget` pending entries within `time`, the selected one first (always).
+    /// Returns whether any remain.
+    pub fn detect_pending_within(&mut self, budget: usize, time: std::time::Duration) -> bool {
+        let started = std::time::Instant::now();
         self.resolve_selected();
         let mut left = budget;
         for entry in &mut self.entries {
-            if left == 0 {
+            if entry.kind != EntryKind::Pending {
+                continue;
+            }
+            if left == 0 || started.elapsed() >= time {
                 return true;
             }
-            if entry.kind == EntryKind::Pending {
-                entry.kind = file_kind(&entry.path);
-                left -= 1;
-            }
+            entry.kind = file_kind(&entry.path);
+            left -= 1;
         }
         false
     }
@@ -180,7 +192,7 @@ impl Listing {
             .and_then(|name| self.entries.iter().position(|e| e.name == name))
             .unwrap_or(0)
             .min(self.entries.len().saturating_sub(1));
-        self.detect_pending(DETECT_AT_ONCE);
+        self.detect_pending_within(DETECT_AT_ONCE, DETECT_TIME_AT_ONCE);
     }
 
     pub fn move_by(&mut self, delta: isize) {
@@ -234,7 +246,7 @@ impl Listing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::fixture::fixture;
+    use crate::front::testing::fixture;
 
     fn names_and_kinds(entries: &[Entry]) -> Vec<(String, EntryKind)> {
         entries
@@ -320,6 +332,30 @@ mod tests {
         listing.resolve_selected();
         assert_eq!(listing.selected().unwrap().kind, EntryKind::Other);
         while listing.detect_pending(DETECT_PER_TICK) {}
+        assert_eq!(pending(&listing), 0);
+    }
+
+    #[test]
+    fn detection_stops_at_its_time_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..(DETECT_AT_ONCE + 300) {
+            std::fs::write(dir.path().join(format!("f{i:04}.bin")), b"x").unwrap();
+        }
+        let mut listing = Listing::new(dir.path().into());
+        let pending = |l: &Listing| {
+            l.entries
+                .iter()
+                .filter(|e| e.kind == EntryKind::Pending)
+                .count()
+        };
+        let before = pending(&listing);
+        assert!(listing.detect_pending_within(usize::MAX, std::time::Duration::ZERO));
+        assert_eq!(
+            pending(&listing),
+            before,
+            "a spent time budget detects nothing more"
+        );
+        assert!(!listing.detect_pending_within(usize::MAX, std::time::Duration::from_secs(60)));
         assert_eq!(pending(&listing), 0);
     }
 }

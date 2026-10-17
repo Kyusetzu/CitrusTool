@@ -8,6 +8,29 @@ use crate::ops::Outcome;
 use anyhow::{Result, anyhow};
 use citrus_core::output::Cancel;
 
+/// The name of the threads jobs run on.
+pub const JOB_THREAD: &str = "citrustool-job";
+
+/// Whether the panic hook prints a panic of the thread named `name`: a job's panic is caught and
+/// shown as an error report, so its message must not also reach the terminal behind a UI.
+pub fn prints_panic_of(name: Option<&str>) -> bool {
+    name != Some(JOB_THREAD)
+}
+
+/// Installs, once per process, a panic hook in front of the current one that stays quiet for job
+/// threads (see [`prints_panic_of`]).
+fn quiet_job_panics() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if prints_panic_of(thread::current().name()) {
+                previous(info);
+            }
+        }));
+    });
+}
+
 /// One action in progress.
 pub struct Job {
     pub what: String,
@@ -24,9 +47,14 @@ impl Job {
         let cancel = Cancel::default();
         let (tx, rx) = mpsc::channel();
         let job_cancel = cancel.clone();
-        thread::spawn(move || {
-            let _ = tx.send(run(f, &job_cancel));
-        });
+        quiet_job_panics();
+        let spawned = thread::Builder::new()
+            .name(JOB_THREAD.to_string())
+            .spawn(move || {
+                let _ = tx.send(run(f, &job_cancel));
+            });
+        // a failed spawn drops the sender: poll then reports "ended without a result"
+        drop(spawned);
         Job {
             what: what.into(),
             cancel,
@@ -139,5 +167,20 @@ mod tests {
         job.cancel();
         assert!(job.is_cancelled());
         assert!(finish(&job).0.is_err());
+    }
+
+    #[test]
+    fn jobs_run_on_named_threads_whose_panics_stay_quiet() {
+        let job = Job::spawn("naming", |_| {
+            Ok(Outcome {
+                text: std::thread::current().name().unwrap_or("").to_string(),
+                notes: Vec::new(),
+                failure: None,
+            })
+        });
+        assert_eq!(finish(&job).0.unwrap().text, JOB_THREAD);
+        assert!(!prints_panic_of(Some(JOB_THREAD)));
+        assert!(prints_panic_of(Some("main")));
+        assert!(prints_panic_of(None));
     }
 }

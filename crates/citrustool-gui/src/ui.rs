@@ -150,6 +150,17 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
         return;
     }
     let pressed = |key| ui.ctx().input(|i| i.key_pressed(key));
+    let navigation = [
+        egui::Key::ArrowDown,
+        egui::Key::ArrowUp,
+        egui::Key::PageDown,
+        egui::Key::PageUp,
+        egui::Key::Home,
+        egui::Key::End,
+    ];
+    if navigation.into_iter().any(pressed) {
+        state.reveal_selection = true;
+    }
     if pressed(egui::Key::ArrowDown) {
         state.listing.move_by(1);
     }
@@ -186,11 +197,29 @@ fn top_bar(ui: &mut Ui, state: &mut GuiState) {
         {
             state.open(dir);
         }
-        ui.label(RichText::new(state.listing.dir.display().to_string()).monospace());
+        // a typed path also works where no native folder dialog is available
+        let label = ui.label("Folder");
+        let field = ui
+            .add(egui::TextEdit::singleline(&mut state.path_input).desired_width(f32::INFINITY))
+            .labelled_by(label.id);
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            state.open_typed();
+        } else if !field.has_focus() {
+            state.path_input = state.listing.dir.display().to_string();
+        }
     });
     ui.horizontal(|ui| {
+        let start = state
+            .keys
+            .as_ref()
+            .and_then(|k| k.parent().map(std::path::Path::to_path_buf))
+            .or_else(|| {
+                citrus_core::keys::default_key_file()
+                    .and_then(|f| f.parent().map(std::path::Path::to_path_buf))
+            })
+            .unwrap_or_else(|| state.listing.dir.clone());
         if ui.button("Key file…").clicked()
-            && let Some(file) = rfd::FileDialog::new().pick_file()
+            && let Some(file) = rfd::FileDialog::new().set_directory(start).pick_file()
         {
             state.keys = Some(file);
         }
@@ -225,42 +254,45 @@ fn folder_list(ui: &mut Ui, state: &mut GuiState) {
     let row = folder_row_height(ui.spacing());
     let mut clicked = None;
     let mut activated = None;
-    egui::ScrollArea::vertical().auto_shrink(false).show_rows(
-        ui,
-        row,
-        state.listing.entries.len(),
-        |ui, rows| {
-            for i in rows {
-                let entry = &state.listing.entries[i];
-                ui.horizontal(|ui| {
-                    ui.set_height(row);
-                    let kind = kind_label(&entry.kind);
-                    let colour = match entry.kind {
-                        EntryKind::Title(_) => Color32::LIGHT_BLUE,
-                        EntryKind::Unreadable(_) => Color32::LIGHT_RED,
-                        _ => ui.visuals().weak_text_color(),
-                    };
-                    ui.add_sized(
-                        [64.0, 16.0],
-                        egui::Label::new(RichText::new(kind).color(colour)),
-                    );
-                    let mut name = RichText::new(&entry.name);
-                    if entry.kind == EntryKind::Project {
-                        name = name.strong();
-                    }
-                    let response = ui.selectable_label(state.listing.selected == i, name);
-                    if let EntryKind::Unreadable(reason) = &entry.kind {
-                        response.clone().on_hover_text(reason);
-                    }
-                    if response.double_clicked() {
-                        activated = Some(i);
-                    } else if response.clicked() {
-                        clicked = Some(i);
-                    }
-                });
-            }
-        },
-    );
+    let mut area = egui::ScrollArea::vertical().auto_shrink(false);
+    if std::mem::take(&mut state.reveal_selection) {
+        // only visible rows are laid out, so the selection is scrolled to explicitly
+        let pitch = row + ui.spacing().item_spacing.y;
+        let middle = (ui.available_height() / 2.0).max(0.0);
+        area =
+            area.vertical_scroll_offset((pitch * state.listing.selected as f32 - middle).max(0.0));
+    }
+    area.show_rows(ui, row, state.listing.entries.len(), |ui, rows| {
+        for i in rows {
+            let entry = &state.listing.entries[i];
+            ui.horizontal(|ui| {
+                ui.set_height(row);
+                let kind = kind_label(&entry.kind);
+                let colour = match entry.kind {
+                    EntryKind::Title(_) => Color32::LIGHT_BLUE,
+                    EntryKind::Unreadable(_) => Color32::LIGHT_RED,
+                    _ => ui.visuals().weak_text_color(),
+                };
+                ui.add_sized(
+                    [64.0, 16.0],
+                    egui::Label::new(RichText::new(kind).color(colour)),
+                );
+                let mut name = RichText::new(&entry.name);
+                if entry.kind == EntryKind::Project {
+                    name = name.strong();
+                }
+                let response = ui.selectable_label(state.listing.selected == i, name);
+                if let EntryKind::Unreadable(reason) = &entry.kind {
+                    response.clone().on_hover_text(reason);
+                }
+                if response.double_clicked() {
+                    activated = Some(i);
+                } else if response.clicked() {
+                    clicked = Some(i);
+                }
+            });
+        }
+    });
     if let Some(i) = clicked {
         state.listing.selected = i;
         state.listing.resolve_selected();
@@ -268,6 +300,12 @@ fn folder_list(ui: &mut Ui, state: &mut GuiState) {
     if let Some(i) = activated {
         state.activate(i);
     }
+}
+
+/// The height of one report line, the same in drawing and in `show_rows` (as for the folder
+/// list), so long reports scroll exactly.
+pub fn report_row_height(style: &egui::Style) -> f32 {
+    style.spacing.interact_size.y
 }
 
 fn report(ui: &mut Ui, state: &mut GuiState) {
@@ -306,7 +344,7 @@ fn report(ui: &mut Ui, state: &mut GuiState) {
     }
     ui.separator();
     // only the visible rows are laid out, so a report of any length draws quickly
-    let row = ui.text_style_height(&egui::TextStyle::Monospace);
+    let row = report_row_height(ui.style());
     let mut area = egui::ScrollArea::both().auto_shrink(false);
     match jump {
         Some(ScrollTo::Top) => area = area.vertical_scroll_offset(0.0),
@@ -318,7 +356,10 @@ fn report(ui: &mut Ui, state: &mut GuiState) {
     }
     area.show_rows(ui, row, report.lines.len(), |ui, rows| {
         for line in &report.lines[rows] {
-            ui.label(RichText::new(line).monospace());
+            ui.horizontal(|ui| {
+                ui.set_height(row);
+                ui.label(RichText::new(line).monospace());
+            });
         }
     });
     // a jump clicked now is applied on the next frame
@@ -382,52 +423,13 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use citrus_core::keys::{KeyFileFormat, write_key_file};
+
     use citrus_core::output::Cancel;
-    use citrus_core::test_support::cia::{CiaSpec, build_cia};
-    use citrus_core::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
+
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
-    use std::path::PathBuf;
 
-    pub(crate) struct Fixture {
-        pub dir: tempfile::TempDir,
-        pub keys: PathBuf,
-    }
-
-    /// A folder with a sample CIA, a CXI, a project extracted from the CIA, a text file and a key
-    /// file in `keys/`.
-    pub(crate) fn fixture() -> Fixture {
-        let dir = tempfile::tempdir().unwrap();
-        let keys = dummy_keys();
-        let root = dir.path();
-        std::fs::write(
-            root.join("game.cia"),
-            build_cia(&CiaSpec::sample_with_romfs(&keys, false), &keys),
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("app.cxi"),
-            build_ncch_spec(&NcchSpec::sample_cxi_with_romfs(false), &keys),
-        )
-        .unwrap();
-        std::fs::write(root.join("notes.txt"), b"hello").unwrap();
-        std::fs::create_dir(root.join("keys")).unwrap();
-        let key_file = root.join("keys/keys.txt");
-        std::fs::write(&key_file, write_key_file(&keys, KeyFileFormat::Azahar)).unwrap();
-        citrustool::ops::extract(
-            &root.join("game.cia"),
-            &root.join("project"),
-            Some(&key_file),
-            false,
-            &Cancel::default(),
-        )
-        .unwrap();
-        Fixture {
-            dir,
-            keys: key_file,
-        }
-    }
+    pub(crate) use citrustool::front::testing::{Fixture, fixture};
 
     pub(crate) fn harness(state: GuiState) -> Harness<'static, GuiState> {
         let mut harness = Harness::builder()
@@ -781,6 +783,71 @@ pub(crate) mod tests {
         assert!(
             ((second.min.y - first.min.y) - pitch).abs() < 0.5,
             "rows are {} apart, show_rows assumes {pitch}",
+            second.min.y - first.min.y
+        );
+    }
+
+    #[test]
+    fn keyboard_selection_scrolls_into_view() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..200 {
+            std::fs::write(dir.path().join(format!("f{i:04}.bin")), b"x").unwrap();
+        }
+        let mut harness = harness(GuiState::new(dir.path().into(), None));
+        assert!(harness.query_by_label("f0199.bin").is_none());
+        harness.key_press(egui::Key::End);
+        harness.run_steps(20);
+        assert!(harness.query_by_label("f0199.bin").is_some());
+        harness.key_press(egui::Key::Home);
+        harness.run_steps(20);
+        assert!(harness.query_by_label("f0000.bin").is_some());
+    }
+
+    #[test]
+    fn drop_is_ignored_while_a_dialog_is_open() {
+        let f = fixture();
+        let mut state = state_at(&f, "game.cia");
+        state.extract_dialog();
+        state.drop_path(&f.dir.path().join("keys"));
+        assert_eq!(state.listing.dir, f.dir.path());
+        assert!(matches!(state.status, Some(Status::Info(_))));
+    }
+
+    #[test]
+    fn a_typed_path_opens_a_folder() {
+        let f = fixture();
+        let mut state = state_at(&f, "..");
+        state.path_input = f.dir.path().join("keys").display().to_string();
+        state.open_typed();
+        assert_eq!(state.listing.dir, f.dir.path().join("keys"));
+        state.path_input = f.dir.path().join("nope").display().to_string();
+        state.open_typed();
+        assert_eq!(state.listing.dir, f.dir.path().join("keys"));
+        assert!(matches!(state.status, Some(Status::Error(_))));
+        let harness = harness(state);
+        harness.get_by_label("Folder");
+    }
+
+    #[test]
+    fn report_lines_have_the_height_show_rows_assumes() {
+        let mut state = GuiState::new(".".into(), None);
+        state.run_now = true;
+        state.start("lines", |_| {
+            Ok(citrustool::ops::Outcome {
+                text: "first line\nsecond line\n".into(),
+                notes: Vec::new(),
+                failure: None,
+            })
+        });
+        let harness = harness(state);
+        let first = harness.get_by_label("first line").rect();
+        let second = harness.get_by_label("second line").rect();
+        let style = egui::Style::default();
+        let row = report_row_height(&style);
+        let pitch = row + style.spacing.item_spacing.y;
+        assert!(
+            ((second.min.y - first.min.y) - pitch).abs() < 0.01,
+            "lines are {} apart, show_rows assumes {pitch}",
             second.min.y - first.min.y
         );
     }

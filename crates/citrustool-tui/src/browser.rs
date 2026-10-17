@@ -64,52 +64,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::app::App;
     use crate::app::tests::{key, screen};
-    use citrus_core::keys::{KeyFileFormat, write_key_file};
-    use citrus_core::output::Cancel;
-    use citrus_core::test_support::cia::{CiaSpec, build_cia};
-    use citrus_core::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
+
     use ratatui::crossterm::event::KeyCode;
-    use std::path::PathBuf;
 
-    /// A folder with a sample CIA, a CXI, a project extracted from the CIA, a text file, a
-    /// subfolder and a key file in `keys/`.
-    pub(crate) struct Fixture {
-        pub dir: tempfile::TempDir,
-        pub keys: PathBuf,
-    }
-
-    pub(crate) fn fixture() -> Fixture {
-        let dir = tempfile::tempdir().unwrap();
-        let keys = dummy_keys();
-        let root = dir.path();
-        std::fs::write(
-            root.join("game.cia"),
-            build_cia(&CiaSpec::sample_with_romfs(&keys, false), &keys),
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("app.cxi"),
-            build_ncch_spec(&NcchSpec::sample_cxi_with_romfs(false), &keys),
-        )
-        .unwrap();
-        std::fs::write(root.join("notes.txt"), b"hello").unwrap();
-        std::fs::create_dir(root.join("sub")).unwrap();
-        std::fs::create_dir(root.join("keys")).unwrap();
-        let key_file = root.join("keys/keys.txt");
-        std::fs::write(&key_file, write_key_file(&keys, KeyFileFormat::Azahar)).unwrap();
-        citrustool::ops::extract(
-            &root.join("game.cia"),
-            &root.join("project"),
-            Some(&key_file),
-            false,
-            &Cancel::default(),
-        )
-        .unwrap();
-        Fixture {
-            dir,
-            keys: key_file,
-        }
-    }
+    pub(crate) use citrustool::front::testing::fixture;
 
     #[test]
     fn navigation_moves_and_opens() {

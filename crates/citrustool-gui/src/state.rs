@@ -7,7 +7,7 @@ use std::time::Instant;
 use anyhow::Result;
 use citrus_core::output::Cancel;
 use citrustool::front::jobs::Job;
-use citrustool::front::listing::{DETECT_PER_TICK, EntryKind, Listing};
+use citrustool::front::listing::{DETECT_PER_TICK, DETECT_TIME_PER_TICK, EntryKind, Listing};
 use citrustool::front::requests::{BuildRequest, ExtractRequest};
 use citrustool::ops::Outcome;
 
@@ -99,6 +99,10 @@ pub struct GuiState {
     pub run_now: bool,
     /// Where the report view should jump on the next frame.
     pub scroll_to: Option<ScrollTo>,
+    /// The folder path as typed in the top bar.
+    pub path_input: String,
+    /// Scroll the folder list so that the selection is visible on the next frame.
+    pub reveal_selection: bool,
     job: Option<(Job, Instant)>,
     /// After the running action succeeds, select this new entry.
     select_after: Option<PathBuf>,
@@ -126,6 +130,8 @@ impl GuiState {
             status: None,
             run_now: false,
             scroll_to: None,
+            path_input: String::new(),
+            reveal_selection: true,
             job: None,
             select_after: None,
             closing: None,
@@ -146,7 +152,8 @@ impl GuiState {
 
     /// Detects some pending entries and takes the result of a finished action.
     pub fn tick(&mut self) {
-        self.listing.detect_pending(DETECT_PER_TICK);
+        self.listing
+            .detect_pending_within(DETECT_PER_TICK, DETECT_TIME_PER_TICK);
         let Some((job, _)) = &self.job else { return };
         let Some((result, notes)) = job.poll() else {
             return;
@@ -310,6 +317,7 @@ impl GuiState {
 
     /// Lists the folder again and selects what the last action wrote, if it is there.
     fn reselect(&mut self) {
+        self.reveal_selection = true;
         let keep = self.listing.selected().map(|e| e.name.clone());
         let Some(path) = self.select_after.take() else {
             self.listing.refresh_at(keep.as_deref());
@@ -334,20 +342,40 @@ impl GuiState {
 
     /// Opens the folder `dir`.
     pub fn open(&mut self, dir: PathBuf) {
+        self.reveal_selection = true;
         self.listing.dir = dir;
         self.listing.refresh_at(None);
     }
 
     /// The selected entry: opens a folder or project, goes up for `..`.
     pub fn activate(&mut self, index: usize) {
+        self.reveal_selection = true;
         self.listing.selected = index.min(self.listing.entries.len().saturating_sub(1));
         if let Err(message) = self.listing.enter() {
             self.status = Some(Status::Error(message));
         }
     }
 
-    /// A path dropped on the window: a folder is opened, a file is selected in its folder.
+    /// Opens the folder typed in the top bar; a path that is no folder is an error.
+    pub fn open_typed(&mut self) {
+        let path = PathBuf::from(self.path_input.trim());
+        if path.is_dir() {
+            self.open(path);
+        } else {
+            self.status = Some(Status::Error(format!("{} is not a folder", path.display())));
+        }
+    }
+
+    /// A path dropped on the window: a folder is opened, a file is selected in its folder. While
+    /// a dialog is open, drops are ignored: its relative output depends on the folder.
     pub fn drop_path(&mut self, path: &Path) {
+        if self.dialog.is_some() {
+            self.status = Some(Status::Info(
+                "close the dialog before dropping files".to_string(),
+            ));
+            return;
+        }
+        self.reveal_selection = true;
         if path.is_dir() {
             self.open(path.to_path_buf());
             return;
@@ -361,6 +389,7 @@ impl GuiState {
 
     /// Goes to the parent folder.
     pub fn up(&mut self) {
+        self.reveal_selection = true;
         if let Some(parent) = self.listing.dir.parent().map(Path::to_path_buf) {
             let child = self
                 .listing

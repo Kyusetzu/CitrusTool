@@ -5,8 +5,9 @@ pub mod jobs;
 pub mod listing;
 pub mod requests;
 
-#[cfg(test)]
-pub(crate) mod fixture {
+/// A sample folder for the front ends' tests (feature `test-support`).
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing {
     use std::path::PathBuf;
 
     use citrus_core::keys::{KeyFileFormat, write_key_file};

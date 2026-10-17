@@ -140,7 +140,10 @@ impl App {
     /// Takes the result of a finished action; after a termination signal, cancels it and quits
     /// once it has ended.
     pub fn tick(&mut self) {
-        self.browser.detect_pending(crate::browser::DETECT_PER_TICK);
+        self.browser.detect_pending_within(
+            citrustool::front::listing::DETECT_PER_TICK,
+            citrustool::front::listing::DETECT_TIME_PER_TICK,
+        );
         if self.terminate.is_cancelled() {
             match &self.job {
                 Some(job) => job.cancel(),
