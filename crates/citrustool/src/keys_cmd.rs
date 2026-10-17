@@ -67,12 +67,22 @@ pub(crate) fn status_text(keys: Option<&Path>) -> Result<String> {
 pub fn run_import(file: &Path, force: bool) -> Result<()> {
     // `keys import` has no `--keys` flag: it always writes the default key file.
     let target = default_key_file().ok_or_else(|| no_config_dir(false))?;
-    let parsed = load_key_file(file)?;
+    let (warnings, count) = import_into(file, &target, force)?;
     let mut stdout = io::stdout();
-    show_warnings_and_require_keys(&mut stdout, file, &parsed)?;
+    stdout.write_all(warnings.as_bytes())?;
+    writeln!(stdout, "Imported {count} keys into {}", target.display())?;
+    Ok(())
+}
+
+/// Imports the keys of `file` into the key file `target`: the warnings about `file` and how many
+/// keys were written. An existing `target` is replaced only with `force`.
+pub(crate) fn import_into(file: &Path, target: &Path, force: bool) -> Result<(String, usize)> {
+    let parsed = load_key_file(file)?;
+    let mut warnings = Vec::new();
+    show_warnings_and_require_keys(&mut warnings, file, &parsed)?;
     let text = write_key_file(&parsed.keys, KeyFileFormat::Azahar);
     write_file_atomic(
-        &target,
+        target,
         &[file],
         WriteOptions {
             force,
@@ -80,13 +90,10 @@ pub fn run_import(file: &Path, force: bool) -> Result<()> {
         },
         |w| w.write_all(text.as_bytes()),
     )?;
-    writeln!(
-        stdout,
-        "Imported {} keys into {}",
+    Ok((
+        String::from_utf8_lossy(&warnings).into_owned(),
         parsed.keys.len(),
-        target.display()
-    )?;
-    Ok(())
+    ))
 }
 
 /// `citrustool keys export`: writes the keys of `keys` (default: the key file in
@@ -136,12 +143,24 @@ const AZAHAR_EXPORT_NOTICE: &str = "note: AzaharPlus replaces all of its built-i
 pub fn run_derive(dump_dir: &Path, force: bool) -> Result<()> {
     // `keys derive` has no `--keys` flag: it always writes the default key file.
     let target = default_key_file().ok_or_else(|| no_config_dir(false))?;
+    let count = derive_into(dump_dir, &target, force)?;
+    let mut stdout = io::stdout();
+    writeln!(stdout, "Derived {count} keys into {}:", target.display())?;
+    for name in DERIVED_KEYS {
+        writeln!(stdout, "  {name}")?;
+    }
+    Ok(())
+}
+
+/// Derives the keys of the console dump in `dump_dir` into the key file `target`; how many keys
+/// were written. An existing `target` is replaced only with `force`.
+pub(crate) fn derive_into(dump_dir: &Path, target: &Path, force: bool) -> Result<usize> {
     let dump = ConsoleDump::load(dump_dir)?;
     let keys = derive_keys(&dump)?;
     let text = write_key_file(&keys, KeyFileFormat::Azahar);
     let inputs: Vec<&Path> = dump.input_paths().iter().map(PathBuf::as_path).collect();
     write_file_atomic(
-        &target,
+        target,
         &inputs,
         WriteOptions {
             force,
@@ -149,17 +168,7 @@ pub fn run_derive(dump_dir: &Path, force: bool) -> Result<()> {
         },
         |w| w.write_all(text.as_bytes()),
     )?;
-    let mut stdout = io::stdout();
-    writeln!(
-        stdout,
-        "Derived {} keys into {}:",
-        keys.len(),
-        target.display()
-    )?;
-    for name in DERIVED_KEYS {
-        writeln!(stdout, "  {name}")?;
-    }
-    Ok(())
+    Ok(keys.len())
 }
 
 /// The key file to use: `keys` if given, otherwise the default one.

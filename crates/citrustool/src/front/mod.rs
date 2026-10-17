@@ -1,9 +1,11 @@
 //! Front-end logic without a toolkit, shared by the TUI and the GUI: actions on a worker thread,
 //! the folder listing with title detection, and the extract and build requests.
 
+pub mod guide;
 pub mod jobs;
 pub mod listing;
 pub mod requests;
+pub mod setup;
 pub mod summary;
 pub mod title;
 pub mod tone;
