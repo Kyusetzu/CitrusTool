@@ -5,8 +5,8 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 use citrus_core::build::{
-    CryptoMode, build_cci_file, build_cia, build_cia_from_cci_project, build_modified_cci_file,
-    build_modified_cia, build_modified_ncch_file, build_ncch_file,
+    CryptoMode, build_cci_file, build_cci_from_cia_project, build_cia, build_cia_from_cci_project,
+    build_modified_cci_file, build_modified_cia, build_modified_ncch_file, build_ncch_file,
 };
 use citrus_core::keys::KeySet;
 use citrus_core::output::Cancel;
@@ -26,6 +26,8 @@ pub struct BuildOptions {
     pub keep_crypto: bool,
     /// Build a CCI project as an installable CIA instead of a CCI.
     pub as_cia: bool,
+    /// Build a CIA project of a game as a CCI instead of a CIA.
+    pub as_cci: bool,
 }
 
 /// Verifies the CIA or NCCH just built at `output`. A cancel now still exits as cancelled, but
@@ -98,7 +100,13 @@ pub fn run_build(
     if options.as_cia && loaded.manifest.container != Container::Cci {
         bail!("--as cia needs a CCI project");
     }
+    if options.as_cci && loaded.manifest.container != Container::Cia {
+        bail!("--as cci needs a CIA project");
+    }
     let summary = match (loaded.manifest.container, mode) {
+        (Container::Cia, mode) if options.as_cci => {
+            build_cci_from_cia_project(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
+        }
         (Container::Cci, mode) if options.as_cia => {
             build_cia_from_cci_project(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
         }
@@ -124,21 +132,28 @@ pub fn run_build(
         CryptoMode::NoCrypto => "unencrypted",
         CryptoMode::KeepCrypto => "encrypted like the original",
     };
-    match (mode, options.as_cia) {
-        (None, false) => writeln!(
+    let converted = if options.as_cia {
+        Some("a CIA from the CCI")
+    } else if options.as_cci {
+        Some("a CCI from the CIA")
+    } else {
+        None
+    };
+    match (mode, converted) {
+        (None, None) => writeln!(
             out,
             "built {} ({} bytes), identical to the source",
             output.display(),
             summary.bytes
         )?,
-        (mode, as_cia) => {
-            if as_cia {
+        (mode, converted) => {
+            if let Some(converted) = converted {
                 writeln!(
                     out,
-                    "built {} ({} bytes) as a CIA from the CCI, {}",
+                    "built {} ({} bytes) as {converted}, {}",
                     output.display(),
                     summary.bytes,
-                    mode.map_or("NCCHs encrypted as on the card", crypto)
+                    mode.map_or("NCCHs encrypted as in the source", crypto)
                 )?;
             } else {
                 writeln!(

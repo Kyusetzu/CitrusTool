@@ -1990,6 +1990,32 @@ mod tests {
     }
 
     #[test]
+    fn cci_with_broken_initial_data_is_a_finding() {
+        let (dir, _cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), true));
+        let target = dir.path().join("x.cci");
+        cci_from(&root, &target, Some(CryptoMode::NoCrypto), &KeySet::new()).unwrap();
+        let mut image = std::fs::read(&target).unwrap();
+        let verify = |image: &[u8]| {
+            let cci = CciReader::open(image).unwrap();
+            crate::verify::verify_cci(&cci, &KeySet::new(), &Cancel::default()).unwrap()
+        };
+        let report = verify(&image);
+        assert!(
+            report
+                .hashes
+                .iter()
+                .any(|(name, outcome)| name == "initial data"
+                    && *outcome == crate::reader::CheckOutcome::Good),
+            "{:?}",
+            report.hashes
+        );
+        image[0x1025] ^= 1;
+        let report = verify(&image);
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+        assert_eq!(report.findings[0].kind, crate::verify::FindingKind::Hash);
+    }
+
+    #[test]
     fn cci_from_cia_is_deterministic() {
         let (dir, _cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), true));
         let (a, b) = (dir.path().join("a.cci"), dir.path().join("b.cci"));

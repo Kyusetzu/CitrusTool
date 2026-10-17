@@ -183,3 +183,64 @@ fn as_cia_on_a_cia_project_is_refused() {
     .failure()
     .stderr(predicate::str::contains("--as cia needs a CCI project"));
 }
+
+#[test]
+fn build_as_cci_from_a_cia_project() {
+    let setup = setup();
+    let keys = dummy_keys();
+    let cia = setup.dir.path().join("sample.cia");
+    fs::write(
+        &cia,
+        citrus_core::test_support::cia::build_cia(
+            &citrus_core::test_support::cia::CiaSpec::sample_with_romfs(&keys, true),
+            &keys,
+        ),
+    )
+    .unwrap();
+    let project = setup.dir.path().join("cia-project");
+    run(&setup, &["extract".as_ref(), &cia, "-o".as_ref(), &project])
+        .assert()
+        .success();
+    let empty = tempfile::tempdir().unwrap();
+    let out = setup.dir.path().join("x.cci");
+    citrustool(empty.path())
+        .args([
+            "build".as_ref(),
+            project.as_os_str(),
+            "-o".as_ref(),
+            out.as_os_str(),
+            "--as".as_ref(),
+            "cci".as_ref(),
+            "--no-crypto".as_ref(),
+        ])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("as a CCI from the CIA")
+                .and(predicate::str::contains(
+                    "signatures that no longer match: NCSD header",
+                ))
+                .and(predicate::str::contains("result: ok")),
+        );
+}
+
+#[test]
+fn as_cci_on_a_cci_project_is_refused() {
+    let setup = setup();
+    let project = extract(&setup);
+    let out = setup.dir.path().join("x.cci");
+    run(
+        &setup,
+        &[
+            "build".as_ref(),
+            &project,
+            "-o".as_ref(),
+            &out,
+            "--as".as_ref(),
+            "cci".as_ref(),
+        ],
+    )
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("--as cci needs a CIA project"));
+}

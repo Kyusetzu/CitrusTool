@@ -323,6 +323,23 @@ pub fn verify_cci<S: ReadAt>(
     )?;
     let header = cci.header();
     report.signatures.push(check_ncsd_signature(&raw));
+    // A card of crypto type 3 (fixed zero key) carries initial data CitrusTool can check.
+    match crate::formats::ncsd::initial_data_ok(&raw) {
+        Some(true) => report
+            .hashes
+            .push(("initial data".to_string(), CheckOutcome::Good)),
+        Some(false) => {
+            report.hashes.push((
+                "initial data".to_string(),
+                CheckOutcome::Bad { suspect: vec![] },
+            ));
+            report.findings.push(Finding {
+                kind: FindingKind::Hash,
+                message: "the CCI's initial data (fixed key) does not match its MAC".to_string(),
+            });
+        }
+        None => {}
+    }
     if header.media_size_used != header.used_end() {
         consistency(
             &mut report,

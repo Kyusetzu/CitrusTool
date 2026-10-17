@@ -186,6 +186,8 @@ enum BuildAs {
     Same,
     /// A CIA (CCI projects only)
     Cia,
+    /// A CCI (CIA projects of games only)
+    Cci,
 }
 
 fn main() -> ExitCode {
@@ -211,6 +213,7 @@ fn main() -> ExitCode {
                 no_crypto,
                 keep_crypto,
                 as_cia: as_kind == BuildAs::Cia,
+                as_cci: as_kind == BuildAs::Cci,
             },
         ),
         Command::Verify { file, keys } => verify_cmd::run_verify(&file, keys.as_deref()),
