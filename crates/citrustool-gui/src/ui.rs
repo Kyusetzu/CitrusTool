@@ -35,7 +35,7 @@ fn dialog(ui: &mut Ui, state: &mut GuiState) {
         return;
     };
     let mut action = DialogAction::None;
-    let modal = egui::Modal::new(egui::Id::new("dialog")).show(ui.ctx(), |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("citrustool-dialog")).show(ui.ctx(), |ui| {
         ui.set_width(640.0);
         match dialog {
             GuiDialog::Extract(request) => {
