@@ -305,6 +305,25 @@ impl std::fmt::Debug for Segment {
     }
 }
 
+/// `len` copies of one byte, as a source (the fill of card images).
+#[derive(Debug, Clone, Copy)]
+pub struct Repeat {
+    pub byte: u8,
+    pub len: u64,
+}
+
+impl ReadAt for Repeat {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        check_range(offset, buf.len(), self.len)?;
+        buf.fill(self.byte);
+        Ok(())
+    }
+}
+
 /// A virtual file of a fixed length stitched from segments; unplaced bytes read as zero.
 #[derive(Debug)]
 pub struct Composite {

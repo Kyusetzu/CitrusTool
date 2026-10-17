@@ -1,8 +1,10 @@
 //! `build`: a project back into its CIA. Unchanged projects come back bit for bit; changed ones
 //! are rebuilt by [`modified`].
 
+mod cci;
 pub mod modified;
 
+pub use cci::{build_cci_file, build_modified_cci_file};
 pub use modified::CryptoMode;
 
 /// Contents of a CIA start at multiples of 0x40.
@@ -1109,13 +1111,15 @@ mod tests {
     use super::*;
     use crate::build::modified::CryptoMode;
     use crate::extract::extract_cia;
+    use crate::formats::ncsd::NcsdHeader;
     use crate::io::FileSource;
     use crate::io::{ReadAt, sha256_range};
     use crate::keys::KeySet;
     use crate::output::Cancel;
     use crate::project::LoadedProject;
     use crate::reader::CiaReader;
-    use crate::reader::NcchReader;
+    use crate::reader::{CciReader, NcchReader};
+    use crate::test_support::cci::{CciSpec, build_cci};
     use crate::test_support::cia::{CiaSpec, build_cia as build_sample_cia};
     use crate::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
     use std::path::PathBuf;
@@ -1611,6 +1615,150 @@ mod tests {
             matches!(result, Err(BuildError::ChangedDuringBuild { ref path }) if path == "0000/exefs/icon.bin"),
             "{result:?}"
         );
+        assert!(!target.exists());
+    }
+
+    /// Writes the CCI of `spec` and extracts it into `<dir>/project`; returns the image too.
+    fn extracted_cci(spec: &CciSpec) -> (tempfile::TempDir, Vec<u8>, PathBuf) {
+        let image = build_cci(spec);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        crate::extract::extract_cci(
+            &CciReader::open(&image[..]).unwrap(),
+            &dummy_keys(),
+            "x.3ds",
+            &root,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        (dir, image, root)
+    }
+
+    fn build_cci_modified(
+        root: &std::path::Path,
+        target: &std::path::Path,
+        mode: CryptoMode,
+    ) -> Result<BuildSummary, BuildError> {
+        build_modified_cci_file(
+            &load_project(root),
+            mode,
+            &KeySet::new(),
+            target,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+    }
+
+    #[test]
+    fn cci_project_rebuilds_identically() {
+        for trimmed in [false, true] {
+            let mut spec = CciSpec::sample(&dummy_keys());
+            spec.trimmed = trimmed;
+            let (dir, image, root) = extracted_cci(&spec);
+            let target = dir.path().join("rebuilt.3ds");
+            let summary = build_cci_file(
+                &load_project(&root),
+                &dummy_keys(),
+                &target,
+                &[],
+                false,
+                &Cancel::default(),
+            )
+            .unwrap();
+            assert!(summary.identical);
+            assert!(
+                std::fs::read(&target).unwrap() == image,
+                "trimmed: {trimmed}"
+            );
+        }
+    }
+
+    fn cci_all_good(path: &std::path::Path) -> bool {
+        let source = FileSource::open(path).unwrap();
+        let cci = CciReader::open(&source).unwrap();
+        cci.partitions().iter().all(|p| {
+            let ncch = cci.ncch(p, &KeySet::new()).unwrap();
+            crate::reader::check_ncch(&ncch)
+                .unwrap()
+                .iter()
+                .all(|check| matches!(check.outcome, crate::reader::CheckOutcome::Good))
+        })
+    }
+
+    #[test]
+    fn modified_cci_builds_unencrypted() {
+        let (dir, _image, root) = extracted_cci(&CciSpec::sample(&dummy_keys()));
+        edit_ncch_project(&root);
+        let target = dir.path().join("modified.3ds");
+        let summary = build_cci_modified(&root, &target, CryptoMode::NoCrypto).unwrap();
+        assert!(cci_all_good(&target));
+        // the layout did not change, so the signed NCSD header bytes did not either
+        assert_eq!(summary.broken_signatures[0], "partition 0 NCCH header");
+        assert!(!summary.broken_signatures.iter().any(|s| s == "NCSD header"));
+    }
+
+    #[test]
+    fn modified_build_refreshes_header_copies() {
+        let (dir, image, root) = extracted_cci(&CciSpec::sample(&dummy_keys()));
+        std::fs::write(root.join("0000/romfs/a.txt"), vec![0x42; 0x10000]).unwrap();
+        let target = dir.path().join("modified.3ds");
+        let summary = build_cci_modified(&root, &target, CryptoMode::NoCrypto).unwrap();
+        assert_eq!(summary.broken_signatures[0], "NCSD header");
+        let out = std::fs::read(&target).unwrap();
+        let (before, after) = (
+            NcsdHeader::parse(&image[..0x4000]).unwrap(),
+            NcsdHeader::parse(&out[..0x4000]).unwrap(),
+        );
+        let p1 = |h: &NcsdHeader| h.partitions[1].unwrap().offset;
+        assert!(p1(&after) > p1(&before), "partition 1 must move");
+        assert_eq!(after.media_size_used, after.used_end());
+        let p0 = after.partitions[0].unwrap().offset as usize;
+        assert_eq!(&out[0x1100..0x1200], &out[p0 + 0x100..p0 + 0x200]);
+    }
+
+    #[test]
+    fn modified_full_dump_stays_full() {
+        let (dir, image, root) = extracted_cci(&CciSpec::sample(&dummy_keys()));
+        edit_ncch_project(&root);
+        let target = dir.path().join("modified.3ds");
+        build_cci_modified(&root, &target, CryptoMode::NoCrypto).unwrap();
+        let out = std::fs::read(&target).unwrap();
+        assert_eq!(out.len(), image.len());
+        let used = NcsdHeader::parse(&out[..0x4000]).unwrap().used_end() as usize;
+        assert!(out[used..].iter().all(|&b| b == 0xFF));
+    }
+
+    #[test]
+    fn growth_into_the_card2_save_area_is_refused() {
+        let mut spec = CciSpec::sample(&dummy_keys());
+        let used = NcsdHeader::parse(&build_cci(&spec)[..0x4000])
+            .unwrap()
+            .used_end();
+        spec.writable_region = (used / 0x200) as u32 + 1;
+        let (dir, _image, root) = extracted_cci(&spec);
+        std::fs::write(root.join("0000/romfs/a.txt"), vec![0x42; 0x10000]).unwrap();
+        let target = dir.path().join("modified.3ds");
+        let err = build_cci_modified(&root, &target, CryptoMode::NoCrypto).unwrap_err();
+        assert!(err.to_string().contains("save area"), "{err}");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn growth_past_the_media_size_is_refused() {
+        let mut spec = CciSpec::sample(&dummy_keys());
+        let used = NcsdHeader::parse(&build_cci(&spec)[..0x4000])
+            .unwrap()
+            .used_end();
+        spec.media_blocks = (used / 0x200) as u32 + 1;
+        spec.writable_region = spec.media_blocks;
+        let (dir, _image, root) = extracted_cci(&spec);
+        std::fs::write(root.join("0000/romfs/a.txt"), vec![0x42; 0x10000]).unwrap();
+        let target = dir.path().join("modified.3ds");
+        let err = build_cci_modified(&root, &target, CryptoMode::NoCrypto).unwrap_err();
+        assert!(err.to_string().contains("more than the card"), "{err}");
         assert!(!target.exists());
     }
 
