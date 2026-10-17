@@ -431,3 +431,47 @@ fn export_azahar_prints_built_in_keys_notice() {
         .success()
         .stdout(predicate::str::contains(notice).not());
 }
+
+/// A `seeddb.bin` with `count` entries (title IDs 1.., seed bytes 0xA0 + n).
+fn seeddb(count: u32) -> Vec<u8> {
+    let mut db = count.to_le_bytes().to_vec();
+    db.resize(0x10, 0);
+    for n in 0..count {
+        db.extend_from_slice(&u64::from(n + 1).to_le_bytes());
+        db.extend_from_slice(&[0xA0 + n as u8; 16]);
+        db.extend_from_slice(&[0; 8]);
+    }
+    db
+}
+
+#[test]
+fn keys_status_counts_seeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("keys.txt");
+    std::fs::write(&file, format!(":AES\nslot0x2CKeyX={}\n", hex(0))).unwrap();
+    std::fs::write(dir.path().join("seeddb.bin"), seeddb(2)).unwrap();
+    citrustool(dir.path())
+        .args(["keys", "status", "--keys"])
+        .arg(&file)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Seeds: 2 (from seeddb.bin)"))
+        .stdout(predicate::str::contains("Other keys in file: 0"))
+        .stdout(predicate::str::contains("A0A0A0A0").not())
+        .stdout(predicate::str::contains("a0a0a0a0").not());
+}
+
+#[test]
+fn malformed_seeddb_is_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("keys.txt");
+    std::fs::write(&file, format!(":AES\nslot0x2CKeyX={}\n", hex(0))).unwrap();
+    std::fs::write(dir.path().join("seeddb.bin"), [5u8, 0, 0]).unwrap();
+    citrustool(dir.path())
+        .args(["keys", "status", "--keys"])
+        .arg(&file)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("note: seeddb.bin cannot be used:"))
+        .stdout(predicate::str::contains("Seeds:").not());
+}

@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow, bail};
 use citrus_core::keys::{
     ConsoleDump, DERIVED_KEYS, KeyFileError, KeyFileFormat, KeyFileWarning, KeyName, KeySet,
-    ParsedKeyFile, TITLE_KEYS, default_key_file, derive_keys, load_key_file, write_key_file,
+    ParsedKeyFile, SEEDDB_FILE_NAME, TITLE_KEYS, default_key_file, derive_keys, load_key_file,
+    parse_seeddb, write_key_file,
 };
 use citrus_core::output::{WriteOptions, write_file_atomic};
 use clap::ValueEnum;
@@ -264,15 +265,42 @@ fn show_warnings_and_require_keys(
 
 /// Loads CitrusTool's own key file, pointing at `keys derive` and `keys import` when it is
 /// missing.
+/// The seeds of `seeddb.bin` beside the key file are added to its keys; a missing `seeddb.bin` is
+/// fine, an unusable one is a note on stderr.
 pub(crate) fn load_own_key_file(path: &Path) -> Result<ParsedKeyFile> {
     match load_key_file(path) {
-        Ok(parsed) => Ok(parsed),
+        Ok(mut parsed) => {
+            if let Err(reason) = add_seeds(&mut parsed.keys, &path.with_file_name(SEEDDB_FILE_NAME))
+            {
+                eprintln!("note: {SEEDDB_FILE_NAME} cannot be used: {reason}");
+            }
+            Ok(parsed)
+        }
         Err(KeyFileError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => bail!(
             "no key file at {}; run `citrustool keys derive <dump-dir>` or `citrustool keys import <file>` first",
             path.display()
         ),
         Err(err) => Err(err.into()),
     }
+}
+
+/// Adds the seeds of the `seeddb.bin` at `path`, if there is one. On an error nothing is added.
+/// Errors never contain seed values.
+fn add_seeds(keys: &mut KeySet, path: &Path) -> std::result::Result<(), String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.to_string()),
+    };
+    let seeds = parse_seeddb(&bytes).map_err(|err| err.to_string())?;
+    let mut with_seeds = keys.clone();
+    for (title_id, seed) in seeds {
+        with_seeds
+            .insert(KeyName::Seed { title_id }, seed)
+            .map_err(|err| err.to_string())?;
+    }
+    *keys = with_seeds;
+    Ok(())
 }
 
 /// The warnings block of a report: a heading and one indented line per warning,
@@ -307,9 +335,13 @@ fn render_status(path: &Path, parsed: &ParsedKeyFile) -> String {
     let other = parsed
         .keys
         .iter()
-        .filter(|(name, _)| !TITLE_KEYS.contains(name))
+        .filter(|(name, _)| !TITLE_KEYS.contains(name) && !matches!(name, KeyName::Seed { .. }))
         .count();
     lines.push(format!("Other keys in file: {other}"));
+    let seeds = parsed.keys.seed_count();
+    if seeds > 0 {
+        lines.push(format!("Seeds: {seeds} (from {SEEDDB_FILE_NAME})"));
+    }
 
     let mut report = lines.join("\n");
     report.push('\n');

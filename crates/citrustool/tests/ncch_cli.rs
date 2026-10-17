@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use citrus_core::keys::{KeyFileFormat, write_key_file};
-use citrus_core::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
+use citrus_core::test_support::ncch::{NcchSpec, SAMPLE_SEED, build_ncch_spec, dummy_keys};
 use predicates::prelude::*;
 
 struct Setup {
@@ -156,4 +156,82 @@ fn encrypted_ncch_without_keys_names_them_and_writes_nothing() {
                 .and(predicate::str::contains("slot0x2CKeyX")),
         );
     assert!(!out.exists());
+}
+
+/// [`setup`] with a seeded CXI, and `seeddb.bin` beside the key file when `with_seeddb`.
+fn seeded_setup(with_seeddb: bool) -> Setup {
+    let setup = setup();
+    let mut spec = NcchSpec::sample_cxi_with_romfs(true);
+    spec.other_flags = 0x20;
+    spec.seed = Some(SAMPLE_SEED);
+    fs::write(&setup.cxi, build_ncch_spec(&spec, &dummy_keys())).unwrap();
+    if with_seeddb {
+        let mut db = 1u32.to_le_bytes().to_vec();
+        db.resize(0x10, 0);
+        db.extend_from_slice(&spec.program_id.to_le_bytes());
+        db.extend_from_slice(&SAMPLE_SEED);
+        db.extend_from_slice(&[0; 8]);
+        fs::write(setup.keys.with_file_name("seeddb.bin"), db).unwrap();
+    }
+    setup
+}
+
+#[test]
+fn seeded_cxi_extracts_with_seeddb_beside_the_keys() {
+    let setup = seeded_setup(true);
+    let project = extract(&setup);
+    assert!(project.join("0000/exefs/code.bin").exists());
+    run(&setup, &["info".as_ref(), &setup.cxi])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("seeded"))
+        .stdout(predicate::str::is_match(r"Seed +present").unwrap());
+
+    let without = seeded_setup(false);
+    let out = without.dir.path().join("project");
+    run(
+        &without,
+        &["extract".as_ref(), &without.cxi, "-o".as_ref(), &out],
+    )
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("seed for 0004000000ABC000"));
+    assert!(!out.exists());
+    run(&without, &["info".as_ref(), &without.cxi])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_match(r"Seed +missing \(seeddb\.bin\)").unwrap());
+}
+
+#[test]
+fn seed_bytes_never_appear() {
+    let leaks = |output: &std::process::Output| {
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .to_lowercase();
+        for needle in ["5e5e5e5e", "5e 5e", "94, 94", "0x5e, 0x5e"] {
+            assert!(!text.contains(needle), "{needle} in:\n{text}");
+        }
+    };
+    for with_seeddb in [true, false] {
+        let setup = seeded_setup(with_seeddb);
+        let out = setup.dir.path().join("project");
+        for args in [
+            vec!["info".as_ref(), setup.cxi.as_path()],
+            vec!["verify".as_ref(), setup.cxi.as_path()],
+            vec!["extract".as_ref(), setup.cxi.as_path(), "-o".as_ref(), &out],
+        ] {
+            leaks(&run(&setup, &args).output().unwrap());
+        }
+        leaks(
+            &citrustool(setup.dir.path())
+                .args(["keys", "status", "--keys"])
+                .arg(&setup.keys)
+                .output()
+                .unwrap(),
+        );
+    }
 }

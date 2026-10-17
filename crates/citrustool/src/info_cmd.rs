@@ -6,6 +6,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use citrus_core::formats::exheader::CodeSegment;
+use citrus_core::formats::ncch::NcchCrypto;
 use citrus_core::info::{
     CciInfo, CiaInfo, ContentInfo, NcchInfo, inspect_cci, inspect_cia, inspect_ncch_file,
 };
@@ -243,6 +244,20 @@ fn render_ncch(ncch: &NcchInfo) -> String {
         },
     );
     out += &field("Missing keys", names(&ncch.missing_keys));
+    if let NcchCrypto::Secure { seeded: true, .. } = crypto {
+        let missing = ncch
+            .missing_keys
+            .iter()
+            .any(|name| matches!(name, KeyName::Seed { .. }));
+        out += &field(
+            "Seed",
+            if missing {
+                "missing (seeddb.bin)"
+            } else {
+                "present"
+            },
+        );
+    }
     out += &field("Media unit", format!("{:#X}", header.media_unit()));
     if let Some(range) = header.exheader_region() {
         out += &field(
