@@ -442,7 +442,7 @@ fn drop_os_files(
     }
 }
 
-fn listing(dir: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>), BuildError> {
+pub(crate) fn listing(dir: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>), BuildError> {
     fn walk(
         root: &Path,
         dir: &Path,

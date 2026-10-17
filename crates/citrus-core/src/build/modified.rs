@@ -2,6 +2,7 @@
 //! recomputed and either no NCCH crypto or the original one.
 
 use std::io;
+use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
@@ -12,13 +13,17 @@ use crate::formats::exheader::set_code_compressed;
 use crate::formats::ivfc::{IvfcHeader, IvfcLayout, MASTER_HASH_OFFSET};
 use crate::formats::ncch::{NcchHashes, NcchHeader, NcchLayout, NcchSection, patch_ncch_header};
 use crate::formats::patch::apply_patch;
+use crate::formats::romfs::check_entry_name;
 use crate::formats::romfs_write::{RomFsInput, build_romfs_meta};
 use crate::io::{Composite, ReadAt, Segment, copy_range};
 use crate::keys::KeySet;
 use crate::output::Cancel;
 use crate::project::{ContentChanges, ContentPart, LoadedProject, RomFsChanges};
 
-use super::{BuildError, level_hashes, ncch_keys, open, open_lazy, read_all, region, romfs_region};
+use super::{
+    BuildError, level_hashes, ncch_keys, open, open_lazy, read_all, read_error, region,
+    romfs_region,
+};
 
 /// RomFS regions start on an IVFC block boundary.
 const ROMFS_ALIGN: u64 = 0x1000;
@@ -361,18 +366,35 @@ fn changed_romfs(
     cancel: &Cancel,
 ) -> Result<(Composite, u64), BuildError> {
     let folder = format!("{}/romfs", content.folder);
-    let mut sources = std::collections::HashMap::new();
-    let mut input = RomFsInput {
-        dirs: tree.dirs.clone(),
-        files: Vec::new(),
-    };
+    let mut files: Vec<(String, Box<dyn ReadAt + Send>)> = Vec::new();
     for path in &tree.files {
         let source = open_lazy(&project.root, &format!("{folder}/{path}"))?;
-        input.files.push((path.clone(), source.len()));
-        sources.insert(path.clone(), source);
+        files.push((path.clone(), Box::new(source)));
     }
-    let meta =
-        build_romfs_meta(&input).map_err(|err| BuildError::Invalid(format!("{folder}: {err}")))?;
+    build_romfs_region(files, tree.dirs.clone(), unit, cancel).map_err(|err| match err {
+        BuildError::Invalid(message) => BuildError::Invalid(format!("{folder}: {message}")),
+        err => err,
+    })
+}
+
+/// The IVFC-wrapped RomFS of `files` (paths '/'-separated, with their contents) and `dirs` (every
+/// directory, empty ones included), and the size of its hashed start in whole `unit`s.
+pub(crate) fn build_romfs_region(
+    files: Vec<(String, Box<dyn ReadAt + Send>)>,
+    dirs: Vec<String>,
+    unit: u64,
+    cancel: &Cancel,
+) -> Result<(Composite, u64), BuildError> {
+    let mut sources = std::collections::HashMap::new();
+    let mut input = RomFsInput {
+        dirs,
+        files: Vec::new(),
+    };
+    for (path, source) in files {
+        input.files.push((path.clone(), source.len()));
+        sources.insert(path, source);
+    }
+    let meta = build_romfs_meta(&input).map_err(|err| BuildError::Invalid(err.to_string()))?;
     let level3_size = meta.data_offset + meta.data_size;
     let mut level3 = Composite::new(level3_size);
     let data_offset = meta.data_offset;
@@ -381,10 +403,7 @@ fn changed_romfs(
         let source = sources
             .remove(&file.path)
             .expect("every built file has a source");
-        level3.place(
-            data_offset + file.data_offset,
-            Segment::Source(Box::new(source)),
-        )?;
+        level3.place(data_offset + file.data_offset, Segment::Source(source))?;
     }
     let header = IvfcHeader::for_level3(level3_size);
     let ivfc_layout = IvfcLayout::compute(&header)?;
@@ -403,7 +422,36 @@ fn changed_romfs(
     Ok((region, hash_size))
 }
 
-fn hash_range<S: ReadAt + ?Sized>(
+/// The directories and files below `dir` for a RomFS, both sorted, by the rules of a project's
+/// RomFS folder: OS and editor files are left out, a symlink or anything but a regular file or
+/// folder is refused, and every name must be valid in a RomFS.
+pub(crate) fn romfs_tree(dir: &Path) -> Result<(Vec<String>, Vec<String>), BuildError> {
+    let (files, dirs) = crate::project::listing(dir)?;
+    let mut kept = Vec::new();
+    for file in files {
+        if crate::project::is_os_or_editor_file(&file) {
+            continue;
+        }
+        let path = dir.join(&file);
+        let is_file = std::fs::symlink_metadata(&path)
+            .map_err(|source| read_error("RomFS folder", source))?
+            .is_file();
+        if !is_file {
+            return Err(BuildError::Invalid(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        kept.push(file);
+    }
+    for name in kept.iter().chain(&dirs).flat_map(|path| path.split('/')) {
+        check_entry_name(name)
+            .map_err(|err| BuildError::Invalid(format!("{}: {err}", dir.display())))?;
+    }
+    Ok((dirs.into_iter().collect(), kept))
+}
+
+pub(crate) fn hash_range<S: ReadAt + ?Sized>(
     source: &S,
     len: u64,
     cancel: &Cancel,

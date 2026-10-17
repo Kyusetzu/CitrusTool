@@ -112,7 +112,7 @@ impl From<FormatError> for BuildError {
     }
 }
 
-fn read_error(what: &'static str, source: io::Error) -> BuildError {
+pub(crate) fn read_error(what: &'static str, source: io::Error) -> BuildError {
     BuildError::Read(ReadError::Io { what, source })
 }
 
