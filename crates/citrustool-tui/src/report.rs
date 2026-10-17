@@ -7,13 +7,15 @@ use citrustool::front::tone::{Tone, exception_suffix, exceptions, verify_tones};
 use citrustool::ops::Outcome;
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+
+use crate::palette::status;
 use ratatui::widgets::{Block, Paragraph};
 
-/// Warnings: yellow, and bold, since yellow is pale on light terminal palettes.
+/// Warnings: bold, in the warn tone of this terminal's ground (see [`crate::palette`]).
 pub(crate) fn warn_style() -> Style {
-    Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    status().warn
 }
 
 /// The colour of a report row of `tone` (the terminal's palette decides the shade).
@@ -21,8 +23,8 @@ fn tone_style(tone: Tone) -> Style {
     match tone {
         Tone::Plain => Style::new(),
         Tone::Warn => warn_style(),
-        Tone::Error | Tone::Failed => Style::new().fg(Color::Red),
-        Tone::Ok => Style::new().fg(Color::Green),
+        Tone::Error | Tone::Failed => status().error,
+        Tone::Ok => status().ok,
     }
 }
 
@@ -34,7 +36,7 @@ pub fn lines(title: &str, outcome: &Result<Outcome, String>) -> Vec<Line<'static
     match outcome {
         Err(error) => {
             for line in error.lines() {
-                lines.push(Line::styled(line.to_string(), Style::new().fg(Color::Red)));
+                lines.push(Line::styled(line.to_string(), status().error));
             }
         }
         Ok(outcome) => {
@@ -48,14 +50,14 @@ pub fn lines(title: &str, outcome: &Result<Outcome, String>) -> Vec<Line<'static
             let counted = exception_suffix(exceptions(&tones));
             let verdict = match &outcome.failure {
                 Some(failure) if verifying => {
-                    Some((format!("problems found: {failure:#}"), Color::Red))
+                    Some((format!("problems found: {failure:#}"), status().error))
                 }
-                Some(failure) => Some((format!("{failure:#}"), Color::Red)),
-                None if verifying => Some(("verified".to_string(), Color::Green)),
+                Some(failure) => Some((format!("{failure:#}"), status().error)),
+                None if verifying => Some(("verified".to_string(), status().ok)),
                 None => None,
             };
             if let Some((verdict, colour)) = verdict {
-                let mut spans = vec![Span::styled(verdict, Style::new().fg(colour))];
+                let mut spans = vec![Span::styled(verdict, colour)];
                 if !counted.is_empty() {
                     spans.push(Span::styled(counted, warn_style()));
                 }
@@ -64,7 +66,7 @@ pub fn lines(title: &str, outcome: &Result<Outcome, String>) -> Vec<Line<'static
             }
             if let Some(summary) = &outcome.summary {
                 let tone = |ready: Ready| match ready {
-                    Ready::Yes => Style::new().fg(Color::Green),
+                    Ready::Yes => status().ok,
                     Ready::No => warn_style(),
                     Ready::Unknown => Style::new(),
                 };
@@ -229,18 +231,13 @@ mod tests {
         let lines = super::lines("verify x.cia", &outcome);
         assert_eq!(lines[0].to_string(), "verified, 1 exception");
         let colours: Vec<_> = lines[0].spans.iter().map(|span| span.style.fg).collect();
-        assert_eq!(
-            colours,
-            [
-                Some(ratatui::style::Color::Green),
-                Some(ratatui::style::Color::Yellow)
-            ]
-        );
+        let status = crate::palette::status();
+        assert_eq!(colours, [status.ok.fg, status.warn.fg]);
         let ticket = lines
             .iter()
             .find(|l| l.to_string().contains("invalid"))
             .unwrap();
-        assert_eq!(ticket.style.fg, Some(ratatui::style::Color::Yellow));
+        assert_eq!(ticket.style.fg, status.warn.fg);
         assert!(!lines.iter().skip(1).any(|l| l.to_string() == "verified"));
     }
 

@@ -321,10 +321,22 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
             };
             ui.add(egui::Label::new(RichText::new(text).color(colour)).truncate());
         } else {
-            ui.label(
-                RichText::new("X unpack · B build · I info · V verify · S setup · Up/Down select")
-                    .color(p.on_surface_variant),
-            );
+            let (_, verify, extract, build) = state.enabled();
+            let mut keys = Vec::new();
+            if extract {
+                keys.push("X unpack");
+            }
+            if build {
+                keys.push("B build");
+            }
+            if extract || build {
+                keys.push("I info");
+            }
+            if verify {
+                keys.push("V verify");
+            }
+            keys.extend(["S setup", "Up/Down select"]);
+            ui.label(RichText::new(keys.join(" · ")).color(p.on_surface_variant));
         }
     });
 }
@@ -1031,12 +1043,23 @@ pub(crate) mod tests {
         harness.run();
         let built = std::fs::read(f.dir.path().join("project-build.cia")).unwrap();
         assert!(built != std::fs::read(f.dir.path().join("game.cia")).unwrap());
-        // the build selects the new file; the project card tells what to do with it
-        let mut state = state_at(&f, "project/");
-        state.built = harness.state().built.clone();
-        let harness = super::tests::harness(state);
+        // the project stays selected, and its card ends the loop: the file and what to do next
+        assert_eq!(harness.state().listing.selected().unwrap().name, "project/");
         harness.get_by_label("Built project-build.cia");
         harness.get_by_label(Target::Emulator.next_step());
+        harness.get_by_label("Show in folder");
+        harness.get_by_label(&f.dir.path().join("project-build.cia").display().to_string());
+    }
+
+    #[test]
+    fn the_hint_bar_offers_what_the_selection_allows() {
+        let f = fixture();
+        let harness = harness(state_at(&f, ".."));
+        harness.get_by_label_contains("S setup");
+        assert!(harness.query_by_label_contains("X unpack").is_none());
+        let harness = super::tests::harness(state_at(&f, "project/"));
+        harness.get_by_label_contains("B build");
+        assert!(harness.query_by_label_contains("V verify").is_none());
     }
 
     #[test]
@@ -1074,7 +1097,8 @@ pub(crate) mod tests {
         }
         state.run_form();
         assert!(f.dir.path().join("mod.cia").exists());
-        assert_eq!(state.listing.selected().unwrap().name, "mod.cia");
+        // a build keeps its project selected; the card shows the result
+        assert_eq!(state.listing.selected().unwrap().name, "game v2.3.0/");
     }
 
     #[test]

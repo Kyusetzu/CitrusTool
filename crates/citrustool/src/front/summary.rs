@@ -87,7 +87,7 @@ fn emulator<'a, E: std::fmt::Display + 'a>(
         Readiness::new(
             Ready::No,
             "Not for the emulator yet",
-            "contents are encrypted; build it with Crypto: Unencrypted",
+            "contents are encrypted; unpack it, then build it For the emulator",
         )
     };
     if encrypted_layer {
@@ -210,7 +210,7 @@ mod tests {
         assert_eq!(summary.emulator.headline, "Not for the emulator yet");
         assert_eq!(
             summary.emulator.reason,
-            "contents are encrypted; build it with Crypto: Unencrypted"
+            "contents are encrypted; unpack it, then build it For the emulator"
         );
         assert_eq!(summary.console.ready, Ready::No);
         assert_eq!(
@@ -229,7 +229,7 @@ mod tests {
         assert_eq!(lines[0], "Title: game · Game · v2.3.0");
         assert_eq!(
             lines[1],
-            "Emulator: Not for the emulator yet: contents are encrypted; build it with Crypto: Unencrypted"
+            "Emulator: Not for the emulator yet: contents are encrypted; unpack it, then build it For the emulator"
         );
         assert!(lines[2].starts_with("Console: Installs only with signature patches: "));
     }

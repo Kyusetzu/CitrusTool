@@ -2,10 +2,10 @@
 
 use citrus_core::detect::FileKind;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, List, ListItem, ListState};
 
 pub use citrustool::front::listing::{
     DETECT_AT_ONCE, DETECT_PER_TICK, Entry, EntryKind, Listing, list, list_quick,
@@ -21,17 +21,34 @@ pub trait Draw {
 
 impl Draw for Listing {
     fn draw(&self, frame: &mut Frame, area: Rect) {
-        let [list_area, footer] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+        // titles and projects by their title name, the rest by file name; what is known after it
         let items: Vec<ListItem> = self
             .entries
             .iter()
             .map(|entry| {
-                ListItem::new(Line::from(format!(
-                    "{:<9} {}",
-                    label(&entry.kind),
-                    entry.name
-                )))
+                let mut spans = Vec::new();
+                match &entry.title {
+                    Some(title) => {
+                        spans.push(Span::raw(title.name.clone()));
+                        let detail = title.detail();
+                        if !detail.is_empty() {
+                            spans.push(Span::styled(
+                                format!("  {detail}"),
+                                Style::new().add_modifier(Modifier::DIM),
+                            ));
+                        }
+                    }
+                    None => {
+                        spans.push(Span::raw(entry.name.clone()));
+                        if let Some(note) = note(&entry.kind) {
+                            spans.push(Span::styled(
+                                format!("  {note}"),
+                                Style::new().add_modifier(Modifier::DIM),
+                            ));
+                        }
+                    }
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect();
         let mut state = ListState::default().with_selected(Some(self.selected));
@@ -39,23 +56,20 @@ impl Draw for Listing {
             List::new(items)
                 .block(Block::bordered().title(format!(" {} ", self.dir.display())))
                 .highlight_style(Style::new().add_modifier(Modifier::REVERSED)),
-            list_area,
+            area,
             &mut state,
         );
-        frame.render_widget(Paragraph::new(self.actions()), footer);
     }
 }
 
-/// The kind column.
-fn label(kind: &EntryKind) -> String {
+/// What a row without a title line says after its name.
+fn note(kind: &EntryKind) -> Option<String> {
     match kind {
-        EntryKind::Parent | EntryKind::Folder | EntryKind::Other => String::new(),
-        EntryKind::Project => "project".into(),
-        EntryKind::Title(FileKind::Ncsd) => "CCI".into(),
-        EntryKind::Title(FileKind::Ncch) => "NCCH".into(),
-        EntryKind::Title(kind) => kind.to_string(),
-        EntryKind::Unreadable(_) => "(error)".into(),
-        EntryKind::Pending => "…".into(),
+        EntryKind::Unreadable(reason) => Some(format!("(cannot read: {reason})")),
+        EntryKind::Pending => Some("…".into()),
+        EntryKind::Title(FileKind::Ncsd) => Some("CCI".into()),
+        EntryKind::Title(kind) => Some(kind.to_string()),
+        _ => None,
     }
 }
 
@@ -129,7 +143,7 @@ pub(crate) mod tests {
             app.handle(key(KeyCode::Down));
         }
         let text = screen(&app, 100, 20);
-        for action in ["i info", "v verify", "x extract"] {
+        for action in ["i info", "v verify", "x unpack"] {
             assert!(text.contains(action), "{action}\n{text}");
         }
         app.handle(key(KeyCode::Home));
@@ -138,8 +152,7 @@ pub(crate) mod tests {
         }
         let text = screen(&app, 100, 20);
         assert!(text.contains("b build"), "{text}");
-        assert!(text.contains("project/"), "{text}");
-        assert!(text.contains("CIA"), "{text}");
+        assert!(text.contains("Project · Game"), "{text}");
     }
 
     #[test]

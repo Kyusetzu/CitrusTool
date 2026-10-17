@@ -398,16 +398,6 @@ impl Listing {
         }
         Ok(())
     }
-
-    /// The actions that fit the selection, for the footer.
-    pub fn actions(&self) -> &'static str {
-        match self.selected().map(|e| &e.kind) {
-            Some(EntryKind::Title(_)) => "i info  v verify  x extract",
-            Some(EntryKind::Project) => "Enter open  i info  b build",
-            Some(EntryKind::Folder | EntryKind::Parent) => "Enter open",
-            _ => "",
-        }
-    }
 }
 
 #[cfg(test)]
@@ -503,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn listing_moves_opens_and_names_actions() {
+    fn listing_moves_and_opens() {
         let f = fixture();
         let mut listing = Listing::new(f.dir.path().into());
         assert_eq!(listing.selected().unwrap().name, "..");
@@ -516,7 +506,6 @@ mod tests {
         listing.end();
         listing.move_by(-1);
         assert_eq!(listing.selected().unwrap().name, "game.cia");
-        assert_eq!(listing.actions(), "i info  v verify  x extract");
     }
 
     #[cfg(unix)]

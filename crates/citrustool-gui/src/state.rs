@@ -517,7 +517,11 @@ impl GuiState {
                 (output, request.action(keys, &dir))
             }
         };
-        self.select_after = Some(output);
+        // an unpack selects the new project; a build keeps its project, whose card shows the result
+        self.select_after = Some(match &form {
+            Form::Unpack(_) => output,
+            Form::Build(request) => request.project.clone(),
+        });
         self.subject = None;
         self.pane = Pane::Job;
         self.card_job = true;

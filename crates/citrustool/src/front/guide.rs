@@ -6,7 +6,9 @@ use std::path::Path;
 
 use citrus_core::project::Container;
 
+use crate::front::listing::project_title;
 use crate::front::requests::{BuildKind, BuildMode, BuildRequest};
+use crate::front::title::TitleKind;
 
 /// Where a build should run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,10 +88,16 @@ fn cci_kind(request: &BuildRequest) -> Option<BuildKind> {
     }
 }
 
+/// Whether a title of `kind` can become a game card image: games can, updates, DLC and system
+/// titles cannot; an unknown kind is left to the build.
+pub fn card_allowed(kind: Option<TitleKind>) -> bool {
+    matches!(kind, None | Some(TitleKind::Game))
+}
+
 /// The targets `request`'s project can be built for.
 pub fn targets(request: &BuildRequest) -> Vec<Target> {
     let mut targets = vec![Target::Emulator, Target::Console];
-    if cci_kind(request).is_some() {
+    if cci_kind(request).is_some() && card_allowed(project_title(&request.project).kind) {
         targets.push(Target::GameCard);
     }
     targets
@@ -249,6 +257,21 @@ mod tests {
         assert!(r.output.ends_with(".cci"), "{}", r.output);
         Target::Console.apply(&mut r);
         assert_eq!(target_of(&r), Some(Target::Console));
+    }
+
+    #[test]
+    fn only_games_become_game_cards() {
+        use crate::front::title::TitleKind;
+        assert!(card_allowed(Some(TitleKind::Game)));
+        assert!(card_allowed(None), "unknown: the build decides");
+        for kind in [
+            TitleKind::Update,
+            TitleKind::Dlc,
+            TitleKind::System,
+            TitleKind::Demo,
+        ] {
+            assert!(!card_allowed(Some(kind)), "{kind:?}");
+        }
     }
 
     #[test]

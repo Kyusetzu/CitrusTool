@@ -217,23 +217,56 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             run = true;
         }
         if let Some(built) = built.filter(|b| b.project == project) {
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(format!("Built {}", file_name(&built.output)))
-                    .color(p.ok)
-                    .family(FontFamily::Name(MEDIUM.into())),
-            );
-            if let Some(target) = built.target {
-                ui.add(
-                    egui::Label::new(RichText::new(target.next_step()).color(p.on_surface_variant))
-                        .wrap(),
-                );
-            }
+            ui.add_space(12.0);
+            result(ui, p, &built);
         }
     });
     if run {
         state.run_form();
     }
+}
+
+/// The end of the loop: the built file, where it is, and what to do with it.
+fn result(ui: &mut Ui, p: &Palette, built: &crate::state::Built) {
+    Frame::new()
+        .fill(p.container)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!("Built {}", file_name(&built.output)))
+                    .color(p.ok)
+                    .family(FontFamily::Name(MEDIUM.into())),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(built.output.display().to_string()).color(p.on_surface_variant),
+                )
+                .wrap(),
+            );
+            if let Some(target) = built.target {
+                ui.add(egui::Label::new(RichText::new(target.next_step())).wrap());
+            }
+            ui.add_space(6.0);
+            if ui.add(outlined(p, "Show in folder")).clicked() {
+                show_in_folder(&built.output);
+            }
+        });
+}
+
+/// Opens the folder holding `file` in the system's file manager.
+fn show_in_folder(file: &std::path::Path) {
+    let dir = file.parent().unwrap_or(file);
+    let opener = if cfg!(target_os = "windows") {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    // best effort: without a file manager nothing happens, the path is on screen anyway
+    let _ = std::process::Command::new(opener).arg(dir).spawn();
 }
 
 /// The build targets as a segmented button.

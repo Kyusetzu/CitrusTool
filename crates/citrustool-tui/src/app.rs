@@ -11,7 +11,7 @@ use citrustool::ops::Outcome;
 use ratatui::Frame;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
@@ -223,7 +223,7 @@ impl App {
                         .unwrap_or_default();
                     let mut head = vec![Line::styled(
                         format!("Built {name}"),
-                        Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+                        crate::palette::status().ok.add_modifier(Modifier::BOLD),
                     )];
                     if let Some(target) = target {
                         head.push(Line::from(target.next_step().to_string()));
@@ -493,7 +493,7 @@ impl App {
         }
         let line = match &self.status {
             Some(Status::Info(text)) => Line::from(text.clone()),
-            Some(Status::Error(text)) => Line::styled(text.clone(), Style::new().fg(Color::Red)),
+            Some(Status::Error(text)) => Line::styled(text.clone(), crate::palette::status().error),
             None => Line::from(self.footer()),
         };
         frame.render_widget(Paragraph::new(line), status);
@@ -504,18 +504,30 @@ impl App {
 }
 
 impl App {
-    /// The keys for what the selection offers, then the rest.
+    /// The keys of the screen on show: what the selection offers in the browser, the dialog's,
+    /// the setup screen's or the report's.
     fn footer(&self) -> String {
-        let selected = match &self.screen {
-            Screen::Browser => self.browser.selected().map(|e| &e.kind),
-            _ => None,
-        };
-        let jobs = match selected {
-            Some(EntryKind::Title(_)) => "x unpack  i info  v verify  ",
-            Some(EntryKind::Project) => "b build  i info  ",
-            _ => "",
-        };
-        format!("{jobs}s setup  ? help  q quit")
+        match &self.screen {
+            Screen::Browser => {
+                let jobs = match self.browser.selected().map(|e| &e.kind) {
+                    Some(EntryKind::Title(_)) => "x unpack  i info  v verify  ",
+                    Some(EntryKind::Project) => "b build  i info  Enter open  ",
+                    Some(EntryKind::Folder | EntryKind::Parent) => "Enter open  ",
+                    _ => "",
+                };
+                format!("{jobs}s setup  k key details  ? help  q quit")
+            }
+            Screen::Dialog(Dialog::Extract { .. }) => {
+                "Enter unpack  Tab next  Space toggle  Esc cancel".into()
+            }
+            Screen::Dialog(Dialog::Build { .. }) => {
+                "Enter build  Tab next  Left/Right choose  Space toggle  Esc cancel".into()
+            }
+            Screen::Setup(Some(_)) => "Enter run  Esc cancel".into(),
+            Screen::Setup(None) => "d dump  m import  Esc back  ? help".into(),
+            Screen::Report { .. } => "Esc back  Up/Down PgUp/PgDn scroll  ? help".into(),
+            Screen::Running { .. } => "Esc cancel".into(),
+        }
     }
 
     /// The setup screen: the guide, its two actions, and the path being typed.
@@ -534,7 +546,7 @@ impl App {
             )];
             if let Some(status) = section.status {
                 let style = if status.starts_with("Ready") {
-                    Style::new().fg(Color::Green)
+                    crate::palette::status().ok
                 } else {
                     crate::report::warn_style()
                 };
@@ -869,6 +881,41 @@ pub(crate) mod tests {
         app.handle(key(KeyCode::Enter));
         assert!(target.exists(), "{}", screen(&app, 140, 50));
         assert!(screen(&app, 140, 50).contains("Imported"));
+    }
+
+    #[test]
+    fn rows_name_titles_and_the_footer_follows_the_screen() {
+        let f = crate::browser::tests::fixture();
+        let mut app = App::new(f.dir.path().into(), Some(f.keys.clone()));
+        app.run_now = true;
+        let text = screen(&app, 120, 24);
+        assert!(text.contains("Game · v2.3.0"), "{text}");
+        assert!(text.contains("Project · Game · v2.3.0"), "{text}");
+        assert!(!text.contains("x extract"), "one footer only\n{text}");
+        while app.browser.selected().unwrap().name != "project/" {
+            app.handle(key(KeyCode::Down));
+        }
+        app.handle(key(KeyCode::Char('b')));
+        let text = screen(&app, 120, 24);
+        let footer = text.lines().last().unwrap();
+        assert!(
+            footer.contains("Enter build") && footer.contains("Esc cancel"),
+            "{footer}"
+        );
+        app.handle(key(KeyCode::Esc));
+        app.handle(key(KeyCode::Char('s')));
+        let footer = screen(&app, 120, 24).lines().last().unwrap().to_string();
+        assert!(
+            footer.contains("d dump") && footer.contains("Esc back"),
+            "{footer}"
+        );
+        app.handle(key(KeyCode::Esc));
+        app.handle(key(KeyCode::Char('i')));
+        let footer = screen(&app, 120, 24).lines().last().unwrap().to_string();
+        assert!(
+            footer.contains("Esc back") && footer.contains("PgUp"),
+            "{footer}"
+        );
     }
 
     #[test]

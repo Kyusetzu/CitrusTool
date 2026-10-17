@@ -279,7 +279,7 @@ impl Dialog {
             } => {
                 rows.push((field::OUTPUT.into(), output.shown(field_width)));
                 rows.push((field::REPLACE.into(), check(request.replace)));
-                (format!(" extract {} ", request.source.display()), *focus)
+                (format!(" unpack {} ", request.source.display()), *focus)
             }
             Dialog::Build {
                 request,
@@ -410,7 +410,7 @@ mod tests {
         let mut app = app_at(f.dir.path(), &f.keys, "game.cia");
         app.handle(key(KeyCode::Char('x')));
         let text = screen(&app, 100, 30);
-        assert!(text.contains("extract"), "{text}");
+        assert!(text.contains("unpack"), "{text}");
         assert!(
             text.contains(&f.dir.path().join("game v2.3.0").display().to_string()),
             "{text}"
