@@ -1,0 +1,385 @@
+//! The TUI's state machine: what is on screen, and how keys change it.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::Result;
+use citrus_core::output::Cancel;
+use citrustool::ops::Outcome;
+use ratatui::Frame;
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+
+use crate::worker::Job;
+
+/// The smallest terminal the layout is drawn in.
+pub const MIN_WIDTH: u16 = 40;
+pub const MIN_HEIGHT: u16 = 10;
+
+/// The keys, for the help overlay.
+pub const HELP: &[(&str, &str)] = &[
+    ("Up/Down, PgUp/PgDn", "move or scroll"),
+    ("Enter", "open the selected folder"),
+    ("i", "info of the selected title or project"),
+    ("v", "verify the selected title"),
+    ("x", "extract the selected title into a project"),
+    ("b", "build the selected project"),
+    ("k", "key status"),
+    ("Esc", "back, or cancel the running action"),
+    ("Ctrl-C", "cancel the running action, or quit"),
+    ("?", "this help"),
+    ("q", "quit"),
+];
+
+/// What the main area shows.
+pub enum Screen {
+    Browser,
+    Report {
+        title: String,
+        outcome: std::result::Result<Outcome, String>,
+        scroll: u16,
+    },
+    Running {
+        what: String,
+        started: Instant,
+    },
+}
+
+/// A message in the status line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    Info(String),
+    Error(String),
+}
+
+pub struct App {
+    pub dir: PathBuf,
+    pub keys: Option<PathBuf>,
+    pub screen: Screen,
+    pub status: Option<Status>,
+    pub help: bool,
+    /// Run actions on the UI thread (tests and headless use).
+    pub run_now: bool,
+    job: Option<Job>,
+    quit: bool,
+}
+
+impl App {
+    pub fn new(dir: PathBuf, keys: Option<PathBuf>) -> App {
+        App {
+            dir,
+            keys,
+            screen: Screen::Browser,
+            status: None,
+            help: false,
+            run_now: false,
+            job: None,
+            quit: false,
+        }
+    }
+
+    pub fn should_quit(&self) -> bool {
+        self.quit
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Starts `f` as the running action, titled `what`.
+    pub fn start(
+        &mut self,
+        what: impl Into<String>,
+        f: impl FnOnce(&Cancel) -> Result<Outcome> + Send + 'static,
+    ) {
+        let what = what.into();
+        let job = if self.run_now {
+            Job::now(what.clone(), f)
+        } else {
+            Job::spawn(what.clone(), f)
+        };
+        self.job = Some(job);
+        self.screen = Screen::Running {
+            what,
+            started: Instant::now(),
+        };
+        self.tick();
+    }
+
+    /// Takes the result of a finished action.
+    pub fn tick(&mut self) {
+        let Some(job) = &self.job else { return };
+        let Some(result) = job.poll() else { return };
+        let job = self.job.take().expect("checked above");
+        match result {
+            Err(_) if job.is_cancelled() => {
+                self.screen = Screen::Browser;
+                self.status = Some(Status::Info(format!("{}: cancelled", job.what)));
+            }
+            Err(err) => {
+                self.status = Some(Status::Error(format!("{}: failed", job.what)));
+                self.screen = Screen::Report {
+                    title: job.what,
+                    outcome: Err(format!("{err:#}")),
+                    scroll: 0,
+                };
+            }
+            Ok(outcome) => {
+                self.status = None;
+                self.screen = Screen::Report {
+                    title: job.what,
+                    outcome: Ok(outcome),
+                    scroll: 0,
+                };
+            }
+        }
+    }
+
+    pub fn handle(&mut self, event: Event) {
+        let Event::Key(key) = event else { return };
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        if is_ctrl_c(&key) {
+            match &self.job {
+                Some(job) => job.cancel(),
+                None => self.quit = true,
+            }
+            return;
+        }
+        if self.help {
+            self.help = false;
+            return;
+        }
+        if let Some(job) = &self.job {
+            if key.code == KeyCode::Esc {
+                job.cancel();
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('q') if matches!(self.screen, Screen::Browser) => self.quit = true,
+            KeyCode::Esc => self.back(),
+            KeyCode::Char('k') => {
+                let keys = self.keys.clone();
+                self.start("key status", move |_| {
+                    citrustool::ops::keys_status(keys.as_deref())
+                });
+            }
+            _ => self.handle_screen(key),
+        }
+    }
+
+    fn back(&mut self) {
+        match self.screen {
+            Screen::Browser => {}
+            _ => self.screen = Screen::Browser,
+        }
+    }
+
+    fn handle_screen(&mut self, key: KeyEvent) {
+        if let Screen::Report { scroll, .. } = &mut self.screen {
+            match key.code {
+                KeyCode::Down => *scroll = scroll.saturating_add(1),
+                KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::Home => *scroll = 0,
+                _ => {}
+            }
+        }
+    }
+
+    pub fn draw(&self, frame: &mut Frame) {
+        let area = frame.area();
+        if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "terminal too small (needs {MIN_WIDTH}x{MIN_HEIGHT})"
+                )),
+                area,
+            );
+            return;
+        }
+        let [main, status] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+        match &self.screen {
+            Screen::Browser => {
+                let block = Block::bordered().title(format!(" {} ", self.dir.display()));
+                frame.render_widget(block, main);
+            }
+            Screen::Running { what, started } => {
+                let text = format!("{what} … {}s\n\nEsc cancels", started.elapsed().as_secs());
+                frame.render_widget(
+                    Paragraph::new(text).block(Block::bordered().title(" working ")),
+                    main,
+                );
+            }
+            Screen::Report {
+                title,
+                outcome,
+                scroll,
+            } => {
+                let text = match outcome {
+                    Ok(outcome) => outcome.text.clone(),
+                    Err(err) => err.clone(),
+                };
+                frame.render_widget(
+                    Paragraph::new(text)
+                        .wrap(Wrap { trim: false })
+                        .scroll((*scroll, 0))
+                        .block(Block::bordered().title(format!(" {title} "))),
+                    main,
+                );
+            }
+        }
+        let line = match &self.status {
+            Some(Status::Info(text)) => Line::styled(text.clone(), Style::new().fg(Color::Yellow)),
+            Some(Status::Error(text)) => Line::styled(text.clone(), Style::new().fg(Color::Red)),
+            None => Line::from(format!(
+                "? help  q quit  keys: {}",
+                self.keys
+                    .as_ref()
+                    .map_or_else(|| "default".to_string(), |path| path.display().to_string())
+            )),
+        };
+        frame.render_widget(Paragraph::new(line), status);
+        if self.help {
+            draw_help(frame, area);
+        }
+    }
+}
+
+fn is_ctrl_c(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+fn draw_help(frame: &mut Frame, area: Rect) {
+    let width = 60.min(area.width);
+    let height = (HELP.len() as u16 + 2).min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    let lines: Vec<Line> = HELP
+        .iter()
+        .map(|(keys, what)| Line::from(format!("{keys:<20} {what}")))
+        .collect();
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(" keys ")),
+        popup,
+    );
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::time::Duration;
+
+    pub(crate) fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    pub(crate) fn ctrl_c() -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+    }
+
+    /// The screen as text, after drawing `app` at `width`×`height`.
+    pub(crate) fn screen(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let mut text = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    fn wait_until_done(app: &mut App) {
+        for _ in 0..400 {
+            app.tick();
+            if !app.is_running() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the job did not end");
+    }
+
+    fn waiting_job(cancel: &Cancel) -> Result<Outcome> {
+        while !cancel.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        anyhow::bail!("cancelled")
+    }
+
+    #[test]
+    fn q_quits_from_the_browser() {
+        let mut app = App::new(".".into(), None);
+        app.handle(key(KeyCode::Char('q')));
+        assert!(app.should_quit());
+    }
+
+    #[test]
+    fn esc_cancels_a_running_job() {
+        let mut app = App::new(".".into(), None);
+        app.start("waiting", waiting_job);
+        assert!(app.is_running());
+        app.handle(key(KeyCode::Esc));
+        wait_until_done(&mut app);
+        assert!(matches!(app.screen, Screen::Browser));
+        assert_eq!(app.status, Some(Status::Info("waiting: cancelled".into())));
+        assert!(!app.should_quit());
+    }
+
+    #[test]
+    fn ctrl_c_cancels_then_quits() {
+        let mut app = App::new(".".into(), None);
+        app.start("waiting", waiting_job);
+        app.handle(ctrl_c());
+        wait_until_done(&mut app);
+        assert!(!app.should_quit());
+        app.handle(ctrl_c());
+        assert!(app.should_quit());
+    }
+
+    #[test]
+    fn worker_panic_becomes_an_error() {
+        let mut app = App::new(".".into(), None);
+        app.start("boom", |_| panic!("kaputt"));
+        wait_until_done(&mut app);
+        assert!(matches!(app.status, Some(Status::Error(_))));
+        match &app.screen {
+            Screen::Report {
+                outcome: Err(text), ..
+            } => assert!(text.contains("kaputt"), "{text}"),
+            _ => panic!("no error report"),
+        }
+        assert!(!app.should_quit());
+    }
+
+    #[test]
+    fn help_overlay_lists_the_keys() {
+        let mut app = App::new(".".into(), None);
+        app.handle(key(KeyCode::Char('?')));
+        let text = screen(&app, 80, 24);
+        for keys in ["q", "Esc", "Enter", "i ", "x ", "b ", "v ", "k ", "Ctrl-C"] {
+            assert!(text.contains(keys), "{keys}\n{text}");
+        }
+        app.handle(key(KeyCode::Char('x')));
+        assert!(!app.help);
+    }
+}

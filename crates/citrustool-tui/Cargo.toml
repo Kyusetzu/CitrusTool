@@ -1,0 +1,18 @@
+[package]
+name = "citrustool-tui"
+version.workspace = true
+edition.workspace = true
+# ratatui 0.30 needs Rust 1.88; the rest of the workspace keeps 1.85
+rust-version = "1.88"
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+citrus-core.workspace = true
+citrustool.workspace = true
+clap.workspace = true
+ratatui.workspace = true
+
+[dev-dependencies]
+citrus-core = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
