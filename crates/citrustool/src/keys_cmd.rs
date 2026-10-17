@@ -1,12 +1,12 @@
 use std::fmt;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 use citrus_core::keys::{
     ConsoleDump, DERIVED_KEYS, KeyFileError, KeyFileFormat, KeyFileWarning, KeyName, KeySet,
-    ParsedKeyFile, SEEDDB_FILE_NAME, TITLE_KEYS, default_key_file, derive_keys, load_key_file,
-    parse_seeddb, write_key_file,
+    MAX_SEEDDB_SIZE, ParsedKeyFile, SEEDDB_FILE_NAME, TITLE_KEYS, default_key_file, derive_keys,
+    load_key_file, parse_seeddb, write_key_file,
 };
 use citrus_core::output::{WriteOptions, write_file_atomic};
 use clap::ValueEnum;
@@ -290,11 +290,26 @@ pub(crate) fn load_keys_with_seeds(path: &Path) -> Result<ParsedKeyFile> {
 /// Adds the seeds of the `seeddb.bin` at `path`, if there is one. On an error nothing is added.
 /// Errors never contain seed values.
 fn add_seeds(keys: &mut KeySet, path: &Path) -> std::result::Result<(), String> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    // checked before opening: opening a FIFO would already block
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err.to_string()),
     };
+    if !metadata.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    let too_large = || format!("larger than {MAX_SEEDDB_SIZE} bytes");
+    if metadata.len() > MAX_SEEDDB_SIZE {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_SEEDDB_SIZE + 1).read_to_end(&mut bytes))
+        .map_err(|err| err.to_string())?;
+    if bytes.len() as u64 > MAX_SEEDDB_SIZE {
+        return Err(too_large());
+    }
     let seeds = parse_seeddb(&bytes).map_err(|err| err.to_string())?;
     let mut with_seeds = keys.clone();
     for (title_id, seed) in seeds {
@@ -334,11 +349,23 @@ fn render_status(path: &Path, parsed: &ParsedKeyFile) -> String {
         row(name, state)
     }));
     lines.push(row(KeyName::GeneratorConstant, "built in"));
+    // never built in; only system titles with fixed-key crypto need it
+    lines.push(row(
+        KeyName::FixedSystem,
+        if parsed.keys.contains(KeyName::FixedSystem) {
+            "present"
+        } else {
+            "missing (system titles only)"
+        },
+    ));
 
     let other = parsed
         .keys
         .iter()
-        .filter(|(name, _)| !TITLE_KEYS.contains(name) && !matches!(name, KeyName::Seed { .. }))
+        .filter(|(name, _)| {
+            !TITLE_KEYS.contains(name)
+                && !matches!(name, KeyName::Seed { .. } | KeyName::FixedSystem)
+        })
         .count();
     lines.push(format!("Other keys in file: {other}"));
     let seeds = parsed.keys.seed_count();
@@ -442,6 +469,7 @@ Keys for 3DS titles:
   slot0x18KeyX       missing
   slot0x1BKeyX       missing
   generatorConstant  built in
+  ncchFixedSystemKey missing (system titles only)
 Other keys in file: 2
 Warnings:
   line 1: expected name=value

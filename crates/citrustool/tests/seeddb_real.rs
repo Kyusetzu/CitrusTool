@@ -18,10 +18,11 @@ fn owners_seeddb_parses() {
     let bytes = std::fs::read(path).expect("seeddb.bin cannot be read");
     let seeds = parse_seeddb(&bytes).expect("seeddb.bin does not parse");
     assert!(!seeds.is_empty(), "seeddb.bin holds no seeds");
-    let others = seeds
+    // seeds exist only for 3DS titles (platform 0x0004); the category is not checked
+    let foreign = seeds
         .iter()
-        .filter(|(title_id, _)| title_id >> 32 != 0x0004_0000)
+        .filter(|(title_id, _)| title_id >> 48 != 0x0004)
         .count();
-    assert_eq!(others, 0, "{others} seeds are not for games");
+    assert_eq!(foreign, 0, "{foreign} seeds are not for 3DS titles");
     println!("parsed {} seeds", seeds.len());
 }

@@ -563,6 +563,21 @@ impl LoadedProject {
             {
                 check_blob(&mut seen, root, blob, cancel)?;
             }
+            // the CIA header (pristine, checked above) says which contents the original carries;
+            // a content it leaves out has no extracted original to build from
+            let header = fs::read(inside(root, &cia.header.file)?)
+                .map_err(|err| BuildError::Manifest(format!("{}: {err}", cia.header.file)))?;
+            let header = crate::formats::cia::CiaHeader::parse(&header)?;
+            if let Some(content) = manifest
+                .content
+                .iter()
+                .find(|content| !header.has_content(content.index))
+            {
+                return Err(BuildError::Invalid(format!(
+                    "citrus.toml: content {:04x} is not in the original CIA, so it cannot be built",
+                    content.index
+                )));
+            }
         }
         let mut romfs = Vec::new();
         let mut all_changes = Vec::new();

@@ -9,6 +9,9 @@ use crate::formats::FormatError;
 /// The file name next to `keys.txt`.
 pub const SEEDDB_FILE_NAME: &str = "seeddb.bin";
 
+/// The largest `seeddb.bin` CitrusTool reads: room for about 32,000 seeds.
+pub const MAX_SEEDDB_SIZE: u64 = 1024 * 1024;
+
 /// The entries of a `seeddb.bin`; a title listed twice keeps its later seed.
 pub fn parse_seeddb(bytes: &[u8]) -> Result<Vec<(u64, AesKey)>, FormatError> {
     let header = crate::formats::header_bytes(bytes, 16, "seeddb.bin")?;

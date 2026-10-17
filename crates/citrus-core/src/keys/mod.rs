@@ -27,7 +27,7 @@ pub use location::{
 };
 pub use name::{COMMON_KEY_COUNT, KeyKind, KeyName, SLOT_COUNT, TITLE_KEYS};
 pub use scrambler::{GENERATOR_CONSTANT, scramble};
-pub use seeddb::{SEEDDB_FILE_NAME, parse_seeddb};
+pub use seeddb::{MAX_SEEDDB_SIZE, SEEDDB_FILE_NAME, parse_seeddb};
 
 /// Errors raised while parsing, selecting or storing keys.
 ///

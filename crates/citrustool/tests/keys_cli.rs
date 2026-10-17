@@ -500,3 +500,79 @@ fn export_neither_counts_nor_needs_seeds() {
         .failure()
         .stderr(predicate::str::contains("no keys found"));
 }
+
+#[test]
+fn oversized_seeddb_is_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("keys.txt");
+    std::fs::write(&file, format!(":AES\nslot0x2CKeyX={}\n", hex(0))).unwrap();
+    let mut db = seeddb(1);
+    db.resize(2 * 1024 * 1024, 0);
+    std::fs::write(dir.path().join("seeddb.bin"), db).unwrap();
+    citrustool(dir.path())
+        .args(["keys", "status", "--keys"])
+        .arg(&file)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "note: seeddb.bin cannot be used: larger than",
+        ))
+        .stdout(predicate::str::contains("Seeds:").not());
+}
+
+#[cfg(unix)]
+#[test]
+fn seeddb_that_is_no_file_is_a_note_not_a_hang() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("keys.txt");
+    std::fs::write(&file, format!(":AES\nslot0x2CKeyX={}\n", hex(0))).unwrap();
+    let fifo = dir.path().join("seeddb.bin");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    citrustool(dir.path())
+        .args(["keys", "status", "--keys"])
+        .arg(&file)
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "note: seeddb.bin cannot be used: not a regular file",
+        ));
+}
+
+#[test]
+fn status_has_a_row_for_the_system_fixed_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("keys.txt");
+    std::fs::write(&file, format!(":AES\nslot0x2CKeyX={}\n", hex(0))).unwrap();
+    citrustool(dir.path())
+        .args(["keys", "status", "--keys"])
+        .arg(&file)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "  ncchFixedSystemKey missing (system titles only)",
+        ));
+    std::fs::write(
+        &file,
+        format!(
+            ":AES\nslot0x2CKeyX={}\nncchFixedSystemKey={}\n",
+            hex(0),
+            hex(0x30)
+        ),
+    )
+    .unwrap();
+    citrustool(dir.path())
+        .args(["keys", "status", "--keys"])
+        .arg(&file)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("  ncchFixedSystemKey present"))
+        .stdout(predicate::str::contains("Other keys in file: 0"))
+        .stdout(predicate::str::contains(hex(0x30)).not());
+}

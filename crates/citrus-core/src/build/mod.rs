@@ -2576,20 +2576,13 @@ mod tests {
         added.folder = "0002".into();
         manifest.content.insert(2, added);
         std::fs::write(&manifest_path, manifest.to_toml()).unwrap();
-        let err = match LoadedProject::load(&root, &Cancel::default()) {
-            Err(err) => err.to_string(),
-            Ok(project) => build_cia(
-                &project,
-                &dummy_keys(),
-                &dir.path().join("added.cia"),
-                &[],
-                false,
-                &Cancel::default(),
-            )
+        let err = LoadedProject::load(&root, &Cancel::default())
             .unwrap_err()
-            .to_string(),
-        };
-        assert!(err.contains("0002"), "{err}");
+            .to_string();
+        assert!(
+            err.contains("content 0002") && err.contains("not in the original CIA"),
+            "{err}"
+        );
     }
 
     #[test]
