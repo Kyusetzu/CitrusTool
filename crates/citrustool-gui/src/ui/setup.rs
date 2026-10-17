@@ -4,7 +4,7 @@
 use eframe::egui::{self, FontFamily, Frame, RichText, ThemePreference, Ui};
 
 use super::{PILL, filled, outlined, paint_state_layer, palette, segmented};
-use crate::state::GuiState;
+use crate::state::{GuiState, Status};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::guide;
 use citrustool::front::setup::seeddb_ready;
@@ -115,8 +115,16 @@ fn key_actions(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: bool) {
             state.setup_open = false;
         }
     });
-    if state.keys_count.is_some() {
+    // also for a key file that exists but cannot be read: it can only be replaced
+    if state.key_file().is_some_and(|file| file.exists()) {
         ui.checkbox(&mut state.replace_keys, "Replace the existing keys");
+    }
+    if let Some(result) = &state.setup_result {
+        let (text, colour) = match result {
+            Status::Info(text) => (text, p.on_surface_variant),
+            Status::Error(text) => (text, p.error),
+        };
+        ui.add(egui::Label::new(RichText::new(text).color(colour)).wrap());
     }
 }
 

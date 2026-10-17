@@ -49,7 +49,7 @@ impl Report {
                 notes,
                 lines: Vec::new(),
                 tones: Vec::new(),
-                result: ResultLine::Failed(format!("{err:#}")),
+                result: ResultLine::Failed(setup::for_front_ends(&err)),
                 summary: None,
                 subject: None,
             },
@@ -145,6 +145,11 @@ pub enum Status {
 pub enum Form {
     Unpack(ExtractRequest),
     Build(BuildRequest),
+    /// A project whose manifest cannot be read: why it cannot be built.
+    Broken {
+        project: PathBuf,
+        error: String,
+    },
 }
 
 impl Form {
@@ -153,6 +158,7 @@ impl Form {
         match self {
             Form::Unpack(request) => &request.source,
             Form::Build(request) => &request.project,
+            Form::Broken { project, .. } => project,
         }
     }
 }
@@ -192,6 +198,8 @@ pub struct GuiState {
     pub built: Option<Built>,
     /// The workbench shows the job card or the report.
     pub pane: Pane,
+    /// What the last Setup action did, for the setup sheet.
+    pub setup_result: Option<Status>,
     pub status: Option<Status>,
     /// Run actions on the UI thread (tests and headless use).
     pub run_now: bool,
@@ -216,6 +224,8 @@ pub struct GuiState {
     rereads_keys: bool,
     /// The running action is the workbench card's (unpack or build).
     card_job: bool,
+    /// The running action is a Setup action.
+    setup_job: bool,
     /// The window was asked to close while an action ran; when.
     closing: Option<Instant>,
 }
@@ -245,6 +255,7 @@ impl GuiState {
             keys_count: None,
             built: None,
             pane: Pane::Job,
+            setup_result: None,
             status: None,
             run_now: false,
             scroll_to: None,
@@ -258,6 +269,7 @@ impl GuiState {
             building: None,
             rereads_keys: false,
             card_job: false,
+            setup_job: false,
             closing: None,
         }
     }
@@ -293,9 +305,16 @@ impl GuiState {
         self.pane = Pane::Job;
         self.form = match entry.kind {
             EntryKind::Title(_) => Some(Form::Unpack(ExtractRequest::new(&entry.path))),
-            EntryKind::Project => BuildRequest::new(&entry.path).ok().map(|mut request| {
-                Target::Emulator.apply(&mut request);
-                Form::Build(request)
+            EntryKind::Project => Some(match BuildRequest::new(&entry.path) {
+                Ok(mut request) => {
+                    Target::Emulator.apply(&mut request);
+                    Form::Build(request)
+                }
+                // kept, so a broken project is told once and not read again every frame
+                Err(err) => Form::Broken {
+                    project: entry.path.clone(),
+                    error: format!("{err:#}"),
+                },
             }),
             _ => None,
         };
@@ -339,10 +358,22 @@ impl GuiState {
             self.reread_keys();
         }
         let building = self.building.take();
-        if result.is_ok() {
-            self.built = building;
+        match &result {
+            Ok(outcome) if outcome.failure.is_none() => self.built = building,
+            // a failed build shows no earlier result
+            _ if building.is_some() => self.built = None,
+            _ => {}
         }
         let card_job = std::mem::take(&mut self.card_job);
+        if std::mem::take(&mut self.setup_job) {
+            self.setup_result = Some(match &result {
+                Ok(outcome) => {
+                    self.replace_keys = false;
+                    Status::Info(outcome.text.trim().to_string())
+                }
+                Err(err) => Status::Error(setup::for_front_ends(err)),
+            });
+        }
         match result {
             Err(err) if job.is_cancelled() && citrustool::is_cancelled(&err) => {
                 self.select_after = None;
@@ -506,6 +537,10 @@ impl GuiState {
         let dir = self.listing.dir.clone();
         let keys = self.key_file();
         let (output, (what, action)) = match &form {
+            Form::Broken { error, .. } => {
+                self.status = Some(Status::Error(format!("cannot build: {error}")));
+                return;
+            }
             Form::Unpack(request) => (request.output_in(&dir), request.action(keys, &dir)),
             Form::Build(request) => {
                 let output = request.output_in(&dir);
@@ -519,8 +554,8 @@ impl GuiState {
         };
         // an unpack selects the new project; a build keeps its project, whose card shows the result
         self.select_after = Some(match &form {
-            Form::Unpack(_) => output,
             Form::Build(request) => request.project.clone(),
+            _ => output,
         });
         self.subject = None;
         self.pane = Pane::Job;
@@ -536,6 +571,7 @@ impl GuiState {
         };
         let force = self.replace_keys;
         self.rereads_keys = self.job.is_none();
+        self.setup_job = self.job.is_none();
         self.subject = None;
         self.start("keys from the console dump", move |_| {
             setup::derive_from_dump(&dump, &target, force)
@@ -550,6 +586,7 @@ impl GuiState {
         };
         let force = self.replace_keys;
         self.rereads_keys = self.job.is_none();
+        self.setup_job = self.job.is_none();
         self.subject = None;
         self.start("key import", move |_| {
             setup::import_key_file(&file, &target, force)

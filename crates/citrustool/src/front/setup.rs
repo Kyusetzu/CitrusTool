@@ -65,6 +65,26 @@ pub fn install_seeddb(dump: &Path, key_file: &Path, force: bool) -> Result<SeedD
     Ok(SeedDb::Copied)
 }
 
+/// Refuses to write over an existing key file unless `force`, in the front ends' words.
+fn refuse_existing(key_file: &Path, force: bool) -> Result<()> {
+    if key_file.exists() && !force {
+        anyhow::bail!(
+            "{} already has a key file; choose to replace the existing keys to write new ones",
+            key_file.display()
+        );
+    }
+    Ok(())
+}
+
+/// An error as the front ends show it: advice that names CLI commands points at Setup instead.
+pub fn for_front_ends(err: &anyhow::Error) -> String {
+    let text = format!("{err:#}");
+    text.replace(
+        "run `citrustool keys derive <dump-dir>` or `citrustool keys import <file>` first",
+        "open Setup to put your console's keys in place",
+    )
+}
+
 fn create_parent(target: &Path) -> Result<()> {
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
@@ -75,15 +95,18 @@ fn create_parent(target: &Path) -> Result<()> {
 /// Derives the keys of the console dump folder `dump` into `key_file` and copies its
 /// `seeddb.bin` next to it. An existing key file (or seed file) is replaced only with `force`.
 pub fn derive_from_dump(dump: &Path, key_file: &Path, force: bool) -> Result<Outcome> {
+    refuse_existing(key_file, force)?;
     create_parent(key_file)?;
     let count = crate::keys_cmd::derive_into(dump, key_file, force)?;
     let mut text = format!("Derived {count} keys into {}.\n", key_file.display());
-    text += match install_seeddb(dump, key_file, force)? {
-        SeedDb::Copied => "Copied seeddb.bin next to it.\n",
-        SeedDb::Kept => "Kept the seeddb.bin that was already there.\n",
-        SeedDb::NotInDump => {
-            "The dump has no seeddb.bin (only needed for seed-encrypted titles).\n"
+    // the keys are written: a seed file that cannot be copied is told, not an error
+    text += &match install_seeddb(dump, key_file, force) {
+        Ok(SeedDb::Copied) => "Copied seeddb.bin next to it.\n".to_string(),
+        Ok(SeedDb::Kept) => "Kept the seeddb.bin that was already there.\n".to_string(),
+        Ok(SeedDb::NotInDump) => {
+            "The dump has no seeddb.bin (only needed for seed-encrypted titles).\n".to_string()
         }
+        Err(err) => format!("Could not copy seeddb.bin: {err:#}\n"),
     };
     Ok(Outcome {
         text,
@@ -94,6 +117,7 @@ pub fn derive_from_dump(dump: &Path, key_file: &Path, force: bool) -> Result<Out
 /// Imports the Azahar or Citra key file `file` into `key_file`; an existing key file is replaced
 /// only with `force`.
 pub fn import_key_file(file: &Path, key_file: &Path, force: bool) -> Result<Outcome> {
+    refuse_existing(key_file, force)?;
     create_parent(key_file)?;
     let (warnings, count) = crate::keys_cmd::import_into(file, key_file, force)?;
     Ok(Outcome {
@@ -163,6 +187,38 @@ mod tests {
             install_seeddb(&dump, &target, true).unwrap(),
             SeedDb::Copied
         );
+    }
+
+    #[test]
+    fn an_existing_key_file_is_refused_in_plain_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("aes_keys.txt");
+        std::fs::write(
+            &source,
+            write_key_file(&dummy_keys(), KeyFileFormat::Azahar),
+        )
+        .unwrap();
+        let target = dir.path().join("keys.txt");
+        std::fs::write(&target, "").unwrap();
+        let err = format!(
+            "{:#}",
+            import_key_file(&source, &target, false).unwrap_err()
+        );
+        assert!(err.contains("already has a key file"), "{err}");
+        assert!(!err.contains("--force"), "{err}");
+    }
+
+    #[test]
+    fn cli_advice_becomes_setup_advice() {
+        let err = anyhow::anyhow!(
+            "no key file at /k/keys.txt; run `citrustool keys derive <dump-dir>` or `citrustool keys import <file>` first"
+        );
+        assert_eq!(
+            for_front_ends(&err),
+            "no key file at /k/keys.txt; open Setup to put your console's keys in place"
+        );
+        let other = anyhow::anyhow!("something else");
+        assert_eq!(for_front_ends(&other), "something else");
     }
 
     #[test]

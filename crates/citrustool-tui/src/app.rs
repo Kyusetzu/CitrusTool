@@ -109,6 +109,8 @@ pub struct App {
     building: Option<(PathBuf, Option<Target>)>,
     /// Use the default key file when no `keys` is given (the app; tests leave it off).
     pub default_keys: bool,
+    /// The next setup action may replace an existing key file.
+    replace_keys: bool,
     /// The report's visible height and line count at the last draw, for paging.
     view: std::cell::Cell<(usize, usize)>,
 }
@@ -128,6 +130,7 @@ impl App {
             select_after: None,
             building: None,
             default_keys: false,
+            replace_keys: false,
             view: std::cell::Cell::new((0, 0)),
         }
     }
@@ -205,7 +208,7 @@ impl App {
                 if !text.is_empty() {
                     text.push('\n');
                 }
-                text.push_str(&format!("{err:#}"));
+                text.push_str(&setup::for_front_ends(&err));
                 self.screen = Screen::report(job.what, Err(text));
             }
             Ok(mut outcome) => {
@@ -288,6 +291,7 @@ impl App {
                 (None, KeyCode::Char('m')) => {
                     *input = Some((SetupInput::KeyFile, TextField::new("")));
                 }
+                (None, KeyCode::Char('r')) => self.replace_keys = !self.replace_keys,
                 (None, KeyCode::Esc | KeyCode::Char('q')) => self.screen = Screen::Browser,
                 (None, KeyCode::Char('?')) => self.help = true,
                 _ => {}
@@ -360,12 +364,14 @@ impl App {
             self.status = Some(Status::Error("no key file to write to".into()));
             return;
         };
+        // replacing is asked for once
+        let force = std::mem::take(&mut self.replace_keys);
         match what {
             SetupInput::Dump => self.start("keys from the console dump", move |_| {
-                setup::derive_from_dump(&path, &target, false)
+                setup::derive_from_dump(&path, &target, force)
             }),
             SetupInput::KeyFile => self.start("key import", move |_| {
-                setup::import_key_file(&path, &target, false)
+                setup::import_key_file(&path, &target, force)
             }),
         }
     }
@@ -423,7 +429,14 @@ impl App {
                     if let Some(entry) = self.browser.selected()
                         && let EntryKind::Title(_) = entry.kind
                     {
-                        self.screen = Screen::Dialog(Dialog::extract(&entry.path));
+                        let keys_missing = self
+                            .key_file()
+                            .as_deref()
+                            .and_then(setup::keys_ready)
+                            .is_none();
+                        let mut dialog = Dialog::extract(&entry.path);
+                        dialog.set_keys_missing(keys_missing);
+                        self.screen = Screen::Dialog(dialog);
                     }
                 }
                 KeyCode::Char('b') => {
@@ -564,6 +577,10 @@ impl App {
                 lines.push(Line::from(
                     "  d  use a console dump      m  import a key file",
                 ));
+                lines.push(Line::from(format!(
+                    "  r  replace the existing keys [{}]",
+                    if self.replace_keys { 'x' } else { ' ' }
+                )));
             }
             lines.push(Line::from(""));
         }
@@ -916,6 +933,56 @@ pub(crate) mod tests {
             footer.contains("Esc back") && footer.contains("PgUp"),
             "{footer}"
         );
+    }
+
+    #[test]
+    fn tui_setup_replaces_only_when_asked() {
+        let f = crate::browser::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("keys.txt");
+        std::fs::copy(&f.keys, &target).unwrap();
+        let mut app = App::new(f.dir.path().into(), Some(target));
+        app.run_now = true;
+        let import = |app: &mut App| {
+            app.handle(key(KeyCode::Char('m')));
+            for c in f.keys.display().to_string().chars() {
+                app.handle(key(KeyCode::Char(c)));
+            }
+            app.handle(key(KeyCode::Enter));
+        };
+        app.handle(key(KeyCode::Char('s')));
+        import(&mut app);
+        let text = screen(&app, 140, 50);
+        assert!(text.contains("already has a key file"), "{text}");
+        assert!(!text.contains("--force"), "{text}");
+        app.handle(key(KeyCode::Esc));
+        app.handle(key(KeyCode::Char('s')));
+        app.handle(key(KeyCode::Char('r')));
+        assert!(screen(&app, 140, 50).contains("r  replace the existing keys [x]"));
+        import(&mut app);
+        assert!(screen(&app, 140, 50).contains("Imported"));
+    }
+
+    #[test]
+    fn tui_unpack_warns_and_points_at_setup_without_keys() {
+        let f = crate::browser::tests::fixture();
+        let mut app = App::new(
+            f.dir.path().into(),
+            Some(f.dir.path().join("nope/keys.txt")),
+        );
+        app.run_now = true;
+        while app.browser.selected().unwrap().name != "game.cia" {
+            app.handle(key(KeyCode::Down));
+        }
+        app.handle(key(KeyCode::Char('x')));
+        let text = screen(&app, 140, 40);
+        assert!(
+            text.contains("Encrypted titles need your console's keys"),
+            "{text}"
+        );
+        app.handle(key(KeyCode::Enter));
+        let text = screen(&app, 140, 40);
+        assert!(text.contains("open Setup"), "{text}");
     }
 
     #[test]

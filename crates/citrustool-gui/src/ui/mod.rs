@@ -861,6 +861,80 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn setup_shows_its_refusal_and_replaces_when_asked() {
+        let f = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("keys.txt");
+        std::fs::copy(&f.keys, &target).unwrap();
+        let mut state = state_at(&f, "game.cia");
+        state.keys = Some(target.clone());
+        state.reread_keys();
+        state.setup_open = true;
+        state.setup_import(f.keys.clone());
+        let harness = harness(state);
+        harness.get_by_label_contains("already has a key file");
+        let mut state = state_at(&f, "game.cia");
+        state.keys = Some(target);
+        state.reread_keys();
+        state.replace_keys = true;
+        state.setup_import(f.keys.clone());
+        assert!(!state.replace_keys, "replacing is asked for once");
+        state.setup_open = true;
+        let harness = super::tests::harness(state);
+        harness.get_by_label_contains("Imported");
+    }
+
+    #[test]
+    fn an_unreadable_key_file_can_be_replaced() {
+        let f = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("keys.txt");
+        std::fs::write(&target, "").unwrap();
+        let mut state = state_at(&f, "..");
+        state.keys = Some(target);
+        state.reread_keys();
+        assert_eq!(state.keys_count, None);
+        state.setup_open = true;
+        let harness = harness(state);
+        harness
+            .get_by_label("Replace the existing keys")
+            .scroll_to_me();
+    }
+
+    #[test]
+    fn a_broken_project_says_why() {
+        let f = fixture();
+        std::fs::create_dir(f.dir.path().join("broken")).unwrap();
+        std::fs::write(f.dir.path().join("broken/citrus.toml"), "not a manifest").unwrap();
+        let harness = harness(state_at(&f, "broken/"));
+        assert!(harness.query_by_label("Unpack a game or app").is_none());
+        harness.get_by_label_contains("cannot be built");
+    }
+
+    #[test]
+    fn unpacking_without_keys_points_at_setup() {
+        let f = fixture();
+        let mut state = state_at(&f, "game.cia");
+        state.keys = Some(f.dir.path().join("nope/keys.txt"));
+        state.reread_keys();
+        state.unpack();
+        let text = state.report.as_ref().unwrap().text();
+        assert!(text.contains("open Setup"), "{text}");
+        assert!(!text.contains("citrustool keys"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_build_shows_no_old_result() {
+        let f = fixture();
+        let mut state = state_at(&f, "project/");
+        state.build();
+        assert!(state.built.is_some());
+        // the same output again, without Replace: the build fails
+        state.build();
+        assert!(state.built.is_none(), "no stale Built after a failure");
+    }
+
+    #[test]
     fn theme_switch_is_remembered() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("gui-theme");
@@ -1093,7 +1167,7 @@ pub(crate) mod tests {
                 );
                 request.output = "mod.cia".into();
             }
-            Form::Unpack(_) => panic!("no build form"),
+            _ => panic!("no build form"),
         }
         state.run_form();
         assert!(f.dir.path().join("mod.cia").exists());

@@ -47,7 +47,16 @@ pub(super) fn workbench(ui: &mut Ui, state: &mut GuiState) {
         report::report(ui, state, Some(job));
         return;
     }
-    if title {
+    if let Some(Form::Broken { error, .. }) = &state.form {
+        let error = error.clone();
+        card(ui, &p, |ui| {
+            ui.label(
+                RichText::new("This project cannot be built.")
+                    .family(FontFamily::Name(MEDIUM.into())),
+            );
+            ui.add(egui::Label::new(RichText::new(error).color(p.error)).wrap());
+        });
+    } else if title {
         unpack_card(ui, &p, state);
     } else {
         build_card(ui, &p, state);

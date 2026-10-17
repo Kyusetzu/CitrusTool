@@ -91,6 +91,8 @@ pub enum Dialog {
         request: ExtractRequest,
         output: TextField,
         focus: usize,
+        /// No key file is ready: encrypted titles will not unpack.
+        keys_missing: bool,
     },
     Build {
         request: BuildRequest,
@@ -108,6 +110,14 @@ impl Dialog {
             request,
             output,
             focus: 0,
+            keys_missing: false,
+        }
+    }
+
+    /// Marks an unpack dialog as having no keys ready, so it warns before running.
+    pub fn set_keys_missing(&mut self, missing: bool) {
+        if let Dialog::Extract { keys_missing, .. } = self {
+            *keys_missing = missing;
         }
     }
 
@@ -180,6 +190,7 @@ impl Dialog {
                 request,
                 output,
                 focus,
+                ..
             } => match focus {
                 0 => edit(output, key, &mut false),
                 _ => toggle(&mut request.replace, key),
@@ -276,6 +287,7 @@ impl Dialog {
                 request,
                 output,
                 focus,
+                ..
             } => {
                 rows.push((field::OUTPUT.into(), output.shown(field_width)));
                 rows.push((field::REPLACE.into(), check(request.replace)));
@@ -319,6 +331,16 @@ impl Dialog {
         if let Some(target) = self.target() {
             lines.push(Line::from(""));
             lines.push(Line::from(format!("  {}", target.explain())));
+        }
+        if let Dialog::Extract {
+            keys_missing: true, ..
+        } = self
+        {
+            lines.push(Line::from(""));
+            lines.push(Line::styled(
+                "  Encrypted titles need your console's keys: Esc, then s opens Setup.",
+                crate::palette::status().warn,
+            ));
         }
         lines.push(Line::from(""));
         lines.push(Line::from(
