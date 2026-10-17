@@ -841,12 +841,29 @@ fn extract_romfs<S: ReadAt>(
     )?;
     let ivfc_blob = out.bytes(&format!("{hidden}/ivfc.bin"), &ivfc_bytes)?;
 
-    let data = ivfc.data();
+    let (meta, index) = write_romfs_tree(ivfc.data(), &format!("{folder}/romfs"), out)?;
+    let meta_blob = out.bytes(&format!("{hidden}/romfs-meta.bin"), &meta)?;
+    let index_blob = out.bytes(&format!("{hidden}/romfs.toml"), index.to_toml().as_bytes())?;
+    Ok(Some(RomFsPart {
+        ivfc: ivfc_blob,
+        meta: meta_blob,
+        index: index_blob,
+    }))
+}
+
+/// Writes the RomFS tree in `data` (level 3: header, tables, file data) below `root` (`""` for the
+/// target's top level): every directory, every file streamed, after the tables parsed with their
+/// name checks and every byte outside the files proved zero. Returns the metadata bytes and the
+/// index of the tree.
+pub(crate) fn write_romfs_tree<D: ReadAt + ?Sized>(
+    data: &D,
+    root: &str,
+    out: &mut Out,
+) -> Result<(Vec<u8>, RomFsIndex), ExtractError> {
     let head = read_bounded(data, 0, ROMFS_HEADER_LEN, ROMFS_HEADER_LEN, "RomFS header")?;
     let data_offset = u64::from(RomFsHeader::parse(&head)?.data_offset);
     let meta = read_bounded(data, 0, data_offset, MAX_ROMFS_META, "RomFS metadata")?;
     let tree = RomFsTree::parse(&meta)?;
-    let meta_blob = out.bytes(&format!("{hidden}/romfs-meta.bin"), &meta)?;
     let mut spans = vec![span(0, data_offset)];
     let mut starts = Vec::new();
     for file in &tree.files {
@@ -857,10 +874,18 @@ fn extract_romfs<S: ReadAt>(
         spans.push(span(start, file.size));
     }
     require_zero(data, &gaps(data.len(), &spans)?, "RomFS", out.cancel)?;
-    let root = format!("{folder}/romfs");
-    out.dir(&root)?;
+    let under = |rel: &str| {
+        if root.is_empty() {
+            rel.to_string()
+        } else {
+            format!("{root}/{rel}")
+        }
+    };
+    if !root.is_empty() {
+        out.dir(root)?;
+    }
     for dir in tree.dirs.iter().skip(1) {
-        out.dir(&format!("{root}/{}", dir.path.join("/")))?;
+        out.dir(&under(&dir.path.join("/")))?;
     }
     let mut index = RomFsIndex {
         dirs: tree.dirs.iter().map(|d| d.path.join("/")).collect(),
@@ -868,7 +893,7 @@ fn extract_romfs<S: ReadAt>(
     };
     for (file, start) in tree.files.iter().zip(starts) {
         let path = file.path.join("/");
-        let hash = out.copy(&format!("{root}/{path}"), data, start, file.size)?;
+        let hash = out.copy(&under(&path), data, start, file.size)?;
         index.files.push(RomFsFilePart {
             path,
             data_offset: file.data_offset,
@@ -876,12 +901,7 @@ fn extract_romfs<S: ReadAt>(
             sha256: hex(&hash),
         });
     }
-    let index_blob = out.bytes(&format!("{hidden}/romfs.toml"), index.to_toml().as_bytes())?;
-    Ok(Some(RomFsPart {
-        ivfc: ivfc_blob,
-        meta: meta_blob,
-        index: index_blob,
-    }))
+    Ok((meta, index))
 }
 
 #[cfg(test)]
