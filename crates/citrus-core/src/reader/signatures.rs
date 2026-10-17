@@ -71,10 +71,19 @@ pub(crate) struct ChainSigners {
     /// Modulus and public exponent by "<issuer>-<subject>".
     keys: HashMap<String, (Vec<u8>, u32)>,
     ambiguous: HashSet<String>,
-    trusted: HashSet<String>,
+    /// Names whose certificate was found trusted up to Root, with the modulus that certificate
+    /// carried: a name only counts as trusted when the key in `keys` is that same modulus.
+    trusted: HashMap<String, Vec<u8>>,
 }
 
 impl ChainSigners {
+    /// Whether `issuer`'s key `modulus` belongs to a certificate trusted up to Root.
+    fn is_trusted(&self, issuer: &str, modulus: &[u8]) -> bool {
+        self.trusted
+            .get(issuer)
+            .is_some_and(|trusted| trusted.as_slice() == modulus)
+    }
+
     /// Checks a signature of `signature_type` made by `issuer` over `message`.
     pub(crate) fn check(
         &self,
@@ -104,7 +113,7 @@ impl ChainSigners {
         match status(rsa_pkcs1_sha256_verify(
             message, signature, modulus, exponent,
         )) {
-            SignatureStatus::Valid if issuer != "Root" && !self.trusted.contains(issuer) => {
+            SignatureStatus::Valid if issuer != "Root" && !self.is_trusted(issuer, modulus) => {
                 SignatureStatus::ValidUntrusted
             }
             other => other,
@@ -124,7 +133,7 @@ pub(crate) fn chain_signers(
     let mut signers = ChainSigners {
         keys: HashMap::new(),
         ambiguous: HashSet::new(),
-        trusted: HashSet::new(),
+        trusted: HashMap::new(),
     };
     // (chain index, certificate)
     let mut all: Vec<(usize, Certificate)> = Vec::new();
@@ -158,7 +167,11 @@ pub(crate) fn chain_signers(
             );
             if statuses[i] == SignatureStatus::Valid
                 && !cert.modulus.is_empty()
-                && signers.trusted.insert(name(cert))
+                && signers.trusted.get(&name(cert)) != Some(&cert.modulus)
+                && signers
+                    .trusted
+                    .insert(name(cert), cert.modulus.clone())
+                    .is_none()
             {
                 added = true;
             }

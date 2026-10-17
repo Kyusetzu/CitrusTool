@@ -52,7 +52,7 @@ pub fn build_cert(signature_type: u32, issuer: &str, key_type: u32, subject: &st
 }
 
 /// Signs `message` with the test key into the RSA-2048 signature slot (offset 4) of `object`.
-fn sign_with_test_key(object: &mut [u8], message_range: std::ops::Range<usize>) {
+pub fn sign_with_test_key(object: &mut [u8], message_range: std::ops::Range<usize>) {
     let (modulus, private) = crate::test_support::rsa::test_rsa_key();
     let signature =
         crate::crypto::rsa_pkcs1_sha256_sign(&object[message_range], &modulus, &private)

@@ -32,6 +32,15 @@ pub fn read_es_file<S: ReadAt + ?Sized>(source: &S, kind: FileKind) -> Result<Es
     })
 }
 
+/// The length of the ticket at the start of `bytes`: its v1 content index ends it
+/// (0x2A4 + the section's total size at 0x2A8), clamped to the file.
+fn ticket_len(bytes: &[u8]) -> usize {
+    let index = bytes.get(0x2A8..0x2AC).map_or(0, |size| {
+        u32::from_be_bytes(size.try_into().expect("4 bytes")) as usize
+    });
+    0x2A4usize.saturating_add(index).min(bytes.len())
+}
+
 /// The whole file, bounded by the cap of its kind.
 fn read_whole<S: ReadAt + ?Sized>(source: &S, kind: FileKind) -> Result<Vec<u8>, ReadError> {
     let (cap, what) = match kind {
@@ -72,7 +81,7 @@ pub fn verify_es_file<S: ReadAt + ?Sized>(
             let (object, signed_end) = if kind == FileKind::Tmd {
                 ("TMD", 0x204)
             } else {
-                ("ticket", bytes.len())
+                ("ticket", ticket_len(&bytes))
             };
             if bytes.len() < 0x204 {
                 finding(
@@ -82,7 +91,17 @@ pub fn verify_es_file<S: ReadAt + ?Sized>(
                 );
                 return Ok(report);
             }
-            let (signers, _) = chain_signers(&[RETAIL_CERT_CHAIN])?;
+            // A ticket file may carry its certificate chain after the ticket (a "cetk"); those
+            // certificates are signers too, checked like any other up to Root.
+            let trailing = &bytes[signed_end.min(bytes.len())..];
+            let with_trailing = kind == FileKind::Ticket
+                && !trailing.is_empty()
+                && parse_cert_chain(trailing).is_ok();
+            let (signers, _) = if with_trailing {
+                chain_signers(&[trailing, RETAIL_CERT_CHAIN])?
+            } else {
+                chain_signers(&[RETAIL_CERT_CHAIN])?
+            };
             report.signatures.push(SignatureCheck {
                 object: object.to_string(),
                 status: signers.check(
@@ -170,6 +189,43 @@ mod tests {
         // a generated TMD carries no valid signature
         assert_eq!(report.signatures[0].object, "TMD");
         assert_eq!(report.signatures[0].status, SignatureStatus::Invalid);
+    }
+
+    #[test]
+    fn forged_chain_is_not_trusted_through_the_retail_chain() {
+        // a fake CA00000003 (the test key, not signed by Root) and an XS0000000c signed by it
+        let chain = crate::test_support::cia::build_signed_cert_chain();
+        let report = verify_es_file(&chain[..], FileKind::Certificate).unwrap();
+        let status = |name: &str| {
+            report
+                .signatures
+                .iter()
+                .find(|c| c.object == name)
+                .map(|c| c.status.clone())
+                .unwrap()
+        };
+        assert_eq!(status("certificate CA00000003"), SignatureStatus::Invalid);
+        assert_ne!(status("certificate XS0000000c"), SignatureStatus::Valid);
+    }
+
+    #[test]
+    fn ticket_followed_by_its_certificates_is_signed_over_the_ticket_only() {
+        let mut ticket = build_ticket(&TicketSpec {
+            title_id: 0x0004_0000_0005_5E00,
+            ticket_version: 0x10,
+            common_key_index: 0,
+            encrypted_title_key: [0; 16],
+            ticket_id: 0,
+            device_id: 0,
+            account_id: 0,
+        });
+        let len = ticket.len();
+        crate::test_support::cia::sign_with_test_key(&mut ticket, 0x140..len);
+        // a cetk-style file: the ticket, then the chain that signs it
+        ticket.extend(crate::test_support::cia::build_signed_cert_chain());
+        let report = verify_es_file(&ticket[..], FileKind::Ticket).unwrap();
+        // the XS key comes from the file's own chain, whose CA is not trusted up to Root
+        assert_eq!(report.signatures[0].status, SignatureStatus::ValidUntrusted);
     }
 
     #[test]

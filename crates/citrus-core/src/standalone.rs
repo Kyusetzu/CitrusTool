@@ -266,7 +266,10 @@ pub fn inspect_romfs_file<S: ReadAt + ?Sized>(
         ivfc_levels: levels,
         dirs: tree.dirs.len().saturating_sub(1),
         files: tree.files.len(),
-        bytes: tree.files.iter().map(|f| f.size).sum(),
+        bytes: tree
+            .files
+            .iter()
+            .fold(0u64, |sum, f| sum.saturating_add(f.size)),
     })
 }
 
@@ -545,6 +548,27 @@ mod tests {
         let report = verify_crr(&bad[..]).unwrap();
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.findings[0].kind, FindingKind::Structure);
+    }
+
+    #[test]
+    fn huge_romfs_file_sizes_do_not_overflow_info() {
+        let mut image = build_romfs(&[("a", &b"x"[..]), ("b", &b"y"[..])]);
+        let (_, tree) = romfs_tables(&image[..]).unwrap();
+        assert_eq!(tree.files.len(), 2);
+        // the file table holds (parent, sibling, data offset u64, size u64, ...); find both sizes
+        let head = &image[..0x28];
+        // file metadata table: offset at 0x1C, length at 0x20
+        let table = u32::from_le_bytes(head[0x1C..0x20].try_into().unwrap()) as usize;
+        let table_len = u32::from_le_bytes(head[0x20..0x24].try_into().unwrap()) as usize;
+        let mut at = table;
+        while at < table + table_len {
+            image[at + 0x10..at + 0x18].copy_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes());
+            let name_len =
+                u32::from_le_bytes(image[at + 0x1C..at + 0x20].try_into().unwrap()) as usize;
+            at += (0x20 + name_len).next_multiple_of(4);
+        }
+        let summary = inspect_romfs_file(&image[..], FileKind::RomFs).unwrap();
+        assert_eq!(summary.bytes, u64::MAX);
     }
 
     #[test]
