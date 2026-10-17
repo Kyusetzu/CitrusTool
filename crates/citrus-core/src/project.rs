@@ -312,7 +312,32 @@ fn inside(root: &Path, rel: &str) -> Result<PathBuf, BuildError> {
     if !plain {
         return Err(modified(rel));
     }
-    Ok(root.join(path))
+    let full = root.join(path);
+    refuse_symlinks_below(root, &full)?;
+    Ok(full)
+}
+
+/// Fails with [`BuildError::Symlink`] when `path` or any folder between `root` and it is a
+/// symlink: a project holds only regular files and folders, so nothing outside it is pulled in.
+/// The root itself may be a link.
+fn refuse_symlinks_below(root: &Path, path: &Path) -> Result<(), BuildError> {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return Ok(());
+    };
+    let mut probe = root.to_path_buf();
+    for part in rel.components() {
+        probe.push(part);
+        if fs::symlink_metadata(&probe).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(BuildError::Symlink {
+                path: probe
+                    .strip_prefix(root)
+                    .unwrap_or(&probe)
+                    .display()
+                    .to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The SHA-256 of the project file `rel`, or `Modified` when it is missing.
@@ -488,6 +513,16 @@ fn drop_os_files(
 /// Relative paths ('/'-separated) of all files and directories below `dir`, sorted. A symlink
 /// anywhere below `dir` gives `BuildError::Symlink`, a name that is not valid UTF-8
 /// `BuildError::Invalid`.
+/// [`listing`] of the project folder `root/rel`, which must not be or lie below a symlink.
+fn project_listing(
+    root: &Path,
+    rel: &Path,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), BuildError> {
+    let dir = root.join(rel);
+    refuse_symlinks_below(root, &dir)?;
+    listing(&dir)
+}
+
 pub(crate) fn listing(dir: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>), BuildError> {
     fn walk(
         root: &Path,
@@ -685,7 +720,8 @@ impl LoadedProject {
             if let Some(exefs) = &ncch.exefs {
                 check_blob(&mut seen, root, &exefs.header, cancel)?;
                 let mut expected = BTreeSet::new();
-                let (mut files, _) = listing(&root.join(&content.folder).join("exefs"))?;
+                let (mut files, _) =
+                    project_listing(root, &Path::new(&content.folder).join("exefs"))?;
                 let prefix = format!("{}/exefs", content.folder);
                 let known: BTreeSet<String> = exefs
                     .files
@@ -737,7 +773,8 @@ impl LoadedProject {
                     let index = RomFsIndex::from_toml(&text)
                         .map_err(|err| BuildError::Manifest(err.to_string()))?;
                     let prefix = format!("{}/romfs", content.folder);
-                    let (mut files, dirs) = listing(&root.join(&content.folder).join("romfs"))?;
+                    let (mut files, dirs) =
+                        project_listing(root, &Path::new(&content.folder).join("romfs"))?;
                     let expected_dirs: BTreeSet<String> = index
                         .dirs
                         .iter()
@@ -783,7 +820,7 @@ impl LoadedProject {
             });
             all_changes.push(changes);
         }
-        let (mut patches, patch_dirs) = listing(&root.join("patches"))?;
+        let (mut patches, patch_dirs) = project_listing(root, Path::new("patches"))?;
         drop_os_files(&mut patches, &BTreeSet::new(), "patches", &mut ignored);
         ignored.sort();
         if let Some(dir) = patch_dirs.iter().next() {
@@ -1462,5 +1499,27 @@ mod tests {
                 .expect("blocked")
         );
         drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_project_folders_are_refused() {
+        for linked in ["0000/romfs", ".citrus"] {
+            let (dir, root) = extracted();
+            let outside = dir.path().join("outside");
+            std::fs::rename(root.join(linked), &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join(linked)).unwrap();
+            let err = LoadedProject::load(&root, &Cancel::default()).unwrap_err();
+            assert!(matches!(err, BuildError::Symlink { .. }), "{linked}: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_project_root_is_fine() {
+        let (dir, root) = extracted();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert!(LoadedProject::load(&link, &Cancel::default()).is_ok());
     }
 }
