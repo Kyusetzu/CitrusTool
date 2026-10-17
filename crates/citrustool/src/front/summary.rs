@@ -94,7 +94,9 @@ fn emulator<'a, E: std::fmt::Display + 'a>(
         return encrypted();
     }
     let mut unreadable = None;
+    let mut seen = false;
     for ncch in ncchs {
+        seen = true;
         match ncch {
             Ok(ncch) if ncch.header.crypto() != NcchCrypto::None => return encrypted(),
             Ok(_) => {}
@@ -102,6 +104,9 @@ fn emulator<'a, E: std::fmt::Display + 'a>(
                 unreadable.get_or_insert_with(|| format!("{err:#}"));
             }
         }
+    }
+    if !seen {
+        return Readiness::new(Ready::Unknown, "Unknown", "no contents to check");
     }
     match unreadable {
         Some(err) => Readiness::new(Ready::Unknown, "Unknown", err),
@@ -250,6 +255,26 @@ mod tests {
         assert_eq!(summary.title.detail(), "Game · v2.3.0");
         assert_eq!(summary.emulator.ready, Ready::No);
         assert_ne!(summary.console.ready, Ready::Unknown);
+    }
+
+    #[test]
+    fn no_contents_means_no_answer() {
+        let keys = dummy_keys();
+        let bytes = build_cia(&CiaSpec::sample_with_romfs(&keys, false), &keys);
+        let cia = CiaReader::open(bytes.as_slice()).unwrap();
+        let mut info = inspect_cia(&cia, &keys);
+        info.contents.clear();
+        let summary = cia_summary("game.cia", &info, Err("x"));
+        assert_eq!(summary.emulator.ready, Ready::Unknown);
+        assert_eq!(summary.emulator.reason, "no contents to check");
+    }
+
+    #[test]
+    fn the_cli_builds_no_summary() {
+        let f = crate::front::testing::fixture();
+        let game = f.dir.path().join("game.cia");
+        let (_, summary) = crate::info_cmd::info_parts(&game, Some(&f.keys), false).unwrap();
+        assert!(summary.is_none());
     }
 
     #[test]

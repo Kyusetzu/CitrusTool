@@ -210,9 +210,9 @@ fn add_system_ui_font(fonts: &mut egui::FontDefinitions) {
         system_fonts: true,
     });
     let mut cache = SourceCache::default();
-    let mut find = |weight: FontWeight| {
+    let mut find = |family: GenericFamily, weight: FontWeight| {
         let mut query = collection.query(&mut cache);
-        query.set_families([QueryFamily::Generic(GenericFamily::SystemUi)]);
+        query.set_families([QueryFamily::Generic(family)]);
         query.set_attributes(Attributes::new(
             FontWidth::NORMAL,
             FontStyle::Normal,
@@ -225,20 +225,46 @@ fn add_system_ui_font(fonts: &mut egui::FontDefinitions) {
         });
         found
     };
+    // a variable font answers every weight with one face egui draws at its default weight, so
+    // the faces come from the first family with a real heavier face (the UI family first)
+    let families: Vec<(
+        Option<fontique::QueryFont>,
+        [Option<fontique::QueryFont>; 3],
+    )> = [GenericFamily::SystemUi, GenericFamily::SansSerif]
+        .into_iter()
+        .map(|family| {
+            (
+                find(family, FontWeight::NORMAL),
+                [FontWeight::MEDIUM, FontWeight::SEMI_BOLD, FontWeight::BOLD]
+                    .map(|weight| find(family, weight)),
+            )
+        })
+        .collect();
     // fonts are told apart by their file and index, without copying them
     let key = |font: &fontique::QueryFont| (font.blob.id(), font.index);
-    let regular = find(FontWeight::NORMAL);
-    let candidates = [FontWeight::MEDIUM, FontWeight::SEMI_BOLD, FontWeight::BOLD].map(&mut find);
-    let heavier = heavier_face(
-        regular.as_ref().map(key).as_ref(),
-        candidates.iter().map(|font| font.as_ref().map(key)),
-    )
-    .and_then(|chosen| {
-        candidates
-            .into_iter()
-            .flatten()
-            .find(|font| key(font) == chosen)
-    });
+    let keys: Vec<_> = families
+        .iter()
+        .map(|(regular, heavier)| {
+            (
+                regular.as_ref().map(key),
+                heavier.each_ref().map(|font| font.as_ref().map(key)),
+            )
+        })
+        .collect();
+    let Some((regular_key, heavier_key)) = pick_faces(&keys) else {
+        return;
+    };
+    let all: Vec<&fontique::QueryFont> = families
+        .iter()
+        .flat_map(|(regular, heavier)| regular.iter().chain(heavier.iter().flatten()))
+        .collect();
+    let face = |wanted| {
+        all.iter()
+            .find(|font| key(font) == wanted)
+            .map(|f| (*f).clone())
+    };
+    let regular = face(regular_key);
+    let heavier = heavier_key.and_then(face);
     let medium = FontFamily::Name(MEDIUM.into());
     // without a heavier face, titles stay in the text face rather than egui's bundled one
     let regular_families = if heavier.is_some() {
@@ -260,6 +286,24 @@ fn add_system_ui_font(fonts: &mut egui::FontDefinitions) {
             }
         }
     }
+}
+
+/// The text and title faces from `families` (each a regular face and its medium, semibold and bold
+/// answers): the first family with a heavier face that differs from its regular, else the first
+/// family's regular alone.
+pub fn pick_faces<K: PartialEq + Clone>(
+    families: &[(Option<K>, [Option<K>; 3])],
+) -> Option<(K, Option<K>)> {
+    for (regular, heavier) in families {
+        let Some(regular) = regular else { continue };
+        if let Some(heavier) = heavier_face(Some(regular), heavier.iter().cloned()) {
+            return Some((regular.clone(), Some(heavier)));
+        }
+    }
+    families
+        .iter()
+        .find_map(|(regular, _)| regular.clone())
+        .map(|regular| (regular, None))
 }
 
 /// The face for titles and buttons: the first of `candidates` (medium, then heavier weights)
@@ -423,6 +467,16 @@ mod tests {
         );
         assert_eq!(heavier_face(Some(&regular), [Some((1, 0)), None]), None);
         assert_eq!(heavier_face(None, [None, Some((2, 0))]), Some((2, 0)));
+    }
+
+    #[test]
+    fn faces_come_from_a_family_with_a_real_medium() {
+        // a variable family answers every weight with the same face
+        let variable = (Some(1), [Some(1), Some(1), Some(1)]);
+        let static_faces = (Some(2), [Some(3), Some(4), None]);
+        assert_eq!(pick_faces(&[variable, static_faces]), Some((2, Some(3))));
+        assert_eq!(pick_faces(&[variable]), Some((1, None)));
+        assert_eq!(pick_faces::<u8>(&[(None, [None, None, None])]), None);
     }
 
     #[test]

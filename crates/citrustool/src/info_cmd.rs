@@ -24,21 +24,41 @@ use crate::open_cmd::{Opened, is_container, open_input, supported_kind};
 /// Without `keys`, the default key file is used; when it does not exist, encrypted contents are
 /// shown as locked. The exit code is 0 whenever the structure can be read.
 pub fn run_info(file: &Path, keys: Option<&Path>) -> Result<()> {
-    crate::ops::print(crate::ops::info(file, keys)?)
+    // the CLI prints no summary, so it builds none
+    crate::ops::print(crate::ops::Outcome {
+        text: info_parts(file, keys, false)?.0,
+        ..Default::default()
+    })
 }
 
 /// The report `citrustool info` prints for `file`, and the summary of the same inspection (for
 /// a CIA, CCI or NCCH).
-pub(crate) fn info_parts(file: &Path, keys: Option<&Path>) -> Result<(String, Option<Summary>)> {
+pub(crate) fn info_parts(
+    file: &Path,
+    keys: Option<&Path>,
+    summary: bool,
+) -> Result<(String, Option<Summary>)> {
     let kind = supported_kind(file)?;
     if !is_container(kind) {
         crate::plain_cmd::note_unused_keys(keys, kind);
         return Ok((crate::plain_cmd::info(file, kind)?, None));
     }
     let (opened, keys) = open_input(file, || load_keys(keys), |keys| keys)?;
+    if !summary {
+        return Ok((render_opened(&opened, &keys), None));
+    }
     Ok(inspect_opened(file, &opened, &keys, |cia| {
         check_signatures(cia, &keys).map_err(|err| format!("{err}"))
     }))
+}
+
+/// The info text of an opened container, without a summary.
+fn render_opened(opened: &Opened, keys: &KeySet) -> String {
+    match opened {
+        Opened::Cia(cia) => render_info(&inspect_cia(cia, keys)),
+        Opened::Ncch(ncch) => render_ncch_file(ncch.source().len(), &inspect_ncch_file(ncch)),
+        Opened::Cci(cci) => render_cci(&inspect_cci(cci, keys)),
+    }
 }
 
 /// The info text and the summary of an opened container; `signatures` checks a CIA's.

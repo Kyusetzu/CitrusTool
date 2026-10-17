@@ -1,11 +1,12 @@
 //! A folder's entries, what each one is, and the selection in it.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use citrus_core::detect::FileKind;
 
-use citrus_core::io::FileSource;
+use citrus_core::io::{FileSource, ReadAt};
 use citrus_core::keys::KeySet;
 use citrus_core::reader::{CciReader, CiaReader, NcchReader};
 
@@ -38,21 +39,51 @@ pub const DETECT_TIME_PER_TICK: std::time::Duration = std::time::Duration::from_
 
 /// Detects a pending entry: its kind and, for a title, its title line.
 fn detect(entry: &mut Entry) {
-    entry.kind = file_kind(&entry.path);
-    if let EntryKind::Title(kind) = entry.kind {
-        entry.title = Some(title_line(&entry.path, kind));
+    if entry.kind == EntryKind::Project {
+        entry.title = Some(project_title(&entry.path));
+        return;
     }
+    // one open per file: its kind and, for a title, its IDs come from the same source
+    let source = match FileSource::open(&entry.path) {
+        Ok(source) => source,
+        Err(err) => {
+            entry.kind =
+                EntryKind::Unreadable(format!("cannot open {}: {err}", entry.path.display()));
+            return;
+        }
+    };
+    entry.kind = match citrus_core::detect::detect(&source) {
+        Ok(Some(kind)) => EntryKind::Title(kind),
+        Ok(None) => EntryKind::Other,
+        Err(err) => EntryKind::Unreadable(format!("{:#}", anyhow::Error::from(err))),
+    };
+    if let EntryKind::Title(kind) = entry.kind {
+        entry.title = Some(title_line_from(&source, &entry.path, kind));
+    }
+}
+
+/// Whether an entry still waits for detection: a file of unknown kind, or a project not named yet.
+fn needs_detection(entry: &Entry) -> bool {
+    entry.kind == EntryKind::Pending || (entry.kind == EntryKind::Project && entry.title.is_none())
 }
 
 /// The title line of the title file at `path`: the clean name and region from its file name, and
 /// the title ID and version from its headers where they can be read without keys.
 pub fn title_line(path: &Path, kind: FileKind) -> TitleLine {
+    match FileSource::open(path) {
+        Ok(source) => title_line_from(&source, path, kind),
+        Err(_) => title_line_from(&[][..], path, kind),
+    }
+}
+
+/// [`title_line`] for a title already opened as `source`.
+fn title_line_from<S: ReadAt + ?Sized>(source: &S, path: &Path, kind: FileKind) -> TitleLine {
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let parts = parse_file_name(&file_name);
-    let (title_id, version) = header_ids(path, kind);
+    let (title_id, version) = header_ids(source, kind);
     let version = version.or_else(|| parts.version_tag.as_deref().and_then(version_from_tag));
     TitleLine {
         name: parts.name,
@@ -65,11 +96,7 @@ pub fn title_line(path: &Path, kind: FileKind) -> TitleLine {
 }
 
 /// The title ID and version in a title's headers; `None` where they cannot be read.
-fn header_ids(path: &Path, kind: FileKind) -> (Option<u64>, Option<u16>) {
-    let source = match FileSource::open(path) {
-        Ok(source) => source,
-        Err(_) => return (None, None),
-    };
+fn header_ids<S: ReadAt + ?Sized>(source: &S, kind: FileKind) -> (Option<u64>, Option<u16>) {
     match kind {
         FileKind::Cia => match CiaReader::open(source) {
             Ok(cia) => (Some(cia.tmd().title_id), Some(cia.tmd().title_version)),
@@ -105,26 +132,61 @@ fn version_from_tag(tag: &str) -> Option<u16> {
     Some(major << 10 | minor << 4 | micro)
 }
 
-/// The title line of the project folder `dir`: named after the file it was extracted from.
+/// The title line of the project folder `dir`: named after the file it was extracted from, with
+/// the title ID and version from the TMD (CIA) or NCSD header (CCI) it keeps.
 pub fn project_title(dir: &Path) -> TitleLine {
-    let source = citrus_core::project::read_manifest_text(dir)
+    let manifest = citrus_core::project::read_manifest_text(dir)
         .ok()
-        .and_then(|text| citrus_core::project::Manifest::from_toml(&text).ok())
-        .map(|manifest| manifest.source.name);
-    let name = source.unwrap_or_else(|| {
-        dir.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    });
+        .and_then(|text| citrus_core::project::Manifest::from_toml(&text).ok());
+    let name = manifest.as_ref().map_or_else(
+        || {
+            dir.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        },
+        |m| m.source.name.clone(),
+    );
+    let ids = manifest.as_ref().and_then(|m| project_ids(dir, m));
     let parts = parse_file_name(&name);
     TitleLine {
         name: parts.name,
-        kind: None,
-        title_id: None,
-        version: None,
+        kind: ids.map(|(id, _)| TitleKind::from_title_id(id)),
+        title_id: ids.map(|(id, _)| id),
+        version: ids.map(|(_, version)| version),
         region: parts.region,
         project: true,
     }
+}
+
+/// The largest TMD or NCSD header a project listing reads.
+const PROJECT_HEADER_CAP: u64 = 1 << 20;
+
+/// The title ID and version a project keeps in its TMD (CIA) or NCSD header (CCI).
+fn project_ids(dir: &Path, manifest: &citrus_core::project::Manifest) -> Option<(u64, u16)> {
+    let read = |file: &str| -> Option<Vec<u8>> {
+        // the blob path comes from the manifest: stay inside the project, read regular files only
+        let path = dir.join(file);
+        if !path.starts_with(dir) || file.contains("..") {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        citrus_core::io::open_regular(&path)
+            .ok()?
+            .take(PROJECT_HEADER_CAP)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        Some(bytes)
+    };
+    if let Some(cia) = &manifest.cia {
+        let tmd = citrus_core::formats::tmd::Tmd::parse(&read(&cia.tmd.file)?).ok()?;
+        return Some((tmd.title_id, tmd.title_version));
+    }
+    if let Some(cci) = &manifest.cci {
+        let header =
+            citrus_core::formats::ncsd::NcsdHeader::parse(&read(&cci.header.file)?).ok()?;
+        return Some((header.media_id, header.title_version));
+    }
+    None
 }
 
 /// The kind of the regular file at `path`.
@@ -150,7 +212,7 @@ pub struct Entry {
 pub fn list(dir: &Path) -> Vec<Entry> {
     let mut entries = list_quick(dir);
     for entry in &mut entries {
-        if entry.kind == EntryKind::Pending {
+        if needs_detection(entry) {
             detect(entry);
         }
     }
@@ -189,12 +251,12 @@ pub fn list_quick(dir: &Path) -> Vec<Entry> {
                             _ => EntryKind::Folder,
                         },
                     };
-                    let title = (kind == EntryKind::Project).then(|| project_title(&path));
                     folders.push(Entry {
                         name: format!("{name}/"),
                         path,
                         kind,
-                        title,
+                        // projects are named during detection, which keeps to its time budget
+                        title: None,
                     });
                 }
                 // FIFOs and devices are never opened: opening one can block or have side effects
@@ -263,7 +325,7 @@ impl Listing {
         self.resolve_selected();
         let mut left = budget;
         for entry in &mut self.entries {
-            if entry.kind != EntryKind::Pending {
+            if !needs_detection(entry) {
                 continue;
             }
             if left == 0 || started.elapsed() >= time {
@@ -277,14 +339,14 @@ impl Listing {
 
     /// Whether some entries are not detected yet.
     pub fn has_pending(&self) -> bool {
-        self.entries.iter().any(|e| e.kind == EntryKind::Pending)
+        self.entries.iter().any(needs_detection)
     }
 
     /// Detects the selected entry now, if it is pending (before an action needs its kind).
     pub fn resolve_selected(&mut self) {
         // no let-chain: this crate keeps the workspace's Rust 1.85
         if let Some(entry) = self.entries.get_mut(self.selected) {
-            if entry.kind == EntryKind::Pending {
+            if needs_detection(entry) {
                 detect(entry);
             }
         }
@@ -380,6 +442,20 @@ mod tests {
                 .unwrap()
                 .title
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn projects_are_named_during_detection() {
+        let f = fixture();
+        let quick = list_quick(f.dir.path());
+        let project = quick.iter().find(|e| e.name == "project/").unwrap();
+        assert!(project.title.is_none(), "list_quick reads no manifest");
+        let entries = list(f.dir.path());
+        let project = entries.iter().find(|e| e.name == "project/").unwrap();
+        assert_eq!(
+            project.title.as_ref().unwrap().detail(),
+            "Project · Game · v2.3.0"
         );
     }
 

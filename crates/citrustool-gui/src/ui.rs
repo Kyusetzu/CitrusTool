@@ -1268,7 +1268,10 @@ pub(crate) mod tests {
             texts("game.cia"),
             ("game".into(), Some("Game · v2.3.0".into()))
         );
-        assert_eq!(texts("project/"), ("game".into(), Some("Project".into())));
+        assert_eq!(
+            texts("project/"),
+            ("game".into(), Some("Project · Game · v2.3.0".into()))
+        );
         assert_eq!(texts("sub/"), ("sub/".into(), None));
         let harness = harness(state);
         assert!(harness.query_by_label("CIA").is_none());

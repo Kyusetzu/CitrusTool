@@ -75,7 +75,7 @@ pub fn print(outcome: Outcome) -> Result<()> {
 pub fn info(file: &Path, keys: Option<&Path>) -> Result<Outcome> {
     let mut summary = None;
     let mut outcome = with_notes(|| {
-        let (text, found) = crate::info_cmd::info_parts(file, keys)?;
+        let (text, found) = crate::info_cmd::info_parts(file, keys, true)?;
         summary = found;
         Ok((text, None))
     })?;

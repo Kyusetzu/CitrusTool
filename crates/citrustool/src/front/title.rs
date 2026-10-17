@@ -109,11 +109,15 @@ fn stem(file_name: &str) -> &str {
         Some((stem, _)) if !stem.is_empty() => stem,
         _ => return file_name,
     };
+    // a dump marker follows the No-Intro tags, or is one of the known words
+    const MARKERS: [&str; 5] = ["legit", "piratelegit", "standard", "decrypted", "encrypted"];
     match stem.rsplit_once('.') {
         Some((rest, marker))
             if !rest.is_empty()
                 && !marker.is_empty()
-                && marker.chars().all(|c| c.is_ascii_alphabetic()) =>
+                && marker.chars().all(|c| c.is_ascii_alphabetic())
+                && (rest.ends_with(')')
+                    || MARKERS.contains(&marker.to_ascii_lowercase().as_str())) =>
         {
             rest
         }
@@ -265,6 +269,14 @@ mod tests {
             (p.name.as_str(), p.region.as_deref()),
             ("Some Game", Some("USA, Europe"))
         );
+    }
+
+    #[test]
+    fn dots_in_names_survive() {
+        assert_eq!(parse_file_name("Dr.Mario.cia").name, "Dr.Mario");
+        assert_eq!(parse_file_name("Some Game (E).legit.cia").name, "Some Game");
+        assert_eq!(parse_file_name("tool.decrypted.cia").name, "tool");
+        assert_eq!(parse_file_name("v1.2.cxi").name, "v1.2");
     }
 
     #[test]
