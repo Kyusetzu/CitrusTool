@@ -13,16 +13,57 @@ const ARM9_COPY_METHOD: u32 = 0;
 const ARM9_HEADER_LEN: usize = 0x800;
 const ARM9_SIZE_FIELD: std::ops::Range<usize> = 0x30..0x38;
 
+/// Names for messages about the four section slots.
+const FIRM_SECTION_NAMES: [&str; 4] = [
+    "FIRM section 0",
+    "FIRM section 1",
+    "FIRM section 2",
+    "FIRM section 3",
+];
+
+/// The state of a FIRM header signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirmSignature {
+    Valid,
+    /// boot9strap's public "sighax" signature: not valid, but accepted by the boot ROM.
+    Sighax,
+    Invalid,
+}
+
+/// Checks the signature of a NAND FIRM header (`header` = its first 0x200 bytes): RSA-2048
+/// PKCS#1 SHA-256 over bytes 0..0x100 with Nintendo's NAND FIRM key, as ctrtool does.
+pub fn firm_signature(header: &[u8]) -> FirmSignature {
+    if header.len() < FIRM_HEADER_LEN {
+        return FirmSignature::Invalid;
+    }
+    let signature = &header[0x100..0x200];
+    if crate::crypto::rsa_pkcs1_sha256_verify(
+        &header[..0x100],
+        signature,
+        &crate::pki::FIRM_NAND_MODULUS,
+        crate::pki::PUBLIC_EXPONENT,
+    ) {
+        FirmSignature::Valid
+    } else if signature == crate::pki::FIRM_NAND_SIGHAX_SIGNATURE {
+        FirmSignature::Sighax
+    } else {
+        FirmSignature::Invalid
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FirmSection {
     pub offset: u32,
     pub load_address: u32,
     pub size: u32,
     pub copy_method: u32,
+    /// SHA-256 of the section as stored.
+    pub hash: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirmHeader {
+    pub priority: u32,
     pub arm11_entry: u32,
     pub arm9_entry: u32,
     pub sections: [FirmSection; 4],
@@ -43,13 +84,38 @@ impl FirmHeader {
                 load_address: read_u32_le(header, at + 4),
                 size: read_u32_le(header, at + 8),
                 copy_method: read_u32_le(header, at + 12),
+                hash: header[at + 16..at + 48].try_into().expect("32 bytes"),
             }
         });
         Ok(FirmHeader {
+            priority: read_u32_le(header, 0x04),
             arm11_entry: read_u32_le(header, 0x08),
             arm9_entry: read_u32_le(header, 0x0C),
             sections,
         })
+    }
+
+    /// The present sections (size not zero) as byte ranges of a file of `file_len` bytes; each
+    /// must lie after the 0x200-byte header and inside the file.
+    pub fn section_ranges(
+        &self,
+        file_len: u64,
+    ) -> Result<Vec<(usize, std::ops::Range<u64>)>, FormatError> {
+        let mut ranges = Vec::new();
+        for (i, section) in self.sections.iter().enumerate() {
+            if section.size == 0 {
+                continue;
+            }
+            let start = u64::from(section.offset);
+            let end = start + u64::from(section.size);
+            if start < FIRM_HEADER_LEN as u64 || end > file_len {
+                return Err(FormatError::OutOfBounds {
+                    what: FIRM_SECTION_NAMES[i],
+                });
+            }
+            ranges.push((i, start..end));
+        }
+        Ok(ranges)
     }
 
     /// Returns the bytes of the ARM9 section (copy method 0) of `firm`.

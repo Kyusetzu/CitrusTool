@@ -9,6 +9,7 @@ use crate::error::ReadError;
 use crate::extract::{ExtractError, Out, write_romfs_tree};
 use crate::formats::FormatError;
 use crate::formats::exefs::{EXEFS_HEADER_LEN, ExeFsHeader};
+use crate::formats::firm::{FirmHeader, FirmSignature, firm_signature};
 use crate::formats::ivfc::{IvfcHeader, IvfcLayout};
 use crate::formats::romfs::{MAX_ROMFS_META, RomFsHeader, RomFsTree};
 use crate::io::{ReadAt, Window, copy_range, read_bounded};
@@ -16,6 +17,7 @@ use crate::output::{Cancel, DirWriter};
 use crate::project::exefs_file_name;
 use crate::reader::CheckOutcome;
 use crate::reader::ivfc::verify_ivfc;
+use crate::reader::signatures::{SignatureCheck, SignatureStatus};
 use crate::verify::{Finding, FindingKind, VerifyReport};
 
 /// What a plain extract wrote.
@@ -262,6 +264,127 @@ pub fn inspect_romfs_file<S: ReadAt + ?Sized>(
     })
 }
 
+/// Everything `info` shows of a FIRM image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirmInfo {
+    pub header: FirmHeader,
+    pub signature: FirmSignature,
+}
+
+/// The header and signature state of the FIRM image in `source`.
+pub fn inspect_firm<S: ReadAt + ?Sized>(source: &S) -> Result<FirmInfo, ReadError> {
+    let header = read_bounded(source, 0, 0x200, 0x200, "FIRM header")?;
+    Ok(FirmInfo {
+        header: FirmHeader::parse(&header)?,
+        signature: firm_signature(&header),
+    })
+}
+
+/// One present FIRM section and whether its hash matches.
+struct SectionCheck {
+    index: usize,
+    address: u32,
+    range: std::ops::Range<u64>,
+    good: bool,
+}
+
+/// Each present FIRM section with whether its hash matches.
+fn firm_checks<S: ReadAt + ?Sized>(
+    source: &S,
+    cancel: &Cancel,
+) -> Result<Vec<SectionCheck>, ReadError> {
+    let info = inspect_firm(source)?;
+    let mut checks = Vec::new();
+    for (i, range) in info.header.section_ranges(source.len())? {
+        let hash = hash_of(source, range.start, range.end - range.start, "FIRM", cancel)?;
+        let section = &info.header.sections[i];
+        checks.push(SectionCheck {
+            index: i,
+            address: section.load_address,
+            good: hash == section.hash,
+            range,
+        });
+    }
+    Ok(checks)
+}
+
+/// Checks a NAND FIRM image: every section hash and the header signature.
+pub fn verify_firm<S: ReadAt + ?Sized>(
+    source: &S,
+    cancel: &Cancel,
+) -> Result<VerifyReport, ReadError> {
+    let info = inspect_firm(source)?;
+    let mut report = VerifyReport {
+        signatures: vec![SignatureCheck {
+            object: "FIRM header".to_string(),
+            status: match info.signature {
+                FirmSignature::Valid => SignatureStatus::Valid,
+                FirmSignature::Sighax => SignatureStatus::Sighax,
+                FirmSignature::Invalid => SignatureStatus::Invalid,
+            },
+        }],
+        hashes: Vec::new(),
+        findings: Vec::new(),
+    };
+    match firm_checks(source, cancel) {
+        Ok(checks) => {
+            for check in checks {
+                let region = format!("FIRM section {}", check.index);
+                if check.good {
+                    report.hashes.push((region, CheckOutcome::Good));
+                } else {
+                    report.findings.push(Finding {
+                        kind: FindingKind::Hash,
+                        message: format!("{region}: hash does not match"),
+                    });
+                    report
+                        .hashes
+                        .push((region, CheckOutcome::Bad { suspect: vec![] }));
+                }
+            }
+        }
+        Err(err) if cancel.is_cancelled() => return Err(err),
+        Err(err) => report.findings.push(Finding {
+            kind: FindingKind::Structure,
+            message: err.to_string(),
+        }),
+    }
+    Ok(report)
+}
+
+/// Extracts every section of the NAND FIRM image in `source` into the new folder `target` as
+/// `firm_<i>_<address>.bin` (ctrtool's names), after every section hash checked out.
+pub fn extract_firm<S: ReadAt + ?Sized>(
+    source: &S,
+    target: &Path,
+    inputs: &[&Path],
+    cancel: &Cancel,
+) -> Result<PlainSummary, ExtractError> {
+    let checks = firm_checks(source, cancel).map_err(|err| cancelled(cancel, err))?;
+    if let Some(bad) = checks.iter().find(|check| !check.good) {
+        return Err(ExtractError::CheckFailed {
+            region: format!("FIRM section {}", bad.index),
+            suspect: vec![],
+        });
+    }
+    let mut out = Out::new(DirWriter::create(target, inputs, false)?, cancel);
+    for check in &checks {
+        let range = &check.range;
+        let section = Window::new(source, range.start, range.end - range.start, "FIRM section")?;
+        out.copy_blob(
+            &format!("firm_{}_{:08x}.bin", check.index, check.address),
+            &section,
+        )?;
+    }
+    out.check_cancel()?;
+    let summary = PlainSummary {
+        files: out.files,
+        bytes: out.bytes,
+    };
+    out.writer.commit()?;
+    Ok(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +406,98 @@ mod tests {
             assert_eq!(std::fs::read(target.join(path)).unwrap(), data, "{path}");
         }
         assert!(!target.join("romfs.toml").exists() && !target.join(".citrus").exists());
+    }
+
+    /// A FIRM with section 0 (ARM9, NDMA) at 0x200 and section 1 (ARM11, XDMA) at 0x300.
+    fn firm() -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        let mut image = vec![0u8; 0x380];
+        image[..4].copy_from_slice(b"FIRM");
+        image[0x08..0x0C].copy_from_slice(&0x1FF8_0000u32.to_le_bytes());
+        image[0x0C..0x10].copy_from_slice(&0x0800_6000u32.to_le_bytes());
+        image[0x200..0x300].fill(0xA9);
+        image[0x300..0x380].fill(0xB1);
+        for (i, (offset, address, size, method)) in [
+            (0x200u32, 0x0800_6000u32, 0x100u32, 0u32),
+            (0x300, 0x1FF0_0000, 0x80, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 0x40 + 0x30 * i;
+            image[at..at + 4].copy_from_slice(&offset.to_le_bytes());
+            image[at + 4..at + 8].copy_from_slice(&address.to_le_bytes());
+            image[at + 8..at + 12].copy_from_slice(&size.to_le_bytes());
+            image[at + 12..at + 16].copy_from_slice(&method.to_le_bytes());
+            let range = offset as usize..(offset + size) as usize;
+            let hash = Sha256::digest(&image[range]);
+            image[at + 16..at + 48].copy_from_slice(&hash);
+        }
+        image
+    }
+
+    #[test]
+    fn firm_sections_extract_with_ctrtool_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("out");
+        let summary = extract_firm(&firm()[..], &target, &[], &Cancel::default()).unwrap();
+        assert_eq!(summary.files, 2);
+        assert_eq!(
+            std::fs::read(target.join("firm_0_08006000.bin")).unwrap(),
+            vec![0xA9; 0x100]
+        );
+        assert_eq!(
+            std::fs::read(target.join("firm_1_1ff00000.bin")).unwrap(),
+            vec![0xB1; 0x80]
+        );
+        let report = verify_firm(&firm()[..], &Cancel::default()).unwrap();
+        assert!(report.ok(), "{:?}", report.findings);
+        assert_eq!(report.signatures[0].object, "FIRM header");
+        assert_eq!(report.signatures[0].status, SignatureStatus::Invalid);
+    }
+
+    #[test]
+    fn section_past_the_end_is_refused() {
+        let mut image = firm();
+        image[0x40 + 0x30 + 8..0x40 + 0x30 + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("out");
+        let err = extract_firm(&image[..], &target, &[], &Cancel::default()).unwrap_err();
+        assert!(err.to_string().contains("section 1"), "{err}");
+        assert!(!target.exists());
+        assert!(verify_firm(&image[..], &Cancel::default()).is_ok_and(|r| !r.ok()));
+    }
+
+    #[test]
+    fn section_hash_mismatch_is_a_finding() {
+        let mut image = firm();
+        image[0x210] ^= 1;
+        let report = verify_firm(&image[..], &Cancel::default()).unwrap();
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+        assert_eq!(report.findings[0].kind, FindingKind::Hash);
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            extract_firm(&image[..], &dir.path().join("out"), &[], &Cancel::default()).is_err()
+        );
+    }
+
+    #[test]
+    fn sighax_signature_is_named() {
+        let mut image = firm();
+        image[0x100..0x200].copy_from_slice(&crate::pki::FIRM_NAND_SIGHAX_SIGNATURE);
+        let report = verify_firm(&image[..], &Cancel::default()).unwrap();
+        assert_eq!(report.signatures[0].status, SignatureStatus::Sighax);
+        assert!(report.signatures[0].status.to_string().contains("sighax"));
+        assert_eq!(
+            inspect_firm(&image[..]).unwrap().signature,
+            FirmSignature::Sighax
+        );
+    }
+
+    #[test]
+    fn embedded_firm_key_is_full_size() {
+        assert_eq!(crate::pki::FIRM_NAND_MODULUS.len(), 256);
+        assert!(crate::pki::FIRM_NAND_MODULUS[0] & 0x80 != 0);
     }
 
     #[test]

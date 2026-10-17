@@ -28,6 +28,8 @@ pub enum SignatureStatus {
     /// The signature is correct, but its signer's certificate is not trusted up to Root.
     ValidUntrusted,
     Invalid,
+    /// Not valid, but boot9strap's public "sighax" signature, which the boot ROM accepts.
+    Sighax,
     NotChecked(String),
 }
 
@@ -39,6 +41,7 @@ impl fmt::Display for SignatureStatus {
                 f.write_str("valid, but its signer is not trusted (certificate chain broken)")
             }
             SignatureStatus::Invalid => f.write_str("invalid (needs signature patches to install)"),
+            SignatureStatus::Sighax => f.write_str("invalid, but boot9strap's sighax signature"),
             SignatureStatus::NotChecked(reason) => write!(f, "not checked: {reason}"),
         }
     }
