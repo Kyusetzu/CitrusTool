@@ -14,6 +14,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::browser::{Browser, EntryKind};
+use crate::dialog::Dialog;
 use crate::worker::Job;
 
 /// The smallest terminal the layout is drawn in.
@@ -47,6 +48,7 @@ pub enum Screen {
         what: String,
         started: Instant,
     },
+    Dialog(Dialog),
 }
 
 /// A message in the status line.
@@ -66,6 +68,8 @@ pub struct App {
     pub run_now: bool,
     job: Option<Job>,
     quit: bool,
+    /// After the running action succeeds, select this new entry in the browser.
+    select_after: Option<PathBuf>,
     /// The report's visible height and line count at the last draw, for paging.
     view: std::cell::Cell<(u16, u16)>,
 }
@@ -81,6 +85,7 @@ impl App {
             run_now: false,
             job: None,
             quit: false,
+            select_after: None,
             view: std::cell::Cell::new((0, 0)),
         }
     }
@@ -124,6 +129,7 @@ impl App {
                 self.status = Some(Status::Info(format!("{}: cancelled", job.what)));
             }
             Err(err) => {
+                self.select_after = None;
                 self.status = Some(Status::Error(format!("{}: failed", job.what)));
                 self.screen = Screen::Report {
                     title: job.what,
@@ -133,6 +139,7 @@ impl App {
             }
             Ok(outcome) => {
                 self.status = None;
+                self.reselect();
                 self.screen = Screen::Report {
                     title: job.what,
                     outcome: Ok(outcome),
@@ -161,6 +168,14 @@ impl App {
         if let Some(job) = &self.job {
             if key.code == KeyCode::Esc {
                 job.cancel();
+            }
+            return;
+        }
+        if let Screen::Dialog(dialog) = &mut self.screen {
+            match key.code {
+                KeyCode::Esc => self.screen = Screen::Browser,
+                KeyCode::Enter => self.run_dialog(),
+                _ => dialog.handle(key),
             }
             return;
         }
@@ -208,6 +223,41 @@ impl App {
         }
     }
 
+    /// Enter in a dialog: start its action.
+    fn run_dialog(&mut self) {
+        let Screen::Dialog(dialog) = &self.screen else {
+            return;
+        };
+        let output = PathBuf::from(dialog.output());
+        self.select_after = Some(output);
+        let (what, action) = dialog.action(self.keys.clone());
+        self.start(what, action);
+    }
+
+    /// Lists the browser's folder again and selects what the last action wrote, if it is there.
+    fn reselect(&mut self) {
+        let Some(path) = self.select_after.take() else {
+            let keep = self.browser.selected().map(|e| e.name.clone());
+            self.browser.refresh_at(keep.as_deref());
+            return;
+        };
+        if path.parent() == Some(self.browser.dir.as_path()) {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let as_folder = format!("{name}/");
+            let keep = self.browser.selected().map(|e| e.name.clone());
+            self.browser.refresh_at(Some(&as_folder));
+            if self.browser.selected().map(|e| e.name.as_str()) != Some(as_folder.as_str()) {
+                self.browser.refresh_at(Some(&name));
+                if self.browser.selected().map(|e| e.name.as_str()) != Some(name.as_str()) {
+                    self.browser.refresh_at(keep.as_deref());
+                }
+            }
+        }
+    }
+
     fn back(&mut self) {
         match self.screen {
             Screen::Browser => {}
@@ -232,6 +282,23 @@ impl App {
                 }
                 KeyCode::Char('i') => self.info(),
                 KeyCode::Char('v') => self.verify(),
+                KeyCode::Char('x') => {
+                    if let Some(entry) = self.browser.selected()
+                        && let EntryKind::Title(_) = entry.kind
+                    {
+                        self.screen = Screen::Dialog(Dialog::extract(&entry.path));
+                    }
+                }
+                KeyCode::Char('b') => {
+                    if let Some(entry) = self.browser.selected()
+                        && let EntryKind::Project = entry.kind
+                    {
+                        match Dialog::build(&entry.path) {
+                            Ok(dialog) => self.screen = Screen::Dialog(dialog),
+                            Err(err) => self.status = Some(Status::Error(format!("{err:#}"))),
+                        }
+                    }
+                }
                 _ => {}
             }
             return;
@@ -280,6 +347,10 @@ impl App {
                 outcome,
                 scroll,
             } => crate::report::draw(frame, main, title, outcome, *scroll, &self.view),
+            Screen::Dialog(dialog) => {
+                self.browser.draw(frame, main);
+                dialog.draw(frame, main);
+            }
         }
         let line = match &self.status {
             Some(Status::Info(text)) => Line::styled(text.clone(), Style::new().fg(Color::Yellow)),
