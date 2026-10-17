@@ -8,6 +8,7 @@ use crate::detect::FileKind;
 use crate::error::ReadError;
 use crate::extract::{ExtractError, Out, write_romfs_tree};
 use crate::formats::FormatError;
+use crate::formats::crr::{Crr, crr_signatures};
 use crate::formats::exefs::{EXEFS_HEADER_LEN, ExeFsHeader};
 use crate::formats::firm::{FirmHeader, FirmSignature, firm_signature};
 use crate::formats::ivfc::{IvfcHeader, IvfcLayout};
@@ -182,10 +183,15 @@ pub fn extract_romfs_file<S: ReadAt + ?Sized>(
 
 /// The RomFS tables of `data` (level 3).
 fn romfs_tree<D: ReadAt + ?Sized>(data: &D) -> Result<RomFsTree, ReadError> {
+    Ok(romfs_tables(data)?.1)
+}
+
+/// The file data offset and the tables of the RomFS `data` (level 3).
+pub(crate) fn romfs_tables<D: ReadAt + ?Sized>(data: &D) -> Result<(u64, RomFsTree), ReadError> {
     let head = read_bounded(data, 0, 0x28, 0x28, "RomFS header")?;
     let data_offset = u64::from(RomFsHeader::parse(&head)?.data_offset);
     let meta = read_bounded(data, 0, data_offset, MAX_ROMFS_META, "RomFS metadata")?;
-    Ok(RomFsTree::parse(&meta)?)
+    Ok((data_offset, RomFsTree::parse(&meta)?))
 }
 
 /// Checks a standalone RomFS or IVFC image: every IVFC level hash, then the RomFS tables.
@@ -385,6 +391,33 @@ pub fn extract_firm<S: ReadAt + ?Sized>(
     Ok(summary)
 }
 
+/// The fields of the standalone CRR in `source`.
+pub fn inspect_crr<S: ReadAt + ?Sized>(source: &S) -> Result<Crr, ReadError> {
+    let bytes = read_bounded(source, 0, source.len(), CRR_CAP, "CRR")?;
+    Ok(Crr::parse(&bytes)?)
+}
+
+/// Largest CRR read: retail CRRs are 0x1000 bytes per 0x80 hashes.
+pub const CRR_CAP: u64 = 0x10_0000;
+
+/// Checks the standalone CRR in `source`: its geometry and both signatures.
+pub fn verify_crr<S: ReadAt + ?Sized>(source: &S) -> Result<VerifyReport, ReadError> {
+    let bytes = read_bounded(source, 0, source.len(), CRR_CAP, "CRR")?;
+    let mut report = VerifyReport {
+        signatures: Vec::new(),
+        hashes: Vec::new(),
+        findings: Vec::new(),
+    };
+    match crr_signatures(&bytes) {
+        Ok(checks) => report.signatures.extend(checks),
+        Err(err) => report.findings.push(Finding {
+            kind: FindingKind::Structure,
+            message: format!("CRR: {err}"),
+        }),
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,6 +531,20 @@ mod tests {
     fn embedded_firm_key_is_full_size() {
         assert_eq!(crate::pki::FIRM_NAND_MODULUS.len(), 256);
         assert!(crate::pki::FIRM_NAND_MODULUS[0] & 0x80 != 0);
+    }
+
+    #[test]
+    fn standalone_crr_verifies_its_geometry_and_signatures() {
+        let crr = crate::formats::crr::tests::build_crr(2);
+        let report = verify_crr(&crr[..]).unwrap();
+        assert!(report.ok(), "{:?}", report.findings);
+        assert_eq!(report.signatures.len(), 2);
+        assert_eq!(inspect_crr(&crr[..]).unwrap().num_hash, 2);
+        let mut bad = crr.clone();
+        bad[0x354..0x358].copy_from_slice(&0x100u32.to_le_bytes());
+        let report = verify_crr(&bad[..]).unwrap();
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].kind, FindingKind::Structure);
     }
 
     #[test]

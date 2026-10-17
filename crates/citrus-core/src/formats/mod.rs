@@ -2,6 +2,7 @@
 
 pub mod blz;
 pub mod cia;
+pub mod crr;
 pub mod elf;
 pub mod es;
 pub mod exefs;

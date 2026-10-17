@@ -160,7 +160,9 @@ pub fn verify_cia<S: ReadAt>(
         }
         verify_ncch_into(&mut report, &name, &ncch, cancel)?;
     }
-    report.signatures = check_signatures(cia, keys)?;
+    let mut signatures = check_signatures(cia, keys)?;
+    signatures.append(&mut report.signatures);
+    report.signatures = signatures;
     Ok(report)
 }
 
@@ -198,7 +200,10 @@ fn verify_ncch_into<S: ReadAt>(
             .push((region, CheckOutcome::Locked { missing: keys })),
         Err(err) => finding(report, FindingKind::Structure, format!("{name}: {err}")),
         Ok(Some(romfs)) => match verify_ivfc(&romfs, cancel) {
-            Ok(_) => report.hashes.push((region, CheckOutcome::Good)),
+            Ok(ivfc) => {
+                report.hashes.push((region, CheckOutcome::Good));
+                title_crr(report, name, ivfc.data())?;
+            }
             Err(err) if cancelled(&err) => return Err(err),
             Err(ReadError::Format(err @ FormatError::HashMismatch { .. })) => {
                 finding(report, FindingKind::Hash, format!("{name}: {err}"));
@@ -208,6 +213,62 @@ fn verify_ncch_into<S: ReadAt>(
             }
             Err(err) => finding(report, FindingKind::Structure, format!("{name}: {err}")),
         },
+    }
+    Ok(())
+}
+
+/// The CRR signatures of a title whose verified RomFS level 3 is `data`, when its RomFS holds
+/// `.crr/static.crr`: `"<name> CRR certificate"` and `"<name> CRR body"`. A CRR that cannot be read
+/// is a structure finding; a RomFS whose tables cannot be read gets no CRR lines here (the
+/// extract and the RomFS checks report it).
+fn title_crr<D: ReadAt + ?Sized>(
+    report: &mut VerifyReport,
+    name: &str,
+    data: &D,
+) -> Result<(), ReadError> {
+    let Ok((data_offset, tree)) = crate::standalone::romfs_tables(data) else {
+        return Ok(());
+    };
+    let Some(file) = tree.files.iter().find(|file| {
+        file.path.len() == 2 && file.path[0] == ".crr" && file.path[1] == "static.crr"
+    }) else {
+        return Ok(());
+    };
+    let structure = |report: &mut VerifyReport, message: String| {
+        report.findings.push(Finding {
+            kind: FindingKind::Structure,
+            message,
+        })
+    };
+    if file.size > crate::standalone::CRR_CAP {
+        structure(
+            report,
+            format!("{name} CRR: too large ({} bytes)", file.size),
+        );
+        return Ok(());
+    }
+    let Some(start) = data_offset.checked_add(file.data_offset) else {
+        structure(report, format!("{name} CRR: outside the RomFS"));
+        return Ok(());
+    };
+    let bytes = match read_bounded(data, start, file.size, crate::standalone::CRR_CAP, "CRR") {
+        Ok(bytes) => bytes,
+        Err(err) if cancelled(&err) => return Err(err),
+        Err(err) => {
+            structure(report, format!("{name} CRR: {err}"));
+            return Ok(());
+        }
+    };
+    match crate::formats::crr::crr_signatures(&bytes) {
+        Ok(checks) => {
+            for check in checks {
+                report.signatures.push(SignatureCheck {
+                    object: format!("{name} {}", check.object),
+                    status: check.status,
+                });
+            }
+        }
+        Err(err) => structure(report, format!("{name} CRR: {err}")),
     }
     Ok(())
 }
@@ -224,7 +285,9 @@ pub fn verify_ncch<S: ReadAt>(
         findings: Vec::new(),
     };
     verify_ncch_into(&mut report, "NCCH", ncch, cancel)?;
-    report.signatures = check_ncch_signatures("", Ok(ncch))?;
+    let mut signatures = check_ncch_signatures("", Ok(ncch))?;
+    signatures.append(&mut report.signatures);
+    report.signatures = signatures;
     Ok(report)
 }
 
@@ -360,6 +423,31 @@ mod tests {
             .map(|c| c.object.as_str())
             .collect();
         assert_eq!(objects, ["NCCH header", "access descriptor"]);
+    }
+
+    #[test]
+    fn title_with_a_crr_reports_its_signatures() {
+        let mut spec = plain_cxi();
+        let mut files = crate::test_support::romfs::sample_romfs_files();
+        files.push((".crr/static.crr", crate::formats::crr::tests::build_crr(2)));
+        let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+        spec.romfs =
+            crate::test_support::romfs::build_ivfc(&crate::test_support::romfs::build_romfs(&refs));
+        let report = ncch_report(&build_ncch_spec(&spec, &dummy_keys()), &dummy_keys());
+        assert!(report.ok(), "{:?}", report.findings);
+        let objects: Vec<&str> = report
+            .signatures
+            .iter()
+            .map(|c| c.object.as_str())
+            .collect();
+        assert!(objects.contains(&"NCCH CRR certificate"), "{objects:?}");
+        assert!(objects.contains(&"NCCH CRR body"), "{objects:?}");
+    }
+
+    #[test]
+    fn title_without_crr_has_no_crr_lines() {
+        let report = ncch_report(&build_ncch_spec(&plain_cxi(), &dummy_keys()), &dummy_keys());
+        assert!(!report.signatures.iter().any(|c| c.object.contains("CRR")));
     }
 
     #[test]
