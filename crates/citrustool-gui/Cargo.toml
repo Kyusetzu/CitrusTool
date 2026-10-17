@@ -1,0 +1,20 @@
+[package]
+name = "citrustool-gui"
+version.workspace = true
+edition.workspace = true
+# eframe and egui 0.37 need Rust 1.95; the rest of the workspace keeps 1.85
+rust-version = "1.95"
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+citrus-core.workspace = true
+citrustool.workspace = true
+clap.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+
+[dev-dependencies]
+citrus-core = { workspace = true, features = ["test-support"] }
+egui_kittest.workspace = true
+tempfile.workspace = true

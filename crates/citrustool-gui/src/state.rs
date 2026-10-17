@@ -1,0 +1,322 @@
+//! The GUI's model: the folder listing, the report on show, the running action and the open
+//! dialog. Drawing is in [`crate::ui`]; everything here works without a window.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::Result;
+use citrus_core::output::Cancel;
+use citrustool::front::jobs::Job;
+use citrustool::front::listing::{DETECT_PER_TICK, EntryKind, Listing};
+use citrustool::front::requests::{BuildRequest, ExtractRequest};
+use citrustool::ops::Outcome;
+
+/// The last line of a report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResultLine {
+    None,
+    Verified,
+    Problems(String),
+    Failed(String),
+}
+
+/// A finished action's report: its notes first, then its text, then the result line.
+#[derive(Debug, Clone)]
+pub struct Report {
+    pub title: String,
+    pub notes: Vec<String>,
+    pub lines: Vec<String>,
+    pub result: ResultLine,
+}
+
+impl Report {
+    /// The report of an action titled `title`, from its result and the notes it made.
+    pub fn new(title: String, result: Result<Outcome>, mut notes: Vec<String>) -> Report {
+        let verifying = title.starts_with("verify");
+        match result {
+            Err(err) => Report {
+                title,
+                notes,
+                lines: Vec::new(),
+                result: ResultLine::Failed(format!("{err:#}")),
+            },
+            Ok(outcome) => {
+                notes.extend(outcome.notes);
+                let result = match outcome.failure {
+                    Some(failure) if verifying => ResultLine::Problems(format!("{failure:#}")),
+                    Some(failure) => ResultLine::Failed(format!("{failure:#}")),
+                    None if verifying => ResultLine::Verified,
+                    None => ResultLine::None,
+                };
+                Report {
+                    title,
+                    notes,
+                    lines: outcome.text.lines().map(str::to_string).collect(),
+                    result,
+                }
+            }
+        }
+    }
+
+    /// The whole report as text, for copying.
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        for line in self.notes.iter().chain(&self.lines) {
+            text.push_str(line);
+            text.push('\n');
+        }
+        match &self.result {
+            ResultLine::None => {}
+            ResultLine::Verified => text.push_str("verified\n"),
+            ResultLine::Problems(problem) => text.push_str(&format!("problems found: {problem}\n")),
+            ResultLine::Failed(error) => text.push_str(&format!("{error}\n")),
+        }
+        text
+    }
+}
+
+/// A message in the status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    Info(String),
+    Error(String),
+}
+
+/// An open dialog.
+#[derive(Debug, Clone)]
+pub enum GuiDialog {
+    Extract(ExtractRequest),
+    Build(BuildRequest),
+}
+
+pub struct GuiState {
+    pub listing: Listing,
+    pub keys: Option<PathBuf>,
+    pub report: Option<Report>,
+    pub dialog: Option<GuiDialog>,
+    pub status: Option<Status>,
+    /// Run actions on the UI thread (tests and headless use).
+    pub run_now: bool,
+    job: Option<(Job, Instant)>,
+    /// After the running action succeeds, select this new entry.
+    select_after: Option<PathBuf>,
+}
+
+impl GuiState {
+    pub fn new(dir: PathBuf, keys: Option<PathBuf>) -> GuiState {
+        GuiState {
+            listing: Listing::new(dir),
+            keys,
+            report: None,
+            dialog: None,
+            status: None,
+            run_now: false,
+            job: None,
+            select_after: None,
+        }
+    }
+
+    /// Whether something still needs frames: a running action or files not yet detected.
+    pub fn is_busy(&self) -> bool {
+        self.job.is_some() || self.listing.has_pending()
+    }
+
+    /// The running action's title and how long it has run.
+    pub fn running(&self) -> Option<(&str, std::time::Duration)> {
+        self.job
+            .as_ref()
+            .map(|(job, started)| (job.what.as_str(), started.elapsed()))
+    }
+
+    /// Detects some pending entries and takes the result of a finished action.
+    pub fn tick(&mut self) {
+        self.listing.detect_pending(DETECT_PER_TICK);
+        let Some((job, _)) = &self.job else { return };
+        let Some((result, notes)) = job.poll() else {
+            return;
+        };
+        let (job, _) = self.job.take().expect("checked above");
+        match result {
+            Err(err) if job.is_cancelled() && citrustool::is_cancelled(&err) => {
+                self.select_after = None;
+                self.status = Some(Status::Info(format!("{}: cancelled", job.what)));
+            }
+            Err(err) => {
+                self.select_after = None;
+                self.status = Some(Status::Error(format!("{}: failed", job.what)));
+                self.report = Some(Report::new(job.what, Err(err), notes));
+            }
+            Ok(outcome) => {
+                self.status = None;
+                self.reselect();
+                self.report = Some(Report::new(job.what, Ok(outcome), notes));
+            }
+        }
+    }
+
+    /// Starts `f` as the running action, titled `what`. Nothing starts while one runs.
+    pub fn start(
+        &mut self,
+        what: impl Into<String>,
+        f: impl FnOnce(&Cancel) -> Result<Outcome> + Send + 'static,
+    ) {
+        if self.job.is_some() {
+            return;
+        }
+        let what = what.into();
+        let job = if self.run_now {
+            Job::now(what, f)
+        } else {
+            Job::spawn(what, f)
+        };
+        self.job = Some((job, Instant::now()));
+        self.tick();
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some((job, _)) = &self.job {
+            job.cancel();
+        }
+    }
+
+    /// What can be done with the selection: (info, verify, extract, build).
+    pub fn enabled(&self) -> (bool, bool, bool, bool) {
+        let idle = self.job.is_none();
+        match self.listing.selected().map(|e| &e.kind) {
+            Some(EntryKind::Title(_)) => (idle, idle, idle, false),
+            Some(EntryKind::Project) => (idle, false, false, idle),
+            _ => (false, false, false, false),
+        }
+    }
+
+    /// Info of the selected title, or the manifest of the selected project.
+    pub fn info(&mut self) {
+        self.listing.resolve_selected();
+        let Some(entry) = self.listing.selected().cloned() else {
+            return;
+        };
+        let keys = self.keys.clone();
+        match entry.kind {
+            EntryKind::Title(_) => self.start(format!("info {}", entry.name), move |_| {
+                citrustool::ops::info(&entry.path, keys.as_deref())
+            }),
+            EntryKind::Project => self.start(format!("info {}", entry.name), move |_| {
+                manifest_text(&entry.path)
+            }),
+            _ => {}
+        }
+    }
+
+    /// Verify of the selected title.
+    pub fn verify(&mut self) {
+        self.listing.resolve_selected();
+        let Some(entry) = self.listing.selected().cloned() else {
+            return;
+        };
+        if let EntryKind::Title(_) = entry.kind {
+            let keys = self.keys.clone();
+            self.start(format!("verify {}", entry.name), move |cancel| {
+                citrustool::ops::verify(&entry.path, keys.as_deref(), cancel)
+            });
+        }
+    }
+
+    /// Opens the extract dialog for the selected title.
+    pub fn extract_dialog(&mut self) {
+        self.listing.resolve_selected();
+        if let Some(entry) = self.listing.selected()
+            && let EntryKind::Title(_) = entry.kind
+        {
+            self.dialog = Some(GuiDialog::Extract(ExtractRequest::new(&entry.path)));
+        }
+    }
+
+    /// Opens the build dialog for the selected project.
+    pub fn build_dialog(&mut self) {
+        if let Some(entry) = self.listing.selected()
+            && let EntryKind::Project = entry.kind
+        {
+            match BuildRequest::new(&entry.path) {
+                Ok(request) => self.dialog = Some(GuiDialog::Build(request)),
+                Err(err) => self.status = Some(Status::Error(format!("{err:#}"))),
+            }
+        }
+    }
+
+    /// The key status of the key file in use.
+    pub fn keys_status(&mut self) {
+        let keys = self.keys.clone();
+        self.start("key status", move |_| {
+            citrustool::ops::keys_status(keys.as_deref())
+        });
+    }
+
+    /// Lists the folder again and selects what the last action wrote, if it is there.
+    fn reselect(&mut self) {
+        let keep = self.listing.selected().map(|e| e.name.clone());
+        let Some(path) = self.select_after.take() else {
+            self.listing.refresh_at(keep.as_deref());
+            return;
+        };
+        if path.parent() != Some(self.listing.dir.as_path()) {
+            self.listing.refresh_at(keep.as_deref());
+            return;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        for candidate in [format!("{name}/"), name] {
+            self.listing.refresh_at(Some(&candidate));
+            if self.listing.selected().is_some_and(|e| e.name == candidate) {
+                return;
+            }
+        }
+        self.listing.refresh_at(keep.as_deref());
+    }
+
+    /// Opens the folder `dir`.
+    pub fn open(&mut self, dir: PathBuf) {
+        self.listing.dir = dir;
+        self.listing.refresh_at(None);
+    }
+
+    /// The selected entry: opens a folder or project, goes up for `..`.
+    pub fn activate(&mut self, index: usize) {
+        self.listing.selected = index.min(self.listing.entries.len().saturating_sub(1));
+        if let Err(message) = self.listing.enter() {
+            self.status = Some(Status::Error(message));
+        }
+    }
+
+    /// Goes to the parent folder.
+    pub fn up(&mut self) {
+        if let Some(parent) = self.listing.dir.parent().map(Path::to_path_buf) {
+            let child = self
+                .listing
+                .dir
+                .file_name()
+                .map(|n| format!("{}/", n.to_string_lossy()));
+            self.listing.dir = parent;
+            self.listing.refresh_at(child.as_deref());
+        }
+    }
+}
+
+/// The largest manifest shown.
+const MAX_MANIFEST: u64 = 1024 * 1024;
+
+/// A project's `citrus.toml` as a report.
+fn manifest_text(project: &Path) -> Result<Outcome> {
+    use std::io::Read;
+    let path = project.join(citrus_core::project::MANIFEST);
+    let mut text = String::new();
+    std::fs::File::open(&path)
+        .and_then(|file| file.take(MAX_MANIFEST).read_to_string(&mut text))
+        .map_err(|err| anyhow::anyhow!("cannot read {}: {err}", path.display()))?;
+    Ok(Outcome {
+        text,
+        notes: Vec::new(),
+        failure: None,
+    })
+}
