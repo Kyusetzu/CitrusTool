@@ -9,13 +9,16 @@ use std::io;
 
 use crate::error::ReadError;
 use crate::formats::FormatError;
-use crate::io::{ReadAt, copy_range};
+use crate::formats::ncsd::CCI_HEADER_LEN;
+use crate::io::{ReadAt, copy_range, read_bounded};
 use crate::keys::KeySet;
 use crate::output::Cancel;
 pub use crate::reader::CheckOutcome;
 use crate::reader::ivfc::verify_ivfc;
-use crate::reader::signatures::{SignatureCheck, check_ncch_signatures, check_signatures};
-use crate::reader::{CiaReader, NcchReader, check_ncch};
+use crate::reader::signatures::{
+    SignatureCheck, check_ncch_signatures, check_ncsd_signature, check_signatures,
+};
+use crate::reader::{CciReader, CiaReader, NcchReader, check_ncch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindingKind {
@@ -225,10 +228,87 @@ pub fn verify_ncch<S: ReadAt>(
     Ok(report)
 }
 
+/// Verifies the game card image `cci` as far as `keys` allow: the NCSD header signature, every
+/// partition's hashes and signatures, and the header's agreement with its partitions.
+pub fn verify_cci<S: ReadAt>(
+    cci: &CciReader<S>,
+    keys: &KeySet,
+    cancel: &Cancel,
+) -> Result<VerifyReport, ReadError> {
+    let mut report = VerifyReport {
+        signatures: Vec::new(),
+        hashes: Vec::new(),
+        findings: Vec::new(),
+    };
+    let consistency = |report: &mut VerifyReport, message: String| {
+        report.findings.push(Finding {
+            kind: FindingKind::Consistency,
+            message,
+        })
+    };
+    let raw = read_bounded(
+        cci.source(),
+        0,
+        CCI_HEADER_LEN,
+        CCI_HEADER_LEN,
+        "CCI header",
+    )?;
+    let header = cci.header();
+    report.signatures.push(check_ncsd_signature(&raw));
+    if header.media_size_used != header.used_end() {
+        consistency(
+            &mut report,
+            "the CCI header's used size (0x300) does not match its partitions".to_string(),
+        );
+    }
+    for partition in cci.partitions() {
+        let name = format!("partition {}", partition.index);
+        let ncch = match cci.ncch(&partition, keys) {
+            Ok(ncch) => ncch,
+            Err(err) if cancelled(&err) => return Err(err),
+            Err(err) => {
+                report.findings.push(Finding {
+                    kind: FindingKind::Structure,
+                    message: format!("{name}: {err}"),
+                });
+                continue;
+            }
+        };
+        let ncch_header = ncch.header();
+        if header.partition_ids[usize::from(partition.index)] != ncch_header.partition_id {
+            consistency(
+                &mut report,
+                format!("{name}: the CCI header lists a different partition ID"),
+            );
+        }
+        if partition.index == 0 {
+            if header.media_id != ncch_header.program_id {
+                consistency(
+                    &mut report,
+                    "the CCI media ID does not match partition 0's program ID".to_string(),
+                );
+            }
+            let copy = read_bounded(ncch.source(), 0x100, 0x100, 0x100, "NCCH header")?;
+            if raw[0x1100..0x1200] != copy[..] {
+                consistency(
+                    &mut report,
+                    "the copy of partition 0's NCCH header at 0x1100 is stale".to_string(),
+                );
+            }
+        }
+        verify_ncch_into(&mut report, &name, &ncch, cancel)?;
+        report
+            .signatures
+            .extend(check_ncch_signatures(&format!("{name} "), Ok(&ncch))?);
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::reader::CiaReader;
+    use crate::test_support::cci::{CciSpec, build_cci};
     use crate::test_support::cia::{CiaSpec, build_cia};
     use crate::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
 
@@ -291,6 +371,41 @@ mod tests {
         let report = ncch_report(&ncch, &crate::keys::KeySet::new());
         assert!(report.ok(), "{:?}", report.findings);
         assert!(report.skipped() > 0);
+    }
+
+    fn cci_report(image: &[u8]) -> VerifyReport {
+        let cci = crate::reader::CciReader::open(image).unwrap();
+        verify_cci(&cci, &dummy_keys(), &Cancel::default()).unwrap()
+    }
+
+    #[test]
+    fn cci_sample_verifies() {
+        let image = build_cci(&CciSpec::sample(&dummy_keys()));
+        let report = cci_report(&image);
+        assert!(
+            report.ok() && report.skipped() == 0,
+            "{:?}",
+            report.findings
+        );
+        for name in ["partition 0 IVFC", "partition 1 IVFC", "partition 7 IVFC"] {
+            assert!(report.hashes.iter().any(|(n, _)| n == name), "{name}");
+        }
+        assert_eq!(report.signatures[0].object, "NCSD header");
+        assert!(
+            report
+                .signatures
+                .iter()
+                .any(|c| c.object == "partition 0 NCCH header")
+        );
+    }
+
+    #[test]
+    fn stale_partition0_copy_is_a_finding() {
+        let mut image = build_cci(&CciSpec::sample(&dummy_keys()));
+        image[0x1150] ^= 1;
+        let report = cci_report(&image);
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+        assert_eq!(report.findings[0].kind, FindingKind::Consistency);
     }
 
     #[test]

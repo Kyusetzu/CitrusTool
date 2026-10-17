@@ -213,6 +213,20 @@ pub fn check_signatures<S: ReadAt>(
     Ok(checks)
 }
 
+/// The signature of a CCI's NCSD header (`raw` = the first 0x200 bytes or more): RSA-2048 over
+/// bytes 0x100..0x200 with Nintendo's CFA/CCI key, as ctrtool checks it.
+pub fn check_ncsd_signature(raw: &[u8]) -> SignatureCheck {
+    SignatureCheck {
+        object: "NCSD header".to_string(),
+        status: status(rsa_pkcs1_sha256_verify(
+            &raw[0x100..0x200],
+            &raw[..0x100],
+            &CFA_MODULUS,
+            PUBLIC_EXPONENT,
+        )),
+    }
+}
+
 /// The signatures of one NCCH: its header (CFA: Nintendo's CFA key; CXI: the key in its access
 /// descriptor) and, for a CXI, the access descriptor. The objects are named `"<prefix>NCCH header"`
 /// and `"<prefix>access descriptor"`. An NCCH that could not be opened gets `NotChecked`.
