@@ -17,17 +17,19 @@ use crate::formats::cia::{CIA_HEADER_LEN, CiaContent};
 use crate::formats::exefs::EXEFS_HEADER_LEN;
 use crate::formats::exheader::ExHeader;
 use crate::formats::ivfc::MASTER_HASH_OFFSET;
+use crate::formats::ncsd::CCI_HEADER_LEN;
 use crate::formats::romfs::{MAX_ROMFS_META, RomFsHeader, RomFsTree};
 use crate::io::{CHUNK_LEN, ReadAt, copy_range, read_bounded};
 use crate::keys::{KeyName, KeySet};
 use crate::output::{Cancel, DirWriter, OutputError};
 use crate::project::{
-    Blob, CiaPart, Container, ContentPart, ExeFsFilePart, ExeFsPart, MANIFEST, Manifest, NcchPart,
-    RomFsFilePart, RomFsIndex, RomFsPart, SCHEMA, Source, content_folder, exefs_file_name, gaps,
+    Blob, CciPart, CiaPart, Container, ContentPart, ExeFsFilePart, ExeFsPart, MANIFEST, Manifest,
+    NcchPart, RomFsFilePart, RomFsIndex, RomFsPart, SCHEMA, Source, content_folder,
+    exefs_file_name, gaps,
 };
 use crate::reader::cia::{CERT_CHAIN_CAP, META_CAP, TICKET_CAP, TMD_CAP};
 use crate::reader::ivfc::{MAX_HASH_LEVEL, verify_ivfc};
-use crate::reader::{CheckOutcome, CiaReader, NcchReader, check_ncch};
+use crate::reader::{CciReader, CheckOutcome, CiaReader, NcchReader, check_ncch};
 
 const ROMFS_HEADER_LEN: u64 = 0x28;
 
@@ -56,6 +58,14 @@ pub enum ExtractError {
         "the NCCH file has {bytes} bytes after the NCCH that are not all zero, which this version cannot keep"
     )]
     NcchTrailingData { bytes: u64 },
+    #[error(
+        "the CCI's {region} ({bytes} bytes) is not all {fill:#04x}, which this version cannot keep"
+    )]
+    CciFill {
+        region: String,
+        bytes: u64,
+        fill: u8,
+    },
     #[error("the input changed while it was being extracted")]
     SourceChanged,
     #[error("cancelled")]
@@ -384,6 +394,133 @@ pub fn extract_ncch_file<S: ReadAt>(
     };
     out.writer.commit()?;
     Ok(summary)
+}
+
+/// Extracts the game card image `cci` into a project at `target`: the 0x4000-byte header as a
+/// blob, every partition as a content (folder = partition index). Every gap and the tail must
+/// consist of the fill byte (the byte at 0x1500), which the build restores.
+pub fn extract_cci<S: ReadAt>(
+    cci: &CciReader<S>,
+    keys: &KeySet,
+    source_name: &str,
+    target: &Path,
+    inputs: &[&Path],
+    force: bool,
+    cancel: &Cancel,
+) -> Result<ExtractSummary, ExtractError> {
+    let in_partition = |index: u8, err: ExtractError| match err {
+        ExtractError::Cancelled => ExtractError::Cancelled,
+        err => ExtractError::InContent {
+            index: u16::from(index),
+            source: Box::new(err),
+        },
+    };
+    let partitions = cci.partitions();
+    for partition in &partitions {
+        preflight_ncch(&cci.ncch(partition, keys)?)
+            .map_err(|err| in_partition(partition.index, err))?;
+    }
+    let source = cci.source();
+    let header = read_bounded(source, 0, CCI_HEADER_LEN, CCI_HEADER_LEN, "CCI header")?;
+    let fill = header[0x1500];
+    let used = cci.header().used_end();
+    for gap in cci.gaps()? {
+        let region = if gap.start >= used {
+            "tail".to_string()
+        } else {
+            let next = partitions
+                .iter()
+                .find(|p| p.offset == gap.end)
+                .map_or(0, |p| p.index);
+            format!("gap before partition {next}")
+        };
+        let mut buf = vec![0u8; CHUNK_LEN];
+        let mut at = gap.start;
+        while at < gap.end {
+            out_cancel(cancel)?;
+            let n = (gap.end - at).min(CHUNK_LEN as u64) as usize;
+            source
+                .read_exact_at(at, &mut buf[..n])
+                .map_err(|source| ReadError::Io {
+                    what: "CCI",
+                    source,
+                })?;
+            if buf[..n].iter().any(|&b| b != fill) {
+                return Err(ExtractError::CciFill {
+                    region,
+                    bytes: gap.end - gap.start,
+                    fill,
+                });
+            }
+            at += n as u64;
+        }
+    }
+    let source_sha = hash_range(source, 0, source.len(), cancel)?;
+    let mut out = Out {
+        writer: DirWriter::create(target, inputs, force)?,
+        cancel,
+        files: 0,
+        bytes: 0,
+    };
+    let header_blob = out.bytes(".citrus/cci/header.bin", &header)?;
+    let mut contents = Vec::new();
+    for partition in &partitions {
+        let part = (|| {
+            let ncch = cci.ncch(partition, keys)?;
+            require_good_ncch(&ncch)?;
+            let hash = hash_range(ncch.source(), 0, partition.size, cancel)?;
+            let folder = content_folder(u16::from(partition.index));
+            Ok(ContentPart {
+                index: u16::from(partition.index),
+                id: "00000000".to_string(),
+                type_flags: 0,
+                stored_encrypted: false,
+                size: partition.size,
+                sha256: hex(&hash),
+                ncch: extract_ncch(&ncch, &folder, &mut out)?,
+                folder,
+            })
+        })()
+        .map_err(|err| in_partition(partition.index, err))?;
+        contents.push(part);
+    }
+    out.dir("patches")?;
+    let manifest = Manifest {
+        schema: SCHEMA,
+        generator: format!("citrustool {}", env!("CARGO_PKG_VERSION")),
+        container: Container::Cci,
+        source: Source {
+            name: source_name.to_string(),
+            size: source.len(),
+            sha256: hex(&source_sha),
+        },
+        cia: None,
+        cci: Some(CciPart {
+            header: header_blob,
+            fill,
+        }),
+        content: contents,
+    };
+    out.bytes(MANIFEST, manifest.to_toml().as_bytes())?;
+    if hash_range(source, 0, source.len(), cancel)? != source_sha {
+        return Err(ExtractError::SourceChanged);
+    }
+    out.check_cancel()?;
+    let summary = ExtractSummary {
+        contents: partitions.len(),
+        files: out.files,
+        bytes: out.bytes,
+    };
+    out.writer.commit()?;
+    Ok(summary)
+}
+
+fn out_cancel(cancel: &Cancel) -> Result<(), ExtractError> {
+    if cancel.is_cancelled() {
+        Err(ExtractError::Cancelled)
+    } else {
+        Ok(())
+    }
 }
 
 fn in_content(content: &CiaContent, err: ExtractError) -> ExtractError {
@@ -768,6 +905,7 @@ mod tests {
     use crate::project::{Blob, Manifest};
     use crate::reader::CiaReader;
     use crate::test_support::BLZ_VECTOR;
+    use crate::test_support::cci::{CciSpec, build_cci};
     use crate::test_support::cia::{CiaSpec, build_cia};
     use crate::test_support::ncch::{NcchSpec, dummy_keys, dummy_keys_without};
     use crate::test_support::romfs::sample_romfs_files;
@@ -896,6 +1034,95 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("p");
         let err = run_ncch(&sample_ncch(), &KeySet::new(), &target).unwrap_err();
+        assert!(err.to_string().contains("slot0x2CKeyX"), "{err}");
+        assert!(!target.exists());
+    }
+
+    fn run_cci(image: &[u8], keys: &KeySet, target: &Path) -> Result<ExtractSummary, ExtractError> {
+        let reader = CciReader::open(image)?;
+        extract_cci(
+            &reader,
+            keys,
+            "sample.3ds",
+            target,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+    }
+
+    #[test]
+    fn cci_extracts_every_partition() {
+        let keys = dummy_keys();
+        let spec = CciSpec::sample(&keys);
+        let dir = tempfile::tempdir().unwrap();
+        let (from_cci, from_ncch) = (dir.path().join("cci"), dir.path().join("ncch"));
+        let summary = run_cci(&build_cci(&spec), &keys, &from_cci).unwrap();
+        assert_eq!(summary.contents, 3);
+        for folder in ["0000", "0001", "0007"] {
+            assert!(from_cci.join(folder).is_dir(), "{folder}");
+        }
+        run_ncch(&spec.partitions[0].1, &keys, &from_ncch).unwrap();
+        let content = |list: Vec<String>| -> Vec<String> {
+            list.into_iter()
+                .filter(|f| f.starts_with("0000/") || f.starts_with(".citrus/0000/"))
+                .collect()
+        };
+        let theirs = content(files(&from_ncch));
+        assert_eq!(content(files(&from_cci)), theirs);
+        for rel in &theirs {
+            assert!(
+                std::fs::read(from_cci.join(rel)).unwrap()
+                    == std::fs::read(from_ncch.join(rel)).unwrap(),
+                "{rel}"
+            );
+        }
+        let manifest =
+            Manifest::from_toml(&std::fs::read_to_string(from_cci.join(MANIFEST)).unwrap())
+                .unwrap();
+        assert_eq!(manifest.container, Container::Cci);
+        assert_eq!(manifest.cci.as_ref().unwrap().fill, 0xFF);
+        assert!(from_cci.join(".citrus/cci/header.bin").is_file());
+    }
+
+    #[test]
+    fn mixed_fill_is_refused() {
+        let keys = dummy_keys();
+        let mut image = build_cci(&CciSpec::sample(&keys));
+        let reader = CciReader::open(&image[..]).unwrap();
+        let used = reader.header().used_end();
+        let tail = image.len() as u64 - used;
+        let at = image.len() - 0x10;
+        image[at] = 0x00;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("p");
+        let err = run_cci(&image, &keys, &target).unwrap_err();
+        assert!(
+            matches!(&err, ExtractError::CciFill { region, bytes, fill: 0xFF } if region == "tail" && *bytes == tail),
+            "{err:?}"
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn development_fill_is_kept() {
+        let keys = dummy_keys();
+        let mut spec = CciSpec::sample(&keys);
+        spec.fill = 0x00;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("p");
+        run_cci(&build_cci(&spec), &keys, &target).unwrap();
+        let manifest =
+            Manifest::from_toml(&std::fs::read_to_string(target.join(MANIFEST)).unwrap()).unwrap();
+        assert_eq!(manifest.cci.unwrap().fill, 0x00);
+    }
+
+    #[test]
+    fn encrypted_cci_without_keys_names_them() {
+        let image = build_cci(&CciSpec::sample(&dummy_keys()));
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("p");
+        let err = run_cci(&image, &KeySet::new(), &target).unwrap_err();
         assert!(err.to_string().contains("slot0x2CKeyX"), "{err}");
         assert!(!target.exists());
     }

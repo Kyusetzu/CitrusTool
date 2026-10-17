@@ -23,7 +23,7 @@ impl CciSpec {
     pub fn sample(keys: &KeySet) -> CciSpec {
         let update = NcchSpec {
             partition_id: 0x1810_0000_00AB_C000,
-            ..NcchSpec::sample_cfa()
+            ..NcchSpec::sample_cfa_with_romfs()
         };
         CciSpec {
             partitions: vec![
