@@ -410,7 +410,7 @@ fn manifest_text(project: &Path) -> Result<Outcome> {
     use std::io::Read;
     let path = project.join(citrus_core::project::MANIFEST);
     let mut text = String::new();
-    std::fs::File::open(&path)
+    citrus_core::io::open_regular(&path)
         .and_then(|file| file.take(MAX_MANIFEST).read_to_string(&mut text))
         .map_err(|err| anyhow::anyhow!("cannot read {}: {err}", path.display()))?;
     Ok(Outcome {

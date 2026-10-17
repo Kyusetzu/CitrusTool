@@ -86,10 +86,22 @@ pub struct FileSource {
     len: u64,
 }
 
+/// Opens `path` for reading, but only when it is a regular file (following symlinks): opening a
+/// FIFO blocks until a writer appears, and a device can have side effects, so neither is opened.
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    File::open(path)
+}
+
 impl FileSource {
     /// Opens `path` for reading only; the file is never created or modified.
     pub fn open(path: &Path) -> io::Result<FileSource> {
-        let file = File::open(path)?;
+        let file = open_regular(path)?;
         let len = file.metadata()?.len();
         Ok(FileSource { file, len })
     }
@@ -145,7 +157,7 @@ pub struct LazyFile {
 
 impl LazyFile {
     pub fn open(path: &Path) -> io::Result<LazyFile> {
-        let len = File::open(path)?.metadata()?.len();
+        let len = open_regular(path)?.metadata()?.len();
         Ok(LazyFile {
             path: path.to_path_buf(),
             len,
@@ -535,5 +547,35 @@ mod tests {
         assert_eq!((&buf, source.len()), (b"input", 12));
         drop(source);
         assert_eq!(fs::read(&path).unwrap(), b"citrus input");
+    }
+
+    /// Runs `f` on a thread and fails the test when it does not return in 5 s (a FIFO open).
+    #[cfg(unix)]
+    fn within_5s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f()).unwrap());
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("opening blocked")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifos_are_refused_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let path = fifo.clone();
+        let err = within_5s(move || FileSource::open(&path).err().map(|e| e.to_string()));
+        assert!(err.unwrap().contains("not a regular file"));
+        let path = fifo.clone();
+        assert!(within_5s(move || LazyFile::open(&path).is_err()));
+        let path = fifo.clone();
+        assert!(within_5s(move || crate::keys::load_key_file(&path).is_err()));
     }
 }

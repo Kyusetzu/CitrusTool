@@ -1,5 +1,4 @@
 use std::fmt;
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -271,7 +270,7 @@ pub fn load_key_file(path: &Path) -> Result<ParsedKeyFile, KeyFileError> {
         path: path.to_path_buf(),
     };
 
-    let file = File::open(path).map_err(io_error)?;
+    let file = crate::io::open_regular(path).map_err(io_error)?;
     let metadata = file.metadata().map_err(io_error)?;
     // Opening a FIFO can already block, before this check. What the check does
     // is give directories and devices the same `Io` error on every platform

@@ -97,8 +97,8 @@ impl BuildRequest {
     /// overwritten with "replace" on).
     pub fn new(project: &Path) -> Result<BuildRequest> {
         let manifest_path = project.join(MANIFEST);
-        let text = std::fs::read_to_string(&manifest_path)
-            .map_err(|err| anyhow!("cannot read {}: {err}", manifest_path.display()))?;
+        let text = citrus_core::project::read_manifest_text(project)
+            .map_err(|err| anyhow!("{}: {err}", manifest_path.display()))?;
         let manifest = Manifest::from_toml(&text)
             .map_err(|err| anyhow!("{}: {err}", manifest_path.display()))?;
         let ncch_ext = match manifest.content.first() {

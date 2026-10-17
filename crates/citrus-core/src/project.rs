@@ -409,6 +409,18 @@ impl std::fmt::Display for SymlinkFound {
 
 impl std::error::Error for SymlinkFound {}
 
+/// An entry that is neither a regular file nor a folder, found by [`listing`].
+#[derive(Debug)]
+struct NotRegular(String);
+
+impl std::fmt::Display for NotRegular {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is not a regular file", self.0)
+    }
+}
+
+impl std::error::Error for NotRegular {}
+
 /// A file or folder name that is not valid UTF-8 (shown lossily), found by [`listing`].
 #[derive(Debug)]
 struct NotUtf8(String);
@@ -420,6 +432,26 @@ impl std::fmt::Display for NotUtf8 {
 }
 
 impl std::error::Error for NotUtf8 {}
+
+/// The largest `citrus.toml` read: far more than any title needs.
+pub const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
+
+/// The text of the project's `citrus.toml`. Only a regular file is opened (a FIFO would block)
+/// and at most [`MAX_MANIFEST`] bytes are read.
+pub fn read_manifest_text(root: &Path) -> Result<String, BuildError> {
+    use std::io::Read;
+    let path = root.join(MANIFEST);
+    let mut text = String::new();
+    crate::io::open_regular(&path)
+        .and_then(|file| file.take(MAX_MANIFEST + 1).read_to_string(&mut text))
+        .map_err(|err| BuildError::Manifest(err.to_string()))?;
+    if text.len() as u64 > MAX_MANIFEST {
+        return Err(BuildError::Manifest(format!(
+            "it is larger than {MAX_MANIFEST} bytes"
+        )));
+    }
+    Ok(text)
+}
 
 /// Files that operating systems and editors leave in folders: Finder (`.DS_Store`, `._*`),
 /// Explorer (`Thumbs.db`, `desktop.ini`), editor backups (`*~`) and swap files (`.*.swp`,
@@ -485,8 +517,11 @@ pub(crate) fn listing(dir: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>)
             if kind.is_dir() {
                 dirs.insert(rel);
                 walk(root, &path, files, dirs)?;
-            } else {
+            } else if kind.is_file() {
                 files.insert(rel);
+            } else {
+                // a FIFO, socket or device: opening one could block or have side effects
+                return Err(io::Error::other(NotRegular(rel)));
             }
         }
         Ok(())
@@ -495,6 +530,15 @@ pub(crate) fn listing(dir: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>)
     if dir.exists() {
         walk(dir, dir, &mut files, &mut dirs).map_err(|source| {
             let prefix = dir.strip_prefix(project_root_hint(dir)).unwrap_or(dir);
+            if let Some(NotRegular(rel)) = source
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<NotRegular>())
+            {
+                return BuildError::Invalid(format!(
+                    "{}/{rel} is not a regular file",
+                    prefix.display()
+                ));
+            }
             if let Some(NotUtf8(rel)) = source.get_ref().and_then(|e| e.downcast_ref::<NotUtf8>()) {
                 return BuildError::Invalid(format!(
                     "{}/{rel}: the name is not valid UTF-8",
@@ -532,8 +576,7 @@ fn project_root_hint(dir: &Path) -> &Path {
 impl LoadedProject {
     /// Loads the project at `root` and checks that nothing in it was changed.
     pub fn load(root: &Path, cancel: &Cancel) -> Result<LoadedProject, BuildError> {
-        let text = fs::read_to_string(root.join(MANIFEST))
-            .map_err(|err| BuildError::Manifest(err.to_string()))?;
+        let text = read_manifest_text(root)?;
         let manifest =
             Manifest::from_toml(&text).map_err(|err| BuildError::Manifest(err.to_string()))?;
         if !SCHEMAS_READ.contains(&manifest.schema) {
@@ -1372,5 +1415,52 @@ mod tests {
         ] {
             assert!(!text.contains(field), "manifest has a {field} field");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_a_project_is_refused_not_opened() {
+        let (dir, root) = extracted();
+        let fifo = root.join("0000/romfs/fifo.bin");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = LoadedProject::load(&root, &Cancel::default()).map(|_| ());
+            tx.send(result.err().map(|e| e.to_string())).unwrap();
+        });
+        let err = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loading blocked on the FIFO");
+        assert!(err.unwrap().contains("not a regular file"));
+        drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_manifest_is_refused_not_opened() {
+        let (dir, root) = extracted();
+        std::fs::remove_file(root.join(MANIFEST)).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(root.join(MANIFEST))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(read_manifest_text(&root).is_err()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("blocked")
+        );
+        drop(dir);
     }
 }

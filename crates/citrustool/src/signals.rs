@@ -16,8 +16,17 @@ mod imp {
     static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
     extern "C" fn on_signal(signal: libc::c_int) {
-        // Only atomic stores: async-signal-safe.
-        SIGNAL.store(signal, Ordering::SeqCst);
+        // Only atomic stores, signal() and raise(): async-signal-safe.
+        if SIGNAL.swap(signal, Ordering::SeqCst) != 0 {
+            // A second signal: the run did not stop on the first (say, blocked in a system
+            // call), so the default action ends the process now.
+            // SAFETY: both calls are async-signal-safe.
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+            return;
+        }
         if let Some(cancel) = CANCEL.get() {
             cancel.cancel();
         }
