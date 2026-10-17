@@ -11,9 +11,9 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModif
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::browser::Browser;
+use crate::browser::{Browser, EntryKind};
 use crate::worker::Job;
 
 /// The smallest terminal the layout is drawn in.
@@ -66,6 +66,8 @@ pub struct App {
     pub run_now: bool,
     job: Option<Job>,
     quit: bool,
+    /// The report's visible height and line count at the last draw, for paging.
+    view: std::cell::Cell<(u16, u16)>,
 }
 
 impl App {
@@ -79,6 +81,7 @@ impl App {
             run_now: false,
             job: None,
             quit: false,
+            view: std::cell::Cell::new((0, 0)),
         }
     }
 
@@ -175,6 +178,36 @@ impl App {
         }
     }
 
+    /// `i`: the info report of the selected title, or the manifest of the selected project.
+    fn info(&mut self) {
+        let Some(entry) = self.browser.selected().cloned() else {
+            return;
+        };
+        let keys = self.keys.clone();
+        match entry.kind {
+            EntryKind::Title(_) => self.start(format!("info {}", entry.name), move |_| {
+                citrustool::ops::info(&entry.path, keys.as_deref())
+            }),
+            EntryKind::Project => self.start(format!("info {}", entry.name), move |_| {
+                manifest_text(&entry.path)
+            }),
+            _ => {}
+        }
+    }
+
+    /// `v`: the verify report of the selected title.
+    fn verify(&mut self) {
+        let Some(entry) = self.browser.selected().cloned() else {
+            return;
+        };
+        if let EntryKind::Title(_) = entry.kind {
+            let keys = self.keys.clone();
+            self.start(format!("verify {}", entry.name), move |cancel| {
+                citrustool::ops::verify(&entry.path, keys.as_deref(), cancel)
+            });
+        }
+    }
+
     fn back(&mut self) {
         match self.screen {
             Screen::Browser => {}
@@ -197,19 +230,26 @@ impl App {
                         Err(message) => Some(Status::Error(message)),
                     }
                 }
+                KeyCode::Char('i') => self.info(),
+                KeyCode::Char('v') => self.verify(),
                 _ => {}
             }
             return;
         }
         if let Screen::Report { scroll, .. } = &mut self.screen {
-            match key.code {
-                KeyCode::Down => *scroll = scroll.saturating_add(1),
-                KeyCode::Up => *scroll = scroll.saturating_sub(1),
-                KeyCode::PageDown => *scroll = scroll.saturating_add(10),
-                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
-                KeyCode::Home => *scroll = 0,
-                _ => {}
+            let (height, total) = self.view.get();
+            let last = total.saturating_sub(height);
+            let page = height.saturating_sub(1).max(1);
+            *scroll = match key.code {
+                KeyCode::Down => scroll.saturating_add(1),
+                KeyCode::Up => scroll.saturating_sub(1),
+                KeyCode::PageDown => scroll.saturating_add(page),
+                KeyCode::PageUp => scroll.saturating_sub(page),
+                KeyCode::Home => 0,
+                KeyCode::End => last,
+                _ => *scroll,
             }
+            .min(last);
         }
     }
 
@@ -239,19 +279,7 @@ impl App {
                 title,
                 outcome,
                 scroll,
-            } => {
-                let text = match outcome {
-                    Ok(outcome) => outcome.text.clone(),
-                    Err(err) => err.clone(),
-                };
-                frame.render_widget(
-                    Paragraph::new(text)
-                        .wrap(Wrap { trim: false })
-                        .scroll((*scroll, 0))
-                        .block(Block::bordered().title(format!(" {title} "))),
-                    main,
-                );
-            }
+            } => crate::report::draw(frame, main, title, outcome, *scroll, &self.view),
         }
         let line = match &self.status {
             Some(Status::Info(text)) => Line::styled(text.clone(), Style::new().fg(Color::Yellow)),
@@ -268,6 +296,24 @@ impl App {
             draw_help(frame, area);
         }
     }
+}
+
+/// The largest manifest shown.
+const MAX_MANIFEST: u64 = 1024 * 1024;
+
+/// A project's `citrus.toml` as a report.
+fn manifest_text(project: &std::path::Path) -> Result<Outcome> {
+    use std::io::Read;
+    let path = project.join(citrus_core::project::MANIFEST);
+    let mut text = String::new();
+    std::fs::File::open(&path)
+        .and_then(|file| file.take(MAX_MANIFEST).read_to_string(&mut text))
+        .map_err(|err| anyhow::anyhow!("cannot read {}: {err}", path.display()))?;
+    Ok(Outcome {
+        text,
+        notes: Vec::new(),
+        failure: None,
+    })
 }
 
 fn is_ctrl_c(key: &KeyEvent) -> bool {

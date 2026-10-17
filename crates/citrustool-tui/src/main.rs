@@ -2,6 +2,7 @@
 
 mod app;
 mod browser;
+mod report;
 mod terminal;
 mod worker;
 
