@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 
 use citrus_core::detect::FileKind;
 
+use citrus_core::io::FileSource;
+use citrus_core::keys::KeySet;
+use citrus_core::reader::{CciReader, CiaReader, NcchReader};
+
+use crate::front::title::{TitleKind, TitleLine, parse_file_name};
 use crate::ops::{Target, kind_of};
 
 /// What an entry of a listing is.
@@ -31,6 +36,97 @@ pub const DETECT_PER_TICK: usize = 64;
 pub const DETECT_TIME_AT_ONCE: std::time::Duration = std::time::Duration::from_millis(100);
 pub const DETECT_TIME_PER_TICK: std::time::Duration = std::time::Duration::from_millis(8);
 
+/// Detects a pending entry: its kind and, for a title, its title line.
+fn detect(entry: &mut Entry) {
+    entry.kind = file_kind(&entry.path);
+    if let EntryKind::Title(kind) = entry.kind {
+        entry.title = Some(title_line(&entry.path, kind));
+    }
+}
+
+/// The title line of the title file at `path`: the clean name and region from its file name, and
+/// the title ID and version from its headers where they can be read without keys.
+pub fn title_line(path: &Path, kind: FileKind) -> TitleLine {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let parts = parse_file_name(&file_name);
+    let (title_id, version) = header_ids(path, kind);
+    let version = version.or_else(|| parts.version_tag.as_deref().and_then(version_from_tag));
+    TitleLine {
+        name: parts.name,
+        kind: title_id.map(TitleKind::from_title_id),
+        title_id,
+        version,
+        region: parts.region,
+        project: false,
+    }
+}
+
+/// The title ID and version in a title's headers; `None` where they cannot be read.
+fn header_ids(path: &Path, kind: FileKind) -> (Option<u64>, Option<u16>) {
+    let source = match FileSource::open(path) {
+        Ok(source) => source,
+        Err(_) => return (None, None),
+    };
+    match kind {
+        FileKind::Cia => match CiaReader::open(source) {
+            Ok(cia) => (Some(cia.tmd().title_id), Some(cia.tmd().title_version)),
+            Err(_) => (None, None),
+        },
+        FileKind::Ncsd => match CciReader::open(source) {
+            Ok(cci) => (
+                Some(cci.header().media_id),
+                Some(cci.header().title_version),
+            ),
+            Err(_) => (None, None),
+        },
+        FileKind::Ncch => match NcchReader::open(source, &KeySet::default()) {
+            Ok(ncch) => (Some(ncch.header().program_id), None),
+            Err(_) => (None, None),
+        },
+        _ => (None, None),
+    }
+}
+
+/// A `v1.2.3` tag as a title version.
+fn version_from_tag(tag: &str) -> Option<u16> {
+    let mut numbers = tag
+        .strip_prefix('v')?
+        .split('.')
+        .map(|n| n.parse::<u16>().ok());
+    let major = numbers.next()??;
+    let minor = numbers.next().unwrap_or(Some(0))?;
+    let micro = numbers.next().unwrap_or(Some(0))?;
+    if major > 63 || minor > 63 || micro > 15 {
+        return None;
+    }
+    Some(major << 10 | minor << 4 | micro)
+}
+
+/// The title line of the project folder `dir`: named after the file it was extracted from.
+pub fn project_title(dir: &Path) -> TitleLine {
+    let source = citrus_core::project::read_manifest_text(dir)
+        .ok()
+        .and_then(|text| citrus_core::project::Manifest::from_toml(&text).ok())
+        .map(|manifest| manifest.source.name);
+    let name = source.unwrap_or_else(|| {
+        dir.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
+    let parts = parse_file_name(&name);
+    TitleLine {
+        name: parts.name,
+        kind: None,
+        title_id: None,
+        version: None,
+        region: parts.region,
+        project: true,
+    }
+}
+
 /// The kind of the regular file at `path`.
 pub fn file_kind(path: &Path) -> EntryKind {
     match kind_of(path) {
@@ -46,6 +142,8 @@ pub struct Entry {
     pub name: String,
     pub path: PathBuf,
     pub kind: EntryKind,
+    /// The entry named as a title: titles and projects only, once detected.
+    pub title: Option<TitleLine>,
 }
 
 /// The entries of `dir` with every kind detected; see [`list_quick`].
@@ -53,7 +151,7 @@ pub fn list(dir: &Path) -> Vec<Entry> {
     let mut entries = list_quick(dir);
     for entry in &mut entries {
         if entry.kind == EntryKind::Pending {
-            entry.kind = file_kind(&entry.path);
+            detect(entry);
         }
     }
     entries
@@ -75,11 +173,13 @@ pub fn list_quick(dir: &Path) -> Vec<Entry> {
                     name,
                     path,
                     kind: EntryKind::Unreadable("broken link".into()),
+                    title: None,
                 }),
                 Err(err) => files.push(Entry {
                     name,
                     path,
                     kind: EntryKind::Unreadable(err.to_string()),
+                    title: None,
                 }),
                 Ok(meta) if meta.is_dir() => {
                     let kind = match fs::read_dir(&path) {
@@ -89,10 +189,12 @@ pub fn list_quick(dir: &Path) -> Vec<Entry> {
                             _ => EntryKind::Folder,
                         },
                     };
+                    let title = (kind == EntryKind::Project).then(|| project_title(&path));
                     folders.push(Entry {
                         name: format!("{name}/"),
                         path,
                         kind,
+                        title,
                     });
                 }
                 // FIFOs and devices are never opened: opening one can block or have side effects
@@ -100,11 +202,13 @@ pub fn list_quick(dir: &Path) -> Vec<Entry> {
                     name,
                     path,
                     kind: EntryKind::Unreadable("not a regular file".into()),
+                    title: None,
                 }),
                 Ok(_) => files.push(Entry {
                     name,
                     path,
                     kind: EntryKind::Pending,
+                    title: None,
                 }),
             }
         }
@@ -117,6 +221,7 @@ pub fn list_quick(dir: &Path) -> Vec<Entry> {
             name: "..".into(),
             path: parent.to_path_buf(),
             kind: EntryKind::Parent,
+            title: None,
         });
     }
     entries.extend(folders);
@@ -164,7 +269,7 @@ impl Listing {
             if left == 0 || started.elapsed() >= time {
                 return true;
             }
-            entry.kind = file_kind(&entry.path);
+            detect(entry);
             left -= 1;
         }
         false
@@ -180,7 +285,7 @@ impl Listing {
         // no let-chain: this crate keeps the workspace's Rust 1.85
         if let Some(entry) = self.entries.get_mut(self.selected) {
             if entry.kind == EntryKind::Pending {
-                entry.kind = file_kind(&entry.path);
+                detect(entry);
             }
         }
     }
@@ -247,6 +352,51 @@ impl Listing {
 mod tests {
     use super::*;
     use crate::front::testing::fixture;
+
+    #[test]
+    fn titles_get_a_title_line() {
+        let f = fixture();
+        let entries = list(f.dir.path());
+        let game = entries.iter().find(|e| e.name == "game.cia").unwrap();
+        let line = game.title.as_ref().unwrap();
+        assert_eq!(line.name, "game");
+        assert_eq!(line.title_id, Some(0x0004_0000_00AB_C000));
+        assert_eq!(line.detail(), "Game · v2.3.0");
+        let project = entries.iter().find(|e| e.name == "project/").unwrap();
+        let line = project.title.as_ref().unwrap();
+        assert!(line.project && line.name == "game", "{line:?}");
+        assert!(
+            entries
+                .iter()
+                .find(|e| e.name == "sub/")
+                .unwrap()
+                .title
+                .is_none()
+        );
+        assert!(
+            entries
+                .iter()
+                .find(|e| e.name == "notes.txt")
+                .unwrap()
+                .title
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_damaged_title_keeps_its_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = fixture();
+        let bytes = std::fs::read(f.dir.path().join("game.cia")).unwrap();
+        let name = "0004000E0008C400 Cut Short (v3.4.0) (E).cia";
+        std::fs::write(dir.path().join(name), &bytes[..0x3000]).unwrap();
+        let entries = list(dir.path());
+        let entry = entries.iter().find(|e| e.name == name).unwrap();
+        if let Some(line) = &entry.title {
+            assert_eq!(line.name, "Cut Short");
+            assert_eq!(line.region.as_deref(), Some("Europe"));
+        }
+    }
 
     fn names_and_kinds(entries: &[Entry]) -> Vec<(String, EntryKind)> {
         entries
