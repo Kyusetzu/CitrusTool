@@ -27,11 +27,24 @@ pub enum KeyFileWarning {
     Duplicate { line: usize, name: KeyName },
     /// The file's `generatorConstant` is not the built-in one.
     GeneratorMismatch { line: usize },
+    /// The file has `:sections`, and `count` entries come before the first one (the first on
+    /// `first_line`): they are ignored. Typical of an old key file with a stray `:` line.
+    OutsideAes { first_line: usize, count: usize },
+    /// The file has `:sections` but no `:AES` section, so it gives no keys.
+    NoAesSection,
 }
 
 impl fmt::Display for KeyFileWarning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            KeyFileWarning::OutsideAes { first_line, count } => write!(
+                f,
+                "{count} line{} before the first :section ignored (first on line {first_line}); keys belong in the :AES section",
+                if *count == 1 { "" } else { "s" }
+            ),
+            KeyFileWarning::NoAesSection => {
+                f.write_str("the file has :sections but no :AES section, so it gives no keys")
+            }
             KeyFileWarning::MalformedLine { line } => {
                 write!(f, "line {line}: expected name=value")
             }
@@ -77,12 +90,28 @@ pub fn parse_key_file(text: &str) -> ParsedKeyFile {
         warnings: Vec::new(),
     };
     let mut in_aes = !sectioned;
+    let mut before_sections: Option<(usize, usize)> = None;
+    let (mut any_section, mut has_aes) = (false, false);
     for (number, line) in significant_lines(text) {
         if let Some(section) = line.strip_prefix(':') {
+            any_section = true;
             in_aes = section.trim_ascii() == "AES";
+            has_aes |= in_aes;
         } else if in_aes {
             parse_entry(number, line, &mut parsed);
+        } else if !any_section {
+            // other sections (`:NFC`, …) are Azahar's and ignored quietly; lines before any
+            // section are not where keys go in a sectioned file
+            before_sections.get_or_insert((number, 0)).1 += 1;
         }
+    }
+    if let Some((first_line, count)) = before_sections {
+        parsed
+            .warnings
+            .insert(0, KeyFileWarning::OutsideAes { first_line, count });
+    }
+    if sectioned && !has_aes {
+        parsed.warnings.push(KeyFileWarning::NoAesSection);
     }
     parsed
 }
@@ -476,7 +505,14 @@ mod tests {
             hex(2)
         );
         let parsed = parse_key_file(&text);
-        assert_eq!(parsed.warnings, vec![]);
+        // the line before the first header is reported; `:aes` is just another section
+        assert_eq!(
+            parsed.warnings,
+            vec![KeyFileWarning::OutsideAes {
+                first_line: 1,
+                count: 1
+            }]
+        );
         assert_eq!(parsed.keys.len(), 1);
         assert_eq!(parsed.keys.get(X_2C), Some(&counting(2)));
     }
@@ -732,5 +768,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load_key_file(&path).unwrap().keys, sample());
+    }
+
+    #[test]
+    fn lines_outside_the_aes_section_are_reported() {
+        let hex = "00112233445566778899AABBCCDDEEFF";
+        let parsed = parse_key_file(&format!("slot0x2CKeyX={hex}\n:other\nslot0x25KeyX={hex}\n"));
+        assert!(parsed.keys.is_empty());
+        assert_eq!(
+            parsed.warnings,
+            [
+                KeyFileWarning::OutsideAes {
+                    first_line: 1,
+                    count: 1
+                },
+                KeyFileWarning::NoAesSection
+            ]
+        );
+        let text = parsed.warnings[0].to_string();
+        assert!(
+            text.contains("1 line") && text.contains(":AES") && !text.contains(hex),
+            "{text}"
+        );
+        let clean = parse_key_file(&format!(":AES\nslot0x2CKeyX={hex}\n"));
+        assert!(clean.warnings.is_empty());
     }
 }
