@@ -215,17 +215,25 @@ pub fn kind_label(kind: &EntryKind) -> String {
     }
 }
 
+/// The height of one folder-list row: what a selectable label takes, so `show_rows` lays rows
+/// out exactly where they are drawn.
+pub fn folder_row_height(spacing: &egui::style::Spacing) -> f32 {
+    spacing.interact_size.y
+}
+
 fn folder_list(ui: &mut Ui, state: &mut GuiState) {
+    let row = folder_row_height(ui.spacing());
     let mut clicked = None;
     let mut activated = None;
     egui::ScrollArea::vertical().auto_shrink(false).show_rows(
         ui,
-        18.0,
+        row,
         state.listing.entries.len(),
         |ui, rows| {
             for i in rows {
                 let entry = &state.listing.entries[i];
                 ui.horizontal(|ui| {
+                    ui.set_height(row);
                     let kind = kind_label(&entry.kind);
                     let colour = match entry.kind {
                         EntryKind::Title(_) => Color32::LIGHT_BLUE,
@@ -760,5 +768,20 @@ pub(crate) mod tests {
         harness.run();
         assert!(harness.state().dialog.is_none());
         assert!(!f.dir.path().join("game").exists());
+    }
+
+    #[test]
+    fn folder_rows_have_the_height_show_rows_assumes() {
+        let f = fixture();
+        let harness = harness(state_at(&f, ".."));
+        let first = harness.get_by_label("..").rect();
+        let second = harness.get_by_label("keys/").rect();
+        let style = egui::Style::default();
+        let pitch = folder_row_height(&style.spacing) + style.spacing.item_spacing.y;
+        assert!(
+            ((second.min.y - first.min.y) - pitch).abs() < 0.5,
+            "rows are {} apart, show_rows assumes {pitch}",
+            second.min.y - first.min.y
+        );
     }
 }

@@ -165,10 +165,11 @@ impl Listing {
 
     /// Detects the selected entry now, if it is pending (before an action needs its kind).
     pub fn resolve_selected(&mut self) {
-        if let Some(entry) = self.entries.get_mut(self.selected)
-            && entry.kind == EntryKind::Pending
-        {
-            entry.kind = file_kind(&entry.path);
+        // no let-chain: this crate keeps the workspace's Rust 1.85
+        if let Some(entry) = self.entries.get_mut(self.selected) {
+            if entry.kind == EntryKind::Pending {
+                entry.kind = file_kind(&entry.path);
+            }
         }
     }
 

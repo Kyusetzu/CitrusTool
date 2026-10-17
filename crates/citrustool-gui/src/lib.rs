@@ -4,29 +4,88 @@
 pub mod state;
 pub mod ui;
 
-/// The eframe application: the state, drawn each frame.
+/// The eframe application: the state, advanced in `logic` (which eframe also runs while the
+/// window is hidden) and drawn in `ui`.
 pub struct GuiApp {
     pub state: state::GuiState,
 }
 
+/// What one frame does about closing the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseStep {
+    /// Nothing to do.
+    Open,
+    /// Keep the window: a running action is being cancelled first.
+    Hold,
+    /// Let the window close (or close it, once the cancelled action has ended).
+    Close,
+}
+
+/// Advances `state` by one frame and decides about closing; `requested` is the window's close
+/// request this frame. A close during an action cancels it and waits for it to end (at most
+/// [`state::CLOSE_WAIT`]).
+pub fn close_step(state: &mut state::GuiState, requested: bool) -> CloseStep {
+    state.tick();
+    if requested && !state.can_close() {
+        state.request_close();
+        return CloseStep::Hold;
+    }
+    if requested {
+        return CloseStep::Close;
+    }
+    match (state.is_closing(), state.can_close()) {
+        (false, _) => CloseStep::Open,
+        (true, false) => CloseStep::Hold,
+        (true, true) => CloseStep::Close,
+    }
+}
+
 impl eframe::App for GuiApp {
-    fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
-        self.state.tick();
-        let close = ui.ctx().input(|i| i.viewport().close_requested());
-        if close && !self.state.can_close() {
-            // cancel the running action first; the window closes once it has ended
-            ui.ctx()
-                .send_viewport_cmd(eframe::egui::ViewportCommand::CancelClose);
-            self.state.request_close();
+    fn logic(&mut self, ctx: &eframe::egui::Context, _frame: &mut eframe::Frame) {
+        use eframe::egui::ViewportCommand;
+        let requested = ctx.input(|i| i.viewport().close_requested());
+        match close_step(&mut self.state, requested) {
+            CloseStep::Hold if requested => ctx.send_viewport_cmd(ViewportCommand::CancelClose),
+            CloseStep::Close if !requested => ctx.send_viewport_cmd(ViewportCommand::Close),
+            _ => {}
         }
-        if self.state.is_closing() && self.state.can_close() {
-            ui.ctx()
-                .send_viewport_cmd(eframe::egui::ViewportCommand::Close);
-        }
-        ui::draw(ui, &mut self.state);
         if self.state.is_busy() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(50));
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
+    }
+
+    fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
+        ui::draw(ui, &mut self.state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use citrus_core::output::Cancel;
+
+    fn waiting(cancel: &Cancel) -> anyhow::Result<citrustool::ops::Outcome> {
+        while !cancel.is_cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Err(citrus_core::build::BuildError::Cancelled.into())
+    }
+
+    #[test]
+    fn close_waits_for_a_running_action() {
+        let mut state = state::GuiState::new(".".into(), None);
+        assert_eq!(close_step(&mut state, true), CloseStep::Close);
+        state.start("waiting", waiting);
+        assert_eq!(close_step(&mut state, true), CloseStep::Hold);
+        assert!(state.is_closing());
+        let mut step = CloseStep::Hold;
+        for _ in 0..400 {
+            step = close_step(&mut state, false);
+            if step != CloseStep::Hold {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(step, CloseStep::Close);
     }
 }
