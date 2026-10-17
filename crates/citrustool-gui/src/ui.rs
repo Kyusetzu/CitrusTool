@@ -9,7 +9,6 @@ use eframe::egui::{
 
 use crate::state::{GuiDialog, GuiState, ResultLine, ScrollTo, Status};
 use crate::theme::{self, MEDIUM, Palette};
-use citrus_core::detect::FileKind;
 use citrustool::front::listing::EntryKind;
 use citrustool::front::requests::{BUILD_MODES, field};
 use citrustool::front::tone::{Tone, exception_suffix};
