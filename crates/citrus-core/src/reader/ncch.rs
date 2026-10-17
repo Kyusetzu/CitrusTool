@@ -54,7 +54,10 @@ pub(crate) struct SlotKey {
 pub(crate) enum NcchKeyState {
     /// The NoCrypto flag is set.
     Plain,
-    Keyed { key0: SlotKey, key1: SlotKey },
+    Keyed {
+        key0: SlotKey,
+        key1: SlotKey,
+    },
     /// A mode or seed that cannot be used.
     Bad(FormatError),
 }
@@ -94,7 +97,11 @@ pub(crate) fn ncch_key_state(header: &NcchHeader, keys: &KeySet) -> NcchKeyState
             let x0 = keys.get(key_x(0x2C));
             let key0 = SlotKey {
                 key: x0.map(|x| scramble(x, &header.key_y)),
-                missing: if x0.is_none() { vec![key_x(0x2C)] } else { vec![] },
+                missing: if x0.is_none() {
+                    vec![key_x(0x2C)]
+                } else {
+                    vec![]
+                },
                 suspect: vec![key_x(0x2C)],
             };
             let mut missing1 = Vec::new();
@@ -388,9 +395,13 @@ impl<S: ReadAt> NcchReader<S> {
                     Slot::Original => key0,
                     Slot::Method => key1,
                 };
-                slot_key.key.clone().map(Some).ok_or(ReadError::MissingKeys {
-                    keys: slot_key.missing.clone(),
-                })
+                slot_key
+                    .key
+                    .clone()
+                    .map(Some)
+                    .ok_or(ReadError::MissingKeys {
+                        keys: slot_key.missing.clone(),
+                    })
             }
         }
     }

@@ -593,7 +593,10 @@ mod tests {
             .required_keys(id),
             Ok(vec![x(0x2C), x(0x25), KeyName::Seed { title_id: id }])
         );
-        assert_eq!(NcchCrypto::FixedKey { system: false }.required_keys(id), Ok(vec![]));
+        assert_eq!(
+            NcchCrypto::FixedKey { system: false }.required_keys(id),
+            Ok(vec![])
+        );
         assert_eq!(
             NcchCrypto::FixedKey { system: true }.required_keys(id),
             Ok(vec![KeyName::FixedSystem])

@@ -541,7 +541,9 @@ fn preflight_ncch<S: ReadAt>(ncch: &NcchReader<S>) -> Result<(), ExtractError> {
         return Err(ReadError::MissingKeys { keys: missing }.into());
     }
     if !ncch.is_stripped() {
-        ncch.header().crypto().required_keys(ncch.header().program_id)?;
+        ncch.header()
+            .crypto()
+            .required_keys(ncch.header().program_id)?;
     }
     Ok(())
 }

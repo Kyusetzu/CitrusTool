@@ -1124,7 +1124,9 @@ mod tests {
     use crate::reader::{CciReader, NcchReader};
     use crate::test_support::cci::{CciSpec, build_cci};
     use crate::test_support::cia::{CiaSpec, build_cia as build_sample_cia};
-    use crate::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
+    use crate::test_support::ncch::{
+        NcchSpec, SAMPLE_SEED, build_ncch_spec, dummy_keys, dummy_keys_without,
+    };
     use std::path::PathBuf;
 
     fn extracted(spec: CiaSpec) -> (tempfile::TempDir, Vec<u8>, PathBuf) {
@@ -2389,6 +2391,125 @@ mod tests {
             matches!(result, Err(BuildError::NotIdentical)),
             "{:?}",
             result.err()
+        );
+    }
+
+    const SEED_NAME: KeyName = KeyName::Seed {
+        title_id: 0x0004_0000_00AB_C000,
+    };
+
+    /// [`CiaSpec::sample_with_romfs`] whose content 0 uses seed crypto.
+    fn seeded_spec() -> CiaSpec {
+        let keys = dummy_keys();
+        let mut spec = CiaSpec::sample_with_romfs(&keys, false);
+        let mut cxi = NcchSpec::sample_cxi_with_romfs(false);
+        cxi.other_flags = 0x20;
+        cxi.seed = Some(SAMPLE_SEED);
+        spec.contents[0].data = build_ncch_spec(&cxi, &keys);
+        spec
+    }
+
+    /// [`CiaSpec::sample_with_romfs`] whose content 0 uses the (application) fixed key.
+    fn fixed_key_spec() -> CiaSpec {
+        let keys = dummy_keys();
+        let mut spec = CiaSpec::sample_with_romfs(&keys, false);
+        let mut cxi = NcchSpec::sample_cxi_with_romfs(false);
+        cxi.other_flags = 0x01;
+        spec.contents[0].data = build_ncch_spec(&cxi, &keys);
+        spec
+    }
+
+    fn content0_flags(path: &std::path::Path) -> u8 {
+        let cia = CiaReader::open(FileSource::open(path).unwrap()).unwrap();
+        let content = cia.contents()[0].clone();
+        let ncch = cia.ncch(&content, &dummy_keys()).unwrap();
+        ncch.header().flags[7]
+    }
+
+    #[test]
+    fn seeded_cia_roundtrips() {
+        roundtrip(seeded_spec());
+        roundtrip(fixed_key_spec());
+    }
+
+    #[test]
+    fn seeded_cia_without_seed_writes_nothing() {
+        let cia = build_sample_cia(&seeded_spec(), &dummy_keys());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let err = extract_cia(
+            &CiaReader::open(&cia[..]).unwrap(),
+            &dummy_keys_without(&[SEED_NAME]),
+            "sample.cia",
+            &root,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("seed for 0004000000ABC000"),
+            "{err}"
+        );
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn verify_locks_a_seeded_content_without_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seeded.cia");
+        std::fs::write(&path, build_sample_cia(&seeded_spec(), &dummy_keys())).unwrap();
+        let report = verify_file(&path, &dummy_keys_without(&[SEED_NAME]));
+        assert!(report.ok(), "{:?}", report.findings);
+        assert!(report.skipped() > 0);
+        assert!(report.hashes.iter().any(|(_, outcome)| matches!(
+            outcome,
+            crate::reader::CheckOutcome::Locked { missing } if missing.contains(&SEED_NAME)
+        )));
+        let full = verify_file(&path, &dummy_keys());
+        assert!(full.ok() && full.skipped() == 0, "{:?}", full.findings);
+    }
+
+    /// A seeded project with one RomFS edit.
+    fn edited_seeded() -> (tempfile::TempDir, PathBuf) {
+        let (dir, _cia, root) = extracted(seeded_spec());
+        std::fs::write(root.join("0000/romfs/a.txt"), b"a seeded greeting").unwrap();
+        (dir, root)
+    }
+
+    #[test]
+    fn modified_seeded_title_builds_unencrypted() {
+        let (dir, root) = edited_seeded();
+        let target = dir.path().join("plain.cia");
+        build_modified(&root, &target, CryptoMode::NoCrypto, &KeySet::new()).unwrap();
+        let flags = content0_flags(&target);
+        assert_eq!(flags & 0x21, 0, "{flags:#x}");
+        assert_ne!(flags & 0x04, 0, "{flags:#x}");
+        let report = verify_file(&target, &KeySet::new());
+        assert!(
+            report.ok() && report.skipped() == 0,
+            "{:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn keep_crypto_keeps_the_seed() {
+        let (dir, root) = edited_seeded();
+        let target = dir.path().join("encrypted.cia");
+        build_modified(&root, &target, CryptoMode::KeepCrypto, &dummy_keys()).unwrap();
+        assert_ne!(content0_flags(&target) & 0x20, 0);
+        let report = verify_file(&target, &dummy_keys());
+        assert!(
+            report.ok() && report.skipped() == 0,
+            "{:?}",
+            report.findings
+        );
+        let without = verify_file(&target, &dummy_keys_without(&[SEED_NAME]));
+        assert!(
+            without.ok() && without.skipped() > 0,
+            "{:?}",
+            without.findings
         );
     }
 }
