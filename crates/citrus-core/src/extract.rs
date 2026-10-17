@@ -311,6 +311,66 @@ pub fn extract_cia<S: ReadAt>(
     Ok(summary)
 }
 
+/// Extracts the standalone NCCH `ncch` (a CXI or CFA file) into a project at `target`: one content
+/// in folder `0000`, no CIA parts. Like [`extract_cia`], nothing is written unless every key is
+/// present and every hash checks out, and the source must not change during the run. The keys are
+/// the ones `ncch` was opened with.
+pub fn extract_ncch_file<S: ReadAt>(
+    ncch: &NcchReader<S>,
+    source_name: &str,
+    target: &Path,
+    inputs: &[&Path],
+    force: bool,
+    cancel: &Cancel,
+) -> Result<ExtractSummary, ExtractError> {
+    preflight_ncch(ncch)?;
+    let source = ncch.source();
+    let source_sha = hash_range(source, 0, source.len(), cancel)?;
+    require_good_ncch(ncch)?;
+    let mut out = Out {
+        writer: DirWriter::create(target, inputs, force)?,
+        cancel,
+        files: 0,
+        bytes: 0,
+    };
+    let folder = content_folder(0);
+    let part = ContentPart {
+        index: 0,
+        id: "00000000".to_string(),
+        type_flags: 0,
+        stored_encrypted: false,
+        size: source.len(),
+        sha256: hex(&source_sha),
+        ncch: extract_ncch(ncch, &folder, &mut out)?,
+        folder,
+    };
+    out.dir("patches")?;
+    let manifest = Manifest {
+        schema: SCHEMA,
+        generator: format!("citrustool {}", env!("CARGO_PKG_VERSION")),
+        container: Container::Ncch,
+        source: Source {
+            name: source_name.to_string(),
+            size: source.len(),
+            sha256: hex(&source_sha),
+        },
+        cia: None,
+        content: vec![part],
+    };
+    out.bytes(MANIFEST, manifest.to_toml().as_bytes())?;
+    if hash_range(source, 0, source.len(), cancel)? != source_sha {
+        return Err(ExtractError::SourceChanged);
+    }
+    out.check_cancel()?;
+    let summary = ExtractSummary {
+        contents: 1,
+        files: out.files,
+        bytes: out.bytes,
+    };
+    out.writer.commit()?;
+    Ok(summary)
+}
+
 fn in_content(content: &CiaContent, err: ExtractError) -> ExtractError {
     match err {
         ExtractError::Cancelled => ExtractError::Cancelled,
@@ -327,13 +387,36 @@ fn preflight<S: ReadAt>(
     content: &CiaContent,
     keys: &KeySet,
 ) -> Result<(), ExtractError> {
-    let ncch = cia.ncch(content, keys)?;
+    preflight_ncch(&cia.ncch(content, keys)?)
+}
+
+/// The NCCH part of [`preflight`]: every key the NCCH needs is present and its crypto supported.
+fn preflight_ncch<S: ReadAt>(ncch: &NcchReader<S>) -> Result<(), ExtractError> {
     let missing = ncch.missing_keys();
     if !missing.is_empty() {
         return Err(ReadError::MissingKeys { keys: missing }.into());
     }
     if !ncch.is_stripped() {
         ncch.header().crypto().required_keys()?;
+    }
+    Ok(())
+}
+
+/// Every hash of `ncch` checks out; the first bad or locked region is the error.
+fn require_good_ncch<S: ReadAt>(ncch: &NcchReader<S>) -> Result<(), ExtractError> {
+    for check in check_ncch(ncch)? {
+        match check.outcome {
+            CheckOutcome::Good => {}
+            CheckOutcome::Bad { suspect } => {
+                return Err(ExtractError::CheckFailed {
+                    region: check.region.to_string(),
+                    suspect,
+                });
+            }
+            CheckOutcome::Locked { missing } => {
+                return Err(ReadError::MissingKeys { keys: missing }.into());
+            }
+        }
     }
     Ok(())
 }
@@ -435,20 +518,7 @@ fn extract_content<S: ReadAt>(
         });
     }
     let ncch = cia.ncch(content, keys)?;
-    for check in check_ncch(&ncch)? {
-        match check.outcome {
-            CheckOutcome::Good => {}
-            CheckOutcome::Bad { suspect } => {
-                return Err(ExtractError::CheckFailed {
-                    region: check.region.to_string(),
-                    suspect,
-                });
-            }
-            CheckOutcome::Locked { missing } => {
-                return Err(ReadError::MissingKeys { keys: missing }.into());
-            }
-        }
-    }
+    require_good_ncch(&ncch)?;
     let folder = content_folder(chunk.index);
     Ok(ContentPart {
         index: chunk.index,
@@ -702,6 +772,94 @@ mod tests {
     ) -> Result<ExtractSummary, ExtractError> {
         let reader = CiaReader::open(cia)?;
         extract_cia(&reader, keys, "sample.cia", target, &[], false, cancel)
+    }
+
+    fn run_ncch(ncch: &[u8], keys: &KeySet, target: &Path) -> Result<ExtractSummary, ExtractError> {
+        let reader = NcchReader::open(ncch, keys)?;
+        extract_ncch_file(
+            &reader,
+            "sample.cxi",
+            target,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+    }
+
+    /// The NCCH of the sample CIA's content 0, as stored inside the content.
+    fn sample_ncch() -> Vec<u8> {
+        let keys = dummy_keys();
+        CiaSpec::sample_with_romfs(&keys, true).contents[0]
+            .data
+            .clone()
+    }
+
+    #[test]
+    fn ncch_file_extracts_like_the_cia_content() {
+        let keys = dummy_keys();
+        let dir = tempfile::tempdir().unwrap();
+        let (from_cia, from_ncch) = (dir.path().join("cia"), dir.path().join("ncch"));
+        run(&sample_cia(true), &keys, &from_cia, &Cancel::default()).unwrap();
+        let summary = run_ncch(&sample_ncch(), &keys, &from_ncch).unwrap();
+        assert_eq!(summary.contents, 1);
+        let ours: Vec<String> = files(&from_ncch);
+        assert!(
+            !ours.iter().any(|f| f.starts_with(".citrus/cia/")),
+            "{ours:?}"
+        );
+        let content = |list: Vec<String>| -> Vec<String> {
+            list.into_iter()
+                .filter(|f| f.starts_with("0000/") || f.starts_with(".citrus/0000/"))
+                .collect()
+        };
+        let theirs = content(files(&from_cia));
+        assert_eq!(content(ours), theirs);
+        for rel in &theirs {
+            assert!(
+                std::fs::read(from_cia.join(rel)).unwrap()
+                    == std::fs::read(from_ncch.join(rel)).unwrap(),
+                "{rel}"
+            );
+        }
+        let manifest =
+            Manifest::from_toml(&std::fs::read_to_string(from_ncch.join(MANIFEST)).unwrap())
+                .unwrap();
+        assert_eq!(
+            (manifest.container, manifest.cia.is_none()),
+            (Container::Ncch, true)
+        );
+        assert_eq!(manifest.content[0].folder, "0000");
+    }
+
+    #[test]
+    fn zero_tail_roundtrips() {
+        let mut ncch = sample_ncch();
+        ncch.extend_from_slice(&[0; 0x200]);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("p");
+        run_ncch(&ncch, &dummy_keys(), &target).unwrap();
+        let manifest =
+            Manifest::from_toml(&std::fs::read_to_string(target.join(MANIFEST)).unwrap()).unwrap();
+        assert_eq!(manifest.content[0].size, ncch.len() as u64);
+    }
+
+    #[test]
+    fn non_zero_tail_after_the_ncch_is_refused() {
+        let mut ncch = sample_ncch();
+        ncch.extend_from_slice(&[0xFF; 0x200]);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("p");
+        assert!(run_ncch(&ncch, &dummy_keys(), &target).is_err());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn encrypted_ncch_without_keys_names_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("p");
+        let err = run_ncch(&sample_ncch(), &KeySet::new(), &target).unwrap_err();
+        assert!(err.to_string().contains("slot0x2CKeyX"), "{err}");
+        assert!(!target.exists());
     }
 
     /// Relative paths of all files below `dir`, sorted, '/'-separated.
