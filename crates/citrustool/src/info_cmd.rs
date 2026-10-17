@@ -1,7 +1,6 @@
 //! `citrustool info`: the structure of a CIA or NCCH, its crypto and the state of its hashes.
 
 use std::fmt::Display;
-use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::Result;
@@ -21,11 +20,15 @@ use crate::open_cmd::{Opened, is_container, open_input, supported_kind};
 /// Without `keys`, the default key file is used; when it does not exist, encrypted contents are
 /// shown as locked. The exit code is 0 whenever the structure can be read.
 pub fn run_info(file: &Path, keys: Option<&Path>) -> Result<()> {
+    crate::ops::print(crate::ops::info(file, keys)?)
+}
+
+/// The report `citrustool info` prints for `file`.
+pub(crate) fn info_text(file: &Path, keys: Option<&Path>) -> Result<String> {
     let kind = supported_kind(file)?;
     if !is_container(kind) {
         crate::plain_cmd::note_unused_keys(keys, kind);
-        io::stdout().write_all(crate::plain_cmd::info(file, kind)?.as_bytes())?;
-        return Ok(());
+        return crate::plain_cmd::info(file, kind);
     }
     let (opened, keys) = open_input(file, || load_keys(keys), |keys| keys)?;
     let text = match opened {
@@ -33,8 +36,7 @@ pub fn run_info(file: &Path, keys: Option<&Path>) -> Result<()> {
         Opened::Ncch(ncch) => render_ncch_file(ncch.source().len(), &inspect_ncch_file(&ncch)),
         Opened::Cci(cci) => render_cci(&inspect_cci(&cci, &keys)),
     };
-    io::stdout().write_all(text.as_bytes())?;
-    Ok(())
+    Ok(text)
 }
 
 /// The report for a game card image: header fields, then each partition. Initial data and card

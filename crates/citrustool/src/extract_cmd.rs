@@ -1,6 +1,5 @@
 //! `citrustool extract`: a CIA or NCCH into a project folder.
 
-use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::Result;
@@ -14,12 +13,23 @@ use crate::open_cmd::{Opened, is_container, open_input, supported_kind};
 ///
 /// Ctrl+C or SIGTERM cancels the extraction; nothing is left behind then.
 pub fn run_extract(file: &Path, output: &Path, keys: Option<&Path>, force: bool) -> Result<()> {
+    let cancel = Cancel::default();
+    crate::signals::install(&cancel)?;
+    crate::ops::print(crate::ops::extract(file, output, keys, force, &cancel)?)
+}
+
+/// What `citrustool extract` does and prints.
+pub(crate) fn extract_text(
+    file: &Path,
+    output: &Path,
+    keys: Option<&Path>,
+    force: bool,
+    cancel: &Cancel,
+) -> Result<String> {
     let kind = supported_kind(file)?;
     if !is_container(kind) {
         crate::plain_cmd::note_unused_keys(keys, kind);
-        let cancel = Cancel::default();
-        crate::signals::install(&cancel)?;
-        return crate::plain_cmd::extract(file, kind, output, force, &cancel);
+        return crate::plain_cmd::extract(file, kind, output, force, cancel);
     }
     // Without --keys a missing key file is fine: an unencrypted title needs none, and an encrypted
     // one fails before anything is written, naming the keys it needs.
@@ -39,25 +49,20 @@ pub fn run_extract(file: &Path, output: &Path, keys: Option<&Path>, force: bool)
         inputs.push(key_file);
     }
 
-    let cancel = Cancel::default();
-    crate::signals::install(&cancel)?;
-
     let name = file
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let summary = match opened {
-        Opened::Cia(cia) => extract_cia(&cia, &key_set, &name, output, &inputs, force, &cancel)?,
-        Opened::Ncch(ncch) => extract_ncch_file(&ncch, &name, output, &inputs, force, &cancel)?,
-        Opened::Cci(cci) => extract_cci(&cci, &key_set, &name, output, &inputs, force, &cancel)?,
+        Opened::Cia(cia) => extract_cia(&cia, &key_set, &name, output, &inputs, force, cancel)?,
+        Opened::Ncch(ncch) => extract_ncch_file(&ncch, &name, output, &inputs, force, cancel)?,
+        Opened::Cci(cci) => extract_cci(&cci, &key_set, &name, output, &inputs, force, cancel)?,
     };
-    writeln!(
-        io::stdout(),
-        "extracted {} contents ({} files, {} bytes) to {}",
+    Ok(format!(
+        "extracted {} contents ({} files, {} bytes) to {}\n",
         summary.contents,
         summary.files,
         summary.bytes,
         output.display()
-    )?;
-    Ok(())
+    ))
 }

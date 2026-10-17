@@ -1,6 +1,6 @@
 //! `citrustool build`: a project back into its CIA or NCCH.
 
-use std::io::{self, Write};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Result, bail};
@@ -48,11 +48,11 @@ pub(crate) fn note_ignored(project: &LoadedProject) {
     let ignored = &project.ignored;
     if !ignored.is_empty() {
         let plural = if ignored.len() == 1 { "" } else { "s" };
-        eprintln!(
+        crate::notes::note(format!(
             "note: ignored {} OS or editor file{plural}: {}",
             ignored.len(),
             ignored.join(", ")
-        );
+        ));
     }
 }
 
@@ -71,7 +71,18 @@ pub fn run_build(
 ) -> Result<()> {
     let cancel = Cancel::default();
     crate::signals::install(&cancel)?;
-    let loaded = LoadedProject::load(project, &cancel)?;
+    crate::ops::print(crate::ops::build(project, output, keys, options, &cancel)?)
+}
+
+/// What `citrustool build` does and prints, and the failure it then exits with.
+pub(crate) fn build_outcome(
+    project: &Path,
+    output: &Path,
+    keys: Option<&Path>,
+    options: BuildOptions,
+    cancel: &Cancel,
+) -> Result<(String, Option<anyhow::Error>)> {
+    let loaded = LoadedProject::load(project, cancel)?;
     note_ignored(&loaded);
     let mode = if options.no_crypto || (!loaded.is_unchanged() && !options.keep_crypto) {
         Some(CryptoMode::NoCrypto)
@@ -113,29 +124,29 @@ pub fn run_build(
     }
     let summary = match (loaded.manifest.container, mode) {
         (Container::Cia, mode) if options.as_cci => {
-            build_cci_from_cia_project(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
+            build_cci_from_cia_project(&loaded, mode, &key_set, output, &inputs, force, cancel)?
         }
         (Container::Cci | Container::Ncch, mode) if options.as_cia => {
-            build_cia_from_project(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
+            build_cia_from_project(&loaded, mode, &key_set, output, &inputs, force, cancel)?
         }
-        (Container::Cia, None) => build_cia(&loaded, &key_set, output, &inputs, force, &cancel)?,
+        (Container::Cia, None) => build_cia(&loaded, &key_set, output, &inputs, force, cancel)?,
         (Container::Cia, Some(mode)) => {
-            build_modified_cia(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
+            build_modified_cia(&loaded, mode, &key_set, output, &inputs, force, cancel)?
         }
         (Container::Ncch, None) => {
-            build_ncch_file(&loaded, &key_set, output, &inputs, force, &cancel)?
+            build_ncch_file(&loaded, &key_set, output, &inputs, force, cancel)?
         }
         (Container::Ncch, Some(mode)) => {
-            build_modified_ncch_file(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
+            build_modified_ncch_file(&loaded, mode, &key_set, output, &inputs, force, cancel)?
         }
         (Container::Cci, None) => {
-            build_cci_file(&loaded, &key_set, output, &inputs, force, &cancel)?
+            build_cci_file(&loaded, &key_set, output, &inputs, force, cancel)?
         }
         (Container::Cci, Some(mode)) => {
-            build_modified_cci_file(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
+            build_modified_cci_file(&loaded, mode, &key_set, output, &inputs, force, cancel)?
         }
     };
-    let mut out = io::stdout();
+    let mut out = String::new();
     let crypto = |mode: CryptoMode| match mode {
         CryptoMode::NoCrypto => "unencrypted",
         CryptoMode::KeepCrypto => "encrypted like the original",
@@ -188,15 +199,16 @@ pub fn run_build(
         }
     }
     if options.no_verify {
-        return Ok(());
+        return Ok((out, None));
     }
-    let report = verify_built(output, &key_set, &cancel)?;
-    out.write_all(render_report(&report).as_bytes())?;
-    if report.ok() {
-        Ok(())
-    } else {
-        Err(VerifyFailed(report.findings.len()).into())
-    }
+    let report = match verify_built(output, &key_set, cancel) {
+        Ok(report) => report,
+        // the file is built; its report text stays, the failure follows it
+        Err(err) => return Ok((out, Some(err))),
+    };
+    out.push_str(&render_report(&report));
+    let failure = (!report.ok()).then(|| VerifyFailed(report.findings.len()).into());
+    Ok((out, failure))
 }
 
 #[cfg(test)]

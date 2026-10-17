@@ -1,6 +1,5 @@
 //! `citrustool verify`: structure, hashes, consistency and signatures of a CIA or NCCH.
 
-use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::Result;
@@ -18,24 +17,27 @@ pub struct VerifyFailed(pub usize);
 /// `citrustool verify`: prints the report for the CIA or NCCH at `file`. Fails when it has findings;
 /// invalid signatures alone do not fail.
 pub fn run_verify(file: &Path, keys: Option<&Path>) -> Result<()> {
+    let cancel = Cancel::default();
+    crate::signals::install(&cancel)?;
+    crate::ops::print(crate::ops::verify(file, keys, &cancel)?)
+}
+
+/// The report `citrustool verify` prints for `file`, and the failure it then exits with.
+pub(crate) fn verify_outcome(
+    file: &Path,
+    keys: Option<&Path>,
+    cancel: &Cancel,
+) -> Result<(String, Option<anyhow::Error>)> {
     let kind = supported_kind(file)?;
     let report = if is_container(kind) {
         let (opened, keys) = open_input(file, || load_keys(keys), |keys| keys)?;
-        let cancel = Cancel::default();
-        crate::signals::install(&cancel)?;
-        verify_opened(&opened, &keys, &cancel)?
+        verify_opened(&opened, &keys, cancel)?
     } else {
         crate::plain_cmd::note_unused_keys(keys, kind);
-        let cancel = Cancel::default();
-        crate::signals::install(&cancel)?;
-        crate::plain_cmd::verify(file, kind, &cancel)?
+        crate::plain_cmd::verify(file, kind, cancel)?
     };
-    io::stdout().write_all(render_report(&report).as_bytes())?;
-    if report.ok() {
-        Ok(())
-    } else {
-        Err(VerifyFailed(report.findings.len()).into())
-    }
+    let failure = (!report.ok()).then(|| VerifyFailed(report.findings.len()).into());
+    Ok((render_report(&report), failure))
 }
 
 /// The text report: signatures, hashes, findings, then the result line.

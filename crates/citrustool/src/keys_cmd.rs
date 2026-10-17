@@ -50,10 +50,14 @@ impl From<ExportFormat> for KeyFileFormat {
 /// Prints key names and states only, never key values. Without `keys`, the
 /// default key file in the config directory is read.
 pub fn run_status(keys: Option<&Path>) -> Result<()> {
+    crate::ops::print(crate::ops::keys_status(keys)?)
+}
+
+/// The report `citrustool keys status` prints.
+pub(crate) fn status_text(keys: Option<&Path>) -> Result<String> {
     let path = resolve_key_file(keys)?;
     let parsed = load_keys_with_seeds(&path)?;
-    io::stdout().write_all(render_status(&path, &parsed).as_bytes())?;
-    Ok(())
+    Ok(render_status(&path, &parsed))
 }
 
 /// `citrustool keys import`: copies the keys of `file` (an Azahar `keys.txt` or
@@ -168,7 +172,7 @@ pub(crate) fn resolve_key_file(keys: Option<&Path>) -> Result<PathBuf> {
 
 /// The keys of a command that can also work without them, and the key file they came from.
 #[derive(Debug)]
-pub(crate) struct OptionalKeys {
+pub struct OptionalKeys {
     pub keys: KeySet,
     pub file: Option<PathBuf>,
 }
@@ -182,13 +186,22 @@ pub(crate) fn optional_keys(
     needed: bool,
     without: &str,
 ) -> Result<OptionalKeys> {
-    optional_keys_from(
-        explicit,
-        default_key_file(),
-        needed,
-        without,
-        &mut io::stderr(),
-    )
+    optional_keys_with_default(explicit, default_key_file(), needed, without)
+}
+
+/// [`optional_keys`] with the default key file given; its notes go to [`crate::notes`].
+pub(crate) fn optional_keys_with_default(
+    explicit: Option<&Path>,
+    default: Option<PathBuf>,
+    needed: bool,
+    without: &str,
+) -> Result<OptionalKeys> {
+    let mut written = Vec::new();
+    let result = optional_keys_from(explicit, default, needed, without, &mut written);
+    for line in String::from_utf8_lossy(&written).lines() {
+        crate::notes::note(line);
+    }
+    result
 }
 
 fn optional_keys_from(
@@ -282,7 +295,7 @@ pub(crate) fn load_own_key_file(path: &Path) -> Result<ParsedKeyFile> {
 pub(crate) fn load_keys_with_seeds(path: &Path) -> Result<ParsedKeyFile> {
     let mut parsed = load_own_key_file(path)?;
     if let Err(reason) = add_seeds(&mut parsed.keys, &path.with_file_name(SEEDDB_FILE_NAME)) {
-        eprintln!("note: {SEEDDB_FILE_NAME} cannot be used: {reason}");
+        crate::notes::note(format!("note: {SEEDDB_FILE_NAME} cannot be used: {reason}"));
     }
     Ok(parsed)
 }

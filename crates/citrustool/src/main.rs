@@ -1,22 +1,13 @@
-mod build_cmd;
-mod decompress_cmd;
-mod export_elf_cmd;
-mod extract_cmd;
-mod info_cmd;
-mod keys_cmd;
-mod layeredfs_cmd;
-mod new_cmd;
-mod open_cmd;
-mod plain_cmd;
-mod signals;
-mod verify_cmd;
-
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use crate::keys_cmd::ExportFormat;
+use citrustool::keys_cmd::ExportFormat;
+use citrustool::{
+    build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, info_cmd, is_cancelled, keys_cmd,
+    layeredfs_cmd, new_cmd, signals, verify_cmd,
+};
 
 #[derive(Parser)]
 #[command(
@@ -327,22 +318,4 @@ fn main() -> ExitCode {
             }
         }
     }
-}
-
-/// Whether `err` is a cancellation by Ctrl+C or SIGTERM.
-fn is_cancelled(err: &anyhow::Error) -> bool {
-    use citrus_core::error::ReadError;
-    use citrus_core::extract::ExtractError;
-    if let Some(err) = err.downcast_ref::<citrus_core::build::BuildError>() {
-        return matches!(err, citrus_core::build::BuildError::Cancelled);
-    }
-    match err.downcast_ref::<ExtractError>() {
-        Some(ExtractError::Cancelled) => return true,
-        Some(_) => return false,
-        None => {}
-    }
-    matches!(
-        err.downcast_ref::<ReadError>(),
-        Some(ReadError::Io { source, .. }) if source.kind() == std::io::ErrorKind::Interrupted
-    )
 }
