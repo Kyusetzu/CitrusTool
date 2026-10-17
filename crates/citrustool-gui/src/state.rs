@@ -596,7 +596,8 @@ impl GuiState {
     /// Opens the folder `dir`.
     pub fn open(&mut self, dir: PathBuf) {
         self.reveal_selection = true;
-        self.listing.dir = dir;
+        // absolute, as in Listing::new: outputs beside an entry are joined to the folder
+        self.listing.dir = std::path::absolute(&dir).unwrap_or(dir);
         self.listing.refresh_at(None);
     }
 

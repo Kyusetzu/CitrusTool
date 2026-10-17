@@ -299,7 +299,10 @@ pub struct Listing {
 }
 
 impl Listing {
+    /// The listing of `dir`, made absolute first: outputs beside a selected entry are joined to
+    /// the folder, so a relative folder would nest them twice.
     pub fn new(dir: PathBuf) -> Listing {
+        let dir = std::path::absolute(&dir).unwrap_or(dir);
         let mut browser = Listing {
             dir,
             entries: Vec::new(),
@@ -404,6 +407,12 @@ impl Listing {
 mod tests {
     use super::*;
     use crate::front::testing::fixture;
+
+    #[test]
+    fn a_relative_folder_becomes_absolute() {
+        let listing = Listing::new(PathBuf::from("."));
+        assert!(listing.dir.is_absolute(), "{}", listing.dir.display());
+    }
 
     #[test]
     fn titles_get_a_title_line() {
