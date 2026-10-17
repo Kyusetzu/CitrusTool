@@ -52,6 +52,10 @@ pub enum ExtractError {
     NonZeroPadding { what: &'static str },
     #[error("the CIA has {bytes} bytes after its last section, which this version cannot keep")]
     TrailingData { bytes: u64 },
+    #[error(
+        "the NCCH file has {bytes} bytes after the NCCH that are not all zero, which this version cannot keep"
+    )]
+    NcchTrailingData { bytes: u64 },
     #[error("the input changed while it was being extracted")]
     SourceChanged,
     #[error("cancelled")]
@@ -325,6 +329,15 @@ pub fn extract_ncch_file<S: ReadAt>(
 ) -> Result<ExtractSummary, ExtractError> {
     preflight_ncch(ncch)?;
     let source = ncch.source();
+    let tail = ncch.header().content_size..source.len();
+    match require_zero(source, std::slice::from_ref(&tail), "NCCH file", cancel) {
+        Err(ExtractError::NonZeroPadding { .. }) => {
+            return Err(ExtractError::NcchTrailingData {
+                bytes: tail.end - tail.start,
+            });
+        }
+        other => other?,
+    }
     let source_sha = hash_range(source, 0, source.len(), cancel)?;
     require_good_ncch(ncch)?;
     let mut out = Out {
@@ -849,7 +862,15 @@ mod tests {
         ncch.extend_from_slice(&[0xFF; 0x200]);
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("p");
-        assert!(run_ncch(&ncch, &dummy_keys(), &target).is_err());
+        let err = run_ncch(&ncch, &dummy_keys(), &target).unwrap_err();
+        assert!(
+            matches!(err, ExtractError::NcchTrailingData { bytes: 0x200 }),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "the NCCH file has 512 bytes after the NCCH that are not all zero, which this version cannot keep"
+        );
         assert!(!target.exists());
     }
 
