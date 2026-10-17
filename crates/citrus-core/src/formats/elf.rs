@@ -376,6 +376,7 @@ pub fn parse_arm_elf(bytes: &[u8]) -> Result<ElfCode, ElfError> {
     }
 
     let bss_size = data.as_ref().map_or(0, |data| data.memsz - data.filesz);
+    let data_index = data.as_ref().map(|data| data.index);
     let pages = |size: u32| u32::try_from(u64::from(size).div_ceil(PAGE)).expect("< 2^20");
     let mut code = Vec::new();
     let mut segments = Vec::with_capacity(3);
@@ -404,6 +405,15 @@ pub fn parse_arm_elf(bytes: &[u8]) -> Result<ElfCode, ElfError> {
             pages: pages(load.filesz),
             size: load.filesz,
         };
+        // Only data may continue as zero-filled memory (its BSS); a CXI has no room for it in
+        // text or rodata, and makerom would drop it silently.
+        if Some(load.index) != data_index && u64::from(load.memsz) > u64::from(segment.pages) * PAGE
+        {
+            return Err(ElfError::BadSegment {
+                index: load.index,
+                what: "text and rodata cannot have zero-filled memory beyond their file data",
+            });
+        }
         let start = load.offset as usize;
         code.extend_from_slice(&bytes[start..start + load.filesz as usize]);
         code.resize(
@@ -830,5 +840,23 @@ mod tests {
             parse_arm_elf(&raw_elf(0x100000, &standard()[1..])),
             Err(ElfError::NoText)
         ));
+    }
+
+    #[test]
+    fn zero_fill_in_text_or_rodata_is_refused() {
+        for (i, filesz, memsz) in [(0, 0x1000, 0x5000), (1, 0x10, 0x4000)] {
+            let mut headers = standard();
+            headers[i].3 = filesz;
+            headers[i].4 = memsz;
+            if i == 0 {
+                // keep rodata and data after the text's memory
+                headers[1].2 = 0x105000;
+                headers[2].2 = 0x106000;
+            }
+            match parse_arm_elf(&raw_elf(0x100000, &headers)) {
+                Err(ElfError::BadSegment { index, .. }) => assert_eq!(index, i),
+                other => panic!("{i}: {other:?}"),
+            }
+        }
     }
 }

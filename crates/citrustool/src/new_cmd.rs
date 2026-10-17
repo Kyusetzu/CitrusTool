@@ -37,7 +37,23 @@ pub fn run_new(elf: &Path, output: &Path, options: NewOptions) -> Result<()> {
         || "homebrew.elf".to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
-    new_project(&input, &source_name, output, options.force, &cancel)?;
+    let mut inputs: Vec<&Path> = vec![elf];
+    inputs.extend(options.icon.as_deref());
+    inputs.extend(options.banner.as_deref());
+    inputs.extend(options.romfs.as_deref());
+    let logo_file = match options.logo.as_deref() {
+        None | Some("homebrew" | "none") => None,
+        Some(path) => Some(Path::new(path)),
+    };
+    inputs.extend(logo_file);
+    new_project(
+        &input,
+        &source_name,
+        output,
+        &inputs,
+        options.force,
+        &cancel,
+    )?;
     let code = &input.code;
     let mut out = io::stdout();
     writeln!(

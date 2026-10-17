@@ -69,7 +69,14 @@ pub fn build_cia_from_project(
             let cci = project.manifest.cci_part()?;
             NcsdHeader::parse(&read_all(root, &cci.header.file, CCI_HEADER_LEN)?)?.title_version
         }
-        _ => 0,
+        // makerom's version for a CXI: its ExHeader remaster version as the major version
+        _ => match &project.manifest.content[0].ncch.exheader {
+            Some(blob) => {
+                let exheader = read_all(root, &blob.file, 0x800)?;
+                (u16::from_le_bytes([exheader[0x0E], exheader[0x0F]]) << 10) & 0xFC00
+            }
+            None => 0,
+        },
     };
     let patches = crate::layeredfs::read_patches(project)?;
     let code = crate::layeredfs::code_content(project).map(|(position, _)| position);

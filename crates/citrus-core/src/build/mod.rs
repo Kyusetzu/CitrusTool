@@ -2717,4 +2717,19 @@ mod tests {
         let cia = CiaReader::open(FileSource::open(&target).unwrap()).unwrap();
         assert!(cia.layout().meta_offset.is_none());
     }
+
+    #[test]
+    fn ncch_as_cia_takes_the_remaster_version() {
+        let mut spec = NcchSpec::sample_cxi_with_romfs(false);
+        let exheader = spec.exheader.as_mut().unwrap();
+        exheader[0x0E..0x10].copy_from_slice(&3u16.to_le_bytes());
+        let (_dir, target, report) = ncch_as_cia(&build_ncch_spec(&spec, &dummy_keys()));
+        assert!(report.ok(), "{:?}", report.findings);
+        let cia = CiaReader::open(FileSource::open(&target).unwrap()).unwrap();
+        assert_eq!(cia.tmd().title_version, 3 << 10);
+        let cfa = build_ncch_spec(&NcchSpec::sample_cfa_with_romfs(), &dummy_keys());
+        let (_dir, target, _) = ncch_as_cia(&cfa);
+        let cia = CiaReader::open(FileSource::open(&target).unwrap()).unwrap();
+        assert_eq!(cia.tmd().title_version, 0);
+    }
 }

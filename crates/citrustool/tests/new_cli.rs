@@ -291,3 +291,31 @@ fn homebrew_project_installs_as_cia() {
         .success()
         .stdout(predicate::str::contains("000400000FF3FF00"));
 }
+
+#[test]
+fn new_never_replaces_its_own_input() {
+    let setup = setup();
+    new(&setup, &[]).assert().success();
+    let inside = setup.project.join("app.elf");
+    fs::copy(&setup.elf, &inside).unwrap();
+    citrustool(setup.dir.path())
+        .arg("new")
+        .arg(&inside)
+        .arg("-o")
+        .arg(&setup.project)
+        .arg("--force")
+        .assert()
+        .failure();
+    assert!(inside.exists());
+    let romfs = setup.project.join("0000/romfs");
+    citrustool(setup.dir.path())
+        .arg("new")
+        .arg(&setup.elf)
+        .arg("-o")
+        .arg(&setup.project)
+        .args(["--force", "--romfs"])
+        .arg(&romfs)
+        .assert()
+        .failure();
+    assert!(setup.project.join("app.elf").exists());
+}

@@ -25,11 +25,13 @@ pub enum NewError {
 
 /// Builds the CXI of `input` and extracts it into the project folder `target`, as `extract` would
 /// extract that CXI from a file named `source_name`. An existing `target` is replaced only with
-/// `force`; nothing is written when building fails.
+/// `force`, and never when it holds one of `inputs` (the files and folders `input` was read from);
+/// nothing is written when building fails.
 pub fn new_project(
     input: &CxiInput,
     source_name: &str,
     target: &Path,
+    inputs: &[&Path],
     force: bool,
     cancel: &Cancel,
 ) -> Result<ExtractSummary, NewError> {
@@ -39,7 +41,7 @@ pub fn new_project(
         &reader,
         source_name,
         target,
-        &[],
+        inputs,
         force,
         cancel,
     )?)

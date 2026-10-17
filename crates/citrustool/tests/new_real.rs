@@ -90,14 +90,24 @@ fn new_takes_back_the_exported_code_of_the_test_cias() {
         assert!(
             citrustool(
                 temp.path(),
-                &["export-elf".as_ref(), path.as_os_str(), "-o".as_ref(), elf.as_os_str()]
+                &[
+                    "export-elf".as_ref(),
+                    path.as_os_str(),
+                    "-o".as_ref(),
+                    elf.as_os_str()
+                ]
             ),
             "{title}: export-elf"
         );
         assert!(
             citrustool(
                 temp.path(),
-                &["new".as_ref(), elf.as_os_str(), "-o".as_ref(), project.as_os_str()]
+                &[
+                    "new".as_ref(),
+                    elf.as_os_str(),
+                    "-o".as_ref(),
+                    project.as_os_str()
+                ]
             ),
             "{title}: new"
         );
@@ -111,7 +121,12 @@ fn new_takes_back_the_exported_code_of_the_test_cias() {
                 new_exheader.data,
                 new_exheader.bss_size
             ),
-            (original.text, original.rodata, original.data, original.bss_size),
+            (
+                original.text,
+                original.rodata,
+                original.data,
+                original.bss_size
+            ),
             "{title}: code set"
         );
         assert_eq!(new_code.len(), code.len(), "{title}: code.bin length");
@@ -119,7 +134,12 @@ fn new_takes_back_the_exported_code_of_the_test_cias() {
         assert!(
             citrustool(
                 temp.path(),
-                &["build".as_ref(), project.as_os_str(), "-o".as_ref(), cxi.as_os_str()]
+                &[
+                    "build".as_ref(),
+                    project.as_os_str(),
+                    "-o".as_ref(),
+                    cxi.as_os_str()
+                ]
             ),
             "{title}: build"
         );
