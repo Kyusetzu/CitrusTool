@@ -84,7 +84,8 @@ fn new_then_build_gives_a_cxi_that_verifies() {
         .arg(&cxi)
         .assert()
         .success()
-        .stdout(predicate::str::contains("identical"));
+        .stdout(predicate::str::contains("identical"))
+        .stderr(predicate::str::contains("the project is not encrypted"));
     citrustool(setup.dir.path())
         .arg("verify")
         .arg(&cxi)
@@ -318,4 +319,23 @@ fn new_never_replaces_its_own_input() {
         .assert()
         .failure();
     assert!(setup.project.join("app.elf").exists());
+}
+
+#[test]
+fn title_id_takes_0x_in_either_case_once() {
+    let setup = setup();
+    new(&setup, &["--title-id", "0X0004000000ABC100"])
+        .assert()
+        .success();
+    let other = setup.dir.path().join("q");
+    citrustool(setup.dir.path())
+        .arg("new")
+        .arg(&setup.elf)
+        .arg("-o")
+        .arg(&other)
+        .args(["--title-id", "0x0x0004000000ABC100"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--title-id"));
+    assert!(!other.exists());
 }

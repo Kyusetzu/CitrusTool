@@ -83,7 +83,11 @@ fn checked_input(elf: &Path, options: &NewOptions) -> Result<CxiInput> {
     let program_id = match &options.title_id {
         None => DEFAULT_PROGRAM_ID,
         Some(text) => {
-            let id = u64::from_str_radix(text.trim_start_matches("0x"), 16)
+            let digits = text
+                .strip_prefix("0x")
+                .or_else(|| text.strip_prefix("0X"))
+                .unwrap_or(text);
+            let id = u64::from_str_radix(digits, 16)
                 .map_err(|_| anyhow!("--title-id {text} is not a hexadecimal title ID"))?;
             if id >> 32 != 0x0004_0000 {
                 bail!("--title-id {text}: a homebrew application's title ID starts with 00040000");

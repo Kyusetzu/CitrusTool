@@ -149,7 +149,8 @@ enum Command {
         /// Banner (a BNR file)
         #[arg(long, value_name = "FILE")]
         banner: Option<PathBuf>,
-        /// Logo: homebrew, none, or a logo file [default: homebrew]
+        /// Logo: homebrew, none, or a logo file (a file named "homebrew" or "none" needs a path
+        /// such as ./none) [default: homebrew]
         #[arg(long, value_name = "LOGO")]
         logo: Option<String>,
         /// A folder whose files become the RomFS

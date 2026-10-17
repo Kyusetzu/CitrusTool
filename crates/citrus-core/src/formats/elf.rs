@@ -243,6 +243,11 @@ pub enum ElfError {
     NotExecutable,
     #[error("the ELF is larger than {MAX_ELF_SIZE:#x} bytes")]
     TooLarge,
+    #[error(
+        "the code set is larger than the 3DS code limit of {:#x} bytes",
+        super::blz::MAX_CODE
+    )]
+    CodeTooLarge,
     #[error("the ELF is truncated: {what} lies past its end")]
     Truncated { what: &'static str },
     #[error("the ELF has no text segment (a PT_LOAD with flags R+X and file data)")]
@@ -413,6 +418,10 @@ pub fn parse_arm_elf(bytes: &[u8]) -> Result<ElfCode, ElfError> {
                 index: load.index,
                 what: "text and rodata cannot have zero-filled memory beyond their file data",
             });
+        }
+        // checked before allocating: segments may share file data, so the code can outgrow the ELF
+        if code.len() as u64 + u64::from(segment.pages) * PAGE > super::blz::MAX_CODE as u64 {
+            return Err(ElfError::CodeTooLarge);
         }
         let start = load.offset as usize;
         code.extend_from_slice(&bytes[start..start + load.filesz as usize]);
@@ -858,5 +867,27 @@ mod tests {
                 other => panic!("{i}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn code_over_the_code_limit_is_refused() {
+        // three segments over the same 30 MiB of the file: 90 MiB of code from a 30 MiB ELF
+        let size = 30 * 1024 * 1024;
+        let headers = [
+            (LOAD, 5, 0x100000, size, size),
+            (LOAD, 4, 0x100000 + size, size, size),
+            (LOAD, 6, 0x100000 + 2 * size, size, size),
+        ];
+        let mut elf = raw_elf(0x100000, &headers[..1]);
+        elf[0x2C..0x2E].copy_from_slice(&3u16.to_le_bytes());
+        for (i, &(kind, flags, vaddr, filesz, memsz)) in headers.iter().enumerate().skip(1) {
+            let at = 52 + 32 * i;
+            let row: Vec<u8> = [kind, 0x1000, vaddr, vaddr, filesz, memsz, flags, 0x1000]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            elf[at..at + 32].copy_from_slice(&row);
+        }
+        assert!(matches!(parse_arm_elf(&elf), Err(ElfError::CodeTooLarge)));
     }
 }

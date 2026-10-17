@@ -18,6 +18,7 @@ use crate::io::{FileSource, ReadAt, copy_range};
 use crate::output::Cancel;
 
 use crate::formats::FormatError;
+use crate::formats::ncch::NcchCrypto;
 use crate::formats::romfs::check_entry_name;
 
 pub const MANIFEST: &str = "citrus.toml";
@@ -408,8 +409,18 @@ impl std::fmt::Display for SymlinkFound {
 
 impl std::error::Error for SymlinkFound {}
 
-/// Relative paths ('/'-separated) of all files and directories below `dir`, sorted. A symlink
-/// anywhere below `dir` gives `BuildError::Symlink`.
+/// A file or folder name that is not valid UTF-8 (shown lossily), found by [`listing`].
+#[derive(Debug)]
+struct NotUtf8(String);
+
+impl std::fmt::Display for NotUtf8 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: the name is not valid UTF-8", self.0)
+    }
+}
+
+impl std::error::Error for NotUtf8 {}
+
 /// Files that operating systems and editors leave in folders: Finder (`.DS_Store`, `._*`),
 /// Explorer (`Thumbs.db`, `desktop.ini`), editor backups (`*~`) and swap files (`.*.swp`,
 /// `.*.swo`). A project ignores them unless its manifest lists them.
@@ -442,6 +453,9 @@ fn drop_os_files(
     }
 }
 
+/// Relative paths ('/'-separated) of all files and directories below `dir`, sorted. A symlink
+/// anywhere below `dir` gives `BuildError::Symlink`, a name that is not valid UTF-8
+/// `BuildError::Invalid`.
 pub(crate) fn listing(dir: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>), BuildError> {
     fn walk(
         root: &Path,
@@ -451,6 +465,12 @@ pub(crate) fn listing(dir: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>)
     ) -> io::Result<()> {
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
+            let relative = path.strip_prefix(root).expect("below root");
+            if relative.to_str().is_none() {
+                return Err(io::Error::other(NotUtf8(
+                    relative.to_string_lossy().into_owned(),
+                )));
+            }
             let rel = path
                 .strip_prefix(root)
                 .expect("below root")
@@ -475,6 +495,12 @@ pub(crate) fn listing(dir: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>)
     if dir.exists() {
         walk(dir, dir, &mut files, &mut dirs).map_err(|source| {
             let prefix = dir.strip_prefix(project_root_hint(dir)).unwrap_or(dir);
+            if let Some(NotUtf8(rel)) = source.get_ref().and_then(|e| e.downcast_ref::<NotUtf8>()) {
+                return BuildError::Invalid(format!(
+                    "{}/{rel}: the name is not valid UTF-8",
+                    prefix.display()
+                ));
+            }
             match source
                 .get_ref()
                 .and_then(|e| e.downcast_ref::<SymlinkFound>())
@@ -750,18 +776,21 @@ impl LoadedProject {
         })
     }
 
-    /// No file differs from the manifest and `patches/` is empty.
     /// Whether rebuilding the project as it was stored needs keys: a content stored with the CIA's
-    /// encryption, or an NCCH with secure crypto or the system fixed key that no tool decrypted.
-    /// The application fixed key (zero) and NoCrypto need none.
+    /// encryption, or an NCCH that no tool decrypted and whose crypto is neither NoCrypto nor the
+    /// application fixed key (zero). A crypto text CitrusTool does not know counts as keyed.
     pub fn needs_keys(&self) -> bool {
+        let keyless = [
+            NcchCrypto::None.to_string(),
+            NcchCrypto::FixedKey { system: false }.to_string(),
+        ];
         self.manifest.content.iter().any(|content| {
             let ncch = &content.ncch;
-            let keyed = ncch.crypto.starts_with("secure") || ncch.crypto == "fixed key (system)";
-            content.stored_encrypted || (keyed && !ncch.stripped)
+            content.stored_encrypted || (!keyless.contains(&ncch.crypto) && !ncch.stripped)
         })
     }
 
+    /// No file differs from the manifest and `patches/` is empty.
     pub fn is_unchanged(&self) -> bool {
         self.first_change().is_none()
     }

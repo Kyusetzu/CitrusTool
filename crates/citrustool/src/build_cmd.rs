@@ -92,7 +92,11 @@ pub fn run_build(
             Some(CryptoMode::KeepCrypto) => true,
             None => loaded.needs_keys(),
         },
-        "an unencrypted build needs none",
+        if mode.is_none() {
+            "the project is not encrypted, so the build needs none"
+        } else {
+            "an unencrypted build needs none"
+        },
     )?;
     let manifest = project.join(MANIFEST);
     let mut inputs: Vec<&Path> = vec![&manifest];

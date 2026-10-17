@@ -369,4 +369,18 @@ mod tests {
         );
         assert_eq!(exefs_names(&reader), [".code"]);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_names_are_named() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"bad\xFFname.bin");
+        std::fs::write(dir.path().join(name), b"x").unwrap();
+        let Err(err) = build_cxi(&input(Some(dir.path().into())), &Cancel::default()) else {
+            panic!("a non-UTF-8 name is refused");
+        };
+        let text = err.to_string();
+        assert!(text.contains("UTF-8") && text.contains("bad"), "{text}");
+    }
 }
