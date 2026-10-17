@@ -296,6 +296,7 @@ pub fn extract_cia<S: ReadAt>(
         },
         container: Container::Cia,
         cia: Some(cia_part),
+        cci: None,
         content: contents,
     };
     out.bytes(MANIFEST, manifest.to_toml().as_bytes())?;
@@ -368,6 +369,7 @@ pub fn extract_ncch_file<S: ReadAt>(
             sha256: hex(&source_sha),
         },
         cia: None,
+        cci: None,
         content: vec![part],
     };
     out.bytes(MANIFEST, manifest.to_toml().as_bytes())?;

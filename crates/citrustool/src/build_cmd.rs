@@ -103,6 +103,11 @@ pub fn run_build(
         (Container::Ncch, Some(mode)) => {
             build_modified_ncch_file(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
         }
+        (Container::Cci, _) => {
+            return Err(anyhow::anyhow!(
+                "building CCI projects is not supported yet"
+            ));
+        }
     };
     let mut out = io::stdout();
     match mode {

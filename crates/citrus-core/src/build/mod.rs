@@ -692,9 +692,10 @@ fn ncch_project_part<'a>(
     cancel: &Cancel,
 ) -> Result<&'a ContentPart, BuildError> {
     if project.manifest.container != Container::Ncch {
-        return Err(BuildError::Invalid(
-            "this is a CIA project; build it as a CIA".to_string(),
-        ));
+        return Err(BuildError::Invalid(format!(
+            "this is a {} project, not an NCCH project",
+            project.manifest.container.name().to_uppercase()
+        )));
     }
     if is_inside(&project.root, target) {
         return Err(BuildError::TargetInsideProject {

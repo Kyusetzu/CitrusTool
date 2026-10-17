@@ -80,7 +80,19 @@ pub struct Manifest {
     /// The CIA-level parts; present exactly for [`Container::Cia`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cia: Option<CiaPart>,
+    /// The CCI-level parts; present exactly for [`Container::Cci`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cci: Option<CciPart>,
     pub content: Vec<ContentPart>,
+}
+
+/// The parts of a game card image that are not partitions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CciPart {
+    /// `.citrus/cci/header.bin`: the whole 0x4000-byte header (it holds key material).
+    pub header: Blob,
+    /// The byte every gap and the tail consist of (0xFF for retail images).
+    pub fill: u8,
 }
 
 /// The kind of file a project was extracted from and builds back into.
@@ -91,6 +103,19 @@ pub enum Container {
     Cia,
     /// A standalone NCCH (CXI or CFA): one content, folder `0000`.
     Ncch,
+    /// A game card image: its partitions are the contents, indices 0 to 7.
+    Cci,
+}
+
+impl Container {
+    /// The name `citrus.toml` uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Container::Cia => "cia",
+            Container::Ncch => "ncch",
+            Container::Cci => "cci",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,8 +220,18 @@ impl Manifest {
     /// The CIA-level parts, or an error for a project that is not a CIA.
     pub fn cia_part(&self) -> Result<&CiaPart, BuildError> {
         self.cia.as_ref().ok_or_else(|| {
-            BuildError::Invalid("this is an NCCH project, not a CIA project".to_string())
+            BuildError::Invalid(format!(
+                "this is an {} project, not a CIA project",
+                self.container.name().to_uppercase()
+            ))
         })
+    }
+
+    /// The CCI-level parts, or an error for a project that is not a CCI.
+    pub fn cci_part(&self) -> Result<&CciPart, BuildError> {
+        self.cci
+            .as_ref()
+            .ok_or_else(|| BuildError::Invalid("this is not a CCI project".to_string()))
     }
 
     pub fn to_toml(&self) -> String {
@@ -481,9 +516,15 @@ impl LoadedProject {
             }
             .into());
         }
-        match (manifest.container, &manifest.cia) {
-            (Container::Cia, Some(_)) => {}
-            (Container::Ncch, None) if manifest.schema >= 2 => {
+        let mismatch = || {
+            BuildError::Invalid(format!(
+                "citrus.toml: container = \"{}\" does not match the manifest's [cia]/[cci] parts",
+                manifest.container.name()
+            ))
+        };
+        match (manifest.container, &manifest.cia, &manifest.cci) {
+            (Container::Cia, Some(_), None) => {}
+            (Container::Ncch, None, None) if manifest.schema >= 2 => {
                 let single = matches!(manifest.content.as_slice(), [part] if part.index == 0 && part.folder == "0000");
                 if !single {
                     return Err(BuildError::Invalid(
@@ -492,17 +533,23 @@ impl LoadedProject {
                     ));
                 }
             }
-            (container, _) => {
-                return Err(BuildError::Invalid(format!(
-                    "citrus.toml: container = \"{}\" does not match the manifest's [cia] part",
-                    match container {
-                        Container::Cia => "cia",
-                        Container::Ncch => "ncch",
+            (Container::Cci, None, Some(_)) if manifest.schema >= 2 => {
+                let mut indices = BTreeSet::new();
+                for part in &manifest.content {
+                    if part.index > 7 || !indices.insert(part.index) {
+                        return Err(BuildError::Invalid(format!(
+                            "citrus.toml: a CCI has partitions 0 to 7, each once, not {}",
+                            part.index
+                        )));
                     }
-                )));
+                }
             }
+            _ => return Err(mismatch()),
         }
         let mut seen = Seen::new();
+        if let Some(cci) = &manifest.cci {
+            check_blob(&mut seen, root, &cci.header, cancel)?;
+        }
         if let Some(cia) = &manifest.cia {
             for blob in [
                 Some(&cia.header),
@@ -1066,6 +1113,7 @@ mod tests {
                 tmd: blob(".citrus/cia/tmd.bin"),
                 meta: None,
             }),
+            cci: None,
             content: vec![
                 ContentPart {
                     index: 0,
@@ -1124,6 +1172,59 @@ mod tests {
         assert!(text.contains("container = \"ncch\""), "{text}");
         assert!(!text.contains("[cia]"), "{text}");
         assert_eq!(Manifest::from_toml(&text).unwrap(), manifest);
+    }
+
+    fn cci_manifest() -> Manifest {
+        let mut manifest = sample_manifest();
+        manifest.container = Container::Cci;
+        manifest.cia = None;
+        manifest.cci = Some(CciPart {
+            header: Blob {
+                file: ".citrus/cci/header.bin".into(),
+                sha256: "ab".repeat(32),
+            },
+            fill: 0xFF,
+        });
+        manifest
+    }
+
+    #[test]
+    fn cci_manifest_roundtrips_through_toml() {
+        let manifest = cci_manifest();
+        let text = manifest.to_toml();
+        assert!(text.contains("container = \"cci\""), "{text}");
+        assert!(text.contains("[cci]") && !text.contains("[cia]"), "{text}");
+        assert_eq!(Manifest::from_toml(&text).unwrap(), manifest);
+    }
+
+    /// Writes `manifest` over the extracted sample project's `citrus.toml`.
+    fn with_manifest(root: &std::path::Path, manifest: &Manifest) {
+        std::fs::write(root.join(MANIFEST), manifest.to_toml()).unwrap();
+    }
+
+    #[test]
+    fn cci_container_needs_its_part() {
+        let (_dir, root) = extracted();
+        let mut manifest =
+            Manifest::from_toml(&std::fs::read_to_string(root.join(MANIFEST)).unwrap()).unwrap();
+        manifest.container = Container::Cci;
+        manifest.cia = None;
+        with_manifest(&root, &manifest);
+        assert!(manifest_error(&root).contains("container"));
+    }
+
+    #[test]
+    fn cci_partition_index_above_7_is_refused() {
+        let (_dir, root) = extracted();
+        let mut manifest =
+            Manifest::from_toml(&std::fs::read_to_string(root.join(MANIFEST)).unwrap()).unwrap();
+        let header = manifest.cia.take().unwrap().header;
+        manifest.container = Container::Cci;
+        manifest.cci = Some(CciPart { header, fill: 0xFF });
+        manifest.content[1].index = 8;
+        manifest.content[1].folder = "0008".into();
+        with_manifest(&root, &manifest);
+        assert!(manifest_error(&root).contains("partition"));
     }
 
     #[test]
