@@ -2016,6 +2016,28 @@ mod tests {
     }
 
     #[test]
+    fn card_ids_come_from_partition_0s_partition_id() {
+        let keys = dummy_keys();
+        let mut spec = CiaSpec::sample_with_romfs(&keys, true);
+        // program ID differs from the partition ID; makerom keys the card on the partition ID
+        let game = NcchSpec {
+            program_id: 0x0004_0000_00AB_CFFF,
+            ..NcchSpec::sample_cxi_with_romfs(true)
+        };
+        spec.contents[0].data = build_ncch_spec(&game, &keys);
+        let (dir, _cia, root) = extracted(spec);
+        let target = dir.path().join("x.cci");
+        cci_from(&root, &target, Some(CryptoMode::NoCrypto), &KeySet::new()).unwrap();
+        let image = std::fs::read(&target).unwrap();
+        let header = NcsdHeader::parse(&image[..0x4000]).unwrap();
+        assert_eq!(header.media_id, 0x0004_0000_00AB_C000);
+        assert_eq!(
+            &image[0x1000..0x1008],
+            &0x0004_0000_00AB_C000u64.to_le_bytes()
+        );
+    }
+
+    #[test]
     fn cci_from_cia_is_deterministic() {
         let (dir, _cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), true));
         let (a, b) = (dir.path().join("a.cci"), dir.path().join("b.cci"));

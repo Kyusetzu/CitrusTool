@@ -225,9 +225,9 @@ pub fn build_cia_from_cci_project(
 }
 
 /// The NCCH partition ID makerom gives partition `index` (1–7) of a card whose partition 0 has
-/// `program_id` (`GetNewNcchIdForCci`).
-fn card_partition_id(program_id: u64, index: u16) -> u64 {
-    (program_id & 0xFFFF_FFFF_FFFF) | (u64::from(index) + 4) << 48
+/// the partition ID `card_id` (`GetNewNcchIdForCci`).
+fn card_partition_id(card_id: u64, index: u16) -> u64 {
+    (card_id & 0xFFFF_FFFF_FFFF) | (u64::from(index) + 4) << 48
 }
 
 /// Builds the CIA `project` of a game as a CCI at `target` (makerom's `-ciatocci`): each content
@@ -302,7 +302,9 @@ pub fn build_cci_from_cia_project(
             "content 0000 is missing; it becomes partition 0".to_string(),
         ));
     };
-    let program_id = header_of(first)?.program_id;
+    // makerom keys the card on partition 0's partition ID: media ID, initial data key Y and the
+    // IDs of the other partitions (program ID = that ID)
+    let card_id = header_of(first)?.partition_id;
     let mut positions: Vec<usize> = (0..contents.len()).collect();
     positions.sort_by_key(|&i| contents[i].index);
     for &position in &positions {
@@ -311,8 +313,8 @@ pub fn build_cci_from_cia_project(
             continue;
         }
         let header = header_of(position)?;
-        let expected = card_partition_id(program_id, content.index);
-        if header.partition_id != expected || header.program_id != program_id {
+        let expected = card_partition_id(card_id, content.index);
+        if header.partition_id != expected || header.program_id != card_id {
             return Err(BuildError::Invalid(format!(
                 "content {:04x}: its NCCH IDs do not follow the card layout (partition ID {:016X}, \
                  expected {expected:016X}); rewriting them is not supported",
@@ -371,13 +373,13 @@ pub fn build_cci_from_cia_project(
     let used = offset;
     let layout = card_layout(used, u64::from(tmd.save_data_size))?;
     let header = build_cci_header(&CciHeaderSpec {
-        media_id: program_id,
+        media_id: card_id,
         partitions: &table,
         layout,
         used,
         title_version: tmd.title_version,
         partition0_header: &partition0,
-        program_id,
+        card_id,
     })?;
     let mut image = Composite::new(used);
     image.place(0, Segment::Bytes(header))?;
