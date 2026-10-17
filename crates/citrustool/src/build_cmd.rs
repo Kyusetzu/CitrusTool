@@ -87,7 +87,11 @@ pub fn run_build(
         file: key_file,
     } = optional_keys(
         keys,
-        mode != Some(CryptoMode::NoCrypto),
+        match mode {
+            Some(CryptoMode::NoCrypto) => false,
+            Some(CryptoMode::KeepCrypto) => true,
+            None => loaded.needs_keys(),
+        },
         "an unencrypted build needs none",
     )?;
     let manifest = project.join(MANIFEST);

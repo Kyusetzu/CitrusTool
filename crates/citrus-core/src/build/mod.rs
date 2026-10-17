@@ -2646,4 +2646,32 @@ mod tests {
         assert!(err.to_string().contains("does not belong"), "{err}");
         assert!(!target.exists());
     }
+
+    #[test]
+    fn only_encrypted_projects_need_keys() {
+        let (_dir, _cia, root) = extracted(CiaSpec::sample_with_romfs(&dummy_keys(), false));
+        assert!(
+            LoadedProject::load(&root, &Cancel::default())
+                .unwrap()
+                .needs_keys()
+        );
+        for other_flags in [0x04, 0x01] {
+            let spec = NcchSpec {
+                other_flags,
+                ..NcchSpec::sample_cxi_with_romfs(false)
+            };
+            let (_dir, root) = extracted_ncch(&build_ncch_spec(&spec, &dummy_keys()));
+            let project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+            assert!(!project.needs_keys(), "{other_flags:#x}");
+        }
+        let (_dir, root) = extracted_ncch(&build_ncch_spec(
+            &NcchSpec::sample_cxi_with_romfs(false),
+            &dummy_keys(),
+        ));
+        assert!(
+            LoadedProject::load(&root, &Cancel::default())
+                .unwrap()
+                .needs_keys()
+        );
+    }
 }

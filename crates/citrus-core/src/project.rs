@@ -751,6 +751,17 @@ impl LoadedProject {
     }
 
     /// No file differs from the manifest and `patches/` is empty.
+    /// Whether rebuilding the project as it was stored needs keys: a content stored with the CIA's
+    /// encryption, or an NCCH with secure crypto or the system fixed key that no tool decrypted.
+    /// The application fixed key (zero) and NoCrypto need none.
+    pub fn needs_keys(&self) -> bool {
+        self.manifest.content.iter().any(|content| {
+            let ncch = &content.ncch;
+            let keyed = ncch.crypto.starts_with("secure") || ncch.crypto == "fixed key (system)";
+            content.stored_encrypted || (keyed && !ncch.stripped)
+        })
+    }
+
     pub fn is_unchanged(&self) -> bool {
         self.first_change().is_none()
     }

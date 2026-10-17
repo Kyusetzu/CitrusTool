@@ -5,6 +5,7 @@ mod extract_cmd;
 mod info_cmd;
 mod keys_cmd;
 mod layeredfs_cmd;
+mod new_cmd;
 mod open_cmd;
 mod plain_cmd;
 mod signals;
@@ -119,6 +120,42 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         keys: Option<PathBuf>,
         /// Replace FILE if it already exists
+        #[arg(long)]
+        force: bool,
+    },
+    /// Make a new CXI project from an ARM ELF (homebrew), without RSF
+    New {
+        /// The ELF, as devkitARM links it (text at 0x00100000)
+        #[arg(value_name = "ELF")]
+        elf: PathBuf,
+        /// The project folder to create
+        #[arg(short, long, value_name = "DIR")]
+        output: PathBuf,
+        /// Title ID, hexadecimal, starting with 00040000 [default: 000400000FF3FF00]
+        #[arg(long, value_name = "HEX")]
+        title_id: Option<String>,
+        /// ExHeader name, 1 to 8 ASCII letters, digits, '_' or '-' [default: from the ELF's name]
+        #[arg(long, value_name = "TEXT")]
+        name: Option<String>,
+        /// Product code, up to 16 characters [default: CTR-P-CTAP]
+        #[arg(long, value_name = "TEXT")]
+        product_code: Option<String>,
+        /// Stack size, a multiple of 0x1000 [default: 0x40000]
+        #[arg(long, value_name = "N")]
+        stack_size: Option<String>,
+        /// SMDH icon (0x36C0 bytes)
+        #[arg(long, value_name = "FILE")]
+        icon: Option<PathBuf>,
+        /// Banner (a BNR file)
+        #[arg(long, value_name = "FILE")]
+        banner: Option<PathBuf>,
+        /// Logo: homebrew, none, or a logo file [default: homebrew]
+        #[arg(long, value_name = "LOGO")]
+        logo: Option<String>,
+        /// A folder whose files become the RomFS
+        #[arg(long, value_name = "DIR")]
+        romfs: Option<PathBuf>,
+        /// Replace the project folder if it already exists
         #[arg(long)]
         force: bool,
     },
@@ -239,6 +276,33 @@ fn main() -> ExitCode {
             keys,
             force,
         } => extract_cmd::run_extract(&file, &output, keys.as_deref(), force),
+        Command::New {
+            elf,
+            output,
+            title_id,
+            name,
+            product_code,
+            stack_size,
+            icon,
+            banner,
+            logo,
+            romfs,
+            force,
+        } => new_cmd::run_new(
+            &elf,
+            &output,
+            new_cmd::NewOptions {
+                title_id,
+                name,
+                product_code,
+                stack_size,
+                icon,
+                banner,
+                logo,
+                romfs,
+                force,
+            },
+        ),
         Command::Keys(KeysCommand::Status { keys }) => keys_cmd::run_status(keys.as_deref()),
         Command::Keys(KeysCommand::Import { file, force }) => keys_cmd::run_import(&file, force),
         Command::Keys(KeysCommand::Export {
