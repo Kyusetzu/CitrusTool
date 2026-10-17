@@ -22,7 +22,7 @@ use crate::io::{CHUNK_LEN, ReadAt, copy_range, read_bounded};
 use crate::keys::{KeyName, KeySet};
 use crate::output::{Cancel, DirWriter, OutputError};
 use crate::project::{
-    Blob, CiaPart, ContentPart, ExeFsFilePart, ExeFsPart, MANIFEST, Manifest, NcchPart,
+    Blob, CiaPart, Container, ContentPart, ExeFsFilePart, ExeFsPart, MANIFEST, Manifest, NcchPart,
     RomFsFilePart, RomFsIndex, RomFsPart, SCHEMA, Source, content_folder, exefs_file_name, gaps,
 };
 use crate::reader::cia::{CERT_CHAIN_CAP, META_CAP, TICKET_CAP, TMD_CAP};
@@ -290,7 +290,8 @@ pub fn extract_cia<S: ReadAt>(
             size: source.len(),
             sha256: hex(&source_sha),
         },
-        cia: cia_part,
+        container: Container::Cia,
+        cia: Some(cia_part),
         content: contents,
     };
     out.bytes(MANIFEST, manifest.to_toml().as_bytes())?;
@@ -802,7 +803,7 @@ mod tests {
             Manifest::from_toml(&std::fs::read_to_string(target.join("citrus.toml")).unwrap())
                 .unwrap();
         assert_eq!(manifest.source.sha256, hex(&Sha256::digest(&cia).into()));
-        let cia_part = &manifest.cia;
+        let cia_part = manifest.cia.as_ref().unwrap();
         for blob in [
             Some(&cia_part.header),
             cia_part.certs.as_ref(),

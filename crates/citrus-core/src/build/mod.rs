@@ -463,7 +463,7 @@ pub fn build_cia(
             target: target.to_path_buf(),
         });
     }
-    let cia = &project.manifest.cia;
+    let cia = project.manifest.cia_part()?;
     let header_bytes = read_all(root, &cia.header.file, 0x2020)?;
     let header = CiaHeader::parse(&header_bytes)?;
     let layout = CiaLayout::compute(&header)?;
@@ -694,7 +694,7 @@ fn build_modified_cia_with_hook(
     if cancel.is_cancelled() {
         return Err(BuildError::Cancelled);
     }
-    let cia = &project.manifest.cia;
+    let cia = project.manifest.cia_part()?;
     let mut header_bytes = read_all(root, &cia.header.file, 0x2020)?;
     let header = CiaHeader::parse(&header_bytes)?;
     let layout = CiaLayout::compute(&header)?;

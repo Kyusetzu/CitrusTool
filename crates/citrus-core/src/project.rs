@@ -21,7 +21,9 @@ use crate::formats::FormatError;
 use crate::formats::romfs::check_entry_name;
 
 pub const MANIFEST: &str = "citrus.toml";
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
+/// The manifest schemas `load` reads: 1 (CIA projects before M5a) and 2 (with `container`).
+pub const SCHEMAS_READ: [u32; 2] = [1, 2];
 
 /// The folder of the content with TMD index `index`: 4 lowercase hex digits.
 pub fn content_folder(index: u16) -> String {
@@ -71,9 +73,24 @@ pub struct Blob {
 pub struct Manifest {
     pub schema: u32,
     pub generator: String,
+    /// What the source file was; schema 1 manifests have no such field and are CIAs.
+    #[serde(default)]
+    pub container: Container,
     pub source: Source,
-    pub cia: CiaPart,
+    /// The CIA-level parts; present exactly for [`Container::Cia`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cia: Option<CiaPart>,
     pub content: Vec<ContentPart>,
+}
+
+/// The kind of file a project was extracted from and builds back into.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Container {
+    #[default]
+    Cia,
+    /// A standalone NCCH (CXI or CFA): one content, folder `0000`.
+    Ncch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +192,13 @@ pub struct RomFsFilePart {
 }
 
 impl Manifest {
+    /// The CIA-level parts, or an error for a project that is not a CIA.
+    pub fn cia_part(&self) -> Result<&CiaPart, BuildError> {
+        self.cia.as_ref().ok_or_else(|| {
+            BuildError::Invalid("this is an NCCH project, not a CIA project".to_string())
+        })
+    }
+
     pub fn to_toml(&self) -> String {
         toml::to_string(self).expect("the manifest has only TOML-compatible fields")
     }
@@ -451,25 +475,47 @@ impl LoadedProject {
             .map_err(|err| BuildError::Manifest(err.to_string()))?;
         let manifest =
             Manifest::from_toml(&text).map_err(|err| BuildError::Manifest(err.to_string()))?;
-        if manifest.schema != SCHEMA {
+        if !SCHEMAS_READ.contains(&manifest.schema) {
             return Err(FormatError::Unsupported {
                 what: "manifest schema",
             }
             .into());
         }
+        match (manifest.container, &manifest.cia) {
+            (Container::Cia, Some(_)) => {}
+            (Container::Ncch, None) if manifest.schema >= 2 => {
+                let single = matches!(manifest.content.as_slice(), [part] if part.index == 0 && part.folder == "0000");
+                if !single {
+                    return Err(BuildError::Invalid(
+                        "citrus.toml: an NCCH project (container = \"ncch\") has exactly one content, index 0 in folder 0000"
+                            .to_string(),
+                    ));
+                }
+            }
+            (container, _) => {
+                return Err(BuildError::Invalid(format!(
+                    "citrus.toml: container = \"{}\" does not match the manifest's [cia] part",
+                    match container {
+                        Container::Cia => "cia",
+                        Container::Ncch => "ncch",
+                    }
+                )));
+            }
+        }
         let mut seen = Seen::new();
-        let cia = &manifest.cia;
-        for blob in [
-            Some(&cia.header),
-            cia.certs.as_ref(),
-            Some(&cia.ticket),
-            Some(&cia.tmd),
-            cia.meta.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            check_blob(&mut seen, root, blob, cancel)?;
+        if let Some(cia) = &manifest.cia {
+            for blob in [
+                Some(&cia.header),
+                cia.certs.as_ref(),
+                Some(&cia.ticket),
+                Some(&cia.tmd),
+                cia.meta.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                check_blob(&mut seen, root, blob, cancel)?;
+            }
         }
         let mut romfs = Vec::new();
         let mut all_changes = Vec::new();
@@ -1012,13 +1058,14 @@ mod tests {
                 size: 0x4000,
                 sha256: "cd".repeat(32),
             },
-            cia: CiaPart {
+            container: Container::Cia,
+            cia: Some(CiaPart {
                 header: blob(".citrus/cia/header.bin"),
                 certs: Some(blob(".citrus/cia/certs.bin")),
                 ticket: blob(".citrus/cia/ticket.bin"),
                 tmd: blob(".citrus/cia/tmd.bin"),
                 meta: None,
-            },
+            }),
             content: vec![
                 ContentPart {
                     index: 0,
@@ -1042,6 +1089,54 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn schema_1_manifest_loads_as_cia() {
+        let (_dir, root) = extracted();
+        let path = root.join(MANIFEST);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let old: String = text
+            .lines()
+            .filter(|line| !line.starts_with("container"))
+            .map(|line| {
+                if line.starts_with("schema") {
+                    "schema = 1\n".to_string()
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect();
+        assert_ne!(old, text);
+        std::fs::write(&path, old).unwrap();
+        let project = load(&root);
+        assert_eq!(project.manifest.container, Container::Cia);
+        assert!(project.is_unchanged());
+    }
+
+    #[test]
+    fn ncch_manifest_roundtrips_through_toml() {
+        let mut manifest = sample_manifest();
+        manifest.content.truncate(1);
+        manifest.container = Container::Ncch;
+        manifest.cia = None;
+        let text = manifest.to_toml();
+        assert!(text.contains("container = \"ncch\""), "{text}");
+        assert!(!text.contains("[cia]"), "{text}");
+        assert_eq!(Manifest::from_toml(&text).unwrap(), manifest);
+    }
+
+    #[test]
+    fn container_and_cia_part_must_agree() {
+        let (_dir, root) = extracted();
+        let path = root.join(MANIFEST);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replace("container = \"cia\"", "container = \"ncch\""),
+        )
+        .unwrap();
+        assert!(manifest_error(&root).contains("container"));
     }
 
     #[test]
