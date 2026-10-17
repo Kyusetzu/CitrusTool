@@ -19,9 +19,20 @@ pub enum KeyKind {
 /// X, Y, Normal; then the common keys; then the generator constant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum KeyName {
-    Slot { slot: u8, kind: KeyKind },
-    CommonY { index: u8 },
+    Slot {
+        slot: u8,
+        kind: KeyKind,
+    },
+    CommonY {
+        index: u8,
+    },
     GeneratorConstant,
+    /// The NCCH fixed key of system titles (key file name `ncchFixedSystemKey`).
+    FixedSystem,
+    /// The seed of a seed-crypted title, from `seeddb.bin`; never in a key file.
+    Seed {
+        title_id: u64,
+    },
 }
 
 /// The keys needed to decrypt and install titles, in the order they are reported.
@@ -71,6 +82,9 @@ impl KeyName {
         if name == "generatorConstant" {
             return Some(KeyName::GeneratorConstant);
         }
+        if name == "ncchFixedSystemKey" {
+            return Some(KeyName::FixedSystem);
+        }
         if let Some(rest) = name.strip_prefix("common") {
             let mut chars = rest.chars();
             let index = chars.next()?.to_digit(10)?;
@@ -115,6 +129,8 @@ impl fmt::Display for KeyName {
             }
             KeyName::CommonY { index } => write!(f, "common{index}"),
             KeyName::GeneratorConstant => f.write_str("generatorConstant"),
+            KeyName::FixedSystem => f.write_str("ncchFixedSystemKey"),
+            KeyName::Seed { title_id } => write!(f, "seed for {title_id:016X}"),
         }
     }
 }
@@ -136,6 +152,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn seed_name_displays_its_title() {
+        let name = KeyName::Seed {
+            title_id: 0x0004_0000_0012_BE00,
+        };
+        assert_eq!(name.to_string(), "seed for 000400000012BE00");
+        assert_eq!(KeyName::parse("seed for 000400000012BE00"), None);
+        assert_eq!(KeyName::FixedSystem.to_string(), "ncchFixedSystemKey");
+        assert_eq!(
+            KeyName::parse("ncchFixedSystemKey"),
+            Some(KeyName::FixedSystem)
+        );
+    }
 
     #[test]
     fn parse_and_display_round_trip() {

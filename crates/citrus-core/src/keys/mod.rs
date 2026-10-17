@@ -6,6 +6,7 @@ mod keyset;
 mod location;
 mod name;
 mod scrambler;
+mod seeddb;
 
 #[cfg(test)]
 pub(crate) mod test_util;
@@ -26,6 +27,7 @@ pub use location::{
 };
 pub use name::{COMMON_KEY_COUNT, KeyKind, KeyName, SLOT_COUNT, TITLE_KEYS};
 pub use scrambler::{GENERATOR_CONSTANT, scramble};
+pub use seeddb::{SEEDDB_FILE_NAME, parse_seeddb};
 
 /// Errors raised while parsing, selecting or storing keys.
 ///

@@ -206,8 +206,10 @@ pub fn write_key_file(keys: &KeySet, format: KeyFileFormat) -> Zeroizing<String>
         KeyFileFormat::Azahar => "# CitrusTool key file. Keep it private.\n:AES\n",
         KeyFileFormat::Legacy => "",
     };
+    // Seeds come from seeddb.bin and are never written into a key file.
     let entries = || {
         keys.iter()
+            .filter(|(name, _)| !matches!(name, KeyName::Seed { .. }))
             .chain([(KeyName::GeneratorConstant, &GENERATOR_CONSTANT)])
     };
     // Sized up front: growing the buffer would leave copies of the keys behind
@@ -306,6 +308,44 @@ pub fn load_key_file(path: &Path) -> Result<ParsedKeyFile, KeyFileError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeds_are_never_exported() {
+        let mut keys = KeySet::new();
+        keys.insert(
+            KeyName::Slot {
+                slot: 0x2C,
+                kind: crate::keys::KeyKind::X,
+            },
+            AesKey::from_bytes([1; 16]),
+        )
+        .unwrap();
+        keys.insert(
+            KeyName::Seed {
+                title_id: 0x0004_0000_00AB_C000,
+            },
+            AesKey::from_bytes([0x5E; 16]),
+        )
+        .unwrap();
+        for format in [KeyFileFormat::Azahar, KeyFileFormat::Legacy] {
+            let text = write_key_file(&keys, format);
+            assert!(text.contains("slot0x2CKeyX"));
+            assert!(
+                !text.contains("seed") && !text.to_lowercase().contains("5e5e5e5e"),
+                "{}",
+                &*text
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_system_key_round_trips_through_the_key_file() {
+        let parsed = parse_key_file(&format!("ncchFixedSystemKey={}\n", "f5".repeat(16)));
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert!(parsed.keys.contains(KeyName::FixedSystem));
+        let text = write_key_file(&parsed.keys, KeyFileFormat::Azahar);
+        assert!(text.contains("ncchFixedSystemKey="));
+    }
     use crate::keys::test_util::{counting, hex};
     use crate::keys::{GENERATOR_CONSTANT, KeyKind, KeyName};
 

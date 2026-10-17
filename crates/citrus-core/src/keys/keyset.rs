@@ -55,6 +55,14 @@ impl KeySet {
         self.keys.is_empty()
     }
 
+    /// How many title seeds the set holds.
+    pub fn seed_count(&self) -> usize {
+        self.keys
+            .keys()
+            .filter(|name| matches!(name, KeyName::Seed { .. }))
+            .count()
+    }
+
     /// The normal key of `slot`: the explicit `Normal` key if present,
     /// otherwise the scrambled `X` and `Y` keys, otherwise `None`.
     pub fn normal_key(&self, slot: u8) -> Option<AesKey> {
