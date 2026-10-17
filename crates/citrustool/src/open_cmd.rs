@@ -25,10 +25,17 @@ fn open_source(path: &Path) -> Result<FileSource> {
 /// the file is. Called before the keys are loaded, so a wrong file gets no key notes.
 pub(crate) fn supported_kind(path: &Path) -> Result<FileKind> {
     match detect(&open_source(path)?)? {
-        Some(kind @ (FileKind::Cia | FileKind::Ncch | FileKind::Ncsd)) => Ok(kind),
-        Some(kind) => bail!("{}: {kind} files are not supported yet", path.display()),
+        Some(kind @ (FileKind::Cro | FileKind::Smdh)) => {
+            bail!("{}: {kind} files are not supported yet", path.display())
+        }
+        Some(kind) => Ok(kind),
         None => bail!("{}: not a file type CitrusTool knows", path.display()),
     }
+}
+
+/// Whether `kind` is extracted into a project (CIA, NCCH, CCI) rather than a plain folder.
+pub(crate) fn is_container(kind: FileKind) -> bool {
+    matches!(kind, FileKind::Cia | FileKind::Ncch | FileKind::Ncsd)
 }
 
 /// Opens the file at `path`, which [`supported_kind`] found to be `kind`.

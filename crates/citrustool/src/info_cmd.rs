@@ -13,13 +13,18 @@ use citrus_core::io::ReadAt;
 use citrus_core::keys::{KeyName, KeySet};
 
 use crate::keys_cmd::optional_keys;
-use crate::open_cmd::{Opened, open_input};
+use crate::open_cmd::{Opened, is_container, open_input, supported_kind};
 
 /// `citrustool info`: prints the structure of the CIA or NCCH at `file`.
 ///
 /// Without `keys`, the default key file is used; when it does not exist, encrypted contents are
 /// shown as locked. The exit code is 0 whenever the structure can be read.
 pub fn run_info(file: &Path, keys: Option<&Path>) -> Result<()> {
+    let kind = supported_kind(file)?;
+    if !is_container(kind) {
+        io::stdout().write_all(crate::plain_cmd::info(file, kind)?.as_bytes())?;
+        return Ok(());
+    }
     let (opened, keys) = open_input(file, || load_keys(keys), |keys| keys)?;
     let text = match opened {
         Opened::Cia(cia) => render_info(&inspect_cia(&cia, &keys)),
@@ -84,7 +89,7 @@ pub(crate) fn load_keys(keys: Option<&Path>) -> Result<KeySet> {
 }
 
 /// One labelled line of the report.
-fn field(label: &str, value: impl Display) -> String {
+pub(crate) fn field(label: &str, value: impl Display) -> String {
     format!("  {label:<18}{value}\n")
 }
 
@@ -93,7 +98,7 @@ fn hash_line(region: impl Display, outcome: impl Display) -> String {
     format!("    {:<22}{outcome}\n", region.to_string())
 }
 
-fn version(v: u16) -> String {
+pub(crate) fn version(v: u16) -> String {
     format!("{v} ({}.{}.{})", v >> 10, (v >> 4) & 0x3F, v & 0xF)
 }
 

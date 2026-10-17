@@ -8,12 +8,18 @@ use citrus_core::extract::{extract_cci, extract_cia, extract_ncch_file};
 use citrus_core::output::Cancel;
 
 use crate::keys_cmd::{OptionalKeys, optional_keys};
-use crate::open_cmd::{Opened, open_input};
+use crate::open_cmd::{Opened, is_container, open_input, supported_kind};
 
 /// `citrustool extract`: unpacks the CIA or NCCH at `file` into the new folder `output`.
 ///
 /// Ctrl+C or SIGTERM cancels the extraction; nothing is left behind then.
 pub fn run_extract(file: &Path, output: &Path, keys: Option<&Path>, force: bool) -> Result<()> {
+    let kind = supported_kind(file)?;
+    if !is_container(kind) {
+        let cancel = Cancel::default();
+        crate::signals::install(&cancel)?;
+        return crate::plain_cmd::extract(file, kind, output, force, &cancel);
+    }
     // Without --keys a missing key file is fine: an unencrypted title needs none, and an encrypted
     // one fails before anything is written, naming the keys it needs.
     let (

@@ -1,10 +1,12 @@
 mod build_cmd;
+mod decompress_cmd;
 mod export_elf_cmd;
 mod extract_cmd;
 mod info_cmd;
 mod keys_cmd;
 mod layeredfs_cmd;
 mod open_cmd;
+mod plain_cmd;
 mod signals;
 mod verify_cmd;
 
@@ -39,7 +41,8 @@ enum Command {
     },
     /// Unpack a CIA file into a new project folder
     Extract {
-        /// The CIA file to unpack
+        /// The file to unpack: a CIA, NCCH or CCI into a project; an ExeFS, RomFS or FIRM into a
+        /// plain folder
         #[arg(value_name = "FILE")]
         file: PathBuf,
         /// The project folder to create
@@ -89,6 +92,18 @@ enum Command {
         #[arg(short, long, value_name = "DIR")]
         output: PathBuf,
         /// Replace DIR if it is an earlier export
+        #[arg(long)]
+        force: bool,
+    },
+    /// Decompress BLZ-compressed code (an ExeFS `.code`, ctrtool's "LZSS") into plain code
+    Decompress {
+        /// The compressed code
+        #[arg(value_name = "INPUT")]
+        input: PathBuf,
+        /// The file to write
+        #[arg(short, long, value_name = "FILE")]
+        output: PathBuf,
+        /// Replace FILE if it already exists
         #[arg(long)]
         force: bool,
     },
@@ -199,6 +214,11 @@ fn main() -> ExitCode {
             },
         ),
         Command::Verify { file, keys } => verify_cmd::run_verify(&file, keys.as_deref()),
+        Command::Decompress {
+            input,
+            output,
+            force,
+        } => decompress_cmd::run_decompress(&input, &output, force),
         Command::ExportElf {
             input,
             output,

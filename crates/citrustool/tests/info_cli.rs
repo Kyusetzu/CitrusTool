@@ -112,9 +112,9 @@ fn info_does_not_change_the_input() {
 #[test]
 fn unsupported_kind_is_named() {
     let dir = tempfile::tempdir().unwrap();
-    let firm = dir.path().join("native.firm");
+    let firm = dir.path().join("module.cro");
     let mut bytes = vec![0u8; 0x200];
-    bytes[..4].copy_from_slice(b"FIRM");
+    bytes[0x80..0x84].copy_from_slice(b"CRO0");
     fs::write(&firm, &bytes).unwrap();
     for command in ["info", "extract", "verify"] {
         let mut cmd = citrustool(dir.path());
@@ -124,7 +124,7 @@ fn unsupported_kind_is_named() {
         }
         cmd.assert()
             .failure()
-            .stderr(predicate::str::contains("FIRM files are not supported yet"));
+            .stderr(predicate::str::contains("CRO files are not supported yet"));
     }
     let zeros = dir.path().join("zeros.bin");
     fs::write(&zeros, vec![0u8; 0x200]).unwrap();
