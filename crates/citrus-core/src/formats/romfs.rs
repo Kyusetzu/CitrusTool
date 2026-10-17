@@ -173,6 +173,24 @@ fn entry_name(table: &[u8], at: usize, len: usize) -> Result<String, FormatError
 
 /// Rejects a sibling that equals an earlier one under Unicode case folding (upper, then lower
 /// case: stricter than any of the case-insensitive filesystems the project may land on).
+/// The deepest RomFS path accepted, in components (folders and the file).
+pub const MAX_PATH_DEPTH: usize = 64;
+/// The longest RomFS path accepted, in bytes with its '/' separators. Both caps keep a crafted
+/// RomFS (a chain of thousands of nested folders) from taking memory quadratic in its size; real
+/// titles stay far below them.
+pub const MAX_PATH_BYTES: usize = 1024;
+
+/// Refuses an entry `name` below `parent_path` whose path would exceed the caps.
+fn check_path_size(parent_path: &[String], name: &str) -> Result<(), FormatError> {
+    let bytes = parent_path.iter().map(|part| part.len() + 1).sum::<usize>() + name.len();
+    if parent_path.len() + 1 > MAX_PATH_DEPTH || bytes > MAX_PATH_BYTES {
+        return Err(FormatError::BadValue {
+            what: "RomFS path (deeper than 64 levels or longer than 1024 bytes)",
+        });
+    }
+    Ok(())
+}
+
 fn check_collision(
     seen: &mut HashSet<(usize, String)>,
     parent: usize,
@@ -223,6 +241,7 @@ impl RomFsTree {
                 check_entry_name(&name).map_err(|_| FormatError::UnsafeName {
                     path: display_path(parent_path, &name),
                 })?;
+                check_path_size(parent_path, &name)?;
                 check_collision(&mut seen, parent_index, parent_path, &name)?;
                 let mut path = parent_path.clone();
                 path.push(name);
@@ -256,6 +275,7 @@ impl RomFsTree {
             check_entry_name(&name).map_err(|_| FormatError::UnsafeName {
                 path: display_path(parent_path, &name),
             })?;
+            check_path_size(parent_path, &name)?;
             check_collision(&mut seen, parent_index, parent_path, &name)?;
             let mut path = parent_path.clone();
             path.push(name);
@@ -404,5 +424,16 @@ mod tests {
                 what: "RomFS table"
             }
         );
+    }
+
+    #[test]
+    fn deep_or_long_paths_are_refused() {
+        let deep = format!("{}f.bin", "d/".repeat(MAX_PATH_DEPTH));
+        assert!(tree_of(&[(deep.as_str(), b"x")]).is_err());
+        let ok = format!("{}f.bin", "d/".repeat(MAX_PATH_DEPTH - 1));
+        assert!(tree_of(&[(ok.as_str(), b"x")]).is_ok());
+        let name = "n".repeat(250);
+        let long = format!("{name}/{name}/{name}/{name}/{name}/f.bin");
+        assert!(tree_of(&[(long.as_str(), b"x")]).is_err());
     }
 }
