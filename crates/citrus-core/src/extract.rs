@@ -50,6 +50,11 @@ pub enum ExtractError {
         index: u8,
         source: Box<ExtractError>,
     },
+    #[error(
+        "FIRM section {index} hash does not match{}",
+        crate::standalone::FIRM_TYPE_HINT
+    )]
+    FirmSectionHash { index: usize },
     #[error("{region} hash does not match{}", suspect_hint(suspect))]
     CheckFailed {
         region: String,
@@ -841,7 +846,7 @@ fn extract_romfs<S: ReadAt>(
     )?;
     let ivfc_blob = out.bytes(&format!("{hidden}/ivfc.bin"), &ivfc_bytes)?;
 
-    let (meta, index) = write_romfs_tree(ivfc.data(), &format!("{folder}/romfs"), out)?;
+    let (meta, index) = write_romfs_tree(ivfc.data(), &format!("{folder}/romfs"), true, out)?;
     let meta_blob = out.bytes(&format!("{hidden}/romfs-meta.bin"), &meta)?;
     let index_blob = out.bytes(&format!("{hidden}/romfs.toml"), index.to_toml().as_bytes())?;
     Ok(Some(RomFsPart {
@@ -853,11 +858,13 @@ fn extract_romfs<S: ReadAt>(
 
 /// Writes the RomFS tree in `data` (level 3: header, tables, file data) below `root` (`""` for the
 /// target's top level): every directory, every file streamed, after the tables parsed with their
-/// name checks and every byte outside the files proved zero. Returns the metadata bytes and the
-/// index of the tree.
+/// name checks. With `zero_gaps` (projects, which must rebuild bit for bit) every byte outside the
+/// files must be zero; a plain extract skips that, as ctrtool does. Returns the metadata bytes and
+/// the index of the tree.
 pub(crate) fn write_romfs_tree<D: ReadAt + ?Sized>(
     data: &D,
     root: &str,
+    zero_gaps: bool,
     out: &mut Out,
 ) -> Result<(Vec<u8>, RomFsIndex), ExtractError> {
     let head = read_bounded(data, 0, ROMFS_HEADER_LEN, ROMFS_HEADER_LEN, "RomFS header")?;
@@ -873,7 +880,11 @@ pub(crate) fn write_romfs_tree<D: ReadAt + ?Sized>(
         starts.push(start);
         spans.push(span(start, file.size));
     }
-    require_zero(data, &gaps(data.len(), &spans)?, "RomFS", out.cancel)?;
+    // the spans are also the bounds check: a file past the data fails here either way
+    let unused = gaps(data.len(), &spans)?;
+    if zero_gaps {
+        require_zero(data, &unused, "RomFS", out.cancel)?;
+    }
     let under = |rel: &str| {
         if root.is_empty() {
             rel.to_string()

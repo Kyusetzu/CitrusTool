@@ -25,6 +25,7 @@ pub fn run_verify(file: &Path, keys: Option<&Path>) -> Result<()> {
         crate::signals::install(&cancel)?;
         verify_opened(&opened, &keys, &cancel)?
     } else {
+        crate::plain_cmd::note_unused_keys(keys, kind);
         let cancel = Cancel::default();
         crate::signals::install(&cancel)?;
         crate::plain_cmd::verify(file, kind, &cancel)?

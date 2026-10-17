@@ -16,6 +16,7 @@ use crate::open_cmd::{Opened, is_container, open_input, supported_kind};
 pub fn run_extract(file: &Path, output: &Path, keys: Option<&Path>, force: bool) -> Result<()> {
     let kind = supported_kind(file)?;
     if !is_container(kind) {
+        crate::plain_cmd::note_unused_keys(keys, kind);
         let cancel = Cancel::default();
         crate::signals::install(&cancel)?;
         return crate::plain_cmd::extract(file, kind, output, force, &cancel);

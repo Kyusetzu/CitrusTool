@@ -235,3 +235,22 @@ fn decompress_matches_the_blz_vector() {
     }
     assert_eq!(fs::read(&out).unwrap(), expected);
 }
+
+#[test]
+fn unused_keys_option_is_noted() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write(dir.path(), "title.tmd", &tmd());
+    let keys = write(dir.path(), "keys.txt", b"");
+    for command in ["info", "verify"] {
+        citrustool(dir.path())
+            .arg(command)
+            .arg(&file)
+            .arg("--keys")
+            .arg(&keys)
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(
+                "note: --keys is not used for TMD files",
+            ));
+    }
+}

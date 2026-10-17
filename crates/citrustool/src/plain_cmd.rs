@@ -19,6 +19,13 @@ use citrus_core::verify::VerifyReport;
 
 use crate::info_cmd::{field, version};
 
+/// Notes on stderr that `--keys` has no effect: none of these kinds is encrypted.
+pub(crate) fn note_unused_keys(keys: Option<&Path>, kind: FileKind) {
+    if keys.is_some() {
+        eprintln!("note: --keys is not used for {kind} files");
+    }
+}
+
 fn open(path: &Path) -> Result<FileSource> {
     FileSource::open(path).map_err(|err| anyhow!("cannot open {}: {err}", path.display()))
 }

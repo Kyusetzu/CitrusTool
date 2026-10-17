@@ -371,10 +371,12 @@ pub fn verify_cci<S: ReadAt>(
                 );
             }
         }
-        verify_ncch_into(&mut report, &name, &format!("{name} "), &ncch, cancel)?;
+        // The partition's own signatures first, then what verify_ncch_into adds (its CRR), as
+        // the CIA and NCCH reports order them.
         report
             .signatures
             .extend(check_ncch_signatures(&format!("{name} "), Ok(&ncch))?);
+        verify_ncch_into(&mut report, &name, &format!("{name} "), &ncch, cancel)?;
     }
     Ok(report)
 }
@@ -448,6 +450,38 @@ mod tests {
         // named like the NCCH's other signatures ("NCCH header", "access descriptor")
         assert!(objects.contains(&"CRR certificate"), "{objects:?}");
         assert!(objects.contains(&"CRR body"), "{objects:?}");
+    }
+
+    #[test]
+    fn cci_partition_lists_crr_after_its_ncch_signatures() {
+        let mut cxi = plain_cxi();
+        let mut files = crate::test_support::romfs::sample_romfs_files();
+        files.push((".crr/static.crr", crate::formats::crr::tests::build_crr(2)));
+        let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+        cxi.romfs =
+            crate::test_support::romfs::build_ivfc(&crate::test_support::romfs::build_romfs(&refs));
+        let mut spec = CciSpec::sample(&dummy_keys());
+        spec.partitions[0].1 = build_ncch_spec(&cxi, &dummy_keys());
+        let report = cci_report(&build_cci(&spec));
+        let objects: Vec<&str> = report
+            .signatures
+            .iter()
+            .map(|c| c.object.as_str())
+            .collect();
+        let at = |name: &str| {
+            objects
+                .iter()
+                .position(|o| *o == name)
+                .unwrap_or_else(|| panic!("{name}: {objects:?}"))
+        };
+        assert!(
+            at("partition 0 NCCH header") < at("partition 0 CRR certificate"),
+            "{objects:?}"
+        );
+        assert!(
+            at("partition 0 access descriptor") < at("partition 0 CRR body"),
+            "{objects:?}"
+        );
     }
 
     #[test]

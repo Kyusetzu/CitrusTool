@@ -162,7 +162,7 @@ pub fn extract_romfs_file<S: ReadAt + ?Sized>(
 ) -> Result<PlainSummary, ExtractError> {
     let write = |data: &dyn ReadAt| -> Result<PlainSummary, ExtractError> {
         let mut out = Out::new(DirWriter::create(target, inputs, false)?, cancel);
-        write_romfs_tree(data, "", &mut out)?;
+        write_romfs_tree(data, "", false, &mut out)?;
         out.check_cancel()?;
         let summary = PlainSummary {
             files: out.files,
@@ -289,6 +289,11 @@ pub fn inspect_firm<S: ReadAt + ?Sized>(source: &S) -> Result<FirmInfo, ReadErro
     })
 }
 
+/// Added to a FIRM section hash mismatch: the FIRM type is not in the header, and the NGC, NOR and
+/// SD types store their sections encrypted with keys CitrusTool does not have.
+pub const FIRM_TYPE_HINT: &str =
+    "; if this is an NGC, NOR or SD FIRM, its sections are encrypted, which is not supported";
+
 /// One present FIRM section and whether its hash matches.
 struct SectionCheck {
     index: usize,
@@ -344,7 +349,7 @@ pub fn verify_firm<S: ReadAt + ?Sized>(
                 } else {
                     report.findings.push(Finding {
                         kind: FindingKind::Hash,
-                        message: format!("{region}: hash does not match"),
+                        message: format!("{region}: hash does not match{FIRM_TYPE_HINT}"),
                     });
                     report
                         .hashes
@@ -371,10 +376,7 @@ pub fn extract_firm<S: ReadAt + ?Sized>(
 ) -> Result<PlainSummary, ExtractError> {
     let checks = firm_checks(source, cancel).map_err(|err| cancelled(cancel, err))?;
     if let Some(bad) = checks.iter().find(|check| !check.good) {
-        return Err(ExtractError::CheckFailed {
-            region: format!("FIRM section {}", bad.index),
-            suspect: vec![],
-        });
+        return Err(ExtractError::FirmSectionHash { index: bad.index });
     }
     let mut out = Out::new(DirWriter::create(target, inputs, false)?, cancel);
     for check in &checks {
@@ -511,10 +513,29 @@ mod tests {
         let report = verify_firm(&image[..], &Cancel::default()).unwrap();
         assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
         assert_eq!(report.findings[0].kind, FindingKind::Hash);
-        let dir = tempfile::tempdir().unwrap();
+        // the type is not in the header: an encrypted NGC/NOR/SD FIRM looks exactly like this
         assert!(
-            extract_firm(&image[..], &dir.path().join("out"), &[], &Cancel::default()).is_err()
+            report.findings[0].message.contains("NGC, NOR or SD"),
+            "{:?}",
+            report.findings
         );
+        let dir = tempfile::tempdir().unwrap();
+        let err =
+            extract_firm(&image[..], &dir.path().join("out"), &[], &Cancel::default()).unwrap_err();
+        assert!(err.to_string().contains("NGC, NOR or SD"), "{err}");
+    }
+
+    #[test]
+    fn section_inside_the_header_is_refused() {
+        let mut image = firm();
+        image[0x40..0x44].copy_from_slice(&0x100u32.to_le_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("out");
+        let err = extract_firm(&image[..], &target, &[], &Cancel::default()).unwrap_err();
+        assert!(err.to_string().contains("section 0"), "{err}");
+        assert!(!target.exists());
+        let report = verify_firm(&image[..], &Cancel::default()).unwrap();
+        assert_eq!(report.findings[0].kind, FindingKind::Structure);
     }
 
     #[test]
@@ -589,6 +610,23 @@ mod tests {
         let target = dir.path().join("out");
         extract_romfs_file(
             &level3()[..],
+            FileKind::RomFs,
+            &target,
+            &[],
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert_tree(&target);
+    }
+
+    #[test]
+    fn raw_romfs_with_non_zero_padding_extracts_like_ctrtool() {
+        let mut image = level3();
+        image.extend_from_slice(&[0xCC; 0x30]);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("out");
+        extract_romfs_file(
+            &image[..],
             FileKind::RomFs,
             &target,
             &[],

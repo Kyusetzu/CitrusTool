@@ -22,6 +22,7 @@ use crate::open_cmd::{Opened, is_container, open_input, supported_kind};
 pub fn run_info(file: &Path, keys: Option<&Path>) -> Result<()> {
     let kind = supported_kind(file)?;
     if !is_container(kind) {
+        crate::plain_cmd::note_unused_keys(keys, kind);
         io::stdout().write_all(crate::plain_cmd::info(file, kind)?.as_bytes())?;
         return Ok(());
     }
