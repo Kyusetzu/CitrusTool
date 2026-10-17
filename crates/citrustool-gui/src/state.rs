@@ -289,6 +289,19 @@ impl GuiState {
         }
     }
 
+    /// A path dropped on the window: a folder is opened, a file is selected in its folder.
+    pub fn drop_path(&mut self, path: &Path) {
+        if path.is_dir() {
+            self.open(path.to_path_buf());
+            return;
+        }
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            self.listing.dir = parent.to_path_buf();
+            self.listing.refresh_at(Some(&name.to_string_lossy()));
+            self.listing.resolve_selected();
+        }
+    }
+
     /// Goes to the parent folder.
     pub fn up(&mut self) {
         if let Some(parent) = self.listing.dir.parent().map(Path::to_path_buf) {

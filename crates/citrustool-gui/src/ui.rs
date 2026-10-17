@@ -7,8 +7,9 @@ use crate::state::{GuiState, ResultLine, Status};
 use citrus_core::detect::FileKind;
 use citrustool::front::listing::EntryKind;
 
-/// Draws `state` into `ui` and applies what the user clicked.
+/// Draws `state` into `ui` and applies what the user clicked, typed or dropped.
 pub fn draw(ui: &mut Ui, state: &mut GuiState) {
+    input(ui, state);
     egui::Panel::top("top").show(ui, |ui| top_bar(ui, state));
     egui::Panel::bottom("bottom").show(ui, |ui| bottom_bar(ui, state));
     egui::Panel::left("folder")
@@ -16,6 +17,48 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         .default_size(380.0)
         .show(ui, |ui| folder_list(ui, state));
     egui::CentralPanel::default().show(ui, |ui| report(ui, state));
+}
+
+/// Dropped files and the folder list's keys. Keys only move the selection while no dialog is
+/// open and no text field has the focus.
+fn input(ui: &mut Ui, state: &mut GuiState) {
+    let dropped: Vec<std::path::PathBuf> = ui.ctx().input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .map(|f| f.path().to_path_buf())
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect()
+    });
+    if let Some(path) = dropped.first() {
+        state.drop_path(path);
+    }
+    if state.dialog.is_some() || ui.ctx().text_edit_focused() {
+        return;
+    }
+    let pressed = |key| ui.ctx().input(|i| i.key_pressed(key));
+    if pressed(egui::Key::ArrowDown) {
+        state.listing.move_by(1);
+    }
+    if pressed(egui::Key::ArrowUp) {
+        state.listing.move_by(-1);
+    }
+    if pressed(egui::Key::PageDown) {
+        state.listing.move_by(20);
+    }
+    if pressed(egui::Key::PageUp) {
+        state.listing.move_by(-20);
+    }
+    if pressed(egui::Key::Home) {
+        state.listing.home();
+    }
+    if pressed(egui::Key::End) {
+        state.listing.end();
+    }
+    if pressed(egui::Key::Enter) {
+        let at = state.listing.selected;
+        state.activate(at);
+    }
 }
 
 fn top_bar(ui: &mut Ui, state: &mut GuiState) {
@@ -300,5 +343,75 @@ pub(crate) mod tests {
         harness.get_by_label("Keys").click();
         harness.run();
         harness.get_by_label_contains("no key file at");
+    }
+
+    #[test]
+    fn double_click_opens_and_up_returns() {
+        let f = fixture();
+        let mut state = state_at(&f, "project/");
+        let at = state.listing.selected;
+        state.activate(at);
+        assert_eq!(state.listing.dir, f.dir.path().join("project"));
+        let mut harness = harness(state);
+        harness.get_by_label("Up").click();
+        harness.run();
+        assert_eq!(harness.state().listing.dir, f.dir.path());
+        assert_eq!(harness.state().listing.selected().unwrap().name, "project/");
+    }
+
+    #[test]
+    fn keys_move_the_selection() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, ".."));
+        harness.key_press(egui::Key::ArrowDown);
+        harness.run();
+        assert_eq!(harness.state().listing.selected().unwrap().name, "keys/");
+        harness.key_press(egui::Key::End);
+        harness.run();
+        assert_eq!(
+            harness.state().listing.selected().unwrap().name,
+            "notes.txt"
+        );
+    }
+
+    #[test]
+    fn dropped_file_is_selected() {
+        let f = fixture();
+        let mut state = GuiState::new(f.dir.path().join("keys"), None);
+        state.drop_path(&f.dir.path().join("game.cia"));
+        assert_eq!(state.listing.dir, f.dir.path());
+        assert_eq!(state.listing.selected().unwrap().name, "game.cia");
+        state.drop_path(&f.dir.path().join("project"));
+        assert_eq!(state.listing.dir, f.dir.path().join("project"));
+    }
+
+    #[test]
+    fn large_and_odd_folders_stay_responsive() {
+        use citrustool::front::listing::DETECT_AT_ONCE;
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..(DETECT_AT_ONCE + 300) {
+            std::fs::write(dir.path().join(format!("f{i:04}.bin")), b"x").unwrap();
+        }
+        #[cfg(unix)]
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(dir.path().join("pipe"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let started = std::time::Instant::now();
+        let mut state = GuiState::new(dir.path().into(), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        #[cfg(unix)]
+        assert!(
+            state.listing.entries.iter().any(|e| e.name == "pipe"
+                && e.kind == EntryKind::Unreadable("not a regular file".into()))
+        );
+        assert!(state.is_busy());
+        while state.listing.has_pending() {
+            state.tick();
+        }
+        assert!(!state.is_busy());
     }
 }
