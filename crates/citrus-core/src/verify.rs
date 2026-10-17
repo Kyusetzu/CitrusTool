@@ -14,8 +14,8 @@ use crate::keys::KeySet;
 use crate::output::Cancel;
 pub use crate::reader::CheckOutcome;
 use crate::reader::ivfc::verify_ivfc;
-use crate::reader::signatures::{SignatureCheck, check_signatures};
-use crate::reader::{CiaReader, check_ncch};
+use crate::reader::signatures::{SignatureCheck, check_ncch_signatures, check_signatures};
+use crate::reader::{CiaReader, NcchReader, check_ncch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindingKind {
@@ -155,55 +155,73 @@ pub fn verify_cia<S: ReadAt>(
                 format!("{name}: NCCH program ID does not match the TMD title ID"),
             );
         }
-        match check_ncch(&ncch) {
-            Ok(checks) => {
-                for check in checks {
-                    let region = format!("{name} {}", check.region);
-                    if matches!(check.outcome, CheckOutcome::Bad { .. }) {
-                        finding(
-                            &mut report,
-                            FindingKind::Hash,
-                            format!("{region}: {}", check.outcome),
-                        );
-                    }
-                    report.hashes.push((region, check.outcome));
-                }
-            }
-            Err(err) => finding(
-                &mut report,
-                FindingKind::Structure,
-                format!("{name}: {err}"),
-            ),
-        }
-        let region = format!("{name} IVFC");
-        match ncch.romfs() {
-            Ok(None) => {}
-            Err(ReadError::MissingKeys { keys }) => report
-                .hashes
-                .push((region, CheckOutcome::Locked { missing: keys })),
-            Err(err) => finding(
-                &mut report,
-                FindingKind::Structure,
-                format!("{name}: {err}"),
-            ),
-            Ok(Some(romfs)) => match verify_ivfc(&romfs, cancel) {
-                Ok(_) => report.hashes.push((region, CheckOutcome::Good)),
-                Err(err) if cancelled(&err) => return Err(err),
-                Err(ReadError::Format(err @ FormatError::HashMismatch { .. })) => {
-                    finding(&mut report, FindingKind::Hash, format!("{name}: {err}"));
-                    report
-                        .hashes
-                        .push((region, CheckOutcome::Bad { suspect: vec![] }));
-                }
-                Err(err) => finding(
-                    &mut report,
-                    FindingKind::Structure,
-                    format!("{name}: {err}"),
-                ),
-            },
-        }
+        verify_ncch_into(&mut report, &name, &ncch, cancel)?;
     }
     report.signatures = check_signatures(cia, keys)?;
+    Ok(report)
+}
+
+/// The hash checks of one NCCH (every `check_ncch` region and the IVFC tree), named `name`.
+fn verify_ncch_into<S: ReadAt>(
+    report: &mut VerifyReport,
+    name: &str,
+    ncch: &NcchReader<S>,
+    cancel: &Cancel,
+) -> Result<(), ReadError> {
+    let finding = |report: &mut VerifyReport, kind, message: String| {
+        report.findings.push(Finding { kind, message })
+    };
+    match check_ncch(ncch) {
+        Ok(checks) => {
+            for check in checks {
+                let region = format!("{name} {}", check.region);
+                if matches!(check.outcome, CheckOutcome::Bad { .. }) {
+                    finding(
+                        report,
+                        FindingKind::Hash,
+                        format!("{region}: {}", check.outcome),
+                    );
+                }
+                report.hashes.push((region, check.outcome));
+            }
+        }
+        Err(err) => finding(report, FindingKind::Structure, format!("{name}: {err}")),
+    }
+    let region = format!("{name} IVFC");
+    match ncch.romfs() {
+        Ok(None) => {}
+        Err(ReadError::MissingKeys { keys }) => report
+            .hashes
+            .push((region, CheckOutcome::Locked { missing: keys })),
+        Err(err) => finding(report, FindingKind::Structure, format!("{name}: {err}")),
+        Ok(Some(romfs)) => match verify_ivfc(&romfs, cancel) {
+            Ok(_) => report.hashes.push((region, CheckOutcome::Good)),
+            Err(err) if cancelled(&err) => return Err(err),
+            Err(ReadError::Format(err @ FormatError::HashMismatch { .. })) => {
+                finding(report, FindingKind::Hash, format!("{name}: {err}"));
+                report
+                    .hashes
+                    .push((region, CheckOutcome::Bad { suspect: vec![] }));
+            }
+            Err(err) => finding(report, FindingKind::Structure, format!("{name}: {err}")),
+        },
+    }
+    Ok(())
+}
+
+/// Verifies the standalone NCCH `ncch` as far as the keys it was opened with allow: its hashes,
+/// its IVFC tree and its signatures. Errors are only I/O failures and cancellation.
+pub fn verify_ncch<S: ReadAt>(
+    ncch: &NcchReader<S>,
+    cancel: &Cancel,
+) -> Result<VerifyReport, ReadError> {
+    let mut report = VerifyReport {
+        signatures: Vec::new(),
+        hashes: Vec::new(),
+        findings: Vec::new(),
+    };
+    verify_ncch_into(&mut report, "NCCH", ncch, cancel)?;
+    report.signatures = check_ncch_signatures("", Ok(ncch))?;
     Ok(report)
 }
 
@@ -221,6 +239,58 @@ mod tests {
             &Cancel::default(),
         )
         .unwrap()
+    }
+
+    fn ncch_report(ncch: &[u8], keys: &crate::keys::KeySet) -> VerifyReport {
+        let reader = crate::reader::NcchReader::open(ncch, keys).unwrap();
+        verify_ncch(&reader, &Cancel::default()).unwrap()
+    }
+
+    fn plain_cxi() -> NcchSpec {
+        let mut spec = NcchSpec::sample_cxi_with_romfs(false);
+        spec.other_flags |= 0x04;
+        spec
+    }
+
+    #[test]
+    fn ncch_report_is_ok_for_the_sample() {
+        let report = ncch_report(&build_ncch_spec(&plain_cxi(), &dummy_keys()), &dummy_keys());
+        assert!(
+            report.ok() && report.skipped() == 0,
+            "{:?}",
+            report.findings
+        );
+        assert!(report.hashes.iter().any(|(name, _)| name == "NCCH IVFC"));
+        assert!(
+            report
+                .hashes
+                .iter()
+                .any(|(name, _)| name.starts_with("NCCH ExeFS"))
+        );
+        let objects: Vec<&str> = report
+            .signatures
+            .iter()
+            .map(|c| c.object.as_str())
+            .collect();
+        assert_eq!(objects, ["NCCH header", "access descriptor"]);
+    }
+
+    #[test]
+    fn flipped_romfs_byte_is_a_hash_finding() {
+        let mut spec = plain_cxi();
+        spec.romfs[0x1010] ^= 1;
+        let report = ncch_report(&build_ncch_spec(&spec, &dummy_keys()), &dummy_keys());
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+        assert_eq!(report.findings[0].kind, FindingKind::Hash);
+        assert!(report.findings[0].message.contains("IVFC level 2"));
+    }
+
+    #[test]
+    fn encrypted_ncch_without_keys_is_skipped_not_failed() {
+        let ncch = build_ncch_spec(&NcchSpec::sample_cxi_with_romfs(false), &dummy_keys());
+        let report = ncch_report(&ncch, &crate::keys::KeySet::new());
+        assert!(report.ok(), "{:?}", report.findings);
+        assert!(report.skipped() > 0);
     }
 
     #[test]

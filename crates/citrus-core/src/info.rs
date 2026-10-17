@@ -57,13 +57,14 @@ pub fn inspect_cia<S: ReadAt>(cia: &CiaReader<S>, keys: &KeySet) -> CiaInfo {
             .iter()
             .map(|content| ContentInfo {
                 content: content.clone(),
-                ncch: cia.ncch(content, keys).map(|ncch| inspect_ncch(&ncch)),
+                ncch: cia.ncch(content, keys).map(|ncch| inspect_ncch_file(&ncch)),
             })
             .collect(),
     }
 }
 
-fn inspect_ncch<S: ReadAt>(ncch: &NcchReader<S>) -> NcchInfo {
+/// Reads everything `info` shows of one NCCH, as far as the keys it was opened with allow.
+pub fn inspect_ncch_file<S: ReadAt>(ncch: &NcchReader<S>) -> NcchInfo {
     let header = ncch.header().clone();
     let exheader = (header.exheader_size > 0).then(|| {
         ncch.exheader().and_then(|bytes| {

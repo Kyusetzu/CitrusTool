@@ -18,8 +18,8 @@ use crate::formats::read_u32_be;
 use crate::io::{ReadAt, read_bounded};
 use crate::keys::KeySet;
 use crate::pki::{ACCESS_DESC_MODULUS, CFA_MODULUS, PUBLIC_EXPONENT, ROOT_MODULUS};
-use crate::reader::CiaReader;
 use crate::reader::cia::{CERT_CHAIN_CAP, TICKET_CAP, TMD_CAP};
+use crate::reader::{CiaReader, NcchReader};
 
 /// The state of one signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,58 +206,65 @@ pub fn check_signatures<S: ReadAt>(
     );
 
     for content in cia.contents() {
-        let name = format!("content {:04x}", content.chunk.index);
-        let ncch = match cia.ncch(content, keys) {
-            Ok(ncch) => ncch,
-            Err(err) => {
-                push(format!("{name} NCCH header"), not_checked(err.to_string()));
-                continue;
-            }
-        };
-        let raw = read_bounded(ncch.source(), 0, 0x200, 0x200, "NCCH header")?;
-        let (signature, message) = (&raw[..0x100], &raw[0x100..0x200]);
-        let verify = |modulus: &[u8]| {
-            status(rsa_pkcs1_sha256_verify(
-                message,
-                signature,
-                modulus,
-                PUBLIC_EXPONENT,
-            ))
-        };
-        if ncch.header().form_type() == 1 {
-            push(format!("{name} NCCH header"), verify(&CFA_MODULUS));
-            continue;
+        let prefix = format!("content {:04x} ", content.chunk.index);
+        let ncch = cia.ncch(content, keys);
+        checks.extend(check_ncch_signatures(&prefix, ncch.as_ref())?);
+    }
+    Ok(checks)
+}
+
+/// The signatures of one NCCH: its header (CFA: Nintendo's CFA key; CXI: the key in its access
+/// descriptor) and, for a CXI, the access descriptor. The objects are named `"<prefix>NCCH header"`
+/// and `"<prefix>access descriptor"`. An NCCH that could not be opened gets `NotChecked`.
+pub fn check_ncch_signatures<S: ReadAt>(
+    prefix: &str,
+    ncch: Result<&NcchReader<S>, &ReadError>,
+) -> Result<Vec<SignatureCheck>, ReadError> {
+    let mut checks = Vec::new();
+    let mut push = |object: String, status| checks.push(SignatureCheck { object, status });
+    let header_name = format!("{prefix}NCCH header");
+    let access_name = format!("{prefix}access descriptor");
+    let ncch = match ncch {
+        Ok(ncch) => ncch,
+        Err(err) => {
+            push(header_name, not_checked(err.to_string()));
+            return Ok(checks);
         }
-        match ncch.exheader() {
-            Ok(Some(exheader)) => {
-                push(
-                    format!("{name} NCCH header"),
-                    verify(&exheader[0x500..0x600]),
-                );
-                let valid = rsa_pkcs1_sha256_verify(
-                    &exheader[0x500..0x800],
-                    &exheader[0x400..0x500],
-                    &ACCESS_DESC_MODULUS,
-                    PUBLIC_EXPONENT,
-                );
-                push(format!("{name} access descriptor"), status(valid));
-            }
-            Ok(None) => push(
-                format!("{name} NCCH header"),
-                not_checked("no ExHeader to take the key from"),
-            ),
-            Err(ReadError::MissingKeys { keys }) => {
-                let reason = format!("missing keys: {}", names(&keys));
-                push(format!("{name} NCCH header"), not_checked(reason.clone()));
-                push(format!("{name} access descriptor"), not_checked(reason));
-            }
-            Err(err) => {
-                push(format!("{name} NCCH header"), not_checked(err.to_string()));
-                push(
-                    format!("{name} access descriptor"),
-                    not_checked(err.to_string()),
-                );
-            }
+    };
+    let raw = read_bounded(ncch.source(), 0, 0x200, 0x200, "NCCH header")?;
+    let (signature, message) = (&raw[..0x100], &raw[0x100..0x200]);
+    let verify = |modulus: &[u8]| {
+        status(rsa_pkcs1_sha256_verify(
+            message,
+            signature,
+            modulus,
+            PUBLIC_EXPONENT,
+        ))
+    };
+    if ncch.header().form_type() == 1 {
+        push(header_name, verify(&CFA_MODULUS));
+        return Ok(checks);
+    }
+    match ncch.exheader() {
+        Ok(Some(exheader)) => {
+            push(header_name, verify(&exheader[0x500..0x600]));
+            let valid = rsa_pkcs1_sha256_verify(
+                &exheader[0x500..0x800],
+                &exheader[0x400..0x500],
+                &ACCESS_DESC_MODULUS,
+                PUBLIC_EXPONENT,
+            );
+            push(access_name, status(valid));
+        }
+        Ok(None) => push(header_name, not_checked("no ExHeader to take the key from")),
+        Err(ReadError::MissingKeys { keys }) => {
+            let reason = format!("missing keys: {}", names(&keys));
+            push(header_name, not_checked(reason.clone()));
+            push(access_name, not_checked(reason));
+        }
+        Err(err) => {
+            push(header_name, not_checked(err.to_string()));
+            push(access_name, not_checked(err.to_string()));
         }
     }
     Ok(checks)
