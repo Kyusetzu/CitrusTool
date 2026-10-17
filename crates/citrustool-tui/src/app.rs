@@ -13,7 +13,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::browser::{Browser, EntryKind};
+use crate::browser::{Browser, Draw, EntryKind};
 use crate::dialog::Dialog;
 use crate::worker::Job;
 

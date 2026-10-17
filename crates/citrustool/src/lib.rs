@@ -5,6 +5,7 @@ pub mod build_cmd;
 pub mod decompress_cmd;
 pub mod export_elf_cmd;
 pub mod extract_cmd;
+pub mod front;
 pub mod info_cmd;
 pub mod keys_cmd;
 pub mod layeredfs_cmd;

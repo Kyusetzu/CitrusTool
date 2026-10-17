@@ -2,10 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow};
-use citrus_core::output::Cancel;
-use citrus_core::project::{Container, MANIFEST, Manifest};
-use citrustool::ops::{BuildOptions, Outcome};
+use anyhow::Result;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -82,45 +79,20 @@ impl TextField {
     }
 }
 
-/// How a build encrypts: as `build` does without a flag, `--no-crypto` or `--keep-crypto`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BuildMode {
-    Auto,
-    NoCrypto,
-    KeepCrypto,
-}
+pub use citrustool::front::requests::{
+    Action, BUILD_MODES, BuildKind, BuildMode, BuildRequest, ExtractRequest,
+};
 
-/// What a build produces: the project's own kind, or `--as cia` / `--as cci`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BuildKind {
-    Same,
-    Cia,
-    Cci,
-}
-
-const MODES: [BuildMode; 3] = [BuildMode::Auto, BuildMode::NoCrypto, BuildMode::KeepCrypto];
-
-/// The action a dialog starts: its title and the work.
-pub type Action = (String, Box<dyn FnOnce(&Cancel) -> Result<Outcome> + Send>);
-
+/// An open dialog: the shared request, the text being typed as its output, and the focused row.
 pub enum Dialog {
     Extract {
-        source: PathBuf,
+        request: ExtractRequest,
         output: TextField,
-        replace: bool,
         focus: usize,
     },
     Build {
-        project: PathBuf,
-        container: Container,
-        /// The extension of a same-kind NCCH build: "cxi" or "cfa".
-        ncch_ext: &'static str,
+        request: BuildRequest,
         output: TextField,
-        edited: bool,
-        mode: BuildMode,
-        kind: BuildKind,
-        replace: bool,
-        verify: bool,
         focus: usize,
     },
 }
@@ -128,92 +100,37 @@ pub enum Dialog {
 impl Dialog {
     /// Extracting `source` into `<stem>` beside it.
     pub fn extract(source: &Path) -> Dialog {
-        let stem = source.file_stem().unwrap_or_default();
-        let output = source.with_file_name(stem);
+        let request = ExtractRequest::new(source);
+        let output = TextField::new(&request.output);
         Dialog::Extract {
-            source: source.to_path_buf(),
-            output: TextField::new(&output.display().to_string()),
-            replace: false,
+            request,
+            output,
             focus: 0,
         }
     }
 
     /// Building `project` into `<project name>-build.<extension>` beside it.
     pub fn build(project: &Path) -> Result<Dialog> {
-        let manifest_path = project.join(MANIFEST);
-        let text = std::fs::read_to_string(&manifest_path)
-            .map_err(|err| anyhow!("cannot read {}: {err}", manifest_path.display()))?;
-        let manifest = Manifest::from_toml(&text)
-            .map_err(|err| anyhow!("{}: {err}", manifest_path.display()))?;
-        let ncch_ext = match manifest.content.first() {
-            Some(content) if content.ncch.kind == "CFA" => "cfa",
-            _ => "cxi",
-        };
-        let mut dialog = Dialog::Build {
-            project: project.to_path_buf(),
-            container: manifest.container,
-            ncch_ext,
-            output: TextField::new(""),
-            edited: false,
-            mode: BuildMode::Auto,
-            kind: BuildKind::Same,
-            replace: false,
-            verify: true,
+        let request = BuildRequest::new(project)?;
+        let output = TextField::new(&request.output);
+        Ok(Dialog::Build {
+            request,
+            output,
             focus: 0,
-        };
-        dialog.default_output();
-        Ok(dialog)
+        })
     }
 
     /// The build kinds the project allows, as the CLI's `--as` rules.
     pub fn kinds(&self) -> Vec<BuildKind> {
         match self {
             Dialog::Extract { .. } => Vec::new(),
-            Dialog::Build { container, .. } => match container {
-                Container::Cia => vec![BuildKind::Same, BuildKind::Cci],
-                Container::Cci | Container::Ncch => vec![BuildKind::Same, BuildKind::Cia],
-            },
+            Dialog::Build { request, .. } => request.kinds(),
         }
     }
 
     pub fn output(&self) -> String {
         match self {
             Dialog::Extract { output, .. } | Dialog::Build { output, .. } => output.value(),
-        }
-    }
-
-    /// Sets a build's output to the default for its kind, unless the user edited it.
-    fn default_output(&mut self) {
-        if let Dialog::Build {
-            project,
-            container,
-            ncch_ext,
-            output,
-            edited,
-            kind,
-            ..
-        } = self
-        {
-            if *edited {
-                return;
-            }
-            let ext = match (kind, container) {
-                (BuildKind::Cia, _) | (BuildKind::Same, Container::Cia) => "cia",
-                (BuildKind::Cci, _) | (BuildKind::Same, Container::Cci) => "cci",
-                (BuildKind::Same, Container::Ncch) => ncch_ext,
-            };
-            let name = project
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "build".into());
-            // never the extracted source's name: after `extract game.cia` the project is `game/`,
-            // and `game.cia` would be overwritten with "replace" on
-            *output = TextField::new(
-                &project
-                    .with_file_name(format!("{name}-build.{ext}"))
-                    .display()
-                    .to_string(),
-            );
         }
     }
 
@@ -246,41 +163,35 @@ impl Dialog {
             }
             _ => {}
         }
-        let kinds = self.kinds();
-        let mut kind_changed = false;
         match self {
             Dialog::Extract {
+                request,
                 output,
-                replace,
                 focus,
-                ..
             } => match focus {
                 0 => edit(output, key, &mut false),
-                _ => toggle(replace, key),
+                _ => toggle(&mut request.replace, key),
             },
             Dialog::Build {
+                request,
                 output,
-                edited,
-                mode,
-                kind,
-                replace,
-                verify,
                 focus,
-                ..
             } => match focus {
-                0 => edit(output, key, edited),
-                1 => *mode = cycle(&MODES, *mode, key),
+                0 => edit(output, key, &mut request.edited),
+                1 => request.mode = cycle(&BUILD_MODES, request.mode, key),
                 2 => {
-                    let next = cycle(&kinds, *kind, key);
-                    kind_changed = next != *kind;
-                    *kind = next;
+                    let next = cycle(&request.kinds(), request.kind, key);
+                    if next != request.kind {
+                        request.output = output.value();
+                        request.set_kind(next);
+                        if !request.edited {
+                            *output = TextField::new(&request.output);
+                        }
+                    }
                 }
-                3 => toggle(replace, key),
-                _ => toggle(verify, key),
+                3 => toggle(&mut request.replace, key),
+                _ => toggle(&mut request.verify, key),
             },
-        }
-        if kind_changed {
-            self.default_output();
         }
     }
 
@@ -292,83 +203,42 @@ impl Dialog {
     /// Pasted text: typed into the output field when it has the focus, without control characters
     /// (a pasted newline must not run the action).
     pub fn paste(&mut self, text: &str) {
-        match self {
+        let (output, edited) = match self {
             Dialog::Extract {
                 output, focus: 0, ..
-            } => text
-                .chars()
-                .filter(|c| !c.is_control())
-                .for_each(|c| output.insert(c)),
+            } => (output, None),
             Dialog::Build {
+                request,
                 output,
-                edited,
                 focus: 0,
-                ..
-            } => {
-                text.chars()
-                    .filter(|c| !c.is_control())
-                    .for_each(|c| output.insert(c));
-                *edited = true;
-            }
-            _ => {}
+            } => (output, Some(&mut request.edited)),
+            _ => return,
+        };
+        text.chars()
+            .filter(|c| !c.is_control())
+            .for_each(|c| output.insert(c));
+        if let Some(edited) = edited {
+            *edited = true;
         }
     }
 
     /// The work this dialog starts, with the key file `keys`; a relative output is taken in
     /// `base`.
     pub fn action(&self, keys: Option<PathBuf>, base: &Path) -> Action {
-        let resolved = self.output_in(base);
         match self {
             Dialog::Extract {
-                source,
-                output,
-                replace,
-                ..
+                request, output, ..
             } => {
-                let (source, output, replace) =
-                    (source.clone(), PathBuf::from(output.value()), *replace);
-                let name = source
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                (
-                    format!("extract {name}"),
-                    Box::new(move |cancel: &Cancel| {
-                        citrustool::ops::extract(&source, &output, keys.as_deref(), replace, cancel)
-                    }),
-                )
+                let mut request = request.clone();
+                request.output = output.value();
+                request.action(keys, base)
             }
             Dialog::Build {
-                project,
-                output,
-                mode,
-                kind,
-                replace,
-                verify,
-                ..
+                request, output, ..
             } => {
-                let options = BuildOptions {
-                    force: *replace,
-                    no_verify: !*verify,
-                    no_crypto: *mode == BuildMode::NoCrypto,
-                    keep_crypto: *mode == BuildMode::KeepCrypto,
-                    as_cia: *kind == BuildKind::Cia,
-                    as_cci: *kind == BuildKind::Cci,
-                };
-                let _ = output;
-                let (project, output) = (project.clone(), resolved);
-                let name = project
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                (
-                    format!("build {name}"),
-                    Box::new(move |cancel: &Cancel| {
-                        citrustool::ops::build(&project, &output, keys.as_deref(), options, cancel)
-                    }),
-                )
+                let mut request = request.clone();
+                request.output = output.value();
+                request.action(keys, base)
             }
         }
     }
@@ -379,29 +249,23 @@ impl Dialog {
         let mut rows: Vec<(String, String)> = Vec::new();
         let (title, focus) = match self {
             Dialog::Extract {
-                source,
+                request,
                 output,
-                replace,
                 focus,
             } => {
                 rows.push(("into".into(), output.shown(field_width)));
-                rows.push(("replace".into(), check(*replace)));
-                (format!(" extract {} ", source.display()), *focus)
+                rows.push(("replace".into(), check(request.replace)));
+                (format!(" extract {} ", request.source.display()), *focus)
             }
             Dialog::Build {
-                project,
+                request,
                 output,
-                mode,
-                kind,
-                replace,
-                verify,
                 focus,
-                ..
             } => {
                 rows.push(("output".into(), output.shown(field_width)));
                 rows.push((
                     "crypto".into(),
-                    match mode {
+                    match request.mode {
                         BuildMode::Auto => "as build decides (unchanged: like the source)",
                         BuildMode::NoCrypto => "unencrypted (--no-crypto)",
                         BuildMode::KeepCrypto => "like the source (--keep-crypto)",
@@ -410,16 +274,16 @@ impl Dialog {
                 ));
                 rows.push((
                     "as".into(),
-                    match kind {
+                    match request.kind {
                         BuildKind::Same => "the project's own kind",
                         BuildKind::Cia => "CIA (--as cia)",
                         BuildKind::Cci => "CCI (--as cci)",
                     }
                     .into(),
                 ));
-                rows.push(("replace".into(), check(*replace)));
-                rows.push(("verify".into(), check(*verify)));
-                (format!(" build {} ", project.display()), *focus)
+                rows.push(("replace".into(), check(request.replace)));
+                rows.push(("verify".into(), check(request.verify)));
+                (format!(" build {} ", request.project.display()), *focus)
             }
         };
         let mut lines: Vec<Line> = rows
@@ -510,8 +374,6 @@ mod tests {
     use crate::app::tests::{key, screen};
     use crate::app::{App, Screen};
     use crate::browser::tests::fixture;
-    use citrus_core::test_support::cci::{CciSpec, build_cci};
-    use citrus_core::test_support::ncch::dummy_keys;
     use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
     fn app_at(dir: &Path, keys: &Path, name: &str) -> App {
@@ -574,42 +436,6 @@ mod tests {
     }
 
     #[test]
-    fn build_dialog_offers_only_valid_kinds() {
-        let f = fixture();
-        let keys = dummy_keys();
-        std::fs::write(
-            f.dir.path().join("card.cci"),
-            build_cci(&CciSpec::sample(&keys)),
-        )
-        .unwrap();
-        let cancel = citrus_core::output::Cancel::default();
-        for (file, project) in [("card.cci", "cci-project"), ("app.cxi", "cxi-project")] {
-            citrustool::ops::extract(
-                &f.dir.path().join(file),
-                &f.dir.path().join(project),
-                Some(&f.keys),
-                false,
-                &cancel,
-            )
-            .unwrap();
-        }
-        for (project, kinds) in [
-            ("project", vec![BuildKind::Same, BuildKind::Cci]),
-            ("cci-project", vec![BuildKind::Same, BuildKind::Cia]),
-            ("cxi-project", vec![BuildKind::Same, BuildKind::Cia]),
-        ] {
-            let dialog = Dialog::build(&f.dir.path().join(project)).unwrap();
-            assert_eq!(dialog.kinds(), kinds, "{project}");
-        }
-        let dialog = Dialog::build(&f.dir.path().join("cxi-project")).unwrap();
-        assert!(
-            dialog.output().ends_with("cxi-project-build.cxi"),
-            "{}",
-            dialog.output()
-        );
-    }
-
-    #[test]
     fn build_dialog_builds_identically() {
         let f = fixture();
         let mut app = app_at(f.dir.path(), &f.keys, "project/");
@@ -621,17 +447,6 @@ mod tests {
             std::fs::read(f.dir.path().join("project-build.cia")).unwrap()
                 == std::fs::read(f.dir.path().join("game.cia")).unwrap()
         );
-    }
-
-    #[test]
-    fn cancelled_extract_writes_nothing() {
-        let f = fixture();
-        let dialog = Dialog::extract(&f.dir.path().join("game.cia"));
-        let (_, action) = dialog.action(Some(f.keys.clone()), f.dir.path());
-        let cancel = citrus_core::output::Cancel::default();
-        cancel.cancel();
-        assert!(action(&cancel).is_err());
-        assert!(!f.dir.path().join("game").exists());
     }
 
     #[test]
