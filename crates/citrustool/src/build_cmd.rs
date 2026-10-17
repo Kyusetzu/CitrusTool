@@ -174,7 +174,7 @@ pub(crate) fn build_outcome(
                     "built {} ({} bytes) as {converted}, {}",
                     output.display(),
                     summary.bytes,
-                    mode.map_or("NCCHs encrypted as in the source", crypto)
+                    mode.map_or("NCCHs unchanged from the source", crypto)
                 )?;
             } else {
                 writeln!(

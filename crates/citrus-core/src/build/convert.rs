@@ -112,6 +112,7 @@ pub fn build_cia_from_project(
     }
     let mut contents = Vec::new();
     let mut title_id = 0;
+    let mut broken = vec!["ticket".to_string(), "TMD".to_string()];
     for &position in &positions {
         let content = &project.manifest.content[position];
         let image = match mode {
@@ -133,6 +134,15 @@ pub fn build_cia_from_project(
                 .image
             }
         };
+        if mode.is_some() {
+            // a changed NCCH no longer matches its header (and maybe access descriptor) signature
+            broken.extend(super::broken_ncch_signatures(
+                project,
+                position,
+                &*image,
+                &format!("content {:04x} ", content.index),
+            )?);
+        }
         let mut raw = vec![0u8; 0x200];
         image
             .read_exact_at(0, &mut raw)
@@ -235,7 +245,7 @@ pub fn build_cia_from_project(
     Ok(BuildSummary {
         bytes,
         identical: false,
-        broken_signatures: vec!["ticket".to_string(), "TMD".to_string()],
+        broken_signatures: broken,
     })
 }
 
@@ -349,6 +359,7 @@ pub fn build_cci_from_cia_project(
     let mut parts = Vec::new();
     let mut offset = CCI_HEADER_LEN;
     let mut partition0 = [0u8; 0x100];
+    let mut broken = vec!["NCSD header".to_string()];
     for &position in &positions {
         let content = &contents[position];
         let image = match mode {
@@ -370,6 +381,14 @@ pub fn build_cci_from_cia_project(
                 .image
             }
         };
+        if mode.is_some() {
+            broken.extend(super::broken_ncch_signatures(
+                project,
+                position,
+                &*image,
+                &format!("partition {} ", content.index),
+            )?);
+        }
         let mut raw = vec![0u8; 0x200];
         image
             .read_exact_at(0, &mut raw)
@@ -409,6 +428,6 @@ pub fn build_cci_from_cia_project(
     Ok(BuildSummary {
         bytes,
         identical: false,
-        broken_signatures: vec!["NCSD header".to_string()],
+        broken_signatures: broken,
     })
 }

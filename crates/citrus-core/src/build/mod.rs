@@ -641,7 +641,7 @@ pub fn build_modified_cia(
 
 /// The NCCH signatures of content `position` whose signed data the rebuilt `image` changed:
 /// `"<prefix>NCCH header"` and `"<prefix>access descriptor"`.
-fn broken_ncch_signatures(
+pub(crate) fn broken_ncch_signatures(
     project: &LoadedProject,
     position: usize,
     image: &dyn ReadAt,
@@ -2723,5 +2723,31 @@ mod tests {
             &dir.path().join("nothere/../pin/.citrus/ticket.bin")
         ));
         assert!(!is_inside(&root, &dir.path().join("pin/../elsewhere.cia")));
+    }
+
+    #[test]
+    fn a_modified_ncch_as_cia_names_its_broken_ncch_signature() {
+        let ncch = build_ncch_spec(&NcchSpec::sample_cxi_with_romfs(false), &dummy_keys());
+        let (dir, root) = extracted_ncch(&ncch);
+        std::fs::write(root.join("0000/romfs/a.txt"), b"changed").unwrap();
+        let project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        let summary = crate::build::convert::build_cia_from_project(
+            &project,
+            Some(CryptoMode::NoCrypto),
+            &KeySet::new(),
+            &dir.path().join("out.cia"),
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert!(
+            summary
+                .broken_signatures
+                .iter()
+                .any(|s| s == "content 0000 NCCH header"),
+            "{:?}",
+            summary.broken_signatures
+        );
     }
 }
