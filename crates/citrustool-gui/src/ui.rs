@@ -11,6 +11,7 @@ use crate::state::{GuiDialog, GuiState, ResultLine, ScrollTo, Status};
 use crate::theme::{self, MEDIUM, Palette};
 use citrustool::front::listing::EntryKind;
 use citrustool::front::requests::{BUILD_MODES, field};
+use citrustool::front::summary::{Ready, Summary};
 use citrustool::front::tone::{Tone, exception_suffix};
 
 /// The widest share of the window the folder list may take.
@@ -569,12 +570,7 @@ fn folder_list(ui: &mut Ui, state: &mut GuiState) {
                 }
             }
             response.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::Role::ListItem,
-                    true,
-                    selected,
-                    &entry.name,
-                )
+                egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &entry.name)
             });
             let response = response.on_hover_text(row_tooltip(entry));
             if response.double_clicked() {
@@ -643,7 +639,7 @@ fn report(ui: &mut Ui, state: &mut GuiState) {
     egui::Sides::new().shrink_left().truncate().show(
         ui,
         |ui| {
-            ui.add(egui::Label::new(RichText::new(&report.title).heading()).truncate());
+            ui.add(egui::Label::new(RichText::new(report.heading()).heading()).truncate());
         },
         |ui| {
             if ui.add(outlined(&p, "Bottom")).clicked() {
@@ -661,7 +657,12 @@ fn report(ui: &mut Ui, state: &mut GuiState) {
     for note in &report.notes {
         ui.label(RichText::new(note).color(p.warn));
     }
-    // the verdict and its count of exceptions read as one line, as in the TUI
+    if let Some(summary) = &report.summary {
+        summary_card(ui, &p, summary);
+        ui.add_space(8.0);
+    }
+    // the verdict and its count of exceptions read as one line, as in the TUI; the count jumps
+    // to the first exception
     let suffix = exception_suffix(report.exceptions());
     let verdict = match &report.result {
         ResultLine::None => None,
@@ -685,8 +686,21 @@ fn report(ui: &mut Ui, state: &mut GuiState) {
             FontFamily::Proportional
         };
         job.append(&verdict, 0.0, format(family, colour));
-        job.append(&suffix, 0.0, format(FontFamily::Proportional, p.warn));
-        ui.label(job);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(job);
+            if !suffix.is_empty() {
+                let link = egui::Button::new(RichText::new(&suffix).color(p.warn).underline())
+                    .frame(false);
+                if ui
+                    .add(link)
+                    .on_hover_text("Show the first exception")
+                    .clicked()
+                {
+                    clicked = report.first_exception().map(ScrollTo::Line);
+                }
+            }
+        });
     }
     ui.add_space(8.0);
     // only the visible rows are laid out, so a report of any length draws quickly
@@ -704,6 +718,9 @@ fn report(ui: &mut Ui, state: &mut GuiState) {
                 Some(ScrollTo::Bottom) => {
                     area = area.vertical_scroll_offset(row * report.lines.len() as f32);
                 }
+                Some(ScrollTo::Line(line)) => {
+                    area = area.vertical_scroll_offset(row * line as f32);
+                }
                 None => {}
             }
             area.show_rows(ui, row, report.lines.len(), |ui, rows| {
@@ -711,13 +728,19 @@ fn report(ui: &mut Ui, state: &mut GuiState) {
                 ui.spacing_mut().interact_size.y = row;
                 for i in rows {
                     let tone = report.tones.get(i).copied().unwrap_or(Tone::Plain);
+                    let text = if report.is_heading(i) {
+                        // section headings in the UI face, at the same row height
+                        RichText::new(&report.lines[i])
+                            .family(FontFamily::Name(MEDIUM.into()))
+                            .color(p.on_surface)
+                    } else {
+                        RichText::new(&report.lines[i])
+                            .monospace()
+                            .color(tone_colour(&p, tone))
+                    };
                     ui.horizontal(|ui| {
                         ui.set_height(row);
-                        ui.label(
-                            RichText::new(&report.lines[i])
-                                .monospace()
-                                .color(tone_colour(&p, tone)),
-                        );
+                        ui.label(text);
                     });
                 }
             });
@@ -727,6 +750,55 @@ fn report(ui: &mut Ui, state: &mut GuiState) {
         state.scroll_to = clicked;
         ui.ctx().request_repaint();
     }
+}
+
+/// The three answers above a title's report: what it is, the emulator, the console.
+fn summary_card(ui: &mut Ui, p: &Palette, summary: &Summary) {
+    let medium = FontFamily::Name(MEDIUM.into());
+    let tone = |ready: Ready| match ready {
+        Ready::Yes => p.ok,
+        Ready::No => p.warn,
+        Ready::Unknown => p.on_surface_variant,
+    };
+    let detail = summary.title.detail();
+    let rows = [
+        ("What", summary.title.name.clone(), p.on_surface, detail),
+        (
+            "Emulator",
+            summary.emulator.headline.clone(),
+            tone(summary.emulator.ready),
+            summary.emulator.reason.clone(),
+        ),
+        (
+            "Console",
+            summary.console.headline.clone(),
+            tone(summary.console.ready),
+            summary.console.reason.clone(),
+        ),
+    ];
+    Frame::new()
+        .fill(p.container)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Grid::new("summary")
+                .num_columns(2)
+                .spacing([24.0, 10.0])
+                .show(ui, |ui| {
+                    for (label, headline, colour, reason) in rows {
+                        ui.label(RichText::new(label).color(p.on_surface_variant));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(headline).color(colour).family(medium.clone()));
+                            if !reason.is_empty() {
+                                ui.label(RichText::new(reason).color(p.on_surface_variant));
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+        });
 }
 
 fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
@@ -1006,7 +1078,9 @@ pub(crate) mod tests {
             "TMD", "ticket"
         );
         let harness = harness(verify_outcome(&text));
-        harness.get_by_label("verified, 1 exception");
+        // the verdict, then its count as a link to the first exception
+        harness.get_by_label("verified");
+        harness.get_by_label(", 1 exception");
         let clean = format!("Hashes\n  {:<32}  good\nresult: ok\n", "content 0");
         let harness = super::tests::harness(verify_outcome(&clean));
         harness.get_by_label("verified");
@@ -1150,6 +1224,49 @@ pub(crate) mod tests {
         let f = fixture();
         let harness = harness(state_at(&f, "game.cia"));
         harness.get_by_label("game.cia\nTitle ID 0004000000ABC000");
+    }
+
+    #[test]
+    fn info_opens_with_the_three_answers() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Info").click();
+        harness.run();
+        for label in [
+            "What",
+            "Emulator",
+            "Console",
+            "Not for the emulator yet",
+            "Installs only with signature patches",
+            "game · Info",
+        ] {
+            harness.get_by_label(label);
+        }
+    }
+
+    #[test]
+    fn exception_link_jumps_to_the_first_exception() {
+        let mut text = String::from("Hashes\n");
+        for i in 0..1000 {
+            let status = if i == 600 { "BAD" } else { "good" };
+            text += &format!("  {:<32}  {status}\n", format!("line {i}"));
+        }
+        text += "result: ok\n";
+        let mut harness = harness(verify_outcome(&text));
+        assert!(harness.query_by_label_contains("line 600 ").is_none());
+        harness.get_by_label(", 1 exception").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label_contains("line 600 ").is_some());
+    }
+
+    #[test]
+    fn copy_text_is_unchanged() {
+        let f = fixture();
+        let game = f.dir.path().join("game.cia");
+        let mut state = state_at(&f, "game.cia");
+        state.info();
+        let cli = citrustool::ops::info(&game, Some(&f.keys)).unwrap();
+        assert_eq!(state.report.unwrap().text(), cli.text);
     }
 
     #[test]

@@ -9,6 +9,7 @@ use citrus_core::output::Cancel;
 use citrustool::front::jobs::Job;
 use citrustool::front::listing::{DETECT_PER_TICK, DETECT_TIME_PER_TICK, EntryKind, Listing};
 use citrustool::front::requests::{BuildRequest, ExtractRequest};
+use citrustool::front::summary::Summary;
 use citrustool::front::tone::{Tone, exceptions, verify_tones};
 use citrustool::ops::Outcome;
 
@@ -30,6 +31,8 @@ pub struct Report {
     /// The tone of each line of a verify report (empty for other reports).
     pub tones: Vec<Tone>,
     pub result: ResultLine,
+    /// What the title is and where it runs (info and verify of a title).
+    pub summary: Option<Summary>,
 }
 
 impl Report {
@@ -43,6 +46,7 @@ impl Report {
                 lines: Vec::new(),
                 tones: Vec::new(),
                 result: ResultLine::Failed(format!("{err:#}")),
+                summary: None,
             },
             Ok(outcome) => {
                 notes.extend(outcome.notes);
@@ -64,9 +68,41 @@ impl Report {
                     lines,
                     tones,
                     result,
+                    summary: outcome.summary,
                 }
             }
         }
+    }
+
+    /// The heading of the report pane: the title's name and the action ("game · Info") when the
+    /// report has a summary, the action's own title otherwise.
+    pub fn heading(&self) -> String {
+        let Some(summary) = &self.summary else {
+            return self.title.clone();
+        };
+        let verb = self.title.split(' ').next().unwrap_or_default();
+        let mut chars = verb.chars();
+        let verb: String = chars
+            .next()
+            .map(|c| c.to_uppercase().chain(chars).collect())
+            .unwrap_or_default();
+        format!("{} · {verb}", summary.title.name)
+    }
+
+    /// Whether line `i` is a section heading: a title report's unindented line that is not its
+    /// result line.
+    pub fn is_heading(&self, i: usize) -> bool {
+        self.summary.is_some()
+            && self.lines.get(i).is_some_and(|line| {
+                !line.starts_with(' ') && !line.is_empty() && !line.starts_with("result:")
+            })
+    }
+
+    /// The first warning or problem row of a verify report.
+    pub fn first_exception(&self) -> Option<usize> {
+        self.tones
+            .iter()
+            .position(|tone| matches!(tone, Tone::Warn | Tone::Error))
     }
 
     /// How many rows of a verify report are exceptions (warnings or problems).
@@ -135,6 +171,8 @@ pub struct GuiState {
 pub enum ScrollTo {
     Top,
     Bottom,
+    /// Line `n` as the top visible row.
+    Line(usize),
 }
 
 /// How long closing waits for a cancelled action to end.
