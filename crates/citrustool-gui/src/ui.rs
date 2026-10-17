@@ -3,9 +3,10 @@
 
 use eframe::egui::{self, Color32, RichText, Ui};
 
-use crate::state::{GuiState, ResultLine, ScrollTo, Status};
+use crate::state::{GuiDialog, GuiState, ResultLine, ScrollTo, Status};
 use citrus_core::detect::FileKind;
 use citrustool::front::listing::EntryKind;
+use citrustool::front::requests::{BUILD_MODES, BuildKind, BuildMode};
 
 /// Draws `state` into `ui` and applies what the user clicked, typed or dropped.
 pub fn draw(ui: &mut Ui, state: &mut GuiState) {
@@ -17,6 +18,118 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         .default_size(380.0)
         .show(ui, |ui| folder_list(ui, state));
     egui::CentralPanel::default().show(ui, |ui| report(ui, state));
+    dialog(ui, state);
+}
+
+/// What the user did in the dialog this frame.
+enum DialogAction {
+    None,
+    Run,
+    Close,
+}
+
+/// The open extract or build dialog, as a modal window.
+fn dialog(ui: &mut Ui, state: &mut GuiState) {
+    let browse_dir = state.listing.dir.clone();
+    let Some(dialog) = &mut state.dialog else {
+        return;
+    };
+    let mut action = DialogAction::None;
+    let modal = egui::Modal::new(egui::Id::new("dialog")).show(ui.ctx(), |ui| {
+        ui.set_width(640.0);
+        match dialog {
+            GuiDialog::Extract(request) => {
+                ui.heading(format!("Extract {}", request.source.display()));
+                ui.horizontal(|ui| {
+                    let label = ui.label("Output");
+                    ui.add(egui::TextEdit::singleline(&mut request.output).desired_width(460.0))
+                        .labelled_by(label.id);
+                    if ui.button("Browse…").clicked()
+                        && let Some(dir) = rfd::FileDialog::new()
+                            .set_directory(&browse_dir)
+                            .pick_folder()
+                    {
+                        request.output = dir.display().to_string();
+                    }
+                });
+                ui.checkbox(&mut request.replace, "Replace if it exists");
+            }
+            GuiDialog::Build(request) => {
+                ui.heading(format!("Build {}", request.project.display()));
+                ui.horizontal(|ui| {
+                    let label = ui.label("Output");
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut request.output).desired_width(460.0))
+                        .labelled_by(label.id)
+                        .changed()
+                    {
+                        request.edited = true;
+                    }
+                    if ui.button("Browse…").clicked()
+                        && let Some(file) = rfd::FileDialog::new()
+                            .set_directory(&browse_dir)
+                            .save_file()
+                    {
+                        request.output = file.display().to_string();
+                        request.edited = true;
+                    }
+                });
+                egui::ComboBox::from_label("Crypto")
+                    .selected_text(mode_label(request.mode))
+                    .show_ui(ui, |ui| {
+                        for mode in BUILD_MODES {
+                            ui.selectable_value(&mut request.mode, mode, mode_label(mode));
+                        }
+                    });
+                let mut kind = request.kind;
+                egui::ComboBox::from_label("Build as")
+                    .selected_text(kind_choice(kind))
+                    .show_ui(ui, |ui| {
+                        for choice in request.kinds() {
+                            ui.selectable_value(&mut kind, choice, kind_choice(choice));
+                        }
+                    });
+                if kind != request.kind {
+                    request.set_kind(kind);
+                }
+                ui.checkbox(&mut request.replace, "Replace if it exists");
+                ui.checkbox(&mut request.verify, "Verify after building");
+            }
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Run").clicked() {
+                action = DialogAction::Run;
+            }
+            if ui.button("Cancel").clicked() {
+                action = DialogAction::Close;
+            }
+        });
+    });
+    if modal.should_close() && matches!(action, DialogAction::None) {
+        action = DialogAction::Close;
+    }
+    match action {
+        DialogAction::None => {}
+        DialogAction::Run => state.run_dialog(),
+        DialogAction::Close => state.dialog = None,
+    }
+}
+
+fn mode_label(mode: BuildMode) -> &'static str {
+    match mode {
+        BuildMode::Auto => "as build decides (unchanged: like the source)",
+        BuildMode::NoCrypto => "unencrypted (--no-crypto)",
+        BuildMode::KeepCrypto => "like the source (--keep-crypto)",
+    }
+}
+
+fn kind_choice(kind: BuildKind) -> &'static str {
+    match kind {
+        BuildKind::Same => "the project's own kind",
+        BuildKind::Cia => "CIA (--as cia)",
+        BuildKind::Cci => "CCI (--as cci)",
+    }
 }
 
 /// Dropped files and the folder list's keys. Keys only move the selection while no dialog is
@@ -552,5 +665,100 @@ pub(crate) mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(state.can_close());
+    }
+
+    #[test]
+    fn extract_dialog_extracts_the_sample() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Extract…").click();
+        harness.run();
+        let default = f.dir.path().join("game").display().to_string();
+        assert_eq!(
+            harness.get_by_label("Output").value().as_deref(),
+            Some(default.as_str())
+        );
+        harness.get_by_label("Run").click();
+        harness.run();
+        assert!(f.dir.path().join("game/citrus.toml").exists());
+        assert!(
+            harness
+                .query_all_by_label_contains("extracted")
+                .next()
+                .is_some()
+        );
+        assert_eq!(harness.state().listing.selected().unwrap().name, "game/");
+        assert!(harness.state().dialog.is_none());
+    }
+
+    #[test]
+    fn build_dialog_builds_identically() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label("Build…").click();
+        harness.run();
+        harness.get_by_label("Run").click();
+        harness.run();
+        assert!(
+            harness
+                .query_all_by_label_contains("identical to the source")
+                .next()
+                .is_some()
+        );
+        assert!(
+            std::fs::read(f.dir.path().join("project-build.cia")).unwrap()
+                == std::fs::read(f.dir.path().join("game.cia")).unwrap()
+        );
+    }
+
+    #[test]
+    fn dialog_targets_follow_the_cli_rules() {
+        let f = fixture();
+        std::fs::create_dir(f.dir.path().join("game")).unwrap();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Extract…").click();
+        harness.run();
+        harness.get_by_label("Run").click();
+        harness.run();
+        assert!(matches!(
+            harness.state().report.as_ref().unwrap().result,
+            ResultLine::Failed(_)
+        ));
+        assert!(!f.dir.path().join("game/citrus.toml").exists());
+        harness.get_by_label("Extract…").click();
+        harness.run();
+        harness.get_by_label("Replace if it exists").click();
+        harness.run();
+        harness.get_by_label("Run").click();
+        harness.run();
+        assert!(f.dir.path().join("game/citrus.toml").exists());
+
+        let mut state = state_at(&f, "game/");
+        state.build_dialog();
+        match state.dialog.as_mut().unwrap() {
+            crate::state::GuiDialog::Build(request) => {
+                assert_ne!(
+                    std::path::PathBuf::from(&request.output),
+                    f.dir.path().join("game.cia")
+                );
+                request.output = "mod.cia".into();
+            }
+            _ => panic!("no build dialog"),
+        }
+        state.run_dialog();
+        assert!(f.dir.path().join("mod.cia").exists());
+        assert_eq!(state.listing.selected().unwrap().name, "mod.cia");
+    }
+
+    #[test]
+    fn cancel_closes_the_dialog() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Extract…").click();
+        harness.run();
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert!(harness.state().dialog.is_none());
+        assert!(!f.dir.path().join("game").exists());
     }
 }

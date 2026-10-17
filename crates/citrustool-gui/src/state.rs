@@ -279,6 +279,27 @@ impl GuiState {
         }
     }
 
+    /// Runs the open dialog's action; a relative output is taken in the browsed folder, and the
+    /// new entry is selected when it succeeds.
+    pub fn run_dialog(&mut self) {
+        let Some(dialog) = self.dialog.take() else {
+            return;
+        };
+        let dir = self.listing.dir.clone();
+        let (output, (what, action)) = match &dialog {
+            GuiDialog::Extract(request) => (
+                request.output_in(&dir),
+                request.action(self.keys.clone(), &dir),
+            ),
+            GuiDialog::Build(request) => (
+                request.output_in(&dir),
+                request.action(self.keys.clone(), &dir),
+            ),
+        };
+        self.select_after = Some(output);
+        self.start(what, action);
+    }
+
     /// The key status of the key file in use.
     pub fn keys_status(&mut self) {
         let keys = self.keys.clone();
