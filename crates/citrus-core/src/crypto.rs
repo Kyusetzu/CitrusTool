@@ -55,6 +55,8 @@ pub enum CryptoError {
     NotBlockAligned { len: usize },
     #[error("RSA modulus is zero")]
     InvalidRsaModulus,
+    #[error("invalid AES-CCM parameters: {reason}")]
+    InvalidCcm { reason: &'static str },
 }
 
 fn cipher(key: &AesKey) -> Aes128 {
@@ -259,6 +261,88 @@ pub fn rsa_pkcs1_sha256_sign(
     Ok(out)
 }
 
+/// AES-CCM encryption (NIST SP 800-38C): returns the ciphertext and the `tag_len`-byte tag of
+/// `plaintext` under `key`, authenticating `aad` too. The nonce is 7 to 13 bytes (the length field
+/// then takes the remaining `15 - nonce.len()` bytes); the tag length is even, 4 to 16.
+pub fn aes_ccm_encrypt(
+    key: &AesKey,
+    nonce: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+    tag_len: usize,
+) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+    if !(7..=13).contains(&nonce.len()) {
+        return Err(CryptoError::InvalidCcm {
+            reason: "the nonce must be 7 to 13 bytes",
+        });
+    }
+    if !(4..=16).contains(&tag_len) || tag_len % 2 != 0 {
+        return Err(CryptoError::InvalidCcm {
+            reason: "the tag must be an even 4 to 16 bytes",
+        });
+    }
+    let length_len = 15 - nonce.len();
+    if length_len < 8 && (plaintext.len() as u64) >> (8 * length_len) != 0 {
+        return Err(CryptoError::InvalidCcm {
+            reason: "the plaintext is too long for the nonce",
+        });
+    }
+    if aad.len() >= 0xFF00 {
+        return Err(CryptoError::InvalidCcm {
+            reason: "associated data of 0xFF00 bytes or more is not supported",
+        });
+    }
+    let cipher = cipher(key);
+    let encrypt = |block: &mut [u8; 16]| {
+        let mut b = aes::Block::from(*block);
+        cipher.encrypt_block(&mut b);
+        block.copy_from_slice(&b);
+    };
+    // CBC-MAC over B0, the encoded associated data and the plaintext, each zero-padded to 16
+    let mut b0 = [0u8; 16];
+    b0[0] = (u8::from(!aad.is_empty()) << 6)
+        | (((tag_len - 2) / 2) as u8) << 3
+        | (length_len - 1) as u8;
+    b0[1..1 + nonce.len()].copy_from_slice(nonce);
+    let length = (plaintext.len() as u64).to_be_bytes();
+    b0[16 - length_len..].copy_from_slice(&length[8 - length_len..]);
+    let mut mac = b0;
+    encrypt(&mut mac);
+    let mut absorb = |data: &[u8]| {
+        for chunk in data.chunks(16) {
+            for (m, d) in mac.iter_mut().zip(chunk) {
+                *m ^= d;
+            }
+            encrypt(&mut mac);
+        }
+    };
+    if !aad.is_empty() {
+        let mut encoded = (aad.len() as u16).to_be_bytes().to_vec();
+        encoded.extend_from_slice(aad);
+        absorb(&encoded);
+    }
+    absorb(plaintext);
+    // CTR: counter block i = flags (L - 1), nonce, i in L bytes
+    let counter = |i: u64| {
+        let mut block = [0u8; 16];
+        block[0] = (length_len - 1) as u8;
+        block[1..1 + nonce.len()].copy_from_slice(nonce);
+        block[16 - length_len..].copy_from_slice(&i.to_be_bytes()[8 - length_len..]);
+        encrypt(&mut block);
+        block
+    };
+    let mut ciphertext = plaintext.to_vec();
+    for (i, chunk) in ciphertext.chunks_mut(16).enumerate() {
+        let stream = counter(i as u64 + 1);
+        for (c, s) in chunk.iter_mut().zip(stream) {
+            *c ^= s;
+        }
+    }
+    let s0 = counter(0);
+    let tag = mac[..tag_len].iter().zip(s0).map(|(m, s)| m ^ s).collect();
+    Ok((ciphertext, tag))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -309,6 +393,53 @@ mod tests {
     }
 
     use super::*;
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn nist_key() -> AesKey {
+        AesKey::from_hex("404142434445464748494a4b4c4d4e4f").unwrap()
+    }
+
+    #[test]
+    fn ccm_matches_nist_example_1() {
+        let (ciphertext, tag) = aes_ccm_encrypt(
+            &nist_key(),
+            &hex("10111213141516"),
+            &hex("0001020304050607"),
+            &hex("20212223"),
+            4,
+        )
+        .unwrap();
+        assert_eq!([ciphertext, tag].concat(), hex("7162015b4dac255d"));
+    }
+
+    #[test]
+    fn ccm_matches_nist_example_2() {
+        let (ciphertext, tag) = aes_ccm_encrypt(
+            &nist_key(),
+            &hex("1011121314151617"),
+            &hex("000102030405060708090a0b0c0d0e0f"),
+            &hex("202122232425262728292a2b2c2d2e2f"),
+            6,
+        )
+        .unwrap();
+        assert_eq!(
+            [ciphertext, tag].concat(),
+            hex("d2a1f0e051ea5f62081a7792073d593d1fc64fbfaccd")
+        );
+    }
+
+    #[test]
+    fn ccm_refuses_bad_parameters() {
+        assert!(aes_ccm_encrypt(&nist_key(), &[0; 6], &[], &[1], 4).is_err());
+        assert!(aes_ccm_encrypt(&nist_key(), &[0; 12], &[], &[1], 5).is_err());
+        assert!(aes_ccm_encrypt(&nist_key(), &[0; 12], &[], &[1], 18).is_err());
+    }
     use crate::keys::AesKey;
     use sha2::{Digest, Sha256};
 
