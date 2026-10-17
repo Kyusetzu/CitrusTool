@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use citrus_core::keys::{KeyFileFormat, write_key_file};
+use citrus_core::test_support::cia::CiaContentSpec;
 use citrus_core::test_support::cia::{CiaSpec, build_cia};
-use citrus_core::test_support::ncch::dummy_keys;
+use citrus_core::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
 use predicates::prelude::*;
 
 struct Setup {
@@ -24,9 +25,14 @@ fn citrustool(dir: &Path) -> Command {
 
 /// Writes the sample CIA and a key file, and extracts the CIA into `project`.
 fn setup() -> Setup {
+    setup_from(CiaSpec::sample_with_romfs(&dummy_keys(), true))
+}
+
+/// [`setup`] for the CIA described by `spec`.
+fn setup_from(spec: CiaSpec) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let keys = dummy_keys();
-    let cia = build_cia(&CiaSpec::sample_with_romfs(&keys, true), &keys);
+    let cia = build_cia(&spec, &keys);
     let cia_path = dir.path().join("sample.cia");
     fs::write(&cia_path, &cia).unwrap();
     let key_file = dir.path().join("keys.txt");
@@ -297,4 +303,32 @@ fn many_romfs_files_build_under_a_low_open_file_limit() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn dlc_cia_as_cci_is_refused() {
+    let keys = dummy_keys();
+    let mut spec = CiaSpec::sample(&keys);
+    let dlc = 0x0004_008C_00AB_C000;
+    spec.ticket.title_id = dlc;
+    spec.meta = None;
+    let mut cfa = NcchSpec::sample_cfa_with_romfs();
+    cfa.partition_id = dlc;
+    cfa.program_id = dlc;
+    spec.contents = vec![CiaContentSpec {
+        index: 0,
+        id: 0x10,
+        data: build_ncch_spec(&cfa, &keys),
+        encrypted: true,
+        tmd_encrypted_flag: None,
+    }];
+    spec.included = vec![0];
+    let setup = setup_from(spec);
+    let out = setup.dir.path().join("dlc.cci");
+    build(&setup, &out)
+        .args(["--as", "cci"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("DLC"));
+    assert!(!out.exists());
 }

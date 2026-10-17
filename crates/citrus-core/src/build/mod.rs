@@ -2512,4 +2512,85 @@ mod tests {
             without.findings
         );
     }
+
+    const DLC_ID: u64 = 0x0004_008C_00AB_C000;
+
+    /// A DLC CIA: one small CFA per TMD index in `indices`, `included` of them in the CIA.
+    fn dlc_spec(indices: &[u16], included: &[u16]) -> CiaSpec {
+        let keys = dummy_keys();
+        let mut spec = CiaSpec::sample(&keys);
+        spec.ticket.title_id = DLC_ID;
+        spec.meta = None;
+        spec.save_data_size = 0;
+        spec.contents = indices
+            .iter()
+            .map(|&index| {
+                let mut cfa = NcchSpec::sample_cfa_with_romfs();
+                cfa.partition_id = DLC_ID;
+                cfa.program_id = DLC_ID;
+                crate::test_support::cia::CiaContentSpec {
+                    index,
+                    id: u32::from(index) + 0x10,
+                    data: build_ncch_spec(&cfa, &keys),
+                    encrypted: true,
+                    tmd_encrypted_flag: None,
+                }
+            })
+            .collect();
+        spec.included = included.to_vec();
+        spec
+    }
+
+    #[test]
+    fn dlc_with_missing_contents_roundtrips() {
+        let spec = dlc_spec(&[0, 1, 2, 5, 9], &[0, 1, 5, 9]);
+        let (dir, _cia, root) = extracted(spec.clone());
+        let mut folders: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.len() == 4 && name.chars().all(|c| c.is_ascii_hexdigit()))
+            .collect();
+        folders.sort();
+        assert_eq!(folders, ["0000", "0001", "0005", "0009"]);
+        roundtrip(spec.clone());
+        let path = dir.path().join("dlc.cia");
+        std::fs::write(&path, build_sample_cia(&spec, &dummy_keys())).unwrap();
+        let report = verify_file(&path, &dummy_keys());
+        assert!(
+            report.ok() && report.skipped() == 0,
+            "{:?}",
+            report.findings
+        );
+
+        // a content the CIA does not carry cannot be added by editing the manifest
+        let manifest_path = root.join(crate::project::MANIFEST);
+        let mut manifest =
+            crate::project::Manifest::from_toml(&std::fs::read_to_string(&manifest_path).unwrap())
+                .unwrap();
+        let mut added = manifest.content[1].clone();
+        added.index = 2;
+        added.folder = "0002".into();
+        manifest.content.insert(2, added);
+        std::fs::write(&manifest_path, manifest.to_toml()).unwrap();
+        let err = match LoadedProject::load(&root, &Cancel::default()) {
+            Err(err) => err.to_string(),
+            Ok(project) => build_cia(
+                &project,
+                &dummy_keys(),
+                &dir.path().join("added.cia"),
+                &[],
+                false,
+                &Cancel::default(),
+            )
+            .unwrap_err()
+            .to_string(),
+        };
+        assert!(err.contains("0002"), "{err}");
+    }
+
+    #[test]
+    fn dlc_with_many_contents_roundtrips() {
+        let indices: Vec<u16> = (0..40).collect();
+        roundtrip(dlc_spec(&indices, &indices));
+    }
 }
