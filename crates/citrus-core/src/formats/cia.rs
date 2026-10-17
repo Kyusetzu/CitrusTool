@@ -202,9 +202,77 @@ pub fn patch_cia_content_size(header: &mut [u8], content_size: u64) -> Result<()
     Ok(())
 }
 
+/// A 0x2020-byte CIA header with the given section sizes; `contents` sets the content index bits.
+pub fn build_cia_header(
+    cert: u32,
+    ticket: u32,
+    tmd: u32,
+    meta: u32,
+    content: u64,
+    contents: &[u16],
+) -> Vec<u8> {
+    let mut header = vec![0u8; 0x2020];
+    header[0x00..0x04].copy_from_slice(&0x2020u32.to_le_bytes());
+    header[0x08..0x0C].copy_from_slice(&cert.to_le_bytes());
+    header[0x0C..0x10].copy_from_slice(&ticket.to_le_bytes());
+    header[0x10..0x14].copy_from_slice(&tmd.to_le_bytes());
+    header[0x14..0x18].copy_from_slice(&meta.to_le_bytes());
+    header[0x18..0x20].copy_from_slice(&content.to_le_bytes());
+    for &index in contents {
+        header[0x20 + usize::from(index) / 8] |= 0x80 >> (index % 8);
+    }
+    header
+}
+
+/// A CIA meta section from a program's ExHeader, as makerom builds it: the dependency list
+/// (ExHeader 0x40..0x1C0), the core version (ExHeader 0x208) and, when given, the SMDH icon.
+pub fn build_cia_meta(exheader: &[u8], icon: Option<&[u8]>) -> Vec<u8> {
+    let icon = icon.filter(|icon| icon.len() == SMDH_LEN);
+    let mut meta = vec![0u8; META_HEADER_LEN + icon.map_or(0, <[u8]>::len)];
+    if let Some(dependencies) = exheader.get(0x40..0x1C0) {
+        meta[..0x180].copy_from_slice(dependencies);
+    }
+    if let Some(core) = exheader.get(0x208..0x20C) {
+        meta[0x300..0x304].copy_from_slice(core);
+    }
+    if let Some(icon) = icon {
+        meta[META_HEADER_LEN..].copy_from_slice(icon);
+    }
+    meta
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_header_and_meta_parse_back() {
+        let header = super::build_cia_header(0xA00, 0x350, 0xB64, 0x3AC0, 0x5000, &[0, 1]);
+        let parsed = CiaHeader::parse(&header).unwrap();
+        assert_eq!(
+            (
+                parsed.cert_size,
+                parsed.ticket_size,
+                parsed.tmd_size,
+                parsed.meta_size
+            ),
+            (0xA00, 0x350, 0xB64, 0x3AC0)
+        );
+        assert_eq!(header[0x20], 0xC0);
+        let mut exheader = vec![0u8; 0x800];
+        exheader[0x40..0x48].copy_from_slice(&0x0004_0130_0000_2402u64.to_le_bytes());
+        exheader[0x208..0x20C].copy_from_slice(&2u32.to_le_bytes());
+        let mut icon = vec![0u8; SMDH_LEN];
+        icon[..4].copy_from_slice(b"SMDH");
+        let meta = build_cia_meta(&exheader, Some(&icon));
+        assert_eq!(meta.len(), 0x400 + SMDH_LEN);
+        let parsed = CiaMeta::parse(&meta).unwrap();
+        assert_eq!(
+            (parsed.dependencies, parsed.core_version, parsed.has_icon),
+            (vec![0x0004_0130_0000_2402], 2, true)
+        );
+        assert_eq!(build_cia_meta(&exheader, None).len(), 0x400);
+    }
     use crate::formats::FormatError;
     use crate::formats::tmd::{ContentChunk, Tmd};
     use crate::test_support::cia::{build_cia_header, build_meta, build_tmd};

@@ -2,9 +2,11 @@
 //! are rebuilt by [`modified`].
 
 mod cci;
+mod convert;
 pub mod modified;
 
 pub use cci::{build_cci_file, build_modified_cci_file};
+pub use convert::build_cia_from_cci_project;
 pub use modified::CryptoMode;
 
 /// Contents of a CIA start at multiples of 0x40.
@@ -1760,6 +1762,67 @@ mod tests {
         let err = build_cci_modified(&root, &target, CryptoMode::NoCrypto).unwrap_err();
         assert!(err.to_string().contains("more than the card"), "{err}");
         assert!(!target.exists());
+    }
+
+    fn cia_from_cci(
+        root: &std::path::Path,
+        target: &std::path::Path,
+        mode: Option<CryptoMode>,
+        keys: &KeySet,
+    ) -> BuildSummary {
+        build_cia_from_cci_project(
+            &load_project(root),
+            mode,
+            keys,
+            target,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn cci_project_builds_an_installable_cia() {
+        let (dir, image, root) = extracted_cci(&CciSpec::sample(&dummy_keys()));
+        let target = dir.path().join("x.cia");
+        let summary = cia_from_cci(&root, &target, None, &dummy_keys());
+        assert_eq!(summary.broken_signatures, ["ticket", "TMD"]);
+        let cia = CiaReader::open(FileSource::open(&target).unwrap()).unwrap();
+        let indices: Vec<u16> = cia.tmd().contents.iter().map(|c| c.index).collect();
+        assert_eq!(indices, [0, 1]);
+        let media_id = NcsdHeader::parse(&image[..0x4000]).unwrap().media_id;
+        assert_eq!(cia.tmd().title_id, media_id);
+        let report = crate::verify::verify_cia(&cia, &dummy_keys(), &Cancel::default()).unwrap();
+        assert!(report.ok(), "{:?}", report.findings);
+        let status = |name: &str| {
+            report
+                .signatures
+                .iter()
+                .find(|c| c.object == name)
+                .map(|c| c.status.to_string())
+                .unwrap_or_default()
+        };
+        assert!(
+            status("ticket").starts_with("invalid"),
+            "{}",
+            status("ticket")
+        );
+        assert!(status("TMD").starts_with("invalid"), "{}", status("TMD"));
+    }
+
+    #[test]
+    fn no_crypto_cia_from_cci_needs_no_keys() {
+        let (dir, _image, root) = extracted_cci(&CciSpec::sample(&dummy_keys()));
+        let target = dir.path().join("x.cia");
+        cia_from_cci(&root, &target, Some(CryptoMode::NoCrypto), &KeySet::new());
+        let cia = CiaReader::open(FileSource::open(&target).unwrap()).unwrap();
+        let report = crate::verify::verify_cia(&cia, &KeySet::new(), &Cancel::default()).unwrap();
+        assert!(
+            report.ok() && report.skipped() == 0,
+            "{:?}",
+            report.findings
+        );
     }
 
     #[test]

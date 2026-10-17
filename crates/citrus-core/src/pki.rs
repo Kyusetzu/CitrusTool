@@ -4,6 +4,10 @@
 //! from `Project_CTR/makerom/src/pki/prod.h` (makerom, MIT licence), which also holds secret keys
 //! that are not taken. The public exponent is 65537 for all of them.
 
+/// Nintendo's retail certificate chain as every retail CIA carries it (CA00000003, XS0000000c,
+/// CP0000000b): public certificates, copied from a test CIA's `.citrus/cia/certs.bin`.
+pub const RETAIL_CERT_CHAIN: &[u8] = include_bytes!("pki/retail_certs.bin");
+
 /// Public exponent of every key here.
 pub const PUBLIC_EXPONENT: u32 = 65537;
 
@@ -89,6 +93,39 @@ pub const ACCESS_DESC_MODULUS: [u8; 256] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retail_cert_chain_is_the_public_chain() {
+        let chain = crate::formats::es::parse_cert_chain(RETAIL_CERT_CHAIN).unwrap();
+        let names: Vec<(&str, &str)> = chain
+            .iter()
+            .map(|c| (c.issuer.as_str(), c.subject.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("Root", "CA00000003"),
+                ("Root-CA00000003", "XS0000000c"),
+                ("Root-CA00000003", "CP0000000b"),
+            ]
+        );
+        // the CA certificate is signed by the Root key, the others by the CA's key
+        let ca = &chain[0];
+        let signed = |cert: &crate::formats::es::Certificate, modulus: &[u8]| {
+            let bytes = &RETAIL_CERT_CHAIN[cert.offset..cert.offset + cert.len];
+            // the signed part starts at the issuer, 0x40 bytes before the end of the block
+            let start = cert.signature_type.block_len() - 0x40;
+            crate::crypto::rsa_pkcs1_sha256_verify(
+                &bytes[start..],
+                &cert.signature,
+                modulus,
+                PUBLIC_EXPONENT,
+            )
+        };
+        assert!(signed(ca, &ROOT_MODULUS));
+        assert!(signed(&chain[1], &ca.modulus));
+        assert!(signed(&chain[2], &ca.modulus));
+    }
 
     #[test]
     fn embedded_moduli_are_full_size() {

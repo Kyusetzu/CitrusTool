@@ -53,9 +53,57 @@ impl Ticket {
     }
 }
 
+/// A 0x350-byte ticket for `title_id` as makerom lays it out (`tik.c`), for a CIA whose contents
+/// are not encrypted: RSA-2048 signature type with a zero signature (it never verifies), issuer
+/// `Root-CA00000003-XS0000000c`, format version 1, a zero title key, ticket and console ID 0,
+/// common key index 0, and a v1 content index enabling exactly `contents` (bit i of byte i / 8,
+/// least significant first, as in retail tickets).
+pub fn build_ticket(title_id: u64, title_version: u16, contents: &[u16]) -> Vec<u8> {
+    let mut ticket = vec![0u8; 0x350];
+    let mut put = |at: usize, bytes: &[u8]| ticket[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0x000, &0x0001_0004u32.to_be_bytes());
+    put(0x140, b"Root-CA00000003-XS0000000c");
+    put(0x1BC, &[1]);
+    put(0x1DC, &title_id.to_be_bytes());
+    put(0x1E6, &title_version.to_be_bytes());
+    // v1 content index: header, one section header, one record covering 1024 contents
+    put(0x2A4, &1u16.to_be_bytes());
+    put(0x2A6, &0x14u16.to_be_bytes());
+    put(0x2A8, &0xACu32.to_be_bytes());
+    put(0x2AC, &0x14u32.to_be_bytes());
+    put(0x2B0, &1u16.to_be_bytes());
+    put(0x2B2, &0x14u16.to_be_bytes());
+    put(0x2B8, &0x28u32.to_be_bytes());
+    put(0x2BC, &1u32.to_be_bytes());
+    put(0x2C0, &0x84u32.to_be_bytes());
+    put(0x2C4, &0x84u32.to_be_bytes());
+    put(0x2C8, &3u16.to_be_bytes());
+    for &index in contents {
+        let index = usize::from(index);
+        if index < 0x80 * 8 {
+            ticket[0x2D0 + index / 8] |= 1 << (index % 8);
+        }
+    }
+    ticket
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_ticket_parses_back() {
+        let bytes = super::build_ticket(0x0004_0000_0005_5E00, 0x0830, &[0, 1]);
+        assert_eq!(bytes.len(), 0x350);
+        let ticket = Ticket::parse(&bytes).unwrap();
+        assert_eq!(ticket.issuer, "Root-CA00000003-XS0000000c");
+        assert_eq!(ticket.title_id, 0x0004_0000_0005_5E00);
+        assert_eq!(ticket.ticket_version, 0x0830);
+        assert_eq!(ticket.common_key_index, 0);
+        // content index bitmap: contents 0 and 1, as in a retail ticket
+        assert_eq!(bytes[0x2D0], 0x03);
+        assert!(bytes[0x2D1..0x350].iter().all(|&b| b == 0));
+    }
     use crate::formats::FormatError;
     use crate::test_support::cia::{TicketSpec, build_ticket};
 

@@ -159,9 +159,67 @@ pub fn patch_tmd(
     Ok(())
 }
 
+/// A TMD for `title_id` whose contents (`(index, size, SHA-256)`, content ID = index) are not
+/// encrypted: RSA-2048 signature type with a zero signature, issuer `Root-CA00000003-CP0000000b`,
+/// title type 0x40, one content info record covering every chunk, and both hashes computed.
+pub fn build_tmd(
+    title_id: u64,
+    title_version: u16,
+    save_size: u32,
+    contents: &[(u16, u64, [u8; 32])],
+) -> Vec<u8> {
+    let mut tmd = vec![0u8; 0xB04 + 0x30 * contents.len()];
+    let put = |tmd: &mut Vec<u8>, at: usize, bytes: &[u8]| {
+        tmd[at..at + bytes.len()].copy_from_slice(bytes)
+    };
+    put(&mut tmd, 0x000, &0x0001_0004u32.to_be_bytes());
+    put(&mut tmd, 0x140, b"Root-CA00000003-CP0000000b");
+    tmd[0x180] = 1;
+    put(&mut tmd, 0x18C, &title_id.to_be_bytes());
+    put(&mut tmd, 0x194, &0x40u32.to_be_bytes());
+    put(&mut tmd, 0x19A, &save_size.to_le_bytes());
+    put(&mut tmd, 0x1DC, &title_version.to_be_bytes());
+    put(&mut tmd, 0x1DE, &(contents.len() as u16).to_be_bytes());
+    for (i, (index, size, hash)) in contents.iter().enumerate() {
+        let at = 0xB04 + 0x30 * i;
+        put(&mut tmd, at, &u32::from(*index).to_be_bytes());
+        put(&mut tmd, at + 4, &index.to_be_bytes());
+        put(&mut tmd, at + 8, &size.to_be_bytes());
+        put(&mut tmd, at + 0x10, hash);
+    }
+    put(&mut tmd, 0x206, &(contents.len() as u16).to_be_bytes());
+    let records = Sha256::digest(&tmd[0xB04..]);
+    put(&mut tmd, 0x208, &records);
+    let infos = Sha256::digest(&tmd[0x204..0xB04]);
+    put(&mut tmd, 0x1E4, &infos);
+    tmd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_tmd_parses_back() {
+        let contents = [(0u16, 0x1000u64, [0x11u8; 32]), (1, 0x200, [0x22; 32])];
+        let bytes = super::build_tmd(0x0004_0000_0005_5E00, 0x0010, 0x80000, &contents);
+        assert_eq!(bytes.len(), 0xB04 + 0x30 * 2);
+        let tmd = Tmd::parse(&bytes).unwrap();
+        assert_eq!(tmd.issuer, "Root-CA00000003-CP0000000b");
+        assert_eq!(
+            (tmd.title_id, tmd.title_version, tmd.save_data_size),
+            (0x0004_0000_0005_5E00, 0x10, 0x80000)
+        );
+        let chunks: Vec<(u32, u16, u16, u64, [u8; 32])> = tmd
+            .contents
+            .iter()
+            .map(|c| (c.id, c.index, c.content_type, c.size, c.hash))
+            .collect();
+        assert_eq!(
+            chunks,
+            [(0, 0, 0, 0x1000, [0x11; 32]), (1, 1, 0, 0x200, [0x22; 32])]
+        );
+    }
     use crate::formats::FormatError;
     use crate::test_support::cia::build_tmd;
 
