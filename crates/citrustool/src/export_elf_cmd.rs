@@ -1,9 +1,10 @@
 //! `citrustool export-elf`: the game code of a project, a CXI or a CIA as an ARM ELF.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
+use citrus_core::detect::{FileKind, detect};
 use citrus_core::elf_export::{ElfSource, export_elf};
 use citrus_core::io::FileSource;
 use citrus_core::keys::KeySet;
@@ -31,11 +32,13 @@ pub fn run_export_elf(input: &Path, output: &Path, keys: Option<&Path>, force: b
             &cancel,
         )?
     } else {
-        let mut magic = [0u8; 0x104];
-        let is_ncch = std::fs::File::open(input)
-            .and_then(|mut file| file.read_exact(&mut magic))
-            .is_ok()
-            && &magic[0x100..] == b"NCCH";
+        let kind = detect(
+            &FileSource::open(input)
+                .map_err(|err| anyhow!("cannot open {}: {err}", input.display()))?,
+        )?;
+        if !matches!(kind, Some(FileKind::Cia | FileKind::Ncch)) {
+            bail!("{} is not {ACCEPTED}", input.display());
+        }
         let OptionalKeys {
             keys: key_set,
             file: key_file,
@@ -46,7 +49,7 @@ pub fn run_export_elf(input: &Path, output: &Path, keys: Option<&Path>, force: b
         }
         let source = FileSource::open(input)
             .map_err(|err| anyhow!("cannot open {}: {err}", input.display()))?;
-        if is_ncch {
+        if kind == Some(FileKind::Ncch) {
             let ncch = NcchReader::open(source, &key_set)?;
             export_elf(
                 ElfSource::Ncch(&ncch),
@@ -57,9 +60,7 @@ pub fn run_export_elf(input: &Path, output: &Path, keys: Option<&Path>, force: b
                 &cancel,
             )?
         } else {
-            let Ok(cia) = CiaReader::open(source) else {
-                bail!("{} is not {ACCEPTED}", input.display());
-            };
+            let cia = CiaReader::open(source)?;
             export_elf(
                 ElfSource::Cia(&cia),
                 &key_set,

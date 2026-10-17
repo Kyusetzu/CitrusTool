@@ -1,18 +1,19 @@
-//! `citrustool build`: a project back into its CIA.
+//! `citrustool build`: a project back into its CIA or NCCH.
 
 use std::io::{self, Write};
 use std::path::Path;
 
-use anyhow::{Result, anyhow};
-use citrus_core::build::{CryptoMode, build_cia, build_modified_cia};
-use citrus_core::io::FileSource;
+use anyhow::Result;
+use citrus_core::build::{
+    CryptoMode, build_cia, build_modified_cia, build_modified_ncch_file, build_ncch_file,
+};
 use citrus_core::keys::KeySet;
 use citrus_core::output::Cancel;
-use citrus_core::project::{LoadedProject, MANIFEST};
-use citrus_core::reader::CiaReader;
-use citrus_core::verify::{VerifyReport, verify_cia};
+use citrus_core::project::{Container, LoadedProject, MANIFEST};
+use citrus_core::verify::VerifyReport;
 
 use crate::keys_cmd::{OptionalKeys, optional_keys};
+use crate::open_cmd::verify_path;
 use crate::verify_cmd::{VerifyFailed, render_report};
 
 /// The flags of `citrustool build`.
@@ -27,15 +28,13 @@ pub struct BuildOptions {
 /// Verifies the CIA just built at `output`. A cancel now still exits as cancelled, but the
 /// message says that the CIA itself is complete.
 fn verify_built(output: &Path, keys: &KeySet, cancel: &Cancel) -> Result<VerifyReport> {
-    let source = FileSource::open(output)
-        .map_err(|err| anyhow!("cannot open {}: {err}", output.display()))?;
-    match verify_cia(&CiaReader::open(source)?, keys, cancel) {
+    match verify_path(output, keys, cancel) {
         Ok(report) => Ok(report),
-        Err(err) if cancel.is_cancelled() => Err(anyhow::Error::new(err).context(format!(
+        Err(err) if cancel.is_cancelled() => Err(err.context(format!(
             "{} is complete, but its verification was cancelled",
             output.display()
         ))),
-        Err(err) => Err(err.into()),
+        Err(err) => Err(err),
     }
 }
 
@@ -92,17 +91,18 @@ pub fn run_build(
         inputs.push(key_file);
     }
 
-    let summary = match mode {
-        None => build_cia(&loaded, &key_set, output, &inputs, options.force, &cancel)?,
-        Some(mode) => build_modified_cia(
-            &loaded,
-            mode,
-            &key_set,
-            output,
-            &inputs,
-            options.force,
-            &cancel,
-        )?,
+    let force = options.force;
+    let summary = match (loaded.manifest.container, mode) {
+        (Container::Cia, None) => build_cia(&loaded, &key_set, output, &inputs, force, &cancel)?,
+        (Container::Cia, Some(mode)) => {
+            build_modified_cia(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
+        }
+        (Container::Ncch, None) => {
+            build_ncch_file(&loaded, &key_set, output, &inputs, force, &cancel)?
+        }
+        (Container::Ncch, Some(mode)) => {
+            build_modified_ncch_file(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
+        }
     };
     let mut out = io::stdout();
     match mode {

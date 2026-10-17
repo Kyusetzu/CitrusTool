@@ -384,7 +384,9 @@ mod tests {
     use crate::error::ReadError;
     use crate::formats::FormatError;
     use sha2::{Digest, Sha256};
-    use std::{fs, io};
+    #[cfg(unix)]
+    use std::fs;
+    use std::io;
 
     #[test]
     fn slices_and_windows_read_at_offsets() {

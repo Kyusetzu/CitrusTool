@@ -1,31 +1,28 @@
-//! `citrustool verify`: structure, hashes, consistency and signatures of a CIA.
+//! `citrustool verify`: structure, hashes, consistency and signatures of a CIA or NCCH.
 
 use std::io::{self, Write};
 use std::path::Path;
 
-use anyhow::{Result, anyhow};
-use citrus_core::io::FileSource;
+use anyhow::Result;
 use citrus_core::output::Cancel;
-use citrus_core::reader::CiaReader;
-use citrus_core::verify::{VerifyReport, verify_cia};
+use citrus_core::verify::VerifyReport;
 
 use crate::info_cmd::load_keys;
+use crate::open_cmd::{supported_kind, verify_path};
 
 /// Why `verify` exits with a failure: the report found problems.
 #[derive(Debug, thiserror::Error)]
 #[error("verification found {0} problem(s)")]
 pub struct VerifyFailed(pub usize);
 
-/// `citrustool verify`: prints the report for the CIA at `file`. Fails when it has findings;
+/// `citrustool verify`: prints the report for the CIA or NCCH at `file`. Fails when it has findings;
 /// invalid signatures alone do not fail.
 pub fn run_verify(file: &Path, keys: Option<&Path>) -> Result<()> {
-    let source =
-        FileSource::open(file).map_err(|err| anyhow!("cannot open {}: {err}", file.display()))?;
-    let cia = CiaReader::open(source)?;
+    supported_kind(file)?;
     let keys = load_keys(keys)?;
     let cancel = Cancel::default();
     crate::signals::install(&cancel)?;
-    let report = verify_cia(&cia, &keys, &cancel)?;
+    let report = verify_path(file, &keys, &cancel)?;
     io::stdout().write_all(render_report(&report).as_bytes())?;
     if report.ok() {
         Ok(())

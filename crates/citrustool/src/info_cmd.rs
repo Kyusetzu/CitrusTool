@@ -1,30 +1,35 @@
-//! `citrustool info`: the structure of a CIA, its crypto and the state of its hashes.
+//! `citrustool info`: the structure of a CIA or NCCH, its crypto and the state of its hashes.
 
 use std::fmt::Display;
 use std::io::{self, Write};
 use std::path::Path;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use citrus_core::formats::exheader::CodeSegment;
-use citrus_core::info::{CiaInfo, ContentInfo, NcchInfo, inspect_cia};
-use citrus_core::io::FileSource;
+use citrus_core::info::{CiaInfo, ContentInfo, NcchInfo, inspect_cia, inspect_ncch_file};
+use citrus_core::io::ReadAt;
 use citrus_core::keys::{KeyName, KeySet};
-use citrus_core::reader::CiaReader;
 
 use crate::keys_cmd::optional_keys;
+use crate::open_cmd::{Opened, open_input};
 
-/// `citrustool info`: prints the structure of the CIA at `file`.
+/// `citrustool info`: prints the structure of the CIA or NCCH at `file`.
 ///
 /// Without `keys`, the default key file is used; when it does not exist, encrypted contents are
-/// shown as locked. The exit code is 0 whenever the CIA structure can be read.
+/// shown as locked. The exit code is 0 whenever the structure can be read.
 pub fn run_info(file: &Path, keys: Option<&Path>) -> Result<()> {
-    let source =
-        FileSource::open(file).map_err(|err| anyhow!("cannot open {}: {err}", file.display()))?;
-    // The CIA is read first, so a file that is not one gets its error without key notes.
-    let cia = CiaReader::open(source)?;
-    let keys = load_keys(keys)?;
-    io::stdout().write_all(render_info(&inspect_cia(&cia, &keys)).as_bytes())?;
+    let (opened, keys) = open_input(file, || load_keys(keys), |keys| keys)?;
+    let text = match opened {
+        Opened::Cia(cia) => render_info(&inspect_cia(&cia, &keys)),
+        Opened::Ncch(ncch) => render_ncch_file(ncch.source().len(), &inspect_ncch_file(&ncch)),
+    };
+    io::stdout().write_all(text.as_bytes())?;
     Ok(())
+}
+
+/// The report for a standalone NCCH of `size` bytes.
+fn render_ncch_file(size: u64, ncch: &NcchInfo) -> String {
+    format!("NCCH ({size:#X} bytes)\n{}", render_ncch(ncch))
 }
 
 /// The keys to read with: see [`optional_keys`]; without them encrypted contents are shown as

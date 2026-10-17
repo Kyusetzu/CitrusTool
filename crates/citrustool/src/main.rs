@@ -4,6 +4,7 @@ mod extract_cmd;
 mod info_cmd;
 mod keys_cmd;
 mod layeredfs_cmd;
+mod open_cmd;
 mod signals;
 mod verify_cmd;
 

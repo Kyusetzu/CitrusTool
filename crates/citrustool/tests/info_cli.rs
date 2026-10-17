@@ -79,7 +79,7 @@ fn info_with_a_missing_explicit_key_file_fails() {
 }
 
 #[test]
-fn info_rejects_a_file_that_is_not_a_cia() {
+fn info_rejects_a_file_it_does_not_know() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("zeros.bin");
     fs::write(&file, vec![0u8; 0x3000]).unwrap();
@@ -87,7 +87,10 @@ fn info_rejects_a_file_that_is_not_a_cia() {
         .args(["info".as_ref(), file.as_os_str()])
         .assert()
         .failure()
-        .stderr("error: the file is not a CIA file\n");
+        .stderr(format!(
+            "error: {}: not a file type CitrusTool knows\n",
+            file.display()
+        ));
 }
 
 #[test]
@@ -104,4 +107,31 @@ fn info_does_not_change_the_input() {
         .success();
     assert!(fs::read(&cia).unwrap() == before, "the input changed");
     assert_eq!(fs::metadata(&cia).unwrap().modified().unwrap(), modified);
+}
+
+#[test]
+fn unsupported_kind_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let firm = dir.path().join("native.firm");
+    let mut bytes = vec![0u8; 0x200];
+    bytes[..4].copy_from_slice(b"FIRM");
+    fs::write(&firm, &bytes).unwrap();
+    for command in ["info", "extract", "verify"] {
+        let mut cmd = citrustool(dir.path());
+        cmd.arg(command).arg(&firm);
+        if command == "extract" {
+            cmd.arg("-o").arg(dir.path().join("out"));
+        }
+        cmd.assert()
+            .failure()
+            .stderr(predicate::str::contains("FIRM files are not supported yet"));
+    }
+    let zeros = dir.path().join("zeros.bin");
+    fs::write(&zeros, vec![0u8; 0x200]).unwrap();
+    citrustool(dir.path())
+        .arg("info")
+        .arg(&zeros)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not a file type CitrusTool knows"));
 }
