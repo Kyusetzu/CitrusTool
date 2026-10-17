@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 use citrus_core::build::{
-    CryptoMode, build_cci_file, build_cci_from_cia_project, build_cia, build_cia_from_cci_project,
+    CryptoMode, build_cci_file, build_cci_from_cia_project, build_cia, build_cia_from_project,
     build_modified_cci_file, build_modified_cia, build_modified_ncch_file, build_ncch_file,
 };
 use citrus_core::keys::KeySet;
@@ -101,8 +101,8 @@ pub fn run_build(
     }
 
     let force = options.force;
-    if options.as_cia && loaded.manifest.container != Container::Cci {
-        bail!("--as cia needs a CCI project");
+    if options.as_cia && !matches!(loaded.manifest.container, Container::Cci | Container::Ncch) {
+        bail!("--as cia needs a CCI or NCCH project");
     }
     if options.as_cci && loaded.manifest.container != Container::Cia {
         bail!("--as cci needs a CIA project");
@@ -111,8 +111,8 @@ pub fn run_build(
         (Container::Cia, mode) if options.as_cci => {
             build_cci_from_cia_project(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
         }
-        (Container::Cci, mode) if options.as_cia => {
-            build_cia_from_cci_project(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
+        (Container::Cci | Container::Ncch, mode) if options.as_cia => {
+            build_cia_from_project(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
         }
         (Container::Cia, None) => build_cia(&loaded, &key_set, output, &inputs, force, &cancel)?,
         (Container::Cia, Some(mode)) => {
@@ -136,7 +136,9 @@ pub fn run_build(
         CryptoMode::NoCrypto => "unencrypted",
         CryptoMode::KeepCrypto => "encrypted like the original",
     };
-    let converted = if options.as_cia {
+    let converted = if options.as_cia && loaded.manifest.container == Container::Ncch {
+        Some("a CIA from the NCCH")
+    } else if options.as_cia {
         Some("a CIA from the CCI")
     } else if options.as_cci {
         Some("a CCI from the CIA")

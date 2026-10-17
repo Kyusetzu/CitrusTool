@@ -80,7 +80,7 @@ enum Command {
         /// Encrypt a changed project like the original (needs the keys)
         #[arg(long)]
         keep_crypto: bool,
-        /// What to build: the project's own kind, or (for a CCI project) an installable CIA
+        /// What to build: the project's own kind, or (for a CCI or NCCH project) an installable CIA
         #[arg(long = "as", value_enum, default_value = "same", value_name = "KIND")]
         as_kind: BuildAs,
     },
@@ -221,7 +221,7 @@ enum KeysCommand {
 enum BuildAs {
     /// The kind the project was extracted from
     Same,
-    /// A CIA (CCI projects only)
+    /// A CIA (CCI and NCCH projects only)
     Cia,
     /// A CCI (CIA projects of games only)
     Cci,

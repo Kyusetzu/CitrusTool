@@ -261,3 +261,33 @@ fn new_with_romfs_builds_and_edits() {
     );
     assert_eq!(fs::read(again.join("0000/romfs/a.txt")).unwrap(), b"hello");
 }
+
+#[test]
+fn homebrew_project_installs_as_cia() {
+    let setup = setup();
+    let icon = setup.dir.path().join("icon.smdh");
+    fs::write(&icon, smdh()).unwrap();
+    new(&setup, &["--icon", icon.to_str().unwrap()])
+        .assert()
+        .success();
+    let cia = setup.dir.path().join("x.cia");
+    citrustool(setup.dir.path())
+        .arg("build")
+        .arg(&setup.project)
+        .arg("-o")
+        .arg(&cia)
+        .args(["--as", "cia"])
+        .assert()
+        .success();
+    citrustool(setup.dir.path())
+        .arg("verify")
+        .arg(&cia)
+        .assert()
+        .success();
+    citrustool(setup.dir.path())
+        .arg("info")
+        .arg(&cia)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("000400000FF3FF00"));
+}

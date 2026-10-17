@@ -1,4 +1,5 @@
-//! Building a CCI project as an installable CIA (makerom's `-ccitocia`).
+//! Building a CCI or NCCH project as an installable CIA (makerom's `-ccitocia`, and `-f cia` of a
+//! single CXI or CFA).
 
 use std::io;
 use std::path::Path;
@@ -27,12 +28,14 @@ use crate::project::{Container, LoadedProject};
 /// (the card's update partition 7) is left out of the CIA, as makerom does by default.
 const UPDATE_CONTENT_TYPES: [u8; 2] = [1, 5];
 
-/// Builds the CCI `project` as a CIA at `target`: every partition but a system update becomes a
-/// content with the same index, stored without the CIA's encryption. With `mode` `None` (an unchanged project) each
+/// Builds the CCI or NCCH `project` as a CIA at `target`: every partition of a CCI but a system
+/// update becomes a content with the same index (an NCCH project's one NCCH becomes content 0),
+/// stored without the CIA's encryption. With `mode` `None` (an unchanged project) each
 /// NCCH is rebuilt exactly, encrypted as on the card; with `Some`, by the modified build. Ticket and
-/// TMD are generated (title ID from partition 0, title version from the CCI header, zero title key)
-/// and carry no valid signature, so installing needs signature patches.
-pub fn build_cia_from_cci_project(
+/// TMD are generated (title ID from content 0, title version from the CCI header or 0 for an NCCH,
+/// zero title key) and carry no valid signature, so installing needs signature patches. A CFA gets
+/// no meta section.
+pub fn build_cia_from_project(
     project: &LoadedProject,
     mode: Option<CryptoMode>,
     keys: &KeySet,
@@ -41,9 +44,9 @@ pub fn build_cia_from_cci_project(
     force: bool,
     cancel: &Cancel,
 ) -> Result<BuildSummary, BuildError> {
-    if project.manifest.container != Container::Cci {
+    if !matches!(project.manifest.container, Container::Cci | Container::Ncch) {
         return Err(BuildError::Invalid(format!(
-            "this is a {} project; only a CCI project can be built as a CIA",
+            "this is a {} project; only a CCI or NCCH project can be built as a CIA",
             project.manifest.container.name().to_uppercase()
         )));
     }
@@ -61,8 +64,13 @@ pub fn build_cia_from_cci_project(
         }
     }
     let root = &project.root;
-    let cci = project.manifest.cci_part()?;
-    let ncsd = NcsdHeader::parse(&read_all(root, &cci.header.file, CCI_HEADER_LEN)?)?;
+    let title_version = match project.manifest.container {
+        Container::Cci => {
+            let cci = project.manifest.cci_part()?;
+            NcsdHeader::parse(&read_all(root, &cci.header.file, CCI_HEADER_LEN)?)?.title_version
+        }
+        _ => 0,
+    };
     let patches = crate::layeredfs::read_patches(project)?;
     let code = crate::layeredfs::code_content(project).map(|(position, _)| position);
     if !patches.is_empty() && code.is_none() {
@@ -80,12 +88,12 @@ pub fn build_cia_from_cci_project(
     positions.sort_by_key(|&i| project.manifest.content[i].index);
     let Some(&first) = positions.first() else {
         return Err(BuildError::Invalid(
-            "the CCI has no game partition".to_string(),
+            "the project has no content to install (only a system update)".to_string(),
         ));
     };
     if project.manifest.content[first].index != 0 {
         return Err(BuildError::Invalid(
-            "the CCI has no partition 0".to_string(),
+            "the project has no content 0".to_string(),
         ));
     }
 
@@ -178,10 +186,10 @@ pub fn build_cia_from_cci_project(
         None => Vec::new(),
     };
     let indices: Vec<u16> = contents.iter().map(|c| c.index).collect();
-    let ticket = build_ticket(title_id, ncsd.title_version, &indices);
+    let ticket = build_ticket(title_id, title_version, &indices);
     let entries: Vec<(u16, u64, [u8; 32])> =
         contents.iter().map(|c| (c.index, c.size, c.hash)).collect();
-    let tmd = build_tmd(title_id, ncsd.title_version, save_size, &entries);
+    let tmd = build_tmd(title_id, title_version, save_size, &entries);
     let mut content_size = 0u64;
     for c in &contents {
         content_size = content_size.next_multiple_of(CONTENT_ALIGN) + c.size;

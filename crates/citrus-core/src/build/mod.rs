@@ -6,7 +6,7 @@ mod convert;
 pub mod modified;
 
 pub use cci::{build_cci_file, build_modified_cci_file};
-pub use convert::{build_cci_from_cia_project, build_cia_from_cci_project};
+pub use convert::{build_cci_from_cia_project, build_cia_from_project};
 pub use modified::CryptoMode;
 
 /// Contents of a CIA start at multiples of 0x40.
@@ -1803,7 +1803,7 @@ mod tests {
         mode: Option<CryptoMode>,
         keys: &KeySet,
     ) -> BuildSummary {
-        build_cia_from_cci_project(
+        build_cia_from_project(
             &load_project(root),
             mode,
             keys,
@@ -1867,7 +1867,7 @@ mod tests {
             let (dir, _image, root) = extracted_cci(&CciSpec::sample(&dummy_keys()));
             std::fs::write(root.join("0000/exefs/icon.bin"), vec![0x66; size]).unwrap();
             let target = dir.path().join("x.cia");
-            let err = build_cia_from_cci_project(
+            let err = build_cia_from_project(
                 &load_project(&root),
                 Some(CryptoMode::NoCrypto),
                 &KeySet::new(),
@@ -2673,5 +2673,48 @@ mod tests {
                 .unwrap()
                 .needs_keys()
         );
+    }
+
+    fn ncch_as_cia(ncch: &[u8]) -> (tempfile::TempDir, PathBuf, crate::verify::VerifyReport) {
+        let (dir, root) = extracted_ncch(ncch);
+        let project = LoadedProject::load(&root, &Cancel::default()).unwrap();
+        let target = dir.path().join("out.cia");
+        crate::build::convert::build_cia_from_project(
+            &project,
+            Some(CryptoMode::NoCrypto),
+            &KeySet::new(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        let report = verify_file(&target, &KeySet::new());
+        (dir, target, report)
+    }
+
+    #[test]
+    fn ncch_project_builds_as_cia() {
+        let ncch = build_ncch_spec(&NcchSpec::sample_cxi_with_romfs(false), &dummy_keys());
+        let (_dir, target, report) = ncch_as_cia(&ncch);
+        assert!(
+            report.ok() && report.skipped() == 0,
+            "{:?}",
+            report.findings
+        );
+        let cia = CiaReader::open(FileSource::open(&target).unwrap()).unwrap();
+        assert_eq!(cia.tmd().title_id, 0x0004_0000_00AB_C000);
+        assert_eq!(cia.tmd().contents.len(), 1);
+        assert_eq!(cia.tmd().contents[0].index, 0);
+        assert!(cia.layout().meta_offset.is_some());
+    }
+
+    #[test]
+    fn cfa_project_builds_as_cia_without_meta() {
+        let ncch = build_ncch_spec(&NcchSpec::sample_cfa_with_romfs(), &dummy_keys());
+        let (_dir, target, report) = ncch_as_cia(&ncch);
+        assert!(report.ok(), "{:?}", report.findings);
+        let cia = CiaReader::open(FileSource::open(&target).unwrap()).unwrap();
+        assert!(cia.layout().meta_offset.is_none());
     }
 }

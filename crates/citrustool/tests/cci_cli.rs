@@ -181,7 +181,9 @@ fn as_cia_on_a_cia_project_is_refused() {
     )
     .assert()
     .failure()
-    .stderr(predicate::str::contains("--as cia needs a CCI project"));
+    .stderr(predicate::str::contains(
+        "--as cia needs a CCI or NCCH project",
+    ));
 }
 
 #[test]
