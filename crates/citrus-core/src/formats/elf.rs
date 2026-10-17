@@ -4,7 +4,7 @@
 //! `(text.pages + rodata.pages) * 0x1000`; BSS follows the data in memory.
 
 use super::FormatError;
-use super::exheader::ExHeader;
+use super::exheader::{CodeSegment, ExHeader};
 
 const PAGE: u64 = 0x1000;
 const EHDR_LEN: usize = 52;
@@ -211,6 +211,217 @@ pub fn build_arm_elf(code: &[u8], exheader: &ExHeader) -> Result<Vec<u8>, Format
     Ok(elf)
 }
 
+/// The largest ELF [`parse_arm_elf`] is given: room for a code set at the 3DS's code limit.
+pub const MAX_ELF_SIZE: u64 = 0x800_0000;
+
+/// Where 3DS applications load their text segment.
+const APPLICATION_BASE: u32 = 0x0010_0000;
+const PT_LOAD: u32 = 1;
+/// makerom's `PF_CTRSDK` marker in `p_flags`; it says nothing about the access rights.
+const PF_CTRSDK: u32 = 0x8000_0000;
+
+/// The code set of an ARM ELF, as a CXI stores it: three segments, the BSS size, and `code.bin`
+/// with text at 0, rodata at `text.pages * 0x1000` and data at `(text.pages + rodata.pages) *
+/// 0x1000`, each padded with zeros to whole pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElfCode {
+    pub text: CodeSegment,
+    pub rodata: CodeSegment,
+    pub data: CodeSegment,
+    pub bss_size: u32,
+    pub code: Vec<u8>,
+}
+
+/// Why an ELF cannot become a 3DS code set.
+#[derive(Debug, thiserror::Error)]
+pub enum ElfError {
+    #[error("not an ELF file")]
+    NotElf,
+    #[error("not a 32-bit little-endian ARM ELF")]
+    NotArm32,
+    #[error("not an executable ELF (e_type is not ET_EXEC)")]
+    NotExecutable,
+    #[error("the ELF is larger than {MAX_ELF_SIZE:#x} bytes")]
+    TooLarge,
+    #[error("the ELF is truncated: {what} lies past its end")]
+    Truncated { what: &'static str },
+    #[error("the ELF has no text segment (a PT_LOAD with flags R+X and file data)")]
+    NoText,
+    #[error(
+        "program header {index}: flags {flags:#x} make a second segment of its kind or are not R+X, R or R+W"
+    )]
+    AmbiguousSegment { index: usize, flags: u32 },
+    #[error("program header {index}: {what}")]
+    BadSegment { index: usize, what: &'static str },
+    #[error("the entry point {entry:#x} is not the start of the text segment")]
+    NotAtCodeStart { entry: u32 },
+    #[error("3DS applications load at 0x00100000, but the text segment is at {address:#x}")]
+    WrongBase { address: u32 },
+}
+
+/// One `PT_LOAD` program header.
+struct Load {
+    index: usize,
+    offset: u32,
+    vaddr: u32,
+    filesz: u32,
+    memsz: u32,
+}
+
+/// Reads the code set of an ARM ELF (devkitARM/libctru homebrew), as makerom's `code.c` does but
+/// strictly: exactly one R+X `PT_LOAD` (text, at 0x00100000, holding the entry point), at most one
+/// R (rodata) and one R+W (data, its BSS is `p_memsz - p_filesz`), page-aligned and in that order.
+/// Any other `PT_LOAD` with contents is refused instead of being dropped; other header types are
+/// ignored. A missing rodata or data segment is empty and placed right after the one before.
+pub fn parse_arm_elf(bytes: &[u8]) -> Result<ElfCode, ElfError> {
+    if bytes.len() as u64 > MAX_ELF_SIZE {
+        return Err(ElfError::TooLarge);
+    }
+    if bytes.len() < 4 || bytes[..4] != [0x7F, b'E', b'L', b'F'] {
+        return Err(ElfError::NotElf);
+    }
+    if bytes.len() < EHDR_LEN {
+        return Err(ElfError::Truncated {
+            what: "the ELF header",
+        });
+    }
+    let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+    if bytes[4] != 1 || bytes[5] != 1 || u16_at(0x12) != EM_ARM {
+        return Err(ElfError::NotArm32);
+    }
+    if u16_at(0x10) != 2 {
+        return Err(ElfError::NotExecutable);
+    }
+    let entry = u32_at(0x18);
+    let (phoff, phentsize, phnum) = (
+        u64::from(u32_at(0x1C)),
+        u64::from(u16_at(0x2A)),
+        u64::from(u16_at(0x2C)),
+    );
+    if phnum > 0 && phentsize < PHDR_LEN as u64 {
+        return Err(ElfError::Truncated {
+            what: "a program header (e_phentsize is too small)",
+        });
+    }
+    if phoff + phentsize * phnum > bytes.len() as u64 {
+        return Err(ElfError::Truncated {
+            what: "the program header table",
+        });
+    }
+
+    let mut classes: [Option<Load>; 3] = [None, None, None];
+    for index in 0..phnum as usize {
+        let at = (phoff + phentsize * index as u64) as usize;
+        if u32_at(at) != PT_LOAD {
+            continue;
+        }
+        let load = Load {
+            index,
+            offset: u32_at(at + 4),
+            vaddr: u32_at(at + 8),
+            filesz: u32_at(at + 16),
+            memsz: u32_at(at + 20),
+        };
+        let flags = u32_at(at + 24) & !PF_CTRSDK;
+        if load.memsz == 0 && load.filesz == 0 {
+            continue;
+        }
+        let class = match flags {
+            5 => 0,
+            4 => 1,
+            6 => 2,
+            _ => return Err(ElfError::AmbiguousSegment { index, flags }),
+        };
+        if classes[class].is_some() {
+            return Err(ElfError::AmbiguousSegment { index, flags });
+        }
+        if load.filesz > load.memsz {
+            return Err(ElfError::BadSegment {
+                index,
+                what: "p_filesz is larger than p_memsz",
+            });
+        }
+        if u64::from(load.offset) + u64::from(load.filesz) > bytes.len() as u64 {
+            return Err(ElfError::Truncated {
+                what: "a segment's file data",
+            });
+        }
+        if u64::from(load.vaddr) % PAGE != 0 {
+            return Err(ElfError::BadSegment {
+                index,
+                what: "the address is not page-aligned",
+            });
+        }
+        if u64::from(load.vaddr) + u64::from(load.memsz) > 1 << 32 {
+            return Err(ElfError::BadSegment {
+                index,
+                what: "the segment runs past 4 GiB",
+            });
+        }
+        classes[class] = Some(load);
+    }
+    let [text, rodata, data] = classes;
+    let text = match text {
+        Some(text) if text.filesz > 0 => text,
+        _ => return Err(ElfError::NoText),
+    };
+    if text.vaddr != APPLICATION_BASE {
+        return Err(ElfError::WrongBase {
+            address: text.vaddr,
+        });
+    }
+    if entry != text.vaddr {
+        return Err(ElfError::NotAtCodeStart { entry });
+    }
+
+    let bss_size = data.as_ref().map_or(0, |data| data.memsz - data.filesz);
+    let pages = |size: u32| u32::try_from(u64::from(size).div_ceil(PAGE)).expect("< 2^20");
+    let mut code = Vec::new();
+    let mut segments = Vec::with_capacity(3);
+    // where the next segment may start: after the previous one's pages (text, rodata) or memory
+    let mut next = u64::from(text.vaddr);
+    for load in [Some(text), rodata, data] {
+        let Some(load) = load else {
+            segments.push(CodeSegment {
+                address: u32::try_from(next).map_err(|_| ElfError::BadSegment {
+                    index: 0,
+                    what: "the code set runs past 4 GiB",
+                })?,
+                pages: 0,
+                size: 0,
+            });
+            continue;
+        };
+        if u64::from(load.vaddr) < next {
+            return Err(ElfError::BadSegment {
+                index: load.index,
+                what: "the segment overlaps the one before or is out of order (text, rodata, data)",
+            });
+        }
+        let segment = CodeSegment {
+            address: load.vaddr,
+            pages: pages(load.filesz),
+            size: load.filesz,
+        };
+        let start = load.offset as usize;
+        code.extend_from_slice(&bytes[start..start + load.filesz as usize]);
+        code.resize(
+            code.len() + (u64::from(segment.pages) * PAGE) as usize - load.filesz as usize,
+            0,
+        );
+        next = u64::from(load.vaddr) + (u64::from(segment.pages) * PAGE).max(u64::from(load.memsz));
+        segments.push(segment);
+    }
+    Ok(ElfCode {
+        text: segments[0],
+        rodata: segments[1],
+        data: segments[2],
+        bss_size,
+        code,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,5 +586,249 @@ mod tests {
         for name in [".text", ".rodata", ".data", ".bss", ".shstrtab"] {
             assert!(names.contains(name), "{name}");
         }
+    }
+
+    /// The input of [`build_arm_elf`] as a parse should give it back: every byte past a segment's
+    /// file size zeroed.
+    fn padded_code() -> Vec<u8> {
+        let mut code = code();
+        for (start, size) in [(0, 0x1800), (0x2000, 0x800), (0x3000, 0x10)] {
+            let page_end = (start + size as usize).next_multiple_of(0x1000);
+            code[start + size as usize..page_end].fill(0);
+        }
+        code
+    }
+
+    #[test]
+    fn exported_elf_parses_back() {
+        let elf = build_arm_elf(&code(), &exheader()).unwrap();
+        let parsed = parse_arm_elf(&elf).unwrap();
+        let exheader = exheader();
+        assert_eq!(
+            (parsed.text, parsed.rodata, parsed.data, parsed.bss_size),
+            (
+                exheader.text,
+                exheader.rodata,
+                exheader.data,
+                exheader.bss_size
+            )
+        );
+        assert!(parsed.code == padded_code());
+    }
+
+    /// An ELF with the given `(type, flags, vaddr, filesz, memsz)` program headers; each segment's
+    /// bytes (a fill of its index + 1) start on their own page of the file.
+    fn raw_elf(entry: u32, headers: &[(u32, u32, u32, u32, u32)]) -> Vec<u8> {
+        let mut elf = vec![0x7F, b'E', b'L', b'F', 1, 1, 1];
+        elf.resize(16, 0);
+        let put16 = |elf: &mut Vec<u8>, v: u16| elf.extend_from_slice(&v.to_le_bytes());
+        let put32 = |elf: &mut Vec<u8>, v: u32| elf.extend_from_slice(&v.to_le_bytes());
+        put16(&mut elf, 2);
+        put16(&mut elf, 40);
+        put32(&mut elf, 1);
+        put32(&mut elf, entry);
+        put32(&mut elf, 52);
+        put32(&mut elf, 0);
+        put32(&mut elf, 0x0500_0000);
+        put16(&mut elf, 52);
+        put16(&mut elf, 32);
+        put16(&mut elf, headers.len() as u16);
+        put16(&mut elf, 40);
+        put16(&mut elf, 0);
+        put16(&mut elf, 0);
+        let offset = |i: usize| 0x1000 * (i as u32 + 1);
+        for (i, &(kind, flags, vaddr, filesz, memsz)) in headers.iter().enumerate() {
+            for v in [kind, offset(i), vaddr, vaddr, filesz, memsz, flags, 0x1000] {
+                put32(&mut elf, v);
+            }
+        }
+        for (i, &(_, _, _, filesz, _)) in headers.iter().enumerate() {
+            elf.resize(offset(i) as usize, 0);
+            elf.extend(std::iter::repeat_n(i as u8 + 1, filesz as usize));
+        }
+        elf
+    }
+
+    const LOAD: u32 = 1;
+    /// text, rodata and data as the 3dsx linker script lays them out.
+    fn standard() -> Vec<(u32, u32, u32, u32, u32)> {
+        vec![
+            (LOAD, 5, 0x100000, 0x1800, 0x1800),
+            (LOAD, 4, 0x102000, 0x800, 0x800),
+            (LOAD, 6, 0x103000, 0x10, 0x30),
+        ]
+    }
+
+    #[test]
+    fn standard_layout_parses() {
+        let parsed = parse_arm_elf(&raw_elf(0x100000, &standard())).unwrap();
+        assert_eq!(
+            parsed.text,
+            CodeSegment {
+                address: 0x100000,
+                pages: 2,
+                size: 0x1800
+            }
+        );
+        assert_eq!(
+            parsed.rodata,
+            CodeSegment {
+                address: 0x102000,
+                pages: 1,
+                size: 0x800
+            }
+        );
+        assert_eq!(
+            parsed.data,
+            CodeSegment {
+                address: 0x103000,
+                pages: 1,
+                size: 0x10
+            }
+        );
+        assert_eq!(parsed.bss_size, 0x20);
+        assert_eq!(parsed.code.len(), 0x4000);
+        assert_eq!(
+            (parsed.code[0], parsed.code[0x2000], parsed.code[0x3000]),
+            (1, 2, 3)
+        );
+        assert_eq!(parsed.code[0x1800], 0);
+    }
+
+    #[test]
+    fn other_header_types_and_sdk_bit_are_ignored() {
+        let mut headers = standard();
+        headers[1].1 |= 0x8000_0000;
+        headers.push((0x7000_0001, 4, 0x102100, 0x10, 0x10)); // PT_ARM_EXIDX
+        headers.push((LOAD, 6, 0x104000, 0, 0)); // empty PT_LOAD
+        assert!(parse_arm_elf(&raw_elf(0x100000, &headers)).is_ok());
+    }
+
+    #[test]
+    fn bss_only_data_keeps_its_bss() {
+        let mut headers = standard();
+        headers[2] = (LOAD, 6, 0x103000, 0, 0x2000);
+        let parsed = parse_arm_elf(&raw_elf(0x100000, &headers)).unwrap();
+        assert_eq!(
+            parsed.data,
+            CodeSegment {
+                address: 0x103000,
+                pages: 0,
+                size: 0
+            }
+        );
+        assert_eq!(parsed.bss_size, 0x2000);
+        assert_eq!(parsed.code.len(), 0x3000);
+    }
+
+    #[test]
+    fn missing_rodata_and_data_follow_the_text() {
+        let parsed = parse_arm_elf(&raw_elf(0x100000, &standard()[..1])).unwrap();
+        assert_eq!(
+            parsed.rodata,
+            CodeSegment {
+                address: 0x102000,
+                pages: 0,
+                size: 0
+            }
+        );
+        assert_eq!(
+            parsed.data,
+            CodeSegment {
+                address: 0x102000,
+                pages: 0,
+                size: 0
+            }
+        );
+        assert_eq!(parsed.bss_size, 0);
+    }
+
+    #[test]
+    fn ambiguous_segments_are_refused() {
+        for (extra, index) in [
+            ((LOAD, 5, 0x105000, 0x10, 0x10), 3), // a second R+X
+            ((LOAD, 7, 0x105000, 0x10, 0x10), 3), // R+W+X
+            ((LOAD, 2, 0x105000, 0x10, 0x10), 3), // W only
+        ] {
+            let mut headers = standard();
+            headers.push(extra);
+            match parse_arm_elf(&raw_elf(0x100000, &headers)) {
+                Err(ElfError::AmbiguousSegment { index: i, .. }) => assert_eq!(i, index),
+                other => panic!("{extra:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn broken_program_headers_are_errors() {
+        // file data past the end
+        let mut elf = raw_elf(0x100000, &standard());
+        let len = elf.len();
+        elf.truncate(len - 8);
+        assert!(parse_arm_elf(&elf).is_err());
+        // filesz > memsz
+        let mut headers = standard();
+        headers[1].4 = 0x10;
+        assert!(parse_arm_elf(&raw_elf(0x100000, &headers)).is_err());
+        // program header table past the end
+        let mut elf = raw_elf(0x100000, &standard());
+        elf[0x2C..0x2E].copy_from_slice(&0x7FFFu16.to_le_bytes());
+        assert!(parse_arm_elf(&elf).is_err());
+        let mut elf = raw_elf(0x100000, &standard());
+        elf[0x1C..0x20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_arm_elf(&elf).is_err());
+        // past 4 GiB, unaligned rodata, rodata below text, rodata inside the text pages
+        for (i, vaddr, memsz) in [
+            (2, 0xFFFF_F000, 0x2000),
+            (1, 0x102010, 0x800),
+            (1, 0x0F_F000, 0x800),
+            (1, 0x101000, 0x800),
+        ] {
+            let mut headers = standard();
+            headers[i].2 = vaddr;
+            headers[i].4 = memsz;
+            assert!(
+                parse_arm_elf(&raw_elf(0x100000, &headers)).is_err(),
+                "{vaddr:#x}"
+            );
+        }
+        // too short for a header
+        assert!(parse_arm_elf(&[0x7F, b'E', b'L', b'F']).is_err());
+    }
+
+    #[test]
+    fn wrong_identity_is_refused() {
+        let elf = raw_elf(0x100000, &standard());
+        let mut bad = elf.clone();
+        bad[3] = b'G';
+        assert!(matches!(parse_arm_elf(&bad), Err(ElfError::NotElf)));
+        let mut bad = elf.clone();
+        bad[4] = 2;
+        assert!(matches!(parse_arm_elf(&bad), Err(ElfError::NotArm32)));
+        let mut bad = elf.clone();
+        bad[5] = 2;
+        assert!(matches!(parse_arm_elf(&bad), Err(ElfError::NotArm32)));
+        let mut bad = elf.clone();
+        bad[0x12] = 62;
+        assert!(matches!(parse_arm_elf(&bad), Err(ElfError::NotArm32)));
+        let mut bad = elf.clone();
+        bad[0x10] = 3;
+        assert!(matches!(parse_arm_elf(&bad), Err(ElfError::NotExecutable)));
+        let mut headers = standard();
+        for h in &mut headers {
+            h.2 += 0x100000;
+        }
+        assert!(matches!(
+            parse_arm_elf(&raw_elf(0x200000, &headers)),
+            Err(ElfError::WrongBase { address: 0x200000 })
+        ));
+        assert!(matches!(
+            parse_arm_elf(&raw_elf(0x100004, &standard())),
+            Err(ElfError::NotAtCodeStart { entry: 0x100004 })
+        ));
+        assert!(matches!(
+            parse_arm_elf(&raw_elf(0x100000, &standard()[1..])),
+            Err(ElfError::NoText)
+        ));
     }
 }
