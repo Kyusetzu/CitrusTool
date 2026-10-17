@@ -168,7 +168,8 @@ pub struct CardLayout {
     pub writable_region: u64,
 }
 
-/// makerom's card choice for `used` bytes of partitions and a save of `save_size` bytes.
+/// makerom's card choice for `used` bytes of partitions and a save of `save_size` bytes (rounded
+/// first as makerom does: up to 128K, 512K or a whole MiB).
 pub fn card_layout(used: u64, save_size: u64) -> Result<CardLayout, FormatError> {
     const MIB: u64 = 1024 * 1024;
     const SIZES: [u64; 7] = [
@@ -180,6 +181,15 @@ pub fn card_layout(used: u64, save_size: u64) -> Result<CardLayout, FormatError>
         4096 * MIB,
         8192 * MIB,
     ];
+    // makerom's GetTitleSaveSize: a save takes 128K, 512K or whole MiB on a card
+    const KIB: u64 = 1024;
+    let save_size = match save_size {
+        0 => 0,
+        size if size < 128 * KIB => 128 * KIB,
+        size if size > 128 * KIB && size < 512 * KIB => 512 * KIB,
+        size if size > 512 * KIB => size.next_multiple_of(MIB),
+        size => size,
+    };
     let card2 = save_size >= MIB;
     let card_device = if save_size == 0 || card2 { 2 } else { 1 };
     // makerom's GetCciUnusedSize for Card2: space the card keeps for itself at its end
@@ -428,6 +438,19 @@ mod tests {
                 writable_region: 0xFFFF_FFFF * 0x200,
             }
         );
+    }
+
+    #[test]
+    fn save_sizes_are_rounded_like_makerom() {
+        // 64K → 128K: Card1 with NOR flash
+        let small = card_layout(0x0100_0000, 0x1_0000).unwrap();
+        assert_eq!((small.media_type, small.card_device), (1, 1));
+        // 768K → 1 MiB: Card2
+        let between = card_layout(0x0100_0000, 0xC_0000).unwrap();
+        assert_eq!((between.media_type, between.card_device), (2, 2));
+        // 1.5 MiB → 2 MiB: the save area moves down by 2 MiB, not 1.5
+        let odd = card_layout(0x6BB9_4000, 0x18_0000).unwrap();
+        assert_eq!(odd.writable_region, 0x8000_0000 - 147_324_928 - 0x20_0000);
     }
 
     #[test]
