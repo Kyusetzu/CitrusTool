@@ -2,14 +2,26 @@
 
 use std::cell::Cell;
 
+use citrustool::front::tone::{Tone, exceptions, verify_tones};
 use citrustool::ops::Outcome;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
-/// The lines of a report: notes (yellow), the text, then the result line (green or red).
+/// The colour of a report row of `tone` (the terminal's palette decides the shade).
+fn tone_style(tone: Tone) -> Style {
+    match tone {
+        Tone::Plain => Style::new(),
+        Tone::Warn => Style::new().fg(Color::Yellow),
+        Tone::Error | Tone::Failed => Style::new().fg(Color::Red),
+        Tone::Ok => Style::new().fg(Color::Green),
+    }
+}
+
+/// The lines of a report: the verdict or error first (green or red, with the number of
+/// exceptions), then the notes (yellow), then the text with its rows toned.
 pub fn lines(title: &str, outcome: &Result<Outcome, String>) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     match outcome {
@@ -19,32 +31,44 @@ pub fn lines(title: &str, outcome: &Result<Outcome, String>) -> Vec<Line<'static
             }
         }
         Ok(outcome) => {
+            let verifying = title.starts_with("verify");
+            let text: Vec<&str> = outcome.text.lines().collect();
+            let tones = if verifying {
+                verify_tones(&text)
+            } else {
+                Vec::new()
+            };
+            let count = exceptions(&tones);
+            let counted = match count {
+                0 => String::new(),
+                1 => ", 1 exception".to_string(),
+                n => format!(", {n} exceptions"),
+            };
+            let verdict = match &outcome.failure {
+                Some(failure) if verifying => {
+                    Some((format!("problems found: {failure:#}"), Color::Red))
+                }
+                Some(failure) => Some((format!("{failure:#}"), Color::Red)),
+                None if verifying => Some(("verified".to_string(), Color::Green)),
+                None => None,
+            };
+            if let Some((verdict, colour)) = verdict {
+                let mut spans = vec![Span::styled(verdict, Style::new().fg(colour))];
+                if !counted.is_empty() {
+                    spans.push(Span::styled(counted, Style::new().fg(Color::Yellow)));
+                }
+                lines.push(Line::from(spans));
+                lines.push(Line::from(""));
+            }
             for note in &outcome.notes {
                 lines.push(Line::styled(note.clone(), Style::new().fg(Color::Yellow)));
             }
             if !outcome.notes.is_empty() {
                 lines.push(Line::from(""));
             }
-            lines.extend(
-                outcome
-                    .text
-                    .lines()
-                    .map(|line| Line::from(line.to_string())),
-            );
-            let verifying = title.starts_with("verify");
-            match &outcome.failure {
-                Some(failure) if verifying => lines.push(Line::styled(
-                    format!("problems found: {failure:#}"),
-                    Style::new().fg(Color::Red),
-                )),
-                Some(failure) => lines.push(Line::styled(
-                    format!("{failure:#}"),
-                    Style::new().fg(Color::Red),
-                )),
-                None if verifying => {
-                    lines.push(Line::styled("verified", Style::new().fg(Color::Green)))
-                }
-                None => {}
+            for (i, line) in text.iter().enumerate() {
+                let tone = tones.get(i).copied().unwrap_or(Tone::Plain);
+                lines.push(Line::styled(line.to_string(), tone_style(tone)));
             }
         }
     }
@@ -67,7 +91,7 @@ pub fn draw(
     let start = scroll.min(lines.len().saturating_sub(height));
     let visible = lines[start..(start + height).min(lines.len())].to_vec();
     frame.render_widget(
-        Paragraph::new(visible).block(Block::bordered().title(format!(" {title} - Esc back "))),
+        Paragraph::new(visible).block(Block::bordered().title(format!(" Esc back · {title} "))),
         area,
     );
 }
@@ -151,6 +175,50 @@ mod tests {
         for width in 10..=80 {
             screen(&app, width, 24);
         }
+    }
+
+    #[test]
+    fn verdict_comes_first_with_its_exceptions() {
+        let text = format!(
+            "Signatures\n  {:<34}valid\n  {:<34}invalid (needs signature patches to install)\nresult: ok\n",
+            "TMD", "ticket"
+        );
+        let outcome = Ok(citrustool::ops::Outcome {
+            text,
+            notes: vec![],
+            failure: None,
+        });
+        let lines = super::lines("verify x.cia", &outcome);
+        assert_eq!(lines[0].to_string(), "verified, 1 exception");
+        let colours: Vec<_> = lines[0].spans.iter().map(|span| span.style.fg).collect();
+        assert_eq!(
+            colours,
+            [
+                Some(ratatui::style::Color::Green),
+                Some(ratatui::style::Color::Yellow)
+            ]
+        );
+        let ticket = lines
+            .iter()
+            .find(|l| l.to_string().contains("invalid"))
+            .unwrap();
+        assert_eq!(ticket.style.fg, Some(ratatui::style::Color::Yellow));
+        assert!(!lines.iter().skip(1).any(|l| l.to_string() == "verified"));
+    }
+
+    #[test]
+    fn the_way_back_survives_a_narrow_terminal() {
+        let mut app = App::new(".".into(), None);
+        app.screen = Screen::report(
+            "verify a very long title name (Europe) (En,Fr,De).cia".into(),
+            Ok(citrustool::ops::Outcome {
+                text: "x\n".into(),
+                notes: vec![],
+                failure: None,
+            }),
+        );
+        let text = screen(&app, 40, 13);
+        assert!(text.contains("Esc back"), "{text}");
     }
 
     #[test]

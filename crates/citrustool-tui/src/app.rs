@@ -23,6 +23,9 @@ pub const MIN_WIDTH: u16 = 40;
 pub const MIN_HEIGHT: u16 = HELP.len() as u16 + 2;
 
 /// The keys, for the help overlay.
+/// The width of the help's key column.
+const HELP_KEYS_WIDTH: usize = 20;
+
 pub const HELP: &[(&str, &str)] = &[
     ("Up/Down, PgUp/PgDn", "move or scroll"),
     ("Enter", "open the selected folder"),
@@ -398,7 +401,7 @@ impl App {
             }
         }
         let line = match &self.status {
-            Some(Status::Info(text)) => Line::styled(text.clone(), Style::new().fg(Color::Yellow)),
+            Some(Status::Info(text)) => Line::from(text.clone()),
             Some(Status::Error(text)) => Line::styled(text.clone(), Style::new().fg(Color::Red)),
             None => Line::from(format!(
                 "? help  q quit  keys: {}",
@@ -437,7 +440,13 @@ fn is_ctrl_c(key: &KeyEvent) -> bool {
 }
 
 fn draw_help(frame: &mut Frame, area: Rect) {
-    let width = 60.min(area.width);
+    // as wide as the longest line plus the border, but never wider than the terminal
+    let longest = HELP
+        .iter()
+        .map(|(_, what)| HELP_KEYS_WIDTH + 1 + what.chars().count())
+        .max()
+        .unwrap_or(0);
+    let width = (longest as u16 + 2).min(area.width);
     let height = (HELP.len() as u16 + 2).min(area.height);
     let popup = Rect {
         x: area.x + (area.width - width) / 2,
@@ -447,7 +456,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     };
     let lines: Vec<Line> = HELP
         .iter()
-        .map(|(keys, what)| Line::from(format!("{keys:<20} {what}")))
+        .map(|(keys, what)| Line::from(format!("{keys:<HELP_KEYS_WIDTH$} {what}")))
         .collect();
     frame.render_widget(Clear, popup);
     frame.render_widget(
@@ -586,6 +595,9 @@ pub(crate) mod tests {
         for keys in ["q", "Esc", "Enter", "i ", "x ", "b ", "v ", "k ", "Ctrl-C"] {
             assert!(text.contains(keys), "{keys}\n{text}");
         }
+        for (_, what) in HELP {
+            assert!(text.contains(what), "{what}\n{text}");
+        }
         app.handle(key(KeyCode::Char('x')));
         assert!(!app.help);
     }
@@ -631,6 +643,21 @@ pub(crate) mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn info_status_is_not_a_warning_colour() {
+        let mut app = App::new(".".into(), None);
+        app.status = Some(Status::Info("just so you know".into()));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let cell = (0..80)
+            .flat_map(|x| (0..24).map(move |y| (x, y)))
+            .find(|&(x, y)| buffer[(x, y)].symbol() == "j")
+            .map(|at| buffer[at].clone())
+            .unwrap();
+        assert_eq!(cell.fg, ratatui::style::Color::Reset);
     }
 
     #[test]

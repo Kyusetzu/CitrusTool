@@ -13,6 +13,7 @@ citrustool.workspace = true
 clap.workspace = true
 eframe.workspace = true
 rfd.workspace = true
+fontique = "0.11.1"
 
 [dev-dependencies]
 citrustool = { workspace = true, features = ["test-support"] }

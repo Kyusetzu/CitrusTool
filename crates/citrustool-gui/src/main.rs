@@ -25,6 +25,9 @@ struct Cli {
     keys: Option<PathBuf>,
 }
 
+/// Where the GUI remembers the theme choice, in CitrusTool's config folder.
+const THEME_FILE: &str = "gui-theme";
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let dir = match cli.dir.map_or_else(std::env::current_dir, Ok) {
@@ -37,14 +40,24 @@ fn main() -> ExitCode {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("CitrusTool")
-            .with_inner_size([1100.0, 700.0]),
+            .with_inner_size([1100.0, 700.0])
+            .with_min_inner_size([640.0, 420.0]),
         ..Default::default()
     };
-    let state = GuiState::new(dir, cli.keys);
+    let mut state = GuiState::new(dir, cli.keys);
+    state.theme_file = citrus_core::keys::default_config_dir().map(|d| d.join(THEME_FILE));
+    if let Some(file) = &state.theme_file {
+        state.theme = citrustool_gui::theme::load_preference(file);
+    }
     match eframe::run_native(
         "CitrusTool",
         options,
-        Box::new(|_| Ok(Box::new(GuiApp { state }))),
+        Box::new(|cc| {
+            // the fonts apply from the first pass on, before anything is laid out
+            citrustool_gui::theme::install_fonts(&cc.egui_ctx, true);
+            citrustool_gui::theme::install_style(&cc.egui_ctx, state.theme);
+            Ok(Box::new(GuiApp { state }))
+        }),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

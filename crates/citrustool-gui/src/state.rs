@@ -9,6 +9,7 @@ use citrus_core::output::Cancel;
 use citrustool::front::jobs::Job;
 use citrustool::front::listing::{DETECT_PER_TICK, DETECT_TIME_PER_TICK, EntryKind, Listing};
 use citrustool::front::requests::{BuildRequest, ExtractRequest};
+use citrustool::front::tone::{Tone, exceptions, verify_tones};
 use citrustool::ops::Outcome;
 
 /// The last line of a report.
@@ -26,6 +27,8 @@ pub struct Report {
     pub title: String,
     pub notes: Vec<String>,
     pub lines: Vec<String>,
+    /// The tone of each line of a verify report (empty for other reports).
+    pub tones: Vec<Tone>,
     pub result: ResultLine,
 }
 
@@ -38,6 +41,7 @@ impl Report {
                 title,
                 notes,
                 lines: Vec::new(),
+                tones: Vec::new(),
                 result: ResultLine::Failed(format!("{err:#}")),
             },
             Ok(outcome) => {
@@ -48,14 +52,26 @@ impl Report {
                     None if verifying => ResultLine::Verified,
                     None => ResultLine::None,
                 };
+                let lines: Vec<String> = outcome.text.lines().map(str::to_string).collect();
+                let tones = if verifying {
+                    verify_tones(&lines)
+                } else {
+                    Vec::new()
+                };
                 Report {
                     title,
                     notes,
-                    lines: outcome.text.lines().map(str::to_string).collect(),
+                    lines,
+                    tones,
                     result,
                 }
             }
         }
+    }
+
+    /// How many rows of a verify report are exceptions (warnings or problems).
+    pub fn exceptions(&self) -> usize {
+        exceptions(&self.tones)
     }
 
     /// The whole report as text, for copying.
@@ -103,6 +119,10 @@ pub struct GuiState {
     pub path_input: String,
     /// Scroll the folder list so that the selection is visible on the next frame.
     pub reveal_selection: bool,
+    /// Light, dark or the system's choice.
+    pub theme: eframe::egui::ThemePreference,
+    /// Where the theme choice is remembered (none in tests).
+    pub theme_file: Option<PathBuf>,
     job: Option<(Job, Instant)>,
     /// After the running action succeeds, select this new entry.
     select_after: Option<PathBuf>,
@@ -132,9 +152,24 @@ impl GuiState {
             scroll_to: None,
             path_input: String::new(),
             reveal_selection: true,
+            theme: eframe::egui::ThemePreference::System,
+            theme_file: None,
             job: None,
             select_after: None,
             closing: None,
+        }
+    }
+
+    /// Switches to `theme` and remembers it; a theme that cannot be remembered still applies.
+    pub fn set_theme(&mut self, theme: eframe::egui::ThemePreference) {
+        self.theme = theme;
+        if let Some(file) = &self.theme_file
+            && let Err(err) = crate::theme::save_preference(file, theme)
+        {
+            self.status = Some(Status::Error(format!(
+                "cannot remember the theme in {}: {err}",
+                file.display()
+            )));
         }
     }
 

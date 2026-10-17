@@ -1,0 +1,397 @@
+//! The GUI's look: monochrome Material 3 in light and dark. Neutral tones carry every surface and
+//! control; the only hues are muted status colours, and only on status text.
+
+use std::path::Path;
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle, Theme,
+    ThemePreference, Vec2,
+};
+
+/// The Material 3 colour roles CitrusTool uses, from the neutral tonal palette.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub surface: Color32,
+    pub container_lowest: Color32,
+    pub container_low: Color32,
+    pub container: Color32,
+    pub container_high: Color32,
+    pub container_highest: Color32,
+    pub on_surface: Color32,
+    pub on_surface_variant: Color32,
+    pub outline: Color32,
+    pub outline_variant: Color32,
+    /// The fill of the one primary action per view: the strongest neutral, not a hue.
+    pub primary: Color32,
+    pub on_primary: Color32,
+    pub error: Color32,
+    pub warn: Color32,
+    pub ok: Color32,
+}
+
+const fn grey(v: u8) -> Color32 {
+    Color32::from_rgb(v, v, v)
+}
+
+/// The palette of `theme`.
+pub fn palette(theme: Theme) -> Palette {
+    match theme {
+        Theme::Light => Palette {
+            surface: grey(0xF9),
+            container_lowest: grey(0xFF),
+            container_low: grey(0xF3),
+            container: grey(0xEE),
+            container_high: grey(0xE8),
+            container_highest: grey(0xE2),
+            on_surface: grey(0x1B),
+            on_surface_variant: grey(0x47),
+            outline: grey(0x77),
+            outline_variant: grey(0xC6),
+            primary: grey(0x1B),
+            on_primary: grey(0xFF),
+            error: Color32::from_rgb(0xBA, 0x1A, 0x1A),
+            warn: Color32::from_rgb(0x7A, 0x54, 0x00),
+            ok: Color32::from_rgb(0x2B, 0x67, 0x2D),
+        },
+        Theme::Dark => Palette {
+            surface: grey(0x13),
+            container_lowest: grey(0x0E),
+            container_low: grey(0x1B),
+            container: grey(0x1F),
+            container_high: grey(0x2A),
+            container_highest: grey(0x35),
+            on_surface: grey(0xE2),
+            on_surface_variant: grey(0xC6),
+            outline: grey(0x91),
+            outline_variant: grey(0x47),
+            primary: grey(0xE2),
+            on_primary: grey(0x1B),
+            error: Color32::from_rgb(0xFF, 0xB4, 0xAB),
+            warn: Color32::from_rgb(0xE9, 0xC2, 0x7A),
+            ok: Color32::from_rgb(0x9C, 0xD4, 0x9A),
+        },
+    }
+}
+
+/// The named font family for medium-weight titles and buttons.
+pub const MEDIUM: &str = "medium";
+
+/// The egui style of `theme`: the palette, Material shapes and spacing, and the type scale.
+pub fn style(theme: Theme) -> egui::Style {
+    let p = palette(theme);
+    let mut style = egui::Style::default();
+    let v = &mut style.visuals;
+    *v = match theme {
+        Theme::Light => egui::Visuals::light(),
+        Theme::Dark => egui::Visuals::dark(),
+    };
+    v.panel_fill = p.surface;
+    v.window_fill = p.container_high;
+    v.window_stroke = Stroke::NONE;
+    v.window_corner_radius = CornerRadius::same(28);
+    v.window_shadow = Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(if theme == Theme::Dark { 120 } else { 48 }),
+    };
+    v.popup_shadow = Shadow {
+        offset: [0, 4],
+        blur: 12,
+        spread: 0,
+        color: Color32::from_black_alpha(if theme == Theme::Dark { 100 } else { 36 }),
+    };
+    v.menu_corner_radius = CornerRadius::same(4);
+    v.faint_bg_color = p.container_low;
+    v.extreme_bg_color = p.container_lowest;
+    v.text_edit_bg_color = Some(p.container_lowest);
+    v.code_bg_color = p.container;
+    v.hyperlink_color = p.on_surface;
+    v.warn_fg_color = p.warn;
+    v.error_fg_color = p.error;
+    v.weak_text_color = Some(p.on_surface_variant);
+    v.selection.bg_fill = p.container_highest;
+    v.selection.stroke = Stroke::new(1.0, p.on_surface);
+    v.text_cursor.stroke = Stroke::new(2.0, p.on_surface);
+    v.striped = false;
+    v.indent_has_left_vline = false;
+
+    let radius = CornerRadius::same(8);
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = p.surface;
+    w.noninteractive.weak_bg_fill = p.surface;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, p.outline_variant);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, p.on_surface);
+    w.noninteractive.corner_radius = radius;
+    let states = [
+        (&mut w.inactive, p.container_high, p.outline),
+        (&mut w.hovered, p.container_highest, p.on_surface_variant),
+        (&mut w.active, p.container_highest, p.on_surface),
+        (&mut w.open, p.container_highest, p.on_surface),
+    ];
+    for (state, fill, stroke) in states {
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+        state.bg_stroke = Stroke::new(1.0, stroke);
+        state.fg_stroke = Stroke::new(1.0, p.on_surface);
+        state.corner_radius = radius;
+        state.expansion = 0.0;
+    }
+
+    let s = &mut style.spacing;
+    s.item_spacing = Vec2::new(8.0, 6.0);
+    s.button_padding = Vec2::new(16.0, 6.0);
+    s.interact_size = Vec2::new(40.0, 28.0);
+    s.window_margin = Margin::same(24);
+    s.menu_margin = Margin::same(8);
+    s.combo_height = 300.0;
+
+    style.text_styles = [
+        (
+            TextStyle::Small,
+            FontId::new(12.0, FontFamily::Proportional),
+        ),
+        (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+        (
+            TextStyle::Button,
+            FontId::new(14.0, FontFamily::Name(MEDIUM.into())),
+        ),
+        (
+            TextStyle::Heading,
+            FontId::new(20.0, FontFamily::Name(MEDIUM.into())),
+        ),
+        (
+            TextStyle::Monospace,
+            FontId::new(13.0, FontFamily::Monospace),
+        ),
+    ]
+    .into();
+    style
+}
+
+/// Font definitions with the [`MEDIUM`] family (egui's proportional fonts, so the style works
+/// without system fonts); [`install`] puts the platform's UI face in front where it finds one.
+pub fn fonts() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    let proportional = fonts.families[&FontFamily::Proportional].clone();
+    fonts
+        .families
+        .insert(FontFamily::Name(MEDIUM.into()), proportional);
+    fonts
+}
+
+/// Gives `ctx` the fonts the styles need (with the platform's UI face when `system_fonts`).
+/// They apply from the next pass, so [`install_style`] follows once a pass has run.
+pub fn install_fonts(ctx: &egui::Context, system_fonts: bool) {
+    let mut fonts = fonts();
+    if system_fonts {
+        add_system_ui_font(&mut fonts);
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// Applies both themes' styles to `ctx` and follows `preference`; the fonts from
+/// [`install_fonts`] must be active.
+pub fn install_style(ctx: &egui::Context, preference: ThemePreference) {
+    ctx.set_style_of(Theme::Light, style(Theme::Light));
+    ctx.set_style_of(Theme::Dark, style(Theme::Dark));
+    ctx.set_theme(preference);
+}
+
+/// Puts the platform's UI face (regular for text, medium for titles and buttons) in front of
+/// egui's own fonts, which stay as the fallback for glyphs it lacks.
+fn add_system_ui_font(fonts: &mut egui::FontDefinitions) {
+    use fontique::{
+        Attributes, Collection, CollectionOptions, FontStyle, FontWeight, FontWidth, GenericFamily,
+        QueryFamily, QueryStatus, SourceCache,
+    };
+    let mut collection = Collection::new(CollectionOptions {
+        shared: false,
+        system_fonts: true,
+    });
+    let mut cache = SourceCache::default();
+    let mut find = |weight: FontWeight| {
+        let mut query = collection.query(&mut cache);
+        query.set_families([QueryFamily::Generic(GenericFamily::SystemUi)]);
+        query.set_attributes(Attributes::new(
+            FontWidth::NORMAL,
+            FontStyle::Normal,
+            weight,
+        ));
+        let mut found = None;
+        query.matches_with(|font| {
+            found = Some((font.blob.as_ref().to_vec(), font.index));
+            QueryStatus::Stop
+        });
+        found
+    };
+    for (name, weight, family) in [
+        ("system-ui", FontWeight::NORMAL, FontFamily::Proportional),
+        (
+            "system-ui-medium",
+            FontWeight::MEDIUM,
+            FontFamily::Name(MEDIUM.into()),
+        ),
+    ] {
+        if let Some((data, index)) = find(weight) {
+            let mut data = egui::FontData::from_owned(data);
+            data.index = index;
+            fonts.font_data.insert(name.into(), data.into());
+            if let Some(list) = fonts.families.get_mut(&family) {
+                list.insert(0, name.into());
+            }
+        }
+    }
+}
+
+/// Reads the remembered theme choice from `file`; anything unreadable means "follow the system".
+pub fn load_preference(file: &Path) -> ThemePreference {
+    match std::fs::read_to_string(file).as_deref().map(str::trim) {
+        Ok("light") => ThemePreference::Light,
+        Ok("dark") => ThemePreference::Dark,
+        _ => ThemePreference::System,
+    }
+}
+
+/// Remembers `preference` in `file`, creating its folder.
+pub fn save_preference(file: &Path, preference: ThemePreference) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let text = match preference {
+        ThemePreference::Light => "light",
+        ThemePreference::Dark => "dark",
+        ThemePreference::System => "system",
+    };
+    std::fs::write(file, format!("{text}\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(c: Color32) -> f64 {
+        let channel = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    fn grey(c: Color32) -> bool {
+        c.r() == c.g() && c.g() == c.b()
+    }
+
+    const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
+
+    #[test]
+    fn text_meets_aa_on_every_surface() {
+        for theme in THEMES {
+            let p = palette(theme);
+            let surfaces = [
+                p.surface,
+                p.container_low,
+                p.container,
+                p.container_high,
+                p.container_highest,
+            ];
+            let texts = [p.on_surface, p.on_surface_variant, p.error, p.warn, p.ok];
+            for surface in surfaces {
+                for text in texts {
+                    let ratio = contrast(text, surface);
+                    assert!(
+                        ratio >= 4.5,
+                        "{theme:?}: {text:?} on {surface:?} is {ratio:.2}"
+                    );
+                }
+                let ratio = contrast(p.outline, surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{theme:?}: outline on {surface:?} is {ratio:.2}"
+                );
+            }
+            // the selected row and segment are filled with primary: a state that must show
+            for surface in [p.surface, p.container_low] {
+                let ratio = contrast(p.primary, surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{theme:?}: selection on {surface:?} is {ratio:.2}"
+                );
+            }
+            let ratio = contrast(p.on_primary, p.primary);
+            assert!(ratio >= 4.5, "{theme:?}: on-primary is {ratio:.2}");
+        }
+    }
+
+    #[test]
+    fn nothing_but_status_has_a_hue() {
+        for theme in THEMES {
+            let p = palette(theme);
+            for c in [
+                p.surface,
+                p.container_lowest,
+                p.container_low,
+                p.container,
+                p.container_high,
+                p.container_highest,
+                p.on_surface,
+                p.on_surface_variant,
+                p.outline,
+                p.outline_variant,
+                p.primary,
+                p.on_primary,
+            ] {
+                assert!(grey(c), "{theme:?}: {c:?} has a hue");
+            }
+            let v = style(theme).visuals;
+            assert_eq!(v.dark_mode, theme == Theme::Dark);
+            let w = &v.widgets;
+            for c in [
+                v.panel_fill,
+                v.window_fill,
+                v.extreme_bg_color,
+                v.faint_bg_color,
+                v.code_bg_color,
+                v.hyperlink_color,
+                v.selection.bg_fill,
+                v.selection.stroke.color,
+                w.noninteractive.fg_stroke.color,
+                w.inactive.weak_bg_fill,
+                w.inactive.bg_fill,
+                w.hovered.weak_bg_fill,
+                w.active.weak_bg_fill,
+                w.open.weak_bg_fill,
+            ] {
+                assert!(grey(c), "{theme:?}: style colour {c:?} has a hue");
+            }
+            assert_eq!(v.error_fg_color, p.error);
+            assert_eq!(v.warn_fg_color, p.warn);
+        }
+    }
+
+    #[test]
+    fn the_theme_choice_is_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sub").join("gui-theme");
+        assert_eq!(load_preference(&file), ThemePreference::System);
+        for choice in [
+            ThemePreference::Dark,
+            ThemePreference::Light,
+            ThemePreference::System,
+        ] {
+            save_preference(&file, choice).unwrap();
+            assert_eq!(load_preference(&file), choice);
+        }
+        std::fs::write(&file, "purple").unwrap();
+        assert_eq!(load_preference(&file), ThemePreference::System);
+    }
+}

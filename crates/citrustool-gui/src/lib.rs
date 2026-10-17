@@ -2,6 +2,7 @@
 //! arguments and opens the window; tests drive the state and the UI headless.
 
 pub mod state;
+pub mod theme;
 pub mod ui;
 
 /// The eframe application: the state, advanced in `logic` (which eframe also runs while the
