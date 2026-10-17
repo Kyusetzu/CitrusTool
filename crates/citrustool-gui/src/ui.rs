@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Color32, RichText, Ui};
 
-use crate::state::{GuiState, ResultLine, Status};
+use crate::state::{GuiState, ResultLine, ScrollTo, Status};
 use citrus_core::detect::FileKind;
 use citrustool::front::listing::EntryKind;
 
@@ -150,14 +150,22 @@ fn folder_list(ui: &mut Ui, state: &mut GuiState) {
 }
 
 fn report(ui: &mut Ui, state: &mut GuiState) {
+    let jump = state.scroll_to.take();
     let Some(report) = &state.report else {
         ui.label("Select a title or a project, then choose an action below.");
         return;
     };
+    let mut clicked = None;
     ui.horizontal(|ui| {
         ui.heading(&report.title);
         if ui.button("Copy").clicked() {
             ui.ctx().copy_text(report.text());
+        }
+        if ui.button("Top").clicked() {
+            clicked = Some(ScrollTo::Top);
+        }
+        if ui.button("Bottom").clicked() {
+            clicked = Some(ScrollTo::Bottom);
         }
     });
     for note in &report.notes {
@@ -176,17 +184,27 @@ fn report(ui: &mut Ui, state: &mut GuiState) {
         }
     }
     ui.separator();
+    // only the visible rows are laid out, so a report of any length draws quickly
     let row = ui.text_style_height(&egui::TextStyle::Monospace);
-    egui::ScrollArea::both().auto_shrink(false).show_rows(
-        ui,
-        row,
-        report.lines.len(),
-        |ui, rows| {
-            for line in &report.lines[rows] {
-                ui.label(RichText::new(line).monospace());
-            }
-        },
-    );
+    let mut area = egui::ScrollArea::both().auto_shrink(false);
+    match jump {
+        Some(ScrollTo::Top) => area = area.vertical_scroll_offset(0.0),
+        Some(ScrollTo::Bottom) => {
+            let pitch = row + ui.spacing().item_spacing.y;
+            area = area.vertical_scroll_offset(pitch * report.lines.len() as f32);
+        }
+        None => {}
+    }
+    area.show_rows(ui, row, report.lines.len(), |ui, rows| {
+        for line in &report.lines[rows] {
+            ui.label(RichText::new(line).monospace());
+        }
+    });
+    // a jump clicked now is applied on the next frame
+    if clicked.is_some() {
+        state.scroll_to = clicked;
+        ui.ctx().request_repaint();
+    }
 }
 
 fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
@@ -217,7 +235,12 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
         ui.separator();
         if let Some((what, elapsed)) = state.running() {
             ui.spinner();
-            ui.label(format!("{what} … {}s", elapsed.as_secs()));
+            let closing = if state.is_closing() {
+                " (cancelling to close)"
+            } else {
+                ""
+            };
+            ui.label(format!("{what} … {}s{closing}", elapsed.as_secs()));
             if ui.button("Cancel").clicked() {
                 state.cancel();
             }
@@ -413,5 +436,121 @@ pub(crate) mod tests {
             state.tick();
         }
         assert!(!state.is_busy());
+    }
+
+    #[test]
+    fn info_report_shows_the_cli_text() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Info").click();
+        harness.run();
+        assert!(
+            harness
+                .query_all_by_label_contains("0004000000ABC000")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("Title ID")
+                .next()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn verify_marks_problems() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Verify").click();
+        harness.run();
+        harness.get_by_label("verified");
+        let mut bytes = std::fs::read(f.dir.path().join("game.cia")).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xFF;
+        std::fs::write(f.dir.path().join("game.cia"), bytes).unwrap();
+        harness.get_by_label("Verify").click();
+        harness.run();
+        harness.get_by_label_contains("problems found");
+    }
+
+    #[test]
+    fn notes_come_first() {
+        let mut state = GuiState::new(".".into(), None);
+        state.run_now = true;
+        state.start("noting", |_| {
+            citrustool::notes::note("note: from the action");
+            Ok(citrustool::ops::Outcome {
+                text: "done".into(),
+                notes: Vec::new(),
+                failure: None,
+            })
+        });
+        let report = state.report.as_ref().unwrap();
+        assert_eq!(report.notes, ["note: from the action"]);
+        assert_eq!(report.lines, ["done"]);
+        let harness = harness(state);
+        harness.get_by_label("note: from the action");
+    }
+
+    #[test]
+    fn worker_panic_is_an_error_report() {
+        let mut state = GuiState::new(".".into(), None);
+        state.start("boom", |_| panic!("kaputt"));
+        for _ in 0..400 {
+            state.tick();
+            if state.running().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        match &state.report.as_ref().unwrap().result {
+            ResultLine::Failed(text) => assert!(text.contains("kaputt"), "{text}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn huge_report_scrolls_to_its_end() {
+        let mut state = GuiState::new(".".into(), None);
+        state.run_now = true;
+        let text: String = (0..70_000).map(|i| format!("line {i}\n")).collect();
+        state.start("huge", move |_| {
+            Ok(citrustool::ops::Outcome {
+                text,
+                notes: Vec::new(),
+                failure: None,
+            })
+        });
+        let mut harness = harness(state);
+        assert!(harness.query_by_label("line 69999").is_none());
+        harness.get_by_label("Bottom").click();
+        // the jump scrolls with an animation over a few frames
+        harness.run_steps(20);
+        harness.get_by_label("line 69999");
+        let started = std::time::Instant::now();
+        harness.step();
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    }
+
+    #[test]
+    fn closing_cancels_the_running_action() {
+        let mut state = GuiState::new(".".into(), None);
+        state.start("waiting", |cancel: &Cancel| {
+            while !cancel.is_cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(citrus_core::build::BuildError::Cancelled.into())
+        });
+        assert!(!state.can_close());
+        state.request_close();
+        for _ in 0..400 {
+            state.tick();
+            if state.can_close() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(state.can_close());
     }
 }

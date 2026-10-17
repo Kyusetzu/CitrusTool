@@ -97,10 +97,24 @@ pub struct GuiState {
     pub status: Option<Status>,
     /// Run actions on the UI thread (tests and headless use).
     pub run_now: bool,
+    /// Where the report view should jump on the next frame.
+    pub scroll_to: Option<ScrollTo>,
     job: Option<(Job, Instant)>,
     /// After the running action succeeds, select this new entry.
     select_after: Option<PathBuf>,
+    /// The window was asked to close while an action ran; when.
+    closing: Option<Instant>,
 }
+
+/// A jump in the report view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollTo {
+    Top,
+    Bottom,
+}
+
+/// How long closing waits for a cancelled action to end.
+pub const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl GuiState {
     pub fn new(dir: PathBuf, keys: Option<PathBuf>) -> GuiState {
@@ -111,8 +125,10 @@ impl GuiState {
             dialog: None,
             status: None,
             run_now: false,
+            scroll_to: None,
             job: None,
             select_after: None,
+            closing: None,
         }
     }
 
@@ -171,6 +187,26 @@ impl GuiState {
         };
         self.job = Some((job, Instant::now()));
         self.tick();
+    }
+
+    /// The window was asked to close: cancel the running action and close once it has ended.
+    pub fn request_close(&mut self) {
+        self.cancel();
+        self.closing.get_or_insert_with(Instant::now);
+    }
+
+    /// Whether a close was requested.
+    pub fn is_closing(&self) -> bool {
+        self.closing.is_some()
+    }
+
+    /// Whether the window may close now: no action runs, or the cancelled one did not end in
+    /// [`CLOSE_WAIT`].
+    pub fn can_close(&self) -> bool {
+        self.job.is_none()
+            || self
+                .closing
+                .is_some_and(|since| since.elapsed() > CLOSE_WAIT)
     }
 
     pub fn cancel(&mut self) {
