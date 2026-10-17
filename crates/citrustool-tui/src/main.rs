@@ -1,15 +1,9 @@
 //! `citrustool-tui`: a terminal UI for CitrusTool's info, verify, extract and build.
 
-mod app;
-mod browser;
-mod dialog;
-mod report;
-mod terminal;
-mod worker;
-
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use citrustool_tui::{app, terminal};
 use clap::Parser;
 
 #[derive(Parser)]

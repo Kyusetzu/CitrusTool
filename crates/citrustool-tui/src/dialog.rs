@@ -124,7 +124,7 @@ impl Dialog {
         }
     }
 
-    /// Building `project` into `<project name>.<extension>` beside it.
+    /// Building `project` into `<project name>-build.<extension>` beside it.
     pub fn build(project: &Path) -> Result<Dialog> {
         let manifest_path = project.join(MANIFEST);
         let text = std::fs::read_to_string(&manifest_path)
@@ -192,9 +192,11 @@ impl Dialog {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "build".into());
+            // never the extracted source's name: after `extract game.cia` the project is `game/`,
+            // and `game.cia` would be overwritten with "replace" on
             *output = TextField::new(
                 &project
-                    .with_file_name(format!("{name}.{ext}"))
+                    .with_file_name(format!("{name}-build.{ext}"))
                     .display()
                     .to_string(),
             );
@@ -547,7 +549,7 @@ mod tests {
         }
         let dialog = Dialog::build(&f.dir.path().join("cxi-project")).unwrap();
         assert!(
-            dialog.output().ends_with("cxi-project.cxi"),
+            dialog.output().ends_with("cxi-project-build.cxi"),
             "{}",
             dialog.output()
         );
@@ -562,7 +564,7 @@ mod tests {
         let text = screen(&app, 120, 60);
         assert!(text.contains("identical to the source"), "{text}");
         assert!(
-            std::fs::read(f.dir.path().join("project.cia")).unwrap()
+            std::fs::read(f.dir.path().join("project-build.cia")).unwrap()
                 == std::fs::read(f.dir.path().join("game.cia")).unwrap()
         );
     }
@@ -591,5 +593,19 @@ mod tests {
         field.end();
         field.insert('!');
         assert_eq!(field.value(), "zäy/x!");
+    }
+
+    #[test]
+    fn build_default_never_names_the_extracted_source() {
+        let f = fixture();
+        let mut app = app_at(f.dir.path(), &f.keys, "game.cia");
+        app.handle(key(KeyCode::Char('x')));
+        app.handle(key(KeyCode::Enter));
+        let dialog = Dialog::build(&f.dir.path().join("game")).unwrap();
+        assert_ne!(
+            PathBuf::from(dialog.output()),
+            f.dir.path().join("game.cia"),
+            "the default build output is the source"
+        );
     }
 }
