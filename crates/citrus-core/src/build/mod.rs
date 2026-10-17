@@ -77,33 +77,13 @@ pub enum BuildError {
     Cancelled,
 }
 
-/// Whether `target` (which may not exist yet) lies inside the folder `root`.
+/// Whether `target` (which may not exist yet) lies inside the folder `root`, judged on the path
+/// it really goes to ([`crate::output::resolve_target`]).
 pub(crate) fn is_inside(root: &Path, target: &Path) -> bool {
     let Ok(root) = std::fs::canonicalize(root) else {
         return false;
     };
-    let Ok(absolute) = std::path::absolute(target) else {
-        return false;
-    };
-    // Canonicalize the deepest existing ancestor and append the rest.
-    let mut probe = absolute.as_path();
-    let mut rest = Vec::new();
-    loop {
-        if let Ok(canonical) = std::fs::canonicalize(probe) {
-            let full = rest
-                .iter()
-                .rev()
-                .fold(canonical, |path, name| path.join(name));
-            return full.starts_with(&root);
-        }
-        match (probe.parent(), probe.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_owned());
-                probe = parent;
-            }
-            _ => return false,
-        }
-    }
+    crate::output::resolve_target(target).is_ok_and(|resolved| resolved.starts_with(&root))
 }
 
 impl From<FormatError> for BuildError {
@@ -2731,5 +2711,17 @@ mod tests {
         let (_dir, target, _) = ncch_as_cia(&cfa);
         let cia = CiaReader::open(FileSource::open(&target).unwrap()).unwrap();
         assert_eq!(cia.tmd().title_version, 0);
+    }
+
+    #[test]
+    fn is_inside_sees_through_dotdot_after_a_missing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pin");
+        std::fs::create_dir_all(root.join(".citrus")).unwrap();
+        assert!(is_inside(
+            &root,
+            &dir.path().join("nothere/../pin/.citrus/ticket.bin")
+        ));
+        assert!(!is_inside(&root, &dir.path().join("pin/../elsewhere.cia")));
     }
 }

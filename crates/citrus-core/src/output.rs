@@ -67,6 +67,52 @@ pub enum OutputError {
     Io { target: PathBuf, source: io::Error },
 }
 
+/// The path an output really goes to: the existing part of `target`'s folder canonicalized (its
+/// symlinks and `..` resolved on disk), a `..` after a missing folder applied lexically (the
+/// missing folder would be created and left again), and the final name kept as given, so that a
+/// symlink there is replaced, not followed. Every check of an output runs on this path; `nope/..`
+/// can then neither hide a target from them nor leave a stray `nope` folder.
+pub fn resolve_target(target: &Path) -> io::Result<PathBuf> {
+    use std::path::Component;
+    let name = match target.components().next_back() {
+        Some(Component::Normal(name)) => name.to_os_string(),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the output must end in a file or folder name (not '.', '..' or a root)",
+            ));
+        }
+    };
+    let absolute = std::path::absolute(target)?;
+    let parent = absolute.parent().unwrap_or(Path::new("/"));
+    let mut resolved = PathBuf::new();
+    let mut exists = true;
+    for component in parent.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // `resolved` is canonical while it exists (no symlinks), so its parent is lexical
+                resolved.pop();
+                if !exists {
+                    exists = fs::symlink_metadata(&resolved).is_ok();
+                }
+            }
+            Component::Normal(part) => {
+                resolved.push(part);
+                if exists {
+                    match fs::canonicalize(&resolved) {
+                        Ok(canonical) => resolved = canonical,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => exists = false,
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+    }
+    Ok(resolved.join(name))
+}
+
 /// Writes `target` atomically with the content produced by `write`.
 ///
 /// `inputs` are the files the operation reads. If `target` is any of them (also
@@ -90,6 +136,8 @@ where
         target: target.to_path_buf(),
         source,
     };
+    let resolved = resolve_target(target).map_err(io_error)?;
+    let target = resolved.as_path();
 
     check_target(target, inputs, options.force)?;
 
@@ -247,6 +295,11 @@ impl DirWriter {
         force: bool,
         replaceable: &Replaceable,
     ) -> Result<DirWriter, OutputError> {
+        let resolved = resolve_target(target).map_err(|source| OutputError::Io {
+            target: target.to_path_buf(),
+            source,
+        })?;
+        let target = resolved.as_path();
         check_dir_target(target, inputs, force, replaceable)?;
         let parent = match target.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
@@ -930,5 +983,55 @@ mod tests {
             b"old"
         );
         assert!(err.to_string().contains(&old.display().to_string()));
+    }
+
+    #[test]
+    fn dotdot_through_a_missing_folder_cannot_replace_a_non_project() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/letter.txt"), b"precious").unwrap();
+        let sneaky = dir.path().join("nope/../docs");
+        assert!(DirWriter::create(&sneaky, &[], true).is_err());
+        assert_eq!(
+            std::fs::read(dir.path().join("docs/letter.txt")).unwrap(),
+            b"precious"
+        );
+        assert!(!dir.path().join("nope").exists());
+    }
+
+    #[test]
+    fn dotdot_through_a_missing_folder_cannot_reach_an_input() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("games")).unwrap();
+        let input = dir.path().join("games/upd.cia");
+        std::fs::write(&input, b"input").unwrap();
+        assert!(matches!(
+            DirWriter::create(&dir.path().join("nope/../games"), &[&input], true),
+            Err(OutputError::ContainsInput { .. })
+        ));
+        let result = write_file_atomic(
+            &dir.path().join("nope/../games/upd.cia"),
+            &[&input],
+            WriteOptions {
+                force: true,
+                private: false,
+            },
+            |w| w.write_all(b"clobbered"),
+        );
+        assert!(
+            matches!(result, Err(OutputError::OverlapsInput { .. })),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(&input).unwrap(), b"input");
+        assert!(!dir.path().join("nope").exists());
+    }
+
+    #[test]
+    fn a_dotdot_path_writes_where_it_points_without_extra_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        write_text(&dir.path().join("nope/../out.txt"), &[], false).unwrap();
+        assert!(dir.path().join("out.txt").exists());
+        assert!(!dir.path().join("nope").exists());
+        assert!(write_text(&dir.path().join("x/.."), &[], false).is_err());
     }
 }
