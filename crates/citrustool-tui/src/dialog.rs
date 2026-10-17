@@ -79,6 +79,7 @@ impl TextField {
     }
 }
 
+use citrustool::front::guide::{self, Target};
 use citrustool::front::requests::field;
 pub use citrustool::front::requests::{
     Action, BUILD_MODES, BuildKind, BuildMode, BuildRequest, ExtractRequest,
@@ -112,13 +113,23 @@ impl Dialog {
 
     /// Building `project` into `<project name>-build.<extension>` beside it.
     pub fn build(project: &Path) -> Result<Dialog> {
-        let request = BuildRequest::new(project)?;
+        let mut request = BuildRequest::new(project)?;
+        Target::Emulator.apply(&mut request);
         let output = TextField::new(&request.output);
+        // the output has the focus; the target row is one up
         Ok(Dialog::Build {
             request,
             output,
-            focus: 0,
+            focus: 1,
         })
+    }
+
+    /// What a build dialog builds for, if its settings match a target.
+    pub fn target(&self) -> Option<Target> {
+        match self {
+            Dialog::Extract { .. } => None,
+            Dialog::Build { request, .. } => guide::target_of(request),
+        }
     }
 
     /// The build kinds the project allows, as the CLI's `--as` rules.
@@ -138,7 +149,7 @@ impl Dialog {
     fn field_count(&self) -> usize {
         match self {
             Dialog::Extract { .. } => 2,
-            Dialog::Build { .. } => 5,
+            Dialog::Build { .. } => 6,
         }
     }
 
@@ -178,9 +189,21 @@ impl Dialog {
                 output,
                 focus,
             } => match focus {
-                0 => edit(output, key, &mut request.edited),
-                1 => request.mode = cycle(&BUILD_MODES, request.mode, key),
-                2 => {
+                0 => {
+                    let targets = guide::targets(request);
+                    let current = guide::target_of(request).unwrap_or(targets[0]);
+                    let next = cycle(&targets, current, key);
+                    if guide::target_of(request) != Some(next) {
+                        request.output = output.value();
+                        next.apply(request);
+                        if !request.edited {
+                            *output = TextField::new(&request.output);
+                        }
+                    }
+                }
+                1 => edit(output, key, &mut request.edited),
+                2 => request.mode = cycle(&BUILD_MODES, request.mode, key),
+                3 => {
                     let next = cycle(&request.kinds(), request.kind, key);
                     if next != request.kind {
                         request.output = output.value();
@@ -190,7 +213,7 @@ impl Dialog {
                         }
                     }
                 }
-                3 => toggle(&mut request.replace, key),
+                4 => toggle(&mut request.replace, key),
                 _ => toggle(&mut request.verify, key),
             },
         }
@@ -211,7 +234,7 @@ impl Dialog {
             Dialog::Build {
                 request,
                 output,
-                focus: 0,
+                focus: 1,
             } => (output, Some(&mut request.edited)),
             _ => return,
         };
@@ -263,6 +286,13 @@ impl Dialog {
                 output,
                 focus,
             } => {
+                let target = guide::target_of(request);
+                rows.push((
+                    "Target".into(),
+                    target
+                        .map_or("(see Crypto and Build as)", Target::label)
+                        .into(),
+                ));
                 rows.push((field::OUTPUT.into(), output.shown(field_width)));
                 rows.push((field::CRYPTO.into(), request.mode.label().into()));
                 rows.push((field::BUILD_AS.into(), request.kind.label().into()));
@@ -286,6 +316,10 @@ impl Dialog {
                 }
             })
             .collect();
+        if let Some(target) = self.target() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(format!("  {}", target.explain())));
+        }
         lines.push(Line::from(""));
         lines.push(Line::from(
             "Tab next  Space toggle  Left/Right choose  Enter run  Esc cancel",
@@ -330,7 +364,7 @@ fn cycle<T: Copy + PartialEq>(choices: &[T], current: T, key: KeyEvent) -> T {
     }
 }
 
-fn edit(field: &mut TextField, key: KeyEvent, edited: &mut bool) {
+pub(crate) fn edit(field: &mut TextField, key: KeyEvent, edited: &mut bool) {
     match key.code {
         // Ctrl- and Alt-combinations are commands elsewhere, never text
         KeyCode::Char(_)
@@ -432,10 +466,39 @@ mod tests {
     }
 
     #[test]
+    fn build_target_row_chooses_where_it_runs() {
+        let f = fixture();
+        let mut app = app_at(f.dir.path(), &f.keys, "project/");
+        app.handle(key(KeyCode::Char('b')));
+        let text = screen(&app, 160, 40);
+        assert!(text.contains("Target"), "{text}");
+        assert!(text.contains("For the emulator"), "{text}");
+        assert!(text.contains(Target::Emulator.explain()), "{text}");
+        app.handle(key(KeyCode::Up));
+        app.handle(key(KeyCode::Right));
+        let text = screen(&app, 160, 40);
+        assert!(text.contains("For the console"), "{text}");
+    }
+
+    #[test]
+    fn a_build_says_what_to_do_next() {
+        let f = fixture();
+        let mut app = app_at(f.dir.path(), &f.keys, "project/");
+        app.handle(key(KeyCode::Char('b')));
+        app.handle(key(KeyCode::Enter));
+        let text = screen(&app, 160, 60);
+        assert!(text.contains("Built project-build.cia"), "{text}");
+        assert!(text.contains("Install it in AzaharPlus"), "{text}");
+    }
+
+    #[test]
     fn build_dialog_builds_identically() {
         let f = fixture();
         let mut app = app_at(f.dir.path(), &f.keys, "project/");
         app.handle(key(KeyCode::Char('b')));
+        // an unchanged project built for the console is the source again
+        app.handle(key(KeyCode::Up));
+        app.handle(key(KeyCode::Right));
         app.handle(key(KeyCode::Enter));
         let text = screen(&app, 120, 60);
         assert!(text.contains("identical to the source"), "{text}");

@@ -94,12 +94,18 @@ fn tui_handles_a_real_title() {
     app.handle(key(KeyCode::Enter));
     report_ok(&app, "extract");
     app.handle(key(KeyCode::Esc));
-    assert_eq!(app.browser.selected().unwrap().name, "update/");
+    // the project is named after the title: the update's name, kind and version
+    let project = app.browser.selected().unwrap().name.clone();
+    assert!(project.ends_with("Update v6.1.0/"), "{project}");
     app.handle(key(KeyCode::Char('b')));
+    // an unchanged project built for the console is the source again
+    app.handle(key(KeyCode::Up));
+    app.handle(key(KeyCode::Right));
     app.handle(key(KeyCode::Enter));
     report_ok(&app, "build");
+    let built = dir.join(format!("{}-build.cia", project.trim_end_matches('/')));
     assert!(
-        fs::read(dir.join("update-build.cia")).unwrap() == fs::read(&cia).unwrap(),
+        fs::read(&built).unwrap() == fs::read(&cia).unwrap(),
         "the build differs from the source"
     );
     println!(

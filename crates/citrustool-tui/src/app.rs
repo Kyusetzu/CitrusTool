@@ -5,16 +5,18 @@ use std::time::Instant;
 
 use anyhow::Result;
 use citrus_core::output::Cancel;
+use citrustool::front::guide::{self, Target};
+use citrustool::front::setup;
 use citrustool::ops::Outcome;
 use ratatui::Frame;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style};
-use ratatui::text::Line;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::browser::{Browser, Draw, EntryKind};
-use crate::dialog::Dialog;
+use crate::dialog::{Dialog, TextField};
 use crate::worker::Job;
 
 /// The smallest terminal the layout is drawn in.
@@ -31,9 +33,10 @@ pub const HELP: &[(&str, &str)] = &[
     ("Enter", "open the selected folder"),
     ("i", "info of the selected title or project"),
     ("v", "verify the selected title"),
-    ("x", "extract the selected title into a project"),
-    ("b", "build the selected project"),
-    ("k", "key status"),
+    ("x", "unpack the selected title into a project"),
+    ("b", "build the selected project (choose the target)"),
+    ("s", "setup: keys, seeds, how to play"),
+    ("k", "key details"),
     ("Esc", "back, or cancel the running action"),
     ("Ctrl-C", "cancel the running action, or quit"),
     ("?", "this help"),
@@ -55,6 +58,17 @@ pub enum Screen {
         started: Instant,
     },
     Dialog(Dialog),
+    /// Setup: the guide, and a path being typed for one of its actions.
+    Setup(Option<(SetupInput, TextField)>),
+}
+
+/// What a path typed on the setup screen is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupInput {
+    /// A console dump folder to derive the keys from.
+    Dump,
+    /// An Azahar or Citra key file to import.
+    KeyFile,
 }
 
 impl Screen {
@@ -91,6 +105,10 @@ pub struct App {
     quit: bool,
     /// After the running action succeeds, select this new entry in the browser.
     select_after: Option<PathBuf>,
+    /// The running action is a build: its output and target, for the next step after it.
+    building: Option<(PathBuf, Option<Target>)>,
+    /// Use the default key file when no `keys` is given (the app; tests leave it off).
+    pub default_keys: bool,
     /// The report's visible height and line count at the last draw, for paging.
     view: std::cell::Cell<(usize, usize)>,
 }
@@ -108,8 +126,19 @@ impl App {
             job: None,
             quit: false,
             select_after: None,
+            building: None,
+            default_keys: false,
             view: std::cell::Cell::new((0, 0)),
         }
+    }
+
+    /// The key file in use: the one given, or the default one when the app allows it.
+    pub fn key_file(&self) -> Option<PathBuf> {
+        self.keys.clone().or_else(|| {
+            self.default_keys
+                .then(citrus_core::keys::default_key_file)
+                .flatten()
+        })
     }
 
     pub fn should_quit(&self) -> bool {
@@ -164,11 +193,13 @@ impl App {
         match result {
             Err(err) if job.is_cancelled() && citrustool::is_cancelled(&err) => {
                 self.select_after = None;
+                self.building = None;
                 self.screen = Screen::Browser;
                 self.status = Some(Status::Info(format!("{}: cancelled", job.what)));
             }
             Err(err) => {
                 self.select_after = None;
+                self.building = None;
                 self.status = Some(Status::Error(format!("{}: failed", job.what)));
                 let mut text = notes.join("\n");
                 if !text.is_empty() {
@@ -181,7 +212,25 @@ impl App {
                 outcome.notes.splice(0..0, notes);
                 self.status = None;
                 self.reselect();
+                let built = self.building.take();
                 self.screen = Screen::report(job.what, Ok(outcome));
+                if let (Some((output, target)), Screen::Report { lines, .. }) =
+                    (built, &mut self.screen)
+                {
+                    let name = output
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let mut head = vec![Line::styled(
+                        format!("Built {name}"),
+                        Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+                    )];
+                    if let Some(target) = target {
+                        head.push(Line::from(target.next_step().to_string()));
+                    }
+                    head.push(Line::from(""));
+                    lines.splice(0..0, head);
+                }
             }
         }
     }
@@ -225,8 +274,31 @@ impl App {
             }
             return;
         }
+        if let Screen::Setup(input) = &mut self.screen {
+            match (input.as_mut(), key.code) {
+                (Some(_), KeyCode::Esc) => *input = None,
+                (Some((what, field)), KeyCode::Enter) => {
+                    let (what, path) = (*what, PathBuf::from(field.value().trim()));
+                    self.run_setup(what, path);
+                }
+                (Some((_, field)), _) => crate::dialog::edit(field, key, &mut false),
+                (None, KeyCode::Char('d')) => {
+                    *input = Some((SetupInput::Dump, TextField::new("")));
+                }
+                (None, KeyCode::Char('m')) => {
+                    *input = Some((SetupInput::KeyFile, TextField::new("")));
+                }
+                (None, KeyCode::Esc | KeyCode::Char('q')) => self.screen = Screen::Browser,
+                (None, KeyCode::Char('?')) => self.help = true,
+                _ => {}
+            }
+            return;
+        }
         match key.code {
             KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('s') if matches!(self.screen, Screen::Browser) => {
+                self.screen = Screen::Setup(None);
+            }
             KeyCode::Char('q') if matches!(self.screen, Screen::Browser) => self.quit = true,
             KeyCode::Esc => self.back(),
             KeyCode::Char('k') => {
@@ -275,9 +347,27 @@ impl App {
             return;
         };
         let output = dialog.output_in(&self.browser.dir);
+        self.building =
+            matches!(dialog, Dialog::Build { .. }).then(|| (output.clone(), dialog.target()));
         self.select_after = Some(output);
         let (what, action) = dialog.action(self.keys.clone(), &self.browser.dir);
         self.start(what, action);
+    }
+
+    /// Runs a setup action on the typed `path` into the key file in use.
+    fn run_setup(&mut self, what: SetupInput, path: PathBuf) {
+        let Some(target) = self.key_file() else {
+            self.status = Some(Status::Error("no key file to write to".into()));
+            return;
+        };
+        match what {
+            SetupInput::Dump => self.start("keys from the console dump", move |_| {
+                setup::derive_from_dump(&path, &target, false)
+            }),
+            SetupInput::KeyFile => self.start("key import", move |_| {
+                setup::import_key_file(&path, &target, false)
+            }),
+        }
     }
 
     /// Lists the browser's folder again and selects what the last action wrote, if it is there.
@@ -399,21 +489,90 @@ impl App {
                 self.browser.draw(frame, main);
                 dialog.draw(frame, main);
             }
+            Screen::Setup(input) => self.draw_setup(frame, main, input.as_ref()),
         }
         let line = match &self.status {
             Some(Status::Info(text)) => Line::from(text.clone()),
             Some(Status::Error(text)) => Line::styled(text.clone(), Style::new().fg(Color::Red)),
-            None => Line::from(format!(
-                "? help  q quit  keys: {}",
-                self.keys
-                    .as_ref()
-                    .map_or_else(|| "default".to_string(), |path| path.display().to_string())
-            )),
+            None => Line::from(self.footer()),
         };
         frame.render_widget(Paragraph::new(line), status);
         if self.help {
             draw_help(frame, area);
         }
+    }
+}
+
+impl App {
+    /// The keys for what the selection offers, then the rest.
+    fn footer(&self) -> String {
+        let selected = match &self.screen {
+            Screen::Browser => self.browser.selected().map(|e| &e.kind),
+            _ => None,
+        };
+        let jobs = match selected {
+            Some(EntryKind::Title(_)) => "x unpack  i info  v verify  ",
+            Some(EntryKind::Project) => "b build  i info  ",
+            _ => "",
+        };
+        format!("{jobs}s setup  ? help  q quit")
+    }
+
+    /// The setup screen: the guide, its two actions, and the path being typed.
+    fn draw_setup(&self, frame: &mut Frame, area: Rect, input: Option<&(SetupInput, TextField)>) {
+        let key_file = self.key_file();
+        let shown = key_file
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("keys.txt"));
+        let keys = key_file.as_deref().and_then(setup::keys_ready);
+        let seeds = key_file.as_deref().is_some_and(setup::seeddb_ready);
+        let mut lines = Vec::new();
+        for section in guide::setup_sections(&shown, keys, seeds) {
+            let mut head = vec![Span::styled(
+                section.title,
+                Style::new().add_modifier(Modifier::BOLD),
+            )];
+            if let Some(status) = section.status {
+                let style = if status.starts_with("Ready") {
+                    Style::new().fg(Color::Green)
+                } else {
+                    crate::report::warn_style()
+                };
+                head.push(Span::raw("  "));
+                head.push(Span::styled(status, style));
+            }
+            lines.push(Line::from(head));
+            lines.extend(
+                section
+                    .lines
+                    .into_iter()
+                    .map(|l| Line::from(format!("  {l}"))),
+            );
+            if section.title == "Keys" {
+                lines.push(Line::from(
+                    "  d  use a console dump      m  import a key file",
+                ));
+            }
+            lines.push(Line::from(""));
+        }
+        if let Some((what, field)) = input {
+            let label = match what {
+                SetupInput::Dump => "Dump folder: ",
+                SetupInput::KeyFile => "Key file: ",
+            };
+            let width = usize::from(area.width).saturating_sub(4 + label.len());
+            lines.push(Line::styled(
+                format!("{label}{}", field.shown(width)),
+                Style::new().add_modifier(Modifier::BOLD),
+            ));
+            lines.push(Line::from("Enter run  Esc cancel"));
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(ratatui::widgets::Wrap { trim: false })
+                .block(Block::bordered().title(" Esc back · setup ")),
+            area,
+        );
     }
 }
 
@@ -660,6 +819,56 @@ pub(crate) mod tests {
             .map(|at| buffer[at].clone())
             .unwrap();
         assert_eq!(cell.fg, ratatui::style::Color::Reset);
+    }
+
+    #[test]
+    fn footer_follows_the_selection() {
+        let f = crate::browser::tests::fixture();
+        let at = |name: &str| {
+            let mut app = App::new(f.dir.path().into(), Some(f.keys.clone()));
+            while app.browser.selected().unwrap().name != name {
+                app.handle(key(KeyCode::Down));
+            }
+            screen(&app, 120, 24)
+        };
+        let title = at("game.cia");
+        assert!(
+            title.contains("x unpack") && title.contains("v verify"),
+            "{title}"
+        );
+        let project = at("project/");
+        assert!(
+            project.contains("b build") && !project.contains("x unpack"),
+            "{project}"
+        );
+        assert!(at("..").contains("s setup"));
+    }
+
+    #[test]
+    fn setup_screen_shows_the_guide_and_imports_keys() {
+        let f = crate::browser::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("cfg/keys.txt");
+        let mut app = App::new(f.dir.path().into(), Some(target.clone()));
+        app.run_now = true;
+        app.handle(key(KeyCode::Char('s')));
+        let text = screen(&app, 140, 50);
+        for part in [
+            "Keys",
+            "Seeds",
+            "Playing",
+            "d  use a console dump",
+            "m  import a key file",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        app.handle(key(KeyCode::Char('m')));
+        for c in f.keys.display().to_string().chars() {
+            app.handle(key(KeyCode::Char(c)));
+        }
+        app.handle(key(KeyCode::Enter));
+        assert!(target.exists(), "{}", screen(&app, 140, 50));
+        assert!(screen(&app, 140, 50).contains("Imported"));
     }
 
     #[test]

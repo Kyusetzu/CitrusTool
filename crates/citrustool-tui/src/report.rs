@@ -7,15 +7,20 @@ use citrustool::front::tone::{Tone, exception_suffix, exceptions, verify_tones};
 use citrustool::ops::Outcome;
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
+
+/// Warnings: yellow, and bold, since yellow is pale on light terminal palettes.
+pub(crate) fn warn_style() -> Style {
+    Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+}
 
 /// The colour of a report row of `tone` (the terminal's palette decides the shade).
 fn tone_style(tone: Tone) -> Style {
     match tone {
         Tone::Plain => Style::new(),
-        Tone::Warn => Style::new().fg(Color::Yellow),
+        Tone::Warn => warn_style(),
         Tone::Error | Tone::Failed => Style::new().fg(Color::Red),
         Tone::Ok => Style::new().fg(Color::Green),
     }
@@ -52,7 +57,7 @@ pub fn lines(title: &str, outcome: &Result<Outcome, String>) -> Vec<Line<'static
             if let Some((verdict, colour)) = verdict {
                 let mut spans = vec![Span::styled(verdict, Style::new().fg(colour))];
                 if !counted.is_empty() {
-                    spans.push(Span::styled(counted, Style::new().fg(Color::Yellow)));
+                    spans.push(Span::styled(counted, warn_style()));
                 }
                 lines.push(Line::from(spans));
                 lines.push(Line::from(""));
@@ -60,7 +65,7 @@ pub fn lines(title: &str, outcome: &Result<Outcome, String>) -> Vec<Line<'static
             if let Some(summary) = &outcome.summary {
                 let tone = |ready: Ready| match ready {
                     Ready::Yes => Style::new().fg(Color::Green),
-                    Ready::No => Style::new().fg(Color::Yellow),
+                    Ready::No => warn_style(),
                     Ready::Unknown => Style::new(),
                 };
                 let tones = [
@@ -74,7 +79,7 @@ pub fn lines(title: &str, outcome: &Result<Outcome, String>) -> Vec<Line<'static
                 lines.push(Line::from(""));
             }
             for note in &outcome.notes {
-                lines.push(Line::styled(note.clone(), Style::new().fg(Color::Yellow)));
+                lines.push(Line::styled(note.clone(), warn_style()));
             }
             if !outcome.notes.is_empty() {
                 lines.push(Line::from(""));
@@ -251,7 +256,7 @@ mod tests {
                 summary: None,
             }),
         );
-        let text = screen(&app, 40, 13);
+        let text = screen(&app, 40, crate::app::MIN_HEIGHT);
         assert!(text.contains("Esc back"), "{text}");
     }
 
