@@ -9,44 +9,51 @@ use super::report;
 use super::{
     BROWSE_WIDTH, PILL, file_name, filled, outlined, paint_state_layer, palette, segmented, tonal,
 };
-use crate::state::{Form, GuiState};
+use crate::state::{Form, GuiState, Pane};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::guide::{self, Target};
 use citrustool::front::listing::EntryKind;
 use citrustool::front::requests::{BUILD_MODES, BuildRequest, field};
 
-/// The workbench for the selection, then the report of the last action.
+/// The workbench for the selection: its job card with Info and Verify below, or (after one of
+/// them) their report, which then has the room.
 pub(super) fn workbench(ui: &mut Ui, state: &mut GuiState) {
     let p = palette(ui);
     let selected = state.listing.selected().cloned();
-    match (&selected, state.form.is_some()) {
-        (Some(entry), true) => {
-            let (name, detail) = row_texts(entry);
-            ui.add(egui::Label::new(RichText::new(name).heading()).truncate());
-            if let Some(detail) = detail {
-                ui.label(RichText::new(detail).color(p.on_surface_variant));
-            }
-            // the file name and title ID, readable without hovering
-            ui.add(
-                egui::Label::new(
-                    RichText::new(file_line(entry))
-                        .color(p.on_surface_variant)
-                        .small(),
-                )
-                .wrap(),
-            );
-            ui.add_space(12.0);
-            match entry.kind {
-                EntryKind::Title(_) => unpack_card(ui, &p, state),
-                _ => build_card(ui, &p, state),
-            }
-            ui.add_space(12.0);
-            details_row(ui, &p, state, matches!(entry.kind, EntryKind::Title(_)));
-        }
-        _ => start_card(ui, &p),
+    let Some(entry) = selected.filter(|_| state.form.is_some()) else {
+        start_card(ui, &p);
+        ui.add_space(12.0);
+        report::report(ui, state, None);
+        return;
+    };
+    let (name, detail) = row_texts(&entry);
+    ui.add(egui::Label::new(RichText::new(name).heading()).truncate());
+    if let Some(detail) = detail {
+        ui.label(RichText::new(detail).color(p.on_surface_variant));
+    }
+    // the file name and title ID, readable without hovering
+    ui.add(
+        egui::Label::new(
+            RichText::new(file_line(&entry))
+                .color(p.on_surface_variant)
+                .small(),
+        )
+        .wrap(),
+    );
+    ui.add_space(12.0);
+    let title = matches!(entry.kind, EntryKind::Title(_));
+    let job = if title { "Unpack" } else { "Build" };
+    if state.pane == Pane::Report && state.report.is_some() {
+        report::report(ui, state, Some(job));
+        return;
+    }
+    if title {
+        unpack_card(ui, &p, state);
+    } else {
+        build_card(ui, &p, state);
     }
     ui.add_space(12.0);
-    report::report(ui, state);
+    details_row(ui, &p, state, title);
 }
 
 /// The selected entry's file name, and its title ID when known.

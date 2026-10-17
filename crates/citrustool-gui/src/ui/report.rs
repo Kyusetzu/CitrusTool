@@ -4,7 +4,7 @@
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, Frame, Margin, RichText, Ui};
 
 use super::{outlined, palette};
-use crate::state::{GuiState, ResultLine, ScrollTo};
+use crate::state::{GuiState, Pane, ResultLine, ScrollTo};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::summary::{Ready, Summary};
 use citrustool::front::tone::{Tone, exception_suffix};
@@ -29,7 +29,8 @@ fn tone_colour(p: &Palette, tone: Tone) -> Color32 {
     }
 }
 
-pub(super) fn report(ui: &mut Ui, state: &mut GuiState) {
+/// The report pane; `back` names the job card it returns to (Esc), if any.
+pub(super) fn report(ui: &mut Ui, state: &mut GuiState, back: Option<&str>) {
     let p = palette(ui);
     let jump = state.scroll_to.take();
     let Some(report) = &state.report else {
@@ -41,6 +42,7 @@ pub(super) fn report(ui: &mut Ui, state: &mut GuiState) {
         return;
     }
     let mut clicked = None;
+    let mut go_back = false;
     egui::Sides::new().shrink_left().truncate().show(
         ui,
         |ui| {
@@ -52,6 +54,14 @@ pub(super) fn report(ui: &mut Ui, state: &mut GuiState) {
             );
         },
         |ui| {
+            if let Some(job) = back
+                && ui
+                    .add(outlined(&p, &format!("Back to {job}")))
+                    .on_hover_text("Esc")
+                    .clicked()
+            {
+                go_back = true;
+            }
             if ui.add(outlined(&p, "Bottom")).clicked() {
                 clicked = Some(ScrollTo::Bottom);
             }
@@ -155,6 +165,9 @@ pub(super) fn report(ui: &mut Ui, state: &mut GuiState) {
                 }
             });
         });
+    if go_back {
+        state.pane = Pane::Job;
+    }
     // a jump clicked now is applied on the next frame
     if clicked.is_some() {
         state.scroll_to = clicked;

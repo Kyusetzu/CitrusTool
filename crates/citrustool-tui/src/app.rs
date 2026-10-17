@@ -527,7 +527,7 @@ impl App {
         let keys = key_file.as_deref().and_then(setup::keys_ready);
         let seeds = key_file.as_deref().is_some_and(setup::seeddb_ready);
         let mut lines = Vec::new();
-        for section in guide::setup_sections(&shown, keys, seeds) {
+        for section in guide::setup_sections(&shown, keys, seeds, &guide::TUI_ACTIONS) {
             let mut head = vec![Span::styled(
                 section.title,
                 Style::new().add_modifier(Modifier::BOLD),

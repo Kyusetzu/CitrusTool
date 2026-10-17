@@ -23,6 +23,7 @@ pub(super) fn setup(ui: &mut Ui, state: &mut GuiState) {
         &shown,
         state.keys_count,
         key_file.as_deref().is_some_and(seeddb_ready),
+        &guide::GUI_ACTIONS,
     );
     let idle = state.running().is_none();
     let mut close = false;

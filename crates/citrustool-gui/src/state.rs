@@ -157,6 +157,14 @@ impl Form {
     }
 }
 
+/// What the workbench shows for the selection: its job card, or the report of Info or Verify.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pane {
+    #[default]
+    Job,
+    Report,
+}
+
 /// A finished build: where its file went and what it was built for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Built {
@@ -182,6 +190,8 @@ pub struct GuiState {
     pub keys_count: Option<usize>,
     /// The last successful build.
     pub built: Option<Built>,
+    /// The workbench shows the job card or the report.
+    pub pane: Pane,
     pub status: Option<Status>,
     /// Run actions on the UI thread (tests and headless use).
     pub run_now: bool,
@@ -204,6 +214,8 @@ pub struct GuiState {
     building: Option<Built>,
     /// The running action changes the key file: count the keys again when it ends.
     rereads_keys: bool,
+    /// The running action is the workbench card's (unpack or build).
+    card_job: bool,
     /// The window was asked to close while an action ran; when.
     closing: Option<Instant>,
 }
@@ -232,6 +244,7 @@ impl GuiState {
             default_keys: false,
             keys_count: None,
             built: None,
+            pane: Pane::Job,
             status: None,
             run_now: false,
             scroll_to: None,
@@ -244,6 +257,7 @@ impl GuiState {
             select_after: None,
             building: None,
             rereads_keys: false,
+            card_job: false,
             closing: None,
         }
     }
@@ -276,6 +290,7 @@ impl GuiState {
         {
             return;
         }
+        self.pane = Pane::Job;
         self.form = match entry.kind {
             EntryKind::Title(_) => Some(Form::Unpack(ExtractRequest::new(&entry.path))),
             EntryKind::Project => BuildRequest::new(&entry.path).ok().map(|mut request| {
@@ -327,6 +342,7 @@ impl GuiState {
         if result.is_ok() {
             self.built = building;
         }
+        let card_job = std::mem::take(&mut self.card_job);
         match result {
             Err(err) if job.is_cancelled() && citrustool::is_cancelled(&err) => {
                 self.select_after = None;
@@ -335,12 +351,29 @@ impl GuiState {
             Err(err) => {
                 self.select_after = None;
                 self.status = Some(Status::Error(format!("{}: failed", job.what)));
+                if card_job {
+                    // a failed unpack or build shows why
+                    self.pane = Pane::Report;
+                }
                 let mut report = Report::new(job.what, Err(err), notes);
                 report.subject = self.subject.take();
                 self.report = Some(report);
             }
             Ok(outcome) => {
                 self.status = None;
+                if card_job {
+                    // the card stays; its result is the report's first line, problems open it
+                    let first = outcome.text.lines().find(|l| !l.trim().is_empty());
+                    self.status = match &outcome.failure {
+                        Some(failure) => Some(Status::Error(format!("{}: {failure:#}", job.what))),
+                        None => first.map(|line| Status::Info(line.trim().to_string())),
+                    };
+                    self.pane = if outcome.failure.is_some() {
+                        Pane::Report
+                    } else {
+                        Pane::Job
+                    };
+                }
                 self.reselect();
                 let mut report = Report::new(job.what, Ok(outcome), notes);
                 report.subject = self.subject.take();
@@ -413,6 +446,7 @@ impl GuiState {
         let keys = self.key_file();
         if self.job.is_none() {
             self.subject = Some(entry.path.clone());
+            self.pane = Pane::Report;
         }
         match entry.kind {
             EntryKind::Title(_) => self.start(format!("info {}", entry.name), move |_| {
@@ -435,6 +469,7 @@ impl GuiState {
             let keys = self.key_file();
             if self.job.is_none() {
                 self.subject = Some(entry.path.clone());
+                self.pane = Pane::Report;
             }
             self.start(format!("verify {}", entry.name), move |cancel| {
                 citrustool::ops::verify(&entry.path, keys.as_deref(), cancel)
@@ -484,6 +519,8 @@ impl GuiState {
         };
         self.select_after = Some(output);
         self.subject = None;
+        self.pane = Pane::Job;
+        self.card_job = true;
         self.start(what, action);
     }
 
@@ -519,6 +556,7 @@ impl GuiState {
     pub fn keys_status(&mut self) {
         if self.job.is_none() {
             self.subject = None;
+            self.pane = Pane::Report;
         }
         let keys = self.key_file();
         self.start("key status", move |_| {

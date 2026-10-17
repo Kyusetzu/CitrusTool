@@ -241,6 +241,9 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
     if pressed(egui::Key::S) {
         state.setup_open = true;
     }
+    if pressed(egui::Key::Escape) {
+        state.pane = crate::state::Pane::Job;
+    }
     if state.running().is_none() && pressed(egui::Key::K) {
         state.keys_status();
     }
@@ -512,7 +515,7 @@ pub(crate) mod tests {
         let middle = bytes.len() / 2;
         bytes[middle] ^= 0xFF;
         std::fs::write(f.dir.path().join("game.cia"), bytes).unwrap();
-        harness.get_by_label("Verify").click();
+        harness.key_press(egui::Key::V);
         harness.run();
         harness.get_by_label_contains("problems found");
     }
@@ -802,6 +805,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_report_takes_the_workbench_and_esc_returns() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Info").click();
+        harness.run();
+        harness.get_by_label("game · Info");
+        assert!(
+            harness.query_by_label("Unpack").is_none(),
+            "the report has the room"
+        );
+        harness.get_by_label("Back to Unpack");
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        harness.get_by_label("Unpack");
+        assert!(harness.query_by_label("game · Info").is_none());
+    }
+
+    #[test]
     fn reports_follow_the_selection() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "game.cia"));
@@ -1030,6 +1051,9 @@ pub(crate) mod tests {
             ResultLine::Failed(_)
         ));
         assert!(!f.dir.path().join("game v2.3.0/citrus.toml").exists());
+        // the failure opened the report; back to the card
+        harness.get_by_label("Back to Unpack").click();
+        harness.run();
         harness.get_by_label("Replace if it exists").click();
         harness.run();
         harness.get_by_label("Unpack").click();

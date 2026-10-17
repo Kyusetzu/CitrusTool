@@ -144,9 +144,33 @@ pub struct Section {
     pub lines: Vec<String>,
 }
 
+/// How a front end names the two setup actions: from a console dump, and importing a key file.
+pub struct SetupActions {
+    pub dump: &'static str,
+    pub import: &'static str,
+}
+
+/// The GUI's buttons.
+pub const GUI_ACTIONS: SetupActions = SetupActions {
+    dump: "\"Use console dump…\"",
+    import: "\"Import key file…\"",
+};
+
+/// The TUI's keys.
+pub const TUI_ACTIONS: SetupActions = SetupActions {
+    dump: "d (use a console dump)",
+    import: "m (import a key file)",
+};
+
 /// The setup page: keys, seeds, and how to play what was built. `keys` is the key file's state:
-/// how many keys it holds, or `None` when it cannot be read.
-pub fn setup_sections(key_file: &Path, keys: Option<usize>, seeddb: bool) -> Vec<Section> {
+/// how many keys it holds, or `None` when it cannot be read; `actions` names the front end's
+/// setup actions.
+pub fn setup_sections(
+    key_file: &Path,
+    keys: Option<usize>,
+    seeddb: bool,
+    actions: &SetupActions,
+) -> Vec<Section> {
     let file = key_file.display();
     vec![
         Section {
@@ -162,9 +186,13 @@ pub fn setup_sections(key_file: &Path, keys: Option<usize>, seeddb: bool) -> Vec
                  then copy 0:/gm9/out/citrustool-… to this computer."
                     .into(),
                 format!(
-                    "Then choose \"Use console dump…\" here. CitrusTool writes the keys to {file}."
+                    "Then choose {} here. CitrusTool writes the keys to {file}.",
+                    actions.dump
                 ),
-                "Already have an Azahar or Citra aes_keys.txt? Choose \"Import key file…\".".into(),
+                format!(
+                    "Already have an Azahar or Citra aes_keys.txt? Choose {}.",
+                    actions.import
+                ),
             ],
         },
         Section {
@@ -239,7 +267,7 @@ mod tests {
             steps.map(|s| s.title),
             ["Unpack a game or app", "Build it again", "What you need"]
         );
-        let sections = setup_sections(Path::new("/k/keys.txt"), Some(12), false);
+        let sections = setup_sections(Path::new("/k/keys.txt"), Some(12), false, &GUI_ACTIONS);
         assert_eq!(
             sections.iter().map(|s| s.title).collect::<Vec<_>>(),
             ["Keys", "Seeds", "Playing"]
@@ -252,8 +280,11 @@ mod tests {
             sections[1].status.as_deref(),
             Some("Missing (only needed for seed-encrypted titles)")
         );
-        assert!(sections[0].lines[2].ends_with("CitrusTool writes the keys to /k/keys.txt."));
-        let missing = setup_sections(Path::new("/k/keys.txt"), None, true);
+        assert_eq!(
+            sections[0].lines[2],
+            "Then choose \"Use console dump…\" here. CitrusTool writes the keys to /k/keys.txt."
+        );
+        let missing = setup_sections(Path::new("/k/keys.txt"), None, true, &TUI_ACTIONS);
         assert_eq!(
             missing[0].status.as_deref(),
             Some("Missing: no key file at /k/keys.txt")
