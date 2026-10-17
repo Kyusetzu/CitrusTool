@@ -3,9 +3,10 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use citrus_core::build::{
-    CryptoMode, build_cia, build_modified_cia, build_modified_ncch_file, build_ncch_file,
+    CryptoMode, build_cci_file, build_cia, build_cia_from_cci_project, build_modified_cci_file,
+    build_modified_cia, build_modified_ncch_file, build_ncch_file,
 };
 use citrus_core::keys::KeySet;
 use citrus_core::output::Cancel;
@@ -23,6 +24,8 @@ pub struct BuildOptions {
     pub no_verify: bool,
     pub no_crypto: bool,
     pub keep_crypto: bool,
+    /// Build a CCI project as an installable CIA instead of a CCI.
+    pub as_cia: bool,
 }
 
 /// Verifies the CIA or NCCH just built at `output`. A cancel now still exits as cancelled, but
@@ -92,7 +95,13 @@ pub fn run_build(
     }
 
     let force = options.force;
+    if options.as_cia && loaded.manifest.container != Container::Cci {
+        bail!("--as cia needs a CCI project");
+    }
     let summary = match (loaded.manifest.container, mode) {
+        (Container::Cci, mode) if options.as_cia => {
+            build_cia_from_cci_project(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
+        }
         (Container::Cia, None) => build_cia(&loaded, &key_set, output, &inputs, force, &cancel)?,
         (Container::Cia, Some(mode)) => {
             build_modified_cia(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
@@ -103,31 +112,43 @@ pub fn run_build(
         (Container::Ncch, Some(mode)) => {
             build_modified_ncch_file(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
         }
-        (Container::Cci, _) => {
-            return Err(anyhow::anyhow!(
-                "building CCI projects is not supported yet"
-            ));
+        (Container::Cci, None) => {
+            build_cci_file(&loaded, &key_set, output, &inputs, force, &cancel)?
+        }
+        (Container::Cci, Some(mode)) => {
+            build_modified_cci_file(&loaded, mode, &key_set, output, &inputs, force, &cancel)?
         }
     };
     let mut out = io::stdout();
-    match mode {
-        None => writeln!(
+    let crypto = |mode: CryptoMode| match mode {
+        CryptoMode::NoCrypto => "unencrypted",
+        CryptoMode::KeepCrypto => "encrypted like the original",
+    };
+    match (mode, options.as_cia) {
+        (None, false) => writeln!(
             out,
             "built {} ({} bytes), identical to the source",
             output.display(),
             summary.bytes
         )?,
-        Some(mode) => {
-            let crypto = match mode {
-                CryptoMode::NoCrypto => "unencrypted",
-                CryptoMode::KeepCrypto => "encrypted like the original",
-            };
-            writeln!(
-                out,
-                "built {} ({} bytes), modified, {crypto}",
-                output.display(),
-                summary.bytes
-            )?;
+        (mode, as_cia) => {
+            if as_cia {
+                writeln!(
+                    out,
+                    "built {} ({} bytes) as a CIA from the CCI, {}",
+                    output.display(),
+                    summary.bytes,
+                    mode.map_or("NCCHs encrypted as on the card", crypto)
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "built {} ({} bytes), modified, {}",
+                    output.display(),
+                    summary.bytes,
+                    crypto(mode.expect("only identical builds have no mode"))
+                )?;
+            }
             if !summary.broken_signatures.is_empty() {
                 writeln!(
                     out,

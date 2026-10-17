@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::Result;
-use citrus_core::extract::{extract_cia, extract_ncch_file};
+use citrus_core::extract::{extract_cci, extract_cia, extract_ncch_file};
 use citrus_core::output::Cancel;
 
 use crate::keys_cmd::{OptionalKeys, optional_keys};
@@ -42,6 +42,7 @@ pub fn run_extract(file: &Path, output: &Path, keys: Option<&Path>, force: bool)
     let summary = match opened {
         Opened::Cia(cia) => extract_cia(&cia, &key_set, &name, output, &inputs, force, &cancel)?,
         Opened::Ncch(ncch) => extract_ncch_file(&ncch, &name, output, &inputs, force, &cancel)?,
+        Opened::Cci(cci) => extract_cci(&cci, &key_set, &name, output, &inputs, force, &cancel)?,
     };
     writeln!(
         io::stdout(),

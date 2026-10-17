@@ -57,7 +57,7 @@ enum Command {
         /// The project folder made by `extract`
         #[arg(value_name = "PROJECT")]
         project: PathBuf,
-        /// The CIA file to write
+        /// The file to write (a CIA, NCCH or CCI like the source, or a CIA with --as cia)
         #[arg(short, long, value_name = "FILE")]
         output: PathBuf,
         /// Key file to read instead of the default one in the config directory
@@ -76,6 +76,9 @@ enum Command {
         /// Encrypt a changed project like the original (needs the keys)
         #[arg(long)]
         keep_crypto: bool,
+        /// What to build: the project's own kind, or (for a CCI project) an installable CIA
+        #[arg(long = "as", value_enum, default_value = "same", value_name = "KIND")]
+        as_kind: BuildAs,
     },
     /// Export a project's changes as a Luma3DS game-patching folder (luma/titles/<TitleID>/)
     Layeredfs {
@@ -161,6 +164,15 @@ enum KeysCommand {
     },
 }
 
+/// What `build --as` produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum BuildAs {
+    /// The kind the project was extracted from
+    Same,
+    /// A CIA (CCI projects only)
+    Cia,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
@@ -173,6 +185,7 @@ fn main() -> ExitCode {
             no_verify,
             no_crypto,
             keep_crypto,
+            as_kind,
         } => build_cmd::run_build(
             &project,
             &output,
@@ -182,6 +195,7 @@ fn main() -> ExitCode {
                 no_verify,
                 no_crypto,
                 keep_crypto,
+                as_cia: as_kind == BuildAs::Cia,
             },
         ),
         Command::Verify { file, keys } => verify_cmd::run_verify(&file, keys.as_deref()),

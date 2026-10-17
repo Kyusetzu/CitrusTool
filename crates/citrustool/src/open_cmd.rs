@@ -7,13 +7,14 @@ use citrus_core::detect::{FileKind, detect};
 use citrus_core::io::FileSource;
 use citrus_core::keys::KeySet;
 use citrus_core::output::Cancel;
-use citrus_core::reader::{CiaReader, NcchReader};
-use citrus_core::verify::{VerifyReport, verify_cia, verify_ncch};
+use citrus_core::reader::{CciReader, CiaReader, NcchReader};
+use citrus_core::verify::{VerifyReport, verify_cci, verify_cia, verify_ncch};
 
 /// An input file CitrusTool can work on.
 pub(crate) enum Opened {
     Cia(CiaReader<FileSource>),
     Ncch(NcchReader<FileSource>),
+    Cci(CciReader<FileSource>),
 }
 
 fn open_source(path: &Path) -> Result<FileSource> {
@@ -24,7 +25,7 @@ fn open_source(path: &Path) -> Result<FileSource> {
 /// the file is. Called before the keys are loaded, so a wrong file gets no key notes.
 pub(crate) fn supported_kind(path: &Path) -> Result<FileKind> {
     match detect(&open_source(path)?)? {
-        Some(kind @ (FileKind::Cia | FileKind::Ncch)) => Ok(kind),
+        Some(kind @ (FileKind::Cia | FileKind::Ncch | FileKind::Ncsd)) => Ok(kind),
         Some(kind) => bail!("{}: {kind} files are not supported yet", path.display()),
         None => bail!("{}: not a file type CitrusTool knows", path.display()),
     }
@@ -36,6 +37,7 @@ pub(crate) fn open_as(path: &Path, kind: FileKind, keys: &KeySet) -> Result<Open
     Ok(match kind {
         FileKind::Cia => Opened::Cia(CiaReader::open(source)?),
         FileKind::Ncch => Opened::Ncch(NcchReader::open(source, keys)?),
+        FileKind::Ncsd => Opened::Cci(CciReader::open(source)?),
         other => bail!("{}: {other} files are not supported yet", path.display()),
     })
 }
@@ -51,6 +53,10 @@ pub(crate) fn open_input<K>(
         FileKind::Cia => {
             let cia = CiaReader::open(open_source(path)?)?;
             Ok((Opened::Cia(cia), load()?))
+        }
+        FileKind::Ncsd => {
+            let cci = CciReader::open(open_source(path)?)?;
+            Ok((Opened::Cci(cci), load()?))
         }
         kind => {
             let keys = load()?;
@@ -69,6 +75,7 @@ pub(crate) fn verify_opened(
     Ok(match opened {
         Opened::Cia(cia) => verify_cia(cia, keys, cancel)?,
         Opened::Ncch(ncch) => verify_ncch(ncch, cancel)?,
+        Opened::Cci(cci) => verify_cci(cci, keys, cancel)?,
     })
 }
 

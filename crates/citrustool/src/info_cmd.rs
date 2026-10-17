@@ -6,7 +6,9 @@ use std::path::Path;
 
 use anyhow::Result;
 use citrus_core::formats::exheader::CodeSegment;
-use citrus_core::info::{CiaInfo, ContentInfo, NcchInfo, inspect_cia, inspect_ncch_file};
+use citrus_core::info::{
+    CciInfo, CiaInfo, ContentInfo, NcchInfo, inspect_cci, inspect_cia, inspect_ncch_file,
+};
 use citrus_core::io::ReadAt;
 use citrus_core::keys::{KeyName, KeySet};
 
@@ -22,9 +24,52 @@ pub fn run_info(file: &Path, keys: Option<&Path>) -> Result<()> {
     let text = match opened {
         Opened::Cia(cia) => render_info(&inspect_cia(&cia, &keys)),
         Opened::Ncch(ncch) => render_ncch_file(ncch.source().len(), &inspect_ncch_file(&ncch)),
+        Opened::Cci(cci) => render_cci(&inspect_cci(&cci, &keys)),
     };
     io::stdout().write_all(text.as_bytes())?;
     Ok(())
+}
+
+/// The report for a game card image: header fields, then each partition. Initial data and card
+/// device info are not part of [`CciInfo`], so they cannot appear.
+fn render_cci(info: &CciInfo) -> String {
+    let header = &info.header;
+    let mut out = String::from("CCI\n");
+    out += &field("Media ID", format!("{:016X}", header.media_id));
+    out += &field(
+        "Media type",
+        match header.media_type {
+            1 => "Card1".to_string(),
+            2 => "Card2".to_string(),
+            other => format!("unknown ({other})"),
+        },
+    );
+    out += &field("Media size", format!("{:#X} bytes", header.media_size()));
+    out += &field("Used size", format!("{:#X} bytes", header.used_end()));
+    if header.media_type == 2 {
+        out += &field(
+            "Save area",
+            format!(
+                "at {:#X}",
+                u64::from(header.writable_region) * header.block_size
+            ),
+        );
+    }
+    out += &field("Title version", version(header.title_version));
+    if let Some(fill) = info.fill {
+        out += &field("Fill byte", format!("{fill:#04X}"));
+    }
+    for (partition, ncch) in &info.partitions {
+        out += &format!(
+            "\nPartition {} ({:#X} bytes at {:#X})\n",
+            partition.index, partition.size, partition.offset
+        );
+        match ncch {
+            Err(err) => out += &field("NCCH", format!("unavailable: {err}")),
+            Ok(ncch) => out += &render_ncch(ncch),
+        }
+    }
+    out
 }
 
 /// The report for a standalone NCCH of `size` bytes.
