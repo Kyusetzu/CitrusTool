@@ -4,6 +4,7 @@
 pub mod jobs;
 pub mod listing;
 pub mod requests;
+pub mod title;
 pub mod tone;
 
 /// A sample folder for the front ends' tests (feature `test-support`).
