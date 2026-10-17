@@ -8,7 +8,7 @@ use citrus_core::output::Cancel;
 use citrus_core::verify::VerifyReport;
 
 use crate::info_cmd::load_keys;
-use crate::open_cmd::{supported_kind, verify_path};
+use crate::open_cmd::{open_input, verify_opened};
 
 /// Why `verify` exits with a failure: the report found problems.
 #[derive(Debug, thiserror::Error)]
@@ -18,11 +18,10 @@ pub struct VerifyFailed(pub usize);
 /// `citrustool verify`: prints the report for the CIA or NCCH at `file`. Fails when it has findings;
 /// invalid signatures alone do not fail.
 pub fn run_verify(file: &Path, keys: Option<&Path>) -> Result<()> {
-    supported_kind(file)?;
-    let keys = load_keys(keys)?;
+    let (opened, keys) = open_input(file, || load_keys(keys), |keys| keys)?;
     let cancel = Cancel::default();
     crate::signals::install(&cancel)?;
-    let report = verify_path(file, &keys, &cancel)?;
+    let report = verify_opened(&opened, &keys, &cancel)?;
     io::stdout().write_all(render_report(&report).as_bytes())?;
     if report.ok() {
         Ok(())

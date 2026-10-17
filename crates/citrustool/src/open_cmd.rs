@@ -60,11 +60,20 @@ pub(crate) fn open_input<K>(
     }
 }
 
+/// Verifies an opened CIA or NCCH; `keys` are the ones it was opened with.
+pub(crate) fn verify_opened(
+    opened: &Opened,
+    keys: &KeySet,
+    cancel: &Cancel,
+) -> Result<VerifyReport> {
+    Ok(match opened {
+        Opened::Cia(cia) => verify_cia(cia, keys, cancel)?,
+        Opened::Ncch(ncch) => verify_ncch(ncch, cancel)?,
+    })
+}
+
 /// Verifies the CIA or NCCH at `path`.
 pub(crate) fn verify_path(path: &Path, keys: &KeySet, cancel: &Cancel) -> Result<VerifyReport> {
     let kind = supported_kind(path)?;
-    Ok(match open_as(path, kind, keys)? {
-        Opened::Cia(cia) => verify_cia(&cia, keys, cancel)?,
-        Opened::Ncch(ncch) => verify_ncch(&ncch, cancel)?,
-    })
+    verify_opened(&open_as(path, kind, keys)?, keys, cancel)
 }

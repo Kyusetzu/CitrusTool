@@ -135,3 +135,25 @@ fn layeredfs_of_an_ncch_project() {
         b"hellO"
     );
 }
+
+#[test]
+fn encrypted_ncch_without_keys_names_them_and_writes_nothing() {
+    let setup = setup();
+    let empty = tempfile::tempdir().unwrap();
+    let out = setup.dir.path().join("project");
+    citrustool(empty.path())
+        .args([
+            "extract".as_ref(),
+            setup.cxi.as_os_str(),
+            "-o".as_ref(),
+            out.as_os_str(),
+        ])
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("no key file at")
+                .and(predicate::str::contains("missing keys"))
+                .and(predicate::str::contains("slot0x2CKeyX")),
+        );
+    assert!(!out.exists());
+}

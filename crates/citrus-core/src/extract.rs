@@ -854,6 +854,21 @@ mod tests {
         let manifest =
             Manifest::from_toml(&std::fs::read_to_string(target.join(MANIFEST)).unwrap()).unwrap();
         assert_eq!(manifest.content[0].size, ncch.len() as u64);
+        let project = crate::project::LoadedProject::load(&target, &Cancel::default()).unwrap();
+        let rebuilt = dir.path().join("rebuilt.cxi");
+        crate::build::build_ncch_file(
+            &project,
+            &dummy_keys(),
+            &rebuilt,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert!(
+            std::fs::read(&rebuilt).unwrap() == ncch,
+            "the zero tail must come back"
+        );
     }
 
     #[test]

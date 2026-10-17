@@ -25,8 +25,8 @@ pub struct BuildOptions {
     pub keep_crypto: bool,
 }
 
-/// Verifies the CIA just built at `output`. A cancel now still exits as cancelled, but the
-/// message says that the CIA itself is complete.
+/// Verifies the CIA or NCCH just built at `output`. A cancel now still exits as cancelled, but
+/// the message says that the output itself is complete.
 fn verify_built(output: &Path, keys: &KeySet, cancel: &Cancel) -> Result<VerifyReport> {
     match verify_path(output, keys, cancel) {
         Ok(report) => Ok(report),
