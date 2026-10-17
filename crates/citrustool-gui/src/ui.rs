@@ -11,14 +11,14 @@ use crate::state::{GuiDialog, GuiState, ResultLine, ScrollTo, Status};
 use crate::theme::{self, MEDIUM, Palette};
 use citrus_core::detect::FileKind;
 use citrustool::front::listing::EntryKind;
-use citrustool::front::requests::{BUILD_MODES, BuildKind, BuildMode};
-use citrustool::front::tone::Tone;
+use citrustool::front::requests::{BUILD_MODES, field};
+use citrustool::front::tone::{Tone, exception_suffix};
 
 /// The widest share of the window the folder list may take.
 pub const FOLDER_SHARE: f32 = 0.34;
 
-/// The width of a dialog's fields (the output field and its Browse button together).
-const FIELD_WIDTH: f32 = 470.0;
+/// The room the Browse… button and its gap take beside the output field.
+const BROWSE_WIDTH: f32 = 102.0;
 
 /// The width of the folder list's kind column.
 const KIND_WIDTH: f32 = 56.0;
@@ -41,6 +41,30 @@ fn filled(p: &Palette, text: &str) -> egui::Button<'static> {
         .fill(p.primary)
         .stroke(Stroke::NONE)
         .corner_radius(PILL)
+}
+
+/// The Material state layer over a filled control: its content colour at 8 % while hovered and
+/// 12 % while pressed, so a fill that never changes still answers the pointer.
+pub fn state_layer(content: Color32, hovered: bool, pressed: bool) -> Option<Color32> {
+    let opacity = match (hovered, pressed) {
+        (_, true) => 0.12,
+        (true, false) => 0.08,
+        (false, false) => return None,
+    };
+    Some(content.gamma_multiply(opacity))
+}
+
+/// Paints the state layer of a filled control drawn as `response`.
+fn paint_state_layer(
+    ui: &Ui,
+    response: &egui::Response,
+    content: Color32,
+    corner: impl Into<CornerRadius>,
+) {
+    let pressed = response.is_pointer_button_down_on();
+    if let Some(layer) = state_layer(content, response.hovered(), pressed) {
+        ui.painter().rect_filled(response.rect, corner, layer);
+    }
 }
 
 /// An ordinary action: a tonal pill.
@@ -76,7 +100,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     let widest = (ui.available_width() * FOLDER_SHARE).max(200.0);
     egui::Panel::left("folder")
         .resizable(true)
-        .default_size(320.0_f32.min(widest))
+        .default_size(widest)
         .size_range(200.0..=widest)
         .frame(
             Frame::new()
@@ -123,7 +147,7 @@ fn dialog(ui: &mut Ui, state: &mut GuiState) {
         .corner_radius(ui.visuals().window_corner_radius)
         .shadow(ui.visuals().window_shadow)
         .inner_margin(ui.spacing().window_margin);
-    let modal = egui::Modal::new(egui::Id::unique("citrustool-dialog"))
+    egui::Modal::new(egui::Id::unique("citrustool-dialog"))
         .frame(frame)
         .show(ui.ctx(), |ui| {
             ui.set_width(600.0);
@@ -157,26 +181,26 @@ fn dialog(ui: &mut Ui, state: &mut GuiState) {
                         if changed {
                             request.edited = true;
                         }
-                        let label = ui.label("Crypto");
+                        let label = ui.label(field::CRYPTO);
                         egui::ComboBox::from_id_salt("crypto")
-                            .width(FIELD_WIDTH)
-                            .selected_text(mode_label(request.mode))
+                            .width(ui.available_width())
+                            .selected_text(request.mode.label())
                             .show_ui(ui, |ui| {
                                 for mode in BUILD_MODES {
-                                    ui.selectable_value(&mut request.mode, mode, mode_label(mode));
+                                    ui.selectable_value(&mut request.mode, mode, mode.label());
                                 }
                             })
                             .response
                             .labelled_by(label.id);
                         ui.end_row();
-                        let label = ui.label("Build as");
+                        let label = ui.label(field::BUILD_AS);
                         let mut kind = request.kind;
                         egui::ComboBox::from_id_salt("build-as")
-                            .width(FIELD_WIDTH)
-                            .selected_text(kind_choice(kind))
+                            .width(ui.available_width())
+                            .selected_text(kind.label())
                             .show_ui(ui, |ui| {
                                 for choice in request.kinds() {
-                                    ui.selectable_value(&mut kind, choice, kind_choice(choice));
+                                    ui.selectable_value(&mut kind, choice, choice.label());
                                 }
                             })
                             .response
@@ -195,7 +219,9 @@ fn dialog(ui: &mut Ui, state: &mut GuiState) {
                 });
             ui.add_space(20.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(filled(&p, verb)).on_hover_text("Enter").clicked() {
+                let run = ui.add(filled(&p, verb));
+                paint_state_layer(ui, &run, p.on_primary, PILL);
+                if run.on_hover_text("Enter").clicked() {
                     action = DialogAction::Run;
                 }
                 if ui
@@ -217,7 +243,9 @@ fn dialog(ui: &mut Ui, state: &mut GuiState) {
                 action = DialogAction::Run;
             }
         });
-    if modal.should_close() && matches!(action, DialogAction::None) {
+    // only Esc closes besides Cancel: a click beside a form must not throw its fields away
+    let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if escaped && !ui.ctx().any_popup_open() && matches!(action, DialogAction::None) {
         action = DialogAction::Close;
     }
     match action {
@@ -236,12 +264,15 @@ fn output_row(
     browse_dir: &std::path::Path,
     file: bool,
 ) -> (bool, egui::Id) {
-    let label = ui.label("Output");
+    let label = ui.label(field::OUTPUT);
     let mut changed = false;
     let mut id = label.id;
     ui.horizontal(|ui| {
         let field = ui
-            .add(egui::TextEdit::singleline(output).desired_width(FIELD_WIDTH - 102.0))
+            .add(
+                egui::TextEdit::singleline(output)
+                    .desired_width(ui.available_width() - BROWSE_WIDTH),
+            )
             .labelled_by(label.id);
         changed = field.changed();
         id = field.id;
@@ -260,22 +291,6 @@ fn output_row(
     });
     ui.end_row();
     (changed, id)
-}
-
-fn mode_label(mode: BuildMode) -> &'static str {
-    match mode {
-        BuildMode::Auto => "Automatic: unchanged parts keep the source's crypto",
-        BuildMode::NoCrypto => "Unencrypted (for emulators such as AzaharPlus)",
-        BuildMode::KeepCrypto => "Encrypted like the source",
-    }
-}
-
-fn kind_choice(kind: BuildKind) -> &'static str {
-    match kind {
-        BuildKind::Same => "The project's own kind",
-        BuildKind::Cia => "CIA (installable)",
-        BuildKind::Cci => "CCI (game card image)",
-    }
 }
 
 /// Dropped files, the folder list's keys and the action letters (as in the TUI: I info,
@@ -442,7 +457,11 @@ fn theme_switch(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 .stroke(Stroke::new(1.0, p.primary))
                 .corner_radius(corner);
         }
-        if ui.add(button).clicked() && !selected {
+        let response = ui.add(button);
+        if selected {
+            paint_state_layer(ui, &response, p.on_primary, corner);
+        }
+        if response.clicked() && !selected {
             state.set_theme(choice);
             ui.ctx().set_theme(choice);
         }
@@ -498,9 +517,14 @@ fn folder_list(ui: &mut Ui, state: &mut GuiState) {
             ui.horizontal(|ui| {
                 ui.set_height(row);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_sized(
-                        [KIND_WIDTH, row],
-                        egui::Label::new(RichText::new(kind_label(&entry.kind)).color(kind_colour)),
+                    // a left-aligned column: the kinds start where the column starts
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(KIND_WIDTH, row),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_min_width(KIND_WIDTH);
+                            ui.label(RichText::new(kind_label(&entry.kind)).color(kind_colour));
+                        },
                     );
                     if selected {
                         name = name.color(p.on_primary);
@@ -514,7 +538,11 @@ fn folder_list(ui: &mut Ui, state: &mut GuiState) {
                     if selected {
                         button = button.fill(p.primary);
                     }
-                    response = Some(ui.add(button));
+                    let drawn = ui.add(button);
+                    if selected {
+                        paint_state_layer(ui, &drawn, p.on_primary, PILL);
+                    }
+                    response = Some(drawn);
                 });
             });
             let mut response = response.expect("drawn above");
@@ -594,33 +622,32 @@ fn report(ui: &mut Ui, state: &mut GuiState) {
     for note in &report.notes {
         ui.label(RichText::new(note).color(p.warn));
     }
-    let exceptions = report.exceptions();
-    if report.result == ResultLine::None && exceptions == 0 {
-        ui.add_space(8.0);
-    } else {
-        ui.horizontal_wrapped(|ui| {
-            let medium = FontFamily::Name(MEDIUM.into());
-            match &report.result {
-                ResultLine::None => {}
-                ResultLine::Verified => {
-                    ui.label(RichText::new("verified").color(p.ok).family(medium));
-                }
-                ResultLine::Problems(problem) => {
-                    ui.label(
-                        RichText::new(format!("problems found: {problem}"))
-                            .color(p.error)
-                            .family(medium),
-                    );
-                }
-                ResultLine::Failed(error) => {
-                    ui.label(RichText::new(error).color(p.error));
-                }
-            }
-            if exceptions > 0 {
-                let s = if exceptions == 1 { "" } else { "s" };
-                ui.label(RichText::new(format!("{exceptions} exception{s}")).color(p.warn));
-            }
-        });
+    // the verdict and its count of exceptions read as one line, as in the TUI
+    let suffix = exception_suffix(report.exceptions());
+    let verdict = match &report.result {
+        ResultLine::None => None,
+        ResultLine::Verified => Some(("verified".to_string(), p.ok)),
+        ResultLine::Problems(problem) => Some((format!("problems found: {problem}"), p.error)),
+        ResultLine::Failed(error) => Some((error.clone(), p.error)),
+    };
+    if let Some((verdict, colour)) = verdict {
+        let size = egui::TextStyle::Body.resolve(ui.style()).size;
+        let format = |family: FontFamily, color| egui::TextFormat {
+            font_id: egui::FontId::new(size, family),
+            color,
+            ..Default::default()
+        };
+        let mut job = egui::text::LayoutJob::default();
+        let family = if report.result == ResultLine::Verified
+            || matches!(report.result, ResultLine::Problems(_))
+        {
+            FontFamily::Name(MEDIUM.into())
+        } else {
+            FontFamily::Proportional
+        };
+        job.append(&verdict, 0.0, format(family, colour));
+        job.append(&suffix, 0.0, format(FontFamily::Proportional, p.warn));
+        ui.label(job);
     }
     ui.add_space(8.0);
     // only the visible rows are laid out, so a report of any length draws quickly
@@ -630,12 +657,13 @@ fn report(ui: &mut Ui, state: &mut GuiState) {
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
+            // rows sit flush, like lines of text; show_rows reads this spacing too
+            ui.spacing_mut().item_spacing.y = 0.0;
             let mut area = egui::ScrollArea::both().auto_shrink(false);
             match jump {
                 Some(ScrollTo::Top) => area = area.vertical_scroll_offset(0.0),
                 Some(ScrollTo::Bottom) => {
-                    let pitch = row + ui.spacing().item_spacing.y;
-                    area = area.vertical_scroll_offset(pitch * report.lines.len() as f32);
+                    area = area.vertical_scroll_offset(row * report.lines.len() as f32);
                 }
                 None => {}
             }
@@ -696,8 +724,11 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
             } else {
                 tonal(text)
             };
-            let response = ui
-                .add_enabled(enabled, button)
+            let response = ui.add_enabled(enabled, button);
+            if enabled && text == primary {
+                paint_state_layer(ui, &response, p.on_primary, PILL);
+            }
+            let response = response
                 .on_hover_text(hint)
                 .on_disabled_hover_text(if idle {
                     "Select a title or a project first"
@@ -909,7 +940,8 @@ pub(crate) mod tests {
         let mut harness = harness(state_at(&f, "game.cia"));
         harness.get_by_label("Verify").click();
         harness.run();
-        harness.get_by_label("verified");
+        // the verdict may carry a count of exceptions after it
+        harness.get_by_label_contains("verified");
         let mut bytes = std::fs::read(f.dir.path().join("game.cia")).unwrap();
         let middle = bytes.len() / 2;
         bytes[middle] ^= 0xFF;
@@ -936,13 +968,12 @@ pub(crate) mod tests {
     #[test]
     fn verify_verdict_counts_its_exceptions() {
         let text = format!(
-            "Signatures\n  {:<34}valid\n  {:<34}invalid (needs signature patches to install)\nresult: ok\n",
+            "Signatures\n  {:<32}  valid\n  {:<32}  invalid (needs signature patches to install)\nresult: ok\n",
             "TMD", "ticket"
         );
         let harness = harness(verify_outcome(&text));
-        harness.get_by_label("verified");
-        harness.get_by_label("1 exception");
-        let clean = format!("Hashes\n  {:<34}good\nresult: ok\n", "content 0");
+        harness.get_by_label("verified, 1 exception");
+        let clean = format!("Hashes\n  {:<32}  good\nresult: ok\n", "content 0");
         let harness = super::tests::harness(verify_outcome(&clean));
         harness.get_by_label("verified");
         assert!(harness.query_by_label_contains("exception").is_none());
@@ -1008,6 +1039,52 @@ pub(crate) mod tests {
         harness.run();
         assert!(harness.state().dialog.is_none());
         assert!(!f.dir.path().join("game").exists());
+    }
+
+    #[test]
+    fn a_click_beside_the_dialog_keeps_it() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Extract…").click();
+        harness.run();
+        let outside = egui::pos2(20.0, 690.0);
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run();
+        }
+        assert!(harness.state().dialog.is_some());
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        assert!(harness.state().dialog.is_none());
+    }
+
+    #[test]
+    fn filled_controls_answer_the_pointer() {
+        let content = Color32::WHITE;
+        assert_eq!(state_layer(content, false, false), None);
+        let hovered = state_layer(content, true, false).unwrap();
+        let pressed = state_layer(content, true, true).unwrap();
+        assert!(
+            hovered.a() > 0 && pressed.a() > hovered.a(),
+            "{hovered:?} {pressed:?}"
+        );
+    }
+
+    #[test]
+    fn folder_drawer_opens_at_its_cap() {
+        let f = fixture();
+        let harness = harness(state_at(&f, ".."));
+        let row = harness.get_by_label("game.cia").rect();
+        assert!(
+            row.max.x > 1100.0 * FOLDER_SHARE - 80.0,
+            "drawer row ends at {}",
+            row.max.x
+        );
     }
 
     #[test]
@@ -1299,8 +1376,8 @@ pub(crate) mod tests {
         let first = harness.get_by_label("first line").rect();
         let second = harness.get_by_label("second line").rect();
         let style = harness.ctx.global_style();
-        let row = report_row_height(&style);
-        let pitch = row + style.spacing.item_spacing.y;
+        // report rows sit flush, like lines of text
+        let pitch = report_row_height(&style);
         assert!(
             ((second.min.y - first.min.y) - pitch).abs() < 0.01,
             "lines are {} apart, show_rows assumes {pitch}",

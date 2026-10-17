@@ -37,8 +37,13 @@ pub fn verify_tones<S: AsRef<str>>(lines: &[S]) -> Vec<Tone> {
             if in_problems {
                 return Tone::Error;
             }
-            // check rows are "  <object padded to 34><status>"
-            let status = line.get(36..).unwrap_or("").trim();
+            // check rows are "  <object padded to 32>  <status>"; objects never hold two spaces
+            let status = line
+                .get(2..)
+                .unwrap_or("")
+                .split_once("  ")
+                .map_or("", |(_, status)| status)
+                .trim();
             match status {
                 "" | "good" | "valid" => Tone::Plain,
                 s if s.starts_with("BAD") => Tone::Error,
@@ -56,12 +61,21 @@ pub fn exceptions(tones: &[Tone]) -> usize {
         .count()
 }
 
+/// What follows a verdict for `count` exceptions: ", 1 exception", ", 3 exceptions" or nothing.
+pub fn exception_suffix(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => ", 1 exception".to_string(),
+        n => format!(", {n} exceptions"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn row(object: &str, status: &str) -> String {
-        format!("  {object:<34}{status}")
+        format!("  {object:<32}  {status}")
     }
 
     #[test]
@@ -94,6 +108,28 @@ mod tests {
             ]
         );
         assert_eq!(exceptions(&verify_tones(&lines)), 4);
+    }
+
+    #[test]
+    fn long_object_names_keep_their_status() {
+        let long = "content 0000 a region with a really long name";
+        let lines = [
+            "Hashes".to_string(),
+            format!("  {long:<32}  BAD"),
+            format!("  {long:<32}  good"),
+            format!("  {:<32}  valid", "valid looking object"),
+        ];
+        assert_eq!(
+            verify_tones(&lines),
+            [Tone::Plain, Tone::Error, Tone::Plain, Tone::Plain]
+        );
+    }
+
+    #[test]
+    fn the_exception_count_reads_the_same_everywhere() {
+        assert_eq!(exception_suffix(0), "");
+        assert_eq!(exception_suffix(1), ", 1 exception");
+        assert_eq!(exception_suffix(3), ", 3 exceptions");
     }
 
     #[test]

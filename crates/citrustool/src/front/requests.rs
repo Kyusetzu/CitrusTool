@@ -25,6 +25,37 @@ pub enum BuildKind {
     Cci,
 }
 
+impl BuildMode {
+    /// How a front end names this mode.
+    pub fn label(self) -> &'static str {
+        match self {
+            BuildMode::Auto => "Automatic: unchanged parts keep the source's crypto",
+            BuildMode::NoCrypto => "Unencrypted (for emulators such as AzaharPlus)",
+            BuildMode::KeepCrypto => "Encrypted like the source",
+        }
+    }
+}
+
+impl BuildKind {
+    /// How a front end names this kind.
+    pub fn label(self) -> &'static str {
+        match self {
+            BuildKind::Same => "The project's own kind",
+            BuildKind::Cia => "CIA (installable)",
+            BuildKind::Cci => "CCI (game card image)",
+        }
+    }
+}
+
+/// The names of the dialogs' fields, the same in every front end.
+pub mod field {
+    pub const OUTPUT: &str = "Output";
+    pub const CRYPTO: &str = "Crypto";
+    pub const BUILD_AS: &str = "Build as";
+    pub const REPLACE: &str = "Replace";
+    pub const VERIFY: &str = "Verify";
+}
+
 /// Every build mode, in the order a front end offers them.
 pub const BUILD_MODES: [BuildMode; 3] =
     [BuildMode::Auto, BuildMode::NoCrypto, BuildMode::KeepCrypto];
@@ -193,6 +224,22 @@ impl BuildRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_choices_have_one_label_for_every_front_end() {
+        assert_eq!(
+            BuildMode::Auto.label(),
+            "Automatic: unchanged parts keep the source's crypto"
+        );
+        assert_eq!(
+            BuildMode::NoCrypto.label(),
+            "Unencrypted (for emulators such as AzaharPlus)"
+        );
+        assert_eq!(BuildMode::KeepCrypto.label(), "Encrypted like the source");
+        assert_eq!(BuildKind::Same.label(), "The project's own kind");
+        assert_eq!(BuildKind::Cia.label(), "CIA (installable)");
+        assert_eq!(BuildKind::Cci.label(), "CCI (game card image)");
+    }
     use crate::front::testing::fixture;
     use citrus_core::test_support::cci::{CciSpec, build_cci};
     use citrus_core::test_support::ncch::dummy_keys;

@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use citrustool::front::tone::{Tone, exceptions, verify_tones};
+use citrustool::front::tone::{Tone, exception_suffix, exceptions, verify_tones};
 use citrustool::ops::Outcome;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -38,12 +38,7 @@ pub fn lines(title: &str, outcome: &Result<Outcome, String>) -> Vec<Line<'static
             } else {
                 Vec::new()
             };
-            let count = exceptions(&tones);
-            let counted = match count {
-                0 => String::new(),
-                1 => ", 1 exception".to_string(),
-                n => format!(", {n} exceptions"),
-            };
+            let counted = exception_suffix(exceptions(&tones));
             let verdict = match &outcome.failure {
                 Some(failure) if verifying => {
                     Some((format!("problems found: {failure:#}"), Color::Red))
@@ -180,7 +175,7 @@ mod tests {
     #[test]
     fn verdict_comes_first_with_its_exceptions() {
         let text = format!(
-            "Signatures\n  {:<34}valid\n  {:<34}invalid (needs signature patches to install)\nresult: ok\n",
+            "Signatures\n  {:<32}  valid\n  {:<32}  invalid (needs signature patches to install)\nresult: ok\n",
             "TMD", "ticket"
         );
         let outcome = Ok(citrustool::ops::Outcome {

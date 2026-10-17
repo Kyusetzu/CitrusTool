@@ -40,15 +40,16 @@ pub(crate) fn verify_outcome(
     Ok((render_report(&report), failure))
 }
 
-/// The text report: signatures, hashes, findings, then the result line.
+/// The text report: signatures, hashes, findings, then the result line. A check row is the object
+/// padded to 32 columns, two spaces and the status, so even a long object stays apart from it.
 pub fn render_report(report: &VerifyReport) -> String {
     let mut out = String::from("Signatures\n");
     for check in &report.signatures {
-        out += &format!("  {:<34}{}\n", check.object, check.status);
+        out += &format!("  {:<32}  {}\n", check.object, check.status);
     }
     out += "Hashes\n";
     for (region, outcome) in &report.hashes {
-        out += &format!("  {region:<34}{outcome}\n");
+        out += &format!("  {region:<32}  {outcome}\n");
     }
     if !report.findings.is_empty() {
         out += "Problems\n";
@@ -67,4 +68,34 @@ pub fn render_report(report: &VerifyReport) -> String {
         out += &format!("result: {} problem(s)\n", report.findings.len());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use citrus_core::verify::CheckOutcome;
+
+    #[test]
+    fn long_objects_stay_apart_from_their_status() {
+        let report = VerifyReport {
+            hashes: vec![(
+                "content 0000 a region with a really long name".to_string(),
+                CheckOutcome::Good,
+            )],
+            signatures: Vec::new(),
+            findings: Vec::new(),
+        };
+        let text = render_report(&report);
+        assert!(
+            text.contains("content 0000 a region with a really long name  good"),
+            "{text}"
+        );
+        let short = VerifyReport {
+            hashes: vec![("content 0".to_string(), CheckOutcome::Good)],
+            signatures: Vec::new(),
+            findings: Vec::new(),
+        };
+        // short objects keep the status in the column the CLI always used
+        assert!(render_report(&short).contains(&format!("  {:<34}good", "content 0")));
+    }
 }

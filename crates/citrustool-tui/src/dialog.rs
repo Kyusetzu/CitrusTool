@@ -79,6 +79,7 @@ impl TextField {
     }
 }
 
+use citrustool::front::requests::field;
 pub use citrustool::front::requests::{
     Action, BUILD_MODES, BuildKind, BuildMode, BuildRequest, ExtractRequest,
 };
@@ -253,8 +254,8 @@ impl Dialog {
                 output,
                 focus,
             } => {
-                rows.push(("into".into(), output.shown(field_width)));
-                rows.push(("replace".into(), check(request.replace)));
+                rows.push((field::OUTPUT.into(), output.shown(field_width)));
+                rows.push((field::REPLACE.into(), check(request.replace)));
                 (format!(" extract {} ", request.source.display()), *focus)
             }
             Dialog::Build {
@@ -262,27 +263,11 @@ impl Dialog {
                 output,
                 focus,
             } => {
-                rows.push(("output".into(), output.shown(field_width)));
-                rows.push((
-                    "crypto".into(),
-                    match request.mode {
-                        BuildMode::Auto => "as build decides (unchanged: like the source)",
-                        BuildMode::NoCrypto => "unencrypted (--no-crypto)",
-                        BuildMode::KeepCrypto => "like the source (--keep-crypto)",
-                    }
-                    .into(),
-                ));
-                rows.push((
-                    "as".into(),
-                    match request.kind {
-                        BuildKind::Same => "the project's own kind",
-                        BuildKind::Cia => "CIA (--as cia)",
-                        BuildKind::Cci => "CCI (--as cci)",
-                    }
-                    .into(),
-                ));
-                rows.push(("replace".into(), check(request.replace)));
-                rows.push(("verify".into(), check(request.verify)));
+                rows.push((field::OUTPUT.into(), output.shown(field_width)));
+                rows.push((field::CRYPTO.into(), request.mode.label().into()));
+                rows.push((field::BUILD_AS.into(), request.kind.label().into()));
+                rows.push((field::REPLACE.into(), check(request.replace)));
+                rows.push((field::VERIFY.into(), check(request.verify)));
                 (format!(" build {} ", request.project.display()), *focus)
             }
         };
@@ -433,6 +418,17 @@ mod tests {
             "{}",
             screen(&app, 100, 30)
         );
+    }
+
+    #[test]
+    fn dialog_fields_have_the_gui_names() {
+        let f = fixture();
+        let mut app = app_at(f.dir.path(), &f.keys, "project/");
+        app.handle(key(KeyCode::Char('b')));
+        let text = screen(&app, 120, 40);
+        for label in ["Output", "Crypto", "Build as", "Replace", "Verify"] {
+            assert!(text.contains(label), "{label}\n{text}");
+        }
     }
 
     #[test]

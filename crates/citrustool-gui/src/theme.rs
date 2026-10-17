@@ -220,28 +220,59 @@ fn add_system_ui_font(fonts: &mut egui::FontDefinitions) {
         ));
         let mut found = None;
         query.matches_with(|font| {
-            found = Some((font.blob.as_ref().to_vec(), font.index));
+            found = Some(font.clone());
             QueryStatus::Stop
         });
         found
     };
-    for (name, weight, family) in [
-        ("system-ui", FontWeight::NORMAL, FontFamily::Proportional),
-        (
-            "system-ui-medium",
-            FontWeight::MEDIUM,
-            FontFamily::Name(MEDIUM.into()),
-        ),
+    // fonts are told apart by their file and index, without copying them
+    let key = |font: &fontique::QueryFont| (font.blob.id(), font.index);
+    let regular = find(FontWeight::NORMAL);
+    let candidates = [FontWeight::MEDIUM, FontWeight::SEMI_BOLD, FontWeight::BOLD].map(&mut find);
+    let heavier = heavier_face(
+        regular.as_ref().map(key).as_ref(),
+        candidates.iter().map(|font| font.as_ref().map(key)),
+    )
+    .and_then(|chosen| {
+        candidates
+            .into_iter()
+            .flatten()
+            .find(|font| key(font) == chosen)
+    });
+    let medium = FontFamily::Name(MEDIUM.into());
+    // without a heavier face, titles stay in the text face rather than egui's bundled one
+    let regular_families = if heavier.is_some() {
+        vec![FontFamily::Proportional]
+    } else {
+        vec![FontFamily::Proportional, medium.clone()]
+    };
+    for (name, font, families) in [
+        ("system-ui", regular, regular_families),
+        ("system-ui-medium", heavier, vec![medium]),
     ] {
-        if let Some((data, index)) = find(weight) {
-            let mut data = egui::FontData::from_owned(data);
-            data.index = index;
-            fonts.font_data.insert(name.into(), data.into());
+        let Some(font) = font else { continue };
+        let mut data = egui::FontData::from_owned(font.blob.as_ref().to_vec());
+        data.index = font.index;
+        fonts.font_data.insert(name.into(), data.into());
+        for family in families {
             if let Some(list) = fonts.families.get_mut(&family) {
                 list.insert(0, name.into());
             }
         }
     }
+}
+
+/// The face for titles and buttons: the first of `candidates` (medium, then heavier weights)
+/// that is not the text face, since a family without a medium cut answers it with its regular.
+/// `None` keeps the text face, which then carries titles by size alone.
+pub fn heavier_face<K: PartialEq>(
+    regular: Option<&K>,
+    candidates: impl IntoIterator<Item = Option<K>>,
+) -> Option<K> {
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|candidate| Some(candidate) != regular)
 }
 
 /// Reads the remembered theme choice from `file`; anything unreadable means "follow the system".
@@ -376,6 +407,22 @@ mod tests {
             assert_eq!(v.error_fg_color, p.error);
             assert_eq!(v.warn_fg_color, p.warn);
         }
+    }
+
+    #[test]
+    fn titles_take_the_first_face_heavier_than_the_text() {
+        let regular = (1, 0);
+        // a family without a medium cut answers 500 with its regular face
+        assert_eq!(
+            heavier_face(Some(&regular), [Some((1, 0)), Some((2, 0))]),
+            Some((2, 0))
+        );
+        assert_eq!(
+            heavier_face(Some(&regular), [Some((3, 0)), Some((2, 0))]),
+            Some((3, 0))
+        );
+        assert_eq!(heavier_face(Some(&regular), [Some((1, 0)), None]), None);
+        assert_eq!(heavier_face(None, [None, Some((2, 0))]), Some((2, 0)));
     }
 
     #[test]
