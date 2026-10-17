@@ -253,6 +253,8 @@ fn render_ncch(ncch: &NcchInfo) -> String {
             "Seed",
             if missing {
                 "missing (seeddb.bin)"
+            } else if ncch.wrong_seed {
+                "wrong (the seed in seeddb.bin does not belong to this title)"
             } else {
                 "present"
             },

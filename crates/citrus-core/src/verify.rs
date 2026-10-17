@@ -62,7 +62,12 @@ impl VerifyReport {
     pub fn skipped(&self) -> usize {
         self.hashes
             .iter()
-            .filter(|(_, outcome)| matches!(outcome, CheckOutcome::Locked { .. }))
+            .filter(|(_, outcome)| {
+                matches!(
+                    outcome,
+                    CheckOutcome::Locked { .. } | CheckOutcome::WrongSeed { .. }
+                )
+            })
             .count()
     }
 }
@@ -202,6 +207,9 @@ fn verify_ncch_into<S: ReadAt>(
         Err(ReadError::MissingKeys { keys }) => report
             .hashes
             .push((region, CheckOutcome::Locked { missing: keys })),
+        Err(ReadError::WrongSeed { title_id }) => report
+            .hashes
+            .push((region, CheckOutcome::WrongSeed { title_id })),
         Err(err) => finding(report, FindingKind::Structure, format!("{name}: {err}")),
         Ok(Some(romfs)) => match verify_ivfc(&romfs, cancel) {
             Ok(ivfc) => {

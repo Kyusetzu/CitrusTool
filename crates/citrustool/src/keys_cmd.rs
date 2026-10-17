@@ -51,7 +51,7 @@ impl From<ExportFormat> for KeyFileFormat {
 /// default key file in the config directory is read.
 pub fn run_status(keys: Option<&Path>) -> Result<()> {
     let path = resolve_key_file(keys)?;
-    let parsed = load_own_key_file(&path)?;
+    let parsed = load_keys_with_seeds(&path)?;
     io::stdout().write_all(render_status(&path, &parsed).as_bytes())?;
     Ok(())
 }
@@ -214,7 +214,7 @@ fn optional_keys_from(
             return Ok(none());
         }
     };
-    match load_own_key_file(&path) {
+    match load_keys_with_seeds(&path) {
         Ok(parsed) => {
             err.write_all(render_warnings(&parsed.warnings).as_bytes())?;
             Ok(OptionalKeys {
@@ -265,23 +265,26 @@ fn show_warnings_and_require_keys(
 
 /// Loads CitrusTool's own key file, pointing at `keys derive` and `keys import` when it is
 /// missing.
-/// The seeds of `seeddb.bin` beside the key file are added to its keys; a missing `seeddb.bin` is
-/// fine, an unusable one is a note on stderr.
 pub(crate) fn load_own_key_file(path: &Path) -> Result<ParsedKeyFile> {
     match load_key_file(path) {
-        Ok(mut parsed) => {
-            if let Err(reason) = add_seeds(&mut parsed.keys, &path.with_file_name(SEEDDB_FILE_NAME))
-            {
-                eprintln!("note: {SEEDDB_FILE_NAME} cannot be used: {reason}");
-            }
-            Ok(parsed)
-        }
+        Ok(parsed) => Ok(parsed),
         Err(KeyFileError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => bail!(
             "no key file at {}; run `citrustool keys derive <dump-dir>` or `citrustool keys import <file>` first",
             path.display()
         ),
         Err(err) => Err(err.into()),
     }
+}
+
+/// [`load_own_key_file`] plus the seeds of `seeddb.bin` beside the key file, for the commands that
+/// read titles. A missing `seeddb.bin` is fine, an unusable one is a note on stderr. `keys export`
+/// does not use this: seeds never go into a written key file.
+pub(crate) fn load_keys_with_seeds(path: &Path) -> Result<ParsedKeyFile> {
+    let mut parsed = load_own_key_file(path)?;
+    if let Err(reason) = add_seeds(&mut parsed.keys, &path.with_file_name(SEEDDB_FILE_NAME)) {
+        eprintln!("note: {SEEDDB_FILE_NAME} cannot be used: {reason}");
+    }
+    Ok(parsed)
 }
 
 /// Adds the seeds of the `seeddb.bin` at `path`, if there is one. On an error nothing is added.

@@ -475,3 +475,28 @@ fn malformed_seeddb_is_a_note() {
         .stderr(predicate::str::contains("note: seeddb.bin cannot be used:"))
         .stdout(predicate::str::contains("Seeds:").not());
 }
+
+#[test]
+fn export_neither_counts_nor_needs_seeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("keys.txt");
+    std::fs::write(&file, format!(":AES\nslot0x2CKeyX={}\n", hex(0))).unwrap();
+    std::fs::write(dir.path().join("seeddb.bin"), seeddb(2)).unwrap();
+    let out = dir.path().join("out.txt");
+    citrustool(dir.path())
+        .args(["keys", "export", "--keys"])
+        .arg(&file)
+        .arg(&out)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Wrote 1 keys"));
+    let empty = dir.path().join("empty.txt");
+    std::fs::write(&empty, ":AES\n").unwrap();
+    citrustool(dir.path())
+        .args(["keys", "export", "--keys"])
+        .arg(&empty)
+        .arg(dir.path().join("out2.txt"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no keys found"));
+}

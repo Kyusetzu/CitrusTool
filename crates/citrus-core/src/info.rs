@@ -39,6 +39,8 @@ pub struct NcchInfo {
     pub header: NcchHeader,
     pub stripped: bool,
     pub missing_keys: Vec<KeyName>,
+    /// The key set's seed for the title fails the seed check (see [`NcchReader::wrong_seed`]).
+    pub wrong_seed: bool,
     pub exheader: Option<Result<ExHeader, ReadError>>,
     pub exefs: Option<Result<ExeFsHeader, ReadError>>,
     pub checks: Result<Vec<HashCheck>, ReadError>,
@@ -81,6 +83,7 @@ pub fn inspect_ncch_file<S: ReadAt>(ncch: &NcchReader<S>) -> NcchInfo {
     NcchInfo {
         stripped: ncch.is_stripped(),
         missing_keys: ncch.missing_keys(),
+        wrong_seed: ncch.wrong_seed().is_some(),
         exheader,
         exefs,
         checks: check_ncch(ncch),

@@ -235,3 +235,24 @@ fn seed_bytes_never_appear() {
         );
     }
 }
+
+#[test]
+fn wrong_seed_still_shows_and_verifies_the_rest() {
+    let setup = seeded_setup(true);
+    let mut db = fs::read(setup.keys.with_file_name("seeddb.bin")).unwrap();
+    db[0x18..0x28].copy_from_slice(&[0x11; 16]);
+    fs::write(setup.keys.with_file_name("seeddb.bin"), db).unwrap();
+    run(&setup, &["info".as_ref(), &setup.cxi])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::is_match(r"Seed +wrong \(the seed in seeddb\.bin does not belong")
+                .unwrap(),
+        );
+    run(&setup, &["verify".as_ref(), &setup.cxi])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "seed for 0004000000ABC000 does not belong",
+        ));
+}

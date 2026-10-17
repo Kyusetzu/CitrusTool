@@ -545,6 +545,9 @@ fn preflight_ncch<S: ReadAt>(ncch: &NcchReader<S>) -> Result<(), ExtractError> {
             .crypto()
             .required_keys(ncch.header().program_id)?;
     }
+    if let Some(title_id) = ncch.wrong_seed() {
+        return Err(ReadError::WrongSeed { title_id }.into());
+    }
     Ok(())
 }
 
@@ -561,6 +564,9 @@ fn require_good_ncch<S: ReadAt>(ncch: &NcchReader<S>) -> Result<(), ExtractError
             }
             CheckOutcome::Locked { missing } => {
                 return Err(ReadError::MissingKeys { keys: missing }.into());
+            }
+            CheckOutcome::WrongSeed { title_id } => {
+                return Err(ReadError::WrongSeed { title_id }.into());
             }
         }
     }

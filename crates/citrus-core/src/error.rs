@@ -28,6 +28,11 @@ pub enum ReadError {
     },
     #[error("missing keys: {}", names(keys))]
     MissingKeys { keys: Vec<KeyName> },
+    /// The key set has a seed for the title, but it fails the NCCH's seed check.
+    #[error(
+        "the seed for {title_id:016X} does not belong to this title; seeddb.bin holds a different one"
+    )]
+    WrongSeed { title_id: u64 },
     #[error(
         "{what} did not decrypt correctly; check {} or the file is damaged",
         names(keys)

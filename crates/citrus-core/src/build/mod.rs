@@ -154,6 +154,10 @@ fn ncch_keys(
         NcchKeyState::Bad(err) => Err(err.into()),
         NcchKeyState::Keyed { key0, key1 } => match (key0.key, key1.key) {
             (Some(k0), Some(k1)) => Ok(Some((k0, k1))),
+            (Some(_), None) if key1.wrong_seed.is_some() => Err(ReadError::WrongSeed {
+                title_id: key1.wrong_seed.expect("checked"),
+            }
+            .into()),
             _ => {
                 let mut missing = key0.missing;
                 for name in key1.missing {
@@ -2592,5 +2596,61 @@ mod tests {
     fn dlc_with_many_contents_roundtrips() {
         let indices: Vec<u16> = (0..40).collect();
         roundtrip(dlc_spec(&indices, &indices));
+    }
+
+    /// [`dummy_keys`] with a seed for the sample title that does not belong to it.
+    fn wrong_seed_keys() -> KeySet {
+        let mut keys = dummy_keys();
+        keys.insert(SEED_NAME, AesKey::from_bytes([0x11; 16]))
+            .unwrap();
+        keys
+    }
+
+    #[test]
+    fn verify_reports_a_wrong_seed_as_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seeded.cia");
+        std::fs::write(&path, build_sample_cia(&seeded_spec(), &dummy_keys())).unwrap();
+        let report = verify_file(&path, &wrong_seed_keys());
+        assert!(report.ok(), "{:?}", report.findings);
+        assert!(report.skipped() > 0);
+        assert!(report.hashes.iter().any(|(_, outcome)| {
+            outcome
+                .to_string()
+                .contains("seed for 0004000000ABC000 does not belong")
+        }));
+        assert!(
+            report
+                .hashes
+                .iter()
+                .any(|(name, outcome)| name.contains("ExHeader")
+                    && *outcome == crate::reader::CheckOutcome::Good)
+        );
+    }
+
+    #[test]
+    fn wrong_seed_extracts_and_builds_nothing() {
+        let cia = build_sample_cia(&seeded_spec(), &dummy_keys());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("wrong");
+        let err = extract_cia(
+            &CiaReader::open(&cia[..]).unwrap(),
+            &wrong_seed_keys(),
+            "sample.cia",
+            &root,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not belong"), "{err}");
+        assert!(!root.exists());
+
+        let (dir, root) = edited_seeded();
+        let target = dir.path().join("encrypted.cia");
+        let err =
+            build_modified(&root, &target, CryptoMode::KeepCrypto, &wrong_seed_keys()).unwrap_err();
+        assert!(err.to_string().contains("does not belong"), "{err}");
+        assert!(!target.exists());
     }
 }

@@ -43,6 +43,10 @@ pub enum CheckOutcome {
     Locked {
         missing: Vec<KeyName>,
     },
+    /// The region could not be read because the key set's seed for the title fails its check.
+    WrongSeed {
+        title_id: u64,
+    },
 }
 
 impl fmt::Display for CheckOutcome {
@@ -54,6 +58,10 @@ impl fmt::Display for CheckOutcome {
                 write!(f, "BAD (wrong {} or a damaged file)", names(suspect))
             }
             CheckOutcome::Locked { missing } => write!(f, "locked (missing {})", names(missing)),
+            CheckOutcome::WrongSeed { title_id } => write!(
+                f,
+                "locked (the seed for {title_id:016X} does not belong to this title)"
+            ),
         }
     }
 }
@@ -74,6 +82,7 @@ fn outcome(
         Ok(true) => Ok(CheckOutcome::Good),
         Ok(false) => Ok(CheckOutcome::Bad { suspect }),
         Err(ReadError::MissingKeys { keys }) => Ok(CheckOutcome::Locked { missing: keys }),
+        Err(ReadError::WrongSeed { title_id }) => Ok(CheckOutcome::WrongSeed { title_id }),
         Err(ReadError::WrongKey { keys, .. }) => Ok(CheckOutcome::Bad { suspect: keys }),
         Err(ReadError::Format(FormatError::HashMismatch { .. })) => {
             Ok(CheckOutcome::Bad { suspect: vec![] })

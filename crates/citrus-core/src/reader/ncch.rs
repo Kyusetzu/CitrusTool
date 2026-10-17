@@ -47,6 +47,26 @@ pub(crate) struct SlotKey {
     pub(crate) key: Option<AesKey>,
     pub(crate) missing: Vec<KeyName>,
     pub(crate) suspect: Vec<KeyName>,
+    /// The title whose seed in the key set fails the seed check; the slot then has no key.
+    pub(crate) wrong_seed: Option<u64>,
+}
+
+/// Why keyslot 1 of an ExeFS cannot be used.
+#[derive(Debug, Clone)]
+enum Unavailable {
+    Missing(Vec<KeyName>),
+    WrongSeed(u64),
+}
+
+impl Unavailable {
+    fn error(&self) -> ReadError {
+        match self {
+            Unavailable::Missing(keys) => ReadError::MissingKeys { keys: keys.clone() },
+            Unavailable::WrongSeed(title_id) => ReadError::WrongSeed {
+                title_id: *title_id,
+            },
+        }
+    }
 }
 
 /// What reading an NCCH takes, from its header and a key set.
@@ -75,6 +95,7 @@ pub(crate) fn ncch_key_state(header: &NcchHeader, keys: &KeySet) -> NcchKeyState
             key,
             missing,
             suspect,
+            wrong_seed: None,
         };
         NcchKeyState::Keyed {
             key0: slot.clone(),
@@ -103,8 +124,10 @@ pub(crate) fn ncch_key_state(header: &NcchHeader, keys: &KeySet) -> NcchKeyState
                     vec![]
                 },
                 suspect: vec![key_x(0x2C)],
+                wrong_seed: None,
             };
             let mut missing1 = Vec::new();
+            let mut wrong_seed = None;
             let mut suspect1 = vec![key_x(slot)];
             let y1 = if seeded {
                 let name = KeyName::Seed {
@@ -121,15 +144,16 @@ pub(crate) fn ncch_key_state(header: &NcchHeader, keys: &KeySet) -> NcchKeyState
                         check.update(seed.as_bytes());
                         check.update(header.program_id.to_le_bytes());
                         if check.finalize()[..4] != header.seed_check {
-                            return NcchKeyState::Bad(FormatError::Mismatch {
-                                what: "seed and title (the seed does not belong to this title)",
-                            });
+                            // never used: keyslot 1 stays locked, keyslot 0 still reads
+                            wrong_seed = Some(header.program_id);
+                            None
+                        } else {
+                            let mut y = Sha256::new();
+                            y.update(header.key_y.as_bytes());
+                            y.update(seed.as_bytes());
+                            let y: [u8; 32] = y.finalize().into();
+                            Some(AesKey::from_bytes(y[..16].try_into().expect("16 bytes")))
                         }
-                        let mut y = Sha256::new();
-                        y.update(header.key_y.as_bytes());
-                        y.update(seed.as_bytes());
-                        let y: [u8; 32] = y.finalize().into();
-                        Some(AesKey::from_bytes(y[..16].try_into().expect("16 bytes")))
                     }
                 }
             } else {
@@ -146,6 +170,7 @@ pub(crate) fn ncch_key_state(header: &NcchHeader, keys: &KeySet) -> NcchKeyState
                 },
                 missing: missing1,
                 suspect: suspect1,
+                wrong_seed,
             };
             NcchKeyState::Keyed { key0, key1 }
         }
@@ -192,8 +217,6 @@ impl<S: ReadAt> NcchReader<S> {
             match ncch_key_state(&header, keys) {
                 NcchKeyState::Plain => Access::Plain,
                 NcchKeyState::Keyed { key0, key1 } => Access::Keyed { key0, key1 },
-                // a seed that does not belong to the title is never used
-                NcchKeyState::Bad(err @ FormatError::Mismatch { .. }) => return Err(err.into()),
                 NcchKeyState::Bad(err) => Access::Unsupported(err),
             }
         };
@@ -217,6 +240,15 @@ impl<S: ReadAt> NcchReader<S> {
     /// The flags say encrypted, but the data is already plaintext.
     pub fn is_stripped(&self) -> bool {
         matches!(self.access, Access::Stripped)
+    }
+
+    /// The title whose seed in the key set fails this NCCH's seed check, if so; keyslot 1 is then
+    /// locked.
+    pub fn wrong_seed(&self) -> Option<u64> {
+        match &self.access {
+            Access::Keyed { key1, .. } => key1.wrong_seed,
+            _ => None,
+        }
     }
 
     /// The key names (KeyX, seed, system fixed key) reading this NCCH needs but the key set lacks.
@@ -289,7 +321,10 @@ impl<S: ReadAt> NcchReader<S> {
         let key0 = self.key(Slot::Original)?;
         let (key1, key1_missing) = match self.key(Slot::Method) {
             Ok(key) => (key, None),
-            Err(ReadError::MissingKeys { keys }) => (None, Some(keys)),
+            Err(ReadError::MissingKeys { keys }) => (None, Some(Unavailable::Missing(keys))),
+            Err(ReadError::WrongSeed { title_id }) => {
+                (None, Some(Unavailable::WrongSeed(title_id)))
+            }
             Err(err) => return Err(err),
         };
         if region.size < EXEFS_HEADER_LEN {
@@ -395,13 +430,13 @@ impl<S: ReadAt> NcchReader<S> {
                     Slot::Original => key0,
                     Slot::Method => key1,
                 };
-                slot_key
-                    .key
-                    .clone()
-                    .map(Some)
-                    .ok_or(ReadError::MissingKeys {
+                match (&slot_key.key, slot_key.wrong_seed) {
+                    (Some(key), _) => Ok(Some(key.clone())),
+                    (None, Some(title_id)) => Err(ReadError::WrongSeed { title_id }),
+                    (None, None) => Err(ReadError::MissingKeys {
                         keys: slot_key.missing.clone(),
-                    })
+                    }),
+                }
             }
         }
     }
@@ -444,7 +479,7 @@ pub struct ExeFsReader<'a, S> {
     /// Byte ranges that need keyslot 1.
     method_ranges: Vec<Range<u64>>,
     /// The missing key name, when keyslot 1 is not available.
-    key1_missing: Option<Vec<KeyName>>,
+    key1_missing: Option<Unavailable>,
 }
 
 impl<'a, S: ReadAt> ExeFsReader<'a, S> {
@@ -489,13 +524,13 @@ impl<'a, S: ReadAt> ExeFsReader<'a, S> {
 
     /// Fails with `MissingKeys` when `range` needs keyslot 1 and it is not available.
     fn guard(&self, range: &Range<u64>) -> Result<(), ReadError> {
-        if let Some(keys) = &self.key1_missing {
+        if let Some(unavailable) = &self.key1_missing {
             if self
                 .method_ranges
                 .iter()
                 .any(|method| range.start < method.end && method.start < range.end)
             {
-                return Err(ReadError::MissingKeys { keys: keys.clone() });
+                return Err(unavailable.error());
             }
         }
         Ok(())
@@ -678,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn wrong_seed_is_refused() {
+    fn wrong_seed_locks_keyslot_1_only() {
         let ncch = build_ncch_spec(&seeded(), &dummy_keys());
         let mut keys = dummy_keys();
         keys.insert(
@@ -688,8 +723,28 @@ mod tests {
             AesKey::from_bytes([0x11; 16]),
         )
         .unwrap();
-        let err = NcchReader::open(&ncch[..], &keys).unwrap_err();
-        assert!(err.to_string().contains("seed"), "{err}");
+        let reader = NcchReader::open(&ncch[..], &keys).unwrap();
+        assert!(reader.missing_keys().is_empty());
+        assert!(reader.exheader().unwrap().is_some());
+        let Err(err) = reader.romfs() else {
+            panic!("keyslot 1 must not be used");
+        };
+        assert!(
+            err.to_string()
+                .contains("seed for 0004000000ABC000 does not belong"),
+            "{err}"
+        );
+        let checks = check_ncch(&reader).unwrap();
+        assert!(checks.iter().any(|c| c.outcome == CheckOutcome::Good));
+        assert!(checks.iter().any(|c| c.outcome
+            == CheckOutcome::WrongSeed {
+                title_id: 0x0004_0000_00AB_C000
+            }));
+        assert!(
+            !checks
+                .iter()
+                .any(|c| matches!(c.outcome, CheckOutcome::Bad { .. }))
+        );
     }
 
     #[test]
