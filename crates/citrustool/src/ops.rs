@@ -11,7 +11,6 @@ use citrus_core::output::Cancel;
 use citrus_core::project::MANIFEST;
 
 pub use crate::build_cmd::BuildOptions;
-pub use crate::keys_cmd::OptionalKeys;
 
 /// What a command reports: the text the CLI prints on stdout, the notes it prints on stderr, and
 /// the failure it then exits with, if any (problems found by a verification, or a verification
@@ -29,9 +28,18 @@ impl Outcome {
     }
 }
 
-/// Runs `f`, collecting its notes. When `f` fails, its notes are passed on (to stderr, or to an
-/// outer capture) before the error, so that none is lost.
+/// Runs `f`. Outside a [`crate::notes::capture`] (the CLI) its notes go to stderr as they come;
+/// inside one (the TUI) they are collected into the outcome. When `f` fails, collected notes are
+/// passed on to the outer capture before the error, so that none is lost.
 fn with_notes(f: impl FnOnce() -> Result<(String, Option<anyhow::Error>)>) -> Result<Outcome> {
+    if !crate::notes::is_capturing() {
+        let (text, failure) = f()?;
+        return Ok(Outcome {
+            text,
+            notes: Vec::new(),
+            failure,
+        });
+    }
     let (result, notes) = crate::notes::capture(f);
     match result {
         Ok((text, failure)) => Ok(Outcome {
@@ -58,17 +66,6 @@ pub fn print(outcome: Outcome) -> Result<()> {
         Some(failure) => Err(failure),
         None => Ok(()),
     }
-}
-
-/// The keys for a command, as the CLI loads them (see `optional_keys`), with their notes.
-pub fn keys_for(
-    explicit: Option<&Path>,
-    needed: bool,
-    without: &str,
-) -> Result<(OptionalKeys, Vec<String>)> {
-    let (result, notes) =
-        crate::notes::capture(|| crate::keys_cmd::optional_keys(explicit, needed, without));
-    result.map(|keys| (keys, notes))
 }
 
 /// `citrustool info <file>`.
@@ -273,5 +270,21 @@ mod tests {
         let project = f.dir.path().join("project");
         extract(&f.cia, &project, Some(&f.keys), false, &Cancel::default()).unwrap();
         assert!(matches!(kind_of(&project).unwrap(), Target::Project));
+    }
+
+    #[test]
+    fn notes_go_live_unless_captured() {
+        let note = || {
+            crate::notes::note("note: hello");
+            Ok((String::new(), None))
+        };
+        let live = with_notes(note).unwrap();
+        assert!(
+            live.notes.is_empty(),
+            "outside a capture a note goes to stderr at once"
+        );
+        let (captured, outer) = crate::notes::capture(|| with_notes(note).unwrap());
+        assert_eq!(captured.notes, ["note: hello"]);
+        assert!(outer.is_empty());
     }
 }

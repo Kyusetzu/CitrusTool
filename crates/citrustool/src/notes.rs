@@ -22,6 +22,11 @@ pub fn note(line: impl Into<String>) {
     }
 }
 
+/// Whether notes on this thread are being collected by [`capture`].
+pub fn is_capturing() -> bool {
+    CAPTURES.with(|captures| !captures.borrow().is_empty())
+}
+
 /// Runs `f` and returns its result with the notes it made on this thread, in order.
 pub fn capture<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     struct Pop;

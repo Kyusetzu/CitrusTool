@@ -12,7 +12,7 @@ use citrustool::ops::Outcome;
 pub struct Job {
     pub what: String,
     cancel: Cancel,
-    rx: Receiver<Result<Outcome>>,
+    rx: Receiver<(Result<Outcome>, Vec<String>)>,
 }
 
 impl Job {
@@ -25,14 +25,7 @@ impl Job {
         let (tx, rx) = mpsc::channel();
         let job_cancel = cancel.clone();
         thread::spawn(move || {
-            let result =
-                catch_unwind(AssertUnwindSafe(|| f(&job_cancel))).unwrap_or_else(|panic| {
-                    Err(anyhow!(
-                        "the action failed unexpectedly: {}",
-                        panic_text(&panic)
-                    ))
-                });
-            let _ = tx.send(result);
+            let _ = tx.send(run(f, &job_cancel));
         });
         Job {
             what: what.into(),
@@ -45,13 +38,7 @@ impl Job {
     pub fn now(what: impl Into<String>, f: impl FnOnce(&Cancel) -> Result<Outcome>) -> Job {
         let cancel = Cancel::default();
         let (tx, rx) = mpsc::channel();
-        let result = catch_unwind(AssertUnwindSafe(|| f(&cancel))).unwrap_or_else(|panic| {
-            Err(anyhow!(
-                "the action failed unexpectedly: {}",
-                panic_text(&panic)
-            ))
-        });
-        let _ = tx.send(result);
+        let _ = tx.send(run(f, &cancel));
         Job {
             what: what.into(),
             cancel,
@@ -67,16 +54,33 @@ impl Job {
         self.cancel.is_cancelled()
     }
 
-    /// The result once the action has ended; `None` while it runs.
-    pub fn poll(&self) -> Option<Result<Outcome>> {
+    /// The result and the notes the action made, once it has ended; `None` while it runs.
+    pub fn poll(&self) -> Option<(Result<Outcome>, Vec<String>)> {
         match self.rx.try_recv() {
-            Ok(result) => Some(result),
+            Ok(done) => Some(done),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                Some(Err(anyhow!("the action ended without a result")))
-            }
+            Err(TryRecvError::Disconnected) => Some((
+                Err(anyhow!("the action ended without a result")),
+                Vec::new(),
+            )),
         }
     }
+}
+
+/// Runs `f` with its notes collected (they must never reach the terminal behind the UI) and its
+/// panic turned into an error.
+fn run<F: FnOnce(&Cancel) -> Result<Outcome>>(
+    f: F,
+    cancel: &Cancel,
+) -> (Result<Outcome>, Vec<String>) {
+    citrustool::notes::capture(|| {
+        catch_unwind(AssertUnwindSafe(|| f(cancel))).unwrap_or_else(|panic| {
+            Err(anyhow!(
+                "the action failed unexpectedly: {}",
+                panic_text(&panic)
+            ))
+        })
+    })
 }
 
 fn panic_text(panic: &Box<dyn std::any::Any + Send>) -> String {

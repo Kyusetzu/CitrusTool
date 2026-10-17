@@ -1,4 +1,5 @@
-//! Ctrl+C and SIGTERM: both cancel the running operation; the exit code tells which one came.
+//! Ctrl+C, SIGTERM and (on Unix) SIGHUP cancel the running operation; the exit code tells which
+//! one came.
 
 use anyhow::Result;
 use citrus_core::output::Cancel;
@@ -26,7 +27,7 @@ mod imp {
         if CANCEL.set(cancel.clone()).is_err() {
             return Err(anyhow!("the signal handlers are already installed"));
         }
-        for signal in [libc::SIGINT, libc::SIGTERM] {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             // SAFETY: `action` is fully initialised before use; the handler only does atomic
             // stores. SA_RESTART keeps file reads and writes from failing with EINTR.
             let installed = unsafe {
@@ -49,6 +50,7 @@ mod imp {
     pub fn exit_code() -> u8 {
         match SIGNAL.load(Ordering::SeqCst) {
             libc::SIGTERM => 128 + libc::SIGTERM as u8,
+            libc::SIGHUP => 128 + libc::SIGHUP as u8,
             _ => 128 + libc::SIGINT as u8,
         }
     }
@@ -70,12 +72,13 @@ mod imp {
     }
 }
 
-/// Makes Ctrl+C and SIGTERM set `cancel`. Call once per process.
+/// Makes Ctrl+C, SIGTERM and (on Unix) SIGHUP set `cancel`. Call once per process.
 pub fn install(cancel: &Cancel) -> Result<()> {
     imp::install(cancel)
 }
 
-/// The exit code for a cancelled run: 128 + the signal number (130 for SIGINT, 143 for SIGTERM).
+/// The exit code for a cancelled run: 128 + the signal number (130 for SIGINT, 143 for SIGTERM,
+/// 129 for SIGHUP).
 pub fn exit_code() -> u8 {
     imp::exit_code()
 }

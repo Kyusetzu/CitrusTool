@@ -32,6 +32,8 @@ fn main() -> ExitCode {
     };
     let mut app = app::App::new(dir, cli.keys);
     match terminal::run(&mut app) {
+        // ended by SIGTERM or SIGHUP: the shell convention, as the CLI does
+        Ok(()) if app.terminate.is_cancelled() => ExitCode::from(citrustool::signals::exit_code()),
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err:#}");

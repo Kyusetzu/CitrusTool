@@ -7,7 +7,7 @@ use citrus_core::output::Cancel;
 use citrus_core::project::{Container, MANIFEST, Manifest};
 use citrustool::ops::{BuildOptions, Outcome};
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
@@ -289,6 +289,31 @@ impl Dialog {
         base.join(self.output())
     }
 
+    /// Pasted text: typed into the output field when it has the focus, without control characters
+    /// (a pasted newline must not run the action).
+    pub fn paste(&mut self, text: &str) {
+        match self {
+            Dialog::Extract {
+                output, focus: 0, ..
+            } => text
+                .chars()
+                .filter(|c| !c.is_control())
+                .for_each(|c| output.insert(c)),
+            Dialog::Build {
+                output,
+                edited,
+                focus: 0,
+                ..
+            } => {
+                text.chars()
+                    .filter(|c| !c.is_control())
+                    .for_each(|c| output.insert(c));
+                *edited = true;
+            }
+            _ => {}
+        }
+    }
+
     /// The work this dialog starts, with the key file `keys`; a relative output is taken in
     /// `base`.
     pub fn action(&self, keys: Option<PathBuf>, base: &Path) -> Action {
@@ -458,6 +483,11 @@ fn cycle<T: Copy + PartialEq>(choices: &[T], current: T, key: KeyEvent) -> T {
 
 fn edit(field: &mut TextField, key: KeyEvent, edited: &mut bool) {
     match key.code {
+        // Ctrl- and Alt-combinations are commands elsewhere, never text
+        KeyCode::Char(_)
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {}
         KeyCode::Char(c) => {
             field.insert(c);
             *edited = true;
@@ -482,7 +512,7 @@ mod tests {
     use crate::browser::tests::fixture;
     use citrus_core::test_support::cci::{CciSpec, build_cci};
     use citrus_core::test_support::ncch::dummy_keys;
-    use ratatui::crossterm::event::KeyCode;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
     fn app_at(dir: &Path, keys: &Path, name: &str) -> App {
         let mut app = App::new(dir.into(), Some(keys.into()));
@@ -671,5 +701,30 @@ mod tests {
             "{shown}"
         );
         assert_eq!(TextField::new("short").shown(40), "short▏");
+    }
+
+    #[test]
+    fn modified_keys_and_pastes_do_not_type_or_run() {
+        let f = fixture();
+        let mut app = app_at(f.dir.path(), &f.keys, "game.cia");
+        app.handle(key(KeyCode::Char('x')));
+        let before = match &app.screen {
+            Screen::Dialog(dialog) => dialog.output(),
+            _ => panic!("no dialog"),
+        };
+        app.handle(Event::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        )));
+        app.handle(Event::Key(KeyEvent::new(
+            KeyCode::Char('f'),
+            KeyModifiers::ALT,
+        )));
+        app.handle(Event::Paste("-a\nb".into()));
+        match &app.screen {
+            Screen::Dialog(dialog) => assert_eq!(dialog.output(), format!("{before}-ab")),
+            _ => panic!("a paste with a newline ran the action"),
+        }
+        assert!(!f.dir.path().join("game").exists());
     }
 }

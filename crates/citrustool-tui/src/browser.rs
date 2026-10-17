@@ -21,6 +21,23 @@ pub enum EntryKind {
     Other,
     /// Cannot be read or opened; the reason.
     Unreadable(String),
+    /// A regular file whose kind is not detected yet (see [`Browser::detect_pending`]).
+    Pending,
+}
+
+/// How many files a listing detects at once; the rest follow in the background, so a huge folder
+/// does not stop the UI.
+pub const DETECT_AT_ONCE: usize = 256;
+/// How many pending files one UI tick detects.
+pub const DETECT_PER_TICK: usize = 64;
+
+/// The kind of the regular file at `path`.
+fn file_kind(path: &Path) -> EntryKind {
+    match kind_of(path) {
+        Ok(Target::File(kind)) => EntryKind::Title(kind),
+        Ok(_) => EntryKind::Other,
+        Err(err) => EntryKind::Unreadable(format!("{err:#}")),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -31,10 +48,21 @@ pub struct Entry {
     pub kind: EntryKind,
 }
 
-/// The entries of `dir`: `..` (if it has a parent), then folders and projects, then files, each
-/// sorted by name. An entry that cannot be read is listed as [`EntryKind::Unreadable`]; nothing
-/// here fails or panics.
+/// The entries of `dir` with every kind detected; see [`list_quick`].
 pub fn list(dir: &Path) -> Vec<Entry> {
+    let mut entries = list_quick(dir);
+    for entry in &mut entries {
+        if entry.kind == EntryKind::Pending {
+            entry.kind = file_kind(&entry.path);
+        }
+    }
+    entries
+}
+
+/// The entries of `dir`: `..` (if it has a parent), then folders and projects, then files, each
+/// sorted by name. Regular files are [`EntryKind::Pending`]: detecting them opens each one. An
+/// entry that cannot be read is listed as [`EntryKind::Unreadable`]; nothing here fails or panics.
+pub fn list_quick(dir: &Path) -> Vec<Entry> {
     let mut folders = Vec::new();
     let mut files = Vec::new();
     if let Ok(read) = fs::read_dir(dir) {
@@ -73,14 +101,11 @@ pub fn list(dir: &Path) -> Vec<Entry> {
                     path,
                     kind: EntryKind::Unreadable("not a regular file".into()),
                 }),
-                Ok(_) => {
-                    let kind = match kind_of(&path) {
-                        Ok(Target::File(kind)) => EntryKind::Title(kind),
-                        Ok(_) => EntryKind::Other,
-                        Err(err) => EntryKind::Unreadable(format!("{err:#}")),
-                    };
-                    files.push(Entry { name, path, kind });
-                }
+                Ok(_) => files.push(Entry {
+                    name,
+                    path,
+                    kind: EntryKind::Pending,
+                }),
             }
         }
     }
@@ -108,25 +133,57 @@ pub struct Browser {
 
 impl Browser {
     pub fn new(dir: PathBuf) -> Browser {
-        let entries = list(&dir);
-        Browser {
+        let mut browser = Browser {
             dir,
-            entries,
+            entries: Vec::new(),
             selected: 0,
-        }
+        };
+        browser.refresh_at(None);
+        browser
     }
 
     pub fn selected(&self) -> Option<&Entry> {
         self.entries.get(self.selected)
     }
 
+    /// Detects up to `budget` pending entries, the selected one first. Returns whether any remain.
+    pub fn detect_pending(&mut self, budget: usize) -> bool {
+        self.resolve_selected();
+        let mut left = budget;
+        for entry in &mut self.entries {
+            if left == 0 {
+                return true;
+            }
+            if entry.kind == EntryKind::Pending {
+                entry.kind = file_kind(&entry.path);
+                left -= 1;
+            }
+        }
+        false
+    }
+
+    /// Whether some entries are not detected yet.
+    pub fn has_pending(&self) -> bool {
+        self.entries.iter().any(|e| e.kind == EntryKind::Pending)
+    }
+
+    /// Detects the selected entry now, if it is pending (before an action needs its kind).
+    pub fn resolve_selected(&mut self) {
+        if let Some(entry) = self.entries.get_mut(self.selected)
+            && entry.kind == EntryKind::Pending
+        {
+            entry.kind = file_kind(&entry.path);
+        }
+    }
+
     /// Lists the folder again, keeping the selection on the entry named `name` if it is there.
     pub fn refresh_at(&mut self, name: Option<&str>) {
-        self.entries = list(&self.dir);
+        self.entries = list_quick(&self.dir);
         self.selected = name
             .and_then(|name| self.entries.iter().position(|e| e.name == name))
             .unwrap_or(0)
             .min(self.entries.len().saturating_sub(1));
+        self.detect_pending(DETECT_AT_ONCE);
     }
 
     pub fn move_by(&mut self, delta: isize) {
@@ -161,7 +218,7 @@ impl Browser {
                 self.refresh_at(None);
             }
             EntryKind::Unreadable(reason) => return Err(format!("{}: {reason}", entry.name)),
-            EntryKind::Title(_) | EntryKind::Other => {}
+            EntryKind::Title(_) | EntryKind::Other | EntryKind::Pending => {}
         }
         Ok(())
     }
@@ -211,6 +268,7 @@ fn label(kind: &EntryKind) -> String {
         EntryKind::Title(FileKind::Ncch) => "NCCH".into(),
         EntryKind::Title(kind) => kind.to_string(),
         EntryKind::Unreadable(_) => "(error)".into(),
+        EntryKind::Pending => "…".into(),
     }
 }
 
@@ -390,5 +448,35 @@ pub(crate) mod tests {
             citrustool::ops::kind_of(&fifo).unwrap(),
             citrustool::ops::Target::Other
         ));
+    }
+
+    #[test]
+    fn large_folders_are_detected_lazily() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..(DETECT_AT_ONCE + 300) {
+            std::fs::write(dir.path().join(format!("f{i:04}.bin")), b"x").unwrap();
+        }
+        let mut app = App::new(dir.path().into(), None);
+        let pending = |app: &App| {
+            app.browser
+                .entries
+                .iter()
+                .filter(|e| e.kind == EntryKind::Pending)
+                .count()
+        };
+        assert_eq!(pending(&app), 300);
+        app.handle(key(KeyCode::End));
+        app.browser.resolve_selected();
+        assert_eq!(app.browser.selected().unwrap().kind, EntryKind::Other);
+        while pending(&app) > 0 {
+            app.tick();
+        }
+        assert!(
+            app.browser
+                .entries
+                .iter()
+                .skip(1)
+                .all(|e| e.kind == EntryKind::Other)
+        );
     }
 }

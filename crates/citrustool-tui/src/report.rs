@@ -51,25 +51,23 @@ pub fn lines(title: &str, outcome: &Result<Outcome, String>) -> Vec<Line<'static
     lines
 }
 
-/// Draws the report into `area`, scrolled by `scroll` lines (clamped so the last line can reach
-/// the bottom), and records the visible height and the line count in `view` for paging.
+/// Draws `lines` into `area` from line `scroll` (clamped so the last line can reach the bottom),
+/// and records the visible height and the line count in `view` for paging. Only the visible lines
+/// are rendered, so the length of a report does not matter.
 pub fn draw(
     frame: &mut Frame,
     area: Rect,
     title: &str,
-    outcome: &Result<Outcome, String>,
-    scroll: u16,
-    view: &Cell<(u16, u16)>,
+    lines: &[Line<'static>],
+    scroll: usize,
+    view: &Cell<(usize, usize)>,
 ) {
-    let lines = lines(title, outcome);
-    let height = area.height.saturating_sub(2);
-    let total = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-    view.set((height, total));
-    let scroll = scroll.min(total.saturating_sub(height));
+    let height = usize::from(area.height.saturating_sub(2));
+    view.set((height, lines.len()));
+    let start = scroll.min(lines.len().saturating_sub(height));
+    let visible = lines[start..(start + height).min(lines.len())].to_vec();
     frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((scroll, 0))
-            .block(Block::bordered().title(format!(" {title} - Esc back "))),
+        Paragraph::new(visible).block(Block::bordered().title(format!(" {title} - Esc back "))),
         area,
     );
 }
@@ -133,15 +131,14 @@ mod tests {
     fn long_report_scrolls_and_small_terminal_is_handled() {
         let mut app = App::new(".".into(), None);
         let text: String = (0..200).map(|i| format!("line {i} ä/ö\n")).collect();
-        app.screen = Screen::Report {
-            title: "long".into(),
-            outcome: Ok(citrustool::ops::Outcome {
+        app.screen = Screen::report(
+            "long".into(),
+            Ok(citrustool::ops::Outcome {
                 text,
                 notes: vec![],
                 failure: None,
             }),
-            scroll: 0,
-        };
+        );
         let first = screen(&app, 80, 24);
         assert!(first.contains("line 0 ") && !first.contains("line 199"));
         app.handle(key(KeyCode::PageDown));
@@ -167,5 +164,22 @@ mod tests {
         app.handle(key(KeyCode::Char('k')));
         let text = screen(&app, 100, 30);
         assert!(text.contains("no key file at"), "{text}");
+    }
+
+    #[test]
+    fn huge_report_reaches_its_last_line() {
+        let mut app = App::new(".".into(), None);
+        let text: String = (0..70_000).map(|i| format!("line {i}\n")).collect();
+        app.screen = Screen::report(
+            "huge".into(),
+            Ok(citrustool::ops::Outcome {
+                text,
+                notes: vec![],
+                failure: None,
+            }),
+        );
+        screen(&app, 80, 24);
+        app.handle(key(KeyCode::End));
+        assert!(screen(&app, 80, 24).contains("line 69999"));
     }
 }

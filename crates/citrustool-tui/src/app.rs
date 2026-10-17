@@ -19,7 +19,8 @@ use crate::worker::Job;
 
 /// The smallest terminal the layout is drawn in.
 pub const MIN_WIDTH: u16 = 40;
-pub const MIN_HEIGHT: u16 = 10;
+/// Tall enough for the help overlay.
+pub const MIN_HEIGHT: u16 = HELP.len() as u16 + 2;
 
 /// The keys, for the help overlay.
 pub const HELP: &[(&str, &str)] = &[
@@ -42,13 +43,28 @@ pub enum Screen {
     Report {
         title: String,
         outcome: std::result::Result<Outcome, String>,
-        scroll: u16,
+        /// The report's lines, built once.
+        lines: Vec<Line<'static>>,
+        scroll: usize,
     },
     Running {
         what: String,
         started: Instant,
     },
     Dialog(Dialog),
+}
+
+impl Screen {
+    /// A report of `outcome`, its lines built once.
+    pub fn report(title: String, outcome: std::result::Result<Outcome, String>) -> Screen {
+        let lines = crate::report::lines(&title, &outcome);
+        Screen::Report {
+            title,
+            outcome,
+            lines,
+            scroll: 0,
+        }
+    }
 }
 
 /// A message in the status line.
@@ -66,12 +82,14 @@ pub struct App {
     pub help: bool,
     /// Run actions on the UI thread (tests and headless use).
     pub run_now: bool,
+    /// Set by SIGINT, SIGTERM or SIGHUP: cancel the running action, then quit.
+    pub terminate: Cancel,
     job: Option<Job>,
     quit: bool,
     /// After the running action succeeds, select this new entry in the browser.
     select_after: Option<PathBuf>,
     /// The report's visible height and line count at the last draw, for paging.
-    view: std::cell::Cell<(u16, u16)>,
+    view: std::cell::Cell<(usize, usize)>,
 }
 
 impl App {
@@ -83,6 +101,7 @@ impl App {
             status: None,
             help: false,
             run_now: false,
+            terminate: Cancel::default(),
             job: None,
             quit: false,
             select_after: None,
@@ -118,38 +137,59 @@ impl App {
         self.tick();
     }
 
-    /// Takes the result of a finished action.
+    /// Takes the result of a finished action; after a termination signal, cancels it and quits
+    /// once it has ended.
     pub fn tick(&mut self) {
+        self.browser.detect_pending(crate::browser::DETECT_PER_TICK);
+        if self.terminate.is_cancelled() {
+            match &self.job {
+                Some(job) => job.cancel(),
+                None => {
+                    self.quit = true;
+                    return;
+                }
+            }
+        }
         let Some(job) = &self.job else { return };
-        let Some(result) = job.poll() else { return };
+        let Some((result, notes)) = job.poll() else {
+            return;
+        };
         let job = self.job.take().expect("checked above");
         match result {
-            Err(_) if job.is_cancelled() => {
+            Err(err) if job.is_cancelled() && citrustool::is_cancelled(&err) => {
+                self.select_after = None;
                 self.screen = Screen::Browser;
                 self.status = Some(Status::Info(format!("{}: cancelled", job.what)));
             }
             Err(err) => {
                 self.select_after = None;
                 self.status = Some(Status::Error(format!("{}: failed", job.what)));
-                self.screen = Screen::Report {
-                    title: job.what,
-                    outcome: Err(format!("{err:#}")),
-                    scroll: 0,
-                };
+                let mut text = notes.join("\n");
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!("{err:#}"));
+                self.screen = Screen::report(job.what, Err(text));
             }
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                outcome.notes.splice(0..0, notes);
                 self.status = None;
                 self.reselect();
-                self.screen = Screen::Report {
-                    title: job.what,
-                    outcome: Ok(outcome),
-                    scroll: 0,
-                };
+                self.screen = Screen::report(job.what, Ok(outcome));
             }
         }
     }
 
     pub fn handle(&mut self, event: Event) {
+        if let Event::Paste(text) = &event {
+            // a paste only ever types into a dialog's text field; its newlines never run anything
+            if self.job.is_none()
+                && let Screen::Dialog(dialog) = &mut self.screen
+            {
+                dialog.paste(text);
+            }
+            return;
+        }
         let Event::Key(key) = event else { return };
         if key.kind != KeyEventKind::Press {
             return;
@@ -267,6 +307,7 @@ impl App {
 
     fn handle_screen(&mut self, key: KeyEvent) {
         if let Screen::Browser = self.screen {
+            self.browser.resolve_selected();
             match key.code {
                 KeyCode::Down => self.browser.move_by(1),
                 KeyCode::Up => self.browser.move_by(-1),
@@ -344,9 +385,10 @@ impl App {
             }
             Screen::Report {
                 title,
-                outcome,
+                lines,
                 scroll,
-            } => crate::report::draw(frame, main, title, outcome, *scroll, &self.view),
+                ..
+            } => crate::report::draw(frame, main, title, lines, *scroll, &self.view),
             Screen::Dialog(dialog) => {
                 self.browser.draw(frame, main);
                 dialog.draw(frame, main);
@@ -456,7 +498,36 @@ pub(crate) mod tests {
         while !cancel.is_cancelled() {
             std::thread::sleep(Duration::from_millis(2));
         }
-        anyhow::bail!("cancelled")
+        Err(citrus_core::build::BuildError::Cancelled.into())
+    }
+
+    #[test]
+    fn real_error_after_esc_is_shown() {
+        let mut app = App::new(".".into(), None);
+        app.start("failing", |cancel: &Cancel| {
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            anyhow::bail!("the output exists")
+        });
+        app.handle(key(KeyCode::Esc));
+        wait_until_done(&mut app);
+        match &app.screen {
+            Screen::Report {
+                outcome: Err(text), ..
+            } => assert!(text.contains("the output exists")),
+            _ => panic!("the error is not shown"),
+        }
+    }
+
+    #[test]
+    fn cancelled_job_clears_the_pending_selection() {
+        let mut app = App::new(".".into(), None);
+        app.select_after = Some("somewhere/new".into());
+        app.start("waiting", waiting_job);
+        app.handle(key(KeyCode::Esc));
+        wait_until_done(&mut app);
+        assert!(app.select_after.is_none());
     }
 
     #[test]
@@ -514,5 +585,59 @@ pub(crate) mod tests {
         }
         app.handle(key(KeyCode::Char('x')));
         assert!(!app.help);
+    }
+
+    #[test]
+    fn termination_cancels_then_quits() {
+        let mut app = App::new(".".into(), None);
+        app.start("waiting", waiting_job);
+        app.terminate.cancel();
+        wait_until_done(&mut app);
+        app.tick();
+        assert!(app.should_quit());
+    }
+
+    #[test]
+    fn notes_of_an_action_reach_its_report() {
+        for run_now in [true, false] {
+            let mut app = App::new(".".into(), None);
+            app.run_now = run_now;
+            app.start("noting", |_| {
+                citrustool::notes::note("note: from the action");
+                Ok(Outcome {
+                    text: "done".into(),
+                    notes: Vec::new(),
+                    failure: None,
+                })
+            });
+            wait_until_done(&mut app);
+            let text = screen(&app, 80, 24);
+            assert!(
+                text.contains("note: from the action") && text.contains("done"),
+                "{text}"
+            );
+            app.handle(key(KeyCode::Esc));
+            app.start("noting then failing", |_| {
+                citrustool::notes::note("note: before the error");
+                anyhow::bail!("broken")
+            });
+            wait_until_done(&mut app);
+            let text = screen(&app, 80, 24);
+            assert!(
+                text.contains("note: before the error") && text.contains("broken"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_fits_the_smallest_terminal() {
+        let mut app = App::new(".".into(), None);
+        app.handle(key(KeyCode::Char('?')));
+        let text = screen(&app, MIN_WIDTH, MIN_HEIGHT);
+        assert!(
+            text.contains("quit") && text.contains("this help"),
+            "{text}"
+        );
     }
 }
