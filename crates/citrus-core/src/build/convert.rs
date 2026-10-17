@@ -21,12 +21,12 @@ use crate::output::Cancel;
 use crate::pki::RETAIL_CERT_CHAIN;
 use crate::project::{Container, LoadedProject};
 
-/// The highest partition that becomes a CIA content: partition 7 (the system update) is left out,
-/// as makerom does by default.
-const LAST_CONTENT_PARTITION: u16 = 6;
+/// NCCH content types of a system update (1) and an extended system update (5): such a partition
+/// (the card's update partition 7) is left out of the CIA, as makerom does by default.
+const UPDATE_CONTENT_TYPES: [u8; 2] = [1, 5];
 
-/// Builds the CCI `project` as a CIA at `target`: partitions 0 to 6 become contents with the same
-/// indices, stored without the CIA's encryption. With `mode` `None` (an unchanged project) each
+/// Builds the CCI `project` as a CIA at `target`: every partition but a system update becomes a
+/// content with the same index, stored without the CIA's encryption. With `mode` `None` (an unchanged project) each
 /// NCCH is rebuilt exactly, encrypted as on the card; with `Some`, by the modified build. Ticket and
 /// TMD are generated (title ID from partition 0, title version from the CCI header, zero title key)
 /// and carry no valid signature, so installing needs signature patches.
@@ -68,9 +68,13 @@ pub fn build_cia_from_cci_project(
             "patches/ holds patches, but no partition has code".to_string(),
         ));
     }
-    let mut positions: Vec<usize> = (0..project.manifest.content.len())
-        .filter(|&i| project.manifest.content[i].index <= LAST_CONTENT_PARTITION)
-        .collect();
+    let mut positions = Vec::new();
+    for (i, content) in project.manifest.content.iter().enumerate() {
+        let header = NcchHeader::parse(&read_all(root, &content.ncch.header.file, 0x200)?)?;
+        if !UPDATE_CONTENT_TYPES.contains(&header.content_type()) {
+            positions.push(i);
+        }
+    }
     positions.sort_by_key(|&i| project.manifest.content[i].index);
     let Some(&first) = positions.first() else {
         return Err(BuildError::Invalid(
@@ -154,7 +158,17 @@ pub fn build_cia_from_cci_project(
         .flat_map(|exefs| &exefs.files)
         .find(|file| file.name == "icon")
     {
-        Some(file) => Some(read_all(root, &file.file.file, SMDH_LEN as u64 + 1)?),
+        Some(file) => {
+            // The same rule as for an edited icon in a CIA: the meta keeps only a real SMDH.
+            let rel = &file.file.file;
+            let len = super::open(root, rel)?.len();
+            if len != SMDH_LEN as u64 {
+                return Err(BuildError::Invalid(format!(
+                    "{rel} is {len:#x} bytes; an SMDH icon is {SMDH_LEN:#x} bytes"
+                )));
+            }
+            Some(read_all(root, rel, SMDH_LEN as u64)?)
+        }
         None => None,
     };
     let meta = match &exheader {

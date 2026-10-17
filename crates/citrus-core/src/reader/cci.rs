@@ -5,8 +5,11 @@ use std::ops::Range;
 use crate::error::ReadError;
 use crate::formats::FormatError;
 use crate::formats::ncsd::{CCI_HEADER_LEN, NcsdHeader, Partition};
-use crate::io::{ReadAt, Window, read_bounded};
+use std::io;
+
+use crate::io::{CHUNK_LEN, ReadAt, Window, read_bounded};
 use crate::keys::KeySet;
+use crate::output::Cancel;
 use crate::reader::NcchReader;
 
 /// An opened CCI: its header and partition table, checked against the file length.
@@ -59,6 +62,59 @@ impl<S: ReadAt> CciReader<S> {
             "CCI partition",
         )?;
         NcchReader::open(window, keys)
+    }
+
+    /// The fill byte of the image: the byte at 0x1500 (0xFF for retail images, 0x00 for
+    /// development ones), which every gap and the tail consist of.
+    pub fn fill_byte(&self) -> Result<u8, ReadError> {
+        let mut byte = [0u8; 1];
+        self.source
+            .read_exact_at(0x1500, &mut byte)
+            .map_err(|source| ReadError::Io {
+                what: "CCI header",
+                source,
+            })?;
+        Ok(byte[0])
+    }
+
+    /// The first gap (`"gap before partition N"`) or the tail (`"tail"`) that is not entirely
+    /// `fill`, with its length in bytes; `None` when every one is.
+    pub fn bad_fill(&self, fill: u8, cancel: &Cancel) -> Result<Option<(String, u64)>, ReadError> {
+        let used = self.header.used_end();
+        let partitions = self.partitions();
+        let mut buf = vec![0u8; CHUNK_LEN];
+        for gap in self.gaps()? {
+            let mut at = gap.start;
+            while at < gap.end {
+                if cancel.is_cancelled() {
+                    return Err(ReadError::Io {
+                        what: "CCI",
+                        source: io::Error::new(io::ErrorKind::Interrupted, "cancelled"),
+                    });
+                }
+                let n = (gap.end - at).min(CHUNK_LEN as u64) as usize;
+                self.source
+                    .read_exact_at(at, &mut buf[..n])
+                    .map_err(|source| ReadError::Io {
+                        what: "CCI",
+                        source,
+                    })?;
+                if buf[..n].iter().any(|&b| b != fill) {
+                    let region = if gap.start >= used {
+                        "tail".to_string()
+                    } else {
+                        let next = partitions
+                            .iter()
+                            .find(|p| p.offset == gap.end)
+                            .map_or(0, |p| p.index);
+                        format!("gap before partition {next}")
+                    };
+                    return Ok(Some((region, gap.end - gap.start)));
+                }
+                at += n as u64;
+            }
+        }
+        Ok(None)
     }
 
     /// Every byte range of `[0x4000, file length)` that no partition covers.

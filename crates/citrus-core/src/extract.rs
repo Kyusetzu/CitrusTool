@@ -45,6 +45,11 @@ pub enum ExtractError {
         index: u16,
         source: Box<ExtractError>,
     },
+    #[error("partition {index}: {source}")]
+    InPartition {
+        index: u8,
+        source: Box<ExtractError>,
+    },
     #[error("{region} hash does not match{}", suspect_hint(suspect))]
     CheckFailed {
         region: String,
@@ -410,8 +415,8 @@ pub fn extract_cci<S: ReadAt>(
 ) -> Result<ExtractSummary, ExtractError> {
     let in_partition = |index: u8, err: ExtractError| match err {
         ExtractError::Cancelled => ExtractError::Cancelled,
-        err => ExtractError::InContent {
-            index: u16::from(index),
+        err => ExtractError::InPartition {
+            index,
             source: Box::new(err),
         },
     };
@@ -422,38 +427,19 @@ pub fn extract_cci<S: ReadAt>(
     }
     let source = cci.source();
     let header = read_bounded(source, 0, CCI_HEADER_LEN, CCI_HEADER_LEN, "CCI header")?;
-    let fill = header[0x1500];
-    let used = cci.header().used_end();
-    for gap in cci.gaps()? {
-        let region = if gap.start >= used {
-            "tail".to_string()
+    let fill = cci.fill_byte()?;
+    if let Some((region, bytes)) = cci.bad_fill(fill, cancel).map_err(|err| {
+        if cancel.is_cancelled() {
+            ExtractError::Cancelled
         } else {
-            let next = partitions
-                .iter()
-                .find(|p| p.offset == gap.end)
-                .map_or(0, |p| p.index);
-            format!("gap before partition {next}")
-        };
-        let mut buf = vec![0u8; CHUNK_LEN];
-        let mut at = gap.start;
-        while at < gap.end {
-            out_cancel(cancel)?;
-            let n = (gap.end - at).min(CHUNK_LEN as u64) as usize;
-            source
-                .read_exact_at(at, &mut buf[..n])
-                .map_err(|source| ReadError::Io {
-                    what: "CCI",
-                    source,
-                })?;
-            if buf[..n].iter().any(|&b| b != fill) {
-                return Err(ExtractError::CciFill {
-                    region,
-                    bytes: gap.end - gap.start,
-                    fill,
-                });
-            }
-            at += n as u64;
+            err.into()
         }
+    })? {
+        return Err(ExtractError::CciFill {
+            region,
+            bytes,
+            fill,
+        });
     }
     let source_sha = hash_range(source, 0, source.len(), cancel)?;
     let mut out = Out {
@@ -513,14 +499,6 @@ pub fn extract_cci<S: ReadAt>(
     };
     out.writer.commit()?;
     Ok(summary)
-}
-
-fn out_cancel(cancel: &Cancel) -> Result<(), ExtractError> {
-    if cancel.is_cancelled() {
-        Err(ExtractError::Cancelled)
-    } else {
-        Ok(())
-    }
 }
 
 fn in_content(content: &CiaContent, err: ExtractError) -> ExtractError {
@@ -1105,6 +1083,32 @@ mod tests {
     }
 
     #[test]
+    fn mixed_fill_in_a_gap_names_the_partition() {
+        let keys = dummy_keys();
+        let mut spec = CciSpec::sample(&keys);
+        spec.gap_blocks = 1;
+        let image = build_cci(&spec);
+        let reader = CciReader::open(&image[..]).unwrap();
+        let partitions = reader.partitions();
+        for (index, offset) in [(0u8, partitions[0].offset), (1, partitions[1].offset)] {
+            let mut bad = image.clone();
+            bad[offset as usize - 0x10] = 0x00;
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("p");
+            let err = run_cci(&bad, &keys, &target).unwrap_err();
+            let name = format!("gap before partition {index}");
+            assert!(
+                matches!(&err, ExtractError::CciFill { region, bytes: 0x200, fill: 0xFF } if *region == name),
+                "{err:?}"
+            );
+            assert!(!target.exists());
+        }
+        // with intact gaps the image extracts
+        let dir = tempfile::tempdir().unwrap();
+        run_cci(&image, &keys, &dir.path().join("p")).unwrap();
+    }
+
+    #[test]
     fn development_fill_is_kept() {
         let keys = dummy_keys();
         let mut spec = CciSpec::sample(&keys);
@@ -1124,6 +1128,7 @@ mod tests {
         let target = dir.path().join("p");
         let err = run_cci(&image, &KeySet::new(), &target).unwrap_err();
         assert!(err.to_string().contains("slot0x2CKeyX"), "{err}");
+        assert!(err.to_string().starts_with("partition 0: "), "{err}");
         assert!(!target.exists());
     }
 

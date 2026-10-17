@@ -13,16 +13,20 @@ pub struct CciSpec {
     pub writable_region: u32,
     pub fill: u8,
     pub trimmed: bool,
+    /// Blocks of fill in front of every partition (0 = back to back from 0x4000).
+    pub gap_blocks: u32,
 }
 
 const BLOCK: u64 = 0x200;
 
 impl CciSpec {
-    /// Partition 0 = the encrypted sample CXI with RomFS, 1 = the sample manual CFA, 7 = an
-    /// update CFA; Card2, 0x1000 blocks of 0x200, fill 0xFF, untrimmed.
+    /// Partition 0 = the encrypted sample CXI with RomFS, 1 = the sample manual CFA, 7 = a system
+    /// update CFA; Card2, 0x1000 blocks of 0x200, fill 0xFF, untrimmed, no gaps.
     pub fn sample(keys: &KeySet) -> CciSpec {
         let update = NcchSpec {
             partition_id: 0x1810_0000_00AB_C000,
+            // content type 1 (system update), form type 1 (CFA)
+            form_and_type: 0x05,
             ..NcchSpec::sample_cfa_with_romfs()
         };
         CciSpec {
@@ -39,6 +43,7 @@ impl CciSpec {
             writable_region: 0x0C00,
             fill: 0xFF,
             trimmed: false,
+            gap_blocks: 0,
         }
     }
 }
@@ -63,6 +68,7 @@ pub fn build_cci(spec: &CciSpec) -> Vec<u8> {
     let mut image = Vec::new();
     for (index, ncch) in &spec.partitions {
         let i = usize::from(*index);
+        offset += u64::from(spec.gap_blocks) * BLOCK;
         let size = (ncch.len() as u64).next_multiple_of(BLOCK);
         put(
             &mut header,

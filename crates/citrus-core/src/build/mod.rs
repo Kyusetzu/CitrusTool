@@ -1749,6 +1749,32 @@ mod tests {
     }
 
     #[test]
+    fn partition_missing_from_the_manifest_is_refused() {
+        let (dir, _image, root) = extracted_cci(&CciSpec::sample(&dummy_keys()));
+        let path = root.join(crate::project::MANIFEST);
+        let mut manifest =
+            crate::project::Manifest::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        manifest.content.retain(|part| part.index != 7);
+        std::fs::write(&path, manifest.to_toml()).unwrap();
+        let target = dir.path().join("x.3ds");
+        let project = load_project(&root);
+        let identical = build_cci_file(
+            &project,
+            &dummy_keys(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        let modified = build_cci_modified(&root, &target, CryptoMode::NoCrypto);
+        for result in [identical, modified] {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("partition 7"), "{err}");
+        }
+        assert!(!target.exists());
+    }
+
+    #[test]
     fn growth_past_the_media_size_is_refused() {
         let mut spec = CciSpec::sample(&dummy_keys());
         let used = NcsdHeader::parse(&build_cci(&spec)[..0x4000])
@@ -1809,6 +1835,48 @@ mod tests {
             status("ticket")
         );
         assert!(status("TMD").starts_with("invalid"), "{}", status("TMD"));
+    }
+
+    #[test]
+    fn non_update_partition_7_is_kept_in_the_cia() {
+        let keys = dummy_keys();
+        let mut spec = CciSpec::sample(&keys);
+        let not_update = crate::test_support::ncch::NcchSpec {
+            partition_id: 0x1810_0000_00AB_C000,
+            ..crate::test_support::ncch::NcchSpec::sample_cfa_with_romfs()
+        };
+        spec.partitions[2].1 = build_ncch_spec(&not_update, &keys);
+        let (dir, _image, root) = extracted_cci(&spec);
+        let target = dir.path().join("x.cia");
+        cia_from_cci(&root, &target, Some(CryptoMode::NoCrypto), &KeySet::new());
+        let cia = CiaReader::open(FileSource::open(&target).unwrap()).unwrap();
+        let indices: Vec<u16> = cia.tmd().contents.iter().map(|c| c.index).collect();
+        assert_eq!(indices, [0, 1, 7]);
+    }
+
+    #[test]
+    fn cia_from_cci_refuses_an_icon_that_is_no_smdh() {
+        for size in [0x100usize, 0x36C1] {
+            let (dir, _image, root) = extracted_cci(&CciSpec::sample(&dummy_keys()));
+            std::fs::write(root.join("0000/exefs/icon.bin"), vec![0x66; size]).unwrap();
+            let target = dir.path().join("x.cia");
+            let err = build_cia_from_cci_project(
+                &load_project(&root),
+                Some(CryptoMode::NoCrypto),
+                &KeySet::new(),
+                &target,
+                &[],
+                false,
+                &Cancel::default(),
+            )
+            .unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("0000/exefs/icon.bin") && text.contains("SMDH"),
+                "{size:#x}: {text}"
+            );
+            assert!(!target.exists());
+        }
     }
 
     #[test]

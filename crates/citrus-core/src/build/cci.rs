@@ -36,6 +36,25 @@ fn cci_project<'a>(
     project.manifest.cci_part()
 }
 
+/// Every partition the CCI header lists must be a content of the project: a hand-edited
+/// `citrus.toml` must not drop one silently.
+fn require_every_partition(project: &LoadedProject, ncsd: &NcsdHeader) -> Result<(), BuildError> {
+    for partition in ncsd.partitions.iter().flatten() {
+        let listed = project
+            .manifest
+            .content
+            .iter()
+            .any(|content| content.index == u16::from(partition.index));
+        if !listed {
+            return Err(BuildError::Invalid(format!(
+                "partition {} is in the CCI header but not in citrus.toml",
+                partition.index
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The image of `len` bytes: `header` at 0, each `(offset, image)` in place, `fill` everywhere
 /// else (a partition's own padding inside its block stays zero).
 fn compose(
@@ -81,6 +100,7 @@ pub fn build_cci_file(
     }
     let header = read_all(&project.root, &cci.header.file, CCI_HEADER_LEN)?;
     let ncsd = NcsdHeader::parse(&header)?;
+    require_every_partition(project, &ncsd)?;
     let mut parts = Vec::new();
     for content in &project.manifest.content {
         let partition = ncsd.partitions[usize::from(content.index)]
@@ -110,12 +130,17 @@ pub fn build_cci_file(
         if hex == expected {
             None
         } else {
-            let suspects: Vec<_> = project
+            let mut suspects = Vec::new();
+            for key in project
                 .manifest
                 .content
                 .iter()
                 .flat_map(|part| ncch_suspects(project, part))
-                .collect();
+            {
+                if !suspects.contains(&key) {
+                    suspects.push(key);
+                }
+            }
             Some(if suspects.is_empty() {
                 Stop::NotIdentical
             } else {
@@ -150,6 +175,7 @@ pub fn build_modified_cci_file(
     let mut header = read_all(&project.root, &cci.header.file, CCI_HEADER_LEN)?;
     let original = header.clone();
     let ncsd = NcsdHeader::parse(&header)?;
+    require_every_partition(project, &ncsd)?;
     let block = ncsd.block_size;
     let patches = crate::layeredfs::read_patches(project)?;
     let code = crate::layeredfs::code_content(project).map(|(position, _)| position);

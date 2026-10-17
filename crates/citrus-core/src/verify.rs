@@ -261,6 +261,13 @@ pub fn verify_cci<S: ReadAt>(
             "the CCI header's used size (0x300) does not match its partitions".to_string(),
         );
     }
+    let fill = cci.fill_byte()?;
+    if let Some((region, bytes)) = cci.bad_fill(fill, cancel)? {
+        report.findings.push(Finding {
+            kind: FindingKind::Structure,
+            message: format!("the CCI's {region} ({bytes} bytes) is not all {fill:#04x}"),
+        });
+    }
     for partition in cci.partitions() {
         let name = format!("partition {}", partition.index);
         let ncch = match cci.ncch(&partition, keys) {
@@ -396,6 +403,21 @@ mod tests {
                 .signatures
                 .iter()
                 .any(|c| c.object == "partition 0 NCCH header")
+        );
+    }
+
+    #[test]
+    fn mixed_fill_is_a_structure_finding() {
+        let mut image = build_cci(&CciSpec::sample(&dummy_keys()));
+        let at = image.len() - 0x10;
+        image[at] = 0x00;
+        let report = cci_report(&image);
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+        assert_eq!(report.findings[0].kind, FindingKind::Structure);
+        assert!(
+            report.findings[0].message.contains("tail"),
+            "{:?}",
+            report.findings
         );
     }
 
