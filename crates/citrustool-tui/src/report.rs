@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 
+use citrustool::front::summary::Ready;
 use citrustool::front::tone::{Tone, exception_suffix, exceptions, verify_tones};
 use citrustool::ops::Outcome;
 use ratatui::Frame;
@@ -21,7 +22,8 @@ fn tone_style(tone: Tone) -> Style {
 }
 
 /// The lines of a report: the verdict or error first (green or red, with the number of
-/// exceptions), then the notes (yellow), then the text with its rows toned.
+/// exceptions), then the title summary (what it is, emulator, console), then the notes (yellow),
+/// then the text with its rows toned.
 pub fn lines(title: &str, outcome: &Result<Outcome, String>) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     match outcome {
@@ -53,6 +55,22 @@ pub fn lines(title: &str, outcome: &Result<Outcome, String>) -> Vec<Line<'static
                     spans.push(Span::styled(counted, Style::new().fg(Color::Yellow)));
                 }
                 lines.push(Line::from(spans));
+                lines.push(Line::from(""));
+            }
+            if let Some(summary) = &outcome.summary {
+                let tone = |ready: Ready| match ready {
+                    Ready::Yes => Style::new().fg(Color::Green),
+                    Ready::No => Style::new().fg(Color::Yellow),
+                    Ready::Unknown => Style::new(),
+                };
+                let tones = [
+                    Style::new(),
+                    tone(summary.emulator.ready),
+                    tone(summary.console.ready),
+                ];
+                for (line, style) in summary.lines().into_iter().zip(tones) {
+                    lines.push(Line::styled(line, style));
+                }
                 lines.push(Line::from(""));
             }
             for note in &outcome.notes {
@@ -119,6 +137,24 @@ mod tests {
         app.handle(key(KeyCode::Esc));
         assert!(matches!(app.screen, Screen::Browser));
         assert_eq!(app.browser.selected().unwrap().name, "game.cia");
+    }
+
+    #[test]
+    fn summary_lines_come_first() {
+        let f = fixture();
+        let mut app = app_at(f.dir.path(), &f.keys, "game.cia");
+        app.handle(key(KeyCode::Char('i')));
+        let text = screen(&app, 120, 40);
+        let title = text.find("Title: game · Game · v2.3.0").expect(&text);
+        assert!(
+            text.contains("Emulator: Not for the emulator yet"),
+            "{text}"
+        );
+        let cia = text
+            .find("\nCIA")
+            .or_else(|| text.find("│CIA"))
+            .expect(&text);
+        assert!(title < cia, "{text}");
     }
 
     #[test]
