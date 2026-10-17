@@ -15,6 +15,7 @@ pub mod output;
 pub mod pki;
 pub mod project;
 pub mod reader;
+pub mod standalone;
 pub mod verify;
 
 #[cfg(any(test, feature = "test-support"))]

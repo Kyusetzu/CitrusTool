@@ -105,15 +105,24 @@ pub(crate) fn hex(hash: &[u8; 32]) -> String {
 }
 
 /// The project writer plus the counters of the summary.
-struct Out<'a> {
-    writer: DirWriter,
-    cancel: &'a Cancel,
-    files: usize,
-    bytes: u64,
+pub(crate) struct Out<'a> {
+    pub(crate) writer: DirWriter,
+    pub(crate) cancel: &'a Cancel,
+    pub(crate) files: usize,
+    pub(crate) bytes: u64,
 }
 
-impl Out<'_> {
-    fn check_cancel(&self) -> Result<(), ExtractError> {
+impl<'a> Out<'a> {
+    pub(crate) fn new(writer: DirWriter, cancel: &'a Cancel) -> Out<'a> {
+        Out {
+            writer,
+            cancel,
+            files: 0,
+            bytes: 0,
+        }
+    }
+
+    pub(crate) fn check_cancel(&self) -> Result<(), ExtractError> {
         if self.cancel.is_cancelled() {
             Err(ExtractError::Cancelled)
         } else {
@@ -129,14 +138,14 @@ impl Out<'_> {
         }
     }
 
-    fn dir(&mut self, rel: &str) -> Result<(), ExtractError> {
+    pub(crate) fn dir(&mut self, rel: &str) -> Result<(), ExtractError> {
         self.writer
             .create_dir(Path::new(rel))
             .map_err(|err| self.output_error(err))
     }
 
     /// Writes `data` to `rel` and returns its blob record.
-    fn bytes(&mut self, rel: &str, data: &[u8]) -> Result<Blob, ExtractError> {
+    pub(crate) fn bytes(&mut self, rel: &str, data: &[u8]) -> Result<Blob, ExtractError> {
         self.check_cancel()?;
         self.writer
             .write_file(Path::new(rel), |w| w.write_all(data))
@@ -185,7 +194,7 @@ impl Out<'_> {
         Ok(hash)
     }
 
-    fn copy_blob<S: ReadAt + ?Sized>(
+    pub(crate) fn copy_blob<S: ReadAt + ?Sized>(
         &mut self,
         rel: &str,
         source: &S,
