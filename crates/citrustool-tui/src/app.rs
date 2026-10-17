@@ -13,6 +13,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
+use crate::browser::Browser;
 use crate::worker::Job;
 
 /// The smallest terminal the layout is drawn in.
@@ -56,7 +57,7 @@ pub enum Status {
 }
 
 pub struct App {
-    pub dir: PathBuf,
+    pub browser: Browser,
     pub keys: Option<PathBuf>,
     pub screen: Screen,
     pub status: Option<Status>,
@@ -70,7 +71,7 @@ pub struct App {
 impl App {
     pub fn new(dir: PathBuf, keys: Option<PathBuf>) -> App {
         App {
-            dir,
+            browser: Browser::new(dir),
             keys,
             screen: Screen::Browser,
             status: None,
@@ -182,6 +183,24 @@ impl App {
     }
 
     fn handle_screen(&mut self, key: KeyEvent) {
+        if let Screen::Browser = self.screen {
+            match key.code {
+                KeyCode::Down => self.browser.move_by(1),
+                KeyCode::Up => self.browser.move_by(-1),
+                KeyCode::PageDown => self.browser.move_by(10),
+                KeyCode::PageUp => self.browser.move_by(-10),
+                KeyCode::Home => self.browser.home(),
+                KeyCode::End => self.browser.end(),
+                KeyCode::Enter => {
+                    self.status = match self.browser.enter() {
+                        Ok(()) => None,
+                        Err(message) => Some(Status::Error(message)),
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Screen::Report { scroll, .. } = &mut self.screen {
             match key.code {
                 KeyCode::Down => *scroll = scroll.saturating_add(1),
@@ -208,10 +227,7 @@ impl App {
         let [main, status] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
         match &self.screen {
-            Screen::Browser => {
-                let block = Block::bordered().title(format!(" {} ", self.dir.display()));
-                frame.render_widget(block, main);
-            }
+            Screen::Browser => self.browser.draw(frame, main),
             Screen::Running { what, started } => {
                 let text = format!("{what} … {}s\n\nEsc cancels", started.elapsed().as_secs());
                 frame.render_widget(

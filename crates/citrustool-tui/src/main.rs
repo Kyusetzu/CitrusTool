@@ -1,6 +1,7 @@
 //! `citrustool-tui`: a terminal UI for CitrusTool's info, verify, extract and build.
 
 mod app;
+mod browser;
 mod terminal;
 mod worker;
 
