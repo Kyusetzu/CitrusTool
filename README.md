@@ -68,6 +68,7 @@ game patching) and `export-elf`.
 | `packaging/linux/` | Desktop entry for the GUI |
 | `tools/gm9/` | The GodMode9 script that dumps the console files for the keys |
 | `PRODUCT.md`, `DESIGN.md` | Product brief and visual design system |
+| `IDEAS.md` | Loose ideas for later milestones (for example CTR Studio integration) |
 | `samples/` | Local test titles (ignored by git; never commit games or dumps) |
 
 ## Tests
