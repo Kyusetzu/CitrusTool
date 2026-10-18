@@ -81,6 +81,15 @@ case " $* " in
             if command -v gtk-update-icon-cache >/dev/null 2>&1; then
                 gtk-update-icon-cache -q -t "$data/icons/hicolor" >/dev/null 2>&1 || true
             fi
+            # running desktops keep the icons they found at login; these make KDE look again, so
+            # the menu and the taskbar show the logo without logging out
+            if command -v kbuildsycoca6 >/dev/null 2>&1; then
+                kbuildsycoca6 >/dev/null 2>&1 || true
+            fi
+            if command -v dbus-send >/dev/null 2>&1; then
+                dbus-send --session --type=signal /KIconLoader \
+                    org.kde.KIconLoader.iconChanged int32:0 >/dev/null 2>&1 || true
+            fi
             echo "==> desktop entry: $data/applications/citrustool-gui.desktop ($theme icon)"
         fi
         ;;

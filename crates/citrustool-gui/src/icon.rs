@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{IconData, Theme};
+use eframe::egui::{
+    ColorImage, Context, IconData, Id, TextureFilter, TextureHandle, TextureOptions, Theme,
+};
 
 /// The logo for `theme`, decoded for the window.
 pub fn window_icon(theme: Theme) -> Arc<IconData> {
@@ -14,6 +16,32 @@ pub fn window_icon(theme: Theme) -> Arc<IconData> {
     };
     // the PNGs are part of the build, so a decoding failure is a broken checkout
     Arc::new(eframe::icon_data::from_png_bytes(png).expect("the logo PNGs are valid"))
+}
+
+/// Where [`logo_texture`] keeps the texture for `theme` in the context's memory.
+pub fn logo_id(theme: Theme) -> Id {
+    Id::unique(("citrustool-logo", theme))
+}
+
+/// The logo for `theme` as a texture for the UI, uploaded once per theme and kept in the
+/// context's memory. Mipmaps keep it smooth at the small size the top bar draws it in.
+pub fn logo_texture(ctx: &Context, theme: Theme) -> TextureHandle {
+    let id = logo_id(theme);
+    if let Some(texture) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
+        return texture;
+    }
+    let icon = window_icon(theme);
+    let image = ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    );
+    let options = TextureOptions {
+        mipmap_mode: Some(TextureFilter::Linear),
+        ..TextureOptions::LINEAR
+    };
+    let texture = ctx.load_texture(format!("citrustool-logo-{theme:?}"), image, options);
+    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+    texture
 }
 
 /// Remembers the theme the window icon was last set for, so the icon is only sent again when

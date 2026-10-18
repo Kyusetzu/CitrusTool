@@ -24,6 +24,9 @@ pub const FOLDER_SHARE: f32 = 0.34;
 /// The room the Browse… button and its gap take beside the output field.
 const BROWSE_WIDTH: f32 = 102.0;
 
+/// The logo's edge length at the start of the top bar, about a button's height.
+const LOGO_SIZE: f32 = 28.0;
+
 /// A fully rounded corner, for buttons and list rows.
 const PILL: CornerRadius = CornerRadius::same(255);
 
@@ -252,7 +255,22 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
 /// The folder to work in, and Setup with the state of the keys.
 fn top_bar(ui: &mut Ui, state: &mut GuiState) {
     let p = palette(ui);
+    let logo = crate::icon::logo_texture(
+        ui.ctx(),
+        if ui.visuals().dark_mode {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        },
+    );
     ui.horizontal(|ui| {
+        ui.add(
+            egui::Image::from_texture(egui::load::SizedTexture::new(
+                logo.id(),
+                egui::vec2(LOGO_SIZE, LOGO_SIZE),
+            ))
+            .alt_text("CitrusTool"),
+        );
         if ui
             .add(tonal("Up"))
             .on_hover_text("The parent folder")
@@ -409,6 +427,25 @@ pub(crate) mod tests {
         let harness = super::tests::harness(state_at(&f, ".."));
         for label in ["Unpack a game or app", "Build it again", "What you need"] {
             harness.get_by_label(label);
+        }
+    }
+
+    #[test]
+    fn the_top_bar_shows_the_logo_in_both_themes() {
+        let f = fixture();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let mut harness = harness(state_at(&f, ".."));
+            harness.ctx.set_theme(theme);
+            harness.run();
+            harness.get_by_label("CitrusTool");
+            // the variant drawn is the one for the theme on screen
+            let id = crate::icon::logo_id(theme);
+            assert!(
+                harness
+                    .ctx
+                    .data(|d| d.get_temp::<egui::TextureHandle>(id))
+                    .is_some()
+            );
         }
     }
 
