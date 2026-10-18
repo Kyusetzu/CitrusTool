@@ -34,3 +34,6 @@ citrustool-[0-9]*/
 
 # Extracted game content
 /extracted/
+
+# Test material (the owner's CIAs), never commit
+/samples/

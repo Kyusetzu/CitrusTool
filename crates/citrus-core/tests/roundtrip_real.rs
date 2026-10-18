@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! CITRUSTOOL_DUMP_DIR="$HOME/.config/citrustool/dumps/<dump-folder>" \
-//! CITRUSTOOL_CIA_DIR="$PWD" \
+//! CITRUSTOOL_CIA_DIR="$PWD/samples" \
 //! cargo test --release -p citrus-core --test roundtrip_real -- --ignored
 //! ```
 //!

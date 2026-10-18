@@ -6,7 +6,7 @@
 //! T=$(mktemp -d); cp -a Project_CTR "$T"
 //! (cd "$T/Project_CTR/ctrtool" && make -j"$(nproc)" deps && make -j"$(nproc)" program)
 //! CITRUSTOOL_DUMP_DIR="$HOME/.config/citrustool/dumps/<dump-folder>" \
-//! CITRUSTOOL_CIA_DIR="$PWD" \
+//! CITRUSTOOL_CIA_DIR="$PWD/samples" \
 //! CITRUSTOOL_CCI_DIR="$HOME/CitrusSamples/cci" \
 //! CITRUSTOOL_CTRTOOL="$T/Project_CTR/ctrtool/bin/ctrtool" \
 //! cargo test --release -p citrustool --test cia_to_cci_real -- --ignored --nocapture

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=CitrusTool
+GenericName=3DS title unpacker and builder
+Comment=Unpack and rebuild Nintendo 3DS games and apps (CIA, CCI, NCCH)
+Exec=@BIN@
+Icon=citrustool
+Terminal=false
+Categories=Utility;
+Keywords=3DS;CIA;CCI;NCCH;ROM;unpack;build;
+StartupWMClass=citrustool-gui

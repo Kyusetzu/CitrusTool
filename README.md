@@ -1,0 +1,78 @@
+# CitrusTool
+
+Unpack and rebuild Nintendo 3DS games and apps. CitrusTool reads CIA, CCI (`.3ds`), NCCH (`.cxi`,
+`.cfa`), ExeFS, RomFS, FIRM and CRR, unpacks a title into a project folder you can edit, and builds
+the project back into something you can install: an unencrypted CIA for the emulator, a CIA with
+its original encryption for a console, or a game card image.
+
+It comes as three programs that share one core:
+
+| Program | What it is |
+|---|---|
+| `citrustool-gui` | Desktop window: pick a title, unpack it, build it, set up keys |
+| `citrustool-tui` | The same in a terminal, keyboard only |
+| `citrustool` | Command line, for scripts and every detail |
+
+![The GUI with a game selected and its Unpack card](docs/screenshots/gui-2-unpack-light.png)
+
+## Install
+
+You need Rust 1.95 or newer ([rustup.rs](https://rustup.rs)). From this folder:
+
+```sh
+scripts/install.sh
+```
+
+That installs all three programs to `~/.cargo/bin` and, on Linux, adds CitrusTool to the
+application menu. `scripts/install.sh gui` installs only the GUI; `scripts/uninstall.sh` removes
+everything again. Details, other systems and building by hand: [docs/install.md](docs/install.md).
+
+## The three steps
+
+1. **Set up the keys once.** CitrusTool ships no keys; they come from your own console. Run
+   `tools/gm9/CitrusToolDump.lua` in GodMode9, copy the folder it writes to your computer,
+   then open **Setup** in the GUI (`s` in the TUI) and press **Use console dump…**. An existing
+   `aes_keys.txt` from Azahar or Citra works too. See [docs/install.md](docs/install.md#keys).
+2. **Unpack.** Open the folder with your titles, select a game or app and press **Unpack**. The
+   project folder is named after the title, for example `Tomodachi Life v2.3.0`.
+3. **Change files and build.** Select the project and press **Build**:
+   - **For the emulator**: an unencrypted CIA. AzaharPlus and Azahar load only unencrypted titles.
+   - **For the console**: a CIA with its original encryption.
+   - **Game card image**: a `.cci` (games only).
+
+On the command line the same steps are:
+
+```sh
+citrustool keys derive <dump-folder>
+citrustool extract game.cia -o "Game v1.0.0"
+citrustool build "Game v1.0.0" -o game-modified.cia          # unencrypted, for the emulator
+citrustool build "Game v1.0.0" -o game.cia --keep-crypto      # for a console
+```
+
+`citrustool --help` lists every command, including `info`, `verify`, `layeredfs` (Luma3DS
+game patching) and `export-elf`.
+
+## Repository layout
+
+| Path | What it holds |
+|---|---|
+| `crates/citrus-core` | Formats, crypto, reading, extracting and building |
+| `crates/citrustool` | The CLI and the front-end logic the TUI and GUI share |
+| `crates/citrustool-tui`, `crates/citrustool-gui` | The terminal and desktop front ends |
+| `docs/install.md` | Installation and key setup |
+| `docs/screenshots/` | Current screenshots of the GUI and TUI, light and dark |
+| `scripts/` | Install and uninstall scripts |
+| `packaging/linux/` | Desktop entry and icon for the GUI |
+| `tools/gm9/` | The GodMode9 script that dumps the console files for the keys |
+| `PRODUCT.md`, `DESIGN.md` | Product brief and visual design system |
+| `samples/` | Local test titles (ignored by git; never commit games or dumps) |
+
+## Tests
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+```
+
+Tests against real titles are ignored by default; each `*_real.rs` file names the environment
+variables it needs, for example `CITRUSTOOL_CIA_DIR="$PWD/samples"`.
