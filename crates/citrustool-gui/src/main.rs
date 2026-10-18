@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use citrustool_gui::GuiApp;
+use eframe::egui::{Theme, ThemePreference};
 use citrustool_gui::state::GuiState;
 use clap::Parser;
 
@@ -37,15 +38,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("CitrusTool")
-            // matches the desktop entry (packaging/linux), so launchers group the window with it
-            .with_app_id("citrustool-gui")
-            .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([640.0, 420.0]),
-        ..Default::default()
-    };
     let mut state = GuiState::new(dir, cli.keys);
     // the app reads the default key file when none is given (tests never do)
     state.default_keys = true;
@@ -54,6 +46,22 @@ fn main() -> ExitCode {
     if let Some(file) = &state.theme_file {
         state.theme = citrustool_gui::theme::load_preference(file);
     }
+    // the first frame swaps in the icon for the theme egui settles on; until then the saved
+    // choice decides, and "System" starts dark
+    let start_theme = match state.theme {
+        ThemePreference::Light => Theme::Light,
+        ThemePreference::Dark | ThemePreference::System => Theme::Dark,
+    };
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("CitrusTool")
+            // matches the desktop entry (packaging/linux), so launchers group the window with it
+            .with_app_id("citrustool-gui")
+            .with_inner_size([1100.0, 700.0])
+            .with_min_inner_size([640.0, 420.0])
+            .with_icon(citrustool_gui::icon::window_icon(start_theme)),
+        ..Default::default()
+    };
     match eframe::run_native(
         "CitrusTool",
         options,
@@ -61,7 +69,7 @@ fn main() -> ExitCode {
             // the fonts apply from the first pass on, before anything is laid out
             citrustool_gui::theme::install_fonts(&cc.egui_ctx, true);
             citrustool_gui::theme::install_style(&cc.egui_ctx, state.theme);
-            Ok(Box::new(GuiApp { state }))
+            Ok(Box::new(GuiApp::new(state)))
         }),
     ) {
         Ok(()) => ExitCode::SUCCESS,

@@ -24,7 +24,8 @@ The script runs `cargo install --locked` for each program, which puts them in `~
 - `~/.local/share/applications/citrustool-gui.desktop`, so CitrusTool shows up in the application menu,
 - `~/.local/share/icons/hicolor/scalable/apps/citrustool.svg`, its icon. The script picks the light
   or dark logo to match the desktop's preference (GNOME or KDE); `CITRUSTOOL_ICON=light` or `dark`
-  chooses by hand. After switching the desktop theme, run the script again.
+  chooses by hand. After switching the desktop theme, run the script again. The
+  window icon follows the GUI's light or dark mode by itself where the desktop shows it (X11).
 
 Run it again after `git pull` to update. `scripts/uninstall.sh` removes the programs, the menu entry
 and the icon; your keys and settings stay.

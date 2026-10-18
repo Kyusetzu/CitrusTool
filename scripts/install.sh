@@ -73,7 +73,7 @@ case " $* " in
                     exit 2
                     ;;
             esac
-            cp "$root/packaging/linux/citrustool-$theme.svg" \
+            cp "$root/assets/logo/citrustool-$theme.svg" \
                 "$data/icons/hicolor/scalable/apps/citrustool.svg"
             if command -v update-desktop-database >/dev/null 2>&1; then
                 update-desktop-database "$data/applications" >/dev/null 2>&1 || true

@@ -1,3 +1,5 @@
+<img src="assets/logo/citrustool.svg" width="96" alt="CitrusTool logo">
+
 # CitrusTool
 
 Unpack and rebuild Nintendo 3DS games and apps. CitrusTool reads CIA, CCI (`.3ds`), NCCH (`.cxi`,
@@ -62,7 +64,8 @@ game patching) and `export-elf`.
 | `docs/install.md` | Installation and key setup |
 | `docs/screenshots/` | Current screenshots of the GUI and TUI, light and dark |
 | `scripts/` | Install and uninstall scripts |
-| `packaging/linux/` | Desktop entry and logo for the GUI (`citrustool.svg` follows the viewer's theme; `-light`/`-dark` are fixed) |
+| `assets/logo/` | The logo: `citrustool.svg` follows the viewer's theme; `-light` (for light themes) and `-dark` are fixed, with 256 px PNGs for the window icon |
+| `packaging/linux/` | Desktop entry for the GUI |
 | `tools/gm9/` | The GodMode9 script that dumps the console files for the keys |
 | `PRODUCT.md`, `DESIGN.md` | Product brief and visual design system |
 | `samples/` | Local test titles (ignored by git; never commit games or dumps) |

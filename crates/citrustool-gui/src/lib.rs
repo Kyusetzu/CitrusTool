@@ -1,6 +1,7 @@
 //! `citrustool-gui` as a library: the GUI state model and its drawing. The binary only parses its
 //! arguments and opens the window; tests drive the state and the UI headless.
 
+pub mod icon;
 pub mod state;
 pub mod theme;
 pub mod ui;
@@ -9,6 +10,16 @@ pub mod ui;
 /// window is hidden) and drawn in `ui`.
 pub struct GuiApp {
     pub state: state::GuiState,
+    icon: icon::WindowIcon,
+}
+
+impl GuiApp {
+    pub fn new(state: state::GuiState) -> Self {
+        Self {
+            state,
+            icon: icon::WindowIcon::default(),
+        }
+    }
 }
 
 /// What one frame does about closing the window.
@@ -49,6 +60,10 @@ impl eframe::App for GuiApp {
             CloseStep::Hold if requested => ctx.send_viewport_cmd(ViewportCommand::CancelClose),
             CloseStep::Close if !requested => ctx.send_viewport_cmd(ViewportCommand::Close),
             _ => {}
+        }
+        // the logo follows the theme, also when the system theme changes while the app runs
+        if let Some(icon) = self.icon.update(ctx.theme()) {
+            ctx.send_viewport_cmd(ViewportCommand::Icon(Some(icon)));
         }
         if self.state.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
