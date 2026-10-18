@@ -6,8 +6,29 @@
 #
 # The programs go to cargo's bin folder (~/.cargo/bin unless CARGO_INSTALL_ROOT or CARGO_HOME
 # say otherwise). On Linux the GUI also gets a desktop entry and an icon in ~/.local/share, so it
-# shows up in the application menu. Keys and settings in ~/.config/citrustool are never touched.
+# shows up in the application menu. The icon follows the desktop's light or dark preference
+# (GNOME or KDE); CITRUSTOOL_ICON=light or dark picks one by hand. Keys and settings in
+# ~/.config/citrustool are never touched.
 set -eu
+
+# Prints "dark" when the desktop prefers a dark theme, "light" when it prefers a light one.
+desktop_theme() {
+    if command -v gsettings >/dev/null 2>&1 &&
+        gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null | grep -q dark; then
+        echo dark
+        return
+    fi
+    for kread in kreadconfig6 kreadconfig5; do
+        if command -v "$kread" >/dev/null 2>&1; then
+            case "$("$kread" --group General --key ColorScheme 2>/dev/null)" in
+                *[Dd]ark*) echo dark ;;
+                *) echo light ;;
+            esac
+            return
+        fi
+    done
+    echo light
+}
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
@@ -44,14 +65,23 @@ case " $* " in
             sed "s|@BIN@|$bin_dir/citrustool-gui|" \
                 "$root/packaging/linux/citrustool-gui.desktop.in" \
                 >"$data/applications/citrustool-gui.desktop"
-            cp "$root/packaging/linux/citrustool.svg" "$data/icons/hicolor/scalable/apps/citrustool.svg"
+            theme="${CITRUSTOOL_ICON:-$(desktop_theme)}"
+            case "$theme" in
+                light | dark) ;;
+                *)
+                    echo "unknown CITRUSTOOL_ICON '$theme' (expected light or dark)" >&2
+                    exit 2
+                    ;;
+            esac
+            cp "$root/packaging/linux/citrustool-$theme.svg" \
+                "$data/icons/hicolor/scalable/apps/citrustool.svg"
             if command -v update-desktop-database >/dev/null 2>&1; then
                 update-desktop-database "$data/applications" >/dev/null 2>&1 || true
             fi
             if command -v gtk-update-icon-cache >/dev/null 2>&1; then
                 gtk-update-icon-cache -q -t "$data/icons/hicolor" >/dev/null 2>&1 || true
             fi
-            echo "==> desktop entry: $data/applications/citrustool-gui.desktop"
+            echo "==> desktop entry: $data/applications/citrustool-gui.desktop ($theme icon)"
         fi
         ;;
 esac

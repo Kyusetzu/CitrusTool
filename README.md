@@ -62,7 +62,7 @@ game patching) and `export-elf`.
 | `docs/install.md` | Installation and key setup |
 | `docs/screenshots/` | Current screenshots of the GUI and TUI, light and dark |
 | `scripts/` | Install and uninstall scripts |
-| `packaging/linux/` | Desktop entry and icon for the GUI |
+| `packaging/linux/` | Desktop entry and logo for the GUI (`citrustool.svg` follows the viewer's theme; `-light`/`-dark` are fixed) |
 | `tools/gm9/` | The GodMode9 script that dumps the console files for the keys |
 | `PRODUCT.md`, `DESIGN.md` | Product brief and visual design system |
 | `samples/` | Local test titles (ignored by git; never commit games or dumps) |
