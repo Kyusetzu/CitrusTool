@@ -62,6 +62,7 @@ game patching) and `export-elf`.
 | `crates/citrustool` | The CLI and the front-end logic the TUI and GUI share |
 | `crates/citrustool-tui`, `crates/citrustool-gui` | The terminal and desktop front ends |
 | `docs/install.md` | Installation and key setup |
+| `docs/research/` | Survey results and other research that shapes the roadmap |
 | `docs/screenshots/` | Current screenshots of the GUI and TUI, light and dark |
 | `scripts/` | Install and uninstall scripts |
 | `assets/logo/` | The logo: `citrustool.svg` follows the viewer's theme; `-light` (for light themes) and `-dark` are fixed, with 256 px PNGs for the window icon |
