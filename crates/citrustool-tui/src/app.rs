@@ -5,7 +5,11 @@ use std::time::Instant;
 
 use anyhow::Result;
 use citrus_core::output::Cancel;
+use citrustool::deliver::Progress;
+use citrustool::deliver::places::{PlacesEnv, find_azahar, find_sd_cards};
 use citrustool::front::guide::{self, Target};
+use citrustool::front::requests::{ExportElfRequest, SEND_CHOICES, SendRequest};
+use citrustool::front::settings::{ModDestination, Settings};
 use citrustool::front::setup;
 use citrustool::ops::Outcome;
 use ratatui::Frame;
@@ -18,6 +22,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use crate::browser::{Browser, Draw, EntryKind};
 use crate::dialog::{Dialog, TextField};
 use crate::worker::Job;
+use citrustool::ops::NeedsConfirmation;
 
 /// The smallest terminal the layout is drawn in.
 pub const MIN_WIDTH: u16 = 40;
@@ -35,6 +40,8 @@ pub const HELP: &[(&str, &str)] = &[
     ("v", "verify the selected title"),
     ("x", "unpack the selected title into a project"),
     ("b", "build the selected project (choose the target)"),
+    ("t", "send the selected or built CIA to the 3DS"),
+    ("e", "export the project's code as an ELF (Ghidra)"),
     ("s", "setup: keys, seeds, how to play"),
     ("k", "key details"),
     ("Esc", "back, or cancel the running action"),
@@ -60,6 +67,16 @@ pub enum Screen {
     Dialog(Dialog),
     /// Setup: the guide, and a path being typed for one of its actions.
     Setup(Option<(SetupInput, TextField)>),
+    /// A mod would replace files CitrusTool did not write: `y` runs `retry` replacing them.
+    Confirm {
+        text: String,
+        retry: Dialog,
+    },
+    /// How the CIA goes to the 3DS: copied over FTP or installed with FBI.
+    Send {
+        cia: PathBuf,
+        focus: usize,
+    },
 }
 
 /// What a path typed on the setup screen is for.
@@ -69,6 +86,10 @@ pub enum SetupInput {
     Dump,
     /// An Azahar or Citra key file to import.
     KeyFile,
+    /// The 3DS's address on the network.
+    Console,
+    /// AzaharPlus's data folder.
+    Azahar,
 }
 
 impl Screen {
@@ -113,6 +134,18 @@ pub struct App {
     replace_keys: bool,
     /// The report's visible height and line count at the last draw, for paging.
     view: std::cell::Cell<(usize, usize)>,
+    /// The console, the AzaharPlus folder and the last mod destination.
+    pub settings: Settings,
+    /// Where the settings are kept (the app; tests set a temporary one or none).
+    pub settings_file: Option<PathBuf>,
+    /// Where to look for AzaharPlus (the app; tests leave it off).
+    pub places: Option<PlacesEnv>,
+    /// Where SD cards get mounted.
+    pub mount_roots: Vec<PathBuf>,
+    /// The running action sends a mod: its dialog, to run again if the user agrees to replace.
+    retry: Option<Dialog>,
+    /// The report on show is of a CIA that was just built: `t` sends it.
+    report_cia: Option<PathBuf>,
 }
 
 impl App {
@@ -132,6 +165,56 @@ impl App {
             default_keys: false,
             replace_keys: false,
             view: std::cell::Cell::new((0, 0)),
+            settings: Settings::default(),
+            settings_file: None,
+            places: None,
+            mount_roots: Vec::new(),
+            retry: None,
+            report_cia: None,
+        }
+    }
+
+    /// AzaharPlus's user folder: the one in the settings, or the one found on this machine.
+    pub fn azahar(&self) -> Option<PathBuf> {
+        let chosen = self.settings.azahar_dir.as_deref();
+        match &self.places {
+            Some(env) => find_azahar(env, chosen),
+            None => chosen
+                .filter(|dir| dir.is_dir())
+                .map(std::path::Path::to_path_buf),
+        }
+    }
+
+    /// Writes the settings; a failure goes to the status line.
+    fn save_settings(&mut self) {
+        if let Some(file) = &self.settings_file
+            && let Err(err) = self.settings.save(file)
+        {
+            self.status = Some(Status::Error(format!(
+                "cannot remember the settings in {}: {err}",
+                file.display()
+            )));
+        }
+    }
+
+    /// Why the open mod dialog cannot send now, if it cannot.
+    fn mod_blocked(&self, dialog: &Dialog) -> Option<&'static str> {
+        let request = dialog.mod_request()?;
+        guide::destination_target(&request, &self.settings, self.azahar(), &self.browser.dir).err()
+    }
+
+    /// The CIA `t` sends: the one selected in the browser, or the one the report is about.
+    fn sendable(&self) -> Option<PathBuf> {
+        match &self.screen {
+            Screen::Report { .. } => self.report_cia.clone(),
+            Screen::Browser => self.browser.selected().and_then(|entry| {
+                matches!(
+                    entry.kind,
+                    EntryKind::Title(citrus_core::detect::FileKind::Cia)
+                )
+                .then(|| entry.path.clone())
+            }),
+            _ => None,
         }
     }
 
@@ -158,12 +241,26 @@ impl App {
         what: impl Into<String>,
         f: impl FnOnce(&Cancel) -> Result<Outcome> + Send + 'static,
     ) {
+        self.start_with(what, None, f);
+    }
+
+    /// [`App::start`], showing the `progress` that `f` reports to.
+    pub fn start_with(
+        &mut self,
+        what: impl Into<String>,
+        progress: Option<Progress>,
+        f: impl FnOnce(&Cancel) -> Result<Outcome> + Send + 'static,
+    ) {
         let what = what.into();
-        let job = if self.run_now {
+        self.report_cia = None;
+        let mut job = if self.run_now {
             Job::now(what.clone(), f)
         } else {
             Job::spawn(what.clone(), f)
         };
+        if let Some(progress) = progress {
+            job = job.with_progress(progress);
+        }
         self.job = Some(job);
         self.screen = Screen::Running {
             what,
@@ -193,7 +290,21 @@ impl App {
             return;
         };
         let job = self.job.take().expect("checked above");
+        let retry = self.retry.take();
         match result {
+            Err(err) if retry.is_some() && err.downcast_ref::<NeedsConfirmation>().is_some() => {
+                let text = err
+                    .downcast_ref::<NeedsConfirmation>()
+                    .map(|needs| needs.0.clone())
+                    .unwrap_or_default();
+                self.select_after = None;
+                self.building = None;
+                self.status = None;
+                self.screen = Screen::Confirm {
+                    text,
+                    retry: retry.expect("checked above"),
+                };
+            }
             Err(err) if job.is_cancelled() && citrustool::is_cancelled(&err) => {
                 self.select_after = None;
                 self.building = None;
@@ -216,6 +327,15 @@ impl App {
                 self.status = None;
                 self.reselect();
                 let built = self.building.take();
+                self.report_cia =
+                    built
+                        .as_ref()
+                        .map(|(output, _)| output.clone())
+                        .filter(|output| {
+                            output
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("cia"))
+                        });
                 self.screen = Screen::report(job.what, Ok(outcome));
                 if let (Some((output, target)), Screen::Report { lines, .. }) =
                     (built, &mut self.screen)
@@ -269,6 +389,42 @@ impl App {
             }
             return;
         }
+        if let Screen::Confirm { retry, .. } = &mut self.screen {
+            match key.code {
+                KeyCode::Char('y') => {
+                    let mut dialog = retry.clone();
+                    dialog.set_replace();
+                    self.screen = Screen::Dialog(dialog);
+                    self.run_dialog();
+                }
+                KeyCode::Char('n') | KeyCode::Esc => {
+                    self.screen = Screen::Browser;
+                    self.status = Some(Status::Info("nothing was replaced".into()));
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Screen::Send { cia, focus } = &mut self.screen {
+            match key.code {
+                KeyCode::Up | KeyCode::Down | KeyCode::Tab => *focus = 1 - *focus,
+                KeyCode::Enter => {
+                    let request = SendRequest::new(cia, SEND_CHOICES[*focus]);
+                    match request.action(&self.settings) {
+                        Ok((what, action)) => {
+                            self.start_with(what, Some(request.progress.clone()), action)
+                        }
+                        Err(reason) => {
+                            self.screen = Screen::Browser;
+                            self.status = Some(Status::Error(reason.into()));
+                        }
+                    }
+                }
+                KeyCode::Esc => self.screen = Screen::Browser,
+                _ => {}
+            }
+            return;
+        }
         if let Screen::Dialog(dialog) = &mut self.screen {
             match key.code {
                 KeyCode::Esc => self.screen = Screen::Browser,
@@ -280,6 +436,18 @@ impl App {
         if let Screen::Setup(input) = &mut self.screen {
             match (input.as_mut(), key.code) {
                 (Some(_), KeyCode::Esc) => *input = None,
+                (Some((SetupInput::Console, field)), KeyCode::Enter) => {
+                    let address = field.value().trim().to_string();
+                    self.settings.console = (!address.is_empty()).then_some(address);
+                    *input = None;
+                    self.save_settings();
+                }
+                (Some((SetupInput::Azahar, field)), KeyCode::Enter) => {
+                    let folder = field.value().trim().to_string();
+                    self.settings.azahar_dir = (!folder.is_empty()).then(|| folder.into());
+                    *input = None;
+                    self.save_settings();
+                }
                 (Some((what, field)), KeyCode::Enter) => {
                     let (what, path) = (*what, PathBuf::from(field.value().trim()));
                     self.run_setup(what, path);
@@ -292,6 +460,19 @@ impl App {
                     *input = Some((SetupInput::KeyFile, TextField::new("")));
                 }
                 (None, KeyCode::Char('r')) => self.replace_keys = !self.replace_keys,
+                (None, KeyCode::Char('c')) => {
+                    let console = self.settings.console.clone().unwrap_or_default();
+                    *input = Some((SetupInput::Console, TextField::new(&console)));
+                }
+                (None, KeyCode::Char('a')) => {
+                    let folder = self
+                        .settings
+                        .azahar_dir
+                        .as_ref()
+                        .map(|dir| dir.display().to_string())
+                        .unwrap_or_default();
+                    *input = Some((SetupInput::Azahar, TextField::new(&folder)));
+                }
                 (None, KeyCode::Esc | KeyCode::Char('q')) => self.screen = Screen::Browser,
                 (None, KeyCode::Char('?')) => self.help = true,
                 _ => {}
@@ -305,6 +486,13 @@ impl App {
             }
             KeyCode::Char('q') if matches!(self.screen, Screen::Browser) => self.quit = true,
             KeyCode::Esc => self.back(),
+            KeyCode::Char('t') if self.sendable().is_some() => {
+                if self.settings.console.is_none() {
+                    self.status = Some(Status::Error("Set the console address in Setup".into()));
+                } else if let Some(cia) = self.sendable() {
+                    self.screen = Screen::Send { cia, focus: 0 };
+                }
+            }
             KeyCode::Char('k') => {
                 let keys = self.keys.clone();
                 self.start("key status", move |_| {
@@ -350,6 +538,28 @@ impl App {
         let Screen::Dialog(dialog) = &self.screen else {
             return;
         };
+        if let Some(request) = dialog.mod_request() {
+            let target = match guide::destination_target(
+                &request,
+                &self.settings,
+                self.azahar(),
+                &self.browser.dir,
+            ) {
+                Ok(target) => target,
+                Err(reason) => {
+                    self.status = Some(Status::Error(reason.into()));
+                    return;
+                }
+            };
+            self.retry = Some(dialog.clone());
+            self.settings.mod_destination = Some(request.destination);
+            self.save_settings();
+            self.building = None;
+            self.select_after = None;
+            let (what, action) = request.mod_action(target);
+            self.start_with(what, Some(request.progress.clone()), action);
+            return;
+        }
         let output = dialog.output_in(&self.browser.dir);
         self.building =
             matches!(dialog, Dialog::Build { .. }).then(|| (output.clone(), dialog.target()));
@@ -360,6 +570,9 @@ impl App {
 
     /// Runs a setup action on the typed `path` into the key file in use.
     fn run_setup(&mut self, what: SetupInput, path: PathBuf) {
+        if matches!(what, SetupInput::Console | SetupInput::Azahar) {
+            return;
+        }
         let Some(target) = self.key_file() else {
             self.status = Some(Status::Error("no key file to write to".into()));
             return;
@@ -373,6 +586,7 @@ impl App {
             SetupInput::KeyFile => self.start("key import", move |_| {
                 setup::import_key_file(&path, &target, force)
             }),
+            SetupInput::Console | SetupInput::Azahar => {}
         }
     }
 
@@ -443,10 +657,31 @@ impl App {
                     if let Some(entry) = self.browser.selected()
                         && let EntryKind::Project = entry.kind
                     {
+                        let destination =
+                            self.settings
+                                .mod_destination
+                                .unwrap_or(if self.azahar().is_some() {
+                                    ModDestination::Azahar
+                                } else {
+                                    ModDestination::Folder
+                                });
+                        let cards = find_sd_cards(&self.mount_roots);
                         match Dialog::build(&entry.path) {
-                            Ok(dialog) => self.screen = Screen::Dialog(dialog),
+                            Ok(dialog) => {
+                                self.screen =
+                                    Screen::Dialog(dialog.with_destination(destination, &cards))
+                            }
                             Err(err) => self.status = Some(Status::Error(format!("{err:#}"))),
                         }
+                    }
+                }
+                KeyCode::Char('e') => {
+                    if let Some(entry) = self.browser.selected()
+                        && let EntryKind::Project = entry.kind
+                        && guide::elf_allowed(&entry.path)
+                    {
+                        let (what, action) = ExportElfRequest::new(&entry.path).action(false);
+                        self.start(what, action);
                     }
                 }
                 _ => {}
@@ -486,7 +721,16 @@ impl App {
         match &self.screen {
             Screen::Browser => self.browser.draw(frame, main),
             Screen::Running { what, started } => {
-                let text = format!("{what} … {}s\n\nEsc cancels", started.elapsed().as_secs());
+                let progress = self
+                    .job
+                    .as_ref()
+                    .and_then(|job| job.progress())
+                    .map(|p| format!("\n{p}"))
+                    .unwrap_or_default();
+                let text = format!(
+                    "{what} … {}s{progress}\n\nEsc cancels",
+                    started.elapsed().as_secs()
+                );
                 frame.render_widget(
                     Paragraph::new(text).block(Block::bordered().title(" working ")),
                     main,
@@ -500,9 +744,50 @@ impl App {
             } => crate::report::draw(frame, main, title, lines, *scroll, &self.view),
             Screen::Dialog(dialog) => {
                 self.browser.draw(frame, main);
-                dialog.draw(frame, main);
+                dialog.draw(frame, main, self.mod_blocked(dialog));
             }
             Screen::Setup(input) => self.draw_setup(frame, main, input.as_ref()),
+            Screen::Confirm { text, .. } => {
+                let lines = vec![
+                    Line::from(text.clone()),
+                    Line::from(""),
+                    Line::from("y replace  n keep what is there"),
+                ];
+                frame.render_widget(
+                    Paragraph::new(lines)
+                        .wrap(ratatui::widgets::Wrap { trim: false })
+                        .block(Block::bordered().title(" replace the mod? ")),
+                    main,
+                );
+            }
+            Screen::Send { cia, focus } => {
+                let name = cia
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut lines: Vec<Line> = SEND_CHOICES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, choice)| {
+                        let line = Line::from(format!(
+                            "{} {}",
+                            if i == *focus { '>' } else { ' ' },
+                            choice.label()
+                        ));
+                        if i == *focus {
+                            line.style(Style::new().add_modifier(Modifier::BOLD))
+                        } else {
+                            line
+                        }
+                    })
+                    .collect();
+                lines.push(Line::from(""));
+                lines.push(Line::from("Up/Down choose  Enter send  Esc cancel"));
+                frame.render_widget(
+                    Paragraph::new(lines).block(Block::bordered().title(format!(" send {name} "))),
+                    main,
+                );
+            }
         }
         let line = match &self.status {
             Some(Status::Info(text)) => Line::from(text.clone()),
@@ -523,8 +808,11 @@ impl App {
         match &self.screen {
             Screen::Browser => {
                 let jobs = match self.browser.selected().map(|e| &e.kind) {
+                    Some(EntryKind::Title(citrus_core::detect::FileKind::Cia)) => {
+                        "x unpack  i info  v verify  t send to 3DS  "
+                    }
                     Some(EntryKind::Title(_)) => "x unpack  i info  v verify  ",
-                    Some(EntryKind::Project) => "b build  i info  Enter open  ",
+                    Some(EntryKind::Project) => "b build  e ELF  i info  Enter open  ",
                     Some(EntryKind::Folder | EntryKind::Parent) => "Enter open  ",
                     _ => "",
                 };
@@ -537,8 +825,15 @@ impl App {
                 "Enter build  Tab next  Left/Right choose  Space toggle  Esc cancel".into()
             }
             Screen::Setup(Some(_)) => "Enter run  Esc cancel".into(),
-            Screen::Setup(None) => "d dump  m import  Esc back  ? help".into(),
+            Screen::Setup(None) => {
+                "d dump  m import  c console  a AzaharPlus  Esc back  ? help".into()
+            }
+            Screen::Report { .. } if self.report_cia.is_some() => {
+                "t send to 3DS  Esc back  Up/Down PgUp/PgDn scroll  ? help".into()
+            }
             Screen::Report { .. } => "Esc back  Up/Down PgUp/PgDn scroll  ? help".into(),
+            Screen::Confirm { .. } => "y replace  n keep".into(),
+            Screen::Send { .. } => "Enter send  Esc cancel".into(),
             Screen::Running { .. } => "Esc cancel".into(),
         }
     }
@@ -552,13 +847,24 @@ impl App {
         let keys = key_file.as_deref().and_then(setup::keys_ready);
         let seeds = key_file.as_deref().is_some_and(setup::seeddb_ready);
         let mut lines = Vec::new();
-        for section in guide::setup_sections(&shown, keys, seeds, &guide::TUI_ACTIONS, None, None) {
+        let azahar = self.azahar();
+        for section in guide::setup_sections(
+            &shown,
+            keys,
+            seeds,
+            &guide::TUI_ACTIONS,
+            self.settings.console.as_deref(),
+            azahar.as_deref(),
+        ) {
             let mut head = vec![Span::styled(
                 section.title,
                 Style::new().add_modifier(Modifier::BOLD),
             )];
             if let Some(status) = section.status {
-                let style = if status.starts_with("Ready") {
+                let style = if ["Ready", "Set", "Found"]
+                    .iter()
+                    .any(|word| status.starts_with(word))
+                {
                     crate::palette::status().ok
                 } else {
                     crate::report::warn_style()
@@ -582,12 +888,20 @@ impl App {
                     if self.replace_keys { 'x' } else { ' ' }
                 )));
             }
+            if section.title == "Console" {
+                lines.push(Line::from("  c  set the console's address"));
+            }
+            if section.title == "Emulator" {
+                lines.push(Line::from("  a  set the AzaharPlus folder"));
+            }
             lines.push(Line::from(""));
         }
         if let Some((what, field)) = input {
             let label = match what {
                 SetupInput::Dump => "Dump folder: ",
                 SetupInput::KeyFile => "Key file: ",
+                SetupInput::Console => "Console address: ",
+                SetupInput::Azahar => "AzaharPlus folder: ",
             };
             let width = usize::from(area.width).saturating_sub(4 + label.len());
             lines.push(Line::styled(

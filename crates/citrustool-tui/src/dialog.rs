@@ -84,8 +84,10 @@ use citrustool::front::requests::field;
 pub use citrustool::front::requests::{
     Action, BUILD_MODES, BuildKind, BuildMode, BuildRequest, ExtractRequest,
 };
+use citrustool::front::settings::{MOD_DESTINATIONS, ModDestination};
 
 /// An open dialog: the shared request, the text being typed as its output, and the focused row.
+#[derive(Clone)]
 pub enum Dialog {
     Extract {
         request: ExtractRequest,
@@ -98,6 +100,8 @@ pub enum Dialog {
         request: BuildRequest,
         output: TextField,
         focus: usize,
+        /// The mounted SD cards, for the mod target's "SD card".
+        sd_cards: Vec<PathBuf>,
     },
 }
 
@@ -131,7 +135,42 @@ impl Dialog {
             request,
             output,
             focus: 1,
+            sd_cards: Vec::new(),
         })
+    }
+
+    /// The build dialog, its mod target starting at `destination` with `sd_cards` mounted.
+    pub fn with_destination(mut self, destination: ModDestination, cards: &[PathBuf]) -> Dialog {
+        if let Dialog::Build {
+            request, sd_cards, ..
+        } = &mut self
+        {
+            request.destination = destination;
+            *sd_cards = cards.to_vec();
+        }
+        self
+    }
+
+    /// The build request with the typed output, if this is a build dialog sending a mod.
+    pub fn mod_request(&self) -> Option<BuildRequest> {
+        match self {
+            Dialog::Build {
+                request, output, ..
+            } if request.target == Target::Mod => {
+                let mut request = request.clone();
+                request.output = output.value();
+                Some(request)
+            }
+            _ => None,
+        }
+    }
+
+    /// Lets the next run replace what is there.
+    pub fn set_replace(&mut self) {
+        match self {
+            Dialog::Extract { request, .. } => request.replace = true,
+            Dialog::Build { request, .. } => request.replace = true,
+        }
     }
 
     /// What a build dialog builds for, if its settings match a target.
@@ -159,6 +198,7 @@ impl Dialog {
     fn field_count(&self) -> usize {
         match self {
             Dialog::Extract { .. } => 2,
+            Dialog::Build { request, .. } if request.target == Target::Mod => 4,
             Dialog::Build { .. } => 6,
         }
     }
@@ -199,19 +239,30 @@ impl Dialog {
                 request,
                 output,
                 focus,
-            } => match focus {
-                0 => {
-                    let targets = guide::targets(request);
-                    let current = guide::target_of(request).unwrap_or(targets[0]);
-                    let next = cycle(&targets, current, key);
-                    if guide::target_of(request) != Some(next) {
+                sd_cards,
+            } if request.target == Target::Mod => match focus {
+                0 => choose_target(request, output, sd_cards, key),
+                1 => {
+                    let next = cycle(&MOD_DESTINATIONS, request.destination, key);
+                    if next != request.destination {
                         request.output = output.value();
-                        next.apply(request);
+                        request.set_destination(next, sd_cards);
                         if !request.edited {
                             *output = TextField::new(&request.output);
                         }
                     }
                 }
+                2 if takes_path(request.destination) => edit(output, key, &mut request.edited),
+                2 => {}
+                _ => toggle(&mut request.replace, key),
+            },
+            Dialog::Build {
+                request,
+                output,
+                focus,
+                sd_cards,
+            } => match focus {
+                0 => choose_target(request, output, sd_cards, key),
                 1 => edit(output, key, &mut request.edited),
                 2 => request.mode = cycle(&BUILD_MODES, request.mode, key),
                 3 => {
@@ -245,8 +296,15 @@ impl Dialog {
             Dialog::Build {
                 request,
                 output,
-                focus: 1,
-            } => (output, Some(&mut request.edited)),
+                focus,
+                ..
+            } if (request.target == Target::Mod
+                && *focus == 2
+                && takes_path(request.destination))
+                || (request.target != Target::Mod && *focus == 1) =>
+            {
+                (output, Some(&mut request.edited))
+            }
             _ => return,
         };
         text.chars()
@@ -278,7 +336,8 @@ impl Dialog {
         }
     }
 
-    pub fn draw(&self, frame: &mut Frame, area: Rect) {
+    /// Draws the dialog; `blocked` is why its action cannot run now.
+    pub fn draw(&self, frame: &mut Frame, area: Rect, blocked: Option<&str>) {
         // borders, the focus mark and the label column
         let field_width = usize::from(area.width).saturating_sub(2 + 2 + 9);
         let mut rows: Vec<(String, String)> = Vec::new();
@@ -297,6 +356,24 @@ impl Dialog {
                 request,
                 output,
                 focus,
+                ..
+            } if request.target == Target::Mod => {
+                rows.push(("Target".into(), Target::Mod.label().into()));
+                rows.push(("Send to".into(), request.destination.label().into()));
+                let shown = if takes_path(request.destination) {
+                    output.shown(field_width)
+                } else {
+                    "(not needed)".into()
+                };
+                rows.push((field::OUTPUT.into(), shown));
+                rows.push((field::REPLACE.into(), check(request.replace)));
+                (format!(" mod {} ", request.project.display()), *focus)
+            }
+            Dialog::Build {
+                request,
+                output,
+                focus,
+                ..
             } => {
                 let target = guide::target_of(request);
                 rows.push((
@@ -332,6 +409,12 @@ impl Dialog {
             lines.push(Line::from(""));
             lines.push(Line::from(format!("  {}", target.explain())));
         }
+        if let Some(reason) = blocked {
+            lines.push(Line::styled(
+                format!("  {reason}"),
+                crate::palette::status().warn,
+            ));
+        }
         if let Dialog::Extract {
             keys_missing: true, ..
         } = self
@@ -359,6 +442,34 @@ impl Dialog {
             popup,
         );
     }
+}
+
+/// The target row: Left/Right cycle the project's targets.
+fn choose_target(
+    request: &mut BuildRequest,
+    output: &mut TextField,
+    sd_cards: &[PathBuf],
+    key: KeyEvent,
+) {
+    let targets = guide::targets(request);
+    let current = guide::target_of(request).unwrap_or(targets[0]);
+    let next = cycle(&targets, current, key);
+    if guide::target_of(request) != Some(next) {
+        request.output = output.value();
+        next.apply(request);
+        if next == Target::Mod {
+            let destination = request.destination;
+            request.set_destination(destination, sd_cards);
+        }
+        if !request.edited {
+            *output = TextField::new(&request.output);
+        }
+    }
+}
+
+/// Whether the mod destination writes to a path the Output row names.
+fn takes_path(destination: ModDestination) -> bool {
+    matches!(destination, ModDestination::Folder | ModDestination::SdCard)
 }
 
 fn check(on: bool) -> String {
@@ -415,6 +526,7 @@ mod tests {
     use crate::app::tests::{key, screen};
     use crate::app::{App, Screen};
     use crate::browser::tests::fixture;
+    use citrustool::front::settings::ModDestination;
     use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
     fn app_at(dir: &Path, keys: &Path, name: &str) -> App {
@@ -641,5 +753,152 @@ mod tests {
             "{}",
             screen(&app, 120, 40)
         );
+    }
+
+    /// The fixture's project with one RomFS file edited, so it can become a mod.
+    fn edited(dir: &Path) {
+        std::fs::write(dir.join("project/0000/romfs/a.txt"), b"edited").unwrap();
+    }
+
+    /// Opens the build dialog of the selected project and chooses the mod target.
+    fn choose_mod(app: &mut App) {
+        app.handle(key(KeyCode::Char('b')));
+        app.handle(key(KeyCode::Up));
+        for _ in 0..3 {
+            app.handle(key(KeyCode::Right));
+        }
+    }
+
+    #[test]
+    fn build_dialog_offers_mod_destinations() {
+        let f = fixture();
+        let mut app = app_at(f.dir.path(), &f.keys, "project/");
+        choose_mod(&mut app);
+        let text = screen(&app, 160, 40);
+        assert!(text.contains("As a mod (LayeredFS)"), "{text}");
+        assert!(text.contains("Send to"), "{text}");
+        app.handle(key(KeyCode::Down));
+        app.handle(key(KeyCode::Right));
+        let text = screen(&app, 160, 40);
+        assert!(text.contains("SD card"), "{text}");
+    }
+
+    #[test]
+    fn mod_to_azahar_from_the_tui() {
+        let f = fixture();
+        edited(f.dir.path());
+        let az = tempfile::tempdir().unwrap();
+        let mut app = app_at(f.dir.path(), &f.keys, "project/");
+        app.settings.azahar_dir = Some(az.path().to_path_buf());
+        app.settings.mod_destination = Some(ModDestination::Azahar);
+        choose_mod(&mut app);
+        app.handle(key(KeyCode::Enter));
+        let file = az.path().join("load/mods/0004000000ABC000/romfs/a.txt");
+        assert_eq!(std::fs::read(file).unwrap(), b"edited");
+        let text = screen(&app, 160, 40);
+        assert!(text.contains("sent"), "{text}");
+        assert!(text.contains("Start the game in AzaharPlus"), "{text}");
+    }
+
+    #[test]
+    fn foreign_mod_asks_y_or_n() {
+        let f = fixture();
+        edited(f.dir.path());
+        let az = tempfile::tempdir().unwrap();
+        let title = az.path().join("load/mods/0004000000ABC000");
+        std::fs::create_dir_all(title.join("romfs")).unwrap();
+        std::fs::write(title.join("romfs/x.bin"), b"theirs").unwrap();
+        let mut app = app_at(f.dir.path(), &f.keys, "project/");
+        app.settings.azahar_dir = Some(az.path().to_path_buf());
+        app.settings.mod_destination = Some(ModDestination::Azahar);
+        choose_mod(&mut app);
+        app.handle(key(KeyCode::Enter));
+        assert!(matches!(app.screen, Screen::Confirm { .. }));
+        let text = screen(&app, 160, 40);
+        assert!(text.contains("did not write"), "{text}");
+        app.handle(key(KeyCode::Char('n')));
+        assert!(title.join("romfs/x.bin").exists());
+        assert!(matches!(app.screen, Screen::Browser));
+        choose_mod(&mut app);
+        app.handle(key(KeyCode::Enter));
+        app.handle(key(KeyCode::Char('y')));
+        assert!(!title.join("romfs/x.bin").exists());
+        assert!(title.join("romfs/a.txt").exists());
+    }
+
+    #[test]
+    fn t_sends_a_cia_over_ftp() {
+        let f = fixture();
+        let console = citrustool::deliver::testing::FakeFtpd::start();
+        let (host, port) = console.addr.rsplit_once(':').unwrap();
+        let mut app = app_at(f.dir.path(), &f.keys, "game.cia");
+        assert!(screen(&app, 160, 40).contains("t send to 3DS"));
+        app.settings.console = Some(host.to_string());
+        app.settings.ftp_port = port.parse().unwrap();
+        app.handle(key(KeyCode::Char('t')));
+        let text = screen(&app, 160, 40);
+        assert!(text.contains("Copy to SD card (FTP)"), "{text}");
+        assert!(text.contains("Install with FBI"), "{text}");
+        app.handle(key(KeyCode::Enter));
+        assert!(console.root.path().join("cias/game.cia").is_file());
+        assert!(screen(&app, 160, 40).contains("sent game.cia to"));
+    }
+
+    #[test]
+    fn t_without_a_console_points_at_setup() {
+        let f = fixture();
+        let mut app = app_at(f.dir.path(), &f.keys, "game.cia");
+        app.handle(key(KeyCode::Char('t')));
+        assert!(matches!(app.screen, Screen::Browser));
+        assert!(screen(&app, 160, 40).contains("Set the console address in Setup"));
+    }
+
+    #[test]
+    fn e_exports_the_elf() {
+        use citrus_core::test_support::cia::{CiaSpec, build_cia};
+        use citrus_core::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
+        let f = fixture();
+        // a title whose code fills its ExHeader code set: 0x10 text, 2 rodata and 1 data pages
+        let keys = dummy_keys();
+        let mut cxi = NcchSpec::sample_cxi_with_romfs(false);
+        cxi.exefs_files[0].1 = (0..0x13000u32).map(|i| (i * 7) as u8).collect();
+        let mut spec = CiaSpec::sample_with_romfs(&keys, false);
+        spec.contents[0].data = build_ncch_spec(&cxi, &keys);
+        let cia = f.dir.path().join("full.cia");
+        std::fs::write(&cia, build_cia(&spec, &keys)).unwrap();
+        citrustool::ops::extract(
+            &cia,
+            &f.dir.path().join("code"),
+            Some(&f.keys),
+            false,
+            &citrus_core::output::Cancel::default(),
+        )
+        .unwrap();
+        let mut app = app_at(f.dir.path(), &f.keys, "code/");
+        app.handle(key(KeyCode::Char('e')));
+        assert!(f.dir.path().join("code.elf").is_file());
+        let text = screen(&app, 160, 40);
+        assert!(text.contains("Import it in Ghidra"), "{text}");
+    }
+
+    #[test]
+    fn setup_sets_the_console_address() {
+        let f = fixture();
+        let settings = tempfile::tempdir().unwrap();
+        let file = settings.path().join("settings.toml");
+        let mut app = app_at(f.dir.path(), &f.keys, "game.cia");
+        app.settings_file = Some(file.clone());
+        app.handle(key(KeyCode::Char('s')));
+        let text = screen(&app, 160, 60);
+        assert!(text.contains("Console"), "{text}");
+        assert!(text.contains("Emulator"), "{text}");
+        app.handle(key(KeyCode::Char('c')));
+        for c in "192.168.1.30".chars() {
+            app.handle(key(KeyCode::Char(c)));
+        }
+        app.handle(key(KeyCode::Enter));
+        let saved = citrustool::front::settings::Settings::load(&file);
+        assert_eq!(saved.console.as_deref(), Some("192.168.1.30"));
+        assert!(screen(&app, 160, 60).contains("Set: 192.168.1.30"));
     }
 }

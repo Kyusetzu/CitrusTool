@@ -33,6 +33,13 @@ fn main() -> ExitCode {
     let mut app = app::App::new(dir, cli.keys);
     // the app reads the default key file when none is given (tests never do)
     app.default_keys = true;
+    app.settings_file = citrus_core::keys::default_config_dir()
+        .map(|d| d.join(citrustool::front::settings::SETTINGS_FILE));
+    if let Some(file) = &app.settings_file {
+        app.settings = citrustool::front::settings::Settings::load(file);
+    }
+    app.places = Some(citrustool::deliver::places::PlacesEnv::current());
+    app.mount_roots = citrustool::deliver::places::default_mount_roots();
     match terminal::run(&mut app) {
         // ended by SIGTERM or SIGHUP: the shell convention, as the CLI does
         Ok(()) if app.terminate.is_cancelled() => ExitCode::from(citrustool::signals::exit_code()),
