@@ -258,10 +258,12 @@ pub fn mirror(
         files: old_files.values().cloned().collect(),
         ..who.clone()
     };
+    let names = files_below(staged).map_err(io_err)?;
+    // from the first write on the folder is incomplete until the last record is written
+    progress.set(0, names.len(), 0);
     sink.put(RECORD, record.to_toml().as_bytes())
         .map_err(io_err)?;
 
-    let names = files_below(staged).map_err(io_err)?;
     let total = names.len();
     let mut summary = MirrorSummary::default();
     let mut new_files = Vec::with_capacity(total);

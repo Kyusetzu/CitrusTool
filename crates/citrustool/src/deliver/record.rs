@@ -43,13 +43,30 @@ pub struct ModRecord {
 }
 
 impl ModRecord {
+    /// The record in `text`; none when it does not parse or names a path outside the title
+    /// folder (the record comes from the device, so it is checked before anything is deleted).
     pub fn parse(text: &str) -> Option<ModRecord> {
-        toml::from_str(text).ok()
+        let record: ModRecord = toml::from_str(text).ok()?;
+        record
+            .files
+            .iter()
+            .all(|file| safe_path(&file.path))
+            .then_some(record)
     }
 
     pub fn to_toml(&self) -> String {
         toml::to_string(self).expect("a record always serialises")
     }
+}
+
+/// Whether `path` is a plain '/'-joined path inside the title folder: no root, no `.` or `..`,
+/// no empty segment, no backslash or control character.
+pub fn safe_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.chars().any(|c| c == '\\' || c.is_control())
+        && path
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."))
 }
 
 /// Who a title folder belongs to, from CitrusTool's point of view.
@@ -120,5 +137,23 @@ mod tests {
         );
         let half = record("/p", RecordState::Incomplete);
         assert_eq!(ownership(Some(&half), 1, "/p"), Ownership::Incomplete);
+    }
+
+    #[test]
+    fn records_with_paths_leaving_the_title_folder_are_not_records() {
+        for bad in [
+            "../../Nintendo 3DS/x",
+            "/home/user/x",
+            "romfs/../../x",
+            "romfs/./a",
+            "romfs//a",
+            "romfs\\a",
+            "romfs/a\r\nDELE x",
+            "",
+        ] {
+            let mut r = record("/p", RecordState::Complete);
+            r.files[0].path = bad.into();
+            assert_eq!(ModRecord::parse(&r.to_toml()), None, "{bad:?}");
+        }
     }
 }

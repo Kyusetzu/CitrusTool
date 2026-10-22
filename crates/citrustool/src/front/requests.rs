@@ -379,13 +379,12 @@ impl SendRequest {
 
     /// The work, with the console from `settings`; an error says what Setup still needs.
     pub fn action(&self, settings: &Settings) -> Result<Action, &'static str> {
-        let console = settings
-            .console
-            .clone()
-            .ok_or("Set the console address in Setup")?;
+        let (Some(console), Some(addr)) = (settings.console_host(), settings.ftp_addr()) else {
+            return Err("Set the console address in Setup");
+        };
         let how = match self.choice {
             SendChoice::FtpToSd => SendHow::Ftp {
-                addr: format!("{console}:{}", settings.ftp_port),
+                addr,
                 folder: settings.cia_folder.clone(),
             },
             SendChoice::Fbi => SendHow::Fbi { console },

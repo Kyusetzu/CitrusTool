@@ -211,9 +211,8 @@ pub fn destination_target(
             }
         }
         ModDestination::Ftp => settings
-            .console
-            .as_ref()
-            .map(|console| ModTarget::Ftp(format!("{console}:{}", settings.ftp_port)))
+            .ftp_addr()
+            .map(ModTarget::Ftp)
             .ok_or("Set the console address in Setup"),
     }
 }
@@ -347,8 +346,9 @@ pub fn setup_sections(
             }),
             lines: vec![
                 "For sending to the 3DS over FTP (ftpd) and installing with FBI.".into(),
-                "ftpd shows the address on the 3DS's top screen, for example 192.168.1.20:5000."
+                "ftpd shows the address on the 3DS's top screen, for example 192.168.1.20:5000;"
                     .into(),
+                "enter it as shown, or the address alone with ftpd's port separately.".into(),
             ],
         },
         Section {
@@ -470,7 +470,8 @@ mod tests {
             sections[2].lines,
             [
                 "For sending to the 3DS over FTP (ftpd) and installing with FBI.",
-                "ftpd shows the address on the 3DS's top screen, for example 192.168.1.20:5000.",
+                "ftpd shows the address on the 3DS's top screen, for example 192.168.1.20:5000;",
+                "enter it as shown, or the address alone with ftpd's port separately.",
             ]
         );
         assert_eq!(sections[3].status.as_deref(), Some("Not found"));

@@ -1361,6 +1361,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_ticked_replace_still_asks_before_replacing_a_foreign_mod() {
+        let f = fixture();
+        edited(&f);
+        let az = tempfile::tempdir().unwrap();
+        let title = az.path().join("load/mods/0004000000ABC000");
+        std::fs::create_dir_all(title.join("romfs")).unwrap();
+        std::fs::write(title.join("romfs/x.bin"), b"theirs").unwrap();
+        let mut state = state_at(&f, "project/");
+        state.settings.azahar_dir = Some(az.path().to_path_buf());
+        state.settings.mod_destination = Some(citrustool::front::settings::ModDestination::Azahar);
+        let mut harness = harness(state);
+        harness.get_by_label("As a mod (LayeredFS)").click();
+        harness.run();
+        if let Some(Form::Build(request)) = &mut harness.state_mut().form {
+            request.replace = true;
+        }
+        harness.get_by_label("Build").click();
+        harness.run();
+        assert!(title.join("romfs/x.bin").exists());
+        harness.get_by_label_contains("did not write");
+    }
+
+    #[test]
+    fn a_drop_while_asking_does_not_change_what_replace_runs() {
+        let f = fixture();
+        edited(&f);
+        let az = tempfile::tempdir().unwrap();
+        let title = az.path().join("load/mods/0004000000ABC000");
+        std::fs::create_dir_all(title.join("romfs")).unwrap();
+        std::fs::write(title.join("romfs/x.bin"), b"theirs").unwrap();
+        let mut state = state_at(&f, "project/");
+        state.settings.azahar_dir = Some(az.path().to_path_buf());
+        state.settings.mod_destination = Some(citrustool::front::settings::ModDestination::Azahar);
+        let mut harness = harness(state);
+        harness.get_by_label("As a mod (LayeredFS)").click();
+        harness.run();
+        harness.get_by_label("Build").click();
+        harness.run();
+        harness.get_by_label_contains("did not write");
+        let game = f.dir.path().join("game.cia");
+        harness.state_mut().drop_path(&game);
+        harness.run();
+        harness.get_by_label("Replace").click();
+        harness.run();
+        assert!(title.join("romfs/a.txt").exists());
+        assert!(!f.dir.path().join("project-build.cia").exists());
+    }
+
+    #[test]
     fn send_is_disabled_without_console() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "project/"));

@@ -187,6 +187,8 @@ fn layeredfs_text(
     progress: &crate::deliver::Progress,
     cancel: &Cancel,
 ) -> Result<String> {
+    // a request's progress is reused when the user retries
+    progress.clear();
     use crate::deliver::ftp::{Ftp, FtpSink};
     use crate::deliver::mirror::{LocalSink, MirrorError, ModSink, mirror};
     use crate::deliver::record::{ModRecord, RecordState};
@@ -247,10 +249,19 @@ fn layeredfs_text(
     let done = match mirror(&staged, sink.as_mut(), &who, replace, progress, cancel) {
         Ok(done) => done,
         Err(MirrorError::NeedsConfirmation(text)) => return Err(NeedsConfirmation(text).into()),
-        Err(MirrorError::Cancelled) => {
-            return Err(citrus_core::build::BuildError::Cancelled.into());
+        Err(err @ (MirrorError::Cancelled | MirrorError::Io(_))) => {
+            let Some((done, total)) = progress.files() else {
+                return Err(match err {
+                    MirrorError::Io(text) => anyhow::anyhow!("{text}"),
+                    _ => citrus_core::build::BuildError::Cancelled.into(),
+                });
+            };
+            // the folder on the device is half old, half new: say so rather than "cancelled"
+            anyhow::bail!(
+                "{err}: {done} of {total} files reached {place}; the mod folder there is \
+                 incomplete until the next send finishes it"
+            );
         }
-        Err(MirrorError::Io(text)) => anyhow::bail!("{text}"),
     };
     Ok(format!(
         "sent {} ({}) to {place}, {} unchanged, {} removed\n{next}\n",
@@ -306,10 +317,17 @@ fn send_text(
             let part = format!("{target}{PART}");
             let mut file = std::fs::File::open(cia)
                 .map_err(|err| anyhow::anyhow!("cannot open {}: {err}", cia.display()))?;
-            ftp.put_from(&part, &mut file, progress)?;
-            if cancel.is_cancelled() {
-                let _ = ftp.delete(&part);
-                return Err(citrus_core::build::BuildError::Cancelled.into());
+            match ftp.put_from(&part, &mut file, progress, cancel) {
+                Ok(_) if !cancel.is_cancelled() => {}
+                Ok(_) | Err(crate::deliver::ftp::FtpError::Cancelled) => {
+                    // the data connection is gone mid-file; a fresh session removes the rest
+                    drop(ftp);
+                    if let Ok(mut again) = Ftp::connect(addr, NET_TIMEOUT) {
+                        let _ = again.delete(&part);
+                    }
+                    return Err(citrus_core::build::BuildError::Cancelled.into());
+                }
+                Err(err) => return Err(err.into()),
             }
             ftp.delete(&target)?;
             ftp.rename(&part, &target)?;

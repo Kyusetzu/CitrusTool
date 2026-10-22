@@ -392,10 +392,9 @@ impl App {
         if let Screen::Confirm { retry, .. } = &mut self.screen {
             match key.code {
                 KeyCode::Char('y') => {
-                    let mut dialog = retry.clone();
-                    dialog.set_replace();
+                    let dialog = retry.clone();
                     self.screen = Screen::Dialog(dialog);
-                    self.run_dialog();
+                    self.run_dialog_with(true);
                 }
                 KeyCode::Char('n') | KeyCode::Esc => {
                     self.screen = Screen::Browser;
@@ -535,10 +534,21 @@ impl App {
 
     /// Enter in a dialog: start its action.
     fn run_dialog(&mut self) {
+        self.run_dialog_with(false);
+    }
+
+    /// [`App::run_dialog`]; `confirmed` is the user's yes to replacing a mod on a device, the only
+    /// way such a mod is replaced.
+    fn run_dialog_with(&mut self, confirmed: bool) {
         let Screen::Dialog(dialog) = &self.screen else {
             return;
         };
-        if let Some(request) = dialog.mod_request() {
+        if let Some(mut request) = dialog.mod_request() {
+            if request.destination != ModDestination::Folder {
+                request.replace = confirmed;
+            } else {
+                request.replace |= confirmed;
+            }
             let target = match guide::destination_target(
                 &request,
                 &self.settings,

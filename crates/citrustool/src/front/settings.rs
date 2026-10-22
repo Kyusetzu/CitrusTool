@@ -71,6 +71,31 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The console's address and the port typed after it, if any (ftpd shows "address:port").
+    fn console_parts(&self) -> Option<(String, Option<u16>)> {
+        let text = self.console.as_deref()?.trim();
+        if text.is_empty() {
+            return None;
+        }
+        match text.split_once(':') {
+            Some((host, port)) if !port.contains(':') => {
+                Some((host.to_string(), port.parse().ok()))
+            }
+            _ => Some((text.to_string(), None)),
+        }
+    }
+
+    /// The console's address without a port.
+    pub fn console_host(&self) -> Option<String> {
+        self.console_parts().map(|(host, _)| host)
+    }
+
+    /// ftpd on the console as "address:port": the port typed with the address, else `ftp_port`.
+    pub fn ftp_addr(&self) -> Option<String> {
+        self.console_parts()
+            .map(|(host, port)| format!("{host}:{}", port.unwrap_or(self.ftp_port)))
+    }
+
     /// The settings in `file`; a missing or unreadable file gives the defaults.
     pub fn load(file: &Path) -> Settings {
         std::fs::read_to_string(file)
@@ -129,5 +154,21 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(!text.contains("user"), "{text}");
         assert!(!text.contains("pass"), "{text}");
+    }
+
+    #[test]
+    fn a_console_address_with_a_port_is_read_as_ftpd_shows_it() {
+        let mut settings = Settings {
+            console: Some(" 192.168.1.20:5001 ".into()),
+            ..Settings::default()
+        };
+        assert_eq!(settings.console_host().as_deref(), Some("192.168.1.20"));
+        assert_eq!(settings.ftp_addr().as_deref(), Some("192.168.1.20:5001"));
+        settings.console = Some("192.168.1.20".into());
+        assert_eq!(settings.ftp_addr().as_deref(), Some("192.168.1.20:5000"));
+        settings.console = Some("3ds.local".into());
+        assert_eq!(settings.console_host().as_deref(), Some("3ds.local"));
+        settings.console = Some("  ".into());
+        assert_eq!(settings.ftp_addr(), None);
     }
 }

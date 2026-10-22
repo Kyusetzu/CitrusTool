@@ -85,7 +85,9 @@ pub fn fbi_install(
         .and_then(|socket| socket.local_addr())
         .map_err(io_err)?
         .ip();
-    let server = TcpListener::bind(("0.0.0.0", 0)).map_err(io_err)?;
+    // only on the address the console uses, and only the console is answered (the CIA's ticket
+    // may be personal)
+    let server = TcpListener::bind((local_ip, 0)).map_err(io_err)?;
     server.set_nonblocking(true).map_err(io_err)?;
     let port = server.local_addr().map_err(io_err)?.port();
     let path = format!("/{}", encode(&name));
@@ -109,11 +111,12 @@ pub fn fbi_install(
             return Err(FbiError::Cancelled);
         }
         match server.accept() {
-            Ok((stream, _)) => {
-                if serve(stream, &path, cia, size, progress)? {
+            Ok((stream, peer)) if peer.ip() == target.ip() => {
+                if serve(stream, &path, cia, size, progress, timeout, cancel)? {
                     served = true;
                 }
             }
+            Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
             Err(err) => return Err(io_err(err)),
         }
@@ -142,36 +145,35 @@ pub fn fbi_install(
     }
 }
 
-/// Answers one HTTP request; whether it was the CIA's download.
+/// How long a write to the console may block before the send looks at the cancel flag again.
+const WRITE_SLICE: Duration = Duration::from_millis(250);
+
+/// Answers one HTTP request; whether it was the CIA's download. A request that is not the
+/// download, or that does not arrive within `timeout`, is dropped without failing the install;
+/// a download stops when the console takes nothing for `timeout`, or on `cancel`.
 fn serve(
     mut stream: TcpStream,
     path: &str,
     cia: &Path,
     size: u64,
     progress: &Progress,
+    timeout: Duration,
+    cancel: &Cancel,
 ) -> Result<bool, FbiError> {
     let io_err = |err: io::Error| FbiError::Io(err.to_string());
-    stream.set_nonblocking(false).map_err(io_err)?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .map_err(io_err)?;
-    let mut head = Vec::new();
-    let mut byte = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
-        if stream.read(&mut byte).map_err(io_err)? == 0 {
-            break;
-        }
-        head.push(byte[0]);
-    }
-    let head = String::from_utf8_lossy(&head);
+    let Some(head) = read_head(&mut stream, timeout, cancel) else {
+        return Ok(false);
+    };
     let mut first = head.lines().next().unwrap_or("").split(' ');
     let (method, requested) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
     if method != "GET" || requested != path {
-        stream
-            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .map_err(io_err)?;
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return Ok(false);
     }
+    stream
+        .set_write_timeout(Some(WRITE_SLICE))
+        .map_err(io_err)?;
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
@@ -185,13 +187,77 @@ fn serve(
         if read == 0 {
             break;
         }
-        stream.write_all(&buffer[..read]).map_err(io_err)?;
+        write_within(&mut stream, &buffer[..read], timeout, cancel)?;
         sent += read as u64;
         progress.set(0, 1, sent);
     }
     stream.flush().map_err(io_err)?;
     progress.set(1, 1, sent);
     Ok(true)
+}
+
+/// The request head on `stream`, read within `timeout`; none for a client that sends no
+/// complete head in time, closes, or fails.
+fn read_head(stream: &mut TcpStream, timeout: Duration, cancel: &Cancel) -> Option<String> {
+    stream.set_nonblocking(false).ok()?;
+    stream.set_read_timeout(Some(POLL)).ok()?;
+    let deadline = Instant::now() + timeout;
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        if head.len() > 16 * 1024 || Instant::now() > deadline || cancel.is_cancelled() {
+            return None;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => head.extend_from_slice(&chunk[..n]),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&head).into_owned())
+}
+
+/// Writes all of `data`, looking at `cancel` between slices; fails when the console takes
+/// nothing for `timeout`.
+fn write_within(
+    stream: &mut TcpStream,
+    mut data: &[u8],
+    timeout: Duration,
+    cancel: &Cancel,
+) -> Result<(), FbiError> {
+    let mut last = Instant::now();
+    while !data.is_empty() {
+        if cancel.is_cancelled() {
+            return Err(FbiError::Cancelled);
+        }
+        match stream.write(data) {
+            Ok(0) => return Err(FbiError::Io("the 3DS closed the download".to_string())),
+            Ok(n) => {
+                data = &data[n..];
+                last = Instant::now();
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if last.elapsed() > timeout {
+                    return Err(FbiError::Io(format!(
+                        "the 3DS stopped downloading for {} s: is it still on the network?",
+                        timeout.as_secs()
+                    )));
+                }
+            }
+            Err(err) => return Err(FbiError::Io(err.to_string())),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -303,5 +369,46 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, FbiError::Cancelled), "{err}");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_stray_connection_does_not_abort_the_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = cia(dir.path(), "game.cia");
+        let (fake, received) = FakeFbi::after_a_stray_connection();
+        fbi_install(
+            &file,
+            &fake.addr,
+            Duration::from_secs(5),
+            &Progress::default(),
+            &Cancel::default(),
+        )
+        .unwrap();
+        let (_, bytes) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(bytes, std::fs::read(&file).unwrap());
+    }
+
+    #[test]
+    fn cancel_reaches_a_stalled_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.cia");
+        std::fs::write(&file, vec![7u8; 64 * 1024 * 1024]).unwrap();
+        let fake = FakeFbi::stalls_download();
+        let cancel = Cancel::default();
+        let later = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            later.cancel();
+        });
+        let started = Instant::now();
+        let result = fbi_install(
+            &file,
+            &fake.addr,
+            Duration::from_secs(20),
+            &Progress::default(),
+            &cancel,
+        );
+        assert!(matches!(result, Err(FbiError::Cancelled)), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

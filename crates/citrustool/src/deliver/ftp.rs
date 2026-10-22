@@ -21,6 +21,8 @@ pub enum FtpError {
     Refused(String),
     #[error("{0}")]
     Io(String),
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// A logged-in FTP session with binary transfers.
@@ -250,12 +252,17 @@ impl Ftp {
         path: &str,
         source: &mut dyn Read,
         progress: &super::Progress,
+        cancel: &citrus_core::output::Cancel,
     ) -> Result<u64, FtpError> {
         let mut stream = self.passive()?;
         self.command_expect(&format!("STOR {path}"), &[125, 150])?;
         let mut buffer = vec![0u8; 64 * 1024];
         let mut sent = 0u64;
         loop {
+            if cancel.is_cancelled() {
+                // the half-sent file stays under its temporary name; the caller removes it
+                return Err(FtpError::Cancelled);
+            }
             let read = source.read(&mut buffer).map_err(|err| self.io_error(err))?;
             if read == 0 {
                 break;
@@ -673,5 +680,17 @@ mod tests {
         let server = FakeFtpd::start();
         let text = test_connection(&server.addr, T).unwrap();
         assert!(text.starts_with("connected to 127.0.0.1:"), "{text}");
+    }
+
+    #[test]
+    fn cancel_stops_a_large_upload() {
+        let server = FakeFtpd::start();
+        let mut ftp = Ftp::connect(&server.addr, T).unwrap();
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let mut data = std::io::Cursor::new(vec![1u8; 8 * 1024 * 1024]);
+        let result = ftp.put_from("/big.cia", &mut data, &Progress::default(), &cancel);
+        assert!(matches!(result, Err(FtpError::Cancelled)), "{result:?}");
+        assert!(data.position() < 8 * 1024 * 1024);
     }
 }

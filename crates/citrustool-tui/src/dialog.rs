@@ -165,14 +165,6 @@ impl Dialog {
         }
     }
 
-    /// Lets the next run replace what is there.
-    pub fn set_replace(&mut self) {
-        match self {
-            Dialog::Extract { request, .. } => request.replace = true,
-            Dialog::Build { request, .. } => request.replace = true,
-        }
-    }
-
     /// What a build dialog builds for, if its settings match a target.
     pub fn target(&self) -> Option<Target> {
         match self {
@@ -254,7 +246,11 @@ impl Dialog {
                 }
                 2 if takes_path(request.destination) => edit(output, key, &mut request.edited),
                 2 => {}
-                _ => toggle(&mut request.replace, key),
+                // a mod on a device is replaced only after the y/n question
+                _ if request.destination == ModDestination::Folder => {
+                    toggle(&mut request.replace, key)
+                }
+                _ => {}
             },
             Dialog::Build {
                 request,
@@ -366,7 +362,12 @@ impl Dialog {
                     "(not needed)".into()
                 };
                 rows.push((field::OUTPUT.into(), shown));
-                rows.push((field::REPLACE.into(), check(request.replace)));
+                let replace = if request.destination == ModDestination::Folder {
+                    check(request.replace)
+                } else {
+                    "(asks first)".into()
+                };
+                rows.push((field::REPLACE.into(), replace));
                 (format!(" mod {} ", request.project.display()), *focus)
             }
             Dialog::Build {
@@ -824,6 +825,27 @@ mod tests {
         app.handle(key(KeyCode::Char('y')));
         assert!(!title.join("romfs/x.bin").exists());
         assert!(title.join("romfs/a.txt").exists());
+    }
+
+    #[test]
+    fn a_ticked_replace_still_asks_in_the_tui() {
+        let f = fixture();
+        edited(f.dir.path());
+        let az = tempfile::tempdir().unwrap();
+        let title = az.path().join("load/mods/0004000000ABC000");
+        std::fs::create_dir_all(title.join("romfs")).unwrap();
+        std::fs::write(title.join("romfs/x.bin"), b"theirs").unwrap();
+        let mut app = app_at(f.dir.path(), &f.keys, "project/");
+        app.settings.azahar_dir = Some(az.path().to_path_buf());
+        app.settings.mod_destination = Some(ModDestination::Azahar);
+        choose_mod(&mut app);
+        for _ in 0..3 {
+            app.handle(key(KeyCode::Down));
+        }
+        app.handle(key(KeyCode::Char(' ')));
+        app.handle(key(KeyCode::Enter));
+        assert!(matches!(app.screen, Screen::Confirm { .. }));
+        assert!(title.join("romfs/x.bin").exists());
     }
 
     #[test]

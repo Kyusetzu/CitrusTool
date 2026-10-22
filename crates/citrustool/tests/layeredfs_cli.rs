@@ -238,3 +238,24 @@ fn layeredfs_to_ftp_uses_the_fake_console() {
         .join("luma/titles/0004000000ABC000/romfs/a.txt");
     assert_eq!(fs::read(file).unwrap(), b"edited");
 }
+
+#[test]
+fn a_broken_ftp_transfer_says_what_is_on_the_console() {
+    let (dir, project) = setup();
+    fs::write(project.join("0000/romfs/a.txt"), b"edited").unwrap();
+    // the record goes up, then the connection drops
+    let console = citrustool::deliver::testing::FakeFtpd::drop_after(1);
+    layeredfs_to(
+        dir.path(),
+        &project,
+        &format!("ftp://{}", console.addr),
+        &[],
+    )
+    .assert()
+    .code(1)
+    .stderr(
+        predicate::str::contains("0 of 1 files reached the 3DS").and(predicate::str::contains(
+            "incomplete until the next send finishes it",
+        )),
+    );
+}

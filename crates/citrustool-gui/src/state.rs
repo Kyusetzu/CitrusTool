@@ -567,11 +567,10 @@ impl GuiState {
 
     /// Setup's "Test connection": logs in to the console's FTP server and out again.
     pub fn test_connection(&mut self) {
-        let Some(console) = self.settings.console.clone() else {
+        let Some(addr) = self.settings.ftp_addr() else {
             self.console_result = Some(Status::Error("Enter the console's address first".into()));
             return;
         };
-        let addr = format!("{console}:{}", self.settings.ftp_port);
         self.console_job = self.job.is_none();
         self.subject = None;
         self.start("test connection", move |_| {
@@ -843,7 +842,13 @@ impl GuiState {
         if let Form::Build(request) = &mut form
             && request.target == Target::Mod
         {
-            request.replace |= replace;
+            // a mod on a device replaces what is there only after the user's yes; the checkbox
+            // only overwrites an earlier export into a folder
+            if request.destination != ModDestination::Folder {
+                request.replace = replace;
+            } else {
+                request.replace |= replace;
+            }
             let target = match guide::destination_target(
                 request,
                 &self.settings,
@@ -1008,6 +1013,12 @@ impl GuiState {
     /// A path dropped on the window: a folder is opened, a file is selected in its folder. While
     /// Setup is open, drops are ignored.
     pub fn drop_path(&mut self, path: &Path) {
+        if self.confirm.is_some() || self.send_open {
+            self.status = Some(Status::Info(
+                "answer the open question before dropping files".to_string(),
+            ));
+            return;
+        }
         if self.setup_open {
             self.status = Some(Status::Info(
                 "close Setup before dropping files".to_string(),

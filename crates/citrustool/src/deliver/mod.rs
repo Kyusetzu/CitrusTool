@@ -23,6 +23,19 @@ impl Progress {
         }
     }
 
+    /// Forgets an earlier transfer's progress, before a new one starts.
+    pub fn clear(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            *state = None;
+        }
+    }
+
+    /// How many of how many files are through, once the transfer has started.
+    pub fn files(&self) -> Option<(usize, usize)> {
+        let (done, total, _) = (*self.0.lock().ok()?)?;
+        Some((done, total))
+    }
+
     /// The progress as a short text, for example `3/12 files, 1.2 MB`; none before the first update.
     pub fn text(&self) -> Option<String> {
         let (done, total, bytes) = (*self.0.lock().ok()?)?;

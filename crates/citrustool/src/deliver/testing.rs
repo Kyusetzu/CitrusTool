@@ -226,6 +226,41 @@ impl FakeFbi {
         (FakeFbi { addr }, receive)
     }
 
+    /// A fake whose network first opens a connection to the PC's server and drops it unanswered,
+    /// as a stray client would, and then downloads as [`FakeFbi::start`] does.
+    pub fn after_a_stray_connection() -> (FakeFbi, std::sync::mpsc::Receiver<(String, Vec<u8>)>) {
+        let (send, receive) = std::sync::mpsc::channel();
+        let addr = Self::spawn(move |mut control, urls| {
+            let url = urls.lines().next().unwrap_or("").to_string();
+            let target = url.trim_start_matches("http://");
+            let (host, path) = target.split_once('/').unwrap_or((target, ""));
+            drop(TcpStream::connect(host).unwrap());
+            thread::sleep(Duration::from_millis(200));
+            let mut http = TcpStream::connect(host).unwrap();
+            write!(http, "GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+            let mut response = Vec::new();
+            http.read_to_end(&mut response).unwrap();
+            let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            send.send((url, response[split + 4..].to_vec())).unwrap();
+            control.write_all(&[0]).unwrap();
+        });
+        (FakeFbi { addr }, receive)
+    }
+
+    /// A fake that starts the download and then stops reading, as a console whose Wi-Fi sleeps.
+    pub fn stalls_download() -> FakeFbi {
+        let addr = Self::spawn(|control, urls| {
+            let url = urls.lines().next().unwrap_or("").to_string();
+            let target = url.trim_start_matches("http://").to_string();
+            let (host, path) = target.split_once('/').unwrap_or((&target, ""));
+            let mut http = TcpStream::connect(host).unwrap();
+            write!(http, "GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+            thread::sleep(Duration::from_secs(30));
+            drop((http, control));
+        });
+        FakeFbi { addr }
+    }
+
     /// A fake that takes the URL list and never downloads anything.
     pub fn never_downloads() -> FakeFbi {
         let addr = Self::spawn(|control, _| {

@@ -276,9 +276,12 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     }
                     run |= entered;
                 }
-                ui.label("");
-                ui.checkbox(&mut request.replace, "Replace if it exists");
-                ui.end_row();
+                // a mod on a device is replaced only through the confirm sheet
+                if !is_mod || request.destination == ModDestination::Folder {
+                    ui.label("");
+                    ui.checkbox(&mut request.replace, "Replace if it exists");
+                    ui.end_row();
+                }
                 if !is_mod {
                     ui.label("");
                     ui.checkbox(&mut request.verify, "Verify after building");
