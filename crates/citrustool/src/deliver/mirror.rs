@@ -49,7 +49,12 @@ impl LocalSink {
             .into_iter()
             .flatten()
             .flatten()
-            .find(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case(&name))
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&name)
+            })
             .map(|entry| entry.path());
         LocalSink {
             parent: parent.to_path_buf(),
@@ -252,7 +257,8 @@ pub fn mirror(
         files: old_files.values().cloned().collect(),
         ..who.clone()
     };
-    sink.put(RECORD, record.to_toml().as_bytes()).map_err(io_err)?;
+    sink.put(RECORD, record.to_toml().as_bytes())
+        .map_err(io_err)?;
 
     let names = files_below(staged).map_err(io_err)?;
     let total = names.len();
@@ -290,7 +296,8 @@ pub fn mirror(
     sink.remove_empty_dirs().map_err(io_err)?;
     record.state = RecordState::Complete;
     record.files = new_files;
-    sink.put(RECORD, record.to_toml().as_bytes()).map_err(io_err)?;
+    sink.put(RECORD, record.to_toml().as_bytes())
+        .map_err(io_err)?;
     Ok(summary)
 }
 
@@ -379,7 +386,11 @@ mod tests {
         let record = case.record();
         assert_eq!(record.state, RecordState::Complete);
         assert_eq!(record.files.len(), 3);
-        let a = record.files.iter().find(|f| f.path == "romfs/a.txt").unwrap();
+        let a = record
+            .files
+            .iter()
+            .find(|f| f.path == "romfs/a.txt")
+            .unwrap();
         assert_eq!(
             a.sha256,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -405,7 +416,10 @@ mod tests {
         fs::create_dir_all(case.title().join("romfs")).unwrap();
         fs::write(case.title().join("romfs/x.bin"), b"x").unwrap();
         let err = case.run("/p", false).unwrap_err();
-        assert!(matches!(&err, MirrorError::NeedsConfirmation(text) if text.contains("did not write")), "{err}");
+        assert!(
+            matches!(&err, MirrorError::NeedsConfirmation(text) if text.contains("did not write")),
+            "{err}"
+        );
         assert!(case.title().join("romfs/x.bin").exists());
         assert!(!case.title().join(RECORD).exists());
         case.run("/p", true).unwrap();
@@ -418,7 +432,10 @@ mod tests {
         let case = Case::new();
         case.run("/other", false).unwrap();
         let err = case.run("/p", false).unwrap_err();
-        assert!(matches!(&err, MirrorError::NeedsConfirmation(text) if text.contains("Game v1.0.0") && text.contains("another project")), "{err}");
+        assert!(
+            matches!(&err, MirrorError::NeedsConfirmation(text) if text.contains("Game v1.0.0") && text.contains("another project")),
+            "{err}"
+        );
         case.run("/p", true).unwrap();
         assert_eq!(case.record().project, "/p");
     }
@@ -428,10 +445,16 @@ mod tests {
         let case = Case::new();
         let cancel = Cancel::default();
         cancel.cancel();
-        assert!(matches!(case.run_with("/p", false, &cancel), Err(MirrorError::Cancelled)));
+        assert!(matches!(
+            case.run_with("/p", false, &cancel),
+            Err(MirrorError::Cancelled)
+        ));
         assert_eq!(case.record().state, RecordState::Incomplete);
         let err = case.run("/p", false).unwrap_err();
-        assert!(matches!(&err, MirrorError::NeedsConfirmation(text) if text.contains("did not finish")), "{err}");
+        assert!(
+            matches!(&err, MirrorError::NeedsConfirmation(text) if text.contains("did not finish")),
+            "{err}"
+        );
     }
 
     #[test]
@@ -442,7 +465,10 @@ mod tests {
         fs::write(lower.join("romfs/old.bin"), b"old").unwrap();
         let mut sink = LocalSink::new(&case.parent(), ID);
         assert_eq!(sink.entries().unwrap(), 1);
-        assert!(matches!(case.run("/p", false), Err(MirrorError::NeedsConfirmation(_))));
+        assert!(matches!(
+            case.run("/p", false),
+            Err(MirrorError::NeedsConfirmation(_))
+        ));
         case.run("/p", true).unwrap();
         let names: Vec<String> = fs::read_dir(case.parent())
             .unwrap()
@@ -456,8 +482,16 @@ mod tests {
         let case = Case::new();
         let mut sink = LocalSink::new(&case.parent(), ID);
         sink.put("romfs/Dir/c.bin", b"data").unwrap();
-        assert_eq!(fs::read(case.title().join("romfs/Dir/c.bin")).unwrap(), b"data");
-        assert!(!case.title().join("romfs/Dir/c.bin.citrustool-part").exists());
+        assert_eq!(
+            fs::read(case.title().join("romfs/Dir/c.bin")).unwrap(),
+            b"data"
+        );
+        assert!(
+            !case
+                .title()
+                .join("romfs/Dir/c.bin.citrustool-part")
+                .exists()
+        );
     }
 
     #[test]

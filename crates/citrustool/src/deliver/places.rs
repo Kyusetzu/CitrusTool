@@ -86,7 +86,9 @@ pub fn find_azahar(env: &PlacesEnv, setting: Option<&Path>) -> Option<PathBuf> {
     if let Some(setting) = setting.filter(|path| path.is_dir()) {
         return Some(setting.to_path_buf());
     }
-    azahar_candidates(env).into_iter().find(|path| path.is_dir())
+    azahar_candidates(env)
+        .into_iter()
+        .find(|path| path.is_dir())
 }
 
 /// Where Azahar loads the mods of `title_id` from: `<user>/load/mods/<ID>`.
@@ -179,7 +181,10 @@ mod tests {
     fn azahar_default_data_home() {
         let dir = tempfile::tempdir().unwrap();
         let candidates = azahar_candidates(&linux(dir.path(), None));
-        assert_eq!(candidates[0], dir.path().join(".local/share/azaharplus-emu"));
+        assert_eq!(
+            candidates[0],
+            dir.path().join(".local/share/azaharplus-emu")
+        );
         assert!(candidates.contains(&dir.path().join(".local/share/citra-emu")));
     }
 
@@ -191,7 +196,10 @@ mod tests {
             appdata: Some("C:/x".into()),
             os: Os::Windows,
         };
-        assert_eq!(azahar_candidates(&windows)[0], PathBuf::from("C:/x/AzaharPlus"));
+        assert_eq!(
+            azahar_candidates(&windows)[0],
+            PathBuf::from("C:/x/AzaharPlus")
+        );
         let mac = PlacesEnv {
             home: Some("/Users/me".into()),
             xdg_data_home: None,
@@ -207,7 +215,11 @@ mod tests {
     #[test]
     fn mods_dir_is_uppercase_hex() {
         let dir = azahar_mods_dir(Path::new("/u"), 0x0004_0000_00ab_c000);
-        assert!(dir.ends_with("load/mods/0004000000ABC000"), "{}", dir.display());
+        assert!(
+            dir.ends_with("load/mods/0004000000ABC000"),
+            "{}",
+            dir.display()
+        );
     }
 
     #[test]
