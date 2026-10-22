@@ -60,4 +60,42 @@ pub mod testing {
             keys: key_file,
         }
     }
+
+    /// A homebrew ELF as devkitARM links it: text 0x100000 (0x1800 bytes), rodata 0x102000
+    /// (0x800), data 0x103000 (0x10) and 0x20 bytes of BSS.
+    pub fn sample_elf() -> Vec<u8> {
+        use citrus_core::formats::elf::build_arm_elf;
+        use citrus_core::formats::exheader::ExHeader;
+        use citrus_core::test_support::ncch::build_exheader;
+        let mut bytes = build_exheader("citrus", false, 1);
+        for (at, value) in [
+            (0x10, 0x100000u32),
+            (0x14, 2),
+            (0x18, 0x1800),
+            (0x20, 0x102000),
+            (0x24, 1),
+            (0x28, 0x800),
+            (0x30, 0x103000),
+            (0x34, 1),
+            (0x38, 0x10),
+            (0x3C, 0x20),
+        ] {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let code: Vec<u8> = (0..0x4000u32).map(|i| (i % 251) as u8).collect();
+        build_arm_elf(&code, &ExHeader::parse(&bytes).unwrap()).unwrap()
+    }
+
+    /// `name` in `dir`: a CIA whose code fills its ExHeader code set (0x10 text, 2 rodata and 1
+    /// data pages), so its code exports as an ELF; encrypted with the dummy keys.
+    pub fn full_code_cia(dir: &std::path::Path, name: &str) -> PathBuf {
+        let keys = dummy_keys();
+        let mut cxi = NcchSpec::sample_cxi_with_romfs(false);
+        cxi.exefs_files[0].1 = (0..0x13000u32).map(|i| (i * 7) as u8).collect();
+        let mut spec = CiaSpec::sample_with_romfs(&keys, false);
+        spec.contents[0].data = build_ncch_spec(&cxi, &keys);
+        let cia = dir.join(name);
+        std::fs::write(&cia, build_cia(&spec, &keys)).unwrap();
+        cia
+    }
 }

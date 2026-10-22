@@ -38,7 +38,8 @@ pub const HELP: &[(&str, &str)] = &[
     ("Enter", "open the selected folder"),
     ("i", "info of the selected title or project"),
     ("v", "verify the selected title"),
-    ("x", "unpack the selected title into a project"),
+    ("x", "unpack the selected title, or decompress code"),
+    ("n", "new project from the selected homebrew ELF"),
     ("b", "build the selected project (choose the target)"),
     ("t", "send the selected or built CIA to the 3DS"),
     ("e", "export the project's code as an ELF (Ghidra)"),
@@ -90,6 +91,12 @@ pub enum SetupInput {
     Console,
     /// AzaharPlus's data folder.
     Azahar,
+    /// The SD-card folder CIAs are copied to over FTP.
+    CiaFolder,
+    /// ftpd's port.
+    Port,
+    /// Where to export the key file.
+    KeysExport,
 }
 
 impl Screen {
@@ -132,6 +139,8 @@ pub struct App {
     pub default_keys: bool,
     /// The next setup action may replace an existing key file.
     replace_keys: bool,
+    /// The format `e` in Setup exports the key file in.
+    pub keys_format: citrustool::keys_cmd::ExportFormat,
     /// The report's visible height and line count at the last draw, for paging.
     view: std::cell::Cell<(usize, usize)>,
     /// The console, the AzaharPlus folder and the last mod destination.
@@ -164,6 +173,7 @@ impl App {
             building: None,
             default_keys: false,
             replace_keys: false,
+            keys_format: citrustool::keys_cmd::ExportFormat::Azahar,
             view: std::cell::Cell::new((0, 0)),
             settings: Settings::default(),
             settings_file: None,
@@ -447,6 +457,45 @@ impl App {
                     *input = None;
                     self.save_settings();
                 }
+                (Some((SetupInput::CiaFolder, field)), KeyCode::Enter) => {
+                    let folder = field.value().trim().to_string();
+                    if !folder.is_empty() {
+                        self.settings.cia_folder = folder;
+                    }
+                    *input = None;
+                    self.save_settings();
+                }
+                (Some((SetupInput::Port, field)), KeyCode::Enter) => {
+                    let text = field.value();
+                    *input = None;
+                    match text.trim().parse::<u16>() {
+                        Ok(port) if port > 0 => {
+                            self.settings.ftp_port = port;
+                            self.save_settings();
+                        }
+                        _ => {
+                            self.status = Some(Status::Error(format!(
+                                "{} is not a port (1 to 65535)",
+                                text.trim()
+                            )));
+                        }
+                    }
+                }
+                (Some((SetupInput::KeysExport, _)), KeyCode::Tab) => {
+                    use citrustool::keys_cmd::ExportFormat;
+                    self.keys_format = match self.keys_format {
+                        ExportFormat::Azahar => ExportFormat::Legacy,
+                        ExportFormat::Legacy => ExportFormat::Azahar,
+                    };
+                }
+                (Some((SetupInput::KeysExport, field)), KeyCode::Enter) => {
+                    let mut request = citrustool::front::requests::KeysExportRequest::new(
+                        &self.browser.dir.join(field.value().trim()),
+                    );
+                    request.format = self.keys_format;
+                    let (what, action) = request.action(self.key_file());
+                    self.start(what, action);
+                }
                 (Some((what, field)), KeyCode::Enter) => {
                     let (what, path) = (*what, PathBuf::from(field.value().trim()));
                     self.run_setup(what, path);
@@ -462,6 +511,17 @@ impl App {
                 (None, KeyCode::Char('c')) => {
                     let console = self.settings.console.clone().unwrap_or_default();
                     *input = Some((SetupInput::Console, TextField::new(&console)));
+                }
+                (None, KeyCode::Char('f')) => {
+                    let folder = TextField::new(&self.settings.cia_folder);
+                    *input = Some((SetupInput::CiaFolder, folder));
+                }
+                (None, KeyCode::Char('p')) => {
+                    let port = TextField::new(&self.settings.ftp_port.to_string());
+                    *input = Some((SetupInput::Port, port));
+                }
+                (None, KeyCode::Char('e')) => {
+                    *input = Some((SetupInput::KeysExport, TextField::new("")));
                 }
                 (None, KeyCode::Char('a')) => {
                     let folder = self
@@ -580,7 +640,7 @@ impl App {
 
     /// Runs a setup action on the typed `path` into the key file in use.
     fn run_setup(&mut self, what: SetupInput, path: PathBuf) {
-        if matches!(what, SetupInput::Console | SetupInput::Azahar) {
+        if !matches!(what, SetupInput::Dump | SetupInput::KeyFile) {
             return;
         }
         let Some(target) = self.key_file() else {
@@ -596,7 +656,7 @@ impl App {
             SetupInput::KeyFile => self.start("key import", move |_| {
                 setup::import_key_file(&path, &target, force)
             }),
-            SetupInput::Console | SetupInput::Azahar => {}
+            _ => {}
         }
     }
 
@@ -651,7 +711,12 @@ impl App {
                 KeyCode::Char('v') => self.verify(),
                 KeyCode::Char('x') => {
                     if let Some(entry) = self.browser.selected()
-                        && let EntryKind::Title(_) = entry.kind
+                        && entry.kind == EntryKind::Code
+                    {
+                        self.screen = Screen::Dialog(Dialog::decompress(&entry.path));
+                    } else if let Some(entry) = self.browser.selected()
+                        && let EntryKind::Title(kind) = entry.kind
+                        && citrustool::front::listing::extractable(kind)
                     {
                         let keys_missing = self
                             .key_file()
@@ -687,11 +752,18 @@ impl App {
                 }
                 KeyCode::Char('e') => {
                     if let Some(entry) = self.browser.selected()
-                        && let EntryKind::Project = entry.kind
-                        && guide::elf_allowed(&entry.path)
+                        && elf_exportable(entry)
                     {
-                        let (what, action) = ExportElfRequest::new(&entry.path).action(None, false);
+                        let keys = self.key_file();
+                        let (what, action) = ExportElfRequest::new(&entry.path).action(keys, false);
                         self.start(what, action);
+                    }
+                }
+                KeyCode::Char('n') => {
+                    if let Some(entry) = self.browser.selected()
+                        && entry.kind == EntryKind::Elf
+                    {
+                        self.screen = Screen::Dialog(Dialog::new_project(&entry.path));
                     }
                 }
                 _ => {}
@@ -819,9 +891,19 @@ impl App {
             Screen::Browser => {
                 let jobs = match self.browser.selected().map(|e| &e.kind) {
                     Some(EntryKind::Title(citrus_core::detect::FileKind::Cia)) => {
-                        "x unpack  i info  v verify  t send to 3DS  "
+                        "x unpack  e ELF  i info  v verify  t send to 3DS  "
                     }
-                    Some(EntryKind::Title(_)) => "x unpack  i info  v verify  ",
+                    Some(EntryKind::Title(citrus_core::detect::FileKind::Ncch)) => {
+                        "x unpack  e ELF  i info  v verify  "
+                    }
+                    Some(EntryKind::Title(kind))
+                        if citrustool::front::listing::extractable(*kind) =>
+                    {
+                        "x unpack  i info  v verify  "
+                    }
+                    Some(EntryKind::Title(_)) => "i info  v verify  ",
+                    Some(EntryKind::Elf) => "n new project  ",
+                    Some(EntryKind::Code) => "x decompress  ",
                     Some(EntryKind::Project) => "b build  e ELF  i info  Enter open  ",
                     Some(EntryKind::Folder | EntryKind::Parent) => "Enter open  ",
                     _ => "",
@@ -834,9 +916,19 @@ impl App {
             Screen::Dialog(Dialog::Build { .. }) => {
                 "Enter build  Tab next  Left/Right choose  Space toggle  Esc cancel".into()
             }
+            Screen::Dialog(Dialog::New { .. }) => {
+                "Enter create  Tab next  Left/Right logo  Space toggle  Esc cancel".into()
+            }
+            Screen::Dialog(Dialog::Decompress { .. }) => {
+                "Enter decompress  Tab next  Space toggle  Esc cancel".into()
+            }
+            Screen::Setup(Some((SetupInput::KeysExport, _))) => {
+                "Enter export  Tab format  Esc cancel".into()
+            }
             Screen::Setup(Some(_)) => "Enter run  Esc cancel".into(),
             Screen::Setup(None) => {
-                "d dump  m import  c console  a AzaharPlus  Esc back  ? help".into()
+                "d dump  m import  e export  c console  f folder  p port  a AzaharPlus  Esc back"
+                    .into()
             }
             Screen::Report { .. } if self.report_cia.is_some() => {
                 "t send to 3DS  Esc back  Up/Down PgUp/PgDn scroll  ? help".into()
@@ -897,9 +989,16 @@ impl App {
                     "  r  replace the existing keys [{}]",
                     if self.replace_keys { 'x' } else { ' ' }
                 )));
+                lines.push(Line::from(
+                    "  e  export the key file for another emulator (Tab: Azahar or Citra)",
+                ));
             }
             if section.title == "Console" {
                 lines.push(Line::from("  c  set the console's address"));
+                lines.push(Line::from(format!(
+                    "  f  CIA folder on the SD card: {}      p  ftpd port: {}",
+                    self.settings.cia_folder, self.settings.ftp_port
+                )));
             }
             if section.title == "Emulator" {
                 lines.push(Line::from("  a  set the AzaharPlus folder"));
@@ -907,11 +1006,18 @@ impl App {
             lines.push(Line::from(""));
         }
         if let Some((what, field)) = input {
+            let format = match self.keys_format {
+                citrustool::keys_cmd::ExportFormat::Azahar => "Azahar",
+                citrustool::keys_cmd::ExportFormat::Legacy => "Citra",
+            };
             let label = match what {
-                SetupInput::Dump => "Dump folder: ",
-                SetupInput::KeyFile => "Key file: ",
-                SetupInput::Console => "Console address: ",
-                SetupInput::Azahar => "AzaharPlus folder: ",
+                SetupInput::Dump => "Dump folder: ".to_string(),
+                SetupInput::KeyFile => "Key file: ".to_string(),
+                SetupInput::Console => "Console address: ".to_string(),
+                SetupInput::Azahar => "AzaharPlus folder: ".to_string(),
+                SetupInput::CiaFolder => "CIA folder: ".to_string(),
+                SetupInput::Port => "ftpd port: ".to_string(),
+                SetupInput::KeysExport => format!("Export the keys ({format}) to: "),
             };
             let width = usize::from(area.width).saturating_sub(4 + label.len());
             lines.push(Line::styled(
@@ -926,6 +1032,18 @@ impl App {
                 .block(Block::bordered().title(" Esc back · setup ")),
             area,
         );
+    }
+}
+
+/// Whether `e` exports the code of `entry`: a project with code, a CIA or a CXI.
+fn elf_exportable(entry: &crate::browser::Entry) -> bool {
+    match entry.kind {
+        EntryKind::Project => guide::elf_allowed(&entry.path),
+        EntryKind::Title(kind) => matches!(
+            kind,
+            citrus_core::detect::FileKind::Cia | citrus_core::detect::FileKind::Ncch
+        ),
+        _ => false,
     }
 }
 

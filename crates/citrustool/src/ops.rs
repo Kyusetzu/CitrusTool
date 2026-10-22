@@ -591,29 +591,7 @@ mod tests {
         assert!(outer.is_empty());
     }
 
-    /// The ELF the `new` CLI tests use: text 0x100000, rodata 0x102000, data 0x103000.
-    fn sample_elf() -> Vec<u8> {
-        use citrus_core::formats::elf::build_arm_elf;
-        use citrus_core::formats::exheader::ExHeader;
-        use citrus_core::test_support::ncch::build_exheader;
-        let mut bytes = build_exheader("citrus", false, 1);
-        for (at, value) in [
-            (0x10, 0x100000u32),
-            (0x14, 2),
-            (0x18, 0x1800),
-            (0x20, 0x102000),
-            (0x24, 1),
-            (0x28, 0x800),
-            (0x30, 0x103000),
-            (0x34, 1),
-            (0x38, 0x10),
-            (0x3C, 0x20),
-        ] {
-            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-        }
-        let code: Vec<u8> = (0..0x4000u32).map(|i| (i % 251) as u8).collect();
-        build_arm_elf(&code, &ExHeader::parse(&bytes).unwrap()).unwrap()
-    }
+    use crate::front::testing::{full_code_cia, sample_elf};
 
     #[test]
     fn new_project_writes_a_project() {
@@ -647,24 +625,10 @@ mod tests {
         assert!(decompress(&input, &out, false).is_err());
     }
 
-    /// A CIA whose code fills its ExHeader code set (0x10 text, 2 rodata and 1 data pages), so
-    /// its code exports.
-    fn full_code_cia(dir: &Path) -> std::path::PathBuf {
-        use citrus_core::test_support::ncch::{NcchSpec, build_ncch_spec};
-        let keys = dummy_keys();
-        let mut cxi = NcchSpec::sample_cxi_with_romfs(false);
-        cxi.exefs_files[0].1 = (0..0x13000u32).map(|i| (i * 7) as u8).collect();
-        let mut spec = CiaSpec::sample_with_romfs(&keys, false);
-        spec.contents[0].data = build_ncch_spec(&cxi, &keys);
-        let cia = dir.join("full.cia");
-        std::fs::write(&cia, build_cia(&spec, &keys)).unwrap();
-        cia
-    }
-
     #[test]
     fn export_elf_takes_a_cia() {
         let f = fixture();
-        let cia = full_code_cia(f.dir.path());
+        let cia = full_code_cia(f.dir.path(), "full.cia");
         let out = f.dir.path().join("sample.elf");
         let outcome = export_elf(&cia, &out, Some(&f.keys), false, &Cancel::default()).unwrap();
         assert!(
@@ -680,7 +644,7 @@ mod tests {
         let f = fixture();
         let empty = f.dir.path().join("empty-keys.txt");
         std::fs::write(&empty, "").unwrap();
-        let cia = full_code_cia(f.dir.path());
+        let cia = full_code_cia(f.dir.path(), "full.cia");
         let out = f.dir.path().join("sample.elf");
         let err = export_elf(&cia, &out, Some(&empty), false, &Cancel::default()).unwrap_err();
         assert!(format!("{err:#}").contains("key"), "{err:#}");

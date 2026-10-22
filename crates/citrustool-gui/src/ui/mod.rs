@@ -1504,29 +1504,7 @@ pub(crate) mod tests {
         assert_eq!(saved.console.as_deref(), Some("192.168.1.30"));
     }
 
-    /// The ELF the `new` CLI tests use: text 0x100000, rodata 0x102000, data 0x103000.
-    fn sample_elf() -> Vec<u8> {
-        use citrus_core::formats::elf::build_arm_elf;
-        use citrus_core::formats::exheader::ExHeader;
-        use citrus_core::test_support::ncch::build_exheader;
-        let mut bytes = build_exheader("citrus", false, 1);
-        for (at, value) in [
-            (0x10, 0x100000u32),
-            (0x14, 2),
-            (0x18, 0x1800),
-            (0x20, 0x102000),
-            (0x24, 1),
-            (0x28, 0x800),
-            (0x30, 0x103000),
-            (0x34, 1),
-            (0x38, 0x10),
-            (0x3C, 0x20),
-        ] {
-            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-        }
-        let code: Vec<u8> = (0..0x4000u32).map(|i| (i % 251) as u8).collect();
-        build_arm_elf(&code, &ExHeader::parse(&bytes).unwrap()).unwrap()
-    }
+    use citrustool::front::testing::{full_code_cia, sample_elf};
 
     #[test]
     fn elf_shows_the_new_project_card() {
@@ -1602,15 +1580,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_cia_exports_code_for_ghidra() {
-        use citrus_core::test_support::cia::{CiaSpec, build_cia};
-        use citrus_core::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
         let f = fixture();
-        let keys = dummy_keys();
-        let mut cxi = NcchSpec::sample_cxi_with_romfs(false);
-        cxi.exefs_files[0].1 = (0..0x13000u32).map(|i| (i * 7) as u8).collect();
-        let mut spec = CiaSpec::sample_with_romfs(&keys, false);
-        spec.contents[0].data = build_ncch_spec(&cxi, &keys);
-        std::fs::write(f.dir.path().join("full.cia"), build_cia(&spec, &keys)).unwrap();
+        full_code_cia(f.dir.path(), "full.cia");
         let mut harness = harness(state_at(&f, "full.cia"));
         harness.get_by_label("Advanced").click();
         harness.run();

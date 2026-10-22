@@ -82,7 +82,8 @@ impl TextField {
 use citrustool::front::guide::{self, Target};
 use citrustool::front::requests::field;
 pub use citrustool::front::requests::{
-    Action, BUILD_MODES, BuildKind, BuildMode, BuildRequest, ExtractRequest,
+    Action, BUILD_MODES, BuildKind, BuildMode, BuildRequest, DecompressRequest, ExtractRequest,
+    LOGO_CHOICES, LogoChoice, NewRequest,
 };
 use citrustool::front::settings::{MOD_DESTINATIONS, ModDestination};
 
@@ -103,7 +104,34 @@ pub enum Dialog {
         /// The mounted SD cards, for the mod target's "SD card".
         sd_cards: Vec<PathBuf>,
     },
+    /// A project from a homebrew ELF: the text rows (see [`NEW_ROWS`]) and the logo choice.
+    New {
+        request: NewRequest,
+        fields: Vec<TextField>,
+        focus: usize,
+    },
+    Decompress {
+        request: DecompressRequest,
+        output: TextField,
+        focus: usize,
+    },
 }
+
+/// The New dialog's rows: its text fields in order, then Logo and Replace.
+const NEW_ROWS: [&str; 10] = [
+    "Output",
+    "Name",
+    "Icon",
+    "Banner",
+    "RomFS",
+    "Title ID",
+    "Product code",
+    "Stack",
+    "Logo",
+    "Replace",
+];
+/// The New dialog's row of the logo (its text field holds the logo file).
+const LOGO_ROW: usize = 8;
 
 impl Dialog {
     /// Extracting `source` into `<stem>` beside it.
@@ -115,6 +143,41 @@ impl Dialog {
             output,
             focus: 0,
             keys_missing: false,
+        }
+    }
+
+    /// Making a project from the homebrew ELF `elf`, every field at the CLI's default.
+    pub fn new_project(elf: &Path) -> Dialog {
+        let request = NewRequest::new(elf);
+        let fields = [
+            &request.output,
+            &request.name,
+            &request.icon,
+            &request.banner,
+            &request.romfs,
+            &request.title_id,
+            &request.product_code,
+            &request.stack_size,
+            &request.logo_file,
+        ]
+        .iter()
+        .map(|text| TextField::new(text))
+        .collect();
+        Dialog::New {
+            request,
+            fields,
+            focus: 0,
+        }
+    }
+
+    /// Decompressing the code `input` into `<stem>-decompressed.bin` beside it.
+    pub fn decompress(input: &Path) -> Dialog {
+        let request = DecompressRequest::new(input);
+        let output = TextField::new(&request.output);
+        Dialog::Decompress {
+            request,
+            output,
+            focus: 0,
         }
     }
 
@@ -168,28 +231,32 @@ impl Dialog {
     /// What a build dialog builds for, if its settings match a target.
     pub fn target(&self) -> Option<Target> {
         match self {
-            Dialog::Extract { .. } => None,
             Dialog::Build { request, .. } => guide::target_of(request),
+            _ => None,
         }
     }
 
     /// The build kinds the project allows, as the CLI's `--as` rules.
     pub fn kinds(&self) -> Vec<BuildKind> {
         match self {
-            Dialog::Extract { .. } => Vec::new(),
             Dialog::Build { request, .. } => request.kinds(),
+            _ => Vec::new(),
         }
     }
 
     pub fn output(&self) -> String {
         match self {
-            Dialog::Extract { output, .. } | Dialog::Build { output, .. } => output.value(),
+            Dialog::Extract { output, .. }
+            | Dialog::Build { output, .. }
+            | Dialog::Decompress { output, .. } => output.value(),
+            Dialog::New { fields, .. } => fields[0].value(),
         }
     }
 
     fn field_count(&self) -> usize {
         match self {
-            Dialog::Extract { .. } => 2,
+            Dialog::Extract { .. } | Dialog::Decompress { .. } => 2,
+            Dialog::New { .. } => NEW_ROWS.len(),
             Dialog::Build { request, .. } if request.target == Target::Mod => 4,
             Dialog::Build { .. } => 6,
         }
@@ -197,7 +264,10 @@ impl Dialog {
 
     fn focus_mut(&mut self) -> &mut usize {
         match self {
-            Dialog::Extract { focus, .. } | Dialog::Build { focus, .. } => focus,
+            Dialog::Extract { focus, .. }
+            | Dialog::Build { focus, .. }
+            | Dialog::New { focus, .. }
+            | Dialog::Decompress { focus, .. } => focus,
         }
     }
 
@@ -225,6 +295,31 @@ impl Dialog {
                 ..
             } => match focus {
                 0 => edit(output, key, &mut false),
+                _ => toggle(&mut request.replace, key),
+            },
+            Dialog::Decompress {
+                request,
+                output,
+                focus,
+            } => match focus {
+                0 => edit(output, key, &mut request.edited),
+                _ => toggle(&mut request.replace, key),
+            },
+            Dialog::New {
+                request,
+                fields,
+                focus,
+            } => match *focus {
+                LOGO_ROW => match key.code {
+                    KeyCode::Left | KeyCode::Right => {
+                        request.logo = cycle(&LOGO_CHOICES, request.logo, key);
+                    }
+                    _ if request.logo == LogoChoice::File => {
+                        edit(&mut fields[LOGO_ROW], key, &mut false);
+                    }
+                    _ => {}
+                },
+                row if row < LOGO_ROW => edit(&mut fields[row], key, &mut request.edited),
                 _ => toggle(&mut request.replace, key),
             },
             Dialog::Build {
@@ -289,6 +384,12 @@ impl Dialog {
             Dialog::Extract {
                 output, focus: 0, ..
             } => (output, None),
+            Dialog::Decompress {
+                request,
+                output,
+                focus: 0,
+            } => (output, Some(&mut request.edited)),
+            Dialog::New { fields, focus, .. } if *focus <= LOGO_ROW => (&mut fields[*focus], None),
             Dialog::Build {
                 request,
                 output,
@@ -329,6 +430,35 @@ impl Dialog {
                 request.output = output.value();
                 request.action(keys, base)
             }
+            Dialog::Decompress {
+                request, output, ..
+            } => {
+                let mut request = request.clone();
+                request.output = output.value();
+                request.action(base)
+            }
+            Dialog::New {
+                request, fields, ..
+            } => {
+                let mut request = request.clone();
+                for (text, field) in [
+                    &mut request.output,
+                    &mut request.name,
+                    &mut request.icon,
+                    &mut request.banner,
+                    &mut request.romfs,
+                    &mut request.title_id,
+                    &mut request.product_code,
+                    &mut request.stack_size,
+                    &mut request.logo_file,
+                ]
+                .into_iter()
+                .zip(fields)
+                {
+                    *text = field.value();
+                }
+                request.action(base)
+            }
         }
     }
 
@@ -347,6 +477,35 @@ impl Dialog {
                 rows.push((field::OUTPUT.into(), output.shown(field_width)));
                 rows.push((field::REPLACE.into(), check(request.replace)));
                 (format!(" unpack {} ", request.source.display()), *focus)
+            }
+            Dialog::Decompress {
+                request,
+                output,
+                focus,
+            } => {
+                rows.push((field::OUTPUT.into(), output.shown(field_width)));
+                rows.push((field::REPLACE.into(), check(request.replace)));
+                (format!(" decompress {} ", request.input.display()), *focus)
+            }
+            Dialog::New {
+                request,
+                fields,
+                focus,
+            } => {
+                let width = field_width.saturating_sub(4);
+                for (label, field) in NEW_ROWS.iter().zip(&fields[..LOGO_ROW]) {
+                    rows.push(((*label).into(), field.shown(width)));
+                }
+                let logo = match request.logo {
+                    LogoChoice::File => format!("File: {}", fields[LOGO_ROW].shown(width)),
+                    choice => choice.label().into(),
+                };
+                rows.push(("Logo".into(), logo));
+                rows.push((field::REPLACE.into(), check(request.replace)));
+                (
+                    format!(" new project from {} ", request.elf.display()),
+                    *focus,
+                )
             }
             Dialog::Build {
                 request,
@@ -391,12 +550,18 @@ impl Dialog {
                 (format!(" build {} ", request.project.display()), *focus)
             }
         };
+        let label_width = rows
+            .iter()
+            .map(|(label, _)| label.len())
+            .max()
+            .unwrap_or(0)
+            .max(8);
         let mut lines: Vec<Line> = rows
             .into_iter()
             .enumerate()
             .map(|(i, (label, value))| {
                 let line = Line::from(format!(
-                    "{} {label:<8} {value}",
+                    "{} {label:<label_width$} {value}",
                     if i == focus { '>' } else { ' ' }
                 ));
                 if i == focus {
@@ -922,5 +1087,126 @@ mod tests {
         let saved = citrustool::front::settings::Settings::load(&file);
         assert_eq!(saved.console.as_deref(), Some("192.168.1.30"));
         assert!(screen(&app, 160, 60).contains("Set: 192.168.1.30"));
+    }
+
+    #[test]
+    fn n_makes_a_project_from_an_elf() {
+        let f = fixture();
+        std::fs::write(
+            f.dir.path().join("hello.elf"),
+            citrustool::front::testing::sample_elf(),
+        )
+        .unwrap();
+        let mut app = app_at(f.dir.path(), &f.keys, "hello.elf");
+        assert!(screen(&app, 160, 40).contains("n new project"));
+        app.handle(key(KeyCode::Char('n')));
+        let text = screen(&app, 160, 40);
+        for label in [
+            "Output", "Name", "Icon", "Banner", "RomFS", "Title ID", "Logo", "Replace",
+        ] {
+            assert!(text.contains(label), "{label}\n{text}");
+        }
+        assert!(text.contains("000400000FF3FF00"), "{text}");
+        app.handle(key(KeyCode::Enter));
+        assert!(f.dir.path().join("hello/citrus.toml").is_file());
+        assert!(screen(&app, 160, 40).contains("Created"));
+    }
+
+    #[test]
+    fn x_decompresses_code() {
+        let f = fixture();
+        std::fs::write(
+            f.dir.path().join("code.lz"),
+            citrus_core::test_support::BLZ_VECTOR,
+        )
+        .unwrap();
+        let mut app = app_at(f.dir.path(), &f.keys, "code.lz");
+        assert!(screen(&app, 160, 40).contains("x decompress"));
+        app.handle(key(KeyCode::Char('x')));
+        app.handle(key(KeyCode::Enter));
+        assert!(f.dir.path().join("code-decompressed.bin").is_file());
+        assert!(screen(&app, 160, 40).contains("decompressed"));
+    }
+
+    #[test]
+    fn x_does_nothing_on_a_ticket() {
+        use citrus_core::test_support::cia::{TicketSpec, build_ticket};
+        let f = fixture();
+        let ticket = build_ticket(&TicketSpec {
+            title_id: 0x0004_0000_0005_5E00,
+            ticket_version: 0x10,
+            common_key_index: 0,
+            encrypted_title_key: [0x5A; 16],
+            ticket_id: 0,
+            device_id: 0,
+            account_id: 0,
+        });
+        std::fs::write(f.dir.path().join("t.tik"), ticket).unwrap();
+        let mut app = app_at(f.dir.path(), &f.keys, "t.tik");
+        assert!(!screen(&app, 160, 40).contains("x unpack"));
+        app.handle(key(KeyCode::Char('x')));
+        assert!(matches!(app.screen, Screen::Browser));
+    }
+
+    #[test]
+    fn e_exports_a_cia() {
+        let f = fixture();
+        citrustool::front::testing::full_code_cia(f.dir.path(), "full.cia");
+        let mut app = app_at(f.dir.path(), &f.keys, "full.cia");
+        app.handle(key(KeyCode::Char('e')));
+        assert!(f.dir.path().join("full.elf").is_file());
+        assert!(screen(&app, 160, 40).contains("Import it in Ghidra"));
+    }
+
+    /// Types `text` into the open field after clearing `clear` characters.
+    fn retype(app: &mut App, clear: usize, text: &str) {
+        for _ in 0..clear {
+            app.handle(key(KeyCode::Backspace));
+        }
+        for c in text.chars() {
+            app.handle(key(KeyCode::Char(c)));
+        }
+        app.handle(key(KeyCode::Enter));
+    }
+
+    #[test]
+    fn setup_sets_folder_and_port() {
+        let f = fixture();
+        let settings = tempfile::tempdir().unwrap();
+        let file = settings.path().join("settings.toml");
+        let mut app = app_at(f.dir.path(), &f.keys, "game.cia");
+        app.settings_file = Some(file.clone());
+        app.handle(key(KeyCode::Char('s')));
+        app.handle(key(KeyCode::Char('f')));
+        retype(&mut app, 10, "/games");
+        app.handle(key(KeyCode::Char('p')));
+        retype(&mut app, 10, "5001");
+        let saved = citrustool::front::settings::Settings::load(&file);
+        assert_eq!(saved.cia_folder, "/games");
+        assert_eq!(saved.ftp_port, 5001);
+        app.handle(key(KeyCode::Char('p')));
+        retype(&mut app, 10, "port");
+        assert!(matches!(app.status, Some(crate::app::Status::Error(_))));
+        assert_eq!(app.settings.ftp_port, 5001);
+    }
+
+    #[test]
+    fn setup_exports_keys() {
+        let f = fixture();
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("aes_keys.txt");
+        let mut app = app_at(f.dir.path(), &f.keys, "game.cia");
+        app.handle(key(KeyCode::Char('s')));
+        app.handle(key(KeyCode::Char('e')));
+        app.handle(key(KeyCode::Tab));
+        assert!(screen(&app, 160, 60).contains("Citra"));
+        retype(&mut app, 0, &file.display().to_string());
+        assert!(file.is_file());
+        let text = screen(&app, 160, 60);
+        assert!(text.contains("Wrote"), "{text}");
+        let hex_run = text
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|run| run.len() >= 32);
+        assert!(!hex_run, "a key value reached the screen");
     }
 }
