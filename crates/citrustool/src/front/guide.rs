@@ -8,7 +8,10 @@ use citrus_core::project::Container;
 
 use crate::front::listing::project_title;
 use crate::front::requests::{BuildKind, BuildMode, BuildRequest};
+pub use crate::front::requests::{ExportElfRequest, SendChoice, SendRequest};
+pub use crate::front::settings::{MOD_DESTINATIONS, ModDestination, Settings};
 use crate::front::title::TitleKind;
+use crate::ops::ModTarget;
 
 /// Where a build should run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +19,8 @@ pub enum Target {
     Emulator,
     Console,
     GameCard,
+    /// Only the changes, as a LayeredFS mod (to AzaharPlus, an SD card or a 3DS).
+    Mod,
 }
 
 impl Target {
@@ -24,6 +29,7 @@ impl Target {
             Target::Emulator => "For the emulator",
             Target::Console => "For the console",
             Target::GameCard => "Game card image",
+            Target::Mod => "As a mod (LayeredFS)",
         }
     }
 
@@ -35,6 +41,9 @@ impl Target {
                 "CIA as installable as the original: unchanged parts keep their encryption."
             }
             Target::GameCard => "CCI (.3ds), for flashcarts and emulators that load card images.",
+            Target::Mod => {
+                "Only the changed files go to the device; the installed game stays as it is."
+            }
         }
     }
 
@@ -49,11 +58,26 @@ impl Target {
                  patches (Luma3DS)."
             }
             Target::GameCard => "Load the .3ds in your emulator or copy it to your flashcart.",
+            Target::Mod => destination_next_step(ModDestination::Folder),
+        }
+    }
+
+    /// What to do with the result; a mod's next step depends on where it went.
+    pub fn next_step_for(self, destination: Option<ModDestination>) -> &'static str {
+        match (self, destination) {
+            (Target::Mod, Some(destination)) => destination_next_step(destination),
+            _ => self.next_step(),
         }
     }
 
     /// Sets `request`'s crypto mode and kind for this target.
     pub fn apply(self, request: &mut BuildRequest) {
+        request.target = self;
+        if self == Target::Mod {
+            let destination = request.destination;
+            request.set_destination(destination, &[]);
+            return;
+        }
         let (mode, kind) = match self {
             Target::Emulator => (BuildMode::NoCrypto, cia_kind(request)),
             Target::Console => (BuildMode::Auto, cia_kind(request)),
@@ -61,6 +85,7 @@ impl Target {
                 BuildMode::Auto,
                 cci_kind(request).unwrap_or(BuildKind::Same),
             ),
+            Target::Mod => unreachable!("handled above"),
         };
         request.mode = mode;
         request.set_kind(kind);
@@ -97,19 +122,115 @@ pub fn card_allowed(kind: Option<TitleKind>) -> bool {
 /// The targets `request`'s project can be built for.
 pub fn targets(request: &BuildRequest) -> Vec<Target> {
     let mut targets = vec![Target::Emulator, Target::Console];
-    if cci_kind(request).is_some() && card_allowed(project_title(&request.project).kind) {
+    let kind = project_title(&request.project).kind;
+    if cci_kind(request).is_some() && card_allowed(kind) {
         targets.push(Target::GameCard);
+    }
+    if matches!(kind, None | Some(TitleKind::Game) | Some(TitleKind::Update))
+        && elf_allowed(&request.project)
+    {
+        targets.push(Target::Mod);
     }
     targets
 }
 
+/// Whether `project` holds game code: a content whose ExeFS has `.code` and whose ExHeader is
+/// there. Such projects can become mods and can export their code as an ELF.
+pub fn elf_allowed(project: &Path) -> bool {
+    let Ok(text) = citrus_core::project::read_manifest_text(project) else {
+        return false;
+    };
+    let Ok(manifest) = citrus_core::project::Manifest::from_toml(&text) else {
+        return false;
+    };
+    manifest.content.iter().any(|content| {
+        let has_code = content
+            .ncch
+            .exefs
+            .iter()
+            .flat_map(|exefs| &exefs.files)
+            .any(|file| file.name == ".code");
+        has_code && project.join(&content.folder).join("exheader.bin").is_file()
+    })
+}
+
+/// What a mod export of a project would hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModPreview {
+    /// RomFS files plus code and ExHeader, if changed.
+    pub files: usize,
+    /// Changes LayeredFS cannot carry, each "path (reason)".
+    pub not_exported: Vec<String>,
+}
+
+/// What exporting `project` as a mod would send, or why it cannot be exported. Loads the
+/// project, so front ends call it once per selection, never per frame.
+pub fn mod_preview(project: &Path) -> Result<ModPreview, String> {
+    let cancel = citrus_core::output::Cancel::default();
+    let loaded = citrus_core::project::LoadedProject::load(project, &cancel)
+        .map_err(|err| err.to_string())?;
+    let plan = citrus_core::layeredfs::plan_layeredfs(&loaded).map_err(|err| err.to_string())?;
+    Ok(ModPreview {
+        files: plan.romfs.len() + usize::from(plan.code.is_some()) + usize::from(plan.exheader),
+        not_exported: plan.not_exported,
+    })
+}
+
+/// What to do after a mod went to `destination`.
+pub fn destination_next_step(destination: ModDestination) -> &'static str {
+    match destination {
+        ModDestination::Azahar => "Start the game in AzaharPlus; the mod is loaded automatically.",
+        ModDestination::Folder => {
+            "Copy the luma folder to the root of the SD card and enable \"Enable game patching\" in the Luma3DS configuration (hold SELECT while powering on)."
+        }
+        ModDestination::SdCard | ModDestination::Ftp => {
+            "Restart the game on the 3DS. If game patching is off, enable it in the Luma3DS configuration (hold SELECT while powering on)."
+        }
+    }
+}
+
+/// Where `request`'s mod goes, or why it cannot go there yet. `azahar` is AzaharPlus's user
+/// folder if found; Folder and SD card take their path from the output field.
+pub fn destination_target(
+    request: &BuildRequest,
+    settings: &Settings,
+    azahar: Option<std::path::PathBuf>,
+    base: &Path,
+) -> Result<ModTarget, &'static str> {
+    match request.destination {
+        ModDestination::Azahar => azahar
+            .map(ModTarget::Azahar)
+            .ok_or("AzaharPlus data folder not found - set it in Setup"),
+        ModDestination::Folder => Ok(ModTarget::Folder(request.output_in(base))),
+        ModDestination::SdCard => {
+            let card = request.output_in(base);
+            if request.output.is_empty() || !card.is_dir() {
+                Err("No SD card found - insert one or choose Folder")
+            } else {
+                Ok(ModTarget::SdCard(card))
+            }
+        }
+        ModDestination::Ftp => settings
+            .console
+            .as_ref()
+            .map(|console| ModTarget::Ftp(format!("{console}:{}", settings.ftp_port)))
+            .ok_or("Set the console address in Setup"),
+    }
+}
+
 /// The target `request` currently builds for, if its mode and kind match one.
 pub fn target_of(request: &BuildRequest) -> Option<Target> {
-    targets(request).into_iter().find(|target| {
-        let mut probe = request.clone();
-        target.apply(&mut probe);
-        probe.mode == request.mode && probe.kind == request.kind
-    })
+    if request.target == Target::Mod {
+        return Some(Target::Mod);
+    }
+    targets(request)
+        .into_iter()
+        .filter(|t| *t != Target::Mod)
+        .find(|target| {
+            let mut probe = request.clone();
+            target.apply(&mut probe);
+            probe.mode == request.mode && probe.kind == request.kind
+        })
 }
 
 /// One step of the start card.
@@ -178,6 +299,8 @@ pub fn setup_sections(
     keys: Option<usize>,
     seeddb: bool,
     actions: &SetupActions,
+    console: Option<&str>,
+    azahar: Option<&Path>,
 ) -> Vec<Section> {
     let file = key_file.display();
     vec![
@@ -217,6 +340,26 @@ pub fn setup_sections(
             ],
         },
         Section {
+            title: "Console",
+            status: Some(match console {
+                Some(console) => format!("Set: {console}"),
+                None => "Not set".into(),
+            }),
+            lines: vec![
+                "For sending to the 3DS over FTP (ftpd) and installing with FBI.".into(),
+                "ftpd shows the address on the 3DS's top screen, for example 192.168.1.20:5000."
+                    .into(),
+            ],
+        },
+        Section {
+            title: "Emulator",
+            status: Some(match azahar {
+                Some(dir) => format!("Found: {}", dir.display()),
+                None => "Not found".into(),
+            }),
+            lines: vec!["Where AzaharPlus keeps its data; mods go to load/mods/ inside it.".into()],
+        },
+        Section {
             title: "Playing",
             status: None,
             lines: [Target::Emulator, Target::Console]
@@ -246,7 +389,12 @@ mod tests {
         let mut r = request(&f);
         assert_eq!(
             targets(&r),
-            [Target::Emulator, Target::Console, Target::GameCard]
+            [
+                Target::Emulator,
+                Target::Console,
+                Target::GameCard,
+                Target::Mod
+            ]
         );
         Target::Emulator.apply(&mut r);
         assert_eq!((r.mode, r.kind), (BuildMode::NoCrypto, BuildKind::Same));
@@ -290,10 +438,17 @@ mod tests {
             steps.map(|s| s.title),
             ["Unpack a game or app", "Build it again", "What you need"]
         );
-        let sections = setup_sections(Path::new("/k/keys.txt"), Some(12), false, &GUI_ACTIONS);
+        let sections = setup_sections(
+            Path::new("/k/keys.txt"),
+            Some(12),
+            false,
+            &GUI_ACTIONS,
+            Some("192.168.1.20:5000"),
+            None,
+        );
         assert_eq!(
             sections.iter().map(|s| s.title).collect::<Vec<_>>(),
-            ["Keys", "Seeds", "Playing"]
+            ["Keys", "Seeds", "Console", "Emulator", "Playing"]
         );
         assert_eq!(
             sections[0].status.as_deref(),
@@ -307,14 +462,169 @@ mod tests {
             sections[0].lines[2],
             "Then choose \"Use console dump…\" here. CitrusTool writes the keys to /k/keys.txt."
         );
-        let missing = setup_sections(Path::new("/k/keys.txt"), None, true, &TUI_ACTIONS);
+        assert_eq!(
+            sections[2].status.as_deref(),
+            Some("Set: 192.168.1.20:5000")
+        );
+        assert_eq!(
+            sections[2].lines,
+            [
+                "For sending to the 3DS over FTP (ftpd) and installing with FBI.",
+                "ftpd shows the address on the 3DS's top screen, for example 192.168.1.20:5000.",
+            ]
+        );
+        assert_eq!(sections[3].status.as_deref(), Some("Not found"));
+        assert_eq!(
+            sections[3].lines,
+            ["Where AzaharPlus keeps its data; mods go to load/mods/ inside it."]
+        );
+        let missing = setup_sections(
+            Path::new("/k/keys.txt"),
+            None,
+            true,
+            &TUI_ACTIONS,
+            None,
+            Some(Path::new("/az")),
+        );
         assert_eq!(
             missing[0].status.as_deref(),
             Some("Missing: no key file at /k/keys.txt")
         );
+        assert_eq!(missing[2].status.as_deref(), Some("Not set"));
+        assert_eq!(missing[3].status.as_deref(), Some("Found: /az"));
         assert_eq!(
-            missing[2].lines[0],
+            missing[4].lines[0],
             "For the emulator: Unencrypted CIA: AzaharPlus loads only unencrypted titles."
         );
+    }
+
+    #[test]
+    fn mod_target_is_offered_for_games() {
+        let f = crate::front::testing::fixture();
+        let r = request(&f);
+        assert!(targets(&r).contains(&Target::Mod));
+        assert!(elf_allowed(&r.project));
+        assert!(!elf_allowed(f.dir.path()));
+    }
+
+    #[test]
+    fn mod_target_keeps_mode_and_kind() {
+        let f = crate::front::testing::fixture();
+        let mut r = request(&f);
+        Target::Console.apply(&mut r);
+        let (mode, kind) = (r.mode, r.kind);
+        Target::Mod.apply(&mut r);
+        assert_eq!((r.mode, r.kind), (mode, kind));
+        assert_eq!(target_of(&r), Some(Target::Mod));
+        Target::Emulator.apply(&mut r);
+        assert_eq!(target_of(&r), Some(Target::Emulator));
+    }
+
+    #[test]
+    fn mod_copy_and_next_step_per_destination() {
+        assert_eq!(Target::Mod.label(), "As a mod (LayeredFS)");
+        assert_eq!(
+            Target::Mod.explain(),
+            "Only the changed files go to the device; the installed game stays as it is."
+        );
+        assert_eq!(
+            Target::Mod.next_step_for(Some(ModDestination::Azahar)),
+            "Start the game in AzaharPlus; the mod is loaded automatically."
+        );
+        assert_eq!(
+            Target::Mod.next_step_for(Some(ModDestination::Folder)),
+            "Copy the luma folder to the root of the SD card and enable \"Enable game patching\" in the Luma3DS configuration (hold SELECT while powering on)."
+        );
+        let device = "Restart the game on the 3DS. If game patching is off, enable it in the Luma3DS configuration (hold SELECT while powering on).";
+        assert_eq!(
+            Target::Mod.next_step_for(Some(ModDestination::SdCard)),
+            device
+        );
+        assert_eq!(Target::Mod.next_step_for(Some(ModDestination::Ftp)), device);
+        assert_eq!(
+            Target::Console.next_step_for(None),
+            Target::Console.next_step()
+        );
+        assert_eq!(
+            MOD_DESTINATIONS.map(ModDestination::label),
+            ["AzaharPlus", "Folder", "SD card", "3DS (FTP)"]
+        );
+    }
+
+    #[test]
+    fn destination_reasons() {
+        let f = crate::front::testing::fixture();
+        let base = f.dir.path();
+        let mut r = request(&f);
+        Target::Mod.apply(&mut r);
+        let settings = Settings::default();
+        r.set_destination(ModDestination::Azahar, &[]);
+        assert_eq!(
+            destination_target(&r, &settings, None, base).unwrap_err(),
+            "AzaharPlus data folder not found - set it in Setup"
+        );
+        assert_eq!(
+            destination_target(&r, &settings, Some(base.join("az")), base).unwrap(),
+            ModTarget::Azahar(base.join("az"))
+        );
+        r.set_destination(ModDestination::SdCard, &[]);
+        assert_eq!(
+            destination_target(&r, &settings, None, base).unwrap_err(),
+            "No SD card found - insert one or choose Folder"
+        );
+        r.set_destination(ModDestination::SdCard, &[base.join("sub")]);
+        assert_eq!(
+            destination_target(&r, &settings, None, base).unwrap(),
+            ModTarget::SdCard(base.join("sub"))
+        );
+        r.set_destination(ModDestination::Ftp, &[]);
+        assert_eq!(
+            destination_target(&r, &settings, None, base).unwrap_err(),
+            "Set the console address in Setup"
+        );
+        let console = Settings {
+            console: Some("192.168.1.20".into()),
+            ..Settings::default()
+        };
+        assert_eq!(
+            destination_target(&r, &console, None, base).unwrap(),
+            ModTarget::Ftp("192.168.1.20:5000".into())
+        );
+        r.set_destination(ModDestination::Folder, &[]);
+        assert!(r.output.ends_with("project-luma"), "{}", r.output);
+        assert_eq!(
+            destination_target(&r, &settings, None, base).unwrap(),
+            ModTarget::Folder(base.join(&r.output))
+        );
+    }
+
+    #[test]
+    fn mod_preview_counts_and_lists() {
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        assert!(
+            mod_preview(&project)
+                .unwrap_err()
+                .contains("nothing in the project")
+        );
+        std::fs::write(project.join("0000/romfs/a.txt"), b"edited").unwrap();
+        std::fs::remove_file(project.join("0000/romfs/Z.bin")).unwrap();
+        let preview = mod_preview(&project).unwrap();
+        assert_eq!(preview.files, 1);
+        assert_eq!(preview.not_exported, ["0000/romfs/Z.bin (removed)"]);
+    }
+
+    #[test]
+    fn send_and_elf_requests() {
+        let f = crate::front::testing::fixture();
+        let send = SendRequest::new(&f.dir.path().join("game.cia"), SendChoice::Fbi);
+        assert_eq!(
+            send.action(&Settings::default()).err(),
+            Some("Set the console address in Setup")
+        );
+        assert_eq!(SendChoice::FtpToSd.label(), "Copy to SD card (FTP)");
+        assert_eq!(SendChoice::Fbi.label(), "Install with FBI");
+        let elf = ExportElfRequest::new(&f.dir.path().join("project"));
+        assert_eq!(elf.output, f.dir.path().join("project.elf"));
     }
 }

@@ -153,15 +153,13 @@ pub const FBI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What to do after a mod went to `target`.
 pub fn mod_next_step(target: &ModTarget) -> &'static str {
-    match target {
-        ModTarget::Azahar(_) => "Start the game in AzaharPlus; the mod is loaded automatically.",
-        ModTarget::Folder(_) => {
-            "Copy the luma folder to the root of the SD card and enable \"Enable game patching\" in the Luma3DS configuration (hold SELECT while powering on)."
-        }
-        ModTarget::SdCard(_) | ModTarget::Ftp(_) => {
-            "Restart the game on the 3DS. If game patching is off, enable it in the Luma3DS configuration (hold SELECT while powering on)."
-        }
-    }
+    use crate::front::settings::ModDestination;
+    crate::front::guide::destination_next_step(match target {
+        ModTarget::Azahar(_) => ModDestination::Azahar,
+        ModTarget::Folder(_) => ModDestination::Folder,
+        ModTarget::SdCard(_) => ModDestination::SdCard,
+        ModTarget::Ftp(_) => ModDestination::Ftp,
+    })
 }
 
 /// `citrustool layeredfs`: puts the changes of `project` where `target` says. A destination that

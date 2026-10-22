@@ -36,6 +36,7 @@ pub struct Job {
     pub what: String,
     cancel: Cancel,
     rx: Receiver<(Result<Outcome>, Vec<String>)>,
+    progress: Option<crate::deliver::Progress>,
 }
 
 impl Job {
@@ -59,7 +60,28 @@ impl Job {
             what: what.into(),
             cancel,
             rx,
+            progress: None,
         }
+    }
+
+    /// Starts `f` like [`Job::spawn`]; `progress` is what `f` reports its progress to.
+    pub fn spawn_with_progress(
+        what: impl Into<String>,
+        progress: crate::deliver::Progress,
+        f: impl FnOnce(&Cancel) -> Result<Outcome> + Send + 'static,
+    ) -> Job {
+        Self::spawn(what, f).with_progress(progress)
+    }
+
+    /// The job, showing `progress`.
+    pub fn with_progress(mut self, progress: crate::deliver::Progress) -> Job {
+        self.progress = Some(progress);
+        self
+    }
+
+    /// How far the job has got, if it reports progress and has started reporting.
+    pub fn progress(&self) -> Option<String> {
+        self.progress.as_ref().and_then(|progress| progress.text())
     }
 
     /// Runs `f` on this thread (for tests and headless use), as a finished job.
@@ -71,6 +93,7 @@ impl Job {
             what: what.into(),
             cancel,
             rx,
+            progress: None,
         }
     }
 
@@ -122,6 +145,23 @@ fn panic_text(panic: &Box<dyn std::any::Any + Send>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_progress_is_visible() {
+        let progress = crate::deliver::Progress::default();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let job = Job::spawn_with_progress("send", progress.clone(), move |_: &Cancel| {
+            progress.set(3, 12, 1_200_000);
+            rx.recv().ok();
+            Ok(Outcome::default())
+        });
+        let started = std::time::Instant::now();
+        while job.progress().is_none() && started.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(job.progress().as_deref(), Some("3/12 files, 1.2 MB"));
+        tx.send(()).unwrap();
+    }
     use std::time::Duration;
 
     fn finish(job: &Job) -> (Result<Outcome>, Vec<String>) {

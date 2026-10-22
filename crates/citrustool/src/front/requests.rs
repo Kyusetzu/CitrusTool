@@ -7,7 +7,10 @@ use anyhow::{Result, anyhow};
 use citrus_core::output::Cancel;
 use citrus_core::project::{Container, MANIFEST, Manifest};
 
-use crate::ops::{BuildOptions, Outcome};
+use crate::deliver::Progress;
+use crate::front::guide::Target;
+use crate::front::settings::{ModDestination, Settings};
+use crate::ops::{BuildOptions, ModTarget, Outcome, SendHow};
 
 /// How a build encrypts: as `build` does without a flag, `--no-crypto` or `--keep-crypto`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +185,12 @@ pub struct BuildRequest {
     pub kind: BuildKind,
     pub replace: bool,
     pub verify: bool,
+    /// What the request builds for (set by [`Target::apply`]).
+    pub target: Target,
+    /// Where a mod goes, for [`Target::Mod`].
+    pub destination: ModDestination,
+    /// What a mod transfer reports its progress to.
+    pub progress: Progress,
 }
 
 impl BuildRequest {
@@ -208,6 +217,9 @@ impl BuildRequest {
             kind: BuildKind::Same,
             replace: false,
             verify: true,
+            target: Target::Emulator,
+            destination: ModDestination::Folder,
+            progress: Progress::default(),
         };
         request.default_output();
         Ok(request)
@@ -225,6 +237,50 @@ impl BuildRequest {
     pub fn set_kind(&mut self, kind: BuildKind) {
         self.kind = kind;
         self.default_output();
+    }
+
+    /// Chooses where a mod goes; unless the user edited it, the output becomes a new folder
+    /// `<project>-luma` beside the project (Folder) or the first SD card in `sd_cards`.
+    pub fn set_destination(&mut self, destination: ModDestination, sd_cards: &[PathBuf]) {
+        self.destination = destination;
+        if self.edited {
+            return;
+        }
+        self.output = match destination {
+            ModDestination::Folder => {
+                let name = self
+                    .project
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "project".into());
+                self.project
+                    .with_file_name(format!("{name}-luma"))
+                    .display()
+                    .to_string()
+            }
+            ModDestination::SdCard => sd_cards
+                .first()
+                .map(|card| card.display().to_string())
+                .unwrap_or_default(),
+            ModDestination::Azahar | ModDestination::Ftp => String::new(),
+        };
+    }
+
+    /// The work of a mod export to `target` ([`Target::Mod`]).
+    pub fn mod_action(&self, target: ModTarget) -> Action {
+        let (project, replace, progress) =
+            (self.project.clone(), self.replace, self.progress.clone());
+        let name = project
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        (
+            format!("send {name} as a mod"),
+            Box::new(move |cancel: &Cancel| {
+                crate::ops::layeredfs(&project, &target, replace, &progress, cancel)
+            }),
+        )
     }
 
     fn default_output(&mut self) {
@@ -278,6 +334,104 @@ impl BuildRequest {
             format!("build {name}"),
             Box::new(move |cancel: &Cancel| {
                 crate::ops::build(&project, &output, keys.as_deref(), options, cancel)
+            }),
+        )
+    }
+}
+
+/// How a CIA goes to the 3DS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendChoice {
+    /// Copied over FTP into the CIA folder on the SD card.
+    FtpToSd,
+    /// Installed with FBI's network install.
+    Fbi,
+}
+
+impl SendChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            SendChoice::FtpToSd => "Copy to SD card (FTP)",
+            SendChoice::Fbi => "Install with FBI",
+        }
+    }
+}
+
+/// Sending a CIA to the 3DS.
+#[derive(Debug, Clone)]
+pub struct SendRequest {
+    pub cia: PathBuf,
+    pub choice: SendChoice,
+    pub progress: Progress,
+}
+
+impl SendRequest {
+    pub fn new(cia: &Path, choice: SendChoice) -> SendRequest {
+        SendRequest {
+            cia: cia.to_path_buf(),
+            choice,
+            progress: Progress::default(),
+        }
+    }
+
+    /// The work, with the console from `settings`; an error says what Setup still needs.
+    pub fn action(&self, settings: &Settings) -> Result<Action, &'static str> {
+        let console = settings
+            .console
+            .clone()
+            .ok_or("Set the console address in Setup")?;
+        let how = match self.choice {
+            SendChoice::FtpToSd => SendHow::Ftp {
+                addr: format!("{console}:{}", settings.ftp_port),
+                folder: settings.cia_folder.clone(),
+            },
+            SendChoice::Fbi => SendHow::Fbi { console },
+        };
+        let (cia, progress) = (self.cia.clone(), self.progress.clone());
+        let name = cia
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        Ok((
+            format!("send {name}"),
+            Box::new(move |cancel: &Cancel| crate::ops::send_cia(&cia, &how, &progress, cancel)),
+        ))
+    }
+}
+
+/// Exporting a project's code as an ELF for Ghidra.
+#[derive(Debug, Clone)]
+pub struct ExportElfRequest {
+    pub project: PathBuf,
+    /// `<project folder name>.elf` beside the project.
+    pub output: PathBuf,
+}
+
+impl ExportElfRequest {
+    pub fn new(project: &Path) -> ExportElfRequest {
+        let name = project
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project".into());
+        ExportElfRequest {
+            project: project.to_path_buf(),
+            output: project.with_file_name(format!("{name}.elf")),
+        }
+    }
+
+    /// The work; `replace` allows overwriting an existing ELF.
+    pub fn action(&self, replace: bool) -> Action {
+        let (project, output) = (self.project.clone(), self.output.clone());
+        let name = output
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        (
+            format!("export {name}"),
+            Box::new(move |cancel: &Cancel| {
+                crate::ops::export_elf(&project, &output, replace, cancel)
             }),
         )
     }

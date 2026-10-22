@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use citrustool_gui::GuiApp;
-use eframe::egui::{Theme, ThemePreference};
 use citrustool_gui::state::GuiState;
 use clap::Parser;
+use eframe::egui::{Theme, ThemePreference};
 
 #[derive(Parser)]
 #[command(

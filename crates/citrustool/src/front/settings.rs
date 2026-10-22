@@ -23,6 +23,25 @@ pub enum ModDestination {
     Ftp,
 }
 
+/// Every destination, in the order the front ends show them.
+pub const MOD_DESTINATIONS: [ModDestination; 4] = [
+    ModDestination::Azahar,
+    ModDestination::Folder,
+    ModDestination::SdCard,
+    ModDestination::Ftp,
+];
+
+impl ModDestination {
+    pub fn label(self) -> &'static str {
+        match self {
+            ModDestination::Azahar => "AzaharPlus",
+            ModDestination::Folder => "Folder",
+            ModDestination::SdCard => "SD card",
+            ModDestination::Ftp => "3DS (FTP)",
+        }
+    }
+}
+
 /// What the front ends remember. FTP credentials are deliberately not part of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

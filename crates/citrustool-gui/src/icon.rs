@@ -31,10 +31,8 @@ pub fn logo_texture(ctx: &Context, theme: Theme) -> TextureHandle {
         return texture;
     }
     let icon = window_icon(theme);
-    let image = ColorImage::from_rgba_unmultiplied(
-        [icon.width as usize, icon.height as usize],
-        &icon.rgba,
-    );
+    let image =
+        ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
     let options = TextureOptions {
         mipmap_mode: Some(TextureFilter::Linear),
         ..TextureOptions::LINEAR
