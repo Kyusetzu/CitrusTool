@@ -1612,14 +1612,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn elf_export_passes_only_a_key_file_the_user_gave() {
-        // the app's default key file may not exist; like the CLI, the export then reads none
+    fn jobs_pass_only_a_key_file_the_user_gave() {
+        // the app's default key file may not exist; like the CLI, a job then reads it only if it
+        // is there, and unencrypted titles work without it
         let mut state = GuiState::new(std::env::temp_dir(), None);
         state.default_keys = true;
-        assert_eq!(state.elf_key_file(), None);
+        assert!(
+            state.key_file().is_some(),
+            "Setup still shows the default key file"
+        );
+        assert_eq!(state.job_key_file(), None);
         let given = std::path::PathBuf::from("/given/keys.txt");
         let state = GuiState::new(std::env::temp_dir(), Some(given.clone()));
-        assert_eq!(state.elf_key_file(), Some(given));
+        assert_eq!(state.job_key_file(), Some(given));
     }
 
     #[test]

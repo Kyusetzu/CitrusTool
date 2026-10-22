@@ -1191,10 +1191,14 @@ mod tests {
     }
 
     #[test]
-    fn elf_export_passes_only_a_key_file_the_user_gave() {
+    fn jobs_pass_only_a_key_file_the_user_gave() {
         let mut app = App::new(std::env::temp_dir(), None);
         app.default_keys = true;
-        assert_eq!(app.elf_key_file(), None);
+        assert!(
+            app.key_file().is_some(),
+            "Setup still shows the default key file"
+        );
+        assert_eq!(app.job_key_file(), None);
     }
 
     #[test]

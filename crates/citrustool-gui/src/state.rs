@@ -557,9 +557,10 @@ impl GuiState {
         }
     }
 
-    /// The key file an ELF export reads: only one the user gave. Without one the export reads the
-    /// default key file if there is one, and else exports unencrypted titles only, as the CLI does.
-    pub fn elf_key_file(&self) -> Option<PathBuf> {
+    /// The key file a job (info, verify, unpack, build, ELF export) is given: only one the user
+    /// gave. Without one the job reads the default key file if it is there, and else works on
+    /// unencrypted titles only, as the CLI does without `--keys`. Setup keeps [`Self::key_file`].
+    pub fn job_key_file(&self) -> Option<PathBuf> {
         self.keys.clone()
     }
 
@@ -568,7 +569,7 @@ impl GuiState {
         let (subject, replace, keys) = match &self.form {
             Some(Form::Build(request)) => (request.project.clone(), request.replace, None),
             Some(Form::Unpack(request)) => {
-                (request.source.clone(), request.replace, self.elf_key_file())
+                (request.source.clone(), request.replace, self.job_key_file())
             }
             _ => return,
         };
@@ -815,7 +816,7 @@ impl GuiState {
         let Some(entry) = self.listing.selected().cloned() else {
             return;
         };
-        let keys = self.key_file();
+        let keys = self.job_key_file();
         if self.job.is_none() {
             self.subject = Some(entry.path.clone());
             self.pane = Pane::Report;
@@ -838,7 +839,7 @@ impl GuiState {
             return;
         };
         if let EntryKind::Title(_) = entry.kind {
-            let keys = self.key_file();
+            let keys = self.job_key_file();
             if self.job.is_none() {
                 self.subject = Some(entry.path.clone());
                 self.pane = Pane::Report;
@@ -947,7 +948,7 @@ impl GuiState {
             return;
         }
         let dir = self.listing.dir.clone();
-        let keys = self.key_file();
+        let keys = self.job_key_file();
         let (output, (what, action)) = match &form {
             Form::Broken { error, .. } => {
                 self.status = Some(Status::Error(format!("cannot build: {error}")));

@@ -228,9 +228,10 @@ impl App {
         }
     }
 
-    /// The key file an ELF export reads: only one the user gave. Without one the export reads the
-    /// default key file if there is one, and else exports unencrypted titles only, as the CLI does.
-    pub fn elf_key_file(&self) -> Option<PathBuf> {
+    /// The key file a job (info, verify, unpack, build, ELF export) is given: only one the user
+    /// gave. Without one the job reads the default key file if it is there, and else works on
+    /// unencrypted titles only, as the CLI does without `--keys`. Setup keeps [`Self::key_file`].
+    pub fn job_key_file(&self) -> Option<PathBuf> {
         self.keys.clone()
     }
 
@@ -569,7 +570,7 @@ impl App {
                 }
             }
             KeyCode::Char('k') => {
-                let keys = self.keys.clone();
+                let keys = self.job_key_file();
                 self.start("key status", move |_| {
                     citrustool::ops::keys_status(keys.as_deref())
                 });
@@ -583,7 +584,7 @@ impl App {
         let Some(entry) = self.browser.selected().cloned() else {
             return;
         };
-        let keys = self.keys.clone();
+        let keys = self.job_key_file();
         match entry.kind {
             EntryKind::Title(_) => self.start(format!("info {}", entry.name), move |_| {
                 citrustool::ops::info(&entry.path, keys.as_deref())
@@ -601,7 +602,7 @@ impl App {
             return;
         };
         if let EntryKind::Title(_) = entry.kind {
-            let keys = self.keys.clone();
+            let keys = self.job_key_file();
             self.start(format!("verify {}", entry.name), move |cancel| {
                 citrustool::ops::verify(&entry.path, keys.as_deref(), cancel)
             });
@@ -650,7 +651,7 @@ impl App {
         self.building =
             matches!(dialog, Dialog::Build { .. }).then(|| (output.clone(), dialog.target()));
         self.select_after = Some(output);
-        let (what, action) = dialog.action(self.keys.clone(), &self.browser.dir);
+        let (what, action) = dialog.action(self.job_key_file(), &self.browser.dir);
         self.start(what, action);
     }
 
@@ -770,7 +771,7 @@ impl App {
                     if let Some(entry) = self.browser.selected()
                         && elf_exportable(entry)
                     {
-                        let keys = self.elf_key_file();
+                        let keys = self.job_key_file();
                         let (what, action) = ExportElfRequest::new(&entry.path).action(keys, false);
                         self.start(what, action);
                     }
