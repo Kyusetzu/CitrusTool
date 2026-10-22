@@ -30,11 +30,32 @@ impl Progress {
     }
 }
 
+/// `n` files, as "1 file" or "12 files".
+pub fn files_text(n: usize) -> String {
+    if n == 1 {
+        "1 file".into()
+    } else {
+        format!("{n} files")
+    }
+}
+
 /// `bytes` in B, KB or MB (decimal units), one decimal place above bytes.
 pub fn size_text(bytes: u64) -> String {
     match bytes {
         0..1_000 => format!("{bytes} B"),
         1_000..1_000_000 => format!("{:.1} KB", bytes as f64 / 1e3),
         _ => format!("{:.1} MB", bytes as f64 / 1e6),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_counts_read_as_english() {
+        assert_eq!(files_text(0), "0 files");
+        assert_eq!(files_text(1), "1 file");
+        assert_eq!(files_text(12), "12 files");
     }
 }

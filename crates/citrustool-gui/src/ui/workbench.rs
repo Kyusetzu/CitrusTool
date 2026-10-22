@@ -236,7 +236,10 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             chosen_destination = segmented(ui, p, &choices, Some(request.destination));
             match &preview {
                 Some(Ok(preview)) => {
-                    ui.label(format!("{} files will be sent", preview.files));
+                    ui.label(format!(
+                        "{} will be sent",
+                        citrustool::deliver::files_text(preview.files)
+                    ));
                     for line in &preview.not_exported {
                         ui.add(
                             egui::Label::new(

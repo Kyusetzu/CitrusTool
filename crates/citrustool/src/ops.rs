@@ -253,8 +253,8 @@ fn layeredfs_text(
         Err(MirrorError::Io(text)) => anyhow::bail!("{text}"),
     };
     Ok(format!(
-        "sent {} files ({}) to {place}, {} unchanged, {} removed\n{next}\n",
-        done.uploaded,
+        "sent {} ({}) to {place}, {} unchanged, {} removed\n{next}\n",
+        crate::deliver::files_text(done.uploaded),
         size_text(done.bytes),
         done.kept,
         done.deleted

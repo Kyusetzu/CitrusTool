@@ -224,8 +224,9 @@ pub fn mirror(
     let blocked = match &owner {
         Ownership::Empty | Ownership::Ours => None,
         Ownership::Foreign { entries } => Some(format!(
-            "the mod folder for {} in {place} holds {entries} files that CitrusTool did not write",
-            who.title_id
+            "the mod folder for {} in {place} holds {} that CitrusTool did not write",
+            who.title_id,
+            super::files_text(*entries)
         )),
         Ownership::OtherProject { title } => Some(format!(
             "the mod folder for {} in {place} was written for {title} from another project",

@@ -1,7 +1,7 @@
 //! Setup: what CitrusTool needs and where it goes. Keys (from a console dump or an existing key
 //! file), seeds, how to play what was built, and the appearance.
 
-use eframe::egui::{self, FontFamily, Frame, RichText, ThemePreference, Ui};
+use eframe::egui::{self, FontFamily, RichText, ThemePreference, Ui};
 
 use super::{PILL, filled, outlined, paint_state_layer, palette, segmented};
 use crate::state::{GuiState, Status};
@@ -30,13 +30,8 @@ pub(super) fn setup(ui: &mut Ui, state: &mut GuiState) {
     );
     let idle = state.running().is_none();
     let mut close = false;
-    let frame = Frame::new()
-        .fill(p.container_high)
-        .corner_radius(ui.visuals().window_corner_radius)
-        .shadow(ui.visuals().window_shadow)
-        .inner_margin(ui.spacing().window_margin);
     let modal = egui::Modal::new(egui::Id::unique("citrustool-setup"))
-        .frame(frame)
+        .frame(super::sheet_frame(ui, &p))
         .show(ui.ctx(), |ui| {
             ui.set_width(640.0);
             ui.heading("Setup");

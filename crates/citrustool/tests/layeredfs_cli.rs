@@ -231,7 +231,7 @@ fn layeredfs_to_ftp_uses_the_fake_console() {
     )
     .assert()
     .success()
-    .stdout(predicate::str::contains("sent 1 files"));
+    .stdout(predicate::str::contains("sent 1 file ("));
     let file = console
         .root
         .path()

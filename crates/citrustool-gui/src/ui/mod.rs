@@ -178,6 +178,15 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     confirm(ui, state);
 }
 
+/// The frame of a modal sheet: container-high with the window's corner, shadow and margin.
+pub(super) fn sheet_frame(ui: &Ui, p: &Palette) -> Frame {
+    Frame::new()
+        .fill(p.container_high)
+        .corner_radius(ui.visuals().window_corner_radius)
+        .shadow(ui.visuals().window_shadow)
+        .inner_margin(ui.spacing().window_margin)
+}
+
 /// The choice behind "Send to 3DS": copy the CIA to the SD card over FTP or install it with FBI.
 fn send_choice(ui: &mut Ui, state: &mut GuiState) {
     if !state.send_open {
@@ -190,24 +199,28 @@ fn send_choice(ui: &mut Ui, state: &mut GuiState) {
         .unwrap_or_default();
     let mut chosen = None;
     let mut close = false;
-    let modal = egui::Modal::new(egui::Id::unique("citrustool-send")).show(ui.ctx(), |ui| {
-        ui.set_width(420.0);
-        ui.heading(format!("Send {name} to the 3DS"));
-        ui.add_space(12.0);
-        for choice in citrustool::front::guide::SEND_CHOICES {
-            if ui.add(outlined(&p, choice.label())).clicked() {
-                chosen = Some(*choice);
+    let modal = egui::Modal::new(egui::Id::unique("citrustool-send"))
+        .frame(sheet_frame(ui, &p))
+        .show(ui.ctx(), |ui| {
+            ui.set_width(420.0);
+            ui.heading(format!("Send {name} to the 3DS"));
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                for choice in citrustool::front::guide::SEND_CHOICES {
+                    if ui.add(outlined(&p, choice.label())).clicked() {
+                        chosen = Some(*choice);
+                    }
+                }
+            });
+            ui.add_space(16.0);
+            if ui
+                .add(outlined(&p, "Cancel"))
+                .on_hover_text("Esc")
+                .clicked()
+            {
+                close = true;
             }
-        }
-        ui.add_space(12.0);
-        if ui
-            .add(outlined(&p, "Cancel"))
-            .on_hover_text("Esc")
-            .clicked()
-        {
-            close = true;
-        }
-    });
+        });
     if modal.should_close() {
         close = true;
     }
@@ -226,32 +239,34 @@ fn confirm(ui: &mut Ui, state: &mut GuiState) {
     };
     let p = palette(ui);
     let mut answer = None;
-    let modal = egui::Modal::new(egui::Id::unique("citrustool-confirm")).show(ui.ctx(), |ui| {
-        ui.set_width(480.0);
-        ui.heading("Replace the mod?");
-        ui.add_space(8.0);
-        ui.add(egui::Label::new(text).wrap());
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add(filled(&p, "Replace"))
-                .on_hover_text("Enter")
-                .clicked()
-            {
+    let modal = egui::Modal::new(egui::Id::unique("citrustool-confirm"))
+        .frame(sheet_frame(ui, &p))
+        .show(ui.ctx(), |ui| {
+            ui.set_width(480.0);
+            ui.heading("Replace the mod?");
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(text).wrap());
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(filled(&p, "Replace"))
+                    .on_hover_text("Enter")
+                    .clicked()
+                {
+                    answer = Some(true);
+                }
+                if ui
+                    .add(outlined(&p, "Cancel"))
+                    .on_hover_text("Esc")
+                    .clicked()
+                {
+                    answer = Some(false);
+                }
+            });
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 answer = Some(true);
             }
-            if ui
-                .add(outlined(&p, "Cancel"))
-                .on_hover_text("Esc")
-                .clicked()
-            {
-                answer = Some(false);
-            }
         });
-        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            answer = Some(true);
-        }
-    });
     if modal.should_close() {
         answer.get_or_insert(false);
     }
@@ -1290,7 +1305,7 @@ pub(crate) mod tests {
         for label in ["AzaharPlus", "Folder", "SD card", "3DS (FTP)"] {
             harness.get_by_role_and_label(button, label);
         }
-        harness.get_by_label("1 files will be sent");
+        harness.get_by_label("1 file will be sent");
         // without AzaharPlus the form starts on Folder; choosing another one is remembered
         harness.get_by_role_and_label(button, "AzaharPlus").click();
         harness.run();
