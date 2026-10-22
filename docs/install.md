@@ -65,6 +65,20 @@ The keys land in CitrusTool's config folder:
 `CITRUSTOOL_CONFIG_DIR` points CitrusTool at another folder. The folder holds `keys.txt`,
 `seeddb.bin` and the GUI's light/dark choice. Keep it private: never share or commit its contents.
 
+### Exporting the keys for an emulator
+
+**Setup → Export key file…** (TUI: `s`, then `e`; CLI: `citrustool keys export <file>`) writes
+the keys to a file another emulator reads. There are two formats: Azahar's `keys.txt`, or Citra's
+`aes_keys.txt` (Tab in the TUI). An Azahar file replaces all of AzaharPlus's built-in keys. Keep the
+exported file as private as the key file itself.
+
+## Homebrew
+
+Select a homebrew `.elf` (as devkitARM links it) and press **Create project** (TUI: `n`; CLI:
+`citrustool new`). That makes a project you can build For the emulator or For the console like any
+other. Icon, banner, RomFS folder and the ExHeader values are optional. Compressed code (an ExeFS
+`.code`) gets **Decompress** instead (TUI: `x`; CLI: `citrustool decompress`).
+
 ## Sending to the 3DS
 
 CitrusTool reaches the 3DS over your home network. Enter the console's address once in
