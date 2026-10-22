@@ -3,6 +3,7 @@
 
 pub mod build_cmd;
 pub mod decompress_cmd;
+pub mod deliver;
 pub mod export_elf_cmd;
 pub mod extract_cmd;
 pub mod front;

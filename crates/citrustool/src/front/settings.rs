@@ -1,0 +1,114 @@
+//! Settings the front ends remember between runs: where the console and AzaharPlus are, and the
+//! last destination for mods. Kept in `settings.toml` in the config folder; never credentials.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// The settings file's name inside the config folder.
+pub const SETTINGS_FILE: &str = "settings.toml";
+
+/// Where a mod (a LayeredFS export) goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModDestination {
+    /// AzaharPlus's own mods folder.
+    Azahar,
+    /// An empty folder, for copying to the SD card by hand.
+    Folder,
+    /// A mounted 3DS SD card.
+    SdCard,
+    /// A 3DS running an FTP server.
+    Ftp,
+}
+
+/// What the front ends remember. FTP credentials are deliberately not part of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The 3DS's address on the network, without a port.
+    pub console: Option<String>,
+    /// The port of the FTP server on the 3DS (ftpd uses 5000).
+    pub ftp_port: u16,
+    /// The SD-card folder CIAs are sent to.
+    pub cia_folder: String,
+    /// AzaharPlus's user folder, when the user chose one.
+    pub azahar_dir: Option<PathBuf>,
+    /// The destination last used for mods.
+    pub mod_destination: Option<ModDestination>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            console: None,
+            ftp_port: 5000,
+            cia_folder: "/cias".to_string(),
+            azahar_dir: None,
+            mod_destination: None,
+        }
+    }
+}
+
+impl Settings {
+    /// The settings in `file`; a missing or unreadable file gives the defaults.
+    pub fn load(file: &Path) -> Settings {
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Writes the settings to `file`, creating its folder.
+    pub fn save(&self, file: &Path) -> io::Result<()> {
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string(self).map_err(io::Error::other)?;
+        std::fs::write(file, text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_and_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sub/settings.toml");
+        let defaults = Settings::load(&file);
+        assert_eq!(defaults.ftp_port, 5000);
+        assert_eq!(defaults.cia_folder, "/cias");
+        assert_eq!(defaults, Settings::default());
+        let filled = Settings {
+            console: Some("192.168.1.20".into()),
+            ftp_port: 5001,
+            cia_folder: "/cia".into(),
+            azahar_dir: Some(dir.path().join("az")),
+            mod_destination: Some(ModDestination::SdCard),
+        };
+        filled.save(&file).unwrap();
+        assert_eq!(Settings::load(&file), filled);
+        std::fs::write(&file, "garbage = [").unwrap();
+        assert_eq!(Settings::load(&file), Settings::default());
+    }
+
+    #[test]
+    fn settings_never_store_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(SETTINGS_FILE);
+        Settings {
+            console: Some("host".into()),
+            azahar_dir: Some("/az".into()),
+            mod_destination: Some(ModDestination::Ftp),
+            ..Settings::default()
+        }
+        .save(&file)
+        .unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("user"), "{text}");
+        assert!(!text.contains("pass"), "{text}");
+    }
+}
