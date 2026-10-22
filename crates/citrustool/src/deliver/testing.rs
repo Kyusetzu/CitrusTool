@@ -198,3 +198,54 @@ fn session(
         }
     }
 }
+
+/// A stand-in for FBI's network install on `127.0.0.1`: it takes one URL list, downloads the
+/// first URL over HTTP, reports what it got and answers with the 0x00 byte.
+pub struct FakeFbi {
+    /// "127.0.0.1:<port>".
+    pub addr: String,
+}
+
+impl FakeFbi {
+    /// The fake and a channel that yields (URL, downloaded bytes).
+    pub fn start() -> (FakeFbi, std::sync::mpsc::Receiver<(String, Vec<u8>)>) {
+        let (send, receive) = std::sync::mpsc::channel();
+        let addr = Self::spawn(move |mut control, urls| {
+            let url = urls.lines().next().unwrap_or("").to_string();
+            let target = url.trim_start_matches("http://");
+            let (host, path) = target.split_once('/').unwrap_or((target, ""));
+            let mut http = TcpStream::connect(host).unwrap();
+            write!(http, "GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+            let mut response = Vec::new();
+            http.read_to_end(&mut response).unwrap();
+            let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let body = response[split + 4..].to_vec();
+            send.send((url, body)).unwrap();
+            control.write_all(&[0]).unwrap();
+        });
+        (FakeFbi { addr }, receive)
+    }
+
+    /// A fake that takes the URL list and never downloads anything.
+    pub fn never_downloads() -> FakeFbi {
+        let addr = Self::spawn(|control, _| {
+            thread::sleep(Duration::from_secs(30));
+            drop(control);
+        });
+        FakeFbi { addr }
+    }
+
+    fn spawn(handle: impl FnOnce(TcpStream, String) + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            let (mut control, _) = listener.accept().unwrap();
+            let mut len = [0u8; 4];
+            control.read_exact(&mut len).unwrap();
+            let mut urls = vec![0u8; u32::from_be_bytes(len) as usize];
+            control.read_exact(&mut urls).unwrap();
+            handle(control, String::from_utf8(urls).unwrap());
+        });
+        addr
+    }
+}
