@@ -1612,6 +1612,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn elf_export_passes_only_a_key_file_the_user_gave() {
+        // the app's default key file may not exist; like the CLI, the export then reads none
+        let mut state = GuiState::new(std::env::temp_dir(), None);
+        state.default_keys = true;
+        assert_eq!(state.elf_key_file(), None);
+        let given = std::path::PathBuf::from("/given/keys.txt");
+        let state = GuiState::new(std::env::temp_dir(), Some(given.clone()));
+        assert_eq!(state.elf_key_file(), Some(given));
+    }
+
+    #[test]
+    fn a_new_card_shows_only_its_own_result() {
+        let f = fixture();
+        std::fs::write(f.dir.path().join("a.elf"), sample_elf()).unwrap();
+        std::fs::write(f.dir.path().join("b.elf"), sample_elf()).unwrap();
+        let mut harness = harness(state_at(&f, "a.elf"));
+        harness.get_by_label("Create project").click();
+        harness.run();
+        harness.get_by_label("Created a");
+        let state = harness.state_mut();
+        state.listing.selected = state
+            .listing
+            .entries
+            .iter()
+            .position(|e| e.name == "b.elf")
+            .unwrap();
+        harness.run();
+        assert!(harness.query_by_label("Created a").is_none());
+    }
+
+    #[test]
     fn setup_exports_the_key_file() {
         let f = fixture();
         let out = tempfile::tempdir().unwrap();

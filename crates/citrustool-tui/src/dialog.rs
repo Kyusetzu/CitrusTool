@@ -1191,6 +1191,33 @@ mod tests {
     }
 
     #[test]
+    fn elf_export_passes_only_a_key_file_the_user_gave() {
+        let mut app = App::new(std::env::temp_dir(), None);
+        app.default_keys = true;
+        assert_eq!(app.elf_key_file(), None);
+    }
+
+    #[test]
+    fn key_export_onto_an_existing_file_follows_the_replace_toggle() {
+        let f = fixture();
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("keys-copy.txt");
+        std::fs::write(&file, "old").unwrap();
+        let mut app = app_at(f.dir.path(), &f.keys, "game.cia");
+        app.handle(key(KeyCode::Char('s')));
+        app.handle(key(KeyCode::Char('e')));
+        retype(&mut app, 0, &file.display().to_string());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+        assert!(!screen(&app, 160, 60).contains("--force"));
+        app.handle(key(KeyCode::Esc));
+        app.handle(key(KeyCode::Char('s')));
+        app.handle(key(KeyCode::Char('r')));
+        app.handle(key(KeyCode::Char('e')));
+        retype(&mut app, 0, &file.display().to_string());
+        assert_ne!(std::fs::read_to_string(&file).unwrap(), "old");
+    }
+
+    #[test]
     fn setup_exports_keys() {
         let f = fixture();
         let out = tempfile::tempdir().unwrap();

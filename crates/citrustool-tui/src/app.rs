@@ -228,6 +228,12 @@ impl App {
         }
     }
 
+    /// The key file an ELF export reads: only one the user gave. Without one the export reads the
+    /// default key file if there is one, and else exports unencrypted titles only, as the CLI does.
+    pub fn elf_key_file(&self) -> Option<PathBuf> {
+        self.keys.clone()
+    }
+
     /// The key file in use: the one given, or the default one when the app allows it.
     pub fn key_file(&self) -> Option<PathBuf> {
         self.keys.clone().or_else(|| {
@@ -493,6 +499,16 @@ impl App {
                         &self.browser.dir.join(field.value().trim()),
                     );
                     request.format = self.keys_format;
+                    // replacing is asked for once, with r, as for the key file itself
+                    request.replace = std::mem::take(&mut self.replace_keys);
+                    if request.output.exists() && !request.replace {
+                        self.status = Some(Status::Error(format!(
+                            "{} exists: press r to replace it, then e again",
+                            request.output.display()
+                        )));
+                        *input = None;
+                        return;
+                    }
                     let (what, action) = request.action(self.key_file());
                     self.start(what, action);
                 }
@@ -754,7 +770,7 @@ impl App {
                     if let Some(entry) = self.browser.selected()
                         && elf_exportable(entry)
                     {
-                        let keys = self.key_file();
+                        let keys = self.elf_key_file();
                         let (what, action) = ExportElfRequest::new(&entry.path).action(keys, false);
                         self.start(what, action);
                     }
@@ -986,7 +1002,7 @@ impl App {
                     "  d  use a console dump      m  import a key file",
                 ));
                 lines.push(Line::from(format!(
-                    "  r  replace the existing keys [{}]",
+                    "  r  replace an existing key file or export [{}]",
                     if self.replace_keys { 'x' } else { ' ' }
                 )));
                 lines.push(Line::from(
@@ -1400,7 +1416,7 @@ pub(crate) mod tests {
         app.handle(key(KeyCode::Esc));
         app.handle(key(KeyCode::Char('s')));
         app.handle(key(KeyCode::Char('r')));
-        assert!(screen(&app, 140, 50).contains("r  replace the existing keys [x]"));
+        assert!(screen(&app, 140, 50).contains("r  replace an existing key file or export [x]"));
         import(&mut app);
         assert!(screen(&app, 140, 50).contains("Imported"));
     }

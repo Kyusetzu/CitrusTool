@@ -95,6 +95,9 @@ fn new_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let Some(Form::New(request)) = &mut state.form else {
         return;
     };
+    // only this ELF's result: another ELF's card must not show "Created …" for it
+    let built =
+        built.filter(|b| b.kind == BuiltKind::New && b.output == request.output_in(&browse_dir));
     card(ui, p, |ui| {
         ui.label(
             RichText::new("Make a project from this homebrew ELF.")
@@ -189,9 +192,9 @@ fn new_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         if primary_button(ui, p, "Create project", "Make the project (N)", idle) {
             run = true;
         }
-        if let Some(built) = built.filter(|b| b.kind == BuiltKind::New) {
+        if let Some(built) = &built {
             ui.add_space(12.0);
-            result(ui, p, &built, false);
+            result(ui, p, built, false);
         }
     });
     if run {

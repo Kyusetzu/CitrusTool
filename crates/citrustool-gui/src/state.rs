@@ -557,12 +557,18 @@ impl GuiState {
         }
     }
 
+    /// The key file an ELF export reads: only one the user gave. Without one the export reads the
+    /// default key file if there is one, and else exports unencrypted titles only, as the CLI does.
+    pub fn elf_key_file(&self) -> Option<PathBuf> {
+        self.keys.clone()
+    }
+
     /// Exports the selected project's code as an ELF beside it.
     pub fn export_elf(&mut self) {
         let (subject, replace, keys) = match &self.form {
             Some(Form::Build(request)) => (request.project.clone(), request.replace, None),
             Some(Form::Unpack(request)) => {
-                (request.source.clone(), request.replace, self.key_file())
+                (request.source.clone(), request.replace, self.elf_key_file())
             }
             _ => return,
         };
