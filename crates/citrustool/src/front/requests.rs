@@ -402,38 +402,239 @@ impl SendRequest {
     }
 }
 
-/// Exporting a project's code as an ELF for Ghidra.
+/// Exporting the code of a project, a CIA or a CXI as an ELF for Ghidra.
 #[derive(Debug, Clone)]
 pub struct ExportElfRequest {
-    pub project: PathBuf,
-    /// `<project folder name>.elf` beside the project.
+    pub input: PathBuf,
+    /// `<project folder name>.elf` or `<file stem>.elf` beside the input.
     pub output: PathBuf,
 }
 
 impl ExportElfRequest {
-    pub fn new(project: &Path) -> ExportElfRequest {
-        let name = project
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "project".into());
+    pub fn new(input: &Path) -> ExportElfRequest {
+        // a project folder keeps its whole name ("Game v1.0.0"); a title file loses its extension
+        let title_file = !input.is_dir()
+            && input.extension().is_some_and(|ext| {
+                ["cia", "cxi", "cci", "3ds", "app", "ncch"]
+                    .iter()
+                    .any(|known| ext.eq_ignore_ascii_case(known))
+            });
+        let name = if title_file {
+            input.file_stem()
+        } else {
+            input.file_name()
+        }
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "code".into());
         ExportElfRequest {
-            project: project.to_path_buf(),
-            output: project.with_file_name(format!("{name}.elf")),
+            input: input.to_path_buf(),
+            output: input.with_file_name(format!("{name}.elf")),
         }
     }
 
-    /// The work; `replace` allows overwriting an existing ELF.
-    pub fn action(&self, replace: bool) -> Action {
-        let (project, output) = (self.project.clone(), self.output.clone());
-        let name = output
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+    /// The work, with the key file `keys` for encrypted titles; `replace` allows overwriting an
+    /// existing ELF.
+    pub fn action(&self, keys: Option<PathBuf>, replace: bool) -> Action {
+        let (input, output) = (self.input.clone(), self.output.clone());
         (
-            format!("export {name}"),
+            format!("export {}", file_name(&output)),
             Box::new(move |cancel: &Cancel| {
-                crate::ops::export_elf(&project, &output, None, replace, cancel)
+                crate::ops::export_elf(&input, &output, keys.as_deref(), replace, cancel)
+            }),
+        )
+    }
+}
+
+/// The file name of `path`, for an action's title.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `path` typed in a field, taken in `base` when relative; none when the field is empty.
+fn typed_path(text: &str, base: &Path) -> Option<PathBuf> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| base.join(text))
+}
+
+/// The logo a new project gets, as `new --logo` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogoChoice {
+    Homebrew,
+    None,
+    File,
+}
+
+/// The logo choices in the order a UI offers them.
+pub const LOGO_CHOICES: [LogoChoice; 3] =
+    [LogoChoice::Homebrew, LogoChoice::None, LogoChoice::File];
+
+impl LogoChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            LogoChoice::Homebrew => "Homebrew",
+            LogoChoice::None => "None",
+            LogoChoice::File => "File",
+        }
+    }
+}
+
+/// Making a new CXI project from a homebrew ELF: the fields of `citrustool new`, as typed.
+/// Every field starts at the CLI's default; an empty optional field omits its option.
+#[derive(Debug, Clone)]
+pub struct NewRequest {
+    pub elf: PathBuf,
+    pub output: String,
+    pub name: String,
+    pub icon: String,
+    pub banner: String,
+    pub romfs: String,
+    pub title_id: String,
+    pub product_code: String,
+    pub stack_size: String,
+    pub logo: LogoChoice,
+    pub logo_file: String,
+    pub replace: bool,
+    /// The user changed the output.
+    pub edited: bool,
+}
+
+impl NewRequest {
+    /// The project goes into `<ELF stem>` beside the ELF.
+    pub fn new(elf: &Path) -> NewRequest {
+        let stem = elf
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "homebrew".into());
+        NewRequest {
+            elf: elf.to_path_buf(),
+            output: elf.with_file_name(stem).display().to_string(),
+            name: crate::new_cmd::default_name(elf),
+            icon: String::new(),
+            banner: String::new(),
+            romfs: String::new(),
+            title_id: format!("{:016X}", citrus_core::homebrew::DEFAULT_PROGRAM_ID),
+            product_code: crate::new_cmd::DEFAULT_PRODUCT_CODE.to_string(),
+            stack_size: format!("{:#x}", citrus_core::homebrew::DEFAULT_STACK_SIZE),
+            logo: LogoChoice::Homebrew,
+            logo_file: String::new(),
+            replace: false,
+            edited: false,
+        }
+    }
+
+    /// Where the project goes: a relative output is taken in `base`.
+    pub fn output_in(&self, base: &Path) -> PathBuf {
+        base.join(self.output.trim())
+    }
+
+    /// The fields as `new`'s options; relative paths are taken in `base`.
+    pub fn options(&self, base: &Path) -> crate::new_cmd::NewOptions {
+        let text = |field: &str| {
+            let field = field.trim();
+            (!field.is_empty()).then(|| field.to_string())
+        };
+        let logo = match self.logo {
+            LogoChoice::Homebrew => Some("homebrew".to_string()),
+            LogoChoice::None => Some("none".to_string()),
+            // always a path, so a file named "none" is not read as the keyword
+            LogoChoice::File => typed_path(&self.logo_file, base)
+                .map(|path| path.display().to_string())
+                .or_else(|| Some(String::new())),
+        };
+        crate::new_cmd::NewOptions {
+            title_id: text(&self.title_id),
+            name: text(&self.name),
+            product_code: text(&self.product_code),
+            stack_size: text(&self.stack_size),
+            icon: typed_path(&self.icon, base),
+            banner: typed_path(&self.banner, base),
+            logo,
+            romfs: typed_path(&self.romfs, base),
+            force: self.replace,
+        }
+    }
+
+    /// The work; relative paths are taken in `base`.
+    pub fn action(&self, base: &Path) -> Action {
+        let (elf, output, options) = (self.elf.clone(), self.output_in(base), self.options(base));
+        (
+            format!("new project {}", file_name(&output)),
+            Box::new(move |cancel: &Cancel| {
+                crate::ops::new_project(&elf, &output, options, cancel)
+            }),
+        )
+    }
+}
+
+/// Decompressing BLZ code into `<stem>-decompressed.bin` beside it.
+#[derive(Debug, Clone)]
+pub struct DecompressRequest {
+    pub input: PathBuf,
+    pub output: String,
+    pub replace: bool,
+    /// The user changed the output.
+    pub edited: bool,
+}
+
+impl DecompressRequest {
+    pub fn new(input: &Path) -> DecompressRequest {
+        let stem = input
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| "code".into());
+        DecompressRequest {
+            input: input.to_path_buf(),
+            output: input
+                .with_file_name(format!("{stem}-decompressed.bin"))
+                .display()
+                .to_string(),
+            replace: false,
+            edited: false,
+        }
+    }
+
+    pub fn output_in(&self, base: &Path) -> PathBuf {
+        base.join(self.output.trim())
+    }
+
+    /// The work; a relative output is taken in `base`.
+    pub fn action(&self, base: &Path) -> Action {
+        let (input, output, replace) = (self.input.clone(), self.output_in(base), self.replace);
+        (
+            format!("decompress {}", file_name(&input)),
+            Box::new(move |_: &Cancel| crate::ops::decompress(&input, &output, replace)),
+        )
+    }
+}
+
+/// Exporting the key file for another emulator.
+#[derive(Debug, Clone)]
+pub struct KeysExportRequest {
+    pub output: PathBuf,
+    pub format: crate::keys_cmd::ExportFormat,
+    pub replace: bool,
+}
+
+impl KeysExportRequest {
+    pub fn new(output: &Path) -> KeysExportRequest {
+        KeysExportRequest {
+            output: output.to_path_buf(),
+            format: crate::keys_cmd::ExportFormat::Azahar,
+            replace: false,
+        }
+    }
+
+    /// The work, reading the key file `keys`.
+    pub fn action(&self, keys: Option<PathBuf>) -> Action {
+        let (output, format, replace) = (self.output.clone(), self.format, self.replace);
+        (
+            "export the key file".to_string(),
+            Box::new(move |_: &Cancel| {
+                crate::ops::keys_export(&output, format, keys.as_deref(), replace)
             }),
         )
     }
@@ -575,5 +776,64 @@ mod tests {
             std::fs::read(f.dir.path().join("project-build.cia")).unwrap()
                 == std::fs::read(f.dir.path().join("game.cia")).unwrap()
         );
+    }
+
+    #[test]
+    fn new_request_defaults_match_the_cli() {
+        let request = NewRequest::new(Path::new("/x/my-app.v2.elf"));
+        assert_eq!(request.output, "/x/my-app.v2");
+        assert_eq!(request.name, "my-appv2");
+        assert_eq!(request.title_id, "000400000FF3FF00");
+        assert_eq!(request.product_code, "CTR-P-CTAP");
+        assert_eq!(request.stack_size, "0x40000");
+        assert_eq!(request.logo, LogoChoice::Homebrew);
+        assert!(!request.replace);
+    }
+
+    #[test]
+    fn empty_optional_fields_are_omitted() {
+        let mut request = NewRequest::new(Path::new("/x/app.elf"));
+        let options = request.options(Path::new("/base"));
+        assert!(options.icon.is_none() && options.banner.is_none() && options.romfs.is_none());
+        assert_eq!(options.logo.as_deref(), Some("homebrew"));
+        request.icon = "icon.smdh".into();
+        request.romfs = " ".into();
+        request.logo = LogoChoice::File;
+        request.logo_file = "none".into();
+        let options = request.options(Path::new("/base"));
+        assert_eq!(options.icon.as_deref(), Some(Path::new("/base/icon.smdh")));
+        assert!(options.romfs.is_none());
+        // a logo file named like a keyword is still a file
+        assert_eq!(options.logo.as_deref(), Some("/base/none"));
+        request.logo = LogoChoice::None;
+        assert_eq!(
+            request.options(Path::new("/base")).logo.as_deref(),
+            Some("none")
+        );
+    }
+
+    #[test]
+    fn decompress_default_output() {
+        let request = DecompressRequest::new(Path::new("/x/code.lz"));
+        assert_eq!(request.output, "/x/code-decompressed.bin");
+    }
+
+    #[test]
+    fn export_elf_request_names_the_elf_after_the_input() {
+        assert_eq!(
+            ExportElfRequest::new(Path::new("/x/Game v1.0.0")).output,
+            Path::new("/x/Game v1.0.0.elf")
+        );
+        assert_eq!(
+            ExportElfRequest::new(Path::new("/x/game.cia")).output,
+            Path::new("/x/game.elf")
+        );
+    }
+
+    #[test]
+    fn keys_export_request_defaults_to_azahar() {
+        let request = KeysExportRequest::new(Path::new("/x/keys.txt"));
+        assert_eq!(request.format, crate::keys_cmd::ExportFormat::Azahar);
+        assert!(!request.replace);
     }
 }

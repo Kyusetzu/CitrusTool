@@ -8,7 +8,18 @@ use citrus_core::project::Container;
 
 use crate::front::listing::project_title;
 use crate::front::requests::{BuildKind, BuildMode, BuildRequest};
-pub use crate::front::requests::{ExportElfRequest, SEND_CHOICES, SendChoice, SendRequest};
+pub use crate::front::requests::{
+    DecompressRequest, ExportElfRequest, KeysExportRequest, LOGO_CHOICES, LogoChoice, NewRequest,
+    SEND_CHOICES, SendChoice, SendRequest,
+};
+
+/// The step after a project was made from an ELF.
+pub fn new_next_step() -> &'static str {
+    "Select it and build it For the emulator or For the console."
+}
+
+/// Why a file that is only inspected has no Unpack.
+pub const INSPECT_ONLY: &str = "This file is inspected, not unpacked: use Info and Verify below.";
 pub use crate::front::settings::{MOD_DESTINATIONS, ModDestination, Settings};
 use crate::front::title::TitleKind;
 use crate::ops::ModTarget;

@@ -14,7 +14,7 @@ const MAX_BANNER: u64 = 16 * 1024 * 1024;
 const MAX_LOGO: u64 = 1024 * 1024;
 const MAX_STACK: u32 = 0x100_0000;
 const DEFAULT_NAME: &str = "CtrApp";
-const DEFAULT_PRODUCT_CODE: &str = "CTR-P-CTAP";
+pub(crate) const DEFAULT_PRODUCT_CODE: &str = "CTR-P-CTAP";
 
 /// The options of `citrustool new`, as given on the command line (`None`: the option is omitted).
 #[derive(Debug, Clone, Default)]
@@ -109,23 +109,7 @@ fn checked_input(elf: &Path, options: &NewOptions) -> Result<CxiInput> {
             }
             name.clone()
         }
-        None => {
-            let stem = elf
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let name: String = stem
-                .bytes()
-                .filter(|&b| name_byte(b))
-                .take(8)
-                .map(char::from)
-                .collect();
-            if name.is_empty() {
-                DEFAULT_NAME.to_string()
-            } else {
-                name
-            }
-        }
+        None => default_name(elf),
     };
     let product_code = match &options.product_code {
         Some(code) => {
@@ -193,6 +177,25 @@ fn checked_input(elf: &Path, options: &NewOptions) -> Result<CxiInput> {
         logo,
         romfs,
     })
+}
+
+/// The ExHeader name `new` uses without `--name`: the ELF's stem, cut to 8 name characters.
+pub(crate) fn default_name(elf: &Path) -> String {
+    let stem = elf
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name: String = stem
+        .bytes()
+        .filter(|&b| name_byte(b))
+        .take(8)
+        .map(char::from)
+        .collect();
+    if name.is_empty() {
+        DEFAULT_NAME.to_string()
+    } else {
+        name
+    }
 }
 
 fn name_byte(b: u8) -> bool {

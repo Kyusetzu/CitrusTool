@@ -690,7 +690,7 @@ impl App {
                         && let EntryKind::Project = entry.kind
                         && guide::elf_allowed(&entry.path)
                     {
-                        let (what, action) = ExportElfRequest::new(&entry.path).action(false);
+                        let (what, action) = ExportElfRequest::new(&entry.path).action(None, false);
                         self.start(what, action);
                     }
                 }

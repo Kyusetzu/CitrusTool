@@ -537,7 +537,7 @@ impl GuiState {
             return;
         }
         let elf = ExportElfRequest::new(&request.project);
-        let (what, action) = elf.action(request.replace);
+        let (what, action) = elf.action(None, request.replace);
         self.building = Some(Built {
             project: request.project.clone(),
             output: elf.output.clone(),
