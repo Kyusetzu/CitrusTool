@@ -20,6 +20,10 @@ pub enum EntryKind {
     Folder,
     Project,
     Title(FileKind),
+    /// An ARM ELF, as devkitARM links homebrew: it can become a project.
+    Elf,
+    /// BLZ-compressed code (an ExeFS `.code`): it can be decompressed.
+    Code,
     Other,
     /// Cannot be read or opened; the reason.
     Unreadable(String),
@@ -54,12 +58,76 @@ fn detect(entry: &mut Entry) {
     };
     entry.kind = match citrus_core::detect::detect(&source) {
         Ok(Some(kind)) => EntryKind::Title(kind),
-        Ok(None) => EntryKind::Other,
+        Ok(None) => plain_kind(&source, &entry.path),
         Err(err) => EntryKind::Unreadable(format!("{:#}", anyhow::Error::from(err))),
     };
     if let EntryKind::Title(kind) = entry.kind {
         entry.title = Some(title_line_from(&source, &entry.path, kind));
     }
+}
+
+/// What an undetected file is: an ARM ELF, compressed code, or something else.
+fn plain_kind<S: ReadAt + ?Sized>(source: &S, path: &Path) -> EntryKind {
+    let len = source.len();
+    let mut head = [0u8; 0x14];
+    if len >= 52 && source.read_exact_at(0, &mut head).is_ok() {
+        let machine = u16::from_le_bytes([head[0x12], head[0x13]]);
+        if head.starts_with(b"\x7fELF") && head[4] == 1 && head[5] == 1 && machine == 40 {
+            return EntryKind::Elf;
+        }
+    }
+    let named_code = path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().contains("code"));
+    if named_code && is_blz(source, len) {
+        return EntryKind::Code;
+    }
+    EntryKind::Other
+}
+
+/// Whether the `len` bytes of `source` end in a plausible BLZ footer: header length 8 to 11,
+/// 0xFF padding before the footer, a stream inside the file and a decompressed size the
+/// decompressor accepts.
+fn is_blz<S: ReadAt + ?Sized>(source: &S, len: u64) -> bool {
+    use citrus_core::formats::blz::{MAX_CODE, MAX_COMPRESSED_CODE};
+    if !(12..=MAX_COMPRESSED_CODE).contains(&len) {
+        return false;
+    }
+    let mut tail = [0u8; 12];
+    if source.read_exact_at(len - 12, &mut tail).is_err() {
+        return false;
+    }
+    let w0 = u32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]);
+    let delta = u32::from_le_bytes([tail[8], tail[9], tail[10], tail[11]]);
+    let (end_distance, header_len) = (u64::from(w0 & 0x00FF_FFFF), (w0 >> 24) as usize);
+    (8..=11).contains(&header_len)
+        && end_distance <= len
+        && end_distance >= header_len as u64
+        && tail[12 - header_len..4].iter().all(|&b| b == 0xFF)
+        && len + u64::from(delta) <= MAX_CODE as u64
+}
+
+/// The detail line of an entry that is not a title: what an ELF or compressed code is.
+pub fn kind_detail(kind: &EntryKind) -> Option<&'static str> {
+    match kind {
+        EntryKind::Elf => Some("Homebrew ELF"),
+        EntryKind::Code => Some("Compressed code"),
+        _ => None,
+    }
+}
+
+/// Whether `extract` unpacks files of `kind` (the others are only inspected).
+pub fn extractable(kind: FileKind) -> bool {
+    matches!(
+        kind,
+        FileKind::Cia
+            | FileKind::Ncch
+            | FileKind::Ncsd
+            | FileKind::ExeFs
+            | FileKind::RomFs
+            | FileKind::Ivfc
+            | FileKind::Firm
+    )
 }
 
 /// Whether an entry still waits for detection: a file of unknown kind, or a project not named yet.
@@ -397,7 +465,11 @@ impl Listing {
                 self.refresh_at(None);
             }
             EntryKind::Unreadable(reason) => return Err(format!("{}: {reason}", entry.name)),
-            EntryKind::Title(_) | EntryKind::Other | EntryKind::Pending => {}
+            EntryKind::Title(_)
+            | EntryKind::Elf
+            | EntryKind::Code
+            | EntryKind::Other
+            | EntryKind::Pending => {}
         }
         Ok(())
     }
@@ -585,5 +657,90 @@ mod tests {
         );
         assert!(!listing.detect_pending_within(usize::MAX, std::time::Duration::from_secs(60)));
         assert_eq!(pending(&listing), 0);
+    }
+
+    /// The first 52 bytes of an ELF: 32-bit, little endian, for `machine`.
+    fn elf_header(machine: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 52];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 1;
+        bytes[5] = 1;
+        bytes[6] = 1;
+        bytes[0x12..0x14].copy_from_slice(&machine.to_le_bytes());
+        bytes
+    }
+
+    fn kind_in(dir: &Path, name: &str, bytes: &[u8]) -> EntryKind {
+        std::fs::write(dir.join(name), bytes).unwrap();
+        list(dir).into_iter().find(|e| e.name == name).unwrap().kind
+    }
+
+    #[test]
+    fn arm_elf_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            kind_in(dir.path(), "hello.elf", &elf_header(40)),
+            EntryKind::Elf
+        );
+        assert_eq!(kind_detail(&EntryKind::Elf), Some("Homebrew ELF"));
+    }
+
+    #[test]
+    fn x86_elf_is_other() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            kind_in(dir.path(), "tool.elf", &elf_header(3)),
+            EntryKind::Other
+        );
+    }
+
+    #[test]
+    fn blz_code_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let blz = citrus_core::test_support::BLZ_VECTOR;
+        assert_eq!(kind_in(dir.path(), "code.lz", &blz), EntryKind::Code);
+        assert_eq!(kind_in(dir.path(), ".code", &blz), EntryKind::Code);
+        assert_eq!(kind_detail(&EntryKind::Code), Some("Compressed code"));
+    }
+
+    #[test]
+    fn a_file_named_code_that_is_not_blz_is_other() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            kind_in(dir.path(), "code.bin", b"plain code, not compressed at all"),
+            EntryKind::Other
+        );
+    }
+
+    #[test]
+    fn a_blz_file_without_code_in_its_name_is_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let blz = citrus_core::test_support::BLZ_VECTOR;
+        assert_eq!(kind_in(dir.path(), "data.bin", &blz), EntryKind::Other);
+    }
+
+    #[test]
+    fn only_containers_are_extractable() {
+        for kind in [
+            FileKind::Cia,
+            FileKind::Ncch,
+            FileKind::Ncsd,
+            FileKind::ExeFs,
+            FileKind::RomFs,
+            FileKind::Firm,
+            FileKind::Ivfc,
+        ] {
+            assert!(extractable(kind), "{kind}");
+        }
+        for kind in [
+            FileKind::Tmd,
+            FileKind::Ticket,
+            FileKind::Certificate,
+            FileKind::Crr,
+            FileKind::Cro,
+            FileKind::Smdh,
+        ] {
+            assert!(!extractable(kind), "{kind}");
+        }
     }
 }
