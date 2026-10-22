@@ -16,7 +16,8 @@ const MAX_STACK: u32 = 0x100_0000;
 const DEFAULT_NAME: &str = "CtrApp";
 const DEFAULT_PRODUCT_CODE: &str = "CTR-P-CTAP";
 
-/// The options of `citrustool new`, as given on the command line.
+/// The options of `citrustool new`, as given on the command line (`None`: the option is omitted).
+#[derive(Debug, Clone, Default)]
 pub struct NewOptions {
     pub title_id: Option<String>,
     pub name: Option<String>,
@@ -32,7 +33,20 @@ pub struct NewOptions {
 pub fn run_new(elf: &Path, output: &Path, options: NewOptions) -> Result<()> {
     let cancel = Cancel::default();
     crate::signals::install(&cancel)?;
-    let input = checked_input(elf, &options)?;
+    let text = new_text(elf, output, &options, &cancel)?;
+    io::stdout().write_all(text.as_bytes())?;
+    Ok(())
+}
+
+/// Makes the project and says what it holds and how to build it.
+pub(crate) fn new_text(
+    elf: &Path,
+    output: &Path,
+    options: &NewOptions,
+    cancel: &Cancel,
+) -> Result<String> {
+    use std::fmt::Write as _;
+    let input = checked_input(elf, options)?;
     let source_name = elf.file_name().map_or_else(
         || "homebrew.elf".to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -46,16 +60,9 @@ pub fn run_new(elf: &Path, output: &Path, options: NewOptions) -> Result<()> {
         Some(path) => Some(Path::new(path)),
     };
     inputs.extend(logo_file);
-    new_project(
-        &input,
-        &source_name,
-        output,
-        &inputs,
-        options.force,
-        &cancel,
-    )?;
+    new_project(&input, &source_name, output, &inputs, options.force, cancel)?;
     let code = &input.code;
-    let mut out = io::stdout();
+    let mut out = String::new();
     writeln!(
         out,
         "Created {} from {}: program ID {:016X}, text {:#x}, rodata {:#x}, data {:#x} + {:#x} BSS",
@@ -73,7 +80,7 @@ pub fn run_new(elf: &Path, output: &Path, options: NewOptions) -> Result<()> {
         output.display(),
         input.name
     )?;
-    Ok(())
+    Ok(out)
 }
 
 /// Every option checked and every file read, before anything is written.

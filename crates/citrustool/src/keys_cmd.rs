@@ -107,10 +107,21 @@ pub fn run_export(
     keys: Option<&Path>,
     force: bool,
 ) -> Result<()> {
+    export_into(&mut io::stdout(), output, format, keys, force)
+}
+
+/// Exports like [`run_export`], writing the key file's warnings, the count and the format (never
+/// a key) to `stdout`; the warnings come first, also when the export then fails.
+pub(crate) fn export_into(
+    stdout: &mut impl Write,
+    output: &Path,
+    format: ExportFormat,
+    keys: Option<&Path>,
+    force: bool,
+) -> Result<()> {
     let key_file = resolve_key_file(keys)?;
     let parsed = load_own_key_file(&key_file)?;
-    let mut stdout = io::stdout();
-    show_warnings_and_require_keys(&mut stdout, &key_file, &parsed)?;
+    show_warnings_and_require_keys(stdout, &key_file, &parsed)?;
     let text = write_key_file(&parsed.keys, format.into());
     write_file_atomic(
         output,

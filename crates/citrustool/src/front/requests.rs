@@ -433,7 +433,7 @@ impl ExportElfRequest {
         (
             format!("export {name}"),
             Box::new(move |cancel: &Cancel| {
-                crate::ops::export_elf(&project, &output, replace, cancel)
+                crate::ops::export_elf(&project, &output, None, replace, cancel)
             }),
         )
     }

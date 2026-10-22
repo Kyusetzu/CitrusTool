@@ -349,40 +349,67 @@ fn send_text(
     }
 }
 
-/// `citrustool export-elf <project>`: the project's code (with its edits and patches) as an ARM
-/// ELF for Ghidra.
+/// The step after an ELF export.
+pub const GHIDRA_NEXT_STEP: &str =
+    "Import it in Ghidra: File > Import File…, then let it analyse the program.";
+
+/// `citrustool export-elf <input> -o <output>`: the code of a project, a CXI or a CIA as an ARM
+/// ELF for Ghidra; `keys` is the key file for encrypted titles.
 pub fn export_elf(
-    project: &Path,
+    input: &Path,
     output: &Path,
+    keys: Option<&Path>,
     replace: bool,
     cancel: &Cancel,
 ) -> Result<Outcome> {
-    use citrus_core::elf_export::{ElfSource, export_elf};
-    use citrus_core::keys::KeySet;
-    use citrus_core::project::LoadedProject;
     with_notes(|| {
-        let loaded = LoadedProject::load(project, cancel)?;
-        crate::build_cmd::note_ignored(&loaded);
-        let manifest = project.join(MANIFEST);
-        let summary = export_elf(
-            ElfSource::Project(&loaded),
-            &KeySet::new(),
-            output,
-            &[&manifest],
-            replace,
-            cancel,
-        )?;
-        let name = output
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let text = crate::export_elf_cmd::export_elf_text(input, output, keys, replace, cancel)?;
+        Ok((format!("{text}{GHIDRA_NEXT_STEP}\n"), None))
+    })
+}
+
+/// `citrustool new <elf> -o <output>`: a CXI project from a homebrew ELF.
+pub fn new_project(
+    elf: &Path,
+    output: &Path,
+    options: crate::new_cmd::NewOptions,
+    cancel: &Cancel,
+) -> Result<Outcome> {
+    with_notes(|| {
         Ok((
-            format!(
-                "wrote {name} ({} bytes)\nImport it in Ghidra: File > Import File…, then let it analyse the program.\n",
-                summary.bytes
-            ),
+            crate::new_cmd::new_text(elf, output, &options, cancel)?,
             None,
         ))
+    })
+}
+
+/// `citrustool decompress <input> -o <output>`.
+pub fn decompress(input: &Path, output: &Path, replace: bool) -> Result<Outcome> {
+    with_notes(|| {
+        Ok((
+            crate::decompress_cmd::decompress_text(input, output, replace)?,
+            None,
+        ))
+    })
+}
+
+/// `citrustool keys export <output>`: never a key value, only the count and the format.
+pub fn keys_export(
+    output: &Path,
+    format: crate::keys_cmd::ExportFormat,
+    keys: Option<&Path>,
+    replace: bool,
+) -> Result<Outcome> {
+    with_notes(|| {
+        let mut text = Vec::new();
+        let result = crate::keys_cmd::export_into(&mut text, output, format, keys, replace);
+        let text = String::from_utf8_lossy(&text).into_owned();
+        match result {
+            Ok(()) => Ok((text, None)),
+            // the key file's warnings belong in front of the reason it was not exported
+            Err(err) if !text.is_empty() => Err(anyhow::anyhow!("{text}{err:#}")),
+            Err(err) => Err(err),
+        }
     })
 }
 
@@ -562,5 +589,131 @@ mod tests {
         let (captured, outer) = crate::notes::capture(|| with_notes(note).unwrap());
         assert_eq!(captured.notes, ["note: hello"]);
         assert!(outer.is_empty());
+    }
+
+    /// The ELF the `new` CLI tests use: text 0x100000, rodata 0x102000, data 0x103000.
+    fn sample_elf() -> Vec<u8> {
+        use citrus_core::formats::elf::build_arm_elf;
+        use citrus_core::formats::exheader::ExHeader;
+        use citrus_core::test_support::ncch::build_exheader;
+        let mut bytes = build_exheader("citrus", false, 1);
+        for (at, value) in [
+            (0x10, 0x100000u32),
+            (0x14, 2),
+            (0x18, 0x1800),
+            (0x20, 0x102000),
+            (0x24, 1),
+            (0x28, 0x800),
+            (0x30, 0x103000),
+            (0x34, 1),
+            (0x38, 0x10),
+            (0x3C, 0x20),
+        ] {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let code: Vec<u8> = (0..0x4000u32).map(|i| (i % 251) as u8).collect();
+        build_arm_elf(&code, &ExHeader::parse(&bytes).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn new_project_writes_a_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let elf = dir.path().join("hello.elf");
+        std::fs::write(&elf, sample_elf()).unwrap();
+        let out = dir.path().join("hello");
+        let outcome = new_project(
+            &elf,
+            &out,
+            crate::new_cmd::NewOptions::default(),
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert!(outcome.text.starts_with("Created "), "{}", outcome.text);
+        assert!(out.join(citrus_core::project::MANIFEST).is_file());
+    }
+
+    #[test]
+    fn decompress_writes_plain_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("code.lz");
+        std::fs::write(&input, citrus_core::test_support::BLZ_VECTOR).unwrap();
+        let out = dir.path().join("code.bin");
+        let outcome = decompress(&input, &out, false).unwrap();
+        assert!(outcome.text.starts_with("decompressed"), "{}", outcome.text);
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            [b"XY".as_slice(), &b"ABC".repeat(7)].concat()
+        );
+        assert!(decompress(&input, &out, false).is_err());
+    }
+
+    /// A CIA whose code fills its ExHeader code set (0x10 text, 2 rodata and 1 data pages), so
+    /// its code exports.
+    fn full_code_cia(dir: &Path) -> std::path::PathBuf {
+        use citrus_core::test_support::ncch::{NcchSpec, build_ncch_spec};
+        let keys = dummy_keys();
+        let mut cxi = NcchSpec::sample_cxi_with_romfs(false);
+        cxi.exefs_files[0].1 = (0..0x13000u32).map(|i| (i * 7) as u8).collect();
+        let mut spec = CiaSpec::sample_with_romfs(&keys, false);
+        spec.contents[0].data = build_ncch_spec(&cxi, &keys);
+        let cia = dir.join("full.cia");
+        std::fs::write(&cia, build_cia(&spec, &keys)).unwrap();
+        cia
+    }
+
+    #[test]
+    fn export_elf_takes_a_cia() {
+        let f = fixture();
+        let cia = full_code_cia(f.dir.path());
+        let out = f.dir.path().join("sample.elf");
+        let outcome = export_elf(&cia, &out, Some(&f.keys), false, &Cancel::default()).unwrap();
+        assert!(
+            outcome.text.contains("Import it in Ghidra"),
+            "{}",
+            outcome.text
+        );
+        assert!(std::fs::read(&out).unwrap().starts_with(b"\x7fELF"));
+    }
+
+    #[test]
+    fn export_elf_of_an_encrypted_cia_without_keys_fails_and_leaves_nothing() {
+        let f = fixture();
+        let empty = f.dir.path().join("empty-keys.txt");
+        std::fs::write(&empty, "").unwrap();
+        let cia = full_code_cia(f.dir.path());
+        let out = f.dir.path().join("sample.elf");
+        let err = export_elf(&cia, &out, Some(&empty), false, &Cancel::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("key"), "{err:#}");
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn keys_export_never_prints_a_key_and_refuses_its_source() {
+        let f = fixture();
+        let out = f.dir.path().join("exported.txt");
+        let outcome = keys_export(
+            &out,
+            crate::keys_cmd::ExportFormat::Legacy,
+            Some(&f.keys),
+            false,
+        )
+        .unwrap();
+        assert!(outcome.text.starts_with("Wrote "), "{}", outcome.text);
+        let hex_run = outcome
+            .text
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|run| run.len() >= 32);
+        assert!(!hex_run, "a key value reached the text");
+        let before = std::fs::read(&f.keys).unwrap();
+        assert!(
+            keys_export(
+                &f.keys,
+                crate::keys_cmd::ExportFormat::Azahar,
+                Some(&f.keys),
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&f.keys).unwrap(), before);
     }
 }

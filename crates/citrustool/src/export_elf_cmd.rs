@@ -19,8 +19,21 @@ const ACCEPTED: &str = "a project folder, a CXI or a CIA";
 pub fn run_export_elf(input: &Path, output: &Path, keys: Option<&Path>, force: bool) -> Result<()> {
     let cancel = Cancel::default();
     crate::signals::install(&cancel)?;
+    let text = export_elf_text(input, output, keys, force, &cancel)?;
+    io::stdout().write_all(text.as_bytes())?;
+    Ok(())
+}
+
+/// Exports like [`run_export_elf`] and says what the ELF holds.
+pub(crate) fn export_elf_text(
+    input: &Path,
+    output: &Path,
+    keys: Option<&Path>,
+    force: bool,
+    cancel: &Cancel,
+) -> Result<String> {
     let summary = if input.is_dir() {
-        let project = LoadedProject::load(input, &cancel)?;
+        let project = LoadedProject::load(input, cancel)?;
         crate::build_cmd::note_ignored(&project);
         let manifest = input.join(MANIFEST);
         export_elf(
@@ -29,7 +42,7 @@ pub fn run_export_elf(input: &Path, output: &Path, keys: Option<&Path>, force: b
             output,
             &[&manifest],
             force,
-            &cancel,
+            cancel,
         )?
     } else {
         let kind = detect(
@@ -57,7 +70,7 @@ pub fn run_export_elf(input: &Path, output: &Path, keys: Option<&Path>, force: b
                 output,
                 &inputs,
                 force,
-                &cancel,
+                cancel,
             )?
         } else {
             let cia = CiaReader::open(source)?;
@@ -67,19 +80,17 @@ pub fn run_export_elf(input: &Path, output: &Path, keys: Option<&Path>, force: b
                 output,
                 &inputs,
                 force,
-                &cancel,
+                cancel,
             )?
         }
     };
-    writeln!(
-        io::stdout(),
-        "wrote {} ({} bytes): text {:#x}, rodata {:#x}, data {:#x}, entry {:#x}",
+    Ok(format!(
+        "wrote {} ({} bytes): text {:#x}, rodata {:#x}, data {:#x}, entry {:#x}\n",
         output.display(),
         summary.bytes,
         summary.text,
         summary.rodata,
         summary.data,
         summary.entry
-    )?;
-    Ok(())
+    ))
 }
