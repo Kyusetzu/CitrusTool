@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use citrustool::keys_cmd::ExportFormat;
 use citrustool::{
     build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, info_cmd, is_cancelled, keys_cmd,
-    layeredfs_cmd, new_cmd, signals, verify_cmd,
+    layeredfs_cmd, new_cmd, send_cmd, signals, verify_cmd,
 };
 
 #[derive(Parser)]
@@ -75,17 +75,50 @@ enum Command {
         #[arg(long = "as", value_enum, default_value = "same", value_name = "KIND")]
         as_kind: BuildAs,
     },
-    /// Export a project's changes as a Luma3DS game-patching folder (luma/titles/<TitleID>/)
+    /// Export a project's changes as a Luma3DS game-patching folder (luma/titles/<TitleID>/), or
+    /// put them straight into AzaharPlus, onto an SD card or onto a 3DS
     Layeredfs {
         /// The project folder
         #[arg(value_name = "PROJECT")]
         project: PathBuf,
         /// The folder to create; it receives luma/titles/<TitleID>/
-        #[arg(short, long, value_name = "DIR")]
-        output: PathBuf,
-        /// Replace DIR if it is an earlier export
-        #[arg(long)]
-        force: bool,
+        #[arg(
+            short,
+            long,
+            value_name = "DIR",
+            required_unless_present = "to",
+            conflicts_with = "to"
+        )]
+        output: Option<PathBuf>,
+        /// Where the mod goes instead: azahar, sd:<card folder> or ftp://<3DS address>[:port]
+        #[arg(long, value_name = "DESTINATION")]
+        to: Option<String>,
+        /// AzaharPlus's data folder, if it is not found on its own
+        #[arg(long, value_name = "DIR")]
+        azahar: Option<PathBuf>,
+        /// Replace an existing mod for the title (for -o: an earlier export)
+        #[arg(long, alias = "force")]
+        replace: bool,
+    },
+    /// Send a CIA to a 3DS: over FTP into a folder on the SD card, or with FBI's network install
+    Send {
+        /// The CIA
+        #[arg(value_name = "CIA")]
+        cia: PathBuf,
+        /// The 3DS's FTP server (ftpd), as address[:port]
+        #[arg(
+            long,
+            value_name = "ADDRESS",
+            required_unless_present = "fbi",
+            conflicts_with = "fbi"
+        )]
+        ftp: Option<String>,
+        /// The SD-card folder for --ftp
+        #[arg(long, value_name = "FOLDER", default_value = "/cias")]
+        folder: String,
+        /// The 3DS with FBI open in Remote Install > Receive URLs over the network, as address[:port]
+        #[arg(long, value_name = "ADDRESS")]
+        fbi: Option<String>,
     },
     /// Decompress BLZ-compressed code (an ExeFS `.code`, ctrtool's "LZSS") into plain code
     Decompress {
@@ -260,8 +293,22 @@ fn main() -> ExitCode {
         Command::Layeredfs {
             project,
             output,
-            force,
-        } => layeredfs_cmd::run_layeredfs(&project, &output, force),
+            to,
+            azahar,
+            replace,
+        } => layeredfs_cmd::run_layeredfs(
+            &project,
+            output.as_deref(),
+            to.as_deref(),
+            azahar.as_deref(),
+            replace,
+        ),
+        Command::Send {
+            cia,
+            ftp,
+            folder,
+            fbi,
+        } => send_cmd::run_send(&cia, ftp.as_deref(), &folder, fbi.as_deref()),
         Command::Extract {
             file,
             output,

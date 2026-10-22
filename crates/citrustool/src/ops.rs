@@ -127,6 +127,249 @@ pub fn keys_status(keys: Option<&Path>) -> Result<Outcome> {
     with_notes(|| Ok((crate::keys_cmd::status_text(keys)?, None)))
 }
 
+/// Where a mod (a LayeredFS export) goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModTarget {
+    /// An empty folder that receives `luma/titles/<TitleID>/`.
+    Folder(std::path::PathBuf),
+    /// AzaharPlus's user folder; the mod goes to `load/mods/<TitleID>/` inside it.
+    Azahar(std::path::PathBuf),
+    /// A mounted SD card's root; the mod goes to `luma/titles/<TitleID>/`.
+    SdCard(std::path::PathBuf),
+    /// A 3DS running an FTP server, as "host:port".
+    Ftp(String),
+}
+
+/// A destination holds a mod CitrusTool may replace only after the user agreed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0} (confirm to replace)")]
+pub struct NeedsConfirmation(pub String);
+
+/// How long network calls wait for the console.
+pub const NET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long to wait for FBI to start downloading a CIA.
+pub const FBI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What to do after a mod went to `target`.
+pub fn mod_next_step(target: &ModTarget) -> &'static str {
+    match target {
+        ModTarget::Azahar(_) => "Start the game in AzaharPlus; the mod is loaded automatically.",
+        ModTarget::Folder(_) => {
+            "Copy the luma folder to the root of the SD card and enable \"Enable game patching\" in the Luma3DS configuration (hold SELECT while powering on)."
+        }
+        ModTarget::SdCard(_) | ModTarget::Ftp(_) => {
+            "Restart the game on the 3DS. If game patching is off, enable it in the Luma3DS configuration (hold SELECT while powering on)."
+        }
+    }
+}
+
+/// `citrustool layeredfs`: puts the changes of `project` where `target` says. A destination that
+/// holds a mod this project did not write is replaced only with `replace`; otherwise the error is
+/// a [`NeedsConfirmation`].
+pub fn layeredfs(
+    project: &Path,
+    target: &ModTarget,
+    replace: bool,
+    progress: &crate::deliver::Progress,
+    cancel: &Cancel,
+) -> Result<Outcome> {
+    with_notes(|| {
+        Ok((
+            layeredfs_text(project, target, replace, progress, cancel)?,
+            None,
+        ))
+    })
+}
+
+fn layeredfs_text(
+    project: &Path,
+    target: &ModTarget,
+    replace: bool,
+    progress: &crate::deliver::Progress,
+    cancel: &Cancel,
+) -> Result<String> {
+    use crate::deliver::ftp::{Ftp, FtpSink};
+    use crate::deliver::mirror::{LocalSink, MirrorError, ModSink, mirror};
+    use crate::deliver::record::{ModRecord, RecordState};
+    use crate::deliver::size_text;
+    use citrus_core::layeredfs::{export_layeredfs, plan_layeredfs};
+    use citrus_core::project::LoadedProject;
+
+    let loaded = LoadedProject::load(project, cancel)?;
+    crate::build_cmd::note_ignored(&loaded);
+    let plan = plan_layeredfs(&loaded)?;
+    for line in &plan.not_exported {
+        crate::notes::note(format!("not exported: {line}"));
+    }
+    let manifest = project.join(MANIFEST);
+    let next = mod_next_step(target);
+    if let ModTarget::Folder(output) = target {
+        let summary = export_layeredfs(&loaded, &plan, output, &[&manifest], replace, cancel)?;
+        return Ok(format!(
+            "exported {} files ({} bytes) to {}\n{next}\n",
+            summary.files,
+            summary.bytes,
+            output.join(&summary.title_dir).display()
+        ));
+    }
+    let staging = tempfile::tempdir()?;
+    let out = staging.path().join("out");
+    let summary = export_layeredfs(&loaded, &plan, &out, &[&manifest], false, cancel)?;
+    let staged = out.join(&summary.title_dir);
+    let absolute = std::path::absolute(project).unwrap_or_else(|_| project.to_path_buf());
+    let who = ModRecord {
+        version: 1,
+        project: absolute.display().to_string(),
+        title: crate::front::requests::project_folder_name(&crate::front::listing::project_title(
+            project,
+        )),
+        title_id: format!("{:016X}", plan.title_id),
+        state: RecordState::Complete,
+        files: Vec::new(),
+    };
+    let (mut sink, place): (Box<dyn ModSink>, String) = match target {
+        ModTarget::Azahar(user) => (
+            Box::new(LocalSink::new(&user.join("load/mods"), plan.title_id)),
+            format!("AzaharPlus ({})", user.display()),
+        ),
+        ModTarget::SdCard(card) => (
+            Box::new(LocalSink::new(&card.join("luma/titles"), plan.title_id)),
+            format!("the SD card at {}", card.display()),
+        ),
+        ModTarget::Ftp(addr) => {
+            let ftp = Ftp::connect(addr, NET_TIMEOUT)?;
+            (
+                Box::new(FtpSink::new(ftp, "/luma/titles", plan.title_id)),
+                format!("the 3DS at {addr}"),
+            )
+        }
+        ModTarget::Folder(_) => unreachable!("handled above"),
+    };
+    let done = match mirror(&staged, sink.as_mut(), &who, replace, progress, cancel) {
+        Ok(done) => done,
+        Err(MirrorError::NeedsConfirmation(text)) => return Err(NeedsConfirmation(text).into()),
+        Err(MirrorError::Cancelled) => {
+            return Err(citrus_core::build::BuildError::Cancelled.into());
+        }
+        Err(MirrorError::Io(text)) => anyhow::bail!("{text}"),
+    };
+    Ok(format!(
+        "sent {} files ({}) to {place}, {} unchanged, {} removed\n{next}\n",
+        done.uploaded,
+        size_text(done.bytes),
+        done.kept,
+        done.deleted
+    ))
+}
+
+/// How a CIA goes to the console.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendHow {
+    /// Copy it into `folder` on the SD card over FTP ("host:port").
+    Ftp { addr: String, folder: String },
+    /// Install it with FBI's network install on `console` ("host" or "host:port").
+    Fbi { console: String },
+}
+
+/// `citrustool send`: sends the CIA `cia` to the console.
+pub fn send_cia(
+    cia: &Path,
+    how: &SendHow,
+    progress: &crate::deliver::Progress,
+    cancel: &Cancel,
+) -> Result<Outcome> {
+    with_notes(|| Ok((send_text(cia, how, progress, cancel)?, None)))
+}
+
+fn send_text(
+    cia: &Path,
+    how: &SendHow,
+    progress: &crate::deliver::Progress,
+    cancel: &Cancel,
+) -> Result<String> {
+    use crate::deliver::fbi::{FbiError, fbi_install};
+    use crate::deliver::ftp::Ftp;
+    use crate::deliver::mirror::PART;
+
+    if kind_of(cia)? != Target::File(FileKind::Cia) {
+        anyhow::bail!("{} is not a CIA", cia.display());
+    }
+    let name = cia
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "title.cia".to_string());
+    match how {
+        SendHow::Ftp { addr, folder } => {
+            let folder = format!("/{}", folder.trim_matches('/'));
+            let mut ftp = Ftp::connect(addr, NET_TIMEOUT)?;
+            ftp.mkdir_all(&folder)?;
+            let target = format!("{}/{name}", folder.trim_end_matches('/'));
+            let part = format!("{target}{PART}");
+            let mut file = std::fs::File::open(cia)
+                .map_err(|err| anyhow::anyhow!("cannot open {}: {err}", cia.display()))?;
+            ftp.put_from(&part, &mut file, progress)?;
+            if cancel.is_cancelled() {
+                let _ = ftp.delete(&part);
+                return Err(citrus_core::build::BuildError::Cancelled.into());
+            }
+            ftp.delete(&target)?;
+            ftp.rename(&part, &target)?;
+            let _ = ftp.quit();
+            let shown = folder.trim_matches('/');
+            Ok(format!(
+                "sent {name} to {addr}{target}\nInstall it with FBI: SD > {shown} > {name}.\n"
+            ))
+        }
+        SendHow::Fbi { console } => {
+            match fbi_install(cia, console, FBI_TIMEOUT, progress, cancel) {
+                Ok(()) => Ok(format!(
+                    "installed {name} with FBI\nStart it from the HOME Menu.\n"
+                )),
+                Err(FbiError::Cancelled) => Err(citrus_core::build::BuildError::Cancelled.into()),
+                Err(err) => Err(err.into()),
+            }
+        }
+    }
+}
+
+/// `citrustool export-elf <project>`: the project's code (with its edits and patches) as an ARM
+/// ELF for Ghidra.
+pub fn export_elf(
+    project: &Path,
+    output: &Path,
+    replace: bool,
+    cancel: &Cancel,
+) -> Result<Outcome> {
+    use citrus_core::elf_export::{ElfSource, export_elf};
+    use citrus_core::keys::KeySet;
+    use citrus_core::project::LoadedProject;
+    with_notes(|| {
+        let loaded = LoadedProject::load(project, cancel)?;
+        crate::build_cmd::note_ignored(&loaded);
+        let manifest = project.join(MANIFEST);
+        let summary = export_elf(
+            ElfSource::Project(&loaded),
+            &KeySet::new(),
+            output,
+            &[&manifest],
+            replace,
+            cancel,
+        )?;
+        let name = output
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok((
+            format!(
+                "wrote {name} ({} bytes)\nImport it in Ghidra: File > Import File…, then let it analyse the program.\n",
+                summary.bytes
+            ),
+            None,
+        ))
+    })
+}
+
 /// What a path is to the front ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {

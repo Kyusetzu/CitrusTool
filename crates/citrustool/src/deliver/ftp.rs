@@ -244,6 +244,36 @@ impl Ftp {
         self.expect(&[226, 250]).map(|_| ())
     }
 
+    /// Uploads everything `source` yields to `path`, telling `progress` how many bytes are through.
+    pub fn put_from(
+        &mut self,
+        path: &str,
+        source: &mut dyn Read,
+        progress: &super::Progress,
+    ) -> Result<u64, FtpError> {
+        let mut stream = self.passive()?;
+        self.command_expect(&format!("STOR {path}"), &[125, 150])?;
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut sent = 0u64;
+        loop {
+            let read = source.read(&mut buffer).map_err(|err| self.io_error(err))?;
+            if read == 0 {
+                break;
+            }
+            stream
+                .write_all(&buffer[..read])
+                .map_err(|err| self.io_error(err))?;
+            sent += read as u64;
+            progress.set(0, 1, sent);
+        }
+        stream.flush().map_err(|err| self.io_error(err))?;
+        let _ = stream.shutdown(Shutdown::Write);
+        drop(stream);
+        self.expect(&[226, 250])?;
+        progress.set(1, 1, sent);
+        Ok(sent)
+    }
+
     /// Downloads `path`; none if it does not exist.
     pub fn get(&mut self, path: &str) -> Result<Option<Vec<u8>>, FtpError> {
         let mut stream = self.passive()?;

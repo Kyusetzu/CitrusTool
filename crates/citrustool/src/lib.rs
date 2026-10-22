@@ -15,6 +15,7 @@ pub mod notes;
 pub mod open_cmd;
 pub mod ops;
 pub mod plain_cmd;
+pub mod send_cmd;
 pub mod signals;
 pub mod verify_cmd;
 

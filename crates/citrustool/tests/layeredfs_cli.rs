@@ -145,3 +145,96 @@ fn invalid_single_patch_is_refused() {
         .stderr(predicate::str::contains("patch x.ips"));
     assert!(!dir.path().join("sd").exists());
 }
+
+/// `citrustool layeredfs <project> --to <dest> [extra]`, with an empty config folder.
+fn layeredfs_to(dir: &Path, project: &Path, dest: &str, extra: &[&std::ffi::OsStr]) -> Command {
+    let empty = dir.join("empty-config");
+    fs::create_dir_all(&empty).unwrap();
+    let mut cmd = citrustool(&empty);
+    cmd.args([
+        "layeredfs".as_ref(),
+        project.as_os_str(),
+        "--to".as_ref(),
+        dest.as_ref(),
+    ]);
+    cmd.args(extra);
+    cmd
+}
+
+#[test]
+fn layeredfs_to_azahar_writes_the_mods_folder() {
+    let (dir, project) = setup();
+    fs::write(project.join("0000/romfs/a.txt"), b"edited").unwrap();
+    let azahar = dir.path().join("az");
+    fs::create_dir_all(&azahar).unwrap();
+    layeredfs_to(
+        dir.path(),
+        &project,
+        "azahar",
+        &["--azahar".as_ref(), azahar.as_os_str()],
+    )
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("Start the game in AzaharPlus"));
+    let title = azahar.join("load/mods/0004000000ABC000");
+    assert_eq!(fs::read(title.join("romfs/a.txt")).unwrap(), b"edited");
+    let record = fs::read_to_string(title.join("citrustool-mod.toml")).unwrap();
+    assert!(record.contains("state = \"complete\""), "{record}");
+}
+
+#[test]
+fn layeredfs_to_azahar_without_a_folder_says_how() {
+    let (dir, project) = setup();
+    fs::write(project.join("0000/romfs/a.txt"), b"edited").unwrap();
+    layeredfs_to(dir.path(), &project, "azahar", &[])
+        .env("XDG_DATA_HOME", dir.path().join("no-data"))
+        .env("HOME", dir.path().join("no-home"))
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("AzaharPlus data folder not found"));
+}
+
+#[test]
+fn layeredfs_to_sd_refuses_a_foreign_mod() {
+    let (dir, project) = setup();
+    fs::write(project.join("0000/romfs/a.txt"), b"edited").unwrap();
+    let card = dir.path().join("card");
+    let title = card.join("luma/titles/0004000000ABC000");
+    fs::create_dir_all(title.join("romfs")).unwrap();
+    fs::write(title.join("romfs/x.bin"), b"theirs").unwrap();
+    let dest = format!("sd:{}", card.display());
+    layeredfs_to(dir.path(), &project, &dest, &[])
+        .assert()
+        .code(1)
+        .stderr(
+            predicate::str::contains("did not write").and(predicate::str::contains("--replace")),
+        );
+    assert!(title.join("romfs/x.bin").exists());
+    layeredfs_to(dir.path(), &project, &dest, &["--replace".as_ref()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Restart the game on the 3DS"));
+    assert!(!title.join("romfs/x.bin").exists());
+    assert_eq!(fs::read(title.join("romfs/a.txt")).unwrap(), b"edited");
+}
+
+#[test]
+fn layeredfs_to_ftp_uses_the_fake_console() {
+    let (dir, project) = setup();
+    fs::write(project.join("0000/romfs/a.txt"), b"edited").unwrap();
+    let console = citrustool::deliver::testing::FakeFtpd::start();
+    layeredfs_to(
+        dir.path(),
+        &project,
+        &format!("ftp://{}", console.addr),
+        &[],
+    )
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("sent 1 files"));
+    let file = console
+        .root
+        .path()
+        .join("luma/titles/0004000000ABC000/romfs/a.txt");
+    assert_eq!(fs::read(file).unwrap(), b"edited");
+}
