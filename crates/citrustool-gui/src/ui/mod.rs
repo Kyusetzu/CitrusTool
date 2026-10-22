@@ -360,6 +360,9 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
     if idle && pressed(egui::Key::E) {
         state.export_elf();
     }
+    if idle && pressed(egui::Key::N) {
+        state.new_project();
+    }
     if pressed(egui::Key::Escape) {
         state.pane = crate::state::Pane::Job;
     }
@@ -462,15 +465,22 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
             };
             ui.add(egui::Label::new(RichText::new(text).color(colour)).truncate());
         } else {
-            let (_, verify, extract, build) = state.enabled();
+            let (info, verify, extract, build) = state.enabled();
+            let kind = state.listing.selected().map(|e| e.kind.clone());
             let mut keys = Vec::new();
-            if extract {
-                keys.push("X unpack");
+            match kind {
+                Some(citrustool::front::listing::EntryKind::Code) => keys.push("X decompress"),
+                Some(citrustool::front::listing::EntryKind::Elf) => keys.push("N new project"),
+                _ if extract => keys.push("X unpack"),
+                _ => {}
+            }
+            if state.elf_allowed {
+                keys.push("E ELF");
             }
             if build {
                 keys.push("B build");
             }
-            if extract || build {
+            if info {
                 keys.push("I info");
             }
             if verify {
@@ -1492,6 +1502,160 @@ pub(crate) mod tests {
         let saved =
             citrustool::front::settings::Settings::load(&settings_dir.path().join("settings.toml"));
         assert_eq!(saved.console.as_deref(), Some("192.168.1.30"));
+    }
+
+    /// The ELF the `new` CLI tests use: text 0x100000, rodata 0x102000, data 0x103000.
+    fn sample_elf() -> Vec<u8> {
+        use citrus_core::formats::elf::build_arm_elf;
+        use citrus_core::formats::exheader::ExHeader;
+        use citrus_core::test_support::ncch::build_exheader;
+        let mut bytes = build_exheader("citrus", false, 1);
+        for (at, value) in [
+            (0x10, 0x100000u32),
+            (0x14, 2),
+            (0x18, 0x1800),
+            (0x20, 0x102000),
+            (0x24, 1),
+            (0x28, 0x800),
+            (0x30, 0x103000),
+            (0x34, 1),
+            (0x38, 0x10),
+            (0x3C, 0x20),
+        ] {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let code: Vec<u8> = (0..0x4000u32).map(|i| (i % 251) as u8).collect();
+        build_arm_elf(&code, &ExHeader::parse(&bytes).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn elf_shows_the_new_project_card() {
+        let f = fixture();
+        std::fs::write(f.dir.path().join("hello.elf"), sample_elf()).unwrap();
+        let mut harness = harness(state_at(&f, "hello.elf"));
+        for label in [
+            "Output",
+            "Name",
+            "Icon",
+            "Banner",
+            "RomFS folder",
+            "Create project",
+        ] {
+            harness.get_by_label(label);
+        }
+        harness.get_by_label("Advanced").click();
+        harness.run();
+        for label in ["Title ID", "Product code", "Stack size", "Logo"] {
+            harness.get_by_label(label);
+        }
+    }
+
+    #[test]
+    fn create_project_makes_and_selects_it() {
+        let f = fixture();
+        std::fs::write(f.dir.path().join("hello.elf"), sample_elf()).unwrap();
+        let mut harness = harness(state_at(&f, "hello.elf"));
+        harness.get_by_label("Create project").click();
+        harness.run();
+        assert!(f.dir.path().join("hello/citrus.toml").is_file());
+        assert_eq!(harness.state().listing.selected().unwrap().name, "hello/");
+        harness.get_by_label("Created hello");
+        harness.get_by_label(citrustool::front::guide::new_next_step());
+    }
+
+    #[test]
+    fn a_bad_elf_says_why_and_writes_nothing() {
+        let f = fixture();
+        let mut header = vec![0u8; 52];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[4] = 1;
+        header[5] = 1;
+        header[0x12] = 40;
+        std::fs::write(f.dir.path().join("bad.elf"), header).unwrap();
+        let mut harness = harness(state_at(&f, "bad.elf"));
+        harness.get_by_label("Create project").click();
+        harness.run();
+        assert!(!f.dir.path().join("bad").exists());
+        assert!(matches!(harness.state().status, Some(Status::Error(_))));
+    }
+
+    #[test]
+    fn compressed_code_decompresses() {
+        let f = fixture();
+        std::fs::write(
+            f.dir.path().join("code.lz"),
+            citrus_core::test_support::BLZ_VECTOR,
+        )
+        .unwrap();
+        let mut harness = harness(state_at(&f, "code.lz"));
+        harness.get_by_label("Decompress").click();
+        harness.run();
+        assert!(f.dir.path().join("code-decompressed.bin").is_file());
+        // the result block and the status bar both say it
+        assert!(
+            harness
+                .query_all_by_label_contains("decompressed ")
+                .next()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_cia_exports_code_for_ghidra() {
+        use citrus_core::test_support::cia::{CiaSpec, build_cia};
+        use citrus_core::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
+        let f = fixture();
+        let keys = dummy_keys();
+        let mut cxi = NcchSpec::sample_cxi_with_romfs(false);
+        cxi.exefs_files[0].1 = (0..0x13000u32).map(|i| (i * 7) as u8).collect();
+        let mut spec = CiaSpec::sample_with_romfs(&keys, false);
+        spec.contents[0].data = build_ncch_spec(&cxi, &keys);
+        std::fs::write(f.dir.path().join("full.cia"), build_cia(&spec, &keys)).unwrap();
+        let mut harness = harness(state_at(&f, "full.cia"));
+        harness.get_by_label("Advanced").click();
+        harness.run();
+        harness.get_by_label("Export code for Ghidra").click();
+        harness.run();
+        assert!(f.dir.path().join("full.elf").is_file());
+        harness.get_by_label_contains("Import it in Ghidra");
+    }
+
+    #[test]
+    fn inspect_only_files_have_no_unpack() {
+        use citrus_core::test_support::cia::{TicketSpec, build_ticket};
+        let f = fixture();
+        let ticket = build_ticket(&TicketSpec {
+            title_id: 0x0004_0000_0005_5E00,
+            ticket_version: 0x10,
+            common_key_index: 0,
+            encrypted_title_key: [0x5A; 16],
+            ticket_id: 0,
+            device_id: 0,
+            account_id: 0,
+        });
+        std::fs::write(f.dir.path().join("t.tik"), ticket).unwrap();
+        let harness = harness(state_at(&f, "t.tik"));
+        harness.get_by_label(citrustool::front::guide::INSPECT_ONLY);
+        assert!(harness.query_by_label("Unpack").is_none());
+        harness.get_by_label("Info");
+    }
+
+    #[test]
+    fn setup_exports_the_key_file() {
+        let f = fixture();
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("keys.txt");
+        let mut state = state_at(&f, "..");
+        state.export_keys(file.clone(), citrustool::keys_cmd::ExportFormat::Azahar);
+        assert!(file.is_file());
+        let Some(Status::Info(text)) = &state.setup_result else {
+            panic!("no result: {:?}", state.setup_result);
+        };
+        assert!(text.starts_with("Wrote "), "{text}");
+        let hex_run = text
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|run| run.len() >= 32);
+        assert!(!hex_run, "a key value reached the text");
     }
 
     #[test]

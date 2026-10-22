@@ -8,6 +8,7 @@ use crate::state::{GuiState, Status};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::guide;
 use citrustool::front::setup::seeddb_ready;
+use citrustool::keys_cmd::ExportFormat;
 
 /// The setup sheet, while it is open.
 pub(super) fn setup(ui: &mut Ui, state: &mut GuiState) {
@@ -118,6 +119,29 @@ fn key_actions(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: bool) {
             && let Some(file) = rfd::FileDialog::new().set_directory(&start).pick_file()
         {
             state.setup_import(file);
+        }
+        let has_keys = state.keys_count.is_some();
+        if ui
+            .add_enabled(idle && has_keys, outlined(p, "Export key file…"))
+            .on_hover_text("Writes the keys for another emulator, in the format chosen beside")
+            .clicked()
+            && let Some(file) = rfd::FileDialog::new()
+                .set_directory(&start)
+                .set_file_name(match state.keys_format {
+                    ExportFormat::Azahar => "keys.txt",
+                    ExportFormat::Legacy => "aes_keys.txt",
+                })
+                .save_file()
+        {
+            let format = state.keys_format;
+            state.export_keys(file, format);
+        }
+        let formats = [
+            (ExportFormat::Azahar, "Azahar"),
+            (ExportFormat::Legacy, "Citra"),
+        ];
+        if let Some(format) = segmented(ui, p, &formats, Some(state.keys_format)) {
+            state.keys_format = format;
         }
         if ui
             .add_enabled(idle, outlined(p, "Show key details"))

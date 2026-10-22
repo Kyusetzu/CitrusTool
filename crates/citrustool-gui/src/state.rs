@@ -11,9 +11,11 @@ use citrustool::deliver::places::{PlacesEnv, find_azahar, find_sd_cards};
 use citrustool::front::guide::ModPreview;
 use citrustool::front::guide::{self, Target};
 use citrustool::front::jobs::Job;
+use citrustool::front::listing::extractable;
 use citrustool::front::listing::{DETECT_PER_TICK, DETECT_TIME_PER_TICK, EntryKind, Listing};
 use citrustool::front::requests::{
-    BuildRequest, ExportElfRequest, ExtractRequest, SendChoice, SendRequest,
+    BuildRequest, DecompressRequest, ExportElfRequest, ExtractRequest, KeysExportRequest,
+    NewRequest, SendChoice, SendRequest,
 };
 use citrustool::front::settings::{ModDestination, Settings};
 use citrustool::front::setup;
@@ -156,6 +158,12 @@ pub enum Form {
         project: PathBuf,
         error: String,
     },
+    /// A homebrew ELF that can become a project.
+    New(NewRequest),
+    /// Compressed code that can be decompressed.
+    Decompress(DecompressRequest),
+    /// A file that is only inspected (TMD, ticket, …).
+    Inspect(PathBuf),
 }
 
 impl Form {
@@ -165,6 +173,9 @@ impl Form {
             Form::Unpack(request) => &request.source,
             Form::Build(request) => &request.project,
             Form::Broken { project, .. } => project,
+            Form::New(request) => &request.elf,
+            Form::Decompress(request) => &request.input,
+            Form::Inspect(path) => path,
         }
     }
 }
@@ -186,6 +197,10 @@ pub enum BuiltKind {
     Mod,
     /// The project's code as an ELF.
     Elf,
+    /// A project made from an ELF.
+    New,
+    /// Another file written (decompressed code).
+    Plain,
 }
 
 /// A finished build: where its result went and what it was built for.
@@ -257,6 +272,8 @@ pub struct GuiState {
     pub confirm: Option<Confirm>,
     /// The "Send to 3DS" choice is open.
     pub send_open: bool,
+    /// The format Setup's "Export key file…" writes.
+    pub keys_format: citrustool::keys_cmd::ExportFormat,
     /// What Setup's "Test connection" found.
     pub console_result: Option<Status>,
     /// What a mod export of the selected project would send (computed once per project).
@@ -322,6 +339,7 @@ impl GuiState {
             sd_cards: Vec::new(),
             confirm: None,
             send_open: false,
+            keys_format: citrustool::keys_cmd::ExportFormat::Azahar,
             console_result: None,
             mod_preview: None,
             elf_allowed: false,
@@ -367,11 +385,22 @@ impl GuiState {
         }
         self.pane = Pane::Job;
         self.mod_preview = None;
-        self.elf_allowed =
-            matches!(entry.kind, EntryKind::Project) && guide::elf_allowed(&entry.path);
+        self.elf_allowed = match entry.kind {
+            EntryKind::Project => guide::elf_allowed(&entry.path),
+            EntryKind::Title(kind) => matches!(
+                kind,
+                citrus_core::detect::FileKind::Cia | citrus_core::detect::FileKind::Ncch
+            ),
+            _ => false,
+        };
         let destination = self.default_destination();
         self.form = match entry.kind {
-            EntryKind::Title(_) => Some(Form::Unpack(ExtractRequest::new(&entry.path))),
+            EntryKind::Title(kind) if extractable(kind) => {
+                Some(Form::Unpack(ExtractRequest::new(&entry.path)))
+            }
+            EntryKind::Title(_) => Some(Form::Inspect(entry.path.clone())),
+            EntryKind::Elf => Some(Form::New(NewRequest::new(&entry.path))),
+            EntryKind::Code => Some(Form::Decompress(DecompressRequest::new(&entry.path))),
             EntryKind::Project => Some(match BuildRequest::new(&entry.path) {
                 Ok(mut request) => {
                     request.destination = destination;
@@ -530,16 +559,20 @@ impl GuiState {
 
     /// Exports the selected project's code as an ELF beside it.
     pub fn export_elf(&mut self) {
-        let Some(Form::Build(request)) = &self.form else {
-            return;
+        let (subject, replace, keys) = match &self.form {
+            Some(Form::Build(request)) => (request.project.clone(), request.replace, None),
+            Some(Form::Unpack(request)) => {
+                (request.source.clone(), request.replace, self.key_file())
+            }
+            _ => return,
         };
         if self.job.is_some() || !self.elf_allowed {
             return;
         }
-        let elf = ExportElfRequest::new(&request.project);
-        let (what, action) = elf.action(None, request.replace);
+        let elf = ExportElfRequest::new(&subject);
+        let (what, action) = elf.action(keys, replace);
         self.building = Some(Built {
-            project: request.project.clone(),
+            project: subject,
             output: elf.output.clone(),
             target: None,
             kind: BuiltKind::Elf,
@@ -762,8 +795,10 @@ impl GuiState {
     pub fn enabled(&self) -> (bool, bool, bool, bool) {
         let idle = self.job.is_none();
         match self.listing.selected().map(|e| &e.kind) {
-            Some(EntryKind::Title(_)) => (idle, idle, idle, false),
+            Some(EntryKind::Title(kind)) => (idle, idle, idle && extractable(*kind), false),
             Some(EntryKind::Project) => (idle, false, false, idle),
+            // decompressing is the code's unpacking
+            Some(EntryKind::Code) => (false, false, idle, false),
             _ => (false, false, false, false),
         }
     }
@@ -808,13 +843,34 @@ impl GuiState {
         }
     }
 
-    /// Unpacks the selected title as its workbench form says.
+    /// Unpacks the selected title (or decompresses the selected code) as its form says.
     pub fn unpack(&mut self) {
         self.listing.resolve_selected();
         self.sync_form();
-        if matches!(self.form, Some(Form::Unpack(_))) {
+        if matches!(self.form, Some(Form::Unpack(_) | Form::Decompress(_))) {
             self.run_form();
         }
+    }
+
+    /// Makes a project from the selected ELF as its form says.
+    pub fn new_project(&mut self) {
+        self.listing.resolve_selected();
+        self.sync_form();
+        if matches!(self.form, Some(Form::New(_))) {
+            self.run_form();
+        }
+    }
+
+    /// Exports the key file in use to `output` in `format`; the native save dialog has already
+    /// asked before replacing a file.
+    pub fn export_keys(&mut self, output: PathBuf, format: citrustool::keys_cmd::ExportFormat) {
+        let mut request = KeysExportRequest::new(&output);
+        request.format = format;
+        request.replace = true;
+        let (what, action) = request.action(self.key_file());
+        self.setup_job = self.job.is_none();
+        self.subject = None;
+        self.start(what, action);
     }
 
     /// Builds the selected project as its workbench form says.
@@ -891,7 +947,32 @@ impl GuiState {
                 self.status = Some(Status::Error(format!("cannot build: {error}")));
                 return;
             }
+            Form::Inspect(_) => return,
             Form::Unpack(request) => (request.output_in(&dir), request.action(keys, &dir)),
+            Form::New(request) => {
+                let output = request.output_in(&dir);
+                self.building = Some(Built {
+                    project: output.clone(),
+                    output: output.clone(),
+                    target: None,
+                    kind: BuiltKind::New,
+                    destination: None,
+                    lines: Vec::new(),
+                });
+                (output, request.action(&dir))
+            }
+            Form::Decompress(request) => {
+                let output = request.output_in(&dir);
+                self.building = Some(Built {
+                    project: request.input.clone(),
+                    output: output.clone(),
+                    target: None,
+                    kind: BuiltKind::Plain,
+                    destination: None,
+                    lines: Vec::new(),
+                });
+                (output, request.action(&dir))
+            }
             Form::Build(request) => {
                 let output = request.output_in(&dir);
                 self.building = Some(Built {
@@ -905,9 +986,11 @@ impl GuiState {
                 (output, request.action(keys, &dir))
             }
         };
-        // an unpack selects the new project; a build keeps its project, whose card shows the result
+        // an unpack or a new project selects the new project; a build or a decompress keeps its
+        // subject, whose card shows the result
         self.select_after = Some(match &form {
             Form::Build(request) => request.project.clone(),
+            Form::Decompress(request) => request.input.clone(),
             _ => output,
         });
         self.subject = None;

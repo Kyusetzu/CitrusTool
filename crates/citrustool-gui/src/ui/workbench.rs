@@ -13,7 +13,7 @@ use crate::state::{BuiltKind, Form, GuiState, Pane};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::guide::{self, Target};
 use citrustool::front::listing::EntryKind;
-use citrustool::front::requests::{BUILD_MODES, BuildRequest, field};
+use citrustool::front::requests::{BUILD_MODES, BuildRequest, LOGO_CHOICES, LogoChoice, field};
 use citrustool::front::settings::{MOD_DESTINATIONS, ModDestination};
 
 /// The workbench for the selection: its job card with Info and Verify below, or (after one of
@@ -43,27 +43,248 @@ pub(super) fn workbench(ui: &mut Ui, state: &mut GuiState) {
     );
     ui.add_space(12.0);
     let title = matches!(entry.kind, EntryKind::Title(_));
-    let job = if title { "Unpack" } else { "Build" };
+    let job = match &state.form {
+        Some(Form::Build(_) | Form::Broken { .. }) => "Build",
+        Some(Form::New(_)) => "New project",
+        Some(Form::Decompress(_)) => "Decompress",
+        _ => "Unpack",
+    };
     if state.pane == Pane::Report && state.report.is_some() {
         report::report(ui, state, Some(job));
         return;
     }
-    if let Some(Form::Broken { error, .. }) = &state.form {
-        let error = error.clone();
-        card(ui, &p, |ui| {
-            ui.label(
-                RichText::new("This project cannot be built.")
-                    .family(FontFamily::Name(MEDIUM.into())),
-            );
-            ui.add(egui::Label::new(RichText::new(error).color(p.error)).wrap());
+    // a long card (New project with Advanced open) scrolls in a small window
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if let Some(Form::Broken { error, .. }) = &state.form {
+                let error = error.clone();
+                card(ui, &p, |ui| {
+                    ui.label(
+                        RichText::new("This project cannot be built.")
+                            .family(FontFamily::Name(MEDIUM.into())),
+                    );
+                    ui.add(egui::Label::new(RichText::new(error).color(p.error)).wrap());
+                });
+            } else {
+                match &state.form {
+                    Some(Form::Unpack(_)) => unpack_card(ui, &p, state),
+                    Some(Form::Build(_)) => build_card(ui, &p, state),
+                    Some(Form::New(_)) => new_card(ui, &p, state),
+                    Some(Form::Decompress(_)) => decompress_card(ui, &p, state),
+                    Some(Form::Inspect(_)) => card(ui, &p, |ui| {
+                        ui.add(egui::Label::new(RichText::new(guide::INSPECT_ONLY)).wrap());
+                    }),
+                    _ => {}
+                }
+            }
+            // Info and Verify read titles and projects; an ELF or plain code has neither
+            if matches!(entry.kind, EntryKind::Title(_) | EntryKind::Project) {
+                ui.add_space(12.0);
+                details_row(ui, &p, state, title);
+            }
         });
-    } else if title {
-        unpack_card(ui, &p, state);
-    } else {
-        build_card(ui, &p, state);
+}
+
+/// Making a project from the selected homebrew ELF, with `citrustool new`'s fields.
+fn new_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+    let browse_dir = state.listing.dir.clone();
+    let idle = state.running().is_none();
+    let built = state.built.clone();
+    let mut run = false;
+    let Some(Form::New(request)) = &mut state.form else {
+        return;
+    };
+    card(ui, p, |ui| {
+        ui.label(
+            RichText::new("Make a project from this homebrew ELF.")
+                .family(FontFamily::Name(MEDIUM.into())),
+        );
+        ui.add_space(10.0);
+        egui::Grid::new("new-fields")
+            .num_columns(2)
+            .spacing([16.0, 10.0])
+            .show(ui, |ui| {
+                let (changed, entered) = output_row(ui, p, &mut request.output, &browse_dir, false);
+                request.edited |= changed;
+                run |= entered;
+                text_row(
+                    ui,
+                    "Name",
+                    &mut request.name,
+                    "1 to 8 letters, digits, _ or -",
+                );
+                path_row(
+                    ui,
+                    p,
+                    "Icon",
+                    &mut request.icon,
+                    &browse_dir,
+                    Pick::File,
+                    "optional SMDH",
+                );
+                path_row(
+                    ui,
+                    p,
+                    "Banner",
+                    &mut request.banner,
+                    &browse_dir,
+                    Pick::File,
+                    "optional BNR",
+                );
+                path_row(
+                    ui,
+                    p,
+                    "RomFS folder",
+                    &mut request.romfs,
+                    &browse_dir,
+                    Pick::Folder,
+                    "optional",
+                );
+                ui.label("");
+                ui.checkbox(&mut request.replace, "Replace if it exists");
+                ui.end_row();
+            });
+        egui::CollapsingHeader::new(RichText::new("Advanced").color(p.on_surface_variant))
+            .id_salt("new-advanced")
+            .show(ui, |ui| {
+                egui::Grid::new("new-advanced-fields")
+                    .num_columns(2)
+                    .spacing([16.0, 10.0])
+                    .show(ui, |ui| {
+                        text_row(
+                            ui,
+                            "Title ID",
+                            &mut request.title_id,
+                            "starts with 00040000",
+                        );
+                        text_row(ui, "Product code", &mut request.product_code, "");
+                        text_row(
+                            ui,
+                            "Stack size",
+                            &mut request.stack_size,
+                            "a multiple of 0x1000",
+                        );
+                        ui.label("Logo");
+                        let choices: Vec<(LogoChoice, &str)> =
+                            LOGO_CHOICES.iter().map(|c| (*c, c.label())).collect();
+                        if let Some(choice) = segmented(ui, p, &choices, Some(request.logo)) {
+                            request.logo = choice;
+                        }
+                        ui.end_row();
+                        if request.logo == LogoChoice::File {
+                            path_row(
+                                ui,
+                                p,
+                                "Logo file",
+                                &mut request.logo_file,
+                                &browse_dir,
+                                Pick::File,
+                                "",
+                            );
+                        }
+                    });
+            });
+        ui.add_space(8.0);
+        if primary_button(ui, p, "Create project", "Make the project (N)", idle) {
+            run = true;
+        }
+        if let Some(built) = built.filter(|b| b.kind == BuiltKind::New) {
+            ui.add_space(12.0);
+            result(ui, p, &built, false);
+        }
+    });
+    if run {
+        state.run_form();
     }
-    ui.add_space(12.0);
-    details_row(ui, &p, state, title);
+}
+
+/// Decompressing the selected BLZ code, as `citrustool decompress` does.
+fn decompress_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+    let browse_dir = state.listing.dir.clone();
+    let idle = state.running().is_none();
+    let built = state.built.clone();
+    let mut run = false;
+    let Some(Form::Decompress(request)) = &mut state.form else {
+        return;
+    };
+    let input = request.input.clone();
+    card(ui, p, |ui| {
+        ui.label(
+            RichText::new("Decompress this code into plain code.")
+                .family(FontFamily::Name(MEDIUM.into())),
+        );
+        ui.add_space(10.0);
+        egui::Grid::new("decompress-fields")
+            .num_columns(2)
+            .spacing([16.0, 10.0])
+            .show(ui, |ui| {
+                let (changed, entered) = output_row(ui, p, &mut request.output, &browse_dir, true);
+                request.edited |= changed;
+                run |= entered;
+                ui.label("");
+                ui.checkbox(&mut request.replace, "Replace if it exists");
+                ui.end_row();
+            });
+        ui.add_space(8.0);
+        if primary_button(ui, p, "Decompress", "Decompress the code (X)", idle) {
+            run = true;
+        }
+        if let Some(built) = built.filter(|b| b.project == input) {
+            ui.add_space(12.0);
+            result(ui, p, &built, false);
+        }
+    });
+    if run {
+        state.run_form();
+    }
+}
+
+/// What a path row picks.
+#[derive(Clone, Copy)]
+enum Pick {
+    File,
+    Folder,
+}
+
+/// A labelled text row of a grid.
+fn text_row(ui: &mut Ui, label: &str, text: &mut String, hint: &str) {
+    let label = ui.label(label);
+    ui.add(egui::TextEdit::singleline(text).hint_text(hint))
+        .labelled_by(label.id);
+    ui.end_row();
+}
+
+/// A labelled path row of a grid with a Browse… button.
+fn path_row(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    text: &mut String,
+    browse_dir: &std::path::Path,
+    pick: Pick,
+    hint: &str,
+) {
+    let label = ui.label(label);
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(text)
+                .hint_text(hint)
+                .desired_width(ui.available_width() - BROWSE_WIDTH),
+        )
+        .labelled_by(label.id);
+        if ui.add(outlined(p, "Browse…")).clicked() {
+            let picker = rfd::FileDialog::new().set_directory(browse_dir);
+            let picked = match pick {
+                Pick::File => picker.pick_file(),
+                Pick::Folder => picker.pick_folder(),
+            };
+            if let Some(path) = picked {
+                *text = path.display().to_string();
+            }
+        }
+    });
+    ui.end_row();
 }
 
 /// The selected entry's file name, and its title ID when known.
@@ -138,12 +359,16 @@ fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let keys_missing = state.keys_count.is_none();
     let sendable = state.sendable().is_some();
     let console_set = state.settings.console.is_some();
+    let elf_allowed = state.elf_allowed;
+    let built = state.built.clone();
     let mut run = false;
     let mut open_setup = false;
     let mut send = false;
+    let mut elf = false;
     let Some(Form::Unpack(request)) = &mut state.form else {
         return;
     };
+    let source = request.source.clone();
     card(ui, p, |ui| {
         ui.label(
             RichText::new("Unpack into a project folder you can edit.")
@@ -169,9 +394,26 @@ fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 }
             });
         }
+        if elf_allowed {
+            egui::CollapsingHeader::new(RichText::new("Advanced").color(p.on_surface_variant))
+                .id_salt("unpack-advanced")
+                .show(ui, |ui| {
+                    if ui
+                        .add_enabled(idle, outlined(p, "Export code for Ghidra"))
+                        .on_hover_text("Writes the code as an ARM ELF beside the file (E)")
+                        .clicked()
+                    {
+                        elf = true;
+                    }
+                });
+        }
         ui.add_space(8.0);
         if primary_button(ui, p, "Unpack", "Unpack the title (X)", idle) {
             run = true;
+        }
+        if let Some(built) = built.filter(|b| b.project == source && b.kind == BuiltKind::Elf) {
+            ui.add_space(12.0);
+            result(ui, p, &built, false);
         }
         if sendable {
             ui.add_space(8.0);
@@ -186,6 +428,9 @@ fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     }
     if send {
         state.send_open = true;
+    }
+    if elf {
+        state.export_elf();
     }
     if run {
         state.run_form();
@@ -348,7 +593,10 @@ fn result(ui: &mut Ui, p: &Palette, built: &crate::state::Built, can_send: bool)
             ui.set_width(ui.available_width());
             let heading = match built.kind {
                 BuiltKind::File => format!("Built {}", file_name(&built.output)),
-                BuiltKind::Mod | BuiltKind::Elf => built.lines.first().cloned().unwrap_or_default(),
+                BuiltKind::New => format!("Created {}", file_name(&built.output)),
+                BuiltKind::Mod | BuiltKind::Elf | BuiltKind::Plain => {
+                    built.lines.first().cloned().unwrap_or_default()
+                }
             };
             ui.label(
                 RichText::new(heading)
@@ -366,6 +614,8 @@ fn result(ui: &mut Ui, p: &Palette, built: &crate::state::Built, can_send: bool)
             }
             let next = match built.kind {
                 BuiltKind::Elf => built.lines.get(1).cloned(),
+                BuiltKind::New => Some(guide::new_next_step().to_string()),
+                BuiltKind::Plain => None,
                 _ => built
                     .target
                     .map(|target| target.next_step_for(built.destination).to_string()),
