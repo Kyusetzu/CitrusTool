@@ -8,7 +8,7 @@ use citrus_core::project::Container;
 
 use crate::front::listing::project_title;
 use crate::front::requests::{BuildKind, BuildMode, BuildRequest};
-pub use crate::front::requests::{ExportElfRequest, SendChoice, SendRequest};
+pub use crate::front::requests::{ExportElfRequest, SEND_CHOICES, SendChoice, SendRequest};
 pub use crate::front::settings::{MOD_DESTINATIONS, ModDestination, Settings};
 use crate::front::title::TitleKind;
 use crate::ops::ModTarget;

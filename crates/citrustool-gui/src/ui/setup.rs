@@ -19,13 +19,14 @@ pub(super) fn setup(ui: &mut Ui, state: &mut GuiState) {
     let shown = key_file
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from("keys.txt"));
+    let azahar = state.azahar();
     let sections = guide::setup_sections(
         &shown,
         state.keys_count,
         key_file.as_deref().is_some_and(seeddb_ready),
         &guide::GUI_ACTIONS,
-        None,
-        None,
+        state.settings.console.as_deref(),
+        azahar.as_deref(),
     );
     let idle = state.running().is_none();
     let mut close = false;
@@ -50,7 +51,10 @@ pub(super) fn setup(ui: &mut Ui, state: &mut GuiState) {
                                     .family(FontFamily::Name(MEDIUM.into())),
                             );
                             if let Some(status) = &section.status {
-                                let colour = if status.starts_with("Ready") {
+                                let colour = if ["Ready", "Set", "Found"]
+                                    .iter()
+                                    .any(|word| status.starts_with(word))
+                                {
                                     p.ok
                                 } else {
                                     p.warn
@@ -64,9 +68,20 @@ pub(super) fn setup(ui: &mut Ui, state: &mut GuiState) {
                                     .wrap(),
                             );
                         }
-                        if section.title == "Keys" {
-                            ui.add_space(6.0);
-                            key_actions(ui, &p, state, idle);
+                        match section.title {
+                            "Keys" => {
+                                ui.add_space(6.0);
+                                key_actions(ui, &p, state, idle);
+                            }
+                            "Console" => {
+                                ui.add_space(6.0);
+                                console_fields(ui, &p, state, idle);
+                            }
+                            "Emulator" => {
+                                ui.add_space(6.0);
+                                emulator_folder(ui, &p, state);
+                            }
+                            _ => {}
                         }
                         ui.add_space(16.0);
                     }
@@ -128,6 +143,79 @@ fn key_actions(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: bool) {
         };
         ui.add(egui::Label::new(RichText::new(text).color(colour)).wrap());
     }
+}
+
+/// The 3DS on the network: its address, ftpd's port and the folder CIAs are copied to.
+fn console_fields(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: bool) {
+    let mut changed = false;
+    egui::Grid::new("console-fields")
+        .num_columns(2)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            let label = ui.label("Address");
+            let mut address = state.settings.console.clone().unwrap_or_default();
+            let field = ui
+                .add(egui::TextEdit::singleline(&mut address).hint_text("192.168.1.30"))
+                .labelled_by(label.id);
+            if field.changed() {
+                let address = address.trim();
+                state.settings.console = (!address.is_empty()).then(|| address.to_string());
+                changed = true;
+            }
+            ui.end_row();
+            let label = ui.label("FTP port");
+            let mut port = state.settings.ftp_port.to_string();
+            let field = ui
+                .add(egui::TextEdit::singleline(&mut port).desired_width(80.0))
+                .labelled_by(label.id);
+            if field.changed()
+                && let Ok(port) = port.trim().parse()
+            {
+                state.settings.ftp_port = port;
+                changed = true;
+            }
+            ui.end_row();
+            let label = ui.label("CIA folder");
+            let field = ui
+                .add(egui::TextEdit::singleline(&mut state.settings.cia_folder))
+                .labelled_by(label.id);
+            changed |= field.changed();
+            ui.end_row();
+        });
+    if changed {
+        state.save_settings();
+    }
+    let ready = idle && state.settings.console.is_some();
+    if ui
+        .add_enabled(ready, outlined(p, "Test connection"))
+        .on_hover_text("Logs in to ftpd on the 3DS and out again")
+        .clicked()
+    {
+        state.test_connection();
+    }
+    if let Some(result) = &state.console_result {
+        let (text, colour) = match result {
+            Status::Info(text) => (text, p.on_surface_variant),
+            Status::Error(text) => (text, p.error),
+        };
+        ui.add(egui::Label::new(RichText::new(text).color(colour)).wrap());
+    }
+}
+
+/// AzaharPlus's data folder, when it is not where CitrusTool looks.
+fn emulator_folder(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+    ui.horizontal_wrapped(|ui| {
+        if ui.add(outlined(p, "Choose folder…")).clicked()
+            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+        {
+            state.settings.azahar_dir = Some(dir);
+            state.save_settings();
+        }
+        if state.settings.azahar_dir.is_some() && ui.add(outlined(p, "Find it again")).clicked() {
+            state.settings.azahar_dir = None;
+            state.save_settings();
+        }
+    });
 }
 
 /// The light/dark switch: a segmented button of System, Light and Dark.

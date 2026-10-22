@@ -174,6 +174,92 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         )
         .show(ui, |ui| workbench::workbench(ui, state));
     setup::setup(ui, state);
+    send_choice(ui, state);
+    confirm(ui, state);
+}
+
+/// The choice behind "Send to 3DS": copy the CIA to the SD card over FTP or install it with FBI.
+fn send_choice(ui: &mut Ui, state: &mut GuiState) {
+    if !state.send_open {
+        return;
+    }
+    let p = palette(ui);
+    let name = state
+        .sendable()
+        .and_then(|cia| cia.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let mut chosen = None;
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::unique("citrustool-send")).show(ui.ctx(), |ui| {
+        ui.set_width(420.0);
+        ui.heading(format!("Send {name} to the 3DS"));
+        ui.add_space(12.0);
+        for choice in citrustool::front::guide::SEND_CHOICES {
+            if ui.add(outlined(&p, choice.label())).clicked() {
+                chosen = Some(*choice);
+            }
+        }
+        ui.add_space(12.0);
+        if ui
+            .add(outlined(&p, "Cancel"))
+            .on_hover_text("Esc")
+            .clicked()
+        {
+            close = true;
+        }
+    });
+    if modal.should_close() {
+        close = true;
+    }
+    if let Some(choice) = chosen {
+        state.send_open = false;
+        state.send(choice);
+    } else if close {
+        state.send_open = false;
+    }
+}
+
+/// Asks before a mod replaces files CitrusTool did not write.
+fn confirm(ui: &mut Ui, state: &mut GuiState) {
+    let Some(text) = state.confirm.as_ref().map(|c| c.text.clone()) else {
+        return;
+    };
+    let p = palette(ui);
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::unique("citrustool-confirm")).show(ui.ctx(), |ui| {
+        ui.set_width(480.0);
+        ui.heading("Replace the mod?");
+        ui.add_space(8.0);
+        ui.add(egui::Label::new(text).wrap());
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(filled(&p, "Replace"))
+                .on_hover_text("Enter")
+                .clicked()
+            {
+                answer = Some(true);
+            }
+            if ui
+                .add(outlined(&p, "Cancel"))
+                .on_hover_text("Esc")
+                .clicked()
+            {
+                answer = Some(false);
+            }
+        });
+        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            answer = Some(true);
+        }
+    });
+    if modal.should_close() {
+        answer.get_or_insert(false);
+    }
+    match answer {
+        Some(true) => state.confirm_replace(),
+        Some(false) => state.cancel_confirm(),
+        None => {}
+    }
 }
 
 /// Dropped files, the folder list's keys and the action letters (as in the TUI: X unpack,
@@ -191,7 +277,11 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
     if let Some(path) = dropped.first() {
         state.drop_path(path);
     }
-    if state.setup_open || ui.ctx().text_edit_focused() {
+    if state.setup_open
+        || state.send_open
+        || state.confirm.is_some()
+        || ui.ctx().text_edit_focused()
+    {
         return;
     }
     let pressed = |key| ui.ctx().input(|i| i.key_pressed(key));
@@ -243,6 +333,17 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
     }
     if pressed(egui::Key::S) {
         state.setup_open = true;
+    }
+    let idle = state.running().is_none();
+    if idle
+        && pressed(egui::Key::T)
+        && state.sendable().is_some()
+        && state.settings.console.is_some()
+    {
+        state.send_open = true;
+    }
+    if idle && pressed(egui::Key::E) {
+        state.export_elf();
     }
     if pressed(egui::Key::Escape) {
         state.pane = crate::state::Pane::Job;
@@ -328,7 +429,14 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
             } else {
                 ""
             };
-            ui.label(format!("{what} … {}s{closing}", elapsed.as_secs()));
+            let progress = state
+                .progress()
+                .map(|p| format!(" · {p}"))
+                .unwrap_or_default();
+            ui.label(format!(
+                "{what} … {}s{progress}{closing}",
+                elapsed.as_secs()
+            ));
             if ui.add(outlined(&p, "Cancel")).clicked() {
                 state.cancel();
             }
@@ -1160,6 +1268,166 @@ pub(crate) mod tests {
         harness.get_by_label(Target::Emulator.next_step());
         harness.get_by_label("Show in folder");
         harness.get_by_label(&f.dir.path().join("project-build.cia").display().to_string());
+    }
+
+    /// The fixture's project with one RomFS file edited, so it can become a mod.
+    fn edited(f: &Fixture) {
+        std::fs::write(f.dir.path().join("project/0000/romfs/a.txt"), b"edited").unwrap();
+    }
+
+    #[test]
+    fn mod_target_shows_destinations() {
+        let f = fixture();
+        edited(&f);
+        let settings_dir = tempfile::tempdir().unwrap();
+        let mut state = state_at(&f, "project/");
+        state.settings_file = Some(settings_dir.path().join("settings.toml"));
+        let mut harness = harness(state);
+        harness.get_by_label("As a mod (LayeredFS)").click();
+        harness.run();
+        // the top bar also has a "Folder" label: the destinations are the buttons
+        let button = egui::accesskit::Role::Button;
+        for label in ["AzaharPlus", "Folder", "SD card", "3DS (FTP)"] {
+            harness.get_by_role_and_label(button, label);
+        }
+        harness.get_by_label("1 files will be sent");
+        // without AzaharPlus the form starts on Folder; choosing another one is remembered
+        harness.get_by_role_and_label(button, "AzaharPlus").click();
+        harness.run();
+        let saved =
+            citrustool::front::settings::Settings::load(&settings_dir.path().join("settings.toml"));
+        assert_eq!(
+            saved.mod_destination,
+            Some(citrustool::front::settings::ModDestination::Azahar)
+        );
+    }
+
+    #[test]
+    fn mod_to_azahar_runs_and_says_what_next() {
+        let f = fixture();
+        edited(&f);
+        let az = tempfile::tempdir().unwrap();
+        let mut state = state_at(&f, "project/");
+        state.settings.azahar_dir = Some(az.path().to_path_buf());
+        let mut harness = harness(state);
+        harness.get_by_label("As a mod (LayeredFS)").click();
+        harness.run();
+        harness.get_by_label("AzaharPlus").click();
+        harness.run();
+        harness.get_by_label("Build").click();
+        harness.run();
+        let file = az.path().join("load/mods/0004000000ABC000/romfs/a.txt");
+        assert_eq!(std::fs::read(file).unwrap(), b"edited");
+        harness.get_by_label("Start the game in AzaharPlus; the mod is loaded automatically.");
+    }
+
+    #[test]
+    fn foreign_mod_asks_before_replacing() {
+        let f = fixture();
+        edited(&f);
+        let az = tempfile::tempdir().unwrap();
+        let title = az.path().join("load/mods/0004000000ABC000");
+        std::fs::create_dir_all(title.join("romfs")).unwrap();
+        std::fs::write(title.join("romfs/x.bin"), b"theirs").unwrap();
+        let mut state = state_at(&f, "project/");
+        state.settings.azahar_dir = Some(az.path().to_path_buf());
+        state.settings.mod_destination = Some(citrustool::front::settings::ModDestination::Azahar);
+        let mut harness = harness(state);
+        harness.get_by_label("As a mod (LayeredFS)").click();
+        harness.run();
+        harness.get_by_label("Build").click();
+        harness.run();
+        harness.get_by_label_contains("did not write");
+        assert!(title.join("romfs/x.bin").exists());
+        harness.get_by_label("Replace").click();
+        harness.run();
+        assert!(!title.join("romfs/x.bin").exists());
+        assert!(title.join("romfs/a.txt").exists());
+    }
+
+    #[test]
+    fn send_is_disabled_without_console() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label("Build").click();
+        harness.run();
+        harness.get_by_label("Send to 3DS");
+        harness.get_by_label("Set the console address in Setup");
+    }
+
+    #[test]
+    fn send_over_ftp_from_the_result() {
+        let f = fixture();
+        let console = citrustool::deliver::testing::FakeFtpd::start();
+        let (host, port) = console.addr.rsplit_once(':').unwrap();
+        let mut state = state_at(&f, "project/");
+        state.settings.console = Some(host.to_string());
+        state.settings.ftp_port = port.parse().unwrap();
+        let mut harness = harness(state);
+        harness.get_by_label("Build").click();
+        harness.run();
+        harness.get_by_label("Send to 3DS").click();
+        harness.run();
+        harness.get_by_label("Copy to SD card (FTP)").click();
+        harness.run();
+        harness.get_by_label_contains("sent project-build.cia to");
+        assert!(console.root.path().join("cias/project-build.cia").is_file());
+    }
+
+    #[test]
+    fn a_cia_in_the_list_can_be_sent_too() {
+        let f = fixture();
+        let harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Send to 3DS");
+    }
+
+    #[test]
+    fn export_code_for_ghidra() {
+        use citrus_core::test_support::cia::{CiaSpec, build_cia};
+        use citrus_core::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
+        let f = fixture();
+        // a title whose code fills its ExHeader code set: 0x10 text, 2 rodata and 1 data pages
+        let keys = dummy_keys();
+        let mut cxi = NcchSpec::sample_cxi_with_romfs(false);
+        cxi.exefs_files[0].1 = (0..0x13000u32).map(|i| (i * 7) as u8).collect();
+        let mut spec = CiaSpec::sample_with_romfs(&keys, false);
+        spec.contents[0].data = build_ncch_spec(&cxi, &keys);
+        let cia = f.dir.path().join("full.cia");
+        std::fs::write(&cia, build_cia(&spec, &keys)).unwrap();
+        citrustool::ops::extract(
+            &cia,
+            &f.dir.path().join("code"),
+            Some(&f.keys),
+            false,
+            &citrus_core::output::Cancel::default(),
+        )
+        .unwrap();
+        let mut harness = harness(state_at(&f, "code/"));
+        harness.get_by_label("Advanced").click();
+        harness.run();
+        harness.get_by_label("Export code for Ghidra").click();
+        harness.run();
+        assert!(f.dir.path().join("code.elf").is_file());
+        harness.get_by_label_contains("Import it in Ghidra");
+    }
+
+    #[test]
+    fn setup_shows_console_and_emulator() {
+        let f = fixture();
+        let settings_dir = tempfile::tempdir().unwrap();
+        let mut state = state_at(&f, "..");
+        state.settings_file = Some(settings_dir.path().join("settings.toml"));
+        state.setup_open = true;
+        let mut harness = harness(state);
+        harness.get_by_label("Console");
+        harness.get_by_label("Emulator");
+        harness.get_by_label("Test connection");
+        let state = harness.state_mut();
+        state.settings.console = Some("192.168.1.30".into());
+        state.save_settings();
+        let saved =
+            citrustool::front::settings::Settings::load(&settings_dir.path().join("settings.toml"));
+        assert_eq!(saved.console.as_deref(), Some("192.168.1.30"));
     }
 
     #[test]

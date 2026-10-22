@@ -348,6 +348,9 @@ pub enum SendChoice {
     Fbi,
 }
 
+/// The ways a CIA goes to the 3DS, in the order a UI offers them.
+pub const SEND_CHOICES: &[SendChoice] = &[SendChoice::FtpToSd, SendChoice::Fbi];
+
 impl SendChoice {
     pub fn label(self) -> &'static str {
         match self {

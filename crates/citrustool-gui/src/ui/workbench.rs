@@ -9,11 +9,12 @@ use super::report;
 use super::{
     BROWSE_WIDTH, PILL, file_name, filled, outlined, paint_state_layer, palette, segmented, tonal,
 };
-use crate::state::{Form, GuiState, Pane};
+use crate::state::{BuiltKind, Form, GuiState, Pane};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::guide::{self, Target};
 use citrustool::front::listing::EntryKind;
 use citrustool::front::requests::{BUILD_MODES, BuildRequest, field};
+use citrustool::front::settings::{MOD_DESTINATIONS, ModDestination};
 
 /// The workbench for the selection: its job card with Info and Verify below, or (after one of
 /// them) their report, which then has the room.
@@ -135,8 +136,11 @@ fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let browse_dir = state.listing.dir.clone();
     let idle = state.running().is_none();
     let keys_missing = state.keys_count.is_none();
+    let sendable = state.sendable().is_some();
+    let console_set = state.settings.console.is_some();
     let mut run = false;
     let mut open_setup = false;
+    let mut send = false;
     let Some(Form::Unpack(request)) = &mut state.form else {
         return;
     };
@@ -169,99 +173,247 @@ fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         if primary_button(ui, p, "Unpack", "Unpack the title (X)", idle) {
             run = true;
         }
+        if sendable {
+            ui.add_space(8.0);
+            send = send_button(ui, p, idle && console_set);
+            if !console_set {
+                no_console_hint(ui, p);
+            }
+        }
     });
     if open_setup {
         state.setup_open = true;
+    }
+    if send {
+        state.send_open = true;
     }
     if run {
         state.run_form();
     }
 }
 
-/// Building the selected project into an installable file.
+/// Building the selected project into an installable file, or sending its changes as a mod.
 fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let browse_dir = state.listing.dir.clone();
     let idle = state.running().is_none();
     let built = state.built.clone();
+    let blocked = state.blocked();
+    let elf_allowed = state.elf_allowed;
+    let console_set = state.settings.console.is_some();
+    let is_mod = matches!(&state.form, Some(Form::Build(r)) if r.target == Target::Mod);
+    let preview = if is_mod {
+        state.preview().cloned()
+    } else {
+        None
+    };
+    let mut chosen_target = None;
+    let mut chosen_destination = None;
     let mut run = false;
+    let mut elf = false;
+    let mut send = false;
     let Some(Form::Build(request)) = &mut state.form else {
         return;
     };
     let project = request.project.clone();
     card(ui, p, |ui| {
         ui.label(
-            RichText::new("Pack the project into an installable file.")
+            RichText::new("Pack the project into an installable file, or send only its changes.")
                 .family(FontFamily::Name(MEDIUM.into())),
         );
         ui.add_space(10.0);
-        target_switch(ui, p, request);
+        chosen_target = target_switch(ui, p, request);
         if let Some(target) = guide::target_of(request) {
             ui.add(
                 egui::Label::new(RichText::new(target.explain()).color(p.on_surface_variant))
                     .wrap(),
             );
         }
+        if is_mod {
+            ui.add_space(10.0);
+            ui.label(RichText::new("Send to").color(p.on_surface_variant));
+            let choices: Vec<(ModDestination, &str)> =
+                MOD_DESTINATIONS.iter().map(|d| (*d, d.label())).collect();
+            chosen_destination = segmented(ui, p, &choices, Some(request.destination));
+            match &preview {
+                Some(Ok(preview)) => {
+                    ui.label(format!("{} files will be sent", preview.files));
+                    for line in &preview.not_exported {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("not sent: {line}")).color(p.warn),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+                Some(Err(error)) => {
+                    ui.add(egui::Label::new(RichText::new(error).color(p.warn)).wrap());
+                }
+                None => {}
+            }
+            if let Some(reason) = blocked {
+                ui.add(egui::Label::new(RichText::new(reason).color(p.warn)).wrap());
+            }
+        }
         ui.add_space(10.0);
+        let shows_output = !is_mod
+            || matches!(
+                request.destination,
+                ModDestination::Folder | ModDestination::SdCard
+            );
         egui::Grid::new("build-fields")
             .num_columns(2)
             .spacing([16.0, 10.0])
             .show(ui, |ui| {
-                let (changed, entered) = output_row(ui, p, &mut request.output, &browse_dir, true);
-                if changed {
-                    request.edited = true;
+                if shows_output {
+                    let (changed, entered) =
+                        output_row(ui, p, &mut request.output, &browse_dir, !is_mod);
+                    if changed {
+                        request.edited = true;
+                    }
+                    run |= entered;
                 }
-                run |= entered;
                 ui.label("");
                 ui.checkbox(&mut request.replace, "Replace if it exists");
                 ui.end_row();
-                ui.label("");
-                ui.checkbox(&mut request.verify, "Verify after building");
-                ui.end_row();
+                if !is_mod {
+                    ui.label("");
+                    ui.checkbox(&mut request.verify, "Verify after building");
+                    ui.end_row();
+                }
             });
         egui::CollapsingHeader::new(RichText::new("Advanced").color(p.on_surface_variant))
             .id_salt("build-advanced")
-            .show(ui, |ui| advanced(ui, p, request));
+            .show(ui, |ui| {
+                if !is_mod {
+                    advanced(ui, p, request);
+                }
+                if elf_allowed {
+                    ui.add_space(6.0);
+                    if ui
+                        .add_enabled(idle, outlined(p, "Export code for Ghidra"))
+                        .on_hover_text("Writes the code as an ARM ELF beside the project (E)")
+                        .clicked()
+                    {
+                        elf = true;
+                    }
+                }
+            });
         ui.add_space(8.0);
-        if primary_button(ui, p, "Build", "Build the project (B)", idle) {
+        let (label, hint) = if is_mod {
+            ("Build", "Send the changes as a mod (B)")
+        } else {
+            ("Build", "Build the project (B)")
+        };
+        if primary_button(ui, p, label, hint, idle && blocked.is_none()) {
             run = true;
         }
         if let Some(built) = built.filter(|b| b.project == project) {
             ui.add_space(12.0);
-            result(ui, p, &built);
+            send |= result(ui, p, &built, console_set && idle);
         }
     });
+    if let Some(target) = chosen_target {
+        state.choose_target(target);
+    }
+    if let Some(destination) = chosen_destination {
+        state.choose_destination(destination);
+    }
+    if elf {
+        state.export_elf();
+    }
+    if send {
+        state.send_open = true;
+    }
     if run {
         state.run_form();
     }
 }
 
-/// The end of the loop: the built file, where it is, and what to do with it.
-fn result(ui: &mut Ui, p: &Palette, built: &crate::state::Built) {
+/// The end of the loop: what was made, where it is, and what to do with it. Whether the user
+/// asked to send the built CIA to the 3DS.
+fn result(ui: &mut Ui, p: &Palette, built: &crate::state::Built, can_send: bool) -> bool {
+    let mut send = false;
     Frame::new()
         .fill(p.container)
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let heading = match built.kind {
+                BuiltKind::File => format!("Built {}", file_name(&built.output)),
+                BuiltKind::Mod | BuiltKind::Elf => built.lines.first().cloned().unwrap_or_default(),
+            };
             ui.label(
-                RichText::new(format!("Built {}", file_name(&built.output)))
+                RichText::new(heading)
                     .color(p.ok)
                     .family(FontFamily::Name(MEDIUM.into())),
             );
-            ui.add(
-                egui::Label::new(
-                    RichText::new(built.output.display().to_string()).color(p.on_surface_variant),
-                )
-                .wrap(),
-            );
-            if let Some(target) = built.target {
-                ui.add(egui::Label::new(RichText::new(target.next_step())).wrap());
+            if !built.output.as_os_str().is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(built.output.display().to_string())
+                            .color(p.on_surface_variant),
+                    )
+                    .wrap(),
+                );
+            }
+            let next = match built.kind {
+                BuiltKind::Elf => built.lines.get(1).cloned(),
+                _ => built
+                    .target
+                    .map(|target| target.next_step_for(built.destination).to_string()),
+            };
+            if let Some(next) = next {
+                ui.add(egui::Label::new(RichText::new(next)).wrap());
             }
             ui.add_space(6.0);
-            if ui.add(outlined(p, "Show in folder")).clicked() {
-                show_in_folder(&built.output);
+            ui.horizontal_wrapped(|ui| {
+                if built.output.exists() && ui.add(outlined(p, "Show in folder")).clicked() {
+                    if built.output.is_dir() {
+                        open_folder(&built.output);
+                    } else {
+                        show_in_folder(&built.output);
+                    }
+                }
+                let cia = built.kind == BuiltKind::File
+                    && built
+                        .output
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("cia"));
+                if cia && send_button(ui, p, can_send) {
+                    send = true;
+                }
+            });
+            if !can_send && built.kind == BuiltKind::File {
+                no_console_hint(ui, p);
             }
         });
+    send
+}
+
+/// "Send to 3DS": opens the choice between copying and installing. Whether it was clicked.
+fn send_button(ui: &mut Ui, p: &Palette, enabled: bool) -> bool {
+    ui.add_enabled(enabled, outlined(p, "Send to 3DS"))
+        .on_hover_text("Copy it to the SD card or install it with FBI (T)")
+        .clicked()
+}
+
+/// Why "Send to 3DS" is off.
+fn no_console_hint(ui: &mut Ui, p: &Palette) {
+    ui.label(RichText::new("Set the console address in Setup").color(p.on_surface_variant));
+}
+
+/// Opens `dir` in the system's file manager.
+fn open_folder(dir: &std::path::Path) {
+    let opener = if cfg!(target_os = "windows") {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(opener).arg(dir).spawn();
 }
 
 /// Opens the folder holding `file` in the system's file manager.
@@ -278,14 +430,12 @@ fn show_in_folder(file: &std::path::Path) {
     let _ = std::process::Command::new(opener).arg(dir).spawn();
 }
 
-/// The build targets as a segmented button.
-fn target_switch(ui: &mut Ui, p: &Palette, request: &mut BuildRequest) {
+/// The build targets as a segmented button; the one chosen this frame.
+fn target_switch(ui: &mut Ui, p: &Palette, request: &mut BuildRequest) -> Option<Target> {
     let targets = guide::targets(request);
     let current = guide::target_of(request);
     let choices: Vec<(Target, &str)> = targets.iter().map(|t| (*t, t.label())).collect();
-    if let Some(chosen) = segmented(ui, p, &choices, current) {
-        chosen.apply(request);
-    }
+    segmented(ui, p, &choices, current)
 }
 
 /// The crypto mode and the kind to build, for builds the targets do not cover.

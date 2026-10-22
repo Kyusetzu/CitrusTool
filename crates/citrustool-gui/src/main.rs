@@ -43,6 +43,14 @@ fn main() -> ExitCode {
     state.default_keys = true;
     state.reread_keys();
     state.theme_file = citrus_core::keys::default_config_dir().map(|d| d.join(THEME_FILE));
+    state.settings_file = citrus_core::keys::default_config_dir()
+        .map(|d| d.join(citrustool::front::settings::SETTINGS_FILE));
+    if let Some(file) = &state.settings_file {
+        state.settings = citrustool::front::settings::Settings::load(file);
+    }
+    state.places = Some(citrustool::deliver::places::PlacesEnv::current());
+    state.mount_roots = citrustool::deliver::places::default_mount_roots();
+    state.refresh_sd_cards();
     if let Some(file) = &state.theme_file {
         state.theme = citrustool_gui::theme::load_preference(file);
     }

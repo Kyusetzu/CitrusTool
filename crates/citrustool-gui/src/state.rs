@@ -6,10 +6,16 @@ use std::time::Instant;
 
 use anyhow::Result;
 use citrus_core::output::Cancel;
+use citrustool::deliver::Progress;
+use citrustool::deliver::places::{PlacesEnv, find_azahar, find_sd_cards};
+use citrustool::front::guide::ModPreview;
 use citrustool::front::guide::{self, Target};
 use citrustool::front::jobs::Job;
 use citrustool::front::listing::{DETECT_PER_TICK, DETECT_TIME_PER_TICK, EntryKind, Listing};
-use citrustool::front::requests::{BuildRequest, ExtractRequest};
+use citrustool::front::requests::{
+    BuildRequest, ExportElfRequest, ExtractRequest, SendChoice, SendRequest,
+};
+use citrustool::front::settings::{ModDestination, Settings};
 use citrustool::front::setup;
 use citrustool::front::summary::Summary;
 use citrustool::front::tone::{Tone, exceptions, verify_tones};
@@ -171,12 +177,35 @@ pub enum Pane {
     Report,
 }
 
-/// A finished build: where its file went and what it was built for.
+/// What a finished card action produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltKind {
+    /// An installable file (CIA, CCI, NCCH).
+    File,
+    /// A mod sent to a destination.
+    Mod,
+    /// The project's code as an ELF.
+    Elf,
+}
+
+/// A finished build: where its result went and what it was built for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Built {
     pub project: PathBuf,
+    /// The file or folder written; empty for a mod sent over FTP.
     pub output: PathBuf,
     pub target: Option<Target>,
+    pub kind: BuiltKind,
+    /// Where a mod went.
+    pub destination: Option<ModDestination>,
+    /// The action's report text, line by line (filled in when it ends).
+    pub lines: Vec<String>,
+}
+
+/// A destination holds a mod CitrusTool may only replace after the user agreed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confirm {
+    pub text: String,
 }
 
 pub struct GuiState {
@@ -213,6 +242,27 @@ pub struct GuiState {
     pub theme: eframe::egui::ThemePreference,
     /// Where the theme choice is remembered (none in tests).
     pub theme_file: Option<PathBuf>,
+    /// The console, AzaharPlus and the last mod destination.
+    pub settings: Settings,
+    /// Where `settings` are remembered (none in tests).
+    pub settings_file: Option<PathBuf>,
+    /// Where to look for AzaharPlus besides `settings` (none in tests, so they never find the
+    /// owner's emulator).
+    pub places: Option<PlacesEnv>,
+    /// Where SD cards are mounted (none in tests).
+    pub mount_roots: Vec<PathBuf>,
+    /// The SD cards found when the mod destinations were last shown.
+    pub sd_cards: Vec<PathBuf>,
+    /// A replace waiting for the user's yes.
+    pub confirm: Option<Confirm>,
+    /// The "Send to 3DS" choice is open.
+    pub send_open: bool,
+    /// What Setup's "Test connection" found.
+    pub console_result: Option<Status>,
+    /// What a mod export of the selected project would send (computed once per project).
+    pub mod_preview: Option<(PathBuf, std::result::Result<ModPreview, String>)>,
+    /// The selected project has game code (it can become a mod and export an ELF).
+    pub elf_allowed: bool,
     job: Option<(Job, Instant)>,
     /// The entry the running action reports on (info and verify).
     subject: Option<PathBuf>,
@@ -226,6 +276,8 @@ pub struct GuiState {
     card_job: bool,
     /// The running action is a Setup action.
     setup_job: bool,
+    /// The running action is Setup's connection test.
+    console_job: bool,
     /// The window was asked to close while an action ran; when.
     closing: Option<Instant>,
 }
@@ -263,6 +315,16 @@ impl GuiState {
             reveal_selection: true,
             theme: eframe::egui::ThemePreference::System,
             theme_file: None,
+            settings: Settings::default(),
+            settings_file: None,
+            places: None,
+            mount_roots: Vec::new(),
+            sd_cards: Vec::new(),
+            confirm: None,
+            send_open: false,
+            console_result: None,
+            mod_preview: None,
+            elf_allowed: false,
             job: None,
             subject: None,
             select_after: None,
@@ -270,6 +332,7 @@ impl GuiState {
             rereads_keys: false,
             card_job: false,
             setup_job: false,
+            console_job: false,
             closing: None,
         }
     }
@@ -303,10 +366,15 @@ impl GuiState {
             return;
         }
         self.pane = Pane::Job;
+        self.mod_preview = None;
+        self.elf_allowed =
+            matches!(entry.kind, EntryKind::Project) && guide::elf_allowed(&entry.path);
+        let destination = self.default_destination();
         self.form = match entry.kind {
             EntryKind::Title(_) => Some(Form::Unpack(ExtractRequest::new(&entry.path))),
             EntryKind::Project => Some(match BuildRequest::new(&entry.path) {
                 Ok(mut request) => {
+                    request.destination = destination;
                     Target::Emulator.apply(&mut request);
                     Form::Build(request)
                 }
@@ -333,6 +401,194 @@ impl GuiState {
         }
     }
 
+    /// AzaharPlus's user folder: the one in the settings, or the one found on this machine.
+    pub fn azahar(&self) -> Option<PathBuf> {
+        let chosen = self.settings.azahar_dir.as_deref();
+        match &self.places {
+            Some(env) => find_azahar(env, chosen),
+            None => chosen.filter(|dir| dir.is_dir()).map(Path::to_path_buf),
+        }
+    }
+
+    /// The destination a new mod form starts with: the last one used, else AzaharPlus if it is
+    /// here, else a folder.
+    pub fn default_destination(&self) -> ModDestination {
+        self.settings
+            .mod_destination
+            .unwrap_or(if self.azahar().is_some() {
+                ModDestination::Azahar
+            } else {
+                ModDestination::Folder
+            })
+    }
+
+    /// Writes the settings; a failure goes to the status line.
+    pub fn save_settings(&mut self) {
+        if let Some(file) = &self.settings_file
+            && let Err(err) = self.settings.save(file)
+        {
+            self.status = Some(Status::Error(format!(
+                "cannot remember the settings in {}: {err}",
+                file.display()
+            )));
+        }
+    }
+
+    /// Looks for mounted SD cards again.
+    pub fn refresh_sd_cards(&mut self) {
+        self.sd_cards = find_sd_cards(&self.mount_roots);
+    }
+
+    /// Chooses `target` for the build form; the mod target looks for SD cards and its preview.
+    pub fn choose_target(&mut self, target: Target) {
+        if target == Target::Mod {
+            self.refresh_sd_cards();
+        }
+        let cards = self.sd_cards.clone();
+        if let Some(Form::Build(request)) = &mut self.form {
+            target.apply(request);
+            if target == Target::Mod {
+                let destination = request.destination;
+                request.set_destination(destination, &cards);
+            }
+        }
+        if target == Target::Mod {
+            self.preview();
+        }
+    }
+
+    /// Chooses where the mod goes and remembers it.
+    pub fn choose_destination(&mut self, destination: ModDestination) {
+        let cards = self.sd_cards.clone();
+        if let Some(Form::Build(request)) = &mut self.form {
+            request.set_destination(destination, &cards);
+        }
+        self.settings.mod_destination = Some(destination);
+        self.save_settings();
+    }
+
+    /// What a mod export of the build form's project would send; computed once per project.
+    pub fn preview(&mut self) -> Option<&std::result::Result<ModPreview, String>> {
+        let Some(Form::Build(request)) = &self.form else {
+            return None;
+        };
+        let project = request.project.clone();
+        if self.mod_preview.as_ref().is_none_or(|(p, _)| *p != project) {
+            let preview = guide::mod_preview(&project);
+            self.mod_preview = Some((project, preview));
+        }
+        self.mod_preview.as_ref().map(|(_, preview)| preview)
+    }
+
+    /// Why the build form cannot run now, if it cannot (a mod destination that is not ready).
+    pub fn blocked(&self) -> Option<&'static str> {
+        let Some(Form::Build(request)) = &self.form else {
+            return None;
+        };
+        if request.target != Target::Mod {
+            return None;
+        }
+        guide::destination_target(request, &self.settings, self.azahar(), &self.listing.dir).err()
+    }
+
+    /// The CIA "Send to 3DS" sends: the selected one, or the one the selected project was just
+    /// built into.
+    pub fn sendable(&self) -> Option<PathBuf> {
+        let entry = self.listing.selected()?;
+        match &entry.kind {
+            EntryKind::Title(citrus_core::detect::FileKind::Cia) => Some(entry.path.clone()),
+            EntryKind::Project => self
+                .built
+                .as_ref()
+                .filter(|built| built.project == entry.path && built.kind == BuiltKind::File)
+                .map(|built| built.output.clone())
+                .filter(|output| {
+                    output
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("cia"))
+                }),
+            _ => None,
+        }
+    }
+
+    /// Sends the sendable CIA to the 3DS.
+    pub fn send(&mut self, choice: SendChoice) {
+        let Some(cia) = self.sendable() else { return };
+        if self.job.is_some() {
+            return;
+        }
+        let request = SendRequest::new(&cia, choice);
+        match request.action(&self.settings) {
+            Err(reason) => self.status = Some(Status::Error(reason.to_string())),
+            Ok((what, action)) => {
+                self.subject = None;
+                self.card_job = true;
+                self.start_with(what, Some(request.progress.clone()), action);
+            }
+        }
+    }
+
+    /// Exports the selected project's code as an ELF beside it.
+    pub fn export_elf(&mut self) {
+        let Some(Form::Build(request)) = &self.form else {
+            return;
+        };
+        if self.job.is_some() || !self.elf_allowed {
+            return;
+        }
+        let elf = ExportElfRequest::new(&request.project);
+        let (what, action) = elf.action(request.replace);
+        self.building = Some(Built {
+            project: request.project.clone(),
+            output: elf.output.clone(),
+            target: None,
+            kind: BuiltKind::Elf,
+            destination: None,
+            lines: Vec::new(),
+        });
+        self.subject = None;
+        self.card_job = true;
+        self.start(what, action);
+    }
+
+    /// The user agreed to replace the mod: runs the build form again, replacing.
+    pub fn confirm_replace(&mut self) {
+        if self.confirm.take().is_some() {
+            self.run_form_with(true);
+        }
+    }
+
+    /// The user declined to replace the mod.
+    pub fn cancel_confirm(&mut self) {
+        if self.confirm.take().is_some() {
+            self.status = Some(Status::Info("nothing was replaced".into()));
+        }
+    }
+
+    /// Setup's "Test connection": logs in to the console's FTP server and out again.
+    pub fn test_connection(&mut self) {
+        let Some(console) = self.settings.console.clone() else {
+            self.console_result = Some(Status::Error("Enter the console's address first".into()));
+            return;
+        };
+        let addr = format!("{console}:{}", self.settings.ftp_port);
+        self.console_job = self.job.is_none();
+        self.subject = None;
+        self.start("test connection", move |_| {
+            citrustool::deliver::ftp::test_connection(&addr, citrustool::ops::NET_TIMEOUT)
+                .map(|text| Outcome {
+                    text,
+                    ..Outcome::default()
+                })
+                .map_err(anyhow::Error::from)
+        });
+    }
+
+    /// How far the running action has got, if it reports progress.
+    pub fn progress(&self) -> Option<String> {
+        self.job.as_ref().and_then(|(job, _)| job.progress())
+    }
+
     /// Whether something still needs frames: a running action or files not yet detected.
     pub fn is_busy(&self) -> bool {
         self.job.is_some() || self.listing.has_pending()
@@ -357,7 +613,15 @@ impl GuiState {
         if std::mem::take(&mut self.rereads_keys) {
             self.reread_keys();
         }
-        let building = self.building.take();
+        let mut building = self.building.take();
+        if let (Some(built), Ok(outcome)) = (&mut building, &result) {
+            built.lines = outcome
+                .text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| line.trim().to_string())
+                .collect();
+        }
         match &result {
             Ok(outcome) if outcome.failure.is_none() => self.built = building,
             // a failed build shows no earlier result
@@ -365,6 +629,12 @@ impl GuiState {
             _ => {}
         }
         let card_job = std::mem::take(&mut self.card_job);
+        if std::mem::take(&mut self.console_job) {
+            self.console_result = Some(match &result {
+                Ok(outcome) => Status::Info(outcome.text.trim().to_string()),
+                Err(err) => Status::Error(format!("{err:#}")),
+            });
+        }
         if std::mem::take(&mut self.setup_job) {
             self.setup_result = Some(match &result {
                 Ok(outcome) => {
@@ -375,6 +645,23 @@ impl GuiState {
             });
         }
         match result {
+            Err(err)
+                if card_job
+                    && err
+                        .downcast_ref::<citrustool::ops::NeedsConfirmation>()
+                        .is_some() =>
+            {
+                let text = err
+                    .downcast_ref::<citrustool::ops::NeedsConfirmation>()
+                    .map(|needs| needs.0.clone())
+                    .unwrap_or_default();
+                self.select_after = None;
+                self.status = Some(Status::Info(format!(
+                    "{}: waiting for your answer",
+                    job.what
+                )));
+                self.confirm = Some(Confirm { text });
+            }
             Err(err) if job.is_cancelled() && citrustool::is_cancelled(&err) => {
                 self.select_after = None;
                 self.status = Some(Status::Info(format!("{}: cancelled", job.what)));
@@ -419,6 +706,16 @@ impl GuiState {
         what: impl Into<String>,
         f: impl FnOnce(&Cancel) -> Result<Outcome> + Send + 'static,
     ) {
+        self.start_with(what, None, f);
+    }
+
+    /// [`GuiState::start`], with the progress `f` reports to.
+    pub fn start_with(
+        &mut self,
+        what: impl Into<String>,
+        progress: Option<Progress>,
+        f: impl FnOnce(&Cancel) -> Result<Outcome> + Send + 'static,
+    ) {
         if self.job.is_some() {
             return;
         }
@@ -427,6 +724,10 @@ impl GuiState {
             Job::now(what, f)
         } else {
             Job::spawn(what, f)
+        };
+        let job = match progress {
+            Some(progress) => job.with_progress(progress),
+            None => job,
         };
         self.job = Some((job, Instant::now()));
         self.tick();
@@ -528,12 +829,56 @@ impl GuiState {
     /// Runs the workbench form; a relative output is taken in the browsed folder, and the new
     /// entry is selected when it succeeds.
     pub fn run_form(&mut self) {
+        self.run_form_with(false);
+    }
+
+    /// [`GuiState::run_form`]; `replace` replaces a mod even if this project did not write it.
+    fn run_form_with(&mut self, replace: bool) {
         if self.job.is_some() {
             return;
         }
-        let Some(form) = self.form.clone() else {
+        let Some(mut form) = self.form.clone() else {
             return;
         };
+        if let Form::Build(request) = &mut form
+            && request.target == Target::Mod
+        {
+            request.replace |= replace;
+            let target = match guide::destination_target(
+                request,
+                &self.settings,
+                self.azahar(),
+                &self.listing.dir,
+            ) {
+                Ok(target) => target,
+                Err(reason) => {
+                    self.status = Some(Status::Error(reason.to_string()));
+                    return;
+                }
+            };
+            let output = match &target {
+                citrustool::ops::ModTarget::Folder(path)
+                | citrustool::ops::ModTarget::SdCard(path)
+                | citrustool::ops::ModTarget::Azahar(path) => path.clone(),
+                citrustool::ops::ModTarget::Ftp(_) => PathBuf::new(),
+            };
+            self.building = Some(Built {
+                project: request.project.clone(),
+                output,
+                target: Some(Target::Mod),
+                kind: BuiltKind::Mod,
+                destination: Some(request.destination),
+                lines: Vec::new(),
+            });
+            let (what, action) = request.mod_action(target);
+            self.select_after = Some(request.project.clone());
+            self.subject = None;
+            self.pane = Pane::Job;
+            self.card_job = true;
+            let progress = request.progress.clone();
+            self.start_with(what, Some(progress), action);
+            return;
+        }
         let dir = self.listing.dir.clone();
         let keys = self.key_file();
         let (output, (what, action)) = match &form {
@@ -548,6 +893,9 @@ impl GuiState {
                     project: request.project.clone(),
                     output: output.clone(),
                     target: guide::target_of(request),
+                    kind: BuiltKind::File,
+                    destination: None,
+                    lines: Vec::new(),
                 });
                 (output, request.action(keys, &dir))
             }
