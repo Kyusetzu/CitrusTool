@@ -41,6 +41,11 @@ everything again. Details, other systems and building by hand: [docs/install.md]
    - **For the emulator**: an unencrypted CIA. AzaharPlus and Azahar load only unencrypted titles.
    - **For the console**: a CIA with its original encryption.
    - **Game card image**: a `.cci` (games only).
+   - **As a mod (LayeredFS)**: only the changed files, straight into AzaharPlus, onto an SD card
+     or over FTP onto the 3DS, where Luma3DS loads them. The installed game stays as it is.
+
+   A built CIA goes to the 3DS with **Send to 3DS**: copied onto the SD card over FTP, or
+   installed directly with FBI. See [Sending to the 3DS](docs/install.md#sending-to-the-3ds).
 
 On the command line the same steps are:
 
@@ -49,6 +54,8 @@ citrustool keys derive <dump-folder>
 citrustool extract game.cia -o "Game v1.0.0"
 citrustool build "Game v1.0.0" -o game-modified.cia          # unencrypted, for the emulator
 citrustool build "Game v1.0.0" -o game.cia --keep-crypto      # for a console
+citrustool layeredfs "Game v1.0.0" --to azahar                # the changes as a mod
+citrustool send game-modified.cia --fbi 192.168.1.30          # install on the 3DS
 ```
 
 `citrustool --help` lists every command, including `info`, `verify`, `layeredfs` (Luma3DS

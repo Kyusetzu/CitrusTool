@@ -65,6 +65,29 @@ The keys land in CitrusTool's config folder:
 `CITRUSTOOL_CONFIG_DIR` points CitrusTool at another folder. The folder holds `keys.txt`,
 `seeddb.bin` and the GUI's light/dark choice. Keep it private: never share or commit its contents.
 
+## Sending to the 3DS
+
+CitrusTool reaches the 3DS over your home network. Enter the console's address once in
+**Setup** under Console (`c` in the TUI); the address is shown on the 3DS by the programs below.
+**Test connection** checks it.
+
+- **Mods and CIA files over FTP** need [ftpd](https://github.com/mtheall/ftpd) running on the 3DS
+  (port 5000, no password). Mods land in `luma/titles/<title ID>/` on the SD card, where Luma3DS
+  loads them when game patching is on (hold SELECT while booting, *Enable game patching*). A CIA
+  lands in the CIA folder (`/cias` unless you change it) for installing with FBI later.
+- **Installing a CIA directly** needs [FBI](https://github.com/lifehackerhansol/FBI) on the 3DS:
+  open *Remote Install*, then *Receive URLs over the network*. CitrusTool sends the CIA's address
+  and serves the file from your computer; FBI downloads and installs it. If FBI waits forever,
+  your computer's firewall blocks the download: allow incoming connections for
+  `citrustool-gui` (or `citrustool`) while you send.
+- **A mounted SD card** works without the network: choose SD card as the mod's destination.
+- **AzaharPlus** needs nothing: CitrusTool finds its data folder (`~/.local/share/azaharplus-emu`
+  on Linux) and writes the mod to `load/mods/<title ID>/`. Choose the folder in Setup if it lives
+  elsewhere.
+
+A mod folder that CitrusTool did not write is never replaced without asking. The settings live in
+`settings.toml` in the config folder; they hold no passwords.
+
 ## TUI colours on a light terminal
 
 The TUI reads `COLORFGBG` to tell a light terminal from a dark one. Terminals that do not set it are
