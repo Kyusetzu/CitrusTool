@@ -1900,6 +1900,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn key_export_never_overwrites_the_key_file_it_reads() {
+        let f = fixture();
+        let before = std::fs::read(&f.keys).unwrap();
+        let mut state = state_at(&f, "..");
+        state.export_keys(f.keys.clone(), citrustool::keys_cmd::ExportFormat::Legacy);
+        assert!(matches!(state.setup_result, Some(Status::Error(_))));
+        assert_eq!(std::fs::read(&f.keys).unwrap(), before);
+    }
+
+    #[test]
+    fn a_missing_icon_fails_with_the_cli_message() {
+        let f = fixture();
+        std::fs::write(f.dir.path().join("hello.elf"), sample_elf()).unwrap();
+        let mut state = state_at(&f, "hello.elf");
+        state.sync_form();
+        if let Some(Form::New(request)) = &mut state.form {
+            request.icon = "missing.smdh".into();
+        }
+        state.run_primary();
+        state.tick();
+        assert!(!f.dir.path().join("hello").exists());
+        let text = state.report.as_ref().unwrap().text();
+        assert!(text.contains("cannot read the icon"), "{text}");
+    }
+
+    #[test]
     fn foreign_mod_asks_before_replacing() {
         let f = fixture();
         edited(&f);

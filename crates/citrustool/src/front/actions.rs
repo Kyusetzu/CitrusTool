@@ -58,13 +58,14 @@ impl QuickAction {
     }
 }
 
-/// The quick actions of a selection of `kind`; `elf_allowed` says whether a project has code to
-/// export.
+/// The quick actions of a selection of `kind`; `elf_allowed` says whether it has code to export
+/// (see [`crate::front::listing::has_code`]).
 pub fn quick_actions(kind: &EntryKind, elf_allowed: bool) -> Vec<QuickAction> {
     use QuickAction::*;
     match kind {
-        EntryKind::Title(FileKind::Cia) => vec![Unpack, Info, Verify, Send, Elf],
-        EntryKind::Title(FileKind::Ncch) => vec![Unpack, Info, Verify, Elf],
+        EntryKind::Title(FileKind::Cia) if elf_allowed => vec![Unpack, Info, Verify, Send, Elf],
+        EntryKind::Title(FileKind::Cia) => vec![Unpack, Info, Verify, Send],
+        EntryKind::Title(FileKind::Ncch) if elf_allowed => vec![Unpack, Info, Verify, Elf],
         EntryKind::Title(kind) if extractable(*kind) => vec![Unpack, Info, Verify],
         EntryKind::Title(_) => vec![Info, Verify],
         EntryKind::Project if elf_allowed => vec![Build, Mod, Files, Elf, Info],
@@ -92,13 +93,23 @@ mod tests {
     fn actions_follow_the_table() {
         use QuickAction::*;
         assert_eq!(
-            actions(EntryKind::Title(FileKind::Cia)),
+            quick_actions(&EntryKind::Title(FileKind::Cia), true),
             [Unpack, Info, Verify, Send, Elf]
+        );
+        // a DLC or data title has no code to export
+        assert_eq!(
+            actions(EntryKind::Title(FileKind::Cia)),
+            [Unpack, Info, Verify, Send]
+        );
+        assert_eq!(
+            quick_actions(&EntryKind::Title(FileKind::Ncch), true),
+            [Unpack, Info, Verify, Elf]
         );
         assert_eq!(
             actions(EntryKind::Title(FileKind::Ncch)),
-            [Unpack, Info, Verify, Elf]
+            [Unpack, Info, Verify]
         );
+        assert!(actions(EntryKind::ExportedCode).is_empty());
         for kind in [
             FileKind::Ncsd,
             FileKind::ExeFs,

@@ -925,9 +925,15 @@ impl App {
             Screen::Browser => {
                 let jobs = match self.browser.selected().map(|e| &e.kind) {
                     Some(EntryKind::Title(citrus_core::detect::FileKind::Cia)) => {
-                        "x unpack  e ELF  i info  v verify  t send to 3DS  "
+                        if self.browser.selected().is_some_and(elf_exportable) {
+                            "x unpack  e ELF  i info  v verify  t send to 3DS  "
+                        } else {
+                            "x unpack  i info  v verify  t send to 3DS  "
+                        }
                     }
-                    Some(EntryKind::Title(citrus_core::detect::FileKind::Ncch)) => {
+                    Some(EntryKind::Title(citrus_core::detect::FileKind::Ncch))
+                        if self.browser.selected().is_some_and(elf_exportable) =>
+                    {
                         "x unpack  e ELF  i info  v verify  "
                     }
                     Some(EntryKind::Title(kind))
@@ -1069,16 +1075,9 @@ impl App {
     }
 }
 
-/// Whether `e` exports the code of `entry`: a project with code, a CIA or a CXI.
+/// Whether `e` exports the code of `entry`: a project with code, a CIA or a CXI with code.
 fn elf_exportable(entry: &crate::browser::Entry) -> bool {
-    match entry.kind {
-        EntryKind::Project => guide::elf_allowed(&entry.path),
-        EntryKind::Title(kind) => matches!(
-            kind,
-            citrus_core::detect::FileKind::Cia | citrus_core::detect::FileKind::Ncch
-        ),
-        _ => false,
-    }
+    citrustool::front::listing::has_code(entry)
 }
 
 /// The largest manifest shown.

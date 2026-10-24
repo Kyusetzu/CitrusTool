@@ -69,7 +69,7 @@ fn note(kind: &EntryKind) -> Option<String> {
         EntryKind::Pending => Some("…".into()),
         EntryKind::Title(FileKind::Ncsd) => Some("CCI".into()),
         EntryKind::Title(kind) => Some(kind.to_string()),
-        kind @ (EntryKind::Elf | EntryKind::Code) => {
+        kind @ (EntryKind::Elf | EntryKind::ExportedCode | EntryKind::Code) => {
             citrustool::front::listing::kind_detail(kind).map(str::to_string)
         }
         _ => None,

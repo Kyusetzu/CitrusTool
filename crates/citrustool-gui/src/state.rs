@@ -485,14 +485,7 @@ impl GuiState {
             .display()
             .to_string();
         self.elf_replace = false;
-        self.elf_allowed = match entry.kind {
-            EntryKind::Project => guide::elf_allowed(&entry.path),
-            EntryKind::Title(kind) => matches!(
-                kind,
-                citrus_core::detect::FileKind::Cia | citrus_core::detect::FileKind::Ncch
-            ),
-            _ => false,
-        };
+        self.elf_allowed = citrustool::front::listing::has_code(entry);
         let destination = self.default_destination();
         self.form = match entry.kind {
             EntryKind::Title(kind) if extractable(kind) => {

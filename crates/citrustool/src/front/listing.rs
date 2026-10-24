@@ -24,6 +24,8 @@ pub enum EntryKind {
     Elf,
     /// BLZ-compressed code (an ExeFS `.code`): it can be decompressed.
     Code,
+    /// An ARM ELF beside the title or project it was exported from: for Ghidra, not a project.
+    ExportedCode,
     Other,
     /// Cannot be read or opened; the reason.
     Unreadable(String),
@@ -73,7 +75,11 @@ fn plain_kind<S: ReadAt + ?Sized>(source: &S, path: &Path) -> EntryKind {
     if len >= 52 && source.read_exact_at(0, &mut head).is_ok() {
         let machine = u16::from_le_bytes([head[0x12], head[0x13]]);
         if head.starts_with(b"\x7fELF") && head[4] == 1 && head[5] == 1 && machine == 40 {
-            return EntryKind::Elf;
+            return if exported_from_beside(path) {
+                EntryKind::ExportedCode
+            } else {
+                EntryKind::Elf
+            };
         }
     }
     let named_code = path
@@ -107,13 +113,59 @@ fn is_blz<S: ReadAt + ?Sized>(source: &S, len: u64) -> bool {
         && len + u64::from(delta) <= MAX_CODE as u64
 }
 
+/// Whether the ELF at `path` sits beside a title or project of the same name, the way Code for
+/// Ghidra writes it (`game.cia` → `game.elf`, `Game v1.0.0/` → `Game v1.0.0.elf`).
+fn exported_from_beside(path: &Path) -> bool {
+    let Some(stem) = path.file_stem() else {
+        return false;
+    };
+    let folder = path.with_file_name(stem);
+    folder.join(citrus_core::project::MANIFEST).is_file()
+        || ["cia", "cxi", "cci", "3ds", "app"]
+            .iter()
+            .any(|ext| folder.with_extension(ext).is_file())
+}
+
 /// The detail line of an entry that is not a title: what an ELF or compressed code is.
 pub fn kind_detail(kind: &EntryKind) -> Option<&'static str> {
     match kind {
         EntryKind::Elf => Some("Homebrew ELF"),
+        EntryKind::ExportedCode => Some("Exported code for Ghidra"),
         EntryKind::Code => Some("Compressed code"),
         _ => None,
     }
+}
+
+/// Whether `entry` has game code to export as an ELF: a project with code, a CXI, or a CIA
+/// that is not DLC or a data archive (a CIA's code may be encrypted, so its title ID decides).
+pub fn has_code(entry: &Entry) -> bool {
+    match &entry.kind {
+        EntryKind::Project => crate::front::guide::elf_allowed(&entry.path),
+        EntryKind::Title(FileKind::Cia) => entry
+            .title
+            .as_ref()
+            .and_then(|title| title.title_id)
+            .is_none_or(title_has_code),
+        EntryKind::Title(FileKind::Ncch) => ncch_is_cxi(&entry.path),
+        _ => false,
+    }
+}
+
+/// Whether the title `id` carries code: not DLC, not a system or shared data archive.
+fn title_has_code(id: u64) -> bool {
+    let high = (id >> 32) as u32;
+    !matches!(high, 0x0004_008C | 0x0004_001B | 0x0004_009B | 0x0004_00DB)
+}
+
+/// Whether the NCCH at `path` is a CXI (its header is never encrypted).
+fn ncch_is_cxi(path: &Path) -> bool {
+    let Ok(source) = FileSource::open(path) else {
+        return false;
+    };
+    let mut header = vec![0u8; 0x200];
+    source.read_exact_at(0, &mut header).is_ok()
+        && citrus_core::formats::ncch::NcchHeader::parse(&header)
+            .is_ok_and(|header| header.kind_name() == "CXI")
 }
 
 /// Whether `extract` unpacks files of `kind` (the others are only inspected).
@@ -467,6 +519,7 @@ impl Listing {
             EntryKind::Unreadable(reason) => return Err(format!("{}: {reason}", entry.name)),
             EntryKind::Title(_)
             | EntryKind::Elf
+            | EntryKind::ExportedCode
             | EntryKind::Code
             | EntryKind::Other
             | EntryKind::Pending => {}
@@ -742,5 +795,64 @@ mod tests {
         ] {
             assert!(!extractable(kind), "{kind}");
         }
+    }
+
+    #[test]
+    fn only_32_bit_little_endian_arm_elfs_are_homebrew() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wide = elf_header(40);
+        wide[4] = 2;
+        assert_eq!(kind_in(dir.path(), "wide.elf", &wide), EntryKind::Other);
+        let mut big = elf_header(40);
+        big[5] = 2;
+        assert_eq!(kind_in(dir.path(), "big.elf", &big), EntryKind::Other);
+    }
+
+    #[test]
+    fn an_elf_beside_its_title_is_exported_code() {
+        let f = crate::front::testing::fixture();
+        std::fs::write(f.dir.path().join("game.elf"), elf_header(40)).unwrap();
+        std::fs::write(f.dir.path().join("project.elf"), elf_header(40)).unwrap();
+        std::fs::write(f.dir.path().join("hello.elf"), elf_header(40)).unwrap();
+        let entries = list(f.dir.path());
+        let kind = |name: &str| {
+            entries
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap()
+                .kind
+                .clone()
+        };
+        assert_eq!(kind("game.elf"), EntryKind::ExportedCode);
+        assert_eq!(kind("project.elf"), EntryKind::ExportedCode);
+        assert_eq!(kind("hello.elf"), EntryKind::Elf);
+        assert_eq!(
+            kind_detail(&EntryKind::ExportedCode),
+            Some("Exported code for Ghidra")
+        );
+    }
+
+    #[test]
+    fn code_is_offered_only_for_titles_with_code() {
+        use citrus_core::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
+        let f = crate::front::testing::fixture();
+        let entries = list(f.dir.path());
+        let entry = |name: &str| entries.iter().find(|e| e.name == name).unwrap().clone();
+        assert!(has_code(&entry("app.cxi")));
+        assert!(has_code(&entry("game.cia")));
+        assert!(has_code(&entry("project/")));
+        std::fs::write(
+            f.dir.path().join("data.cfa"),
+            build_ncch_spec(&NcchSpec::sample_cfa(), &dummy_keys()),
+        )
+        .unwrap();
+        let entries = list(f.dir.path());
+        let cfa = entries.iter().find(|e| e.name == "data.cfa").unwrap();
+        assert!(!has_code(cfa));
+        let mut dlc = entry("game.cia");
+        if let Some(title) = &mut dlc.title {
+            title.title_id = Some(0x0004_008C_0008_C400);
+        }
+        assert!(!has_code(&dlc));
     }
 }

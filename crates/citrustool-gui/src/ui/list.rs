@@ -24,7 +24,7 @@ pub fn row_texts(entry: &citrustool::front::listing::Entry) -> (String, Option<S
     let detail = match (&entry.kind, &entry.title) {
         (EntryKind::Unreadable(reason), _) => Some(reason.clone()),
         (EntryKind::Pending, _) => Some("…".into()),
-        (kind @ (EntryKind::Elf | EntryKind::Code), _) => {
+        (kind @ (EntryKind::Elf | EntryKind::ExportedCode | EntryKind::Code), _) => {
             citrustool::front::listing::kind_detail(kind).map(str::to_string)
         }
         (_, Some(title)) => Some(title.detail()).filter(|d| !d.is_empty()),
