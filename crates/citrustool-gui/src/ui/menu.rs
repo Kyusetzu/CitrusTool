@@ -1,20 +1,54 @@
-//! Setup: what CitrusTool needs and where it goes. Keys (from a console dump or an existing key
-//! file), seeds, how to play what was built, and the appearance.
+//! The app settings behind the CitrusTool menu: one sheet each for the keys and seeds, the
+//! console, the emulator, the appearance, the keyboard shortcuts and the version.
 
 use eframe::egui::{self, FontFamily, RichText, ThemePreference, Ui};
 
 use super::{PILL, filled, outlined, paint_state_layer, palette, segmented};
-use crate::state::{GuiState, Status};
+use crate::state::{GuiState, Sheet, Status};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::guide;
 use citrustool::front::setup::seeddb_ready;
 use citrustool::keys_cmd::ExportFormat;
 
-/// The setup sheet, while it is open.
-pub(super) fn setup(ui: &mut Ui, state: &mut GuiState) {
-    if !state.setup_open {
-        return;
+/// The keys the GUI answers to, for the Keyboard shortcuts sheet.
+pub const SHORTCUTS: &[(&str, &str)] = &[
+    ("X", "Unpack the title, or decompress code"),
+    ("B", "Build the project"),
+    ("M", "Send the project's changes as a mod"),
+    ("F", "The project's files"),
+    ("N", "New project from a homebrew ELF"),
+    ("E", "Export the code for Ghidra"),
+    ("T", "Send the CIA to the 3DS"),
+    ("I", "Info"),
+    ("V", "Verify"),
+    ("Ctrl+Enter", "Run the editor's action"),
+    ("Up/Down, PgUp/PgDn", "Move in the list"),
+    ("Enter", "Open the selected folder"),
+    ("Backspace, Alt+Up", "The parent folder"),
+    ("S", "The CitrusTool menu"),
+    ("?", "These shortcuts"),
+    ("Esc", "Back, or close a sheet"),
+];
+
+impl Sheet {
+    /// The sheet's heading, also its entry in the CitrusTool menu.
+    pub fn title(self) -> &'static str {
+        match self {
+            Sheet::Keys => "Keys and seeds",
+            Sheet::Console => "Console",
+            Sheet::Emulator => "Emulator",
+            Sheet::Appearance => "Appearance",
+            Sheet::Shortcuts => "Keyboard shortcuts",
+            Sheet::About => "About CitrusTool",
+        }
     }
+}
+
+/// The open sheet.
+pub(super) fn sheet(ui: &mut Ui, state: &mut GuiState) {
+    let Some(sheet) = state.sheet else {
+        return;
+    };
     let p = palette(ui);
     let key_file = state.key_file();
     let shown = key_file
@@ -29,61 +63,50 @@ pub(super) fn setup(ui: &mut Ui, state: &mut GuiState) {
         state.settings.console.as_deref(),
         azahar.as_deref(),
     );
+    let shows: &[&str] = match sheet {
+        Sheet::Keys => &["Keys", "Seeds"],
+        Sheet::Console => &["Console"],
+        Sheet::Emulator => &["Emulator"],
+        _ => &[],
+    };
     let idle = state.running().is_none();
     let mut close = false;
-    let modal = egui::Modal::new(egui::Id::unique("citrustool-setup"))
+    let modal = egui::Modal::new(egui::Id::unique("citrustool-sheet"))
         .frame(super::sheet_frame(ui, &p))
         .show(ui.ctx(), |ui| {
-            ui.set_width(640.0);
-            ui.heading("Setup");
+            ui.set_width(600.0);
+            ui.heading(sheet.title());
             ui.add_space(12.0);
             egui::ScrollArea::vertical()
                 .max_height(ui.ctx().content_rect().height() * 0.7)
                 .show(ui, |ui| {
-                    for section in &sections {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(section.title)
-                                    .family(FontFamily::Name(MEDIUM.into())),
-                            );
-                            if let Some(status) = &section.status {
-                                let colour = if ["Ready", "Set", "Found"]
-                                    .iter()
-                                    .any(|word| status.starts_with(word))
-                                {
-                                    p.ok
-                                } else {
-                                    p.warn
-                                };
-                                ui.label(RichText::new(status).color(colour));
-                            }
-                        });
+                    for section in sections.iter().filter(|s| shows.contains(&s.title)) {
+                        // a sheet of one section has its title as the heading already
+                        let title = (section.title != sheet.title()).then_some(section.title);
+                        section_head(ui, &p, title, section.status.as_deref());
                         for line in &section.lines {
                             ui.add(
                                 egui::Label::new(RichText::new(line).color(p.on_surface_variant))
                                     .wrap(),
                             );
                         }
+                        ui.add_space(6.0);
                         match section.title {
-                            "Keys" => {
-                                ui.add_space(6.0);
-                                key_actions(ui, &p, state, idle);
-                            }
-                            "Console" => {
-                                ui.add_space(6.0);
-                                console_fields(ui, &p, state, idle);
-                            }
-                            "Emulator" => {
-                                ui.add_space(6.0);
-                                emulator_folder(ui, &p, state);
-                            }
+                            "Keys" => key_actions(ui, &p, state, idle),
+                            "Console" => console_fields(ui, &p, state, idle),
+                            "Emulator" => emulator_folder(ui, &p, state),
                             _ => {}
                         }
                         ui.add_space(16.0);
                     }
-                    ui.label(RichText::new("Appearance").family(FontFamily::Name(MEDIUM.into())));
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| theme_switch(ui, &p, state));
+                    match sheet {
+                        Sheet::Appearance => {
+                            ui.horizontal(|ui| theme_switch(ui, &p, state));
+                        }
+                        Sheet::Shortcuts => shortcuts(ui, &p),
+                        Sheet::About => about(ui, &p),
+                        _ => {}
+                    }
                 });
             ui.add_space(16.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -96,12 +119,62 @@ pub(super) fn setup(ui: &mut Ui, state: &mut GuiState) {
         close = true;
     }
     if close {
-        state.setup_open = false;
+        state.sheet = None;
     }
 }
 
+/// A section's title with its status in the ok or warn tone.
+fn section_head(ui: &mut Ui, p: &Palette, title: Option<&str>, status: Option<&str>) {
+    ui.horizontal(|ui| {
+        if let Some(title) = title {
+            ui.label(RichText::new(title).family(FontFamily::Name(MEDIUM.into())));
+        }
+        if let Some(status) = status {
+            let colour = if ["Ready", "Set", "Found"]
+                .iter()
+                .any(|word| status.starts_with(word))
+            {
+                p.ok
+            } else {
+                p.warn
+            };
+            ui.label(RichText::new(status).color(colour));
+        }
+    });
+}
+
+/// The keys and what they do.
+fn shortcuts(ui: &mut Ui, p: &Palette) {
+    egui::Grid::new("shortcuts")
+        .num_columns(2)
+        .spacing([24.0, 8.0])
+        .show(ui, |ui| {
+            for (keys, what) in SHORTCUTS {
+                ui.label(RichText::new(*keys).monospace().color(p.on_surface_variant));
+                ui.label(*what);
+                ui.end_row();
+            }
+        });
+}
+
+/// The version, and where the keys come from.
+fn about(ui: &mut Ui, p: &Palette) {
+    ui.label(RichText::new("CitrusTool").family(FontFamily::Name(MEDIUM.into())));
+    ui.label(concat!("Version ", env!("CARGO_PKG_VERSION")));
+    ui.add_space(6.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "Unpacks and rebuilds Nintendo 3DS titles. It ships no keys: they come from your own console.",
+            )
+            .color(p.on_surface_variant),
+        )
+        .wrap(),
+    );
+}
+
 /// Putting the keys in place: from a console dump or an existing key file.
-fn key_actions(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: bool) {
+pub(super) fn key_actions(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: bool) {
     let start = state.listing.dir.clone();
     ui.horizontal_wrapped(|ui| {
         let dump = ui.add_enabled(idle, filled(p, "Use console dump…"));
@@ -148,7 +221,7 @@ fn key_actions(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: bool) {
             .clicked()
         {
             state.keys_status();
-            state.setup_open = false;
+            state.sheet = None;
         }
     });
     // also for a key file that exists but cannot be read: it can only be replaced

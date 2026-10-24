@@ -226,6 +226,27 @@ pub struct Confirm {
     pub project: PathBuf,
 }
 
+/// A settings sheet of the CitrusTool menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sheet {
+    Keys,
+    Console,
+    Emulator,
+    Appearance,
+    Shortcuts,
+    About,
+}
+
+/// The sheets in the order the menu lists them.
+pub const SHEETS: [Sheet; 6] = [
+    Sheet::Keys,
+    Sheet::Console,
+    Sheet::Emulator,
+    Sheet::Appearance,
+    Sheet::Shortcuts,
+    Sheet::About,
+];
+
 /// The state of the key file in use, as the top bar shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyStatus {
@@ -255,8 +276,10 @@ pub struct GuiState {
     pub report: Option<Report>,
     /// The workbench form of the selected title or project.
     pub form: Option<Form>,
-    /// The setup sheet is open.
-    pub setup_open: bool,
+    /// The open settings sheet.
+    pub sheet: Option<Sheet>,
+    /// The CitrusTool menu is open.
+    pub menu_open: bool,
     /// Setup may replace an existing key file.
     pub replace_keys: bool,
     /// Use the default key file when no `keys` is given (the app; tests leave it off so they
@@ -352,7 +375,8 @@ impl GuiState {
             keys,
             report: None,
             form: None,
-            setup_open: false,
+            sheet: None,
+            menu_open: false,
             replace_keys: false,
             default_keys: false,
             keys_count: None,
@@ -1282,9 +1306,9 @@ impl GuiState {
             ));
             return;
         }
-        if self.setup_open {
+        if self.sheet.is_some() {
             self.status = Some(Status::Info(
-                "close Setup before dropping files".to_string(),
+                "close the sheet before dropping files".to_string(),
             ));
             return;
         }

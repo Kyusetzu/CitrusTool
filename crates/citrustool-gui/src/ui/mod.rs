@@ -4,13 +4,12 @@
 //! running action at the bottom.
 
 mod list;
+mod menu;
 mod report;
-mod setup;
+mod topbar;
 mod workbench;
 
-use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui,
-};
+use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 
 use crate::state::{GuiState, Status};
 use crate::theme::{self, Palette};
@@ -151,7 +150,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     };
     egui::Panel::top("top")
         .frame(bar(p.surface))
-        .show(ui, |ui| top_bar(ui, state));
+        .show(ui, |ui| topbar::top_bar(ui, state));
     egui::Panel::bottom("bottom")
         .frame(bar(p.container_low))
         .show(ui, |ui| bottom_bar(ui, state));
@@ -173,7 +172,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
                 .inner_margin(Margin::symmetric(24, 16)),
         )
         .show(ui, |ui| workbench::workbench(ui, state));
-    setup::setup(ui, state);
+    menu::sheet(ui, state);
     send_choice(ui, state);
     confirm(ui, state);
 }
@@ -292,7 +291,8 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
     if let Some(path) = dropped.first() {
         state.drop_path(path);
     }
-    if state.setup_open
+    if state.sheet.is_some()
+        || state.menu_open
         || state.send_open
         || state.confirm.is_some()
         || ui.ctx().text_edit_focused()
@@ -314,7 +314,8 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
     if pressed(egui::Key::ArrowDown) {
         state.listing.move_by(1);
     }
-    if pressed(egui::Key::ArrowUp) {
+    let alt = ui.ctx().input(|i| i.modifiers.alt);
+    if pressed(egui::Key::ArrowUp) && !alt {
         state.listing.move_by(-1);
     }
     if pressed(egui::Key::PageDown) {
@@ -347,7 +348,20 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
         state.verify();
     }
     if pressed(egui::Key::S) {
-        state.setup_open = true;
+        state.menu_open = true;
+    }
+    if ui.ctx().input(|i| {
+        i.events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Text(t) if t == "?"))
+    }) {
+        state.sheet = Some(crate::state::Sheet::Shortcuts);
+    }
+    let alt_up = ui
+        .ctx()
+        .input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp));
+    if alt_up || pressed(egui::Key::Backspace) {
+        state.up();
     }
     let idle = state.running().is_none();
     if idle
@@ -369,70 +383,6 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
     if state.running().is_none() && pressed(egui::Key::K) {
         state.keys_status();
     }
-}
-
-/// The folder to work in, and Setup with the state of the keys.
-fn top_bar(ui: &mut Ui, state: &mut GuiState) {
-    let p = palette(ui);
-    let logo = crate::icon::logo_texture(
-        ui.ctx(),
-        if ui.visuals().dark_mode {
-            egui::Theme::Dark
-        } else {
-            egui::Theme::Light
-        },
-    );
-    ui.horizontal(|ui| {
-        ui.add(
-            egui::Image::from_texture(egui::load::SizedTexture::new(
-                logo.id(),
-                egui::vec2(LOGO_SIZE, LOGO_SIZE),
-            ))
-            .alt_text("CitrusTool"),
-        );
-        if ui
-            .add(tonal("Up"))
-            .on_hover_text("The parent folder")
-            .clicked()
-        {
-            state.up();
-        }
-        if ui.add(tonal("Open folder…")).clicked()
-            && let Some(dir) = rfd::FileDialog::new()
-                .set_directory(&state.listing.dir)
-                .pick_folder()
-        {
-            state.open(dir);
-        }
-        // a typed path also works where no native folder dialog is available
-        let label = ui.label("Folder");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (word, colour) = match state.keys_count {
-                Some(_) => ("Keys ready", p.on_surface_variant),
-                None => ("Keys missing", p.warn),
-            };
-            ui.label(RichText::new(word).color(colour));
-            if ui
-                .add(outlined(&p, "Setup"))
-                .on_hover_text("Keys, seeds and how to play what you build (S)")
-                .clicked()
-            {
-                state.setup_open = true;
-            }
-            ui.add_space(8.0);
-            let field = ui
-                .add(
-                    egui::TextEdit::singleline(&mut state.path_input)
-                        .desired_width(ui.available_width()),
-                )
-                .labelled_by(label.id);
-            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                state.open_typed();
-            } else if !field.has_focus() {
-                state.path_input = state.listing.dir.display().to_string();
-            }
-        });
-    });
 }
 
 /// The running action with Cancel, the last status, or the keys that drive the workbench.
@@ -498,6 +448,7 @@ pub(crate) mod tests {
 
     use citrus_core::output::Cancel;
 
+    use crate::state::Sheet;
     use crate::state::{Form, ResultLine};
     use citrustool::front::guide::Target;
     use citrustool::front::listing::EntryKind;
@@ -570,7 +521,7 @@ pub(crate) mod tests {
             let mut harness = harness(state_at(&f, ".."));
             harness.ctx.set_theme(theme);
             harness.run();
-            harness.get_by_label("CitrusTool");
+            harness.get_by_label("CitrusTool menu");
             // the variant drawn is the one for the theme on screen
             let id = crate::icon::logo_id(theme);
             assert!(
@@ -589,7 +540,7 @@ pub(crate) mod tests {
         state.keys = Some(f.dir.path().join("nope/keys.txt"));
         state.reread_keys();
         let mut harness = harness(state);
-        harness.get_by_label("Keys missing");
+        assert!(harness.query_by_label_contains("Keys ready").is_none());
         harness.key_press(egui::Key::K);
         harness.run();
         harness.get_by_label_contains("no key file at");
@@ -603,7 +554,7 @@ pub(crate) mod tests {
         state.activate(at);
         assert_eq!(state.listing.dir, f.dir.path().join("project"));
         let mut harness = harness(state);
-        harness.get_by_label("Up").click();
+        harness.key_press(egui::Key::Backspace);
         harness.run();
         assert_eq!(harness.state().listing.dir, f.dir.path());
         assert_eq!(harness.state().listing.selected().unwrap().name, "project/");
@@ -762,7 +713,7 @@ pub(crate) mod tests {
         assert!(f.dir.path().join("project-build.cia").exists());
         harness.key_press(egui::Key::S);
         harness.run();
-        assert!(harness.state().setup_open);
+        assert!(harness.state().menu_open);
     }
 
     #[test]
@@ -777,24 +728,93 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn setup_opens_and_escape_closes() {
+    fn keys_sheet_opens_from_the_menu_and_escape_closes() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "game.cia"));
-        harness.get_by_label("Setup").click();
+        harness.get_by_label("CitrusTool menu").click();
         harness.run();
-        assert!(harness.state().setup_open);
-        for label in [
-            "Keys",
-            "Seeds",
-            "Playing",
-            "Use console dump…",
-            "Import key file…",
-        ] {
+        harness.get_by_label_contains("Keys and seeds").click();
+        harness.run();
+        assert_eq!(harness.state().sheet, Some(Sheet::Keys));
+        for label in ["Keys", "Seeds", "Use console dump…", "Import key file…"] {
             harness.get_by_label(label);
         }
         harness.key_press(egui::Key::Escape);
         harness.run();
-        assert!(!harness.state().setup_open);
+        assert_eq!(harness.state().sheet, None);
+    }
+
+    #[test]
+    fn top_bar_has_menu_path_and_open() {
+        let f = fixture();
+        let harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("CitrusTool menu");
+        harness.get_by_label("Open folder");
+        harness.get_by_label("Folder path");
+        for gone in ["Up", "Setup", "Open folder…", "Keys missing"] {
+            assert!(harness.query_by_label(gone).is_none(), "{gone}");
+        }
+    }
+
+    #[test]
+    fn key_check_shows_when_keys_are_ready() {
+        let f = fixture();
+        let harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label_contains("Keys ready:");
+    }
+
+    #[test]
+    fn broken_keys_need_attention() {
+        let f = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keys.txt"), "garbage\n").unwrap();
+        let mut state = state_at(&f, "game.cia");
+        state.keys = Some(dir.path().join("keys.txt"));
+        state.reread_keys();
+        let harness = harness(state);
+        harness.get_by_label("Keys need attention");
+        assert!(harness.query_by_label_contains("Keys ready").is_none());
+    }
+
+    #[test]
+    fn missing_keys_show_nothing_in_the_bar() {
+        let f = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_at(&f, "game.cia");
+        state.keys = Some(dir.path().join("keys.txt"));
+        state.reread_keys();
+        let harness = harness(state);
+        assert!(harness.query_by_label_contains("Keys ready").is_none());
+        assert!(harness.query_by_label("Keys need attention").is_none());
+    }
+
+    #[test]
+    fn menu_opens_each_sheet() {
+        let f = fixture();
+        for (entry, sheet, label) in [
+            ("Keys and seeds", Sheet::Keys, "Use console dump…"),
+            ("Console", Sheet::Console, "Test connection"),
+            ("Emulator", Sheet::Emulator, "Choose folder…"),
+            ("Appearance", Sheet::Appearance, "System"),
+            (
+                "Keyboard shortcuts",
+                Sheet::Shortcuts,
+                "Unpack the title, or decompress code",
+            ),
+            (
+                "About CitrusTool",
+                Sheet::About,
+                concat!("Version ", env!("CARGO_PKG_VERSION")),
+            ),
+        ] {
+            let mut harness = harness(state_at(&f, "game.cia"));
+            harness.get_by_label("CitrusTool menu").click();
+            harness.run();
+            harness.get_by_label_contains(entry).click();
+            harness.run();
+            assert_eq!(harness.state().sheet, Some(sheet), "{entry}");
+            harness.get_by_label(label);
+        }
     }
 
     #[test]
@@ -808,7 +828,7 @@ pub(crate) mod tests {
         state.setup_import(f.keys.clone());
         assert!(state.keys_count.is_some(), "{:?}", state.status);
         let harness = harness(state);
-        harness.get_by_label("Keys ready");
+        harness.get_by_label_contains("Keys ready:");
     }
 
     #[test]
@@ -1039,7 +1059,7 @@ pub(crate) mod tests {
         let mut state = state_at(&f, "game.cia");
         state.keys = Some(target.clone());
         state.reread_keys();
-        state.setup_open = true;
+        state.sheet = Some(Sheet::Keys);
         state.setup_import(f.keys.clone());
         let harness = harness(state);
         harness.get_by_label_contains("already has a key file");
@@ -1049,7 +1069,7 @@ pub(crate) mod tests {
         state.replace_keys = true;
         state.setup_import(f.keys.clone());
         assert!(!state.replace_keys, "replacing is asked for once");
-        state.setup_open = true;
+        state.sheet = Some(Sheet::Keys);
         let harness = super::tests::harness(state);
         harness.get_by_label_contains("Imported");
     }
@@ -1064,7 +1084,7 @@ pub(crate) mod tests {
         state.keys = Some(target);
         state.reread_keys();
         assert_eq!(state.keys_count, None);
-        state.setup_open = true;
+        state.sheet = Some(Sheet::Keys);
         let harness = harness(state);
         harness
             .get_by_label("Replace the existing keys")
@@ -1111,10 +1131,7 @@ pub(crate) mod tests {
         let mut state = GuiState::new(".".into(), None);
         state.theme_file = Some(file.clone());
         let mut harness = harness(state);
-        harness.key_press(egui::Key::S);
-        harness.run();
-        // Appearance sits at the end of the setup sheet
-        harness.get_by_label("Dark").scroll_to_me();
+        harness.state_mut().sheet = Some(Sheet::Appearance);
         harness.run();
         harness.get_by_label("Dark").click();
         harness.run();
@@ -1602,10 +1619,14 @@ pub(crate) mod tests {
         let settings_dir = tempfile::tempdir().unwrap();
         let mut state = state_at(&f, "..");
         state.settings_file = Some(settings_dir.path().join("settings.toml"));
-        state.setup_open = true;
-        let mut harness = harness(state);
+        state.sheet = Some(Sheet::Emulator);
+        let harness = harness(state);
+        harness.get_by_label("Choose folder…");
+        let mut state = state_at(&f, "..");
+        state.settings_file = Some(settings_dir.path().join("settings.toml"));
+        state.sheet = Some(Sheet::Console);
+        let mut harness = super::tests::harness(state);
         harness.get_by_label("Console");
-        harness.get_by_label("Emulator");
         harness.get_by_label("Test connection");
         let state = harness.state_mut();
         state.settings.console = Some("192.168.1.30".into());
@@ -1861,7 +1882,7 @@ pub(crate) mod tests {
     fn drop_is_ignored_while_setup_is_open() {
         let f = fixture();
         let mut state = state_at(&f, "game.cia");
-        state.setup_open = true;
+        state.sheet = Some(Sheet::Keys);
         state.drop_path(&f.dir.path().join("keys"));
         assert_eq!(state.listing.dir, f.dir.path());
         assert!(matches!(state.status, Some(Status::Info(_))));
@@ -1879,7 +1900,7 @@ pub(crate) mod tests {
         assert_eq!(state.listing.dir, f.dir.path().join("keys"));
         assert!(matches!(state.status, Some(Status::Error(_))));
         let harness = harness(state);
-        harness.get_by_label("Folder");
+        harness.get_by_label("Folder path");
     }
 
     #[test]

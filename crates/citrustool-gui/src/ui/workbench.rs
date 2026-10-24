@@ -427,7 +427,7 @@ fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         }
     });
     if open_setup {
-        state.setup_open = true;
+        state.sheet = Some(crate::state::Sheet::Keys);
     }
     if send {
         state.send_open = true;
