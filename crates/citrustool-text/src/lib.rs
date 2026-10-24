@@ -8,6 +8,7 @@ pub mod lms;
 pub mod markup;
 pub mod measure;
 pub mod profile;
+pub mod project;
 #[doc(hidden)]
 pub mod testing;
 
@@ -22,6 +23,27 @@ pub enum TextError {
     /// A format feature this crate does not handle (for example a big-endian MSBT).
     #[error("{0} is not supported")]
     Unsupported(String),
+    /// Reading or writing a file failed.
+    #[error("{}: {source}", .path.display())]
+    Io {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    /// Writing a file failed (the target stays as it was).
+    #[error(transparent)]
+    Output(#[from] citrus_core::output::OutputError),
+    /// The folder is not an unpacked project.
+    #[error("{0}")]
+    Project(String),
+    /// A path that is not one of the project's text files.
+    #[error("{0} is not a text file of the project")]
+    NotText(String),
+    /// A message holds characters its file's encoding cannot store.
+    #[error("{part}, message {index}: the file stores only Latin-1 characters")]
+    Encoding { part: String, index: usize },
+    /// Restoring needs the original, and there is none.
+    #[error("{0} was never saved by CitrusTool-Text; there is no original to restore")]
+    NoOriginal(String),
 }
 
 impl TextError {

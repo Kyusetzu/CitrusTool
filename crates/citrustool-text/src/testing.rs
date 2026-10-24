@@ -185,3 +185,19 @@ pub fn bcfnt_bytes(widths: &[(char, u8)]) -> Vec<u8> {
     }
     out
 }
+
+/// A project folder with a manifest naming content `0000` and `files` (project-relative paths).
+pub fn project_with(files: &[(&str, Vec<u8>)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "schema = 2\n\n[[content]]\nindex = 0\nfolder = \"0000\"\n",
+    )
+    .expect("the manifest is written");
+    for (path, bytes) in files {
+        let target = dir.path().join(path);
+        std::fs::create_dir_all(target.parent().expect("a parent")).expect("folders");
+        std::fs::write(target, bytes).expect("the file is written");
+    }
+    dir
+}

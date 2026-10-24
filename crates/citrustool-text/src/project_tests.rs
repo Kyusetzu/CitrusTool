@@ -1,0 +1,196 @@
+use super::*;
+use crate::lms::Token;
+use crate::testing::{bcfnt_bytes, msbt_bytes, project_with, umsbt_bytes};
+
+const ACNL: Option<u64> = Some(0x0004_0000_0019_8F00);
+const TALK: &str = "0000/romfs/Script/Talk/NPC_Test.umsbt";
+
+fn talk() -> Vec<u8> {
+    umsbt_bytes(&[
+        msbt_bytes(&[("001", "Hello"), ("002", "Bye")]),
+        msbt_bytes(&[("001", "Hola"), ("002", "Adios")]),
+    ])
+}
+
+fn project() -> (tempfile::TempDir, TextProject) {
+    let dir = project_with(&[
+        (TALK, talk()),
+        ("0000/romfs/Script/Flow/NPC_Test.msbf", b"MsgFlwBn".to_vec()),
+        (
+            "0000/romfs/Font/Garden_msg_size16.bcfnt",
+            bcfnt_bytes(&[('?', 7), ('a', 10)]),
+        ),
+        ("0000/romfs/Model/a.bcres", vec![1, 2, 3]),
+        ("0000/exefs/code.bin", vec![0; 4]),
+    ]);
+    let project = TextProject::open(dir.path(), ACNL).unwrap();
+    (dir, project)
+}
+
+fn edited(project: &TextProject, part: usize, index: usize, text: &str) -> TextFile {
+    let mut file = project.load(TALK).unwrap();
+    file.parts[part].messages[index].set_tokens(vec![Token::Text(text.into())]);
+    file
+}
+
+#[test]
+fn files_lists_text_files_with_their_class() {
+    let (_dir, project) = project();
+    let files = project.files();
+    let listed: Vec<(&str, Option<&str>)> = files
+        .iter()
+        .map(|f| (f.romfs.as_str(), f.class.as_ref().map(|c| c.label.as_str())))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            ("Font/Garden_msg_size16.bcfnt", Some("Font")),
+            ("Script/Flow/NPC_Test.msbf", Some("Conversation flow")),
+            ("Script/Talk/NPC_Test.umsbt", Some("Dialogue")),
+        ]
+    );
+    assert_eq!(files[2].path, TALK);
+    assert!(files[2].editable() && !files[1].editable());
+    assert!(!files[2].changed);
+    assert_eq!(files[2].size, talk().len() as u64);
+    assert!(project.font(project.class_of(TALK).unwrap()).is_some());
+}
+
+#[test]
+fn save_keeps_the_first_original() {
+    let (dir, project) = project();
+    let report = project
+        .save(TALK, &edited(&project, 0, 0, "Hello there"))
+        .unwrap();
+    assert_eq!(report.changed, 1);
+    project
+        .save(TALK, &edited(&project, 0, 1, "See you"))
+        .unwrap();
+    let original = std::fs::read(dir.path().join(ORIGINALS).join(TALK)).unwrap();
+    assert_eq!(original, talk(), "the backup is the file as unpacked");
+    let now = project.load(TALK).unwrap();
+    assert_eq!(now.parts[0].messages[0].plain_text(), "Hello there");
+    assert_eq!(now.parts[0].messages[1].plain_text(), "See you");
+    assert_eq!(now.parts[1].messages[0].plain_text(), "Hola");
+    assert!(
+        project
+            .files()
+            .iter()
+            .find(|f| f.path == TALK)
+            .unwrap()
+            .changed
+    );
+    let report = project.report(TALK, &now).unwrap();
+    assert_eq!(report.changed, 2);
+    assert_eq!(report.original_size, talk().len() as u64);
+    assert!(project.original(TALK).unwrap().is_some());
+}
+
+#[test]
+fn restore_file_puts_the_original_back_and_drops_the_backup() {
+    let (dir, project) = project();
+    project
+        .save(TALK, &edited(&project, 0, 0, "Changed"))
+        .unwrap();
+    assert!(project.restore_file(TALK).unwrap());
+    assert_eq!(std::fs::read(dir.path().join(TALK)).unwrap(), talk());
+    assert!(!dir.path().join(ORIGINALS).join(TALK).exists());
+    assert!(project.original(TALK).unwrap().is_none());
+}
+
+#[test]
+fn restore_message_takes_one_message_from_the_original() {
+    let (_dir, project) = project();
+    let mut file = edited(&project, 0, 0, "One");
+    file.parts[1].messages[1].set_tokens(vec![Token::Text("Two".into())]);
+    project.save(TALK, &file).unwrap();
+    let report = project.restore_message(TALK, 1, 1).unwrap();
+    assert_eq!(report.changed, 1);
+    let now = project.load(TALK).unwrap();
+    assert_eq!(now.parts[1].messages[1].plain_text(), "Adios");
+    assert_eq!(now.parts[0].messages[0].plain_text(), "One");
+}
+
+#[test]
+fn restore_without_a_backup_is_a_noop() {
+    let (dir, project) = project();
+    assert!(!project.restore_file(TALK).unwrap());
+    assert_eq!(std::fs::read(dir.path().join(TALK)).unwrap(), talk());
+    assert!(matches!(
+        project.restore_message(TALK, 0, 0),
+        Err(TextError::NoOriginal(_))
+    ));
+}
+
+#[test]
+fn growth_and_heap_warnings() {
+    let (_dir, project) = project();
+    let report = project
+        .save(TALK, &edited(&project, 0, 0, &"x".repeat(200)))
+        .unwrap();
+    assert_eq!(report.part_sizes.len(), 2);
+    assert!(report.part_sizes[0].0 > report.part_sizes[0].1);
+    assert_eq!(report.part_sizes[1].0, report.part_sizes[1].1);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].starts_with("English is "),
+        "{:?}",
+        report.warnings
+    );
+    let huge = project
+        .report(TALK, &edited(&project, 1, 0, &"y".repeat(230_000)))
+        .unwrap();
+    assert!(
+        huge.warnings
+            .iter()
+            .any(|w| w.contains("text memory (440320 bytes)")),
+        "{:?}",
+        huge.warnings
+    );
+}
+
+#[test]
+fn paths_outside_the_project_are_refused() {
+    let (_dir, project) = project();
+    for path in [
+        "../x.msbt",
+        "/etc/passwd",
+        "0000/romfs/../../citrus.toml",
+        "0000/exefs/code.bin",
+        "0000/romfs/Model/a.bcres",
+        "0000/romfs/Script/Flow/NPC_Test.msbf",
+    ] {
+        assert!(
+            matches!(project.load(path), Err(TextError::NotText(_))),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn latin1_files_refuse_characters_they_cannot_store() {
+    let mut latin = crate::testing::msbt_raw(None, &[b"abc\0".to_vec()], &[]);
+    latin[0x0C] = 0;
+    let mut latin_body = latin.clone();
+    // make it Latin-1, not UTF-8
+    let at = latin_body.windows(3).position(|w| w == b"abc").unwrap();
+    latin_body[at] = 0xFC;
+    let path = "0000/romfs/Script/Str/STR_X_ASR.umsbt";
+    let dir = project_with(&[(path, umsbt_bytes(&[latin_body]))]);
+    let project = TextProject::open(dir.path(), ACNL).unwrap();
+    let mut file = project.load(path).unwrap();
+    file.parts[0].messages[0].set_tokens(vec![Token::Text("€".into())]);
+    assert!(matches!(
+        project.save(path, &file),
+        Err(TextError::Encoding { index: 0, .. })
+    ));
+}
+
+#[test]
+fn a_folder_without_a_manifest_is_no_project() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        TextProject::open(dir.path(), None),
+        Err(TextError::Project(_))
+    ));
+}

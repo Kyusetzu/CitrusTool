@@ -9,8 +9,7 @@ description = "CitrusTool-Text: game text (MSBT, UMSBT) for CitrusTool"
 [dependencies]
 citrus-core.workspace = true
 serde.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 
-[dev-dependencies]
-tempfile.workspace = true

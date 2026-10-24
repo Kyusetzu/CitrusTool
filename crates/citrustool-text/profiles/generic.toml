@@ -23,6 +23,12 @@ globs = ["**/*.msbp"]
 editable = false
 
 [[class]]
+id = "table"
+label = "Text table (MSTL)"
+globs = ["**/*.mstl"]
+editable = false
+
+[[class]]
 id = "font"
 label = "Font"
 globs = ["**/*.bcfnt"]
