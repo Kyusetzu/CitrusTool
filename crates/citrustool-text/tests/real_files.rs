@@ -40,6 +40,20 @@ fn real_text_files_roundtrip() {
             "{} does not roundtrip",
             path.display()
         );
+        // every message written fresh from its tokens gives the same bytes
+        let mut fresh = file.clone();
+        for part in &mut fresh.parts {
+            for message in &mut part.messages {
+                let tokens = message.tokens().to_vec();
+                message.set_tokens(vec![Token::Text("\u{1}".into())]);
+                message.set_tokens(tokens);
+            }
+        }
+        assert!(
+            fresh.to_bytes() == bytes,
+            "{} does not re-encode",
+            path.display()
+        );
     }
     eprintln!("{} text files roundtrip", files.len());
 }
