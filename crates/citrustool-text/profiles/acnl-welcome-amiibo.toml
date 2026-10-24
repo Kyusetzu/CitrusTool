@@ -3,6 +3,7 @@ name = "Animal Crossing: New Leaf – Welcome amiibo"
 title_ids = ["0004000000198F00"]
 parts = ["English", "Spanish", "French", "Italian", "German"]
 page_tag = [0, 4]
+variable_groups = [5]
 
 [[class]]
 id = "dialogue"

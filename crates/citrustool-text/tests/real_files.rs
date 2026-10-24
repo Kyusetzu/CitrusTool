@@ -73,3 +73,28 @@ fn real_text_files_roundtrip() {
     }
     eprintln!("{} text files roundtrip", files.len());
 }
+
+/// The research measured the dialogue font with its own reader; this one agrees.
+#[test]
+fn real_dialogue_font_widths() {
+    let Some(dir) = std::env::var_os("CITRUSTOOL_CIA_DIR") else {
+        return;
+    };
+    let font = Path::new(&dir)
+        .join("Animal Crossing - New Leaf - Welcome Amiibo v5.0.0/0000/romfs/Font/Garden_msg_size16.bcfnt");
+    let Ok(bytes) = std::fs::read(&font) else {
+        eprintln!("no ACNL project in CITRUSTOOL_CIA_DIR; skipped");
+        return;
+    };
+    let widths = citrustool_text::bcfnt::FontWidths::parse(&bytes).unwrap();
+    assert_eq!(
+        (
+            widths.advance('A'),
+            widths.advance('i'),
+            widths.advance('W'),
+            widths.advance(' ')
+        ),
+        (13, 5, 16, 6)
+    );
+    assert_eq!(widths.glyph_count(), 3888);
+}

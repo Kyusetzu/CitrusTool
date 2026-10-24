@@ -3,8 +3,10 @@
 //! box, and searches, exports and imports the text. Front ends hold no format logic; they call
 //! this crate.
 
+pub mod bcfnt;
 pub mod lms;
 pub mod markup;
+pub mod measure;
 pub mod profile;
 #[doc(hidden)]
 pub mod testing;

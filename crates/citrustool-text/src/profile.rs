@@ -69,6 +69,9 @@ pub struct Profile {
     #[serde(default)]
     pub parts: Vec<String>,
     pub page_tag: (u16, u16),
+    /// Tag groups that stand for text the game fills in (names, numbers).
+    #[serde(default)]
+    pub variable_groups: Vec<u16>,
     #[serde(default, rename = "class")]
     pub classes: Vec<FileClass>,
     #[serde(default, rename = "tag")]

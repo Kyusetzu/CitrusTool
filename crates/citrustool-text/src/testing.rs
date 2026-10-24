@@ -139,3 +139,49 @@ pub fn umsbt_bytes(parts: &[Vec<u8>]) -> Vec<u8> {
     }
     out
 }
+
+/// A BCFNT with only what width reading needs: FINF, one CWDH and a scan CMAP. Glyph `i` is
+/// `widths[i]`'s character with that advance; the fallback glyph is 0.
+pub fn bcfnt_bytes(widths: &[(char, u8)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"CFNT");
+    out.extend_from_slice(&[0xFF, 0xFE, 0x14, 0x00]);
+    out.extend_from_slice(&[0, 0, 0, 3]);
+    out.extend_from_slice(&[0; 8]); // file size, block count
+    let finf = out.len();
+    let cwdh = finf + 0x20;
+    let cwdh_len = 16 + 3 * widths.len();
+    let cmap = (cwdh + cwdh_len).div_ceil(4) * 4;
+    out.extend_from_slice(b"FINF");
+    out.extend_from_slice(&0x20u32.to_le_bytes());
+    out.extend_from_slice(&[1, 24, 0, 0]); // type, line feed, fallback glyph 0
+    out.extend_from_slice(&[0, 10, 10, 1]); // default width, encoding
+    out.extend_from_slice(&0u32.to_le_bytes()); // TGLP
+    out.extend_from_slice(&((cwdh + 8) as u32).to_le_bytes());
+    out.extend_from_slice(&((cmap + 8) as u32).to_le_bytes());
+    out.extend_from_slice(&[24, 20, 18, 0]);
+    out.extend_from_slice(b"CWDH");
+    out.extend_from_slice(&(cwdh_len as u32).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(widths.len().saturating_sub(1) as u16).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for (_, w) in widths {
+        out.extend_from_slice(&[0, *w, *w]);
+    }
+    while out.len() < cmap {
+        out.push(0);
+    }
+    out.extend_from_slice(b"CMAP");
+    out.extend_from_slice(&((20 + 4 * widths.len()) as u32).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes()); // scan
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(widths.len() as u16).to_le_bytes());
+    for (i, (c, _)) in widths.iter().enumerate() {
+        out.extend_from_slice(&(u32::from(*c) as u16).to_le_bytes());
+        out.extend_from_slice(&(i as u16).to_le_bytes());
+    }
+    out
+}
