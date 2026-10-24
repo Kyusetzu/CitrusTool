@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use citrustool_text::lms::{TextFile, Token};
+use citrustool_text::markup;
+use citrustool_text::profile::Profile;
 
 fn text_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -40,6 +42,20 @@ fn real_text_files_roundtrip() {
             "{} does not roundtrip",
             path.display()
         );
+        // the markup of every message parses back to the same tokens
+        let profile = Profile::for_title(Some(0x0004_0000_0019_8F00));
+        for part in &file.parts {
+            for message in &part.messages {
+                let text = markup::print(message.tokens(), profile);
+                let again = markup::parse(&text, profile)
+                    .unwrap_or_else(|e| panic!("{}: {e} in {text:?}", path.display()));
+                assert!(
+                    again == message.tokens(),
+                    "{}: markup changes {text:?}",
+                    path.display()
+                );
+            }
+        }
         // every message written fresh from its tokens gives the same bytes
         let mut fresh = file.clone();
         for part in &mut fresh.parts {

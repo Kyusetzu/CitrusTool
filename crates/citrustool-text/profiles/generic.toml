@@ -1,0 +1,57 @@
+# Any LibMessageStudio game: message files are labelled and editable, but have no text box to
+# check against. Game profiles add their own classes before these.
+name = "Generic"
+title_ids = []
+parts = []
+page_tag = [0, 4]
+
+[[class]]
+id = "messages"
+label = "Messages"
+globs = ["**/*.msbt", "**/*.umsbt"]
+
+[[class]]
+id = "flow"
+label = "Message flow"
+globs = ["**/*.msbf"]
+editable = false
+
+[[class]]
+id = "project"
+label = "Message project"
+globs = ["**/*.msbp"]
+editable = false
+
+[[class]]
+id = "font"
+label = "Font"
+globs = ["**/*.bcfnt"]
+editable = false
+
+# The LMS system group, the same in every game.
+[[tag]]
+group = 0
+kind = 0
+name = "ruby"
+
+[[tag]]
+group = 0
+kind = 1
+name = "font"
+
+[[tag]]
+group = 0
+kind = 2
+name = "size"
+value = "u16"
+
+[[tag]]
+group = 0
+kind = 3
+name = "color"
+value = "u16"
+
+[[tag]]
+group = 0
+kind = 4
+name = "page"

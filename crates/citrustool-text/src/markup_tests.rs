@@ -1,0 +1,100 @@
+use super::*;
+
+fn acnl() -> &'static Profile {
+    Profile::for_title(Some(0x0004_0000_0019_8F00))
+}
+
+fn tag(group: u16, kind: u16, params: &[u8]) -> Token {
+    Token::Tag {
+        group,
+        kind,
+        params: params.to_vec(),
+    }
+}
+
+fn utf16_strings(prefix: &[u8], forms: &[&str]) -> Vec<u8> {
+    let mut out = prefix.to_vec();
+    for form in forms {
+        let units: Vec<u16> = form.encode_utf16().collect();
+        out.extend_from_slice(&((units.len() * 2) as u16).to_le_bytes());
+        units
+            .iter()
+            .for_each(|u| out.extend_from_slice(&u.to_le_bytes()));
+    }
+    out
+}
+
+#[test]
+fn print_then_parse_is_identity() {
+    let p = acnl();
+    let tokens = vec![
+        tag(3, 15, &[]),
+        Token::Text("Hey {you}!\nLine two".into()),
+        tag(7, 0, &[20, 0, 0, 0]),
+        tag(0, 3, &[2, 0]),
+        Token::Text("red".into()),
+        Token::End { group: 0, kind: 3 },
+        tag(0, 4, &[]),
+        tag(13, 4, &[0x02, 0xCD]),
+        tag(14, 6, &utf16_strings(&[], &["o", "a"])),
+        tag(14, 18, &utf16_strings(&[0x10, 0x01], &["el", "la|x}", ""])),
+        Token::End { group: 13, kind: 4 },
+    ];
+    let text = print(&tokens, p);
+    assert_eq!(
+        text,
+        "{3.15}Hey {{you}}!\nLine two{pause:20}{color:2}red{/color}{page}{13.4:02cd}\
+         {gender|o|a}{forms:1001|el|la\\|x\\}|}{/13.4}"
+    );
+    assert_eq!(parse(&text, p).unwrap(), tokens);
+}
+
+#[test]
+fn named_and_numbered_forms_both_parse() {
+    let p = acnl();
+    assert_eq!(parse("{0.4}", p).unwrap(), parse("{page}", p).unwrap());
+    assert_eq!(
+        parse("{7.0:14000000}", p).unwrap(),
+        parse("{pause:20}", p).unwrap()
+    );
+    assert_eq!(parse("{/0.3}", p).unwrap(), parse("{/color}", p).unwrap());
+    assert_eq!(parse("", p).unwrap(), vec![]);
+}
+
+#[test]
+fn bad_markup_reports_line_and_column() {
+    let p = acnl();
+    let err = |text: &str| parse(text, p).unwrap_err();
+    let e = err("ok\nab{page");
+    assert_eq!((e.line, e.column), (2, 3));
+    assert!(e.what.contains("not closed"), "{}", e.what);
+    let e = err("{3.1:0g}");
+    assert_eq!((e.line, e.column), (1, 1));
+    assert!(e.what.contains("hex"), "{}", e.what);
+    assert!(err("{nosuchtag}").what.contains("nosuchtag"));
+    assert!(err("x}y").what.contains("}}"));
+    assert!(err("{pause:many}").what.contains("number"));
+    assert!(err("{pause:99999999999}").what.contains("number"));
+    assert!(err("{size:70000}").what.contains("number"));
+    assert!(err("{3.1|a}").what.contains("forms"));
+}
+
+#[test]
+fn string_params_keep_their_prefix_bytes() {
+    let p = acnl();
+    let params = utf16_strings(&[0x13, 0x00], &["eins", "eine"]);
+    let tokens = parse("{forms:1300|eins|eine}", p).unwrap();
+    assert_eq!(tokens, vec![tag(14, 18, &params)]);
+    // parameters that are not strings after all stay hex
+    let odd = tag(14, 6, &[1, 2, 3]);
+    let text = print(std::slice::from_ref(&odd), p);
+    assert_eq!(text, "{gender:010203}");
+    assert_eq!(parse(&text, p).unwrap(), vec![odd]);
+}
+
+#[test]
+fn generic_profile_numbers_game_tags() {
+    let p = Profile::generic();
+    let tokens = vec![tag(7, 0, &[20, 0, 0, 0]), tag(0, 4, &[])];
+    assert_eq!(print(&tokens, p), "{7.0:14000000}{page}");
+}

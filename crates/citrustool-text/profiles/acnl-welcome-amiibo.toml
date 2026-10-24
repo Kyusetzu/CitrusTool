@@ -1,0 +1,79 @@
+# Animal Crossing: New Leaf – Welcome amiibo. Values from docs/research/2026-10-24-acnl-text-formats.md.
+name = "Animal Crossing: New Leaf – Welcome amiibo"
+title_ids = ["0004000000198F00"]
+parts = ["English", "Spanish", "French", "Italian", "German"]
+page_tag = [0, 4]
+
+[[class]]
+id = "dialogue"
+label = "Dialogue"
+globs = ["Script/Talk/*.umsbt"]
+box = { lines = 3, width = 320, font = "Font/Garden_msg_size16.bcfnt" }
+# ScriptHeapMsg, reserved by the game at start (FUN_001208c0)
+heap_limit = 440320
+
+[[class]]
+id = "strings"
+label = "Strings"
+globs = ["Script/Str/*.umsbt"]
+
+[[class]]
+id = "letter"
+label = "Letter"
+globs = ["Script/MailN/**/*.umsbt", "Script/MailR/**/*.umsbt"]
+box = { width = 256, font = "Font/Garden_msg_size16.bcfnt" }
+
+[[class]]
+id = "board"
+label = "Notice board"
+globs = ["Script/Bbs/*.umsbt"]
+box = { width = 256, font = "Font/Garden_msg_size16.bcfnt" }
+
+[[class]]
+id = "flow"
+label = "Conversation flow"
+globs = ["Script/Flow/*.msbf"]
+editable = false
+
+[[class]]
+id = "keyboard"
+label = "Keyboard text"
+globs = ["Layout/Swkbd/message/**/*.msbt"]
+
+[[tag]]
+group = 7
+kind = 0
+name = "pause"
+value = "u32"
+
+# Grammar: the alternative forms (gender, article) as length-prefixed UTF-16 strings.
+[[tag]]
+group = 14
+kind = 6
+name = "gender"
+strings_at = 0
+
+[[tag]]
+group = 14
+kind = 10
+name = "article"
+strings_at = 0
+
+[[tag]]
+group = 14
+kind = 18
+name = "forms"
+strings_at = 2
+
+# Player name and town name: the box keeps room for 8 characters.
+[[tag]]
+group = 5
+kind = 8
+name = "player"
+width_chars = 8
+
+[[tag]]
+group = 5
+kind = 5
+name = "town"
+width_chars = 8

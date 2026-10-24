@@ -4,6 +4,8 @@
 //! this crate.
 
 pub mod lms;
+pub mod markup;
+pub mod profile;
 #[doc(hidden)]
 pub mod testing;
 
