@@ -233,7 +233,9 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
         state.listing.end();
     }
     let command = ui.ctx().input(|i| i.modifiers.command);
-    if pressed(egui::Key::Enter) && !command {
+    // Enter on a focused button clicks it; only Enter on the list opens the selection
+    let focused = ui.ctx().memory(|m| m.focused()).is_some();
+    if pressed(egui::Key::Enter) && !command && !focused {
         let at = state.listing.selected;
         state.activate(at);
     }
@@ -1552,7 +1554,13 @@ pub(crate) mod tests {
         harness.run();
         harness.get_by_label("a.txt");
         harness.get_by_label("changed");
-        harness.get_by_label_contains("1 file changed since unpacking");
+        // the header and the status line both say it
+        assert!(
+            harness
+                .query_all_by_label_contains("1 file changed since unpacking")
+                .next()
+                .is_some()
+        );
         harness.get_by_label("a.txt").click();
         harness.run();
         harness.get_by_label("0000/romfs/a.txt");
@@ -1599,6 +1607,150 @@ pub(crate) mod tests {
         assert_eq!(
             harness.state().files.as_ref().unwrap().project,
             f.dir.path().join("second")
+        );
+    }
+
+    /// `state` on the project with a foreign mod in AzaharPlus, after Send mod asked to replace it.
+    fn asked_to_replace(f: &Fixture, az: &std::path::Path) -> GuiState {
+        edited(f);
+        let title = az.join("load/mods/0004000000ABC000");
+        std::fs::create_dir_all(title.join("romfs")).unwrap();
+        std::fs::write(title.join("romfs/x.bin"), b"theirs").unwrap();
+        let mut state = state_at(f, "project/");
+        state.settings.azahar_dir = Some(az.to_path_buf());
+        state.settings.mod_destination = Some(citrustool::front::settings::ModDestination::Azahar);
+        state.sync_form();
+        state.choose_action(citrustool::front::actions::QuickAction::Mod);
+        state.run_primary();
+        state.tick();
+        assert!(state.confirm.is_some(), "a question");
+        state
+    }
+
+    #[test]
+    fn a_replace_answer_never_applies_to_another_destination() {
+        let f = fixture();
+        let az = tempfile::tempdir().unwrap();
+        let mut state = asked_to_replace(&f, az.path());
+        // another folder that also holds a mod CitrusTool did not write
+        let other = f.dir.path().join("mods");
+        let foreign = other.join("luma/titles/0004000000ABC000/romfs");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("y.bin"), b"theirs").unwrap();
+        state.choose_destination(citrustool::front::settings::ModDestination::Folder);
+        if let Some(Form::Build(request)) = &mut state.form {
+            request.output = other.display().to_string();
+            request.edited = true;
+        }
+        assert!(
+            state.confirm.is_none(),
+            "a new destination drops the question"
+        );
+        state.confirm_replace();
+        state.tick();
+        assert!(foreign.join("y.bin").exists());
+    }
+
+    #[test]
+    fn another_selection_drops_the_question_and_keys_work() {
+        let f = fixture();
+        let az = tempfile::tempdir().unwrap();
+        let state = asked_to_replace(&f, az.path());
+        let mut harness = harness(state);
+        let state = harness.state_mut();
+        let at = state
+            .listing
+            .entries
+            .iter()
+            .position(|e| e.name == "game.cia")
+            .unwrap();
+        state.listing.selected = at;
+        harness.run();
+        assert!(harness.state().confirm.is_none());
+        harness.key_press(egui::Key::ArrowUp);
+        harness.run();
+        assert_eq!(harness.state().listing.selected, at - 1);
+    }
+
+    #[test]
+    fn a_failed_files_read_waits_for_refresh() {
+        let f = fixture();
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        // the project's blobs are gone: reading its files fails
+        std::fs::remove_dir_all(f.dir.path().join("project/.citrus")).unwrap();
+        state.choose_action(citrustool::front::actions::QuickAction::Files);
+        state.tick();
+        let mut harness = harness(state);
+        harness.run();
+        harness.get_by_label_contains("Refresh to read again");
+        assert!(
+            harness
+                .query_by_label_contains("Reading the project's files")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn enter_on_a_focused_button_does_not_open_the_folder() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label("Files (F)").focus();
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert_eq!(harness.state().listing.dir, f.dir.path());
+        assert_eq!(
+            harness.state().action,
+            Some(citrustool::front::actions::QuickAction::Files)
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_right_after_a_switch_acts_on_the_new_selection() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "project/"));
+        let state = harness.state_mut();
+        let at = state
+            .listing
+            .entries
+            .iter()
+            .position(|e| e.name == "game.cia")
+            .unwrap();
+        state.listing.selected = at;
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+        harness.run();
+        assert!(!f.dir.path().join("project-build.cia").exists());
+        assert!(f.dir.path().join("game v2.3.0/citrus.toml").exists());
+    }
+
+    #[test]
+    fn a_card_job_ending_for_another_item_leaves_the_view_alone() {
+        let f = fixture();
+        // the build fails: its output exists and Replace is off
+        std::fs::write(f.dir.path().join("project-build.cia"), b"old").unwrap();
+        let mut state = state_at(&f, "project/");
+        state.run_now = false;
+        state.sync_form();
+        state.run_primary();
+        assert!(state.running().is_some());
+        select(&mut state, "game.cia");
+        for _ in 0..400 {
+            state.tick();
+            if state.running().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(matches!(state.status, Some(Status::Error(_))));
+        assert_eq!(
+            state.pane,
+            crate::state::Pane::Job,
+            "game.cia keeps its editor"
+        );
+        assert_eq!(
+            state.report.as_ref().and_then(|r| r.subject.clone()),
+            Some(f.dir.path().join("project"))
         );
     }
 

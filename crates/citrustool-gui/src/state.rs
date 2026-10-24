@@ -224,6 +224,9 @@ pub struct Confirm {
     pub text: String,
     /// The project whose mod the question is about; the answer only counts for it.
     pub project: PathBuf,
+    /// The destination and output it asked about; the answer only counts for them.
+    pub destination: Option<ModDestination>,
+    pub output: String,
 }
 
 /// A settings sheet of the CitrusTool menu.
@@ -265,6 +268,10 @@ pub struct FilesView {
     /// The newest modification time under the project when it was read.
     pub stamp: Option<std::time::SystemTime>,
     pub tree: Vec<citrustool::front::files::FileNode>,
+    /// The tree with only what changed (computed once).
+    pub changes: Vec<citrustool::front::files::FileNode>,
+    /// How many files changed (computed once).
+    pub changed: usize,
     pub only_changes: bool,
     /// The selected file's project-relative path.
     pub selected: Option<String>,
@@ -339,6 +346,13 @@ pub struct GuiState {
     pub files: Option<FilesView>,
     /// Where a running Files job puts its result.
     files_slot: std::sync::Arc<std::sync::Mutex<Option<FilesView>>>,
+    /// The project whose files could not be read (cancelled or failed), and why; the view waits
+    /// for Refresh instead of reading again by itself.
+    pub files_failed: Option<(PathBuf, String)>,
+    /// The running action reads a project's files.
+    files_job: bool,
+    /// The item the running card action is for: its result only changes that item's view.
+    card_subject: Option<PathBuf>,
     job: Option<(Job, Instant)>,
     /// The entry the running action reports on (info and verify).
     subject: Option<PathBuf>,
@@ -408,6 +422,9 @@ impl GuiState {
             send_choice: SendChoice::FtpToSd,
             files: None,
             files_slot: Default::default(),
+            files_failed: None,
+            files_job: false,
+            card_subject: None,
             job: None,
             subject: None,
             select_after: None,
@@ -450,6 +467,8 @@ impl GuiState {
         }
         self.pane = Pane::Job;
         self.mod_preview = None;
+        // a question about another item's mod is dropped with the selection
+        self.confirm = None;
         self.action = default_action(&entry.kind);
         self.elf_output = ExportElfRequest::new(&entry.path)
             .output
@@ -559,6 +578,8 @@ impl GuiState {
 
     /// Chooses where the mod goes and remembers it.
     pub fn choose_destination(&mut self, destination: ModDestination) {
+        // the question was about the old destination
+        self.confirm = None;
         let cards = self.sd_cards.clone();
         if let Some(Form::Build(request)) = &mut self.form {
             request.set_destination(destination, &cards);
@@ -621,8 +642,7 @@ impl GuiState {
         match request.action(&self.settings) {
             Err(reason) => self.status = Some(Status::Error(reason.to_string())),
             Ok((what, action)) => {
-                self.subject = None;
-                self.card_job = true;
+                self.card_for_selection();
                 self.start_with(what, Some(request.progress.clone()), action);
             }
         }
@@ -658,8 +678,7 @@ impl GuiState {
             destination: None,
             lines: Vec::new(),
         });
-        self.subject = None;
-        self.card_job = true;
+        self.card_for_selection();
         self.start(what, action);
     }
 
@@ -670,7 +689,7 @@ impl GuiState {
             return;
         };
         let same = matches!(&self.form,
-            Some(Form::Build(r)) if r.project == confirm.project && r.target == Target::Mod);
+            Some(Form::Build(r)) if asks_about(&confirm, r));
         if same {
             self.run_form_with(true);
         } else {
@@ -682,7 +701,18 @@ impl GuiState {
     pub fn confirm_here(&self) -> Option<&Confirm> {
         self.confirm
             .as_ref()
-            .filter(|c| matches!(&self.form, Some(Form::Build(r)) if r.project == c.project))
+            .filter(|c| matches!(&self.form, Some(Form::Build(r)) if asks_about(c, r)))
+    }
+
+    /// The running action is the card's: its result is for the selected item.
+    fn card_for_selection(&mut self) {
+        self.subject = None;
+        self.card_job = true;
+        self.card_subject = self
+            .form
+            .as_ref()
+            .map(|form| form.subject().to_path_buf())
+            .or_else(|| self.listing.selected().map(|entry| entry.path.clone()));
     }
 
     /// Makes `action` the editor's; Info and Verify run at once, Build and As a mod set the
@@ -712,6 +742,7 @@ impl GuiState {
             }
             QuickAction::Files => {
                 self.pane = Pane::Job;
+                self.files_failed = None;
                 self.load_files();
             }
             _ => self.pane = Pane::Job,
@@ -748,43 +779,50 @@ impl GuiState {
         self.key_status() == KeyStatus::Missing
     }
 
-    /// Reads the selected project's files with their changes, in the background; a result for
-    /// the project as it is on disk is kept.
+    /// Reads the selected project's files with their changes, in the background. The job first
+    /// compares the project's newest change with the view it has, and keeps that view when
+    /// nothing changed on disk.
     pub fn load_files(&mut self) {
         let Some(Form::Build(request)) = &self.form else {
             return;
         };
-        let project = request.project.clone();
-        let stamp = newest_mtime(&project);
-        if self
-            .files
-            .as_ref()
-            .is_some_and(|f| f.project == project && f.stamp == stamp && stamp.is_some())
-        {
-            return;
-        }
         if self.job.is_some() {
             return;
         }
+        let project = request.project.clone();
+        let cached = self.files.clone().filter(|f| f.project == project);
         let slot = self.files_slot.clone();
         let name = file_name_of(&project);
-        self.subject = None;
-        self.card_job = true;
+        self.files_failed = None;
+        self.card_for_selection();
+        self.files_job = true;
         self.start(format!("read the files of {name}"), move |cancel| {
-            let loaded = citrus_core::project::LoadedProject::load(&project, cancel)?;
-            let tree = citrustool::front::files::file_tree(&loaded);
-            let changed = citrustool::front::files::changed_count(&tree);
+            let stamp = newest_mtime(&project);
+            let view = match cached {
+                Some(view) if view.stamp.is_some() && view.stamp == stamp => view,
+                _ => {
+                    let loaded = citrus_core::project::LoadedProject::load(&project, cancel)?;
+                    let tree = citrustool::front::files::file_tree(&loaded);
+                    FilesView {
+                        changes: citrustool::front::files::changes_only(&tree),
+                        changed: citrustool::front::files::changed_count(&tree),
+                        project,
+                        stamp,
+                        tree,
+                        only_changes: false,
+                        selected: None,
+                    }
+                }
+            };
+            let changed = view.changed;
             if let Ok(mut slot) = slot.lock() {
-                *slot = Some(FilesView {
-                    project,
-                    stamp,
-                    tree,
-                    only_changes: false,
-                    selected: None,
-                });
+                *slot = Some(view);
             }
             Ok(Outcome {
-                text: format!("{name}: {changed} files changed since unpacking\n"),
+                text: format!(
+                    "{name}: {} changed since unpacking\n",
+                    citrustool::deliver::files_text(changed)
+                ),
                 ..Outcome::default()
             })
         });
@@ -792,6 +830,7 @@ impl GuiState {
 
     /// Reads the selected project's files again.
     pub fn refresh_files(&mut self) {
+        self.files_failed = None;
         if let Some(files) = &mut self.files {
             files.stamp = None;
         }
@@ -872,6 +911,12 @@ impl GuiState {
             _ => {}
         }
         let card_job = std::mem::take(&mut self.card_job);
+        let card_subject = self.card_subject.take();
+        let files_job = std::mem::take(&mut self.files_job);
+        // the item the user looks at now, before a finished unpack selects its project
+        let here = card_subject
+            .as_ref()
+            .is_some_and(|s| self.listing.selected().is_some_and(|e| &e.path == s));
         if std::mem::take(&mut self.console_job) {
             self.console_result = Some(match &result {
                 Ok(outcome) => Status::Info(outcome.text.trim().to_string()),
@@ -903,24 +948,44 @@ impl GuiState {
                     "{}: waiting for your answer",
                     job.what
                 )));
+                let (destination, output) = match &self.form {
+                    Some(Form::Build(r)) => (Some(r.destination), r.output.clone()),
+                    _ => (None, String::new()),
+                };
                 self.confirm = Some(Confirm {
                     text,
                     project: building_project.unwrap_or_default(),
+                    destination,
+                    output,
                 });
             }
             Err(err) if job.is_cancelled() && citrustool::is_cancelled(&err) => {
                 self.select_after = None;
                 self.status = Some(Status::Info(format!("{}: cancelled", job.what)));
+                if files_job && let Some(project) = card_subject {
+                    self.files_failed = Some((project, "cancelled".into()));
+                }
+            }
+            Err(err) if files_job => {
+                // the Files view says why and waits for Refresh; the report stays as it was
+                self.status = Some(Status::Error(format!("{}: failed", job.what)));
+                if let Some(project) = card_subject {
+                    self.files_failed = Some((project, format!("{err:#}")));
+                }
             }
             Err(err) => {
                 self.select_after = None;
                 self.status = Some(Status::Error(format!("{}: failed", job.what)));
-                if card_job {
-                    // a failed unpack or build shows why
+                if card_job && here {
+                    // a failed unpack or build shows why, if its item is still on screen
                     self.pane = Pane::Report;
                 }
                 let mut report = Report::new(job.what, Err(err), notes);
-                report.subject = self.subject.take();
+                report.subject = if card_job {
+                    card_subject
+                } else {
+                    self.subject.take()
+                };
                 self.report = Some(report);
             }
             Ok(outcome) => {
@@ -932,15 +997,25 @@ impl GuiState {
                         Some(failure) => Some(Status::Error(format!("{}: {failure:#}", job.what))),
                         None => first.map(|line| Status::Info(line.trim().to_string())),
                     };
-                    self.pane = if outcome.failure.is_some() {
-                        Pane::Report
-                    } else {
-                        Pane::Job
-                    };
+                    if here {
+                        self.pane = if outcome.failure.is_some() {
+                            Pane::Report
+                        } else {
+                            Pane::Job
+                        };
+                    }
+                }
+                if files_job {
+                    // a Files read only needs its status line: the listing and report stay
+                    return;
                 }
                 self.reselect();
                 let mut report = Report::new(job.what, Ok(outcome), notes);
-                report.subject = self.subject.take();
+                report.subject = if card_job {
+                    card_subject
+                } else {
+                    self.subject.take()
+                };
                 self.report = Some(report);
             }
         }
@@ -1147,9 +1222,8 @@ impl GuiState {
             });
             let (what, action) = request.mod_action(target);
             self.select_after = Some(request.project.clone());
-            self.subject = None;
             self.pane = Pane::Job;
-            self.card_job = true;
+            self.card_for_selection();
             let progress = request.progress.clone();
             self.start_with(what, Some(progress), action);
             return;
@@ -1207,9 +1281,8 @@ impl GuiState {
             Form::Decompress(request) => request.input.clone(),
             _ => output,
         });
-        self.subject = None;
         self.pane = Pane::Job;
-        self.card_job = true;
+        self.card_for_selection();
         self.start(what, action);
     }
 
@@ -1395,4 +1468,13 @@ fn file_name_of(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// Whether the question `confirm` is about what `request` would send now: the same project,
+/// destination and output.
+fn asks_about(confirm: &Confirm, request: &BuildRequest) -> bool {
+    request.project == confirm.project
+        && request.target == Target::Mod
+        && Some(request.destination) == confirm.destination
+        && request.output == confirm.output
 }

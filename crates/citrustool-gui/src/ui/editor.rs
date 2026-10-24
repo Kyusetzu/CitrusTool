@@ -36,7 +36,7 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
         .files
         .as_ref()
         .filter(|files| files.project == entry.path)
-        .map(|files| citrustool::front::files::changed_count(&files.tree));
+        .map(|files| files.changed);
     match (detail, changed) {
         (Some(detail), Some(n)) => {
             ui.label(
@@ -601,6 +601,7 @@ fn mod_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let mut chosen_destination = None;
     let mut run = false;
     let mut answer = None;
+    let mut output_changed = false;
     let Some(Form::Build(request)) = &mut state.form else {
         return;
     };
@@ -645,6 +646,7 @@ fn mod_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     let (changed, entered) =
                         output_row(ui, p, &mut request.output, &browse_dir, false);
                     request.edited |= changed;
+                    output_changed |= changed;
                     run |= entered;
                 }
                 // a mod on a device is replaced only after the question below
@@ -691,6 +693,10 @@ fn mod_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     });
     if let Some(destination) = chosen_destination {
         state.choose_destination(destination);
+    }
+    if output_changed {
+        // the question was about the old output
+        state.confirm = None;
     }
     match answer {
         Some(true) => state.confirm_replace(),

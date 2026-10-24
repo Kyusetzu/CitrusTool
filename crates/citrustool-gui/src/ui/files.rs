@@ -6,7 +6,7 @@ use eframe::egui::{self, FontFamily, RichText, Ui};
 use super::outlined;
 use crate::state::{Form, GuiState};
 use crate::theme::{MEDIUM, Palette};
-use citrustool::front::files::{FileNode, FileState, changes_only};
+use citrustool::front::files::{FileNode, FileState};
 
 /// The project's files, read in the background when the view opens.
 pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
@@ -16,6 +16,22 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let project = request.project.clone();
     let idle = state.running().is_none();
     let ours = state.files.as_ref().is_some_and(|f| f.project == project);
+    if let Some((_, why)) = state.files_failed.clone().filter(|(p, _)| *p == project) {
+        // cancelled or failed: read again only when asked
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "The files were not read ({why}). Refresh to read again."
+                ))
+                .color(p.warn),
+            )
+            .wrap(),
+        );
+        if ui.add_enabled(idle, outlined(p, "Refresh")).clicked() {
+            state.refresh_files();
+        }
+        return;
+    }
     if !ours {
         // a view read for another project is never shown; this one is read now
         if idle {
@@ -24,7 +40,11 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         if !state.files.as_ref().is_some_and(|f| f.project == project) {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Reading the project's files…");
+                ui.label(if idle {
+                    "Reading the project's files…"
+                } else {
+                    "Waiting for the running action to end…"
+                });
             });
             return;
         }
@@ -48,10 +68,11 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         });
     });
     ui.add_space(8.0);
+    let view = &*view;
     let tree = if view.only_changes {
-        changes_only(&view.tree)
+        &view.changes
     } else {
-        view.tree.clone()
+        &view.tree
     };
     let mut chosen = None;
     ui.columns(2, |columns| {
@@ -65,7 +86,7 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                             .color(p.on_surface_variant),
                     );
                 }
-                for node in &tree {
+                for node in tree {
                     tree_row(ui, p, node, view.selected.as_deref(), &mut chosen);
                 }
             });
@@ -75,7 +96,9 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             .and_then(|path| find(&view.tree, path));
         details(&mut columns[1], p, &project, selected);
     });
-    if let Some(path) = chosen {
+    if let Some(path) = chosen
+        && let Some(view) = state.files.as_mut()
+    {
         view.selected = Some(path);
     }
     if refresh {
