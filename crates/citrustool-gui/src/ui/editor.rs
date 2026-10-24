@@ -529,6 +529,7 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let idle = state.running().is_none();
     let built = state.built.clone();
     let console_set = state.settings.console.is_some();
+    let targets = state.targets.clone();
     let mut chosen_target = None;
     let mut run = false;
     let mut send = false;
@@ -538,7 +539,7 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let project = request.project.clone();
     card(ui, p, |ui| {
         action_head(ui, p, "Build", "Pack the project into an installable file.");
-        chosen_target = target_switch(ui, p, request);
+        chosen_target = target_switch(ui, p, request, &targets);
         if let Some(target) = guide::target_of(request) {
             ui.add(
                 egui::Label::new(RichText::new(target.explain()).color(p.on_surface_variant))
@@ -913,10 +914,16 @@ pub(super) fn show_in_folder(file: &std::path::Path) {
 }
 
 /// The build targets as a segmented button; the one chosen this frame.
-fn target_switch(ui: &mut Ui, p: &Palette, request: &mut BuildRequest) -> Option<Target> {
+fn target_switch(
+    ui: &mut Ui,
+    p: &Palette,
+    request: &mut BuildRequest,
+    targets: &[Target],
+) -> Option<Target> {
     // a mod is its own action now
-    let targets: Vec<Target> = guide::targets(request)
-        .into_iter()
+    let targets: Vec<Target> = targets
+        .iter()
+        .copied()
         .filter(|t| *t != Target::Mod)
         .collect();
     let current = guide::target_of(request);

@@ -43,7 +43,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("b", "build the selected project (choose the target)"),
     ("m", "send the selected project's changes as a mod"),
     ("t", "send the selected or built CIA to the 3DS"),
-    ("e", "export the project's code as an ELF (Ghidra)"),
+    ("e", "ELF of a project, CIA or CXI (E replaces it)"),
     ("s", "setup: keys, seeds, how to play"),
     ("k", "key details"),
     ("Esc", "back, or cancel the running action"),
@@ -774,13 +774,23 @@ impl App {
                         }
                     }
                 }
-                KeyCode::Char('e') => {
+                KeyCode::Char(letter @ ('e' | 'E')) => {
                     if let Some(entry) = self.browser.selected()
                         && elf_exportable(entry)
                     {
-                        let keys = self.job_key_file();
-                        let (what, action) = ExportElfRequest::new(&entry.path).action(keys, false);
-                        self.start(what, action);
+                        let request = ExportElfRequest::new(&entry.path);
+                        // e never replaces an ELF; E does, once asked
+                        let replace = letter == 'E';
+                        if request.output.exists() && !replace {
+                            self.status = Some(Status::Error(format!(
+                                "{} exists; E replaces it",
+                                request.output.display()
+                            )));
+                        } else {
+                            let keys = self.job_key_file();
+                            let (what, action) = request.action(keys, replace);
+                            self.start(what, action);
+                        }
                     }
                 }
                 KeyCode::Char('n') => {

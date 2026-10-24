@@ -340,6 +340,8 @@ pub struct GuiState {
     pub elf_allowed: bool,
     /// The quick action the editor shows.
     pub action: Option<QuickAction>,
+    /// The build targets of the selected project, read once when it is selected.
+    pub targets: Vec<Target>,
     /// How Send to 3DS sends.
     pub send_choice: SendChoice,
     /// The Files sub-module's data, for the project it was read for.
@@ -425,6 +427,7 @@ impl GuiState {
             mod_preview: None,
             elf_allowed: false,
             action: None,
+            targets: Vec::new(),
             send_choice: SendChoice::FtpToSd,
             files: None,
             files_slot: Default::default(),
@@ -502,6 +505,8 @@ impl GuiState {
                 Ok(mut request) => {
                     request.destination = destination;
                     Target::Emulator.apply(&mut request);
+                    // read once here, not on every frame the card is drawn
+                    self.targets = guide::targets(&request);
                     Form::Build(request)
                 }
                 // kept, so a broken project is told once and not read again every frame
@@ -946,7 +951,8 @@ impl GuiState {
                 .collect();
         }
         match &result {
-            Ok(outcome) if outcome.failure.is_none() => self.built = building,
+            // a send or a connection test has no result card: the last build's stays
+            Ok(outcome) if outcome.failure.is_none() && building.is_some() => self.built = building,
             // a failed build shows no earlier result
             _ if building.is_some() => self.built = None,
             _ => {}

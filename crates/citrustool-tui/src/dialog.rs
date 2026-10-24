@@ -410,7 +410,14 @@ impl Dialog {
                 output,
                 focus: 0,
             } => (output, Some(&mut request.edited)),
-            Dialog::New { fields, focus, .. } if *focus <= LOGO_ROW => (&mut fields[*focus], None),
+            // the logo row's field takes text only while the logo is a file
+            Dialog::New {
+                request,
+                fields,
+                focus,
+            } if *focus < LOGO_ROW || (*focus == LOGO_ROW && request.logo == LogoChoice::File) => {
+                (&mut fields[*focus], None)
+            }
             Dialog::Build {
                 request,
                 output,
@@ -1271,5 +1278,51 @@ mod tests {
         let text = screen(&app, 160, 40);
         assert!(text.contains("As a mod (LayeredFS)"), "{text}");
         assert!(text.contains("Send to"), "{text}");
+    }
+
+    #[test]
+    fn paste_on_the_logo_row_needs_the_file_choice() {
+        let f = fixture();
+        std::fs::write(
+            f.dir.path().join("hello.elf"),
+            citrustool::front::testing::sample_elf(),
+        )
+        .unwrap();
+        let mut app = app_at(f.dir.path(), &f.keys, "hello.elf");
+        app.handle(key(KeyCode::Char('n')));
+        for _ in 0..LOGO_ROW {
+            app.handle(key(KeyCode::Down));
+        }
+        app.handle(Event::Paste("hidden.bin".into()));
+        let Screen::Dialog(Dialog::New { fields, .. }) = &app.screen else {
+            panic!("the New dialog");
+        };
+        assert_eq!(fields[LOGO_ROW].value(), "");
+    }
+
+    #[test]
+    fn shift_e_replaces_an_existing_elf() {
+        let f = fixture();
+        citrustool::front::testing::full_code_cia(f.dir.path(), "full.cia");
+        let mut app = app_at(f.dir.path(), &f.keys, "full.cia");
+        let elf = f.dir.path().join("full.elf");
+        std::fs::write(&elf, b"old").unwrap();
+        app.handle(key(KeyCode::Char('e')));
+        assert_eq!(std::fs::read(&elf).unwrap(), b"old");
+        assert!(screen(&app, 160, 40).contains("E replaces it"));
+        app.handle(Event::Key(KeyEvent::new(
+            KeyCode::Char('E'),
+            KeyModifiers::SHIFT,
+        )));
+        assert!(std::fs::read(&elf).unwrap().starts_with(b"\x7fELF"));
+    }
+
+    #[test]
+    fn help_names_what_e_exports() {
+        assert!(
+            crate::app::HELP
+                .iter()
+                .any(|(keys, what)| *keys == "e" && what.contains("CIA or CXI"))
+        );
     }
 }

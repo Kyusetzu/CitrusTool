@@ -1852,6 +1852,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_send_keeps_the_build_result() {
+        let f = fixture();
+        let console = citrustool::deliver::testing::FakeFtpd::start();
+        let (host, port) = console.addr.rsplit_once(':').unwrap();
+        let mut state = state_at(&f, "project/");
+        state.settings.console = Some(host.to_string());
+        state.settings.ftp_port = port.parse().unwrap();
+        state.sync_form();
+        state.run_primary();
+        state.tick();
+        assert!(state.built.is_some());
+        state.send(citrustool::front::guide::SendChoice::FtpToSd);
+        state.tick();
+        assert!(console.root.path().join("cias/project-build.cia").is_file());
+        assert!(state.built.is_some(), "the result card stays after sending");
+    }
+
+    #[test]
+    fn build_targets_are_read_once_per_selection() {
+        let f = fixture();
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        assert_eq!(
+            state.targets,
+            [
+                Target::Emulator,
+                Target::Console,
+                Target::GameCard,
+                Target::Mod
+            ]
+        );
+    }
+
+    #[test]
+    fn ftp_port_zero_is_not_saved() {
+        let f = fixture();
+        let mut state = state_at(&f, "game.cia");
+        state.sheet = Some(Sheet::Console);
+        let mut harness = harness(state);
+        harness.get_by_label("FTP port").focus();
+        harness.run();
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness.get_by_label("FTP port").type_text("0");
+        harness.run();
+        assert_eq!(harness.state().settings.ftp_port, 5000);
+    }
+
+    #[test]
     fn foreign_mod_asks_before_replacing() {
         let f = fixture();
         edited(&f);

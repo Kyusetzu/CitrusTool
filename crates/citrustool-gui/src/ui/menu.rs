@@ -263,7 +263,7 @@ fn console_fields(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: bool) {
                 .add(egui::TextEdit::singleline(&mut port).desired_width(80.0))
                 .labelled_by(label.id);
             if field.changed()
-                && let Ok(port) = port.trim().parse()
+                && let Some(port) = citrustool::front::settings::parse_port(&port)
             {
                 state.settings.ftp_port = port;
                 changed = true;
