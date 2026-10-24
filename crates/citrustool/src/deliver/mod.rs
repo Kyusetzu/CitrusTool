@@ -9,7 +9,6 @@ pub mod record;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
-use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 /// How far a transfer has got, shared between the job and the front end that shows it.
