@@ -101,6 +101,7 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
                 Some(QuickAction::New) => new_card(ui, &p, state),
                 Some(QuickAction::Decompress) => decompress_card(ui, &p, state),
                 Some(QuickAction::Files) => super::files::files(ui, &p, state),
+                Some(QuickAction::Text) => super::text::card(ui, &p, state),
                 Some(action @ (QuickAction::Info | QuickAction::Verify)) => {
                     run_card(ui, &p, state, action)
                 }
@@ -110,7 +111,7 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
 }
 
 /// The action's title and what it does, at the top of its card.
-fn action_head(ui: &mut Ui, p: &Palette, title: &str, purpose: &str) {
+pub(super) fn action_head(ui: &mut Ui, p: &Palette, title: &str, purpose: &str) {
     ui.label(RichText::new(title).family(FontFamily::Name(MEDIUM.into())));
     ui.add(egui::Label::new(RichText::new(purpose).color(p.on_surface_variant)).wrap());
     ui.add_space(10.0);
@@ -364,7 +365,7 @@ fn decompress_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
 
 /// What a path row picks.
 #[derive(Clone, Copy)]
-enum Pick {
+pub(super) enum Pick {
     File,
     Folder,
 }
@@ -378,7 +379,7 @@ fn text_row(ui: &mut Ui, label: &str, text: &mut String, hint: &str) {
 }
 
 /// A labelled path row of a grid with a Browse… button.
-fn path_row(
+pub(super) fn path_row(
     ui: &mut Ui,
     p: &Palette,
     label: &str,
@@ -418,7 +419,7 @@ fn file_line(entry: &citrustool::front::listing::Entry) -> String {
 }
 
 /// A card: a tonal surface with a generous inset.
-fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub(super) fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new()
         .fill(p.container_low)
         .corner_radius(CornerRadius::same(16))
@@ -431,7 +432,13 @@ fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 /// The card's one primary button, at the right; whether it was pressed.
-fn primary_button(ui: &mut Ui, p: &Palette, text: &str, hint: &str, enabled: bool) -> bool {
+pub(super) fn primary_button(
+    ui: &mut Ui,
+    p: &Palette,
+    text: &str,
+    hint: &str,
+    enabled: bool,
+) -> bool {
     // one row high: a right-to-left layout would otherwise take all the height left
     let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
@@ -976,7 +983,7 @@ fn advanced(ui: &mut Ui, p: &Palette, request: &mut BuildRequest) {
 
 /// A card's output row: label, field and a folder (unpack) or file (build) picker. Whether the
 /// user changed the output, and whether they pressed Enter in it.
-fn output_row(
+pub(super) fn output_row(
     ui: &mut Ui,
     p: &Palette,
     output: &mut String,

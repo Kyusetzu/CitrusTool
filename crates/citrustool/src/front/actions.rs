@@ -16,6 +16,8 @@ pub enum QuickAction {
     Build,
     Mod,
     Files,
+    /// The game text of a project (CitrusTool-Text): search, export, import.
+    Text,
     New,
     Decompress,
 }
@@ -32,6 +34,7 @@ impl QuickAction {
             QuickAction::Build => "Build",
             QuickAction::Mod => "As a mod",
             QuickAction::Files => "Files",
+            QuickAction::Text => "Text",
             QuickAction::New => "New project",
             QuickAction::Decompress => "Decompress",
         }
@@ -48,6 +51,7 @@ impl QuickAction {
             QuickAction::Build => 'B',
             QuickAction::Mod => 'M',
             QuickAction::Files => 'F',
+            QuickAction::Text => 'W',
             QuickAction::New => 'N',
         }
     }
@@ -68,8 +72,8 @@ pub fn quick_actions(kind: &EntryKind, elf_allowed: bool) -> Vec<QuickAction> {
         EntryKind::Title(FileKind::Ncch) if elf_allowed => vec![Unpack, Info, Verify, Elf],
         EntryKind::Title(kind) if extractable(*kind) => vec![Unpack, Info, Verify],
         EntryKind::Title(_) => vec![Info, Verify],
-        EntryKind::Project if elf_allowed => vec![Build, Mod, Files, Elf, Info],
-        EntryKind::Project => vec![Build, Mod, Files, Info],
+        EntryKind::Project if elf_allowed => vec![Build, Mod, Files, Text, Elf, Info],
+        EntryKind::Project => vec![Build, Mod, Files, Text, Info],
         EntryKind::Elf => vec![New],
         EntryKind::Code => vec![Decompress],
         _ => Vec::new(),
@@ -135,11 +139,11 @@ mod tests {
         }
         assert_eq!(
             quick_actions(&EntryKind::Project, true),
-            [Build, Mod, Files, Elf, Info]
+            [Build, Mod, Files, Text, Elf, Info]
         );
         assert_eq!(
             quick_actions(&EntryKind::Project, false),
-            [Build, Mod, Files, Info]
+            [Build, Mod, Files, Text, Info]
         );
         assert_eq!(actions(EntryKind::Elf), [New]);
         assert_eq!(actions(EntryKind::Code), [Decompress]);

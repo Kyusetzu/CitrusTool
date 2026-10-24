@@ -9,6 +9,7 @@ mod list;
 mod menu;
 mod report;
 mod sidebar;
+mod text;
 mod topbar;
 
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
@@ -1422,6 +1423,7 @@ pub(crate) mod tests {
                     "Build (B)",
                     "As a mod (M)",
                     "Files (F)",
+                    "Text (W)",
                     "Code for Ghidra (E)",
                     "Info (I)",
                 ][..],

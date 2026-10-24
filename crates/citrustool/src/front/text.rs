@@ -14,6 +14,15 @@ pub fn open(dir: &Path) -> Result<TextProject, TextError> {
     TextProject::open(dir, project_title(dir).title_id)
 }
 
+/// "1 hit", "2 hits".
+pub fn count(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
 /// The class label of a listed file ("Dialogue"), or "Text file" without a class.
 pub fn class_word(entry: &TextEntry) -> &str {
     entry
@@ -72,25 +81,18 @@ mod tests {
     use super::*;
     use citrustool_text::measure::LineFit;
 
+    fn line(width: u32) -> LineFit {
+        LineFit {
+            width,
+            limit: 320,
+            text: String::new(),
+        }
+    }
+
     #[test]
     fn fit_reads_per_page_and_names_each_wide_line() {
         let fit = Fit {
-            pages: vec![
-                vec![
-                    LineFit {
-                        width: 212,
-                        limit: 320,
-                    },
-                    LineFit {
-                        width: 335,
-                        limit: 320,
-                    },
-                ],
-                vec![LineFit {
-                    width: 90,
-                    limit: 320,
-                }],
-            ],
+            pages: vec![vec![line(212), line(335)], vec![line(90)]],
             notes: vec!["a variable is not counted".into()],
         };
         assert_eq!(

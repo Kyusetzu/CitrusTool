@@ -4,11 +4,13 @@ use crate::bcfnt::FontWidths;
 use crate::lms::Token;
 use crate::profile::{Profile, TextBox};
 
-/// One line: its width and the box's limit, in pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One line: its width and the box's limit, in pixels, and its text (a variable shown as
+/// ‹name›).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineFit {
     pub width: u32,
     pub limit: u32,
+    pub text: String,
 }
 
 impl LineFit {
@@ -42,12 +44,14 @@ pub fn measure(tokens: &[Token], profile: &Profile, text_box: &TextBox, font: &F
     let mut fit = Fit::default();
     let mut page: Vec<LineFit> = Vec::new();
     let mut width = 0.0f64;
+    let mut line = String::new();
     let mut scale = 1.0f64;
     let limit = text_box.width;
-    let end_line = |page: &mut Vec<LineFit>, width: &mut f64| {
+    let end_line = |page: &mut Vec<LineFit>, width: &mut f64, line: &mut String| {
         page.push(LineFit {
             width: width.round() as u32,
             limit,
+            text: std::mem::take(line),
         });
         *width = 0.0;
     };
@@ -56,12 +60,13 @@ pub fn measure(tokens: &[Token], profile: &Profile, text_box: &TextBox, font: &F
             Token::Text(text) => {
                 for c in text.chars() {
                     if c == '\n' {
-                        end_line(&mut page, &mut width);
+                        end_line(&mut page, &mut width, &mut line);
                         if text_box.lines.is_some_and(|n| page.len() as u32 >= n) {
                             fit.pages.push(std::mem::take(&mut page));
                         }
                     } else {
                         width += f64::from(font.advance(c)) * scale;
+                        line.push(c);
                     }
                 }
             }
@@ -71,13 +76,15 @@ pub fn measure(tokens: &[Token], profile: &Profile, text_box: &TextBox, font: &F
                 params,
             } => {
                 if profile.is_page(*group, *kind) {
-                    end_line(&mut page, &mut width);
+                    end_line(&mut page, &mut width, &mut line);
                     fit.pages.push(std::mem::take(&mut page));
                 } else if size_tag == Some((*group, *kind)) && params.len() >= 2 {
                     scale = f64::from(u16::from_le_bytes([params[0], params[1]])) / 100.0;
                 } else if let Some(room) = profile.variable_width(*group, *kind) {
                     width += f64::from(room) * scale;
+                    line.push_str(&variable_name(profile, *group, *kind));
                 } else if profile.variable_groups.contains(group) {
+                    line.push_str(&variable_name(profile, *group, *kind));
                     let note = "a variable is not counted".to_string();
                     if !fit.notes.contains(&note) {
                         fit.notes.push(note);
@@ -88,13 +95,21 @@ pub fn measure(tokens: &[Token], profile: &Profile, text_box: &TextBox, font: &F
         }
     }
     // the last line, unless the message ended right after a page break
-    if width > 0.0 || !page.is_empty() || fit.pages.is_empty() {
-        end_line(&mut page, &mut width);
+    if width > 0.0 || !line.is_empty() || !page.is_empty() || fit.pages.is_empty() {
+        end_line(&mut page, &mut width, &mut line);
     }
     if !page.is_empty() {
         fit.pages.push(page);
     }
     fit
+}
+
+/// How a variable shows in a line's text: ‹player›, or ‹5.30› without a name.
+fn variable_name(profile: &Profile, group: u16, kind: u16) -> String {
+    match profile.tag(group, kind) {
+        Some(named) => format!("‹{}›", named.name),
+        None => format!("‹{group}.{kind}›"),
+    }
 }
 
 #[cfg(test)]
@@ -135,6 +150,7 @@ mod tests {
     #[test]
     fn three_lines_then_auto_page() {
         let f = fit("ab\ncd\nef\ngh\nij", Some(3), 320);
+        assert_eq!(f.pages[1][1].text, "ij");
         assert_eq!(widths(&f), vec![vec![20, 20, 20], vec![20, 20]]);
         assert_eq!(f.over_count(), 0);
     }
@@ -161,6 +177,7 @@ mod tests {
     #[test]
     fn variable_reserves_its_width() {
         let f = fit("hi {player}", Some(3), 320);
+        assert_eq!(f.pages[0][0].text, "hi ‹player›");
         assert_eq!(widths(&f), vec![vec![20 + 4 + 80]]);
         assert!(f.notes.is_empty());
     }
@@ -180,7 +197,8 @@ mod tests {
         assert_eq!(
             LineFit {
                 width: 50,
-                limit: 50
+                limit: 50,
+                text: String::new(),
             }
             .over(),
             None

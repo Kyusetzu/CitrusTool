@@ -1,0 +1,966 @@
+//! CitrusTool-Text's views: the Text card (search, export, import) and the text pane of the
+//! Files view (a file's messages, the editor and the fit preview).
+
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText,
+    TextFormat, Ui, text::LayoutJob,
+};
+
+use super::editor::{Pick, action_head, card as card_frame, output_row, path_row, primary_button};
+use super::{filled, outlined, segmented};
+use crate::state::{GuiState, Status};
+use crate::text::{Leave, TextPane, TextTask, problems};
+use crate::theme::{MEDIUM, Palette};
+use citrustool::front::text::count;
+
+/// The Text card of a project: search, export or import its text.
+pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+    let idle = state.running().is_none();
+    let browse_dir = state.listing.dir.clone();
+    let project = state.text_project();
+    let Some(pane) = state.text_pane() else {
+        card_frame(ui, p, |ui| {
+            action_head(ui, p, "Text", "This project's text cannot be read.");
+        });
+        return;
+    };
+    let profile = pane.text.profile;
+    let classes: Vec<(String, String)> = {
+        let mut seen: Vec<(String, String)> = Vec::new();
+        for class in pane.entries.values().filter_map(|e| e.class.as_ref()) {
+            if class.editable && !seen.iter().any(|(id, _)| *id == class.id) {
+                seen.push((class.id.clone(), class.label.clone()));
+            }
+        }
+        seen
+    };
+    let parts = profile.parts.clone();
+    let files = pane.entries.values().filter(|e| e.editable()).count();
+    let mut run = false;
+    let mut apply = false;
+    let mut open_hit = None;
+    let card = &mut state.text_card;
+    card_frame(ui, p, |ui| {
+        action_head(
+            ui,
+            p,
+            "Text",
+            &format!(
+                "Search, export or import the game text: {} ({}).",
+                count(files, "text file", "text files"),
+                profile.name
+            ),
+        );
+        let tasks = [
+            (TextTask::Search, "Search"),
+            (TextTask::Export, "Export"),
+            (TextTask::Import, "Import"),
+        ];
+        if let Some(task) = segmented(ui, p, &tasks, Some(card.task)) {
+            card.task = task;
+        }
+        ui.add_space(10.0);
+        egui::Grid::new("text-fields")
+            .num_columns(2)
+            .spacing([16.0, 10.0])
+            .show(ui, |ui| {
+                match card.task {
+                    TextTask::Search => {
+                        let label = ui.label("Find");
+                        let field = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut card.query)
+                                    .hint_text("words or {tags}")
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .labelled_by(label.id);
+                        run |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.end_row();
+                    }
+                    TextTask::Export => {
+                        let (_, entered) =
+                            output_row(ui, p, &mut card.export_output, &browse_dir, true);
+                        run |= entered;
+                        ui.label("");
+                        ui.checkbox(&mut card.export_replace, "Replace if it exists");
+                        ui.end_row();
+                    }
+                    TextTask::Import => {
+                        path_row(
+                            ui,
+                            p,
+                            "CSV",
+                            &mut card.csv,
+                            &browse_dir,
+                            Pick::File,
+                            "a CSV made by Export",
+                        );
+                    }
+                }
+                if card.task != TextTask::Import {
+                    let kind_label = ui.label("Kind");
+                    let current = card
+                        .class
+                        .as_ref()
+                        .and_then(|id| classes.iter().find(|(c, _)| c == id))
+                        .map_or("All kinds", |(_, label)| label.as_str())
+                        .to_string();
+                    egui::ComboBox::from_id_salt("text-class")
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut card.class, None, "All kinds");
+                            for (id, label) in &classes {
+                                ui.selectable_value(&mut card.class, Some(id.clone()), label);
+                            }
+                        })
+                        .response
+                        .labelled_by(kind_label.id);
+                    ui.end_row();
+                }
+                if card.task == TextTask::Search {
+                    let part_label = ui.label("Language");
+                    let current = card
+                        .part
+                        .map_or("All".to_string(), |i| profile.part_name(i));
+                    egui::ComboBox::from_id_salt("text-part")
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut card.part, None, "All");
+                            for (i, name) in parts.iter().enumerate() {
+                                ui.selectable_value(&mut card.part, Some(i), name);
+                            }
+                        })
+                        .response
+                        .labelled_by(part_label.id);
+                    ui.end_row();
+                    ui.label("");
+                    ui.checkbox(&mut card.markup, "Match tags too (search the markup)");
+                    ui.end_row();
+                }
+            });
+        ui.add_space(8.0);
+        // with a field focused the window leaves Ctrl+Enter to the card
+        if ui.ctx().text_edit_focused()
+            && ui.input_mut(|i| {
+                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::Enter,
+                ))
+            })
+        {
+            run = true;
+        }
+        let (label, hint) = match card.task {
+            TextTask::Search => ("Search", "Search the text (Ctrl+Enter)"),
+            TextTask::Export => ("Export", "Write the CSV (Ctrl+Enter)"),
+            TextTask::Import => ("Check", "Show what the import changes (Ctrl+Enter)"),
+        };
+        if primary_button(ui, p, label, hint, idle) {
+            run = true;
+        }
+        ui.add_space(10.0);
+        match card.task {
+            TextTask::Search => {
+                if let Some((_, hits, summary)) = card
+                    .hits
+                    .as_ref()
+                    .filter(|(p, _, _)| Some(p) == project.as_ref())
+                {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} in {}",
+                            count(summary.hits, "hit", "hits"),
+                            count(summary.files, "file", "files")
+                        ))
+                        .color(p.on_surface_variant),
+                    );
+                    let row = ui.spacing().interact_size.y;
+                    egui::ScrollArea::vertical()
+                        .id_salt("text-hits")
+                        .max_height(320.0)
+                        .auto_shrink([false, true])
+                        .show_rows(ui, row, hits.len(), |ui, range| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            for hit in &hits[range] {
+                                let name = hit.path.rsplit('/').next().unwrap_or(&hit.path);
+                                let text = format!(
+                                    "{} · {name} · {} #{} {} - {}",
+                                    hit.class_label,
+                                    profile.part_name(hit.part),
+                                    hit.index,
+                                    hit.label.as_deref().unwrap_or(""),
+                                    hit.line
+                                );
+                                if ui.selectable_label(false, text).clicked() {
+                                    open_hit = Some(hit.clone());
+                                }
+                            }
+                        });
+                }
+            }
+            TextTask::Export => {
+                if let Some((_, line)) = card
+                    .exported
+                    .as_ref()
+                    .filter(|(p, _)| Some(p) == project.as_ref())
+                {
+                    ui.label(RichText::new(line).color(p.ok));
+                }
+            }
+            TextTask::Import => {
+                if let Some((_, csv, report, applied)) = card
+                    .import
+                    .as_ref()
+                    .filter(|(p, ..)| Some(p) == project.as_ref())
+                {
+                    let tone = if report.errors.is_empty() {
+                        p.ok
+                    } else {
+                        p.warn
+                    };
+                    let head = if *applied {
+                        format!("{} written", count(report.written.len(), "file", "files"))
+                    } else {
+                        format!(
+                            "{} change",
+                            count(report.changed.len(), "message", "messages")
+                        )
+                    };
+                    ui.label(RichText::new(head).color(tone));
+                    egui::ScrollArea::vertical()
+                        .id_salt("text-import")
+                        .max_height(240.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for error in &report.errors {
+                                ui.label(
+                                    RichText::new(format!("Line {}: {}", error.line, error.what))
+                                        .color(p.warn),
+                                );
+                            }
+                            for path in &report.skipped_files {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Not written: {path} (a row has an error)"
+                                    ))
+                                    .color(p.warn),
+                                );
+                            }
+                            for warning in &report.warnings {
+                                ui.label(RichText::new(warning).color(p.on_surface_variant));
+                            }
+                        });
+                    let ready = !*applied && !report.changed.is_empty() && *csv == card.csv.trim();
+                    if ready {
+                        ui.add_space(6.0);
+                        let response = ui.add_enabled(idle, filled(p, "Apply"));
+                        if response
+                            .on_hover_text("Write the files whose rows have no errors")
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    if run {
+        state.run_text_card();
+    }
+    if apply {
+        state.text_import(true);
+    }
+    if let Some(hit) = open_hit {
+        state.open_hit(&hit);
+    }
+}
+
+/// The class word a Files tree row shows for a text file.
+pub(super) fn tree_word(pane: Option<&TextPane>, path: &str) -> Option<String> {
+    let entry = pane?.entry(path)?;
+    entry.class.as_ref().map(|c| c.label.clone())
+}
+
+/// The selected text file in the Files view's right column. Returns false when `path` is not a
+/// text file (the plain details show instead).
+pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
+    let Some(pane) = state.text_pane() else {
+        return false;
+    };
+    let Some(entry) = pane.entry(path).cloned() else {
+        return false;
+    };
+    let label = entry
+        .class
+        .as_ref()
+        .map_or("Text file", |c| c.label.as_str());
+    let name = path.rsplit('/').next().unwrap_or(path).to_string();
+    if !entry.editable() {
+        ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));
+        ui.label(RichText::new(path).color(p.on_surface_variant).small());
+        ui.label(format!(
+            "{label} · {}",
+            citrustool::deliver::size_text(entry.size)
+        ));
+        ui.add_space(6.0);
+        ui.label(RichText::new("Shown, not edited.").color(p.on_surface_variant));
+        return true;
+    }
+    pane.choose(path);
+    if let Some(target) = pane.leave.clone() {
+        leave_block(ui, p, pane, &target);
+    }
+    if let Some((failed, why)) = pane.load_error.clone().filter(|(f, _)| f == path) {
+        ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));
+        ui.label(RichText::new(format!("This file cannot be read: {why}")).color(p.warn));
+        let _ = failed;
+        return true;
+    }
+    let profile = pane.text.profile;
+    let Some(open) = pane.open.as_ref().filter(|o| o.path == path) else {
+        // the open file is another one, kept until its edits are saved or discarded
+        return true;
+    };
+    let parts = open.file.parts.len();
+    let unsaved = open.unsaved();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));
+        let mut facts = vec![label.to_string()];
+        if parts > 1 {
+            facts.push(format!("{parts} languages"));
+        }
+        if unsaved > 0 {
+            facts.push(format!("{unsaved} unsaved"));
+        }
+        ui.label(RichText::new(facts.join(" · ")).color(p.on_surface_variant));
+    });
+    if parts > 1 {
+        let names: Vec<String> = (0..parts).map(|i| profile.part_name(i)).collect();
+        let choices: Vec<(usize, &str)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (i, n.as_str()))
+            .collect();
+        if let Some(part) = segmented(ui, p, &choices, Some(open.part))
+            && let Some(open) = pane.open.as_mut()
+        {
+            open.part = part;
+            let count = open.file.parts[part].messages.len();
+            open.index = open.index.min(count.saturating_sub(1));
+        }
+    }
+    ui.add_space(6.0);
+    message_list(ui, p, pane);
+    ui.add_space(8.0);
+    editor(ui, p, pane);
+    true
+}
+
+/// "The open file has unsaved edits": Save, Discard or Cancel before another file opens.
+fn leave_block(ui: &mut Ui, p: &Palette, pane: &mut TextPane, target: &str) {
+    let open = pane
+        .open
+        .as_ref()
+        .map(|o| o.path.clone())
+        .unwrap_or_default();
+    let open_name = open.rsplit('/').next().unwrap_or(&open).to_string();
+    let target_name = target.rsplit('/').next().unwrap_or(target).to_string();
+    let mut answer = None;
+    Frame::new()
+        .fill(p.container_high)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("{open_name} has unsaved edits"))
+                    .color(p.warn)
+                    .family(FontFamily::Name(MEDIUM.into())),
+            );
+            ui.label(format!("Save them before opening {target_name}?"));
+            ui.horizontal(|ui| {
+                if ui.add(filled(p, "Save")).clicked() {
+                    answer = Some(Leave::Save);
+                }
+                if ui.add(outlined(p, "Discard")).clicked() {
+                    answer = Some(Leave::Discard);
+                }
+                if ui.add(outlined(p, "Cancel")).clicked() {
+                    answer = Some(Leave::Stay);
+                }
+            });
+        });
+    ui.add_space(8.0);
+    if let Some(answer) = answer {
+        pane.answer_leave(answer);
+    }
+}
+
+/// The messages of the selected language, with a filter.
+fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
+    let text = pane.text.clone();
+    let Some(open) = pane.open.as_mut() else {
+        return;
+    };
+    ui.horizontal(|ui| {
+        let label = ui.label("Filter");
+        ui.add(
+            egui::TextEdit::singleline(&mut open.filter)
+                .hint_text("label or text")
+                .desired_width(f32::INFINITY),
+        )
+        .labelled_by(label.id);
+    });
+    let visible = open.visible(&text).to_vec();
+    let row = ui.spacing().interact_size.y;
+    let mut chosen = None;
+    egui::ScrollArea::vertical()
+        .id_salt(("text-messages", &open.path, open.part))
+        .max_height(row * 8.0)
+        .auto_shrink([false, true])
+        .show_rows(ui, row, visible.len(), |ui, range| {
+            // one line per row, as show_rows counts them
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            for &i in &visible[range] {
+                let label = open.file.parts[open.part].labels[i]
+                    .clone()
+                    .unwrap_or_else(|| format!("#{i}"));
+                let mark = if open.changed(i) { " · changed" } else { "" };
+                let line = format!("{label}  {}{mark}", open.preview(&text, i));
+                let response = ui.selectable_label(open.index == i, line);
+                if response.clicked() {
+                    chosen = Some(i);
+                }
+            }
+        });
+    if visible.is_empty() {
+        ui.label(RichText::new("No message matches.").color(p.on_surface_variant));
+    }
+    if let Some(i) = chosen {
+        open.index = i;
+    }
+}
+
+/// The selected message's markup, its fit preview, the original and the buttons.
+fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
+    let text = pane.text.clone();
+    let fit = pane.fit();
+    let Some(open) = pane.open.as_mut() else {
+        return;
+    };
+    let (part, index) = (open.part, open.index);
+    let label = open.file.parts[part].labels[index]
+        .clone()
+        .unwrap_or_else(|| format!("#{index}"));
+    let heading = ui.label(
+        RichText::new(format!("{} · {label}", text.profile.part_name(part)))
+            .family(FontFamily::Name(MEDIUM.into())),
+    );
+    let mut markup_text = open.markup(&text, part, index);
+    let chip = p.container_highest;
+    let muted = p.on_surface_variant;
+    let normal = p.on_surface;
+    let mut layouter = |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap: f32| {
+        let mut job = highlight(buffer.as_str(), normal, muted, chip);
+        job.wrap.max_width = wrap;
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let response = ui
+        .add(
+            egui::TextEdit::multiline(&mut markup_text)
+                .id_salt(("text-editor", &open.path, part, index))
+                .desired_rows(4)
+                .desired_width(f32::INFINITY)
+                .layouter(&mut layouter),
+        )
+        .labelled_by(heading.id);
+    if response.changed() {
+        open.edit(&text, markup_text);
+    }
+    // the preview: one box per page, each line with its width against the box
+    match fit {
+        Some(Ok(fit)) => {
+            for (n, page) in fit.pages.iter().enumerate() {
+                Frame::new()
+                    .stroke(egui::Stroke::new(1.0, p.outline_variant))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!("Page {}", n + 1))
+                                .small()
+                                .color(p.on_surface_variant),
+                        );
+                        for line in page {
+                            ui.horizontal(|ui| {
+                                let over = line.over().is_some();
+                                ui.label(RichText::new(&line.text).color(if over {
+                                    p.warn
+                                } else {
+                                    p.on_surface
+                                }));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    width_bar(ui, p, line.width, line.limit);
+                                });
+                            });
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+            for problem in problems(&fit) {
+                ui.label(RichText::new(problem).color(p.warn));
+            }
+        }
+        Some(Err(err)) => {
+            ui.label(RichText::new(err.to_string()).color(p.warn));
+        }
+        None => {
+            ui.label(
+                RichText::new("This kind of file has no text box to check against.")
+                    .small()
+                    .color(p.on_surface_variant),
+            );
+        }
+    }
+    if let Some(original) = open
+        .original
+        .as_ref()
+        .and_then(|o| o.parts.get(part))
+        .and_then(|m| m.messages.get(index))
+    {
+        egui::CollapsingHeader::new("Original")
+            .id_salt(("text-original", &open.path, part, index))
+            .show(ui, |ui| {
+                let shown = citrustool_text::markup::print(original.tokens(), text.profile);
+                ui.label(RichText::new(shown).color(p.on_surface_variant));
+            });
+    }
+    let mut save = ui.input_mut(|i| {
+        i.consume_shortcut(&egui::KeyboardShortcut::new(
+            egui::Modifiers::COMMAND,
+            egui::Key::S,
+        ))
+    });
+    let mut restore = false;
+    let mut revert = false;
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let unsaved = open.unsaved() > 0;
+        if ui
+            .add_enabled(unsaved, filled(p, "Save"))
+            .on_hover_text("Save the file (Ctrl+S)")
+            .clicked()
+        {
+            save = true;
+        }
+        let has_original = open.original.is_some();
+        if ui
+            .add_enabled(has_original, outlined(p, "Restore original"))
+            .on_hover_text("Put this message back as unpacked, and save")
+            .clicked()
+        {
+            restore = true;
+        }
+        if ui
+            .add_enabled(
+                open.drafts.contains_key(&(part, index)),
+                outlined(p, "Revert"),
+            )
+            .on_hover_text("Drop the unsaved edit of this message")
+            .clicked()
+        {
+            revert = true;
+        }
+    });
+    if let Some(result) = &open.result {
+        let (line, tone) = match result {
+            Status::Info(line) => (line, p.ok),
+            Status::Error(line) => (line, p.warn),
+        };
+        ui.add(egui::Label::new(RichText::new(line).color(tone)).wrap());
+    }
+    if revert {
+        open.drafts.remove(&(part, index));
+    }
+    if save && open.unsaved() > 0 {
+        pane.save();
+    }
+    if restore {
+        pane.restore_message();
+    }
+}
+
+/// "212 / 320 px" with a bar, in the warn tone past the limit.
+fn width_bar(ui: &mut Ui, p: &Palette, width: u32, limit: u32) {
+    let over = width > limit;
+    let tone = if over { p.warn } else { p.on_surface_variant };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(60.0, 6.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, p.container_highest);
+    let share = if limit == 0 {
+        1.0
+    } else {
+        (width as f32 / limit as f32).min(1.0)
+    };
+    let mut fill = rect;
+    fill.set_width(rect.width() * share);
+    painter.rect_filled(fill, 3.0, if over { p.warn } else { p.primary });
+    ui.label(
+        RichText::new(format!("{width} / {limit} px"))
+            .small()
+            .color(tone),
+    );
+}
+
+/// The markup with each `{tag}` as a muted chip.
+fn highlight(text: &str, normal: Color32, muted: Color32, chip: Color32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let font = FontId::proportional(14.0);
+    let plain = TextFormat::simple(font.clone(), normal);
+    let tag = TextFormat {
+        font_id: FontId::monospace(12.5),
+        color: muted,
+        background: chip,
+        ..Default::default()
+    };
+    let mut rest = text;
+    while !rest.is_empty() {
+        // "{{" is a literal brace, not a tag
+        let start = rest
+            .char_indices()
+            .find(|&(i, c)| c == '{' && !rest[i..].starts_with("{{"))
+            .map(|(i, _)| i);
+        let Some(start) = start else {
+            job.append(rest, 0.0, plain.clone());
+            break;
+        };
+        job.append(&rest[..start], 0.0, plain.clone());
+        let end = rest[start..]
+            .find('}')
+            .map_or(rest.len(), |e| start + e + 1);
+        job.append(&rest[start..end], 0.0, tag.clone());
+        rest = &rest[end..];
+    }
+    job
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui;
+    use egui_kittest::kittest::Queryable;
+
+    use super::super::tests::{Fixture, fixture, harness, state_at};
+    use citrustool::front::actions::QuickAction;
+    use citrustool_text::testing::{
+        Piece, bcfnt_bytes, message, msbt_bytes, msbt_raw, text, umsbt_bytes,
+    };
+
+    const TALK: &str = "0000/romfs/Script/Talk/NPC_Test.umsbt";
+    const OTHER: &str = "0000/romfs/Script/Talk/NPC_Other.umsbt";
+
+    /// The fixture's project with two dialogue files, the ACNL marker and a font where every
+    /// letter is 10 px.
+    fn with_text(f: &Fixture) {
+        let project = f.dir.path().join("project");
+        let write = |rel: &str, bytes: Vec<u8>| {
+            let path = project.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        write(
+            TALK,
+            umsbt_bytes(&[
+                msbt_bytes(&[("001", "Hello there"), ("002", "Bye")]),
+                msbt_bytes(&[("001", "Hola"), ("002", "Adios")]),
+            ]),
+        );
+        write(
+            OTHER,
+            umsbt_bytes(&[msbt_raw(
+                Some(&["001", "002"]),
+                &[
+                    text("Other"),
+                    message(&[Piece::T("Hi "), Piece::Tag(5, 8, &[])]),
+                ],
+                &[],
+            )]),
+        );
+        write("0000/romfs/Script/CTR_GardenPlus.msbp", vec![0]);
+        let mut widths = vec![('?', 7u8), (' ', 4)];
+        widths.extend(('a'..='z').map(|c| (c, 10)));
+        widths.extend(('A'..='Z').map(|c| (c, 12)));
+        write(
+            "0000/romfs/Font/Garden_msg_size16.bcfnt",
+            bcfnt_bytes(&widths),
+        );
+    }
+
+    fn files_harness(f: &Fixture) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+        with_text(f);
+        let mut harness = harness(state_at(f, "project/"));
+        harness.get_by_label("Files (F)").click();
+        harness.run();
+        harness
+    }
+
+    fn open_talk(harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
+        harness.get_by_label("NPC_Test.umsbt").click();
+        harness.run();
+    }
+
+    fn saved_text(f: &Fixture, path: &str, part: usize, index: usize) -> String {
+        let project = citrustool::front::text::open(&f.dir.path().join("project")).unwrap();
+        project.load(path).unwrap().parts[part].messages[index].plain_text()
+    }
+
+    /// Clicks the field labelled `label` (or the message editor) and types `text` into it.
+    fn type_into(
+        harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>,
+        label: Option<&str>,
+        text: &str,
+    ) {
+        for typing in [false, true] {
+            let node = match label {
+                Some(label) => harness.get_by_label(label),
+                None => editor_node(harness),
+            };
+            if typing {
+                node.type_text(text);
+            } else {
+                node.click();
+            }
+            harness.run();
+        }
+    }
+
+    fn editor_node<'a>(
+        harness: &'a egui_kittest::Harness<'static, crate::state::GuiState>,
+    ) -> egui_kittest::Node<'a> {
+        harness.get_by_role(egui::accesskit::Role::MultilineTextInput)
+    }
+
+    #[test]
+    fn text_files_show_their_class() {
+        let f = fixture();
+        let harness = files_harness(&f);
+        assert_eq!(harness.query_all_by_label("Dialogue").count(), 2);
+        harness.get_by_label("Text files only");
+    }
+
+    #[test]
+    fn text_files_only_hides_the_rest() {
+        let f = fixture();
+        std::fs::write(f.dir.path().join("project/0000/romfs/a.txt"), b"edited").unwrap();
+        let mut harness = files_harness(&f);
+        harness.get_by_label("a.txt");
+        harness.get_by_label("Text files only").click();
+        harness.run();
+        assert!(harness.query_by_label("a.txt").is_none());
+        harness.get_by_label("NPC_Test.umsbt");
+    }
+
+    #[test]
+    fn selecting_a_text_file_opens_the_text_pane() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        harness.get_by_label("English");
+        harness.get_by_label("Spanish");
+        harness.get_by_label("001  Hello there");
+        harness.get_by_label("Page 1");
+        harness.get_by_label("106 / 320 px");
+        harness.get_by_label("Spanish").click();
+        harness.run();
+        harness.get_by_label("001  Hola");
+    }
+
+    #[test]
+    fn editing_marks_unsaved_and_ctrl_s_saves() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        type_into(&mut harness, None, "!");
+        assert!(
+            harness
+                .query_all_by_label_contains("1 unsaved")
+                .next()
+                .is_some()
+        );
+        harness.get_by_label("001  Hello there! · changed");
+        assert_eq!(
+            saved_text(&f, TALK, 0, 0),
+            "Hello there",
+            "nothing saved yet"
+        );
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+        harness.run();
+        assert!(saved_text(&f, TALK, 0, 0).contains('!'));
+        assert!(
+            harness
+                .query_all_by_label_contains("Saved: 1 message changed")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("unsaved")
+                .next()
+                .is_none()
+        );
+        // the original stays available
+        harness.get_by_label("Original");
+        harness.get_by_label("Restore original").click();
+        harness.run();
+        assert_eq!(saved_text(&f, TALK, 0, 0), "Hello there");
+    }
+
+    #[test]
+    fn over_width_line_shows_warn() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        type_into(&mut harness, None, &"x".repeat(30));
+        assert!(
+            harness
+                .query_all_by_label_contains("px too wide")
+                .next()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn bad_markup_blocks_saving() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        type_into(&mut harness, None, "{page");
+        assert!(
+            harness
+                .query_all_by_label_contains("is not closed")
+                .next()
+                .is_some()
+        );
+        harness.get_by_label("Save").click();
+        harness.run();
+        assert!(
+            harness
+                .query_all_by_label_contains("Nothing was saved")
+                .next()
+                .is_some()
+        );
+        assert_eq!(saved_text(&f, TALK, 0, 0), "Hello there");
+    }
+
+    #[test]
+    fn leaving_with_unsaved_edits_asks() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        type_into(&mut harness, None, "!");
+        harness.get_by_label("NPC_Other.umsbt").click();
+        harness.run();
+        harness.get_by_label("NPC_Test.umsbt has unsaved edits");
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert!(
+            harness
+                .query_by_label("NPC_Test.umsbt has unsaved edits")
+                .is_none()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("1 unsaved")
+                .next()
+                .is_some()
+        );
+        harness.get_by_label("NPC_Other.umsbt").click();
+        harness.run();
+        harness.get_by_label("Discard").click();
+        harness.run();
+        harness.get_by_label("001  Other");
+        // a variable shows by its name, and the box keeps its room
+        harness.get_by_label("002  Hi {player}").click();
+        harness.run();
+        harness.get_by_label("Hi ‹player›");
+        harness.get_by_label("106 / 320 px");
+        assert_eq!(saved_text(&f, TALK, 0, 0), "Hello there");
+    }
+
+    #[test]
+    fn close_asks_once_about_unsaved_text() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        type_into(&mut harness, None, "!");
+        let state = harness.state_mut();
+        assert_eq!(crate::close_step(state, true), crate::CloseStep::Hold);
+        assert!(
+            matches!(&state.status, Some(crate::state::Status::Error(s)) if s.contains("Unsaved text edits"))
+        );
+        assert_eq!(crate::close_step(state, true), crate::CloseStep::Close);
+    }
+
+    #[test]
+    fn text_card_search_lists_hits_and_opens_one() {
+        let f = fixture();
+        with_text(&f);
+        let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label("Text (W)").click();
+        harness.run();
+        type_into(&mut harness, Some("Find"), "adios");
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+        harness.run();
+        assert_eq!(
+            harness.query_all_by_label("1 hit in 2 files").count(),
+            2,
+            "card and status"
+        );
+        let hit = "Dialogue · NPC_Test.umsbt · Spanish #1 002 - Adios";
+        harness.get_by_label(hit).click();
+        harness.run();
+        assert_eq!(harness.state().action, Some(QuickAction::Files));
+        harness.run();
+        // the hit's language and message are selected
+        harness.get_by_label("Spanish · 002");
+    }
+
+    #[test]
+    fn text_card_export_then_import_dry_run() {
+        let f = fixture();
+        with_text(&f);
+        let csv = f.dir.path().join("text.csv");
+        let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label("Text (W)").click();
+        harness.run();
+        harness.get_by_label("Export").click();
+        harness.run();
+        type_into(&mut harness, Some("Output"), &csv.display().to_string());
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+        harness.run();
+        assert!(
+            harness
+                .query_all_by_label_contains("Exported 6 messages")
+                .next()
+                .is_some(),
+            "{:?} {:?}",
+            harness.state().status,
+            harness.state().text_card.export_output
+        );
+        let edited = std::fs::read_to_string(&csv)
+            .unwrap()
+            .replace(",Bye\r\n", ",Goodbye\r\n");
+        std::fs::write(&csv, edited).unwrap();
+        harness.get_by_label("Import").click();
+        harness.run();
+        type_into(&mut harness, Some("CSV"), &csv.display().to_string());
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+        harness.run();
+        harness.get_by_label("1 message change");
+        assert_eq!(saved_text(&f, TALK, 0, 1), "Bye", "a check writes nothing");
+        harness.get_by_label("Apply").click();
+        harness.run();
+        harness.get_by_label("1 file written");
+        assert_eq!(saved_text(&f, TALK, 0, 1), "Goodbye");
+    }
+}

@@ -815,6 +815,7 @@ dependencies = [
  "anyhow",
  "citrus-core",
  "citrustool",
+ "citrustool-text",
  "clap",
  "eframe",
  "egui_kittest",

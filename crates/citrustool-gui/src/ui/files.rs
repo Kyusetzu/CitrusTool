@@ -49,14 +49,31 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             return;
         }
     }
+    // the text pane opens with the view, so the tree can name text files
+    let has_text = state.text_pane().is_some();
+    if let (Some(pane), Some(view)) = (
+        state.texts.iter_mut().find(|t| t.project == project),
+        state.files.as_mut(),
+    ) && let Some(path) = pane.pending_select.take().or_else(|| pane.moved.take())
+    {
+        view.selected = Some(path);
+    }
     let Some(view) = state.files.as_mut() else {
         return;
     };
     let mut refresh = false;
+    let mut only_text = state
+        .texts
+        .iter()
+        .find(|t| t.project == project)
+        .is_some_and(|t| t.only_text);
     ui.horizontal(|ui| {
         ui.label(RichText::new("Files").family(FontFamily::Name(MEDIUM.into())));
         ui.add_space(12.0);
         ui.checkbox(&mut view.only_changes, "Show only changes");
+        if has_text {
+            ui.checkbox(&mut only_text, "Text files only");
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .add_enabled(idle, outlined(p, "Refresh"))
@@ -67,42 +84,88 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             }
         });
     });
+    if let Some(pane) = state.texts.iter_mut().find(|t| t.project == project) {
+        pane.only_text = only_text;
+    }
     ui.add_space(8.0);
-    let view = &*view;
-    let tree = if view.only_changes {
-        &view.changes
-    } else {
-        &view.tree
-    };
     let mut chosen = None;
+    let selected = state.files.as_ref().and_then(|v| v.selected.clone());
     ui.columns(2, |columns| {
-        egui::ScrollArea::vertical()
-            .id_salt("files-tree")
-            .auto_shrink([false, true])
-            .show(&mut columns[0], |ui| {
-                if tree.is_empty() {
-                    ui.label(
-                        RichText::new("Nothing changed since unpacking.")
-                            .color(p.on_surface_variant),
-                    );
-                }
-                for node in tree {
-                    tree_row(ui, p, node, view.selected.as_deref(), &mut chosen);
-                }
-            });
-        let selected = view
-            .selected
+        {
+            let Some(view) = state.files.as_ref() else {
+                return;
+            };
+            let pane = state.texts.iter().find(|t| t.project == project);
+            let tree = if view.only_changes {
+                &view.changes
+            } else {
+                &view.tree
+            };
+            egui::ScrollArea::vertical()
+                .id_salt("files-tree")
+                .auto_shrink([false, true])
+                .show(&mut columns[0], |ui| {
+                    if tree.is_empty() {
+                        ui.label(
+                            RichText::new("Nothing changed since unpacking.")
+                                .color(p.on_surface_variant),
+                        );
+                    }
+                    let rows = Rows { pane, only_text };
+                    for node in tree {
+                        tree_row(ui, p, node, selected.as_deref(), &mut chosen, &rows);
+                    }
+                });
+        }
+        let node = selected
             .as_deref()
-            .and_then(|path| find(&view.tree, path));
-        details(&mut columns[1], p, &project, selected);
+            .and_then(|path| state.files.as_ref().and_then(|v| find(&v.tree, path)))
+            .cloned();
+        let shown = match &node {
+            Some(node) if !node.dir => super::text::pane(&mut columns[1], p, state, &node.path),
+            _ => false,
+        };
+        if !shown {
+            details(&mut columns[1], p, &project, node.as_ref());
+        }
     });
-    if let Some(path) = chosen
-        && let Some(view) = state.files.as_mut()
-    {
-        view.selected = Some(path);
+    if let Some(path) = chosen {
+        let ask = state
+            .texts
+            .iter_mut()
+            .find(|t| t.project == project)
+            .is_some_and(|pane| pane.ask_before(&path));
+        if !ask && let Some(view) = state.files.as_mut() {
+            view.selected = Some(path);
+        }
     }
     if refresh {
         state.refresh_files();
+    }
+}
+
+/// What tree rows need from the text pane: class words, and the text-only filter.
+struct Rows<'a> {
+    pane: Option<&'a crate::text::TextPane>,
+    only_text: bool,
+}
+
+impl Rows<'_> {
+    fn word(&self, path: &str) -> Option<String> {
+        super::text::tree_word(self.pane, path)
+    }
+
+    /// Whether the node is shown: everything, or with the filter only text files and the
+    /// folders that hold one.
+    fn shows(&self, node: &FileNode) -> bool {
+        if !self.only_text {
+            return true;
+        }
+        if node.dir {
+            node.children.iter().any(|c| self.shows(c))
+        } else {
+            self.word(&node.path).is_some()
+        }
     }
 }
 
@@ -113,14 +176,18 @@ fn tree_row(
     node: &FileNode,
     selected: Option<&str>,
     chosen: &mut Option<String>,
+    rows: &Rows,
 ) {
+    if !rows.shows(node) {
+        return;
+    }
     if node.dir {
         egui::CollapsingHeader::new(&node.name)
             .id_salt(("files", &node.path))
             .default_open(node.state != FileState::Unchanged)
             .show(ui, |ui| {
                 for child in &node.children {
-                    tree_row(ui, p, child, selected, chosen);
+                    tree_row(ui, p, child, selected, chosen, rows);
                 }
             });
         return;
@@ -129,6 +196,9 @@ fn tree_row(
         let response = ui.selectable_label(selected == Some(node.path.as_str()), &node.name);
         if response.clicked() {
             *chosen = Some(node.path.clone());
+        }
+        if let Some(word) = rows.word(&node.path) {
+            ui.label(RichText::new(word).small().color(p.on_surface_variant));
         }
         if let Some(word) = node.state.word() {
             let colour = match node.state {

@@ -12,22 +12,13 @@ use citrustool_text::measure::measure;
 use citrustool_text::project::TextProject;
 use citrustool_text::search::{self, Query};
 
-use crate::front::text::{class_word, fit_problems, fit_summary, open, save_summary};
+use crate::front::text::{class_word, count, fit_problems, fit_summary, open, save_summary};
 
 /// Which message of a file a command works on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Which {
     Label(String),
     Index(usize),
-}
-
-/// "1 hit", "2 hits".
-fn count(n: usize, one: &str, many: &str) -> String {
-    if n == 1 {
-        format!("1 {one}")
-    } else {
-        format!("{n} {many}")
-    }
 }
 
 fn print(text: String) -> Result<()> {

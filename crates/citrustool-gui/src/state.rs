@@ -375,6 +375,16 @@ pub struct GuiState {
     console_job: bool,
     /// The window was asked to close while an action ran; when.
     closing: Option<Instant>,
+    /// CitrusTool-Text: the text panes of projects (unsaved edits survive switching items).
+    pub texts: Vec<crate::text::TextPane>,
+    /// The Text card's fields and results.
+    pub text_card: crate::text::TextCard,
+    /// The running action is a Text card job.
+    pub(crate) text_job: bool,
+    /// Where a running Text card job puts its result.
+    pub(crate) text_slot: std::sync::Arc<std::sync::Mutex<Option<crate::text::TextDone>>>,
+    /// A close was asked for once with unsaved text edits; the next one closes.
+    pub(crate) close_anyway: bool,
 }
 
 /// A jump in the report view.
@@ -444,6 +454,11 @@ impl GuiState {
             setup_job: false,
             console_job: false,
             closing: None,
+            texts: Vec::new(),
+            text_card: Default::default(),
+            text_job: false,
+            text_slot: Default::default(),
+            close_anyway: false,
         }
     }
 
@@ -765,6 +780,7 @@ impl GuiState {
             Some(QuickAction::Info) => self.info(),
             Some(QuickAction::Verify) => self.verify(),
             Some(QuickAction::Files) => self.refresh_files(),
+            Some(QuickAction::Text) => self.run_text_card(),
             Some(_) => self.run_form(),
             None => {}
         }
@@ -953,6 +969,19 @@ impl GuiState {
         let card_job = std::mem::take(&mut self.card_job);
         let card_subject = self.card_subject.take();
         let files_job = std::mem::take(&mut self.files_job);
+        let text_job = std::mem::take(&mut self.text_job);
+        if text_job {
+            // a Text card job shows its result in the card and the status line, never a report
+            self.status = Some(match &result {
+                Ok(outcome) => Status::Info(outcome.text.trim().to_string()),
+                Err(err) if job.is_cancelled() && citrustool::is_cancelled(err) => {
+                    Status::Info(format!("{}: cancelled", job.what))
+                }
+                Err(err) => Status::Error(format!("{}: {err:#}", job.what)),
+            });
+            self.text_done();
+            return;
+        }
         // the item the user looks at now, before a finished unpack selects its project
         let here = card_subject
             .as_ref()

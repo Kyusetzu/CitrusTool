@@ -148,6 +148,20 @@ pub(super) fn icon(
             at(7.0, 6.0),
             at(-7.0, 6.0),
         ])],
+        // lines of text in a speech bubble
+        QuickAction::Text => vec![
+            closed(vec![
+                at(-7.0, -6.0),
+                at(7.0, -6.0),
+                at(7.0, 3.0),
+                at(-1.0, 3.0),
+                at(-5.0, 7.0),
+                at(-5.0, 3.0),
+                at(-7.0, 3.0),
+            ]),
+            line(vec![at(-4.0, -3.0), at(4.0, -3.0)]),
+            line(vec![at(-4.0, 0.0), at(2.0, 0.0)]),
+        ],
         // a plus
         QuickAction::New => vec![
             line(vec![at(0.0, -6.0), at(0.0, 6.0)]),

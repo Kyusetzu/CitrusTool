@@ -3,6 +3,7 @@
 
 pub mod icon;
 pub mod state;
+pub mod text;
 pub mod theme;
 pub mod ui;
 
@@ -38,6 +39,17 @@ pub enum CloseStep {
 /// [`state::CLOSE_WAIT`]).
 pub fn close_step(state: &mut state::GuiState, requested: bool) -> CloseStep {
     state.tick();
+    // unsaved text edits: the first close only says so
+    if requested
+        && !state.close_anyway
+        && let Some((_, path)) = state.unsaved_text()
+    {
+        state.close_anyway = true;
+        state.status = Some(state::Status::Error(format!(
+            "Unsaved text edits in {path}: save them, or close again to discard them"
+        )));
+        return CloseStep::Hold;
+    }
     if requested && !state.can_close() {
         state.request_close();
         return CloseStep::Hold;
