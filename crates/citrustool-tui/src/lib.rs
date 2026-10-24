@@ -7,4 +7,5 @@ pub mod dialog;
 pub mod palette;
 pub mod report;
 pub mod terminal;
+pub mod text;
 pub mod worker;

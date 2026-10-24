@@ -10,6 +10,7 @@ publish.workspace = true
 anyhow.workspace = true
 citrus-core.workspace = true
 citrustool.workspace = true
+citrustool-text.workspace = true
 clap.workspace = true
 ratatui.workspace = true
 

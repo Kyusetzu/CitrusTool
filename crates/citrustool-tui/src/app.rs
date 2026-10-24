@@ -44,6 +44,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("m", "send the selected project's changes as a mod"),
     ("t", "send the selected or built CIA to the 3DS"),
     ("e", "ELF of a project, CIA or CXI (E replaces it)"),
+    ("w", "text of the selected project: search, edit, export"),
     ("s", "setup: keys, seeds, how to play"),
     ("k", "key details"),
     ("Esc", "back, or cancel the running action"),
@@ -79,6 +80,8 @@ pub enum Screen {
         cia: PathBuf,
         focus: usize,
     },
+    /// A project's game text (CitrusTool-Text).
+    Text(Box<crate::text::TextScreen>),
 }
 
 /// What a path typed on the setup screen is for.
@@ -156,6 +159,8 @@ pub struct App {
     retry: Option<Dialog>,
     /// The report on show is of a CIA that was just built: `t` sends it.
     report_cia: Option<PathBuf>,
+    /// Ctrl-C was pressed once with unsaved text edits; the next one quits.
+    quit_anyway: bool,
 }
 
 impl App {
@@ -182,6 +187,7 @@ impl App {
             mount_roots: Vec::new(),
             retry: None,
             report_cia: None,
+            quit_anyway: false,
         }
     }
 
@@ -384,6 +390,9 @@ impl App {
             {
                 dialog.paste(text);
             }
+            if let Screen::Text(screen) = &mut self.screen {
+                screen.paste(text);
+            }
             return;
         }
         let Event::Key(key) = event else { return };
@@ -391,8 +400,16 @@ impl App {
             return;
         }
         if is_ctrl_c(&key) {
+            let unsaved = matches!(&self.screen, Screen::Text(t) if t.has_unsaved());
             match &self.job {
                 Some(job) => job.cancel(),
+                // unsaved text edits: the first Ctrl-C only says so
+                None if unsaved && !self.quit_anyway => {
+                    self.quit_anyway = true;
+                    self.status = Some(Status::Error(
+                        "unsaved text edits: w writes them; Ctrl-C again quits without them".into(),
+                    ));
+                }
                 None => self.quit = true,
             }
             return;
@@ -404,6 +421,18 @@ impl App {
         if let Some(job) = &self.job {
             if key.code == KeyCode::Esc {
                 job.cancel();
+            }
+            return;
+        }
+        if let Screen::Text(screen) = &mut self.screen {
+            match screen.handle(key) {
+                crate::text::Reply::Stay => {}
+                crate::text::Reply::Status(status) => self.status = Some(status),
+                crate::text::Reply::Help => self.help = true,
+                crate::text::Reply::Close => {
+                    self.screen = Screen::Browser;
+                    self.status = None;
+                }
             }
             return;
         }
@@ -793,6 +822,19 @@ impl App {
                         }
                     }
                 }
+                KeyCode::Char('w') => {
+                    if let Some(entry) = self.browser.selected()
+                        && entry.kind == EntryKind::Project
+                    {
+                        match crate::text::TextScreen::open(&entry.path) {
+                            Ok(screen) => {
+                                self.status = None;
+                                self.screen = Screen::Text(Box::new(screen));
+                            }
+                            Err(err) => self.status = Some(Status::Error(err)),
+                        }
+                    }
+                }
                 KeyCode::Char('n') => {
                     if let Some(entry) = self.browser.selected()
                         && entry.kind == EntryKind::Elf
@@ -863,6 +905,7 @@ impl App {
                 dialog.draw(frame, main, self.mod_blocked(dialog));
             }
             Screen::Setup(input) => self.draw_setup(frame, main, input.as_ref()),
+            Screen::Text(screen) => screen.draw(frame, main),
             Screen::Confirm { text, .. } => {
                 let lines = vec![
                     Line::from(text.clone()),
@@ -918,6 +961,11 @@ impl App {
 }
 
 impl App {
+    /// The footer as shown when no status line covers it.
+    pub fn footer_text(&self) -> String {
+        self.footer()
+    }
+
     /// The keys of the screen on show: what the selection offers in the browser, the dialog's,
     /// the setup screen's or the report's.
     fn footer(&self) -> String {
@@ -944,7 +992,9 @@ impl App {
                     Some(EntryKind::Title(_)) => "i info  v verify  ",
                     Some(EntryKind::Elf) => "n new project  ",
                     Some(EntryKind::Code) => "x decompress  ",
-                    Some(EntryKind::Project) => "b build  m mod  e ELF  i info  Enter open  ",
+                    Some(EntryKind::Project) => {
+                        "b build  m mod  w text  e ELF  i info  Enter open  "
+                    }
                     Some(EntryKind::Folder | EntryKind::Parent) => "Enter open  ",
                     _ => "",
                 };
@@ -977,6 +1027,7 @@ impl App {
             Screen::Confirm { .. } => "y replace  n keep".into(),
             Screen::Send { .. } => "Enter send  Esc cancel".into(),
             Screen::Running { .. } => "Esc cancel".into(),
+            Screen::Text(screen) => screen.footer(),
         }
     }
 

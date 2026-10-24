@@ -842,6 +842,7 @@ dependencies = [
  "anyhow",
  "citrus-core",
  "citrustool",
+ "citrustool-text",
  "clap",
  "ratatui",
  "tempfile",
