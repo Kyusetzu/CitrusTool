@@ -217,7 +217,10 @@ fn layeredfs_text(
     let out = staging.path().join("out");
     let summary = export_layeredfs(&loaded, &plan, &out, &[&manifest], false, cancel)?;
     let staged = out.join(&summary.title_dir);
-    let absolute = std::path::absolute(project).unwrap_or_else(|_| project.to_path_buf());
+    // the project by its real path, so "../proj" or a link to it is the same project
+    let absolute = std::fs::canonicalize(project)
+        .or_else(|_| std::path::absolute(project))
+        .unwrap_or_else(|_| project.to_path_buf());
     let who = ModRecord {
         version: 1,
         project: absolute.display().to_string(),
@@ -240,7 +243,7 @@ fn layeredfs_text(
         ModTarget::Ftp(addr) => {
             let ftp = Ftp::connect(addr, NET_TIMEOUT)?;
             (
-                Box::new(FtpSink::new(ftp, "/luma/titles", plan.title_id)),
+                Box::new(FtpSink::new(ftp, "/luma/titles", plan.title_id)?),
                 format!("the 3DS at {addr}"),
             )
         }
@@ -679,5 +682,20 @@ mod tests {
             .is_err()
         );
         assert_eq!(std::fs::read(&f.keys).unwrap(), before);
+    }
+
+    #[test]
+    fn the_same_project_by_another_path_is_still_ours() {
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        std::fs::write(project.join("0000/romfs/a.txt"), b"edited").unwrap();
+        let az = tempfile::tempdir().unwrap();
+        let target = ModTarget::Azahar(az.path().to_path_buf());
+        let cancel = Cancel::default();
+        let progress = crate::deliver::Progress::default();
+        layeredfs(&project, &target, false, &progress, &cancel).unwrap();
+        let roundabout = f.dir.path().join("sub/../project");
+        layeredfs(&roundabout, &target, false, &progress, &cancel)
+            .expect("the same project, not another one");
     }
 }

@@ -44,8 +44,20 @@ fn encode(name: &str) -> String {
         .collect()
 }
 
-/// `console` ("host" or "host:port") as a socket address, FBI's port by default.
+/// The port the PC serves the CIA on, so a firewall rule can name it; any free port when it is
+/// taken.
+pub const SERVE_PORT: u16 = 8080;
+
+/// `console` ("host", "host:port", an IPv6 address, or "[v6]:port") as a socket address, FBI's
+/// port by default.
 fn console_addr(console: &str) -> Result<SocketAddr, FbiError> {
+    let console = console.trim();
+    if let Ok(addr) = console.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    if let Ok(ip) = console.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, FBI_PORT));
+    }
     let with_port = if console.contains(':') {
         console.to_string()
     } else {
@@ -56,6 +68,16 @@ fn console_addr(console: &str) -> Result<SocketAddr, FbiError> {
         .ok()
         .and_then(|mut addrs| addrs.next())
         .ok_or_else(|| FbiError::Unreachable(format!("cannot resolve the 3DS address {console}")))
+}
+
+/// The listener the CIA is served from: on `ip`, at [`SERVE_PORT`] when it is free.
+fn serve_listener(ip: std::net::IpAddr) -> io::Result<TcpListener> {
+    TcpListener::bind((ip, SERVE_PORT)).or_else(|_| TcpListener::bind((ip, 0)))
+}
+
+/// The address FBI downloads from: `ip:port/path`, an IPv6 address in brackets.
+fn url_for(ip: std::net::IpAddr, port: u16, path: &str) -> String {
+    format!("{}{path}", SocketAddr::new(ip, port))
 }
 
 /// Sends `cia` to FBI on `console` and waits until FBI reports the install finished. `timeout`
@@ -87,11 +109,11 @@ pub fn fbi_install(
         .ip();
     // only on the address the console uses, and only the console is answered (the CIA's ticket
     // may be personal)
-    let server = TcpListener::bind((local_ip, 0)).map_err(io_err)?;
+    let server = serve_listener(local_ip).map_err(io_err)?;
     server.set_nonblocking(true).map_err(io_err)?;
     let port = server.local_addr().map_err(io_err)?.port();
     let path = format!("/{}", encode(&name));
-    let url = format!("{local_ip}:{port}{path}\n");
+    let url = format!("{}\n", url_for(local_ip, port, &path));
 
     let mut control = TcpStream::connect_timeout(&target, timeout).map_err(|err| {
         FbiError::Unreachable(format!(
@@ -410,5 +432,42 @@ mod tests {
         );
         assert!(matches!(result, Err(FbiError::Cancelled)), "{result:?}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_file_server_prefers_its_fixed_port() {
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        // whoever holds the port, the server falls back to any free one
+        let holder = TcpListener::bind((ip, SERVE_PORT));
+        let server = serve_listener(ip).unwrap();
+        let port = server.local_addr().unwrap().port();
+        if holder.is_ok() {
+            assert_ne!(port, SERVE_PORT);
+            drop(holder);
+            drop(server);
+            let again = serve_listener(ip).unwrap();
+            assert_eq!(again.local_addr().unwrap().port(), SERVE_PORT);
+        }
+    }
+
+    #[test]
+    fn ipv6_consoles_and_urls() {
+        assert_eq!(console_addr("::1").unwrap(), "[::1]:5000".parse().unwrap());
+        assert_eq!(
+            console_addr("[::1]:6000").unwrap(),
+            "[::1]:6000".parse().unwrap()
+        );
+        assert_eq!(
+            console_addr("127.0.0.1").unwrap(),
+            "127.0.0.1:5000".parse().unwrap()
+        );
+        assert_eq!(
+            url_for("::1".parse().unwrap(), 8080, "/a.cia"),
+            "[::1]:8080/a.cia"
+        );
+        assert_eq!(
+            url_for("10.0.0.2".parse().unwrap(), 8080, "/a.cia"),
+            "10.0.0.2:8080/a.cia"
+        );
     }
 }

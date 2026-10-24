@@ -26,10 +26,9 @@ pub fn run_send(cia: &Path, ftp: Option<&str>, folder: &str, fbi: Option<&str>) 
         },
         _ => bail!("say how to send: --ftp <address> or --fbi <address>"),
     };
-    crate::ops::print(crate::ops::send_cia(
-        cia,
-        &how,
-        &Progress::default(),
-        &cancel,
-    )?)
+    let progress = Progress::default();
+    let watch = crate::deliver::watch_on_terminal(&progress);
+    let outcome = crate::ops::send_cia(cia, &how, &progress, &cancel);
+    drop(watch);
+    crate::ops::print(outcome?)
 }

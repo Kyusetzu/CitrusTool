@@ -18,6 +18,8 @@ pub struct FakeFtpd {
     pub addr: String,
     /// The folder served as `/`, like the console's SD card.
     pub root: tempfile::TempDir,
+    /// Every command the server received, in order.
+    log: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl FakeFtpd {
@@ -35,27 +37,42 @@ impl FakeFtpd {
         Self::spawn(Mode::Normal(stores))
     }
 
+    /// A server that hangs up when asked to list a folder.
+    pub fn drop_on_list() -> FakeFtpd {
+        Self::spawn(Mode::DropOnList)
+    }
+
+    /// The commands received so far.
+    pub fn commands(&self) -> Vec<String> {
+        self.log.lock().map(|log| log.clone()).unwrap_or_default()
+    }
+
     fn spawn(mode: Mode) -> FakeFtpd {
         let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let served = root.path().to_path_buf();
         let stores = Arc::new(AtomicUsize::new(0));
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_log = log.clone();
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (served, stores) = (served.clone(), stores.clone());
+                let (served, stores, log) = (served.clone(), stores.clone(), server_log.clone());
                 thread::spawn(move || match mode {
                     Mode::Silent => {
                         thread::sleep(Duration::from_secs(30));
                         drop(stream);
                     }
                     Mode::Normal(limit) => {
-                        let _ = session(stream, &served, &stores, limit);
+                        let _ = session(stream, &served, &stores, limit, false, &log);
+                    }
+                    Mode::DropOnList => {
+                        let _ = session(stream, &served, &stores, usize::MAX, true, &log);
                     }
                 });
             }
         });
-        FakeFtpd { addr, root }
+        FakeFtpd { addr, root, log }
     }
 }
 
@@ -64,6 +81,8 @@ enum Mode {
     Silent,
     /// Hang up after this many uploads in total.
     Normal(usize),
+    /// Hang up on a folder listing.
+    DropOnList,
 }
 
 fn local(root: &Path, path: &str) -> PathBuf {
@@ -75,6 +94,8 @@ fn session(
     root: &Path,
     stores: &AtomicUsize,
     limit: usize,
+    drop_on_list: bool,
+    log: &std::sync::Mutex<Vec<String>>,
 ) -> std::io::Result<()> {
     let mut out = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
@@ -88,7 +109,13 @@ fn session(
             return Ok(());
         }
         let line = line.trim_end_matches(['\r', '\n']);
+        if let Ok(mut log) = log.lock() {
+            log.push(line.to_string());
+        }
         let (verb, arg) = line.split_once(' ').unwrap_or((line, ""));
+        if drop_on_list && matches!(verb, "MLSD" | "LIST") {
+            return Ok(());
+        }
         let path = local(root, arg);
         match verb.to_ascii_uppercase().as_str() {
             "USER" | "PASS" => write!(out, "230 OK\r\n")?,

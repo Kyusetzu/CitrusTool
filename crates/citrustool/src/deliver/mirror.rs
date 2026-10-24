@@ -45,17 +45,29 @@ impl LocalSink {
     /// in any case.
     pub fn new(parent: &Path, title_id: u64) -> LocalSink {
         let name = format!("{title_id:016X}");
-        let existing = fs::read_dir(parent)
+        // folders only, the exact name before one in another case
+        let folders: Vec<PathBuf> = fs::read_dir(parent)
             .into_iter()
             .flatten()
             .flatten()
-            .find(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&name)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect();
+        let named = |path: &&PathBuf, exact: bool| {
+            let file = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            file.is_some_and(|file| {
+                if exact {
+                    file == name
+                } else {
+                    file.eq_ignore_ascii_case(&name)
+                }
             })
-            .map(|entry| entry.path());
+        };
+        let existing = folders
+            .iter()
+            .find(|path| named(path, true))
+            .or_else(|| folders.iter().find(|path| named(path, false)))
+            .cloned();
         LocalSink {
             parent: parent.to_path_buf(),
             name,
@@ -119,8 +131,10 @@ impl ModSink for LocalSink {
         fn prune(dir: &Path) -> io::Result<bool> {
             let mut empty = true;
             for entry in fs::read_dir(dir)? {
-                let path = entry?.path();
-                if path.is_dir() && prune(&path)? {
+                let entry = entry?;
+                let path = entry.path();
+                // a link to a folder is an entry like a file: what is behind it is not ours
+                if entry.file_type()?.is_dir() && prune(&path)? {
                     fs::remove_dir(&path)?;
                 } else {
                     empty = false;
@@ -503,5 +517,31 @@ mod tests {
         case.run("/p", false).unwrap();
         assert!(case.title().join(RECORD).is_file());
         assert!(!case.title().join("romfs").join(RECORD).exists());
+    }
+
+    #[test]
+    fn the_exact_title_folder_wins_and_files_do_not_count() {
+        let parent = tempfile::tempdir().unwrap();
+        fs::create_dir(parent.path().join("0004000000abc000")).unwrap();
+        fs::create_dir(parent.path().join("0004000000ABC000")).unwrap();
+        let sink = LocalSink::new(parent.path(), 0x0004000000ABC000);
+        assert_eq!(sink.title_dir(), parent.path().join("0004000000ABC000"));
+        let parent = tempfile::tempdir().unwrap();
+        fs::write(parent.path().join("0004000000abc000"), b"a file").unwrap();
+        let sink = LocalSink::new(parent.path(), 0x0004000000ABC000);
+        assert_eq!(sink.title_dir(), parent.path().join("0004000000ABC000"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_folders_behind_a_link_are_left_alone() {
+        let parent = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(outside.path().join("empty")).unwrap();
+        let mut sink = LocalSink::new(parent.path(), 0x0004000000ABC000);
+        sink.put("romfs/a.txt", b"a").unwrap();
+        std::os::unix::fs::symlink(outside.path(), sink.title_dir().join("romfs/link")).unwrap();
+        sink.remove_empty_dirs().unwrap();
+        assert!(outside.path().join("empty").is_dir());
     }
 }

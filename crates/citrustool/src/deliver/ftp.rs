@@ -165,6 +165,12 @@ impl Ftp {
     }
 
     fn command(&mut self, line: &str) -> Result<Reply, FtpError> {
+        // a file name with a line break would end the command and start another one
+        if line.contains(['\r', '\n']) {
+            return Err(FtpError::Refused(format!(
+                "{line:?} contains a line break and cannot be sent over FTP"
+            )));
+        }
         self.control
             .write_all(format!("{line}\r\n").as_bytes())
             .map_err(|err| self.io_error(err))?;
@@ -404,21 +410,32 @@ pub struct FtpSink {
 impl FtpSink {
     /// The title folder `<root>/<ID>` (16 uppercase hex), or an existing one whose name matches in
     /// any case.
-    pub fn new(mut ftp: Ftp, root: &str, title_id: u64) -> FtpSink {
+    pub fn new(mut ftp: Ftp, root: &str, title_id: u64) -> Result<FtpSink, FtpError> {
         let name = format!("{title_id:016X}");
         let root = root.trim_end_matches('/').to_string();
-        let existing = ftp
-            .list(&root)
-            .unwrap_or_default()
+        // a listing that fails must not look like an empty folder: the control channel may be
+        // out of step after it
+        let folders: Vec<String> = ftp
+            .list(&root)?
             .into_iter()
-            .find(|(entry, dir)| *dir && entry.eq_ignore_ascii_case(&name))
-            .map(|(entry, _)| entry);
-        FtpSink {
+            .filter(|(_, dir)| *dir)
+            .map(|(entry, _)| entry)
+            .collect();
+        let existing = folders
+            .iter()
+            .find(|entry| **entry == name)
+            .or_else(|| {
+                folders
+                    .iter()
+                    .find(|entry| entry.eq_ignore_ascii_case(&name))
+            })
+            .cloned();
+        Ok(FtpSink {
             ftp,
             root,
             name,
             existing,
-        }
+        })
     }
 
     fn dir(&self) -> String {
@@ -482,9 +499,16 @@ impl ModSink for FtpSink {
         }
         let part = format!("{target}{PART}");
         self.ftp.put(&part, data).map_err(to_io)?;
-        // ftpd's rename does not replace an existing file on the SD card
-        self.ftp.delete(&target).map_err(to_io)?;
-        self.ftp.rename(&part, &target).map_err(to_io)
+        // a new file is renamed into place; ftpd's rename does not replace an existing one, so
+        // only then the old file goes first (a short window without it)
+        match self.ftp.rename(&part, &target) {
+            Ok(()) => Ok(()),
+            Err(FtpError::Refused(_)) => {
+                self.ftp.delete(&target).map_err(to_io)?;
+                self.ftp.rename(&part, &target).map_err(to_io)
+            }
+            Err(err) => Err(to_io(err)),
+        }
     }
 
     fn delete(&mut self, rel: &str) -> io::Result<()> {
@@ -563,7 +587,7 @@ mod tests {
         staged: &std::path::Path,
     ) -> Result<crate::deliver::mirror::MirrorSummary, MirrorError> {
         let ftp = Ftp::connect(&server.addr, T).unwrap();
-        let mut sink = FtpSink::new(ftp, "/luma/titles", ID);
+        let mut sink = FtpSink::new(ftp, "/luma/titles", ID).unwrap();
         mirror(
             staged,
             &mut sink,
@@ -692,5 +716,42 @@ mod tests {
         let result = ftp.put_from("/big.cia", &mut data, &Progress::default(), &cancel);
         assert!(matches!(result, Err(FtpError::Cancelled)), "{result:?}");
         assert!(data.position() < 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_new_file_is_renamed_into_place_without_a_delete() {
+        let server = FakeFtpd::start();
+        let ftp = Ftp::connect(&server.addr, T).unwrap();
+        let mut sink = FtpSink::new(ftp, "/luma/titles", 0x0004000000ABC000).unwrap();
+        sink.put("romfs/a.txt", b"new").unwrap();
+        let commands = server.commands();
+        assert!(
+            !commands.iter().any(|c| c.starts_with("DELE")),
+            "{commands:?}"
+        );
+        // an existing file is still replaced (ftpd's rename does not overwrite)
+        sink.put("romfs/a.txt", b"newer").unwrap();
+        let file = server
+            .root
+            .path()
+            .join("luma/titles/0004000000ABC000/romfs/a.txt");
+        assert_eq!(fs::read(file).unwrap(), b"newer");
+    }
+
+    #[test]
+    fn a_broken_listing_is_an_error_not_an_empty_folder() {
+        let server = FakeFtpd::drop_on_list();
+        let ftp = Ftp::connect(&server.addr, T).unwrap();
+        assert!(FtpSink::new(ftp, "/luma/titles", 0x0004000000ABC000).is_err());
+    }
+
+    #[test]
+    fn line_breaks_never_reach_the_server() {
+        let server = FakeFtpd::start();
+        fs::write(server.root.path().join("keep.txt"), b"keep").unwrap();
+        let mut ftp = Ftp::connect(&server.addr, T).unwrap();
+        assert!(ftp.put("/a\r\nDELE /keep.txt", b"x").is_err());
+        assert!(server.root.path().join("keep.txt").exists());
+        assert!(!server.commands().iter().any(|c| c.starts_with("DELE")));
     }
 }

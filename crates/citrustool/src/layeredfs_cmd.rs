@@ -30,7 +30,8 @@ pub fn parse_destination(to: &str, azahar: Option<&Path>) -> Result<ModTarget> {
         return Ok(ModTarget::SdCard(card));
     }
     if let Some(host) = to.strip_prefix("ftp://") {
-        let host = host.trim_end_matches('/');
+        // an address only: a path after it ("/luma/titles") is CitrusTool's to choose
+        let host = host.split('/').next().unwrap_or_default();
         let addr = if host.contains(':') {
             host.to_string()
         } else {
@@ -64,7 +65,22 @@ pub fn run_layeredfs(
         (None, Some(to)) => parse_destination(to, azahar)?,
         (None, None) => bail!("say where the mod goes: -o <dir> or --to <destination>"),
     };
-    let outcome = crate::ops::layeredfs(project, &target, replace, &Progress::default(), &cancel)
-        .map_err(with_replace_hint)?;
-    crate::ops::print(outcome)
+    let progress = Progress::default();
+    let watch = crate::deliver::watch_on_terminal(&progress);
+    let outcome = crate::ops::layeredfs(project, &target, replace, &progress, &cancel);
+    drop(watch);
+    crate::ops::print(outcome.map_err(with_replace_hint)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ftp_destination_drops_a_path() {
+        let target = parse_destination("ftp://192.168.1.30:5000/luma/titles", None).unwrap();
+        assert!(matches!(target, ModTarget::Ftp(addr) if addr == "192.168.1.30:5000"));
+        let target = parse_destination("ftp://192.168.1.30/", None).unwrap();
+        assert!(matches!(target, ModTarget::Ftp(addr) if addr == "192.168.1.30:5000"));
+    }
 }

@@ -96,7 +96,8 @@ enum Command {
         /// AzaharPlus's data folder, if it is not found on its own
         #[arg(long, value_name = "DIR")]
         azahar: Option<PathBuf>,
-        /// Replace an existing mod for the title (for -o: an earlier export)
+        /// Replace an existing mod for the title: with --to also a mod CitrusTool did not write,
+        /// from another project, or left unfinished (with -o: an earlier export)
         #[arg(long, alias = "force")]
         replace: bool,
     },

@@ -70,12 +70,24 @@ impl Default for Settings {
     }
 }
 
+/// A port as typed: a number from 1 to 65535.
+pub fn parse_port(text: &str) -> Option<u16> {
+    text.trim().parse::<u16>().ok().filter(|&port| port > 0)
+}
+
 impl Settings {
     /// The console's address and the port typed after it, if any (ftpd shows "address:port").
     fn console_parts(&self) -> Option<(String, Option<u16>)> {
         let text = self.console.as_deref()?.trim();
         if text.is_empty() {
             return None;
+        }
+        // "[v6]:port", or a bare IPv6 address (several colons, no port)
+        if let Ok(addr) = text.parse::<std::net::SocketAddr>() {
+            return Some((addr.ip().to_string(), Some(addr.port())));
+        }
+        if let Ok(ip) = text.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>() {
+            return Some((ip.to_string(), None));
         }
         match text.split_once(':') {
             Some((host, port)) if !port.contains(':') => {
@@ -92,8 +104,13 @@ impl Settings {
 
     /// ftpd on the console as "address:port": the port typed with the address, else `ftp_port`.
     pub fn ftp_addr(&self) -> Option<String> {
-        self.console_parts()
-            .map(|(host, port)| format!("{host}:{}", port.unwrap_or(self.ftp_port)))
+        self.console_parts().map(|(host, port)| {
+            let port = port.unwrap_or(self.ftp_port);
+            match host.parse::<std::net::Ipv6Addr>() {
+                Ok(_) => format!("[{host}]:{port}"),
+                Err(_) => format!("{host}:{port}"),
+            }
+        })
     }
 
     /// The settings in `file`; a missing or unreadable file gives the defaults.
@@ -170,5 +187,22 @@ mod tests {
         assert_eq!(settings.console_host().as_deref(), Some("3ds.local"));
         settings.console = Some("  ".into());
         assert_eq!(settings.ftp_addr(), None);
+    }
+
+    #[test]
+    fn ipv6_consoles_and_ports() {
+        let mut settings = Settings {
+            console: Some("fe80::1".into()),
+            ..Settings::default()
+        };
+        assert_eq!(settings.console_host().as_deref(), Some("fe80::1"));
+        assert_eq!(settings.ftp_addr().as_deref(), Some("[fe80::1]:5000"));
+        settings.console = Some("[fe80::1]:5001".into());
+        assert_eq!(settings.console_host().as_deref(), Some("fe80::1"));
+        assert_eq!(settings.ftp_addr().as_deref(), Some("[fe80::1]:5001"));
+        assert_eq!(parse_port("5000"), Some(5000));
+        assert_eq!(parse_port(" 21 "), Some(21));
+        assert_eq!(parse_port("0"), None);
+        assert_eq!(parse_port("port"), None);
     }
 }

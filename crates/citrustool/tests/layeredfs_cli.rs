@@ -259,3 +259,13 @@ fn a_broken_ftp_transfer_says_what_is_on_the_console() {
         )),
     );
 }
+
+#[test]
+fn replace_says_it_also_replaces_foreign_mods() {
+    let dir = tempfile::tempdir().unwrap();
+    citrustool(dir.path())
+        .args(["layeredfs", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("a mod CitrusTool did not write"));
+}
