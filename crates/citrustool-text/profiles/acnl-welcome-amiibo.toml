@@ -1,6 +1,8 @@
 # Animal Crossing: New Leaf – Welcome amiibo. Values from docs/research/2026-10-24-acnl-text-formats.md.
 name = "Animal Crossing: New Leaf – Welcome amiibo"
 title_ids = ["0004000000198F00"]
+# A project whose title ID is not listed (another region) is recognised by this file.
+markers = ["Script/CTR_GardenPlus.msbp"]
 parts = ["English", "Spanish", "French", "Italian", "German"]
 page_tag = [0, 4]
 variable_groups = [5]

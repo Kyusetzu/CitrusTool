@@ -194,3 +194,25 @@ fn a_folder_without_a_manifest_is_no_project() {
         Err(TextError::Project(_))
     ));
 }
+
+#[test]
+fn an_unlisted_title_is_recognised_by_its_marker_file() {
+    let dir = project_with(&[
+        (TALK, talk()),
+        ("0000/romfs/Script/CTR_GardenPlus.msbp", vec![0]),
+    ]);
+    let project = TextProject::open(dir.path(), Some(0x0004_0000_0019_8E00)).unwrap();
+    assert_eq!(project.class_of(TALK).unwrap().label, "Dialogue");
+    let dir = project_with(&[(TALK, talk())]);
+    let project = TextProject::open(dir.path(), None).unwrap();
+    assert_eq!(project.class_of(TALK).unwrap().label, "Messages");
+}
+
+#[test]
+fn find_takes_paths_and_unique_names() {
+    let (_dir, project) = project();
+    assert_eq!(project.find(TALK).unwrap(), TALK);
+    assert_eq!(project.find("Script/Talk/NPC_Test.umsbt").unwrap(), TALK);
+    assert_eq!(project.find("NPC_Test.umsbt").unwrap(), TALK);
+    assert!(project.find("Nope.umsbt").is_err());
+}

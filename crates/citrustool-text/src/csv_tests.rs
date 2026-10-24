@@ -45,7 +45,9 @@ fn records_quote_and_unquote() {
 fn export_then_import_unchanged_changes_nothing() {
     let (dir, project) = project();
     let out = dir.path().join("all.csv");
-    assert_eq!(export(&project, &Scope::default(), &out, false).unwrap(), 6);
+    let exported = export(&project, &Scope::default(), &out, false).unwrap();
+    assert_eq!(exported.rows, 6);
+    assert!(exported.unreadable.is_empty());
     let report = import(&project, &out, true).unwrap();
     assert_eq!(report, ImportReport::default());
     // the file exists now: only with replace
@@ -60,7 +62,8 @@ fn export_then_import_unchanged_changes_nothing() {
             &out,
             true
         )
-        .unwrap(),
+        .unwrap()
+        .rows,
         2
     );
     assert_eq!(
@@ -73,7 +76,8 @@ fn export_then_import_unchanged_changes_nothing() {
             &out,
             true
         )
-        .unwrap(),
+        .unwrap()
+        .rows,
         4
     );
 }
@@ -195,4 +199,19 @@ fn original_column_comes_from_the_backup() {
             "Later".into()
         ]
     );
+}
+
+#[test]
+fn export_names_the_files_it_could_not_read() {
+    let (dir, project) = project();
+    std::fs::write(
+        dir.path().join("0000/romfs/Script/Str/Broken.umsbt"),
+        [1, 2, 3],
+    )
+    .unwrap();
+    let out = dir.path().join("all.csv");
+    let report = export(&project, &Scope::default(), &out, false).unwrap();
+    assert_eq!(report.rows, 6);
+    assert_eq!(report.unreadable.len(), 1);
+    assert!(report.unreadable[0].0.ends_with("Broken.umsbt"));
 }

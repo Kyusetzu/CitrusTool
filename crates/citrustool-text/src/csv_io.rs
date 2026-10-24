@@ -50,15 +50,23 @@ pub struct ImportReport {
     pub skipped_files: Vec<String>,
 }
 
-/// Writes the CSV of `scope` to `out`; returns the number of rows.
+/// What an export wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExportReport {
+    pub rows: usize,
+    /// Files left out because they could not be read, with why.
+    pub unreadable: Vec<(String, String)>,
+}
+
+/// Writes the CSV of `scope` to `out`.
 pub fn export(
     project: &TextProject,
     scope: &Scope,
     out: &Path,
     replace: bool,
-) -> Result<usize, TextError> {
+) -> Result<ExportReport, TextError> {
+    let mut report = ExportReport::default();
     let mut text = write_record(&COLUMNS);
-    let mut rows = 0;
     for entry in project.files() {
         let Some(class) = entry.class.as_ref().filter(|c| c.editable) else {
             continue;
@@ -68,8 +76,14 @@ pub fn export(
         {
             continue;
         }
-        let Ok(file) = project.load(&entry.path) else {
-            continue;
+        let file = match project.load(&entry.path) {
+            Ok(file) => file,
+            Err(err) => {
+                report
+                    .unreadable
+                    .push((entry.path.clone(), err.to_string()));
+                continue;
+            }
         };
         let original = project
             .original(&entry.path)?
@@ -91,7 +105,7 @@ pub fn export(
                     &markup::print(before.tokens(), project.profile),
                     &markup::print(message.tokens(), project.profile),
                 ]));
-                rows += 1;
+                report.rows += 1;
             }
         }
     }
@@ -104,7 +118,7 @@ pub fn export(
         },
         |w| w.write_all(text.as_bytes()),
     )?;
-    Ok(rows)
+    Ok(report)
 }
 
 /// Reads the CSV at `csv` and, with `apply`, writes the files whose rows all take.

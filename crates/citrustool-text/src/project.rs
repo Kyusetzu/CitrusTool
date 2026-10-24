@@ -81,11 +81,41 @@ impl TextProject {
         let text = read_bounded(&root.join("citrus.toml"), 1 << 20).map_err(|_| not_project())?;
         let text = String::from_utf8(text).map_err(|_| not_project())?;
         let manifest: Manifest = toml::from_str(&text).map_err(|_| not_project())?;
+        let folders: Vec<String> = manifest.content.into_iter().map(|c| c.folder).collect();
+        let mut profile = Profile::for_title(title_id);
+        if std::ptr::eq(profile, Profile::generic()) {
+            let has_file = |rel: &str| {
+                folders
+                    .iter()
+                    .any(|f| root.join(f).join("romfs").join(rel).is_file())
+            };
+            profile = Profile::by_marker(&has_file).unwrap_or(profile);
+        }
         Ok(TextProject {
             root: root.to_path_buf(),
-            profile: Profile::for_title(title_id),
-            folders: manifest.content.into_iter().map(|c| c.folder).collect(),
+            profile,
+            folders,
         })
+    }
+
+    /// The project-relative path of `name`: a project-relative or RomFS-relative path, or a file
+    /// name only one text file has.
+    pub fn find(&self, name: &str) -> Result<String, TextError> {
+        let name = name.trim_start_matches("./");
+        let files = self.files();
+        if let Some(entry) = files.iter().find(|f| f.path == name || f.romfs == name) {
+            return Ok(entry.path.clone());
+        }
+        let mut by_name = files
+            .iter()
+            .filter(|f| f.romfs.rsplit('/').next() == Some(name));
+        match (by_name.next(), by_name.next()) {
+            (Some(entry), None) => Ok(entry.path.clone()),
+            (Some(_), Some(_)) => Err(TextError::Project(format!(
+                "several text files are named {name}; give its path"
+            ))),
+            _ => Err(TextError::NotText(name.to_string())),
+        }
     }
 
     /// The text files of every content's RomFS, sorted by path.

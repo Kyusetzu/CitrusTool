@@ -65,6 +65,9 @@ pub struct Profile {
     pub name: String,
     #[serde(default)]
     pub title_ids: Vec<String>,
+    /// RomFS files that mark a project as this game when its title ID is not listed.
+    #[serde(default)]
+    pub markers: Vec<String>,
     /// The names of a UMSBT's parts, in order.
     #[serde(default)]
     pub parts: Vec<String>,
@@ -103,6 +106,14 @@ impl Profile {
                 })
             })
             .unwrap_or(generic)
+    }
+
+    /// The game profile one of whose marker files `has_file` (RomFS-relative) reports.
+    pub fn by_marker(has_file: &dyn Fn(&str) -> bool) -> Option<&'static Profile> {
+        profiles()
+            .1
+            .iter()
+            .find(|p| p.markers.iter().any(|m| has_file(m)))
     }
 
     /// The generic profile.
