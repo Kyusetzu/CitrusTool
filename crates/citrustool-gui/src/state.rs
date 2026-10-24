@@ -8,6 +8,7 @@ use anyhow::Result;
 use citrus_core::output::Cancel;
 use citrustool::deliver::Progress;
 use citrustool::deliver::places::{PlacesEnv, find_azahar, find_sd_cards};
+use citrustool::front::actions::{QuickAction, default_action, quick_actions};
 use citrustool::front::guide::ModPreview;
 use citrustool::front::guide::{self, Target};
 use citrustool::front::jobs::Job;
@@ -221,6 +222,31 @@ pub struct Built {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Confirm {
     pub text: String,
+    /// The project whose mod the question is about; the answer only counts for it.
+    pub project: PathBuf,
+}
+
+/// The state of the key file in use, as the top bar shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyStatus {
+    /// It reads and holds this many keys.
+    Ready(usize),
+    /// There is none (yet).
+    Missing,
+    /// It exists but cannot be read or holds no keys.
+    Broken,
+}
+
+/// The Files sub-module's data for one project.
+#[derive(Debug, Clone)]
+pub struct FilesView {
+    pub project: PathBuf,
+    /// The newest modification time under the project when it was read.
+    pub stamp: Option<std::time::SystemTime>,
+    pub tree: Vec<citrustool::front::files::FileNode>,
+    pub only_changes: bool,
+    /// The selected file's project-relative path.
+    pub selected: Option<String>,
 }
 
 pub struct GuiState {
@@ -280,6 +306,14 @@ pub struct GuiState {
     pub mod_preview: Option<(PathBuf, std::result::Result<ModPreview, String>)>,
     /// The selected project has game code (it can become a mod and export an ELF).
     pub elf_allowed: bool,
+    /// The quick action the editor shows.
+    pub action: Option<QuickAction>,
+    /// How Send to 3DS sends.
+    pub send_choice: SendChoice,
+    /// The Files sub-module's data, for the project it was read for.
+    pub files: Option<FilesView>,
+    /// Where a running Files job puts its result.
+    files_slot: std::sync::Arc<std::sync::Mutex<Option<FilesView>>>,
     job: Option<(Job, Instant)>,
     /// The entry the running action reports on (info and verify).
     subject: Option<PathBuf>,
@@ -343,6 +377,10 @@ impl GuiState {
             console_result: None,
             mod_preview: None,
             elf_allowed: false,
+            action: None,
+            send_choice: SendChoice::FtpToSd,
+            files: None,
+            files_slot: Default::default(),
             job: None,
             subject: None,
             select_after: None,
@@ -385,6 +423,7 @@ impl GuiState {
         }
         self.pane = Pane::Job;
         self.mod_preview = None;
+        self.action = default_action(&entry.kind);
         self.elf_allowed = match entry.kind {
             EntryKind::Project => guide::elf_allowed(&entry.path),
             EntryKind::Title(kind) => matches!(
@@ -591,11 +630,138 @@ impl GuiState {
         self.start(what, action);
     }
 
-    /// The user agreed to replace the mod: runs the build form again, replacing.
+    /// The user agreed to replace the mod: runs the build form again, replacing. Only for the
+    /// project the question was about; for anything else the question is dropped.
     pub fn confirm_replace(&mut self) {
-        if self.confirm.take().is_some() {
+        let Some(confirm) = self.confirm.take() else {
+            return;
+        };
+        let same = matches!(&self.form,
+            Some(Form::Build(r)) if r.project == confirm.project && r.target == Target::Mod);
+        if same {
             self.run_form_with(true);
+        } else {
+            self.status = Some(Status::Info("nothing was replaced".into()));
         }
+    }
+
+    /// The question waiting for the selected project, if any.
+    pub fn confirm_here(&self) -> Option<&Confirm> {
+        self.confirm
+            .as_ref()
+            .filter(|c| matches!(&self.form, Some(Form::Build(r)) if r.project == c.project))
+    }
+
+    /// Makes `action` the editor's; Info and Verify run at once, Build and As a mod set the
+    /// target, Files reads the project's files.
+    pub fn choose_action(&mut self, action: QuickAction) {
+        if self
+            .listing
+            .selected()
+            .is_none_or(|entry| !quick_actions(&entry.kind, self.elf_allowed).contains(&action))
+        {
+            return;
+        }
+        self.action = Some(action);
+        match action {
+            QuickAction::Info => self.info(),
+            QuickAction::Verify => self.verify(),
+            QuickAction::Mod => {
+                self.pane = Pane::Job;
+                self.choose_target(Target::Mod);
+            }
+            QuickAction::Build => {
+                self.pane = Pane::Job;
+                if matches!(&self.form, Some(Form::Build(r)) if r.target == Target::Mod) {
+                    self.choose_target(Target::Emulator);
+                }
+            }
+            QuickAction::Files => {
+                self.pane = Pane::Job;
+                self.load_files();
+            }
+            _ => self.pane = Pane::Job,
+        }
+    }
+
+    /// Runs the editor's action (its primary button).
+    pub fn run_primary(&mut self) {
+        match self.action {
+            Some(QuickAction::Send) => {
+                let choice = self.send_choice;
+                self.send(choice);
+            }
+            Some(QuickAction::Elf) => self.export_elf(),
+            Some(QuickAction::Info) => self.info(),
+            Some(QuickAction::Verify) => self.verify(),
+            Some(QuickAction::Files) => self.refresh_files(),
+            Some(_) => self.run_form(),
+            None => {}
+        }
+    }
+
+    /// The key file's state for the top bar.
+    pub fn key_status(&self) -> KeyStatus {
+        match (self.key_file(), self.keys_count) {
+            (_, Some(n)) => KeyStatus::Ready(n),
+            (Some(file), None) if file.exists() => KeyStatus::Broken,
+            _ => KeyStatus::Missing,
+        }
+    }
+
+    /// No key file yet: the editor shows the key setup first.
+    pub fn first_start(&self) -> bool {
+        self.key_status() == KeyStatus::Missing
+    }
+
+    /// Reads the selected project's files with their changes, in the background; a result for
+    /// the project as it is on disk is kept.
+    pub fn load_files(&mut self) {
+        let Some(Form::Build(request)) = &self.form else {
+            return;
+        };
+        let project = request.project.clone();
+        let stamp = newest_mtime(&project);
+        if self
+            .files
+            .as_ref()
+            .is_some_and(|f| f.project == project && f.stamp == stamp && stamp.is_some())
+        {
+            return;
+        }
+        if self.job.is_some() {
+            return;
+        }
+        let slot = self.files_slot.clone();
+        let name = file_name_of(&project);
+        self.subject = None;
+        self.card_job = true;
+        self.start(format!("read the files of {name}"), move |cancel| {
+            let loaded = citrus_core::project::LoadedProject::load(&project, cancel)?;
+            let tree = citrustool::front::files::file_tree(&loaded);
+            let changed = citrustool::front::files::changed_count(&tree);
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(FilesView {
+                    project,
+                    stamp,
+                    tree,
+                    only_changes: false,
+                    selected: None,
+                });
+            }
+            Ok(Outcome {
+                text: format!("{name}: {changed} files changed since unpacking\n"),
+                ..Outcome::default()
+            })
+        });
+    }
+
+    /// Reads the selected project's files again.
+    pub fn refresh_files(&mut self) {
+        if let Some(files) = &mut self.files {
+            files.stamp = None;
+        }
+        self.load_files();
     }
 
     /// The user declined to replace the mod.
@@ -653,6 +819,10 @@ impl GuiState {
             self.reread_keys();
         }
         let mut building = self.building.take();
+        let building_project = building.as_ref().map(|b| b.project.clone());
+        if let Some(view) = self.files_slot.lock().ok().and_then(|mut slot| slot.take()) {
+            self.files = Some(view);
+        }
         if let (Some(built), Ok(outcome)) = (&mut building, &result) {
             built.lines = outcome
                 .text
@@ -699,7 +869,10 @@ impl GuiState {
                     "{}: waiting for your answer",
                     job.what
                 )));
-                self.confirm = Some(Confirm { text });
+                self.confirm = Some(Confirm {
+                    text,
+                    project: building_project.unwrap_or_default(),
+                });
             }
             Err(err) if job.is_cancelled() && citrustool::is_cancelled(&err) => {
                 self.select_after = None;
@@ -1159,4 +1332,33 @@ fn manifest_text(project: &Path) -> Result<Outcome> {
         failure: None,
         summary: None,
     })
+}
+
+/// The newest modification time of anything under `dir` (files and folders), to tell whether a
+/// project changed on disk since it was read.
+fn newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest = std::fs::metadata(dir).ok()?.modified().ok();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if let Ok(time) = meta.modified() {
+                newest = newest.max(Some(time));
+            }
+            if meta.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    newest
+}
+
+/// The last component of `path`, for messages.
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }

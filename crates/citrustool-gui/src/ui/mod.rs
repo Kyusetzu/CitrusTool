@@ -1346,6 +1346,117 @@ pub(crate) mod tests {
         harness.get_by_label("Start the game in AzaharPlus; the mod is loaded automatically.");
     }
 
+    /// `state` with the entry `name` selected and its form in step.
+    fn select(state: &mut GuiState, name: &str) {
+        state.listing.selected = state
+            .listing
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap();
+        state.sync_form();
+    }
+
+    #[test]
+    fn selection_sets_the_default_action() {
+        use citrustool::front::actions::QuickAction;
+        let f = fixture();
+        let mut state = state_at(&f, "game.cia");
+        state.sync_form();
+        assert_eq!(state.action, Some(QuickAction::Unpack));
+        select(&mut state, "project/");
+        assert_eq!(state.action, Some(QuickAction::Build));
+        select(&mut state, "sub/");
+        assert_eq!(state.action, None);
+    }
+
+    #[test]
+    fn choosing_mod_and_back_to_build_restores_the_target() {
+        use citrustool::front::actions::QuickAction;
+        let f = fixture();
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.choose_action(QuickAction::Mod);
+        assert!(matches!(&state.form, Some(Form::Build(r)) if r.target == Target::Mod));
+        assert_eq!(state.action, Some(QuickAction::Mod));
+        state.choose_action(QuickAction::Build);
+        assert!(matches!(&state.form, Some(Form::Build(r)) if r.target == Target::Emulator));
+    }
+
+    #[test]
+    fn info_action_runs_at_once() {
+        use citrustool::front::actions::QuickAction;
+        let f = fixture();
+        let mut state = state_at(&f, "game.cia");
+        state.sync_form();
+        state.choose_action(QuickAction::Info);
+        state.tick();
+        assert!(state.report.is_some());
+        assert_eq!(state.pane, crate::state::Pane::Report);
+    }
+
+    #[test]
+    fn confirm_belongs_to_its_project() {
+        let f = fixture();
+        edited(&f);
+        let az = tempfile::tempdir().unwrap();
+        let title = az.path().join("load/mods/0004000000ABC000");
+        std::fs::create_dir_all(title.join("romfs")).unwrap();
+        std::fs::write(title.join("romfs/x.bin"), b"theirs").unwrap();
+        let mut state = state_at(&f, "project/");
+        state.settings.azahar_dir = Some(az.path().to_path_buf());
+        state.settings.mod_destination = Some(citrustool::front::settings::ModDestination::Azahar);
+        state.sync_form();
+        state.choose_action(citrustool::front::actions::QuickAction::Mod);
+        state.run_primary();
+        state.tick();
+        let confirm = state.confirm.clone().expect("a question");
+        assert_eq!(confirm.project, f.dir.path().join("project"));
+        select(&mut state, "game.cia");
+        state.confirm_replace();
+        state.tick();
+        assert!(title.join("romfs/x.bin").exists());
+        assert!(state.confirm.is_none());
+    }
+
+    #[test]
+    fn key_status_three_states() {
+        use crate::state::KeyStatus;
+        let f = fixture();
+        let state = state_at(&f, "..");
+        assert!(matches!(state.key_status(), KeyStatus::Ready(n) if n > 0));
+        let dir = tempfile::tempdir().unwrap();
+        let mut missing = GuiState::new(dir.path().into(), Some(dir.path().join("keys.txt")));
+        missing.reread_keys();
+        assert_eq!(missing.key_status(), KeyStatus::Missing);
+        assert!(missing.first_start());
+        std::fs::write(dir.path().join("keys.txt"), "garbage\n").unwrap();
+        missing.reread_keys();
+        assert_eq!(missing.key_status(), KeyStatus::Broken);
+        assert!(!missing.first_start());
+    }
+
+    #[test]
+    fn files_load_marks_the_edit() {
+        use citrustool::front::files::FileState;
+        let f = fixture();
+        edited(&f);
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.choose_action(citrustool::front::actions::QuickAction::Files);
+        state.tick();
+        let view = state.files.as_ref().expect("files");
+        assert_eq!(view.project, f.dir.path().join("project"));
+        let romfs = view
+            .tree
+            .iter()
+            .find(|n| n.name == "0000")
+            .and_then(|n| n.children.iter().find(|n| n.name == "romfs"))
+            .unwrap();
+        let a = romfs.children.iter().find(|n| n.name == "a.txt").unwrap();
+        assert_eq!(a.state, FileState::Changed);
+    }
+
     #[test]
     fn foreign_mod_asks_before_replacing() {
         let f = fixture();
