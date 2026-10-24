@@ -214,6 +214,27 @@ impl Dialog {
         self
     }
 
+    /// The build dialog on its mod target, the focus on the "Send to" row.
+    pub fn as_mod(mut self) -> Dialog {
+        if let Dialog::Build {
+            request,
+            output,
+            focus,
+            sd_cards,
+        } = &mut self
+        {
+            request.output = output.value();
+            Target::Mod.apply(request);
+            let destination = request.destination;
+            request.set_destination(destination, sd_cards);
+            if !request.edited {
+                *output = TextField::new(&request.output);
+            }
+            *focus = 1;
+        }
+        self
+    }
+
     /// The build request with the typed output, if this is a build dialog sending a mod.
     pub fn mod_request(&self) -> Option<BuildRequest> {
         match self {
@@ -1239,5 +1260,16 @@ mod tests {
             .split(|c: char| !c.is_ascii_hexdigit())
             .any(|run| run.len() >= 32);
         assert!(!hex_run, "a key value reached the screen");
+    }
+
+    #[test]
+    fn m_opens_the_mod_dialog() {
+        let f = fixture();
+        let mut app = app_at(f.dir.path(), &f.keys, "project/");
+        assert!(screen(&app, 160, 40).contains("m mod"));
+        app.handle(key(KeyCode::Char('m')));
+        let text = screen(&app, 160, 40);
+        assert!(text.contains("As a mod (LayeredFS)"), "{text}");
+        assert!(text.contains("Send to"), "{text}");
     }
 }

@@ -41,6 +41,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("x", "unpack the selected title, or decompress code"),
     ("n", "new project from the selected homebrew ELF"),
     ("b", "build the selected project (choose the target)"),
+    ("m", "send the selected project's changes as a mod"),
     ("t", "send the selected or built CIA to the 3DS"),
     ("e", "export the project's code as an ELF (Ghidra)"),
     ("s", "setup: keys, seeds, how to play"),
@@ -745,7 +746,7 @@ impl App {
                         self.screen = Screen::Dialog(dialog);
                     }
                 }
-                KeyCode::Char('b') => {
+                KeyCode::Char(letter @ ('b' | 'm')) => {
                     if let Some(entry) = self.browser.selected()
                         && let EntryKind::Project = entry.kind
                     {
@@ -760,8 +761,14 @@ impl App {
                         let cards = find_sd_cards(&self.mount_roots);
                         match Dialog::build(&entry.path) {
                             Ok(dialog) => {
-                                self.screen =
-                                    Screen::Dialog(dialog.with_destination(destination, &cards))
+                                let dialog = dialog.with_destination(destination, &cards);
+                                // m opens the same dialog on its mod target (as in the GUI)
+                                let dialog = if letter == 'm' {
+                                    dialog.as_mod()
+                                } else {
+                                    dialog
+                                };
+                                self.screen = Screen::Dialog(dialog);
                             }
                             Err(err) => self.status = Some(Status::Error(format!("{err:#}"))),
                         }
@@ -921,7 +928,7 @@ impl App {
                     Some(EntryKind::Title(_)) => "i info  v verify  ",
                     Some(EntryKind::Elf) => "n new project  ",
                     Some(EntryKind::Code) => "x decompress  ",
-                    Some(EntryKind::Project) => "b build  e ELF  i info  Enter open  ",
+                    Some(EntryKind::Project) => "b build  m mod  e ELF  i info  Enter open  ",
                     Some(EntryKind::Folder | EntryKind::Parent) => "Enter open  ",
                     _ => "",
                 };
