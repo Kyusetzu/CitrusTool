@@ -34,9 +34,9 @@ impl FontWidths {
         let mut cwdh = u32_at(bytes, finf + 20).ok_or_else(early)? as usize;
         let mut cmap = u32_at(bytes, finf + 24).ok_or_else(early)? as usize;
         let mut advances = HashMap::new();
-        // the blocks form chains; a chain that loops is cut after as many links as bytes
-        let mut links = 0;
-        while cwdh != 0 && links < bytes.len() {
+        // the blocks form chains; a block seen before ends its chain
+        let mut seen = std::collections::HashSet::new();
+        while cwdh != 0 && seen.insert(cwdh) {
             let first = u16_at(bytes, cwdh).ok_or_else(early)?;
             let last = u16_at(bytes, cwdh + 2).ok_or_else(early)?;
             for index in first..=last {
@@ -44,10 +44,9 @@ impl FontWidths {
                 advances.insert(index, *bytes.get(at).ok_or_else(early)?);
             }
             cwdh = u32_at(bytes, cwdh + 4).ok_or_else(early)? as usize;
-            links += 1;
         }
         let mut glyphs = HashMap::new();
-        while cmap != 0 && links < bytes.len() {
+        while cmap != 0 && seen.insert(cmap) {
             let first = u32::from(u16_at(bytes, cmap).ok_or_else(early)?);
             let last = u32::from(u16_at(bytes, cmap + 2).ok_or_else(early)?);
             let method = u16_at(bytes, cmap + 4).ok_or_else(early)?;
@@ -81,7 +80,6 @@ impl FontWidths {
                 }
             }
             cmap = u32_at(bytes, cmap + 8).ok_or_else(early)? as usize;
-            links += 1;
         }
         Ok(FontWidths {
             line_feed,
@@ -153,6 +151,19 @@ mod tests {
     fn unknown_char_uses_the_fallback() {
         let font = FontWidths::parse(&bcfnt_bytes(&[('?', 9), ('A', 13)])).unwrap();
         assert_eq!(font.advance('Ж'), 9);
+    }
+
+    #[test]
+    fn a_looping_block_chain_ends() {
+        let mut bytes = bcfnt_bytes(&[('?', 9), ('A', 13)]);
+        // point the CWDH block's next link at itself
+        let cwdh = u32::from_le_bytes(bytes[0x14 + 20..0x14 + 24].try_into().unwrap()) as usize;
+        let own = (cwdh as u32).to_le_bytes();
+        bytes[cwdh + 4..cwdh + 8].copy_from_slice(&own);
+        let start = std::time::Instant::now();
+        let font = FontWidths::parse(&bytes).unwrap();
+        assert_eq!(font.advance('A'), 13);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

@@ -139,6 +139,18 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             view.selected = Some(path);
         }
     }
+    // a file the text pane saved is changed now
+    let saved = state
+        .texts
+        .iter_mut()
+        .find(|t| t.project == project)
+        .and_then(|t| t.saved.take());
+    if let (Some(path), Some(view)) = (saved, state.files.as_mut())
+        && crate::text::mark_saved(&mut view.tree, &path)
+    {
+        view.changes = citrustool::front::files::changes_only(&view.tree);
+        view.changed = citrustool::front::files::changed_count(&view.tree);
+    }
     if refresh {
         state.refresh_files();
     }

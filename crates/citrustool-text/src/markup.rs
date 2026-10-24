@@ -176,6 +176,12 @@ pub fn parse(text: &str, profile: &Profile) -> Result<Vec<Token>, MarkupError> {
                 column = 1;
                 i += 1;
             }
+            '\u{0}' | '\u{e}' | '\u{f}' => {
+                return Err(error(format!(
+                    "the control character U+{:04X} would break the message",
+                    u32::from(c)
+                )));
+            }
             c => {
                 plain.push(c);
                 column += 1;

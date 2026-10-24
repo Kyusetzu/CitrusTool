@@ -316,3 +316,24 @@ fn text_restore_file() {
         .stdout(predicate::str::contains("restored"));
     assert_eq!(std::fs::read(dir.path().join(TALK)).unwrap(), before);
 }
+
+#[test]
+fn text_check_goes_on_past_a_broken_backup() {
+    let dir = project();
+    citrustool(dir.path())
+        .arg("set")
+        .arg(dir.path())
+        .args(["NPC_Test.umsbt", "--label", "001", "--text", "Hi"])
+        .assert()
+        .success();
+    std::fs::write(dir.path().join(".citrus/text/original").join(TALK), [1, 2]).unwrap();
+    citrustool(dir.path())
+        .arg("check")
+        .arg(dir.path())
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains(format!(
+            "error: {TALK}: its original"
+        )))
+        .stdout(predicate::str::contains("checked 2 files"));
+}

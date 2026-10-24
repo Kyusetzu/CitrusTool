@@ -399,8 +399,12 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return;
         }
+        let unsaved = matches!(&self.screen, Screen::Text(t) if t.has_unsaved());
+        if !unsaved {
+            // the warning covers the edits it was given for, not later ones
+            self.quit_anyway = false;
+        }
         if is_ctrl_c(&key) {
-            let unsaved = matches!(&self.screen, Screen::Text(t) if t.has_unsaved());
             match &self.job {
                 Some(job) => job.cancel(),
                 // unsaved text edits: the first Ctrl-C only says so

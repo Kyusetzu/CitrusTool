@@ -39,6 +39,9 @@ pub enum CloseStep {
 /// [`state::CLOSE_WAIT`]).
 pub fn close_step(state: &mut state::GuiState, requested: bool) -> CloseStep {
     state.tick();
+    if state.unsaved_text().is_none() {
+        state.close_anyway = false;
+    }
     // unsaved text edits: the first close only says so
     if requested
         && !state.close_anyway

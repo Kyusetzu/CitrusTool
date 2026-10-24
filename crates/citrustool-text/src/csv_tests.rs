@@ -215,3 +215,76 @@ fn export_names_the_files_it_could_not_read() {
     assert_eq!(report.unreadable.len(), 1);
     assert!(report.unreadable[0].0.ends_with("Broken.umsbt"));
 }
+
+#[test]
+fn crlf_inside_a_field_becomes_a_line_break() {
+    let records = read_records("a,\"one\r\ntwo\rthree\"\r\n").unwrap();
+    assert_eq!(records[0].1[1], "one\ntwo\nthree");
+}
+
+#[test]
+fn rows_missing_columns_and_blank_lines() {
+    let (dir, project) = project();
+    let path = dir.path().join("in.csv");
+    std::fs::write(
+        &path,
+        format!("file,part,label,index,original,text\r\n{TALK},English,002,1\r\n\r\n"),
+    )
+    .unwrap();
+    let report = import(&project, &path, true).unwrap();
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert_eq!(report.errors[0].line, 2);
+    assert!(
+        report.errors[0].what.contains("column"),
+        "{}",
+        report.errors[0].what
+    );
+    assert_eq!(
+        project.load(TALK).unwrap().parts[0].messages[1].plain_text(),
+        "Bye"
+    );
+}
+
+#[test]
+fn import_takes_the_romfs_path_too() {
+    let (dir, project) = project();
+    let path = csv(
+        &dir,
+        &[["Script/Talk/A.umsbt", "English", "002", "1", "", "Later"]],
+    );
+    let report = import(&project, &path, true).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        project.load(TALK).unwrap().parts[0].messages[1].plain_text(),
+        "Later"
+    );
+}
+
+#[test]
+fn export_starts_with_a_bom_for_spreadsheets() {
+    let (dir, project) = project();
+    let out = dir.path().join("all.csv");
+    export(&project, &Scope::default(), &out, false).unwrap();
+    assert!(
+        std::fs::read(&out)
+            .unwrap()
+            .starts_with(&[0xEF, 0xBB, 0xBF])
+    );
+}
+
+#[test]
+fn a_broken_backup_is_left_out_of_an_export() {
+    let (dir, project) = project();
+    let mut file = project.load(TALK).unwrap();
+    file.parts[0].messages[1].set_tokens(vec![Token::Text("Later".into())]);
+    project.save(TALK, &file).unwrap();
+    std::fs::write(
+        dir.path().join(crate::project::ORIGINALS).join(TALK),
+        [1, 2],
+    )
+    .unwrap();
+    let out = dir.path().join("all.csv");
+    let report = export(&project, &Scope::default(), &out, false).unwrap();
+    assert_eq!(report.rows, 2, "the other file is still exported");
+    assert_eq!(report.unreadable.len(), 1);
+}

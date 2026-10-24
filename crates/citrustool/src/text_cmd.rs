@@ -395,10 +395,17 @@ pub fn check_text(dir: &Path, class: Option<&str>) -> Result<(String, bool)> {
             }
         }
         if entry.changed {
-            let report = project.report(&entry.path, &text)?;
-            for warning in &report.warnings {
-                sizes += 1;
-                out.push_str(&format!("{}: {warning}\n", entry.path));
+            match project.report(&entry.path, &text) {
+                Ok(report) => {
+                    for warning in &report.warnings {
+                        sizes += 1;
+                        out.push_str(&format!("{}: {warning}\n", entry.path));
+                    }
+                }
+                Err(err) => {
+                    out.push_str(&format!("error: {}: its original: {err}\n", entry.path));
+                    unreadable = true;
+                }
             }
         }
     }

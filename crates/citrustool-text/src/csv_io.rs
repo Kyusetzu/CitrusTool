@@ -66,7 +66,8 @@ pub fn export(
     replace: bool,
 ) -> Result<ExportReport, TextError> {
     let mut report = ExportReport::default();
-    let mut text = write_record(&COLUMNS);
+    // a BOM, so spreadsheets read the file as UTF-8
+    let mut text = format!("\u{feff}{}", write_record(&COLUMNS));
     for entry in project.files() {
         let Some(class) = entry.class.as_ref().filter(|c| c.editable) else {
             continue;
@@ -85,9 +86,15 @@ pub fn export(
                 continue;
             }
         };
-        let original = project
-            .original(&entry.path)?
-            .unwrap_or_else(|| file.clone());
+        let original = match project.original(&entry.path) {
+            Ok(original) => original.unwrap_or_else(|| file.clone()),
+            Err(err) => {
+                report
+                    .unreadable
+                    .push((entry.path.clone(), format!("its original: {err}")));
+                continue;
+            }
+        };
         for (p, part) in file.parts.iter().enumerate() {
             let part_name = project.profile.part_name(p);
             for (i, message) in part.messages.iter().enumerate() {
@@ -144,9 +151,31 @@ pub fn import(project: &TextProject, csv: &Path, apply: bool) -> Result<ImportRe
     let mut touched: BTreeMap<String, usize> = BTreeMap::new();
     let mut seen: HashMap<(String, usize, usize), usize> = HashMap::new();
     let mut fonts: HashMap<String, Option<FontWidths>> = HashMap::new();
+    let widest = column.iter().copied().max().unwrap_or(0);
     for (line, fields) in records {
+        if fields.len() == 1 && fields[0].trim().is_empty() {
+            continue;
+        }
+        if fields.len() <= widest {
+            report.errors.push(RowError {
+                line,
+                what: format!(
+                    "the row has {} columns; the header has {}",
+                    fields.len(),
+                    header.len()
+                ),
+            });
+            if let Some(path) = fields.get(column[0]) {
+                let path = project.find(path).unwrap_or_else(|_| path.clone());
+                bad.insert(path);
+            }
+            continue;
+        }
         let field = |k: usize| fields.get(column[k]).map(String::as_str).unwrap_or("");
-        let path = field(0).to_string();
+        // the project-relative path as exported, or the RomFS path
+        let path = project
+            .find(field(0))
+            .unwrap_or_else(|_| field(0).to_string());
         let mut fail = |what: String, bad: &mut BTreeSet<String>, loaded: bool| {
             report.errors.push(RowError { line, what });
             if loaded {
@@ -312,6 +341,12 @@ pub fn read_records(text: &str) -> Result<Vec<(usize, Vec<String>)>, TextError> 
                     field.push('"');
                 }
                 '"' => quoted = false,
+                // a line break in a field is \n, whatever the editor saved
+                '\r' => {
+                    if chars.peek() != Some(&'\n') {
+                        field.push('\n');
+                    }
+                }
                 c => {
                     if c == '\n' {
                         line += 1;

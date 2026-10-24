@@ -216,3 +216,29 @@ fn find_takes_paths_and_unique_names() {
     assert_eq!(project.find("NPC_Test.umsbt").unwrap(), TALK);
     assert!(project.find("Nope.umsbt").is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_linked_folder_inside_romfs_is_refused() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("Talk")).unwrap();
+    std::fs::write(outside.path().join("Talk/X.umsbt"), talk()).unwrap();
+    let dir = project_with(&[("0000/romfs/Font/a.bcfnt", vec![0])]);
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("0000/romfs/Script")).unwrap();
+    let project = TextProject::open(dir.path(), ACNL).unwrap();
+    let path = "0000/romfs/Script/Talk/X.umsbt";
+    assert!(matches!(project.load(path), Err(TextError::NotText(_))));
+    let file = TextFile::parse(&talk(), true).unwrap();
+    assert!(project.save(path, &file).is_err());
+    assert_eq!(
+        std::fs::read(outside.path().join("Talk/X.umsbt")).unwrap(),
+        talk()
+    );
+}
+
+#[test]
+fn a_file_without_parts_cannot_be_opened() {
+    let dir = project_with(&[(TALK, vec![0u8; 16])]);
+    let project = TextProject::open(dir.path(), ACNL).unwrap();
+    assert!(project.load(TALK).is_err());
+}

@@ -98,3 +98,14 @@ fn generic_profile_numbers_game_tags() {
     let tokens = vec![tag(7, 0, &[20, 0, 0, 0]), tag(0, 4, &[])];
     assert_eq!(print(&tokens, p), "{7.0:14000000}{page}");
 }
+
+#[test]
+fn control_characters_that_would_break_the_file_are_refused() {
+    let p = acnl();
+    for bad in ["a\u{0}b", "a\u{e}b", "a\u{f}b"] {
+        let err = parse(bad, p).unwrap_err();
+        assert!(err.what.contains("control character"), "{}", err.what);
+        assert_eq!((err.line, err.column), (1, 2));
+    }
+    assert!(parse("tab\tand\nline", p).is_ok());
+}

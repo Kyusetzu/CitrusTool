@@ -155,3 +155,37 @@ fn eight_bit_files_read_as_utf8_or_latin1() {
     msbt.messages[0].set_tokens(tokens);
     assert_eq!(msbt.to_bytes(), latin);
 }
+
+#[test]
+fn bytes_after_the_last_section_survive_an_edit() {
+    let mut bytes = sample();
+    bytes.extend_from_slice(&[9, 8, 7, 6, 5]);
+    assert_eq!(Msbt::parse(&bytes).unwrap().to_bytes(), bytes);
+    let mut msbt = Msbt::parse(&bytes).unwrap();
+    msbt.messages[0].set_tokens(vec![Token::Text("Hi".into())]);
+    assert!(msbt.to_bytes().ends_with(&[9, 8, 7, 6, 5]));
+    // a last section without padding stays without it
+    let mut bare = msbt_raw(None, &[text("x")], &[(*b"XYZ1", vec![1, 2, 3])]);
+    while bare.last() == Some(&0xAB) {
+        bare.pop();
+    }
+    let size = bare.len() as u32;
+    bare[0x12..0x16].copy_from_slice(&size.to_le_bytes());
+    assert_eq!(Msbt::parse(&bare).unwrap().to_bytes(), bare);
+}
+
+#[test]
+fn utf8_with_binary_tag_parameters_stays_utf8() {
+    let mut body = "Grüße".as_bytes().to_vec();
+    body.extend_from_slice(&[0x0E, 1, 0, 2, 0, 2, 0, 0xFF, 0xFE, 0]);
+    let mut bytes = msbt_raw(None, &[body], &[]);
+    bytes[0x0C] = 0;
+    let msbt = Msbt::parse(&bytes).unwrap();
+    assert_eq!(msbt.encoding, Encoding::Utf8);
+    assert_eq!(msbt.messages[0].plain_text(), "Grüße");
+}
+
+#[test]
+fn a_umsbt_without_parts_is_an_error() {
+    assert!(TextFile::parse(&[0u8; 16], true).is_err());
+}

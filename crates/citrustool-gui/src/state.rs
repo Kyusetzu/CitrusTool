@@ -878,6 +878,10 @@ impl GuiState {
     /// Reads the selected project's files again.
     pub fn refresh_files(&mut self) {
         self.files_failed = None;
+        // text files that could not be read are tried again too
+        for pane in &mut self.texts {
+            pane.load_error = None;
+        }
         if let Some(files) = &mut self.files {
             files.stamp = None;
         }

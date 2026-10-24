@@ -152,6 +152,20 @@ impl Message {
     }
 }
 
+/// Whether the text of a message body (tags skipped) is valid UTF-8.
+fn text_is_utf8(body: &[u8]) -> bool {
+    match Message::parse(body, Encoding::Latin1) {
+        Ok(message) => message.tokens.iter().all(|t| match t {
+            Token::Text(text) => {
+                let bytes: Vec<u8> = text.chars().map(|c| c as u32 as u8).collect();
+                std::str::from_utf8(&bytes).is_ok()
+            }
+            _ => true,
+        }),
+        Err(_) => std::str::from_utf8(body).is_ok(),
+    }
+}
+
 fn decode(units: &[u16], encoding: Encoding) -> String {
     match encoding {
         Encoding::Utf16 => String::from_utf16_lossy(units),
@@ -226,6 +240,8 @@ struct Section {
     data: Vec<u8>,
     /// The byte the padding to 16 consists of.
     pad: u8,
+    /// Whether the section was padded to 16 (a last section may not be).
+    padded: bool,
 }
 
 /// One MSBT.
@@ -239,6 +255,10 @@ pub struct Msbt {
     /// One per message; `None` for a file without LBL1 or a message without a label.
     pub labels: Vec<Option<String>>,
     pub messages: Vec<Message>,
+    /// Bytes after the last section, kept as they were.
+    tail: Vec<u8>,
+    /// The header's file size minus the end of the last section, as read.
+    size_beyond: i64,
 }
 
 impl Msbt {
@@ -271,6 +291,7 @@ impl Msbt {
             } else {
                 0xAB
             };
+            let was_padded = padded == end || bytes.len() >= padded;
             let mut magic = [0u8; 4];
             magic.copy_from_slice(&head[..4]);
             let mut reserved = [0u8; 8];
@@ -280,6 +301,7 @@ impl Msbt {
                 reserved,
                 data: data.to_vec(),
                 pad,
+                padded: was_padded,
             });
             at = padded.min(bytes.len());
         }
@@ -290,7 +312,7 @@ impl Msbt {
         let bodies = txt2_bodies(&sections[txt].data)?;
         let encoding = match bytes[0x0C] {
             1 => Encoding::Utf16,
-            0 if bodies.iter().all(|b| std::str::from_utf8(b).is_ok()) => Encoding::Utf8,
+            0 if bodies.iter().all(|b| text_is_utf8(b)) => Encoding::Utf8,
             0 => Encoding::Latin1,
             other => return Err(TextError::Unsupported(format!("MSBT encoding {other}"))),
         };
@@ -309,6 +331,8 @@ impl Msbt {
             encoding,
             labels,
             messages,
+            tail: bytes.get(at..).unwrap_or(&[]).to_vec(),
+            size_beyond: i64::from(read_u32(bytes, 0x12).unwrap_or(0)) - at as i64,
         })
     }
 
@@ -326,12 +350,14 @@ impl Msbt {
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
             out.extend_from_slice(&section.reserved);
             out.extend_from_slice(data);
-            while out.len() % 16 != 0 {
+            while section.padded && out.len() % 16 != 0 {
                 out.push(section.pad);
             }
         }
-        let size = out.len() as u32;
+        // the header's size counts what it counted before beyond the sections
+        let size = (out.len() as i64 + self.size_beyond).max(0) as u32;
         out[0x12..0x16].copy_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&self.tail);
         out
     }
 }
@@ -444,7 +470,7 @@ impl TextFile {
             parts.push(Msbt::parse(part)?);
         }
         if parts.is_empty() {
-            table = at.div_ceil(16) * 16;
+            return Err(TextError::format(what, "the file holds no parts"));
         }
         Ok(TextFile {
             parts,

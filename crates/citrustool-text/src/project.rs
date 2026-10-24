@@ -177,11 +177,25 @@ impl TextProject {
 
     fn read(&self, path: &str) -> Result<Vec<u8>, TextError> {
         self.romfs_of(path)?;
-        let full = self.root.join(path);
-        if std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(TextError::NotText(path.to_string()));
-        }
+        let full = self.inside(&self.root.join(path), path)?;
         read_bounded(&full, MAX_TEXT_FILE)
+    }
+
+    /// `full`, refused unless it stays inside the project: no link on the way out of it.
+    fn inside(&self, full: &Path, path: &str) -> Result<PathBuf, TextError> {
+        let refuse = || TextError::NotText(path.to_string());
+        if std::fs::symlink_metadata(full).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(refuse());
+        }
+        let root = std::fs::canonicalize(&self.root).map_err(|_| refuse())?;
+        // the nearest part of the path that exists decides where it leads
+        let existing = full.ancestors().find(|a| a.exists()).ok_or_else(refuse)?;
+        let real = std::fs::canonicalize(existing).map_err(|_| refuse())?;
+        if real.starts_with(&root) {
+            Ok(full.to_path_buf())
+        } else {
+            Err(refuse())
+        }
     }
 
     /// The messages of the text file at `path` (project-relative).
@@ -192,7 +206,7 @@ impl TextProject {
 
     fn original_bytes(&self, path: &str) -> Result<Option<Vec<u8>>, TextError> {
         self.romfs_of(path)?;
-        let backup = self.root.join(ORIGINALS).join(path);
+        let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         if !backup.is_file() {
             return Ok(None);
         }
@@ -265,11 +279,15 @@ impl TextProject {
             }
         }
         let current = self.read(path)?;
-        let backup = self.root.join(ORIGINALS).join(path);
+        let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         if !backup.is_file() {
             write(&backup, &current, false)?;
         }
-        write(&self.root.join(path), &file.to_bytes(), true)?;
+        write(
+            &self.inside(&self.root.join(path), path)?,
+            &file.to_bytes(),
+            true,
+        )?;
         self.report(path, file)
     }
 
@@ -278,7 +296,7 @@ impl TextProject {
         let Some(original) = self.original_bytes(path)? else {
             return Ok(false);
         };
-        write(&self.root.join(path), &original, true)?;
+        write(&self.inside(&self.root.join(path), path)?, &original, true)?;
         let backup = self.root.join(ORIGINALS).join(path);
         std::fs::remove_file(&backup).map_err(|source| TextError::Io {
             path: backup,

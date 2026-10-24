@@ -449,6 +449,10 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         return;
     };
     let (part, index) = (open.part, open.index);
+    if !open.has_message() {
+        ui.label(RichText::new("This part has no messages.").color(p.on_surface_variant));
+        return;
+    }
     let label = open.file.parts[part].labels[index]
         .clone()
         .unwrap_or_else(|| format!("#{index}"));
@@ -624,24 +628,24 @@ fn highlight(text: &str, normal: Color32, muted: Color32, chip: Color32) -> Layo
         background: chip,
         ..Default::default()
     };
-    let mut rest = text;
-    while !rest.is_empty() {
-        // "{{" is a literal brace, not a tag
-        let start = rest
-            .char_indices()
-            .find(|&(i, c)| c == '{' && !rest[i..].starts_with("{{"))
-            .map(|(i, _)| i);
-        let Some(start) = start else {
-            job.append(rest, 0.0, plain.clone());
-            break;
-        };
-        job.append(&rest[..start], 0.0, plain.clone());
-        let end = rest[start..]
-            .find('}')
-            .map_or(rest.len(), |e| start + e + 1);
-        job.append(&rest[start..end], 0.0, tag.clone());
-        rest = &rest[end..];
+    // left to right: "{{" and "}}" are literal braces, any other "{" opens a tag
+    let mut plain_from = 0;
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            i += 2;
+        } else if rest.starts_with('{') {
+            job.append(&text[plain_from..i], 0.0, plain.clone());
+            let end = rest.find('}').map_or(text.len(), |e| i + e + 1);
+            job.append(&text[i..end], 0.0, tag.clone());
+            i = end;
+            plain_from = end;
+        } else {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
     }
+    job.append(&text[plain_from..], 0.0, plain);
     job
 }
 
@@ -673,6 +677,7 @@ mod tests {
             umsbt_bytes(&[
                 msbt_bytes(&[("001", "Hello there"), ("002", "Bye")]),
                 msbt_bytes(&[("001", "Hola"), ("002", "Adios")]),
+                msbt_raw(Some(&[]), &[], &[]),
             ]),
         );
         write(
@@ -962,5 +967,124 @@ mod tests {
         harness.run();
         harness.get_by_label("1 file written");
         assert_eq!(saved_text(&f, TALK, 0, 1), "Goodbye");
+    }
+
+    #[test]
+    fn a_part_without_messages_shows_so() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        harness.get_by_label("French").click();
+        harness.run();
+        harness.get_by_label("This part has no messages.");
+    }
+
+    #[test]
+    fn cancel_after_opening_a_hit_stays_on_the_open_file() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        type_into(&mut harness, None, "!");
+        let hit = citrustool_text::search::Hit {
+            path: OTHER.into(),
+            class_label: "Dialogue".into(),
+            part: 0,
+            index: 1,
+            label: Some("002".into()),
+            line: String::new(),
+        };
+        harness.state_mut().open_hit(&hit);
+        harness.run();
+        harness.get_by_label("NPC_Test.umsbt has unsaved edits");
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        harness.run();
+        assert!(
+            harness
+                .query_by_label("NPC_Test.umsbt has unsaved edits")
+                .is_none()
+        );
+        assert_eq!(
+            harness.state().files.as_ref().unwrap().selected.as_deref(),
+            Some(TALK)
+        );
+        harness.state_mut().open_hit(&hit);
+        harness.run();
+        harness.get_by_label("Discard").click();
+        harness.run();
+        harness.run();
+        // the hit's message, not the first one
+        harness.get_by_label("English · 002");
+    }
+
+    #[test]
+    fn close_asks_again_after_a_save() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        type_into(&mut harness, None, "!");
+        assert_eq!(
+            crate::close_step(harness.state_mut(), true),
+            crate::CloseStep::Hold
+        );
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+        harness.run();
+        // a frame of the app without unsaved edits
+        assert_eq!(
+            crate::close_step(harness.state_mut(), false),
+            crate::CloseStep::Open
+        );
+        type_into(&mut harness, None, "?");
+        assert_eq!(
+            crate::close_step(harness.state_mut(), true),
+            crate::CloseStep::Hold
+        );
+    }
+
+    #[test]
+    fn an_unreadable_file_is_read_again_only_on_refresh() {
+        let f = fixture();
+        let broken = "0000/romfs/Script/Talk/Broken.umsbt";
+        std::fs::create_dir_all(f.dir.path().join("project/0000/romfs/Script/Talk")).unwrap();
+        std::fs::write(f.dir.path().join("project").join(broken), [1, 2, 3]).unwrap();
+        let mut harness = files_harness(&f);
+        harness.get_by_label("Broken.umsbt").click();
+        harness.run();
+        assert!(
+            harness
+                .query_all_by_label_contains("cannot be read")
+                .next()
+                .is_some()
+        );
+        let good = umsbt_bytes(&[msbt_bytes(&[("001", "Fixed")])]);
+        std::fs::write(f.dir.path().join("project").join(broken), &good).unwrap();
+        harness.run();
+        assert!(
+            harness
+                .query_all_by_label_contains("cannot be read")
+                .next()
+                .is_some()
+        );
+        harness.get_by_label("Refresh").click();
+        harness.run();
+        harness.run();
+        harness.get_by_label("001  Fixed");
+    }
+
+    #[test]
+    fn literal_braces_are_text_not_chips() {
+        let job = super::highlight(
+            "{{b}} {page}x",
+            egui::Color32::WHITE,
+            egui::Color32::GRAY,
+            egui::Color32::BLACK,
+        );
+        let chips: Vec<&str> = job
+            .sections
+            .iter()
+            .filter(|s| s.format.background == egui::Color32::BLACK)
+            .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
+            .collect();
+        assert_eq!(chips, vec!["{page}"]);
     }
 }

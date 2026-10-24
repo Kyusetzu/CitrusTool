@@ -48,14 +48,30 @@ impl OpenFile {
         if let Some(draft) = self.drafts.get(&(part, index)) {
             return draft.clone();
         }
-        markup::print(
-            self.file.parts[part].messages[index].tokens(),
-            project.profile,
-        )
+        let Some(message) = self
+            .file
+            .parts
+            .get(part)
+            .and_then(|p| p.messages.get(index))
+        else {
+            return String::new();
+        };
+        markup::print(message.tokens(), project.profile)
+    }
+
+    /// Whether the selected part has a message to show.
+    pub fn has_message(&self) -> bool {
+        self.file
+            .parts
+            .get(self.part)
+            .is_some_and(|p| self.index < p.messages.len())
     }
 
     /// Takes an edit of the selected message; the saved text again is no edit.
     pub fn edit(&mut self, project: &TextProject, text: String) {
+        if !self.has_message() {
+            return;
+        }
         let key = (self.part, self.index);
         let saved = markup::print(
             self.file.parts[self.part].messages[self.index].tokens(),
@@ -154,6 +170,10 @@ pub struct TextPane {
     pub load_error: Option<(String, String)>,
     /// The file the leave question moved to, for the Files tree to select.
     pub moved: Option<String>,
+    /// The message (file, part, index) to show once that file opens.
+    pub pending_message: Option<(String, usize, usize)>,
+    /// A file this pane just saved, for the Files tree to mark changed.
+    pub saved: Option<String>,
     fonts: BTreeMap<String, Option<FontWidths>>,
 }
 
@@ -170,6 +190,8 @@ impl TextPane {
             pending_select: None,
             load_error: None,
             moved: None,
+            pending_message: None,
+            saved: None,
             fonts: BTreeMap::new(),
         };
         pane.refresh_entries();
@@ -210,6 +232,10 @@ impl TextPane {
         if self.open.as_ref().is_some_and(|o| o.path == path) {
             return;
         }
+        // a file that could not be read is read again only on Refresh
+        if self.load_error.as_ref().is_some_and(|(p, _)| p == path) {
+            return;
+        }
         if self.unsaved() > 0 {
             self.leave = Some(path.to_string());
             return;
@@ -246,6 +272,12 @@ impl TextPane {
             result: None,
             filtered: None,
         });
+        if let Some((_, part, index)) = self.pending_message.take_if(|(p, _, _)| p == path)
+            && let Some(open) = self.open.as_mut()
+        {
+            open.part = part.min(open.file.parts.len().saturating_sub(1));
+            open.index = index;
+        }
     }
 
     /// The font the open file's text box is measured with.
@@ -260,7 +292,7 @@ impl TextPane {
 
     /// The fit check of the selected message, when its class has a text box.
     pub fn fit(&mut self) -> Option<Result<Fit, MarkupError>> {
-        let open = self.open.as_ref()?;
+        let open = self.open.as_ref().filter(|o| o.has_message())?;
         let text_box = open.class?.text_box.clone()?;
         let tokens = open.parsed(&self.text);
         let profile = self.text.profile;
@@ -304,6 +336,7 @@ impl TextPane {
                     });
                 }
                 self.refresh_entries();
+                self.saved = Some(path);
                 true
             }
             Err(err) => {
@@ -334,6 +367,10 @@ impl TextPane {
         if go {
             self.load(&target);
             self.moved = Some(target);
+        } else {
+            // the tree goes back to the open file, so the question does not come again
+            self.moved = self.open.as_ref().map(|o| o.path.clone());
+            self.pending_message = None;
         }
     }
 
@@ -449,14 +486,17 @@ impl GuiState {
             view.selected = Some(hit.path.clone());
         }
         if let Some(pane) = self.text_pane() {
-            pane.choose(&hit.path);
-            if !in_view {
-                pane.pending_select = Some(hit.path.clone());
-            }
             if let Some(open) = pane.open.as_mut().filter(|o| o.path == hit.path) {
                 open.part = hit.part;
                 open.index = hit.index;
                 open.filter.clear();
+            } else {
+                // shown once the file opens, now or after the leave question
+                pane.pending_message = Some((hit.path.clone(), hit.part, hit.index));
+                pane.choose(&hit.path);
+            }
+            if !in_view {
+                pane.pending_select = Some(hit.path.clone());
             }
         }
     }
@@ -581,7 +621,12 @@ impl GuiState {
         if csv.is_empty() {
             return;
         }
-        if apply && self.unsaved_text().is_some_and(|(p, _)| p == project) {
+        if apply
+            && self
+                .texts
+                .iter()
+                .any(|t| t.project == project && t.unsaved() > 0)
+        {
             self.status = Some(Status::Error(
                 "Save or discard the unsaved text edits before importing".into(),
             ));
@@ -614,8 +659,20 @@ impl GuiState {
                     // the files changed on disk: read them again
                     for pane in self.texts.iter_mut().filter(|t| t.project == project) {
                         pane.refresh_entries();
-                        if let Some(path) = pane.open.as_ref().map(|o| o.path.clone()) {
-                            pane.load(&path);
+                        match pane.open.as_mut() {
+                            // unsaved edits are never dropped; they are now on the old text
+                            Some(open) if open.unsaved() > 0 => {
+                                open.result = Some(Status::Error(
+                                    "The import changed files on disk. Your unsaved edits are \
+                                     on the text from before it."
+                                        .into(),
+                                ));
+                            }
+                            Some(open) => {
+                                let path = open.path.clone();
+                                pane.load(&path);
+                            }
+                            None => {}
                         }
                     }
                     if let Some(files) = self.files.as_mut().filter(|f| f.project == project) {
@@ -637,7 +694,128 @@ impl GuiState {
     }
 }
 
+/// Marks the file at `path` changed in a Files tree (and the folders above it), after a save;
+/// a new file stays new.
+pub fn mark_saved(tree: &mut [citrustool::front::files::FileNode], path: &str) -> bool {
+    use citrustool::front::files::FileState;
+    for node in tree {
+        let found = if node.path == path {
+            true
+        } else if node.dir && path.starts_with(&format!("{}/", node.path)) {
+            mark_saved(&mut node.children, path)
+        } else {
+            false
+        };
+        if found {
+            if node.state == FileState::Unchanged {
+                node.state = FileState::Changed;
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// The problems of a fit, for the preview's footer.
 pub fn problems(fit: &Fit) -> Vec<String> {
     fit_problems(fit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use citrustool::front::files::{FileNode, FileState};
+
+    fn node(path: &str, dir: bool, state: FileState, children: Vec<FileNode>) -> FileNode {
+        FileNode {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            dir,
+            state,
+            size: None,
+            children,
+        }
+    }
+
+    #[test]
+    fn a_saved_file_is_marked_changed_in_the_tree() {
+        let mut tree = vec![node(
+            "0000",
+            true,
+            FileState::Unchanged,
+            vec![
+                node("0000/a.umsbt", false, FileState::Unchanged, vec![]),
+                node("0000/b.umsbt", false, FileState::New, vec![]),
+            ],
+        )];
+        mark_saved(&mut tree, "0000/a.umsbt");
+        mark_saved(&mut tree, "0000/b.umsbt");
+        assert_eq!(tree[0].state, FileState::Changed);
+        assert_eq!(tree[0].children[0].state, FileState::Changed);
+        assert_eq!(
+            tree[0].children[1].state,
+            FileState::New,
+            "a new file stays new"
+        );
+    }
+
+    #[test]
+    fn import_waits_for_unsaved_edits_of_the_project_in_any_pane() {
+        let f = citrustool::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let second = f.dir.path().join("second");
+        citrustool::ops::extract(
+            &f.dir.path().join("game.cia"),
+            &second,
+            Some(&f.keys),
+            false,
+            &citrus_core::output::Cancel::default(),
+        )
+        .unwrap();
+        let talk = "0000/romfs/Script/Talk/T.umsbt";
+        for dir in [&project, &second] {
+            let path = dir.join(talk);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                path,
+                citrustool_text::testing::umsbt_bytes(&[citrustool_text::testing::msbt_bytes(&[
+                    ("001", "Hi"),
+                ])]),
+            )
+            .unwrap();
+        }
+        let mut state = GuiState::new(f.dir.path().into(), Some(f.keys.clone()));
+        state.run_now = true;
+        for dir in [&second, &project] {
+            let mut pane = TextPane::open(dir).unwrap();
+            pane.load(talk);
+            let text = pane.text.clone();
+            pane.open.as_mut().unwrap().edit(&text, "Hey".into());
+            state.texts.push(pane);
+        }
+        state.listing.selected = state
+            .listing
+            .entries
+            .iter()
+            .position(|e| e.name == "project/")
+            .unwrap();
+        state.sync_form();
+        state.text_card.csv = f.dir.path().join("x.csv").display().to_string();
+        state.text_import(true);
+        assert!(
+            matches!(&state.status, Some(Status::Error(s)) if s.contains("unsaved")),
+            "{:?}",
+            state.status
+        );
+        // a finished import never drops a pane's unsaved edits
+        *state.text_slot.lock().unwrap() = Some(TextDone::Imported(
+            project.clone(),
+            String::new(),
+            ImportReport::default(),
+            true,
+        ));
+        state.text_done();
+        let pane = state.texts.iter().find(|t| t.project == project).unwrap();
+        assert_eq!(pane.unsaved(), 1);
+    }
 }

@@ -121,4 +121,43 @@ mod tests {
             "1 message changed · 2.0 KB (original 1.0 KB)"
         );
     }
+
+    #[test]
+    fn a_project_with_saved_text_still_builds() {
+        use citrustool_text::lms::Token;
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let talk = "0000/romfs/Script/Talk/T.umsbt";
+        std::fs::create_dir_all(project.join("0000/romfs/Script/Talk")).unwrap();
+        std::fs::write(
+            project.join(talk),
+            citrustool_text::testing::umsbt_bytes(&[citrustool_text::testing::msbt_bytes(&[(
+                "001", "Hi",
+            )])]),
+        )
+        .unwrap();
+        let text = open(&project).unwrap();
+        let mut file = text.load(talk).unwrap();
+        file.parts[0].messages[0].set_tokens(vec![Token::Text("Hello".into())]);
+        text.save(talk, &file).unwrap();
+        assert!(project.join(".citrus/text/original").join(talk).is_file());
+        let out = f.dir.path().join("built.cia");
+        let outcome = crate::ops::build(
+            &project,
+            &out,
+            Some(&f.keys),
+            crate::build_cmd::BuildOptions {
+                force: false,
+                no_verify: false,
+                no_crypto: false,
+                keep_crypto: false,
+                as_cia: false,
+                as_cci: false,
+            },
+            &citrus_core::output::Cancel::default(),
+        )
+        .unwrap();
+        assert!(outcome.failure.is_none(), "{}", outcome.text);
+        assert!(out.is_file());
+    }
 }

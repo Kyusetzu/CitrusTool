@@ -286,9 +286,8 @@ impl TextScreen {
             unsaved: false,
             font,
         });
-        self.part = self
-            .part
-            .min(self.open.as_ref().map_or(1, |o| o.file.parts.len()) - 1);
+        let parts = self.open.as_ref().map_or(1, |o| o.file.parts.len());
+        self.part = self.part.min(parts.saturating_sub(1));
         self.cursor = 0;
         self.filter.clear();
         Ok(())
@@ -321,7 +320,7 @@ impl TextScreen {
 
     /// Whether the open file has unsaved edits.
     pub fn has_unsaved(&self) -> bool {
-        self.unsaved()
+        self.unsaved() || self.editor.is_some()
     }
 
     fn unsaved(&self) -> bool {
@@ -345,6 +344,8 @@ impl TextScreen {
             match key.code {
                 KeyCode::Esc => self.editor = None,
                 KeyCode::Char('s') if ctrl => return self.keep_edit(),
+                // other Ctrl or Alt keys are shortcuts, not text
+                KeyCode::Char(_) if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {}
                 _ => editor.handle(key),
             }
             return Reply::Stay;
@@ -364,6 +365,7 @@ impl TextScreen {
                     self.input = None;
                     return self.run_input(input, value.trim());
                 }
+                KeyCode::Char(_) if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {}
                 KeyCode::Char(c) => {
                     field.insert(c);
                     if input == Input::Filter {
@@ -716,9 +718,10 @@ impl TextScreen {
     pub fn draw(&self, frame: &mut Frame, area: Rect) {
         let mut crumbs = vec!["text".to_string()];
         if matches!(self.level, Level::Files | Level::Messages | Level::Message)
-            && let Some(group) = self.groups.get(self.group) {
-                crumbs.push(group.label.clone());
-            }
+            && let Some(group) = self.groups.get(self.group)
+        {
+            crumbs.push(group.label.clone());
+        }
         if let Some(open) = self
             .open
             .as_ref()
@@ -1227,5 +1230,45 @@ mod tests {
         assert!(matches!(s.app.screen, Screen::Browser));
         let project = s.app.footer_text();
         assert!(project.contains("w text"), "{project}");
+    }
+
+    #[test]
+    fn an_open_editor_counts_as_unsaved() {
+        let mut s = setup();
+        to_first_message(&mut s.app);
+        s.app.handle(key(KeyCode::Char('e')));
+        typed(&mut s.app, "!");
+        s.app.handle(ctrl('c'));
+        assert!(!s.app.should_quit(), "the first Ctrl-C only warns");
+    }
+
+    #[test]
+    fn ctrl_letters_do_not_type() {
+        let mut s = setup();
+        to_first_message(&mut s.app);
+        s.app.handle(key(KeyCode::Char('e')));
+        s.app.handle(ctrl('a'));
+        assert!(screen(&s.app, 80, 24).contains("Hello there▏"));
+        s.app.handle(key(KeyCode::Esc));
+        s.app.handle(key(KeyCode::Char('/')));
+        s.app.handle(ctrl('x'));
+        assert!(!screen(&s.app, 80, 24).contains("filter: x"));
+    }
+
+    #[test]
+    fn quit_asks_again_after_a_write() {
+        let mut s = setup();
+        to_first_message(&mut s.app);
+        let edit = |app: &mut App, text: &str| {
+            app.handle(key(KeyCode::Char('e')));
+            typed(app, text);
+            app.handle(ctrl('s'));
+        };
+        edit(&mut s.app, "!");
+        s.app.handle(ctrl('c'));
+        s.app.handle(key(KeyCode::Char('w')));
+        edit(&mut s.app, "?");
+        s.app.handle(ctrl('c'));
+        assert!(!s.app.should_quit(), "new edits warn again");
     }
 }
