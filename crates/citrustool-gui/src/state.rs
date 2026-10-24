@@ -344,6 +344,9 @@ pub struct GuiState {
     pub send_choice: SendChoice,
     /// The Files sub-module's data, for the project it was read for.
     pub files: Option<FilesView>,
+    /// The Files views of other projects read before, newest last (a few, so switching back
+    /// does not read a large project again).
+    files_cache: Vec<FilesView>,
     /// Where a running Files job puts its result.
     files_slot: std::sync::Arc<std::sync::Mutex<Option<FilesView>>>,
     /// The project whose files could not be read (cancelled or failed), and why; the view waits
@@ -380,6 +383,9 @@ pub enum ScrollTo {
     /// Line `n` as the top visible row.
     Line(usize),
 }
+
+/// How many other projects' Files views are kept.
+const FILES_CACHE: usize = 4;
 
 /// How long closing waits for a cancelled action to end.
 pub const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -422,6 +428,7 @@ impl GuiState {
             send_choice: SendChoice::FtpToSd,
             files: None,
             files_slot: Default::default(),
+            files_cache: Vec::new(),
             files_failed: None,
             files_job: false,
             card_subject: None,
@@ -774,6 +781,19 @@ impl GuiState {
         }
     }
 
+    /// The quick actions of the selection; a project also offers Send to 3DS for the CIA it was
+    /// just built into.
+    pub fn quick_actions(&self) -> Vec<QuickAction> {
+        let Some(entry) = self.listing.selected() else {
+            return Vec::new();
+        };
+        let mut actions = quick_actions(&entry.kind, self.elf_allowed);
+        if entry.kind == EntryKind::Project && self.sendable().is_some() {
+            actions.insert(1, QuickAction::Send);
+        }
+        actions
+    }
+
     /// No key file yet: the editor shows the key setup first.
     pub fn first_start(&self) -> bool {
         self.key_status() == KeyStatus::Missing
@@ -790,7 +810,16 @@ impl GuiState {
             return;
         }
         let project = request.project.clone();
-        let cached = self.files.clone().filter(|f| f.project == project);
+        let cached = self
+            .files
+            .clone()
+            .filter(|f| f.project == project)
+            .or_else(|| {
+                self.files_cache
+                    .iter()
+                    .find(|f| f.project == project)
+                    .cloned()
+            });
         let slot = self.files_slot.clone();
         let name = file_name_of(&project);
         self.files_failed = None;
@@ -800,7 +829,11 @@ impl GuiState {
             let stamp = newest_mtime(&project);
             let view = match cached {
                 Some(view) if view.stamp.is_some() && view.stamp == stamp => view,
-                _ => {
+                cached => {
+                    // a re-read keeps the filter and the selection the user had
+                    let (only_changes, selected) = cached
+                        .map(|view| (view.only_changes, view.selected))
+                        .unwrap_or_default();
                     let loaded = citrus_core::project::LoadedProject::load(&project, cancel)?;
                     let tree = citrustool::front::files::file_tree(&loaded);
                     FilesView {
@@ -809,8 +842,8 @@ impl GuiState {
                         project,
                         stamp,
                         tree,
-                        only_changes: false,
-                        selected: None,
+                        only_changes,
+                        selected,
                     }
                 }
             };
@@ -894,6 +927,14 @@ impl GuiState {
         let mut building = self.building.take();
         let building_project = building.as_ref().map(|b| b.project.clone());
         if let Some(view) = self.files_slot.lock().ok().and_then(|mut slot| slot.take()) {
+            self.files_cache
+                .retain(|cached| cached.project != view.project);
+            if let Some(old) = self.files.take().filter(|old| old.project != view.project) {
+                self.files_cache.push(old);
+                if self.files_cache.len() > FILES_CACHE {
+                    self.files_cache.remove(0);
+                }
+            }
             self.files = Some(view);
         }
         if let (Some(built), Ok(outcome)) = (&mut building, &result) {

@@ -26,6 +26,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Enter", "Open the selected folder"),
     ("Backspace, Alt+Up", "The parent folder"),
     ("S", "The CitrusTool menu"),
+    ("K", "Key details"),
     ("?", "These shortcuts"),
     ("Esc", "Back, or close a sheet"),
 ];
@@ -161,6 +162,7 @@ fn shortcuts(ui: &mut Ui, p: &Palette) {
 fn about(ui: &mut Ui, p: &Palette) {
     ui.label(RichText::new("CitrusTool").family(FontFamily::Name(MEDIUM.into())));
     ui.label(concat!("Version ", env!("CARGO_PKG_VERSION")));
+    ui.label("Licence: none yet; CitrusTool is a private project.");
     ui.add_space(6.0);
     ui.add(
         egui::Label::new(

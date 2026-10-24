@@ -93,52 +93,73 @@ pub fn file_tree(project: &LoadedProject) -> Vec<FileNode> {
         let size = size_on_disk(&path);
         flat.push((path, FileState::Patch, size));
     }
-    let mut tree = Vec::new();
-    for (path, state, size) in flat {
-        insert(&mut tree, &path, "", state, size);
-    }
-    finish(&mut tree);
-    tree
+    tree_from(flat)
 }
 
-/// Puts the file at `path` (relative to `prefix`) into `nodes`, making its folders.
-fn insert(
-    nodes: &mut Vec<FileNode>,
-    path: &str,
-    prefix: &str,
-    state: FileState,
-    size: Option<u64>,
-) {
-    let (head, rest) = match path.split_once('/') {
-        Some((head, rest)) => (head, Some(rest)),
-        None => (path, None),
-    };
-    let full = if prefix.is_empty() {
-        head.to_string()
-    } else {
-        format!("{prefix}/{head}")
-    };
-    let at = match nodes.iter().position(|node| node.name == head) {
-        Some(at) => at,
-        None => {
-            nodes.push(FileNode {
-                path: full.clone(),
-                name: head.to_string(),
-                dir: rest.is_some(),
-                state: FileState::Unchanged,
-                size: None,
-                children: Vec::new(),
-            });
-            nodes.len() - 1
-        }
-    };
-    match rest {
-        Some(rest) => insert(&mut nodes[at].children, rest, &full, state, size),
-        None => {
-            nodes[at].state = state;
-            nodes[at].size = size;
+/// The tree of the flat (path, state, size) list; each level is looked up by name, so a
+/// folder of thousands of files builds in linear time.
+fn tree_from(flat: Vec<(String, FileState, Option<u64>)>) -> Vec<FileNode> {
+    #[derive(Default)]
+    struct Level {
+        nodes: Vec<FileNode>,
+        index: std::collections::HashMap<String, usize>,
+        below: Vec<Level>,
+    }
+    fn insert(level: &mut Level, rest: &str, prefix: &str, state: FileState, size: Option<u64>) {
+        let (head, tail) = match rest.split_once('/') {
+            Some((head, tail)) => (head, Some(tail)),
+            None => (rest, None),
+        };
+        let at = match level.index.get(head) {
+            Some(&at) => at,
+            None => {
+                let path = if prefix.is_empty() {
+                    head.to_string()
+                } else {
+                    format!("{prefix}/{head}")
+                };
+                level.nodes.push(FileNode {
+                    path,
+                    name: head.to_string(),
+                    dir: tail.is_some(),
+                    state: FileState::Unchanged,
+                    size: None,
+                    children: Vec::new(),
+                });
+                level.below.push(Level::default());
+                level.index.insert(head.to_string(), level.nodes.len() - 1);
+                level.nodes.len() - 1
+            }
+        };
+        match tail {
+            Some(tail) => {
+                let path = level.nodes[at].path.clone();
+                insert(&mut level.below[at], tail, &path, state, size);
+            }
+            None => {
+                level.nodes[at].state = state;
+                level.nodes[at].size = size;
+            }
         }
     }
+    fn into_nodes(level: Level) -> Vec<FileNode> {
+        level
+            .nodes
+            .into_iter()
+            .zip(level.below)
+            .map(|(mut node, below)| {
+                node.children = into_nodes(below);
+                node
+            })
+            .collect()
+    }
+    let mut root = Level::default();
+    for (path, state, size) in flat {
+        insert(&mut root, &path, "", state, size);
+    }
+    let mut tree = into_nodes(root);
+    finish(&mut tree);
+    tree
 }
 
 /// Sorts every level (folders first, then by name) and marks the folders holding changes.
@@ -253,5 +274,26 @@ mod tests {
         assert_eq!(changed_count(&tree), 0);
         assert!(changes_only(&tree).is_empty());
         assert!(find(&tree, "0000/romfs/a.txt").is_some());
+    }
+
+    #[test]
+    fn a_flat_folder_of_many_files_builds_fast() {
+        let flat: Vec<(String, FileState, Option<u64>)> = (0..40_000)
+            .map(|i| {
+                (
+                    format!("0000/romfs/f{i:05}.bin"),
+                    FileState::Unchanged,
+                    Some(1),
+                )
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let tree = tree_from(flat);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(tree[0].children[0].children.len(), 40_000);
     }
 }

@@ -1,11 +1,16 @@
 //! The top bar: the CitrusTool menu behind the logo, the folder path with "…" to pick another,
 //! and the state of the keys.
 
-use eframe::egui::{self, Align, Layout, RichText, Ui};
+use eframe::egui::{self, RichText, Ui};
 
 use super::{LOGO_SIZE, palette};
 use crate::state::{GuiState, KeyStatus, SHEETS, Sheet};
 use crate::theme::Palette;
+
+/// The width of the "…" button.
+const OPEN_WIDTH: f32 = 28.0;
+/// The width of the key status.
+const KEY_WIDTH: f32 = 28.0;
 
 /// The CitrusTool menu's accessible name.
 pub const MENU_NAME: &str = "CitrusTool menu";
@@ -34,35 +39,36 @@ pub(super) fn top_bar(ui: &mut Ui, state: &mut GuiState) {
             state.menu_open = !state.menu_open;
         }
         menu(&button, &p, state);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            key_status(ui, &p, state);
-            let open = ui
-                .add(egui::Button::new("…").min_size(egui::vec2(28.0, 0.0)))
-                .on_hover_text("Open folder");
-            open.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, "Open folder")
-            });
-            if open.clicked()
-                && let Some(dir) = rfd::FileDialog::new()
-                    .set_directory(&state.listing.dir)
-                    .pick_folder()
-            {
-                state.open(dir);
-            }
-            // a typed path also works where no native folder dialog is available
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut state.path_input)
-                    .desired_width(ui.available_width()),
-            );
-            field.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Folder path")
-            });
-            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                state.open_typed();
-            } else if !field.has_focus() {
-                state.path_input = state.listing.dir.display().to_string();
-            }
+        // left to right, so Tab goes path, "…", key status; the path takes what is left
+        let key_shown = state.key_status() != KeyStatus::Missing;
+        let spacing = ui.spacing().item_spacing.x;
+        let reserve = OPEN_WIDTH + spacing + if key_shown { KEY_WIDTH + spacing } else { 0.0 };
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut state.path_input)
+                .desired_width((ui.available_width() - reserve).max(80.0)),
+        );
+        field.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Folder path")
         });
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            state.open_typed();
+        } else if !field.has_focus() {
+            state.path_input = state.listing.dir.display().to_string();
+        }
+        let open = ui
+            .add(egui::Button::new("…").min_size(egui::vec2(OPEN_WIDTH, 0.0)))
+            .on_hover_text("Open folder");
+        open.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, "Open folder")
+        });
+        if open.clicked()
+            && let Some(dir) = rfd::FileDialog::new()
+                .set_directory(&state.listing.dir)
+                .pick_folder()
+        {
+            state.open(dir);
+        }
+        key_status(ui, &p, state);
     });
 }
 
@@ -125,7 +131,7 @@ fn key_status(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         KeyStatus::Broken => (true, p.warn, "Keys need attention".to_string()),
         KeyStatus::Missing => return,
     };
-    let size = egui::vec2(28.0, 28.0);
+    let size = egui::vec2(KEY_WIDTH, 28.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let response = response.on_hover_text(&name);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, &name));

@@ -239,28 +239,25 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
         let at = state.listing.selected;
         state.activate(at);
     }
-    // the letters choose a quick action of the selection (Info and Verify run at once)
-    if let Some(entry) = state.listing.selected() {
-        let actions = citrustool::front::actions::quick_actions(&entry.kind, state.elf_allowed);
-        let typed: Vec<egui::Key> = actions
-            .iter()
-            .filter_map(|a| egui::Key::from_name(&a.key().to_string()))
+    // the letters choose a quick action of the selection (Info and Verify run at once); with
+    // Ctrl or Alt they are someone else's shortcut
+    let plain = ui
+        .ctx()
+        .input(|i| !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt);
+    if plain {
+        let keyed: Vec<(citrustool::front::actions::QuickAction, egui::Key)> = state
+            .quick_actions()
+            .into_iter()
+            .filter_map(|a| egui::Key::from_name(&a.key().to_string()).map(|key| (a, key)))
             .collect();
-        for (action, key) in actions.into_iter().zip(typed) {
-            if pressed(key) {
-                state.choose_action(action);
-                break;
-            }
-        }
-        // T also sends the CIA a project was just built into
-        if pressed(egui::Key::T) && state.sendable().is_some() {
-            state.choose_action(citrustool::front::actions::QuickAction::Send);
+        if let Some((action, _)) = keyed.into_iter().find(|(_, key)| pressed(*key)) {
+            state.choose_action(action);
         }
     }
     if command && pressed(egui::Key::Enter) {
         state.run_primary();
     }
-    if pressed(egui::Key::S) {
+    if plain && pressed(egui::Key::S) {
         state.menu_open = true;
     }
     if ui.ctx().input(|i| {
@@ -279,7 +276,7 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
     if pressed(egui::Key::Escape) {
         state.pane = crate::state::Pane::Job;
     }
-    if state.running().is_none() && pressed(egui::Key::K) {
+    if plain && state.running().is_none() && pressed(egui::Key::K) {
         state.keys_status();
     }
 }
@@ -316,16 +313,11 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
         } else {
             // the same letters the sidebar shows beside its quick actions
             let mut keys: Vec<String> = state
-                .listing
-                .selected()
-                .map(|entry| {
-                    citrustool::front::actions::quick_actions(&entry.kind, state.elf_allowed)
-                })
-                .unwrap_or_default()
+                .quick_actions()
                 .into_iter()
                 .map(|action| format!("{} {}", action.key(), action.label()))
                 .collect();
-            keys.extend(["S menu".to_string(), "? shortcuts".to_string()]);
+            keys.extend(["S menu", "K key details", "? shortcuts"].map(String::from));
             ui.label(RichText::new(keys.join(" · ")).color(p.on_surface_variant));
         }
     });
@@ -1751,6 +1743,111 @@ pub(crate) mod tests {
         assert_eq!(
             state.report.as_ref().and_then(|r| r.subject.clone()),
             Some(f.dir.path().join("project"))
+        );
+    }
+
+    #[test]
+    fn refresh_keeps_the_view_and_projects_keep_their_own() {
+        let f = fixture();
+        edited(&f);
+        citrustool::ops::extract(
+            &f.dir.path().join("game.cia"),
+            &f.dir.path().join("second"),
+            Some(&f.keys),
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.choose_action(citrustool::front::actions::QuickAction::Files);
+        state.tick();
+        state.files.as_mut().unwrap().only_changes = true;
+        state.refresh_files();
+        state.tick();
+        assert!(
+            state.files.as_ref().unwrap().only_changes,
+            "Refresh keeps the filter"
+        );
+        select(&mut state, "second/");
+        state.choose_action(citrustool::front::actions::QuickAction::Files);
+        state.tick();
+        select(&mut state, "project/");
+        state.choose_action(citrustool::front::actions::QuickAction::Files);
+        state.tick();
+        let view = state.files.as_ref().unwrap();
+        assert_eq!(view.project, f.dir.path().join("project"));
+        assert!(view.only_changes, "the project's own view came back");
+    }
+
+    #[test]
+    fn tab_goes_from_the_path_to_open_folder() {
+        use egui_kittest::kittest::NodeT;
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Folder path").focus();
+        harness.run();
+        harness.key_press(egui::Key::Tab);
+        harness.run();
+        let focused = harness
+            .query_all_by_role(egui::accesskit::Role::Button)
+            .find(|node| node.is_focused())
+            .and_then(|node| node.accesskit_node().label());
+        assert_eq!(focused.as_deref(), Some("Open folder"));
+    }
+
+    #[test]
+    fn every_quick_action_has_an_icon() {
+        use citrustool::front::actions::QuickAction::*;
+        for action in [
+            Unpack, Info, Verify, Send, Elf, Build, Mod, Files, New, Decompress,
+        ] {
+            let shapes = sidebar::icon(
+                action,
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(16.0, 16.0)),
+                egui::Color32::GRAY,
+            );
+            assert!(!shapes.is_empty(), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn shortcuts_and_about_are_complete() {
+        assert!(menu::SHORTCUTS.iter().any(|(keys, _)| *keys == "K"));
+        let f = fixture();
+        let mut state = state_at(&f, "game.cia");
+        state.sheet = Some(Sheet::About);
+        let harness = harness(state);
+        harness.get_by_label_contains("Licence");
+        let harness = super::tests::harness(state_at(&f, "game.cia"));
+        harness.get_by_label_contains("K key details");
+    }
+
+    #[test]
+    fn letters_with_ctrl_do_nothing() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::V);
+        harness.run();
+        assert!(harness.state().report.is_none());
+        assert_eq!(
+            harness.state().action,
+            Some(citrustool::front::actions::QuickAction::Unpack)
+        );
+    }
+
+    #[test]
+    fn a_built_cia_offers_send_in_the_sidebar() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "project/"));
+        assert!(harness.query_by_label("Send to 3DS (T)").is_none());
+        button(&harness, "Build").click();
+        harness.run();
+        harness.get_by_label("Send to 3DS (T)").click();
+        harness.run();
+        assert_eq!(
+            harness.state().action,
+            Some(citrustool::front::actions::QuickAction::Send)
         );
     }
 
