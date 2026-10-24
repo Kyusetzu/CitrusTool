@@ -3,11 +3,13 @@
 //! for the selection in the middle ([`workbench`]), Setup for keys in a sheet ([`setup`]), and the
 //! running action at the bottom.
 
+mod editor;
+mod files;
 mod list;
 mod menu;
 mod report;
+mod sidebar;
 mod topbar;
-mod workbench;
 
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 
@@ -68,13 +70,6 @@ fn paint_state_layer(
     if let Some(layer) = state_layer(content, response.hovered(), pressed) {
         ui.painter().rect_filled(response.rect, corner, layer);
     }
-}
-
-/// An ordinary action: a tonal pill.
-fn tonal(text: &str) -> egui::Button<'static> {
-    egui::Button::new(text.to_string())
-        .stroke(Stroke::NONE)
-        .corner_radius(PILL)
 }
 
 /// A secondary action next to content: an outlined pill.
@@ -164,17 +159,15 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
                 .fill(p.container_low)
                 .inner_margin(Margin::same(8)),
         )
-        .show(ui, |ui| list::folder_list(ui, state));
+        .show(ui, |ui| sidebar::sidebar(ui, state));
     egui::CentralPanel::default()
         .frame(
             Frame::new()
                 .fill(p.surface)
                 .inner_margin(Margin::symmetric(24, 16)),
         )
-        .show(ui, |ui| workbench::workbench(ui, state));
+        .show(ui, |ui| editor::editor(ui, state));
     menu::sheet(ui, state);
-    send_choice(ui, state);
-    confirm(ui, state);
 }
 
 /// The frame of a modal sheet: container-high with the window's corner, shadow and margin.
@@ -184,96 +177,6 @@ pub(super) fn sheet_frame(ui: &Ui, p: &Palette) -> Frame {
         .corner_radius(ui.visuals().window_corner_radius)
         .shadow(ui.visuals().window_shadow)
         .inner_margin(ui.spacing().window_margin)
-}
-
-/// The choice behind "Send to 3DS": copy the CIA to the SD card over FTP or install it with FBI.
-fn send_choice(ui: &mut Ui, state: &mut GuiState) {
-    if !state.send_open {
-        return;
-    }
-    let p = palette(ui);
-    let name = state
-        .sendable()
-        .and_then(|cia| cia.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_default();
-    let mut chosen = None;
-    let mut close = false;
-    let modal = egui::Modal::new(egui::Id::unique("citrustool-send"))
-        .frame(sheet_frame(ui, &p))
-        .show(ui.ctx(), |ui| {
-            ui.set_width(420.0);
-            ui.heading(format!("Send {name} to the 3DS"));
-            ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                for choice in citrustool::front::guide::SEND_CHOICES {
-                    if ui.add(outlined(&p, choice.label())).clicked() {
-                        chosen = Some(*choice);
-                    }
-                }
-            });
-            ui.add_space(16.0);
-            if ui
-                .add(outlined(&p, "Cancel"))
-                .on_hover_text("Esc")
-                .clicked()
-            {
-                close = true;
-            }
-        });
-    if modal.should_close() {
-        close = true;
-    }
-    if let Some(choice) = chosen {
-        state.send_open = false;
-        state.send(choice);
-    } else if close {
-        state.send_open = false;
-    }
-}
-
-/// Asks before a mod replaces files CitrusTool did not write.
-fn confirm(ui: &mut Ui, state: &mut GuiState) {
-    let Some(text) = state.confirm.as_ref().map(|c| c.text.clone()) else {
-        return;
-    };
-    let p = palette(ui);
-    let mut answer = None;
-    let modal = egui::Modal::new(egui::Id::unique("citrustool-confirm"))
-        .frame(sheet_frame(ui, &p))
-        .show(ui.ctx(), |ui| {
-            ui.set_width(480.0);
-            ui.heading("Replace the mod?");
-            ui.add_space(8.0);
-            ui.add(egui::Label::new(text).wrap());
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add(filled(&p, "Replace"))
-                    .on_hover_text("Enter")
-                    .clicked()
-                {
-                    answer = Some(true);
-                }
-                if ui
-                    .add(outlined(&p, "Cancel"))
-                    .on_hover_text("Esc")
-                    .clicked()
-                {
-                    answer = Some(false);
-                }
-            });
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                answer = Some(true);
-            }
-        });
-    if modal.should_close() {
-        answer.get_or_insert(false);
-    }
-    match answer {
-        Some(true) => state.confirm_replace(),
-        Some(false) => state.cancel_confirm(),
-        None => {}
-    }
 }
 
 /// Dropped files, the folder list's keys and the action letters (as in the TUI: X unpack,
@@ -293,7 +196,6 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
     }
     if state.sheet.is_some()
         || state.menu_open
-        || state.send_open
         || state.confirm.is_some()
         || ui.ctx().text_edit_focused()
     {
@@ -330,22 +232,31 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
     if pressed(egui::Key::End) {
         state.listing.end();
     }
-    if pressed(egui::Key::Enter) {
+    let command = ui.ctx().input(|i| i.modifiers.command);
+    if pressed(egui::Key::Enter) && !command {
         let at = state.listing.selected;
         state.activate(at);
     }
-    let (info, verify, extract, build) = state.enabled();
-    if extract && pressed(egui::Key::X) {
-        state.unpack();
+    // the letters choose a quick action of the selection (Info and Verify run at once)
+    if let Some(entry) = state.listing.selected() {
+        let actions = citrustool::front::actions::quick_actions(&entry.kind, state.elf_allowed);
+        let typed: Vec<egui::Key> = actions
+            .iter()
+            .filter_map(|a| egui::Key::from_name(&a.key().to_string()))
+            .collect();
+        for (action, key) in actions.into_iter().zip(typed) {
+            if pressed(key) {
+                state.choose_action(action);
+                break;
+            }
+        }
+        // T also sends the CIA a project was just built into
+        if pressed(egui::Key::T) && state.sendable().is_some() {
+            state.choose_action(citrustool::front::actions::QuickAction::Send);
+        }
     }
-    if build && pressed(egui::Key::B) {
-        state.build();
-    }
-    if info && pressed(egui::Key::I) {
-        state.info();
-    }
-    if verify && pressed(egui::Key::V) {
-        state.verify();
+    if command && pressed(egui::Key::Enter) {
+        state.run_primary();
     }
     if pressed(egui::Key::S) {
         state.menu_open = true;
@@ -362,20 +273,6 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
         .input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp));
     if alt_up || pressed(egui::Key::Backspace) {
         state.up();
-    }
-    let idle = state.running().is_none();
-    if idle
-        && pressed(egui::Key::T)
-        && state.sendable().is_some()
-        && state.settings.console.is_some()
-    {
-        state.send_open = true;
-    }
-    if idle && pressed(egui::Key::E) {
-        state.export_elf();
-    }
-    if idle && pressed(egui::Key::N) {
-        state.new_project();
     }
     if pressed(egui::Key::Escape) {
         state.pane = crate::state::Pane::Job;
@@ -415,28 +312,18 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
             };
             ui.add(egui::Label::new(RichText::new(text).color(colour)).truncate());
         } else {
-            let (info, verify, extract, build) = state.enabled();
-            let kind = state.listing.selected().map(|e| e.kind.clone());
-            let mut keys = Vec::new();
-            match kind {
-                Some(citrustool::front::listing::EntryKind::Code) => keys.push("X decompress"),
-                Some(citrustool::front::listing::EntryKind::Elf) => keys.push("N new project"),
-                _ if extract => keys.push("X unpack"),
-                _ => {}
-            }
-            if state.elf_allowed {
-                keys.push("E ELF");
-            }
-            if build {
-                keys.push("B build");
-            }
-            if info {
-                keys.push("I info");
-            }
-            if verify {
-                keys.push("V verify");
-            }
-            keys.extend(["S setup", "Up/Down select"]);
+            // the same letters the sidebar shows beside its quick actions
+            let mut keys: Vec<String> = state
+                .listing
+                .selected()
+                .map(|entry| {
+                    citrustool::front::actions::quick_actions(&entry.kind, state.elf_allowed)
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|action| format!("{} {}", action.key(), action.label()))
+                .collect();
+            keys.extend(["S menu".to_string(), "? shortcuts".to_string()]);
             ui.label(RichText::new(keys.join(" · ")).color(p.on_surface_variant));
         }
     });
@@ -498,16 +385,23 @@ pub(crate) mod tests {
     fn cards_follow_the_selection() {
         let f = fixture();
         let harness = harness(state_at(&f, "game.cia"));
-        for label in ["Unpack", "Info", "Verify"] {
+        for label in ["Unpack (X)", "Info (I)", "Verify (V)"] {
             harness.get_by_label(label);
         }
-        assert!(harness.query_by_label("Build").is_none());
+        button(&harness, "Unpack");
+        assert!(harness.query_by_label("Build (B)").is_none());
         let harness = super::tests::harness(state_at(&f, "project/"));
-        for label in ["Build", "Info", "For the emulator", "For the console"] {
+        for label in [
+            "Build (B)",
+            "Info (I)",
+            "For the emulator",
+            "For the console",
+        ] {
             harness.get_by_label(label);
         }
-        assert!(harness.query_by_label("Unpack").is_none());
-        assert!(harness.query_by_label("Verify").is_none());
+        button(&harness, "Build");
+        assert!(harness.query_by_label("Unpack (X)").is_none());
+        assert!(harness.query_by_label("Verify (V)").is_none());
         let harness = super::tests::harness(state_at(&f, ".."));
         for label in ["Unpack a game or app", "Build it again", "What you need"] {
             harness.get_by_label(label);
@@ -620,7 +514,7 @@ pub(crate) mod tests {
     fn info_report_shows_the_cli_text() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "game.cia"));
-        harness.get_by_label("Info").click();
+        harness.get_by_label("Info (I)").click();
         harness.run();
         assert!(
             harness
@@ -640,7 +534,7 @@ pub(crate) mod tests {
     fn verify_marks_problems() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "game.cia"));
-        harness.get_by_label("Verify").click();
+        harness.get_by_label("Verify (V)").click();
         harness.run();
         // the verdict may carry a count of exceptions after it
         harness.get_by_label_contains("verified");
@@ -704,11 +598,13 @@ pub(crate) mod tests {
         harness.run();
         assert_eq!(harness.state().report.as_ref().unwrap().title, "key status");
         harness.key_press(egui::Key::X);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
         harness.run();
         assert!(f.dir.path().join("game v2.3.0/citrus.toml").exists());
 
         let mut harness = super::tests::harness(state_at(&f, "project/"));
         harness.key_press(egui::Key::B);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
         harness.run();
         assert!(f.dir.path().join("project-build.cia").exists());
         harness.key_press(egui::Key::S);
@@ -839,7 +735,7 @@ pub(crate) mod tests {
         state.reread_keys();
         let harness = harness(state);
         harness.get_by_label("Encrypted titles need your console's keys.");
-        harness.get_by_label("Setup…");
+        harness.get_by_label("Keys and seeds…");
     }
 
     #[test]
@@ -904,7 +800,7 @@ pub(crate) mod tests {
     fn info_opens_with_the_three_answers() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "game.cia"));
-        harness.get_by_label("Info").click();
+        harness.get_by_label("Info (I)").click();
         harness.run();
         for label in [
             "What",
@@ -1000,27 +896,33 @@ pub(crate) mod tests {
             "game",
             "Game · v2.3.0",
             "Unpack into a project folder you can edit.",
-            "Unpack",
         ] {
             harness.get_by_label(label);
         }
+        button(&harness, "Unpack");
     }
 
     #[test]
     fn a_report_takes_the_workbench_and_esc_returns() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "game.cia"));
-        harness.get_by_label("Info").click();
+        harness.get_by_label("Info (I)").click();
         harness.run();
         harness.get_by_label("game · Info");
         assert!(
-            harness.query_by_label("Unpack").is_none(),
+            harness
+                .query_by_role_and_label(egui::accesskit::Role::Button, "Unpack")
+                .is_none(),
             "the report has the room"
         );
         harness.get_by_label("Back to Unpack");
         harness.key_press(egui::Key::Escape);
         harness.run();
-        harness.get_by_label("Unpack");
+        button(&harness, "Unpack");
+        assert_eq!(
+            harness.state().action,
+            Some(citrustool::front::actions::QuickAction::Unpack)
+        );
         assert!(harness.query_by_label("game · Info").is_none());
     }
 
@@ -1028,7 +930,7 @@ pub(crate) mod tests {
     fn reports_follow_the_selection() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "game.cia"));
-        harness.get_by_label("Info").click();
+        harness.get_by_label("Info (I)").click();
         harness.run();
         harness.get_by_label("game · Info");
         harness.key_press(egui::Key::ArrowUp);
@@ -1155,7 +1057,7 @@ pub(crate) mod tests {
         );
         std::fs::write(f.dir.path().join(&long), b"x").unwrap();
         let mut harness = harness(state_at(&f, "game.cia"));
-        harness.get_by_label("Info").click();
+        harness.get_by_label("Info (I)").click();
         harness.run();
         let row = harness.get_by_label(&long).rect();
         assert!(
@@ -1260,7 +1162,7 @@ pub(crate) mod tests {
             harness.get_by_label("Output").value().as_deref(),
             Some(default.as_str())
         );
-        harness.get_by_label("Unpack").click();
+        button(&harness, "Unpack").click();
         harness.run();
         assert!(f.dir.path().join("game v2.3.0/citrus.toml").exists());
         assert!(
@@ -1282,7 +1184,7 @@ pub(crate) mod tests {
         let mut harness = harness(state_at(&f, "project/"));
         harness.get_by_label("For the console").click();
         harness.run();
-        harness.get_by_label("Build").click();
+        button(&harness, "Build").click();
         harness.run();
         assert!(
             harness
@@ -1300,7 +1202,7 @@ pub(crate) mod tests {
     fn emulator_target_builds_unencrypted_and_says_what_next() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "project/"));
-        harness.get_by_label("Build").click();
+        button(&harness, "Build").click();
         harness.run();
         let built = std::fs::read(f.dir.path().join("project-build.cia")).unwrap();
         assert!(built != std::fs::read(f.dir.path().join("game.cia")).unwrap());
@@ -1325,7 +1227,7 @@ pub(crate) mod tests {
         let mut state = state_at(&f, "project/");
         state.settings_file = Some(settings_dir.path().join("settings.toml"));
         let mut harness = harness(state);
-        harness.get_by_label("As a mod (LayeredFS)").click();
+        harness.get_by_label("As a mod (M)").click();
         harness.run();
         // the top bar also has a "Folder" label: the destinations are the buttons
         let button = egui::accesskit::Role::Button;
@@ -1352,11 +1254,11 @@ pub(crate) mod tests {
         let mut state = state_at(&f, "project/");
         state.settings.azahar_dir = Some(az.path().to_path_buf());
         let mut harness = harness(state);
-        harness.get_by_label("As a mod (LayeredFS)").click();
+        harness.get_by_label("As a mod (M)").click();
         harness.run();
         harness.get_by_label("AzaharPlus").click();
         harness.run();
-        harness.get_by_label("Build").click();
+        button(&harness, "Send mod").click();
         harness.run();
         let file = az.path().join("load/mods/0004000000ABC000/romfs/a.txt");
         assert_eq!(std::fs::read(file).unwrap(), b"edited");
@@ -1474,6 +1376,173 @@ pub(crate) mod tests {
         assert_eq!(a.state, FileState::Changed);
     }
 
+    /// The button labelled `label` (a card's title often repeats its button's label).
+    fn button<'a>(harness: &'a Harness<'_, GuiState>, label: &'a str) -> egui_kittest::Node<'a> {
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, label)
+    }
+
+    /// The sidebar's quick-action buttons, by their accessible names.
+    fn quick_labels(harness: &Harness<'_, GuiState>) -> Vec<String> {
+        use egui_kittest::kittest::NodeT;
+        harness
+            .query_all_by_role(egui::accesskit::Role::Button)
+            .filter_map(|node| node.accesskit_node().label())
+            .filter(|label| label.ends_with(')') && label.contains(" ("))
+            .collect()
+    }
+
+    #[test]
+    fn quick_actions_per_selection() {
+        use citrus_core::test_support::cia::{TicketSpec, build_ticket};
+        let f = fixture();
+        std::fs::write(f.dir.path().join("hello.elf"), sample_elf()).unwrap();
+        std::fs::write(
+            f.dir.path().join("code.lz"),
+            citrus_core::test_support::BLZ_VECTOR,
+        )
+        .unwrap();
+        let ticket = build_ticket(&TicketSpec {
+            title_id: 0x0004_0000_0005_5E00,
+            ticket_version: 0x10,
+            common_key_index: 0,
+            encrypted_title_key: [0x5A; 16],
+            ticket_id: 0,
+            device_id: 0,
+            account_id: 0,
+        });
+        std::fs::write(f.dir.path().join("t.tik"), ticket).unwrap();
+        for (name, expected) in [
+            (
+                "game.cia",
+                &[
+                    "Unpack (X)",
+                    "Info (I)",
+                    "Verify (V)",
+                    "Send to 3DS (T)",
+                    "Code for Ghidra (E)",
+                ][..],
+            ),
+            (
+                "project/",
+                &[
+                    "Build (B)",
+                    "As a mod (M)",
+                    "Files (F)",
+                    "Code for Ghidra (E)",
+                    "Info (I)",
+                ][..],
+            ),
+            ("hello.elf", &["New project (N)"][..]),
+            ("code.lz", &["Decompress (X)"][..]),
+            ("t.tik", &["Info (I)", "Verify (V)"][..]),
+            ("sub/", &[][..]),
+        ] {
+            let harness = harness(state_at(&f, name));
+            assert_eq!(quick_labels(&harness), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn choosing_an_action_switches_the_editor() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label("For the console");
+        harness.get_by_label("As a mod (M)").click();
+        harness.run();
+        harness.get_by_label("AzaharPlus");
+        assert!(harness.query_by_label("For the console").is_none());
+        harness.get_by_label("Build (B)").click();
+        harness.run();
+        harness.get_by_label("For the console");
+    }
+
+    #[test]
+    fn letters_choose_and_ctrl_enter_runs_the_primary_action() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.key_press(egui::Key::X);
+        harness.run();
+        assert!(
+            !f.dir.path().join("game v2.3.0").exists(),
+            "a letter only chooses"
+        );
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+        harness.run();
+        assert!(f.dir.path().join("game v2.3.0/citrus.toml").exists());
+    }
+
+    #[test]
+    fn send_without_console_points_at_the_menu() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Send to 3DS (T)").click();
+        harness.run();
+        harness.get_by_label_contains("Set the console address");
+        harness.get_by_label("Open Console settings").click();
+        harness.run();
+        assert_eq!(harness.state().sheet, Some(Sheet::Console));
+    }
+
+    #[test]
+    fn replace_question_is_inline_and_stays_with_its_project() {
+        let f = fixture();
+        edited(&f);
+        let az = tempfile::tempdir().unwrap();
+        let title = az.path().join("load/mods/0004000000ABC000");
+        std::fs::create_dir_all(title.join("romfs")).unwrap();
+        std::fs::write(title.join("romfs/x.bin"), b"theirs").unwrap();
+        let mut state = state_at(&f, "project/");
+        state.settings.azahar_dir = Some(az.path().to_path_buf());
+        state.settings.mod_destination = Some(citrustool::front::settings::ModDestination::Azahar);
+        let mut harness = harness(state);
+        harness.get_by_label("As a mod (M)").click();
+        harness.run();
+        harness.get_by_label("Send mod").click();
+        harness.run();
+        harness.get_by_label_contains("did not write");
+        harness.get_by_label("Replace");
+        let state = harness.state_mut();
+        let at = state
+            .listing
+            .entries
+            .iter()
+            .position(|e| e.name == "game.cia")
+            .unwrap();
+        state.listing.selected = at;
+        harness.run();
+        assert!(harness.query_by_label_contains("did not write").is_none());
+        assert!(harness.query_by_label("Replace").is_none());
+    }
+
+    #[test]
+    fn letters_type_into_fields() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Output").focus();
+        harness.run();
+        harness.key_press(egui::Key::B);
+        harness.key_press(egui::Key::I);
+        harness.run();
+        assert_eq!(
+            harness.state().action,
+            Some(citrustool::front::actions::QuickAction::Unpack)
+        );
+        assert!(harness.state().report.is_none());
+    }
+
+    #[test]
+    fn first_start_view_without_keys() {
+        let f = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_at(&f, "game.cia");
+        state.keys = Some(dir.path().join("keys.txt"));
+        state.reread_keys();
+        let harness = harness(state);
+        harness.get_by_label("Set up your keys");
+        harness.get_by_label("Use console dump…");
+        harness.get_by_label("Unpack (X)");
+    }
+
     #[test]
     fn foreign_mod_asks_before_replacing() {
         let f = fixture();
@@ -1486,9 +1555,9 @@ pub(crate) mod tests {
         state.settings.azahar_dir = Some(az.path().to_path_buf());
         state.settings.mod_destination = Some(citrustool::front::settings::ModDestination::Azahar);
         let mut harness = harness(state);
-        harness.get_by_label("As a mod (LayeredFS)").click();
+        harness.get_by_label("As a mod (M)").click();
         harness.run();
-        harness.get_by_label("Build").click();
+        button(&harness, "Send mod").click();
         harness.run();
         harness.get_by_label_contains("did not write");
         assert!(title.join("romfs/x.bin").exists());
@@ -1510,12 +1579,12 @@ pub(crate) mod tests {
         state.settings.azahar_dir = Some(az.path().to_path_buf());
         state.settings.mod_destination = Some(citrustool::front::settings::ModDestination::Azahar);
         let mut harness = harness(state);
-        harness.get_by_label("As a mod (LayeredFS)").click();
+        harness.get_by_label("As a mod (M)").click();
         harness.run();
         if let Some(Form::Build(request)) = &mut harness.state_mut().form {
             request.replace = true;
         }
-        harness.get_by_label("Build").click();
+        button(&harness, "Send mod").click();
         harness.run();
         assert!(title.join("romfs/x.bin").exists());
         harness.get_by_label_contains("did not write");
@@ -1533,9 +1602,9 @@ pub(crate) mod tests {
         state.settings.azahar_dir = Some(az.path().to_path_buf());
         state.settings.mod_destination = Some(citrustool::front::settings::ModDestination::Azahar);
         let mut harness = harness(state);
-        harness.get_by_label("As a mod (LayeredFS)").click();
+        harness.get_by_label("As a mod (M)").click();
         harness.run();
-        harness.get_by_label("Build").click();
+        button(&harness, "Send mod").click();
         harness.run();
         harness.get_by_label_contains("did not write");
         let game = f.dir.path().join("game.cia");
@@ -1551,10 +1620,10 @@ pub(crate) mod tests {
     fn send_is_disabled_without_console() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "project/"));
-        harness.get_by_label("Build").click();
+        button(&harness, "Build").click();
         harness.run();
-        harness.get_by_label("Send to 3DS");
-        harness.get_by_label("Set the console address in Setup");
+        button(&harness, "Send to 3DS");
+        harness.get_by_label_contains("Set the console address in the CitrusTool menu");
     }
 
     #[test]
@@ -1566,11 +1635,12 @@ pub(crate) mod tests {
         state.settings.console = Some(host.to_string());
         state.settings.ftp_port = port.parse().unwrap();
         let mut harness = harness(state);
-        harness.get_by_label("Build").click();
+        button(&harness, "Build").click();
         harness.run();
-        harness.get_by_label("Send to 3DS").click();
+        button(&harness, "Send to 3DS").click();
         harness.run();
-        harness.get_by_label("Copy to SD card (FTP)").click();
+        harness.get_by_label("Copy to SD card (FTP)");
+        button(&harness, "Send").click();
         harness.run();
         harness.get_by_label_contains("sent project-build.cia to");
         assert!(console.root.path().join("cias/project-build.cia").is_file());
@@ -1580,7 +1650,7 @@ pub(crate) mod tests {
     fn a_cia_in_the_list_can_be_sent_too() {
         let f = fixture();
         let harness = harness(state_at(&f, "game.cia"));
-        harness.get_by_label("Send to 3DS");
+        harness.get_by_label("Send to 3DS (T)");
     }
 
     #[test]
@@ -1605,9 +1675,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         let mut harness = harness(state_at(&f, "code/"));
-        harness.get_by_label("Advanced").click();
+        harness.get_by_label("Code for Ghidra (E)").click();
         harness.run();
-        harness.get_by_label("Export code for Ghidra").click();
+        button(&harness, "Export").click();
         harness.run();
         assert!(f.dir.path().join("code.elf").is_file());
         harness.get_by_label_contains("Import it in Ghidra");
@@ -1715,9 +1785,9 @@ pub(crate) mod tests {
         let f = fixture();
         full_code_cia(f.dir.path(), "full.cia");
         let mut harness = harness(state_at(&f, "full.cia"));
-        harness.get_by_label("Advanced").click();
+        harness.get_by_label("Code for Ghidra (E)").click();
         harness.run();
-        harness.get_by_label("Export code for Ghidra").click();
+        button(&harness, "Export").click();
         harness.run();
         assert!(f.dir.path().join("full.elf").is_file());
         harness.get_by_label_contains("Import it in Ghidra");
@@ -1801,11 +1871,11 @@ pub(crate) mod tests {
     fn the_hint_bar_offers_what_the_selection_allows() {
         let f = fixture();
         let harness = harness(state_at(&f, ".."));
-        harness.get_by_label_contains("S setup");
-        assert!(harness.query_by_label_contains("X unpack").is_none());
+        harness.get_by_label_contains("S menu");
+        assert!(harness.query_by_label_contains("X Unpack").is_none());
         let harness = super::tests::harness(state_at(&f, "project/"));
-        harness.get_by_label_contains("B build");
-        assert!(harness.query_by_label_contains("V verify").is_none());
+        harness.get_by_label_contains("B Build · M As a mod");
+        assert!(harness.query_by_label_contains("V Verify").is_none());
     }
 
     #[test]
@@ -1813,7 +1883,7 @@ pub(crate) mod tests {
         let f = fixture();
         std::fs::create_dir(f.dir.path().join("game v2.3.0")).unwrap();
         let mut harness = harness(state_at(&f, "game.cia"));
-        harness.get_by_label("Unpack").click();
+        button(&harness, "Unpack").click();
         harness.run();
         assert!(matches!(
             harness.state().report.as_ref().unwrap().result,
@@ -1825,7 +1895,7 @@ pub(crate) mod tests {
         harness.run();
         harness.get_by_label("Replace if it exists").click();
         harness.run();
-        harness.get_by_label("Unpack").click();
+        button(&harness, "Unpack").click();
         harness.run();
         assert!(f.dir.path().join("game v2.3.0/citrus.toml").exists());
 

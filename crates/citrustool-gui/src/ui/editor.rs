@@ -1,27 +1,30 @@
-//! The workbench: what the selection is and the one job it offers. A title gets the Unpack card,
-//! a project the Build card, anything else the Start card with the three steps. Info and Verify
-//! sit below as details, with their report.
+//! The main editor: what the selection is, then the one action chosen in the sidebar with its
+//! options (or a sub-module such as the project's files), or the report of Info and Verify.
 
 use eframe::egui::{self, Align, CornerRadius, FontFamily, Frame, Layout, Margin, RichText, Ui};
 
 use super::list::row_texts;
 use super::report;
 use super::{
-    BROWSE_WIDTH, PILL, file_name, filled, outlined, paint_state_layer, palette, segmented, tonal,
+    BROWSE_WIDTH, PILL, file_name, filled, outlined, paint_state_layer, palette, segmented,
 };
-use crate::state::{BuiltKind, Form, GuiState, Pane};
+use crate::state::{BuiltKind, Form, GuiState, Pane, Sheet};
 use crate::theme::{MEDIUM, Palette};
-use citrustool::front::guide::{self, Target};
-use citrustool::front::listing::EntryKind;
+use citrustool::front::actions::{QuickAction, default_action};
+use citrustool::front::guide::{self, SEND_CHOICES, SendChoice, Target};
 use citrustool::front::requests::{BUILD_MODES, BuildRequest, LOGO_CHOICES, LogoChoice, field};
 use citrustool::front::settings::{MOD_DESTINATIONS, ModDestination};
 
-/// The workbench for the selection: its job card with Info and Verify below, or (after one of
-/// them) their report, which then has the room.
-pub(super) fn workbench(ui: &mut Ui, state: &mut GuiState) {
+/// The editor for the selection: its header, then the chosen action, or a report after Info or
+/// Verify.
+pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
     let p = palette(ui);
     let selected = state.listing.selected().cloned();
     let Some(entry) = selected.filter(|_| state.form.is_some()) else {
+        if state.first_start() && state.report.is_none() {
+            first_start_card(ui, &p, state);
+            ui.add_space(12.0);
+        }
         start_card(ui, &p);
         ui.add_space(12.0);
         report::report(ui, state, None);
@@ -29,8 +32,25 @@ pub(super) fn workbench(ui: &mut Ui, state: &mut GuiState) {
     };
     let (name, detail) = row_texts(&entry);
     ui.add(egui::Label::new(RichText::new(name).heading()).truncate());
-    if let Some(detail) = detail {
-        ui.label(RichText::new(detail).color(p.on_surface_variant));
+    let changed = state
+        .files
+        .as_ref()
+        .filter(|files| files.project == entry.path)
+        .map(|files| citrustool::front::files::changed_count(&files.tree));
+    match (detail, changed) {
+        (Some(detail), Some(n)) => {
+            ui.label(
+                RichText::new(format!(
+                    "{detail} · {} changed since unpacking",
+                    citrustool::deliver::files_text(n)
+                ))
+                .color(p.on_surface_variant),
+            );
+        }
+        (Some(detail), None) => {
+            ui.label(RichText::new(detail).color(p.on_surface_variant));
+        }
+        _ => {}
     }
     // the file name and title ID, readable without hovering
     ui.add(
@@ -42,21 +62,25 @@ pub(super) fn workbench(ui: &mut Ui, state: &mut GuiState) {
         .wrap(),
     );
     ui.add_space(12.0);
-    let title = matches!(entry.kind, EntryKind::Title(_));
-    let job = match &state.form {
-        Some(Form::Build(_) | Form::Broken { .. }) => "Build",
-        Some(Form::New(_)) => "New project",
-        Some(Form::Decompress(_)) => "Decompress",
-        _ => "Unpack",
-    };
+    let back = default_action(&entry.kind).map(QuickAction::label);
     if state.pane == Pane::Report && state.report.is_some() {
-        report::report(ui, state, Some(job));
+        report::report(ui, state, back);
         return;
     }
-    // a long card (New project with Advanced open) scrolls in a small window
+    if state.report.is_some() && state.action.is_some_and(QuickAction::runs_at_once) {
+        // Back (or Esc) from a report returns to the item's own action
+        state.action = default_action(&entry.kind);
+    }
+    // a long editor (New project with Advanced open) scrolls in a small window; each item and
+    // action scrolls on its own, so a switch never starts beyond the end
     egui::ScrollArea::vertical()
+        .id_salt(("editor", &entry.path, state.action.map(QuickAction::key)))
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            if state.first_start() {
+                first_start_card(ui, &p, state);
+                ui.add_space(12.0);
+            }
             if let Some(Form::Broken { error, .. }) = &state.form {
                 let error = error.clone();
                 card(ui, &p, |ui| {
@@ -66,24 +90,119 @@ pub(super) fn workbench(ui: &mut Ui, state: &mut GuiState) {
                     );
                     ui.add(egui::Label::new(RichText::new(error).color(p.error)).wrap());
                 });
-            } else {
-                match &state.form {
-                    Some(Form::Unpack(_)) => unpack_card(ui, &p, state),
-                    Some(Form::Build(_)) => build_card(ui, &p, state),
-                    Some(Form::New(_)) => new_card(ui, &p, state),
-                    Some(Form::Decompress(_)) => decompress_card(ui, &p, state),
-                    Some(Form::Inspect(_)) => card(ui, &p, |ui| {
-                        ui.add(egui::Label::new(RichText::new(guide::INSPECT_ONLY)).wrap());
-                    }),
-                    _ => {}
-                }
+                return;
             }
-            // Info and Verify read titles and projects; an ELF or plain code has neither
-            if matches!(entry.kind, EntryKind::Title(_) | EntryKind::Project) {
-                ui.add_space(12.0);
-                details_row(ui, &p, state, title);
+            match state.action {
+                Some(QuickAction::Unpack) => unpack_card(ui, &p, state),
+                Some(QuickAction::Build) => build_card(ui, &p, state),
+                Some(QuickAction::Mod) => mod_card(ui, &p, state),
+                Some(QuickAction::Send) => send_card(ui, &p, state),
+                Some(QuickAction::Elf) => elf_card(ui, &p, state),
+                Some(QuickAction::New) => new_card(ui, &p, state),
+                Some(QuickAction::Decompress) => decompress_card(ui, &p, state),
+                Some(QuickAction::Files) => super::files::files(ui, &p, state),
+                Some(action @ (QuickAction::Info | QuickAction::Verify)) => {
+                    run_card(ui, &p, state, action)
+                }
+                None => {}
             }
         });
+}
+
+/// The action's title and what it does, at the top of its card.
+fn action_head(ui: &mut Ui, p: &Palette, title: &str, purpose: &str) {
+    ui.label(RichText::new(title).family(FontFamily::Name(MEDIUM.into())));
+    ui.add(egui::Label::new(RichText::new(purpose).color(p.on_surface_variant)).wrap());
+    ui.add_space(10.0);
+}
+
+/// Before there are keys: where they come from, and the two ways to put them in place.
+fn first_start_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+    let idle = state.running().is_none();
+    let start = state.listing.dir.clone();
+    card(ui, p, |ui| {
+        ui.label(RichText::new("Set up your keys").heading());
+        ui.add(
+            egui::Label::new(
+                RichText::new("CitrusTool ships no keys. They come from your own console, once.")
+                    .color(p.on_surface_variant),
+            )
+            .wrap(),
+        );
+        ui.add_space(10.0);
+        for (n, step, how) in [
+            (
+                "1",
+                "Dump them on the 3DS",
+                "Run CitrusToolDump.lua in GodMode9 and copy the folder it writes.",
+            ),
+            (
+                "2",
+                "Pick the dump folder",
+                "The keys and seeddb.bin go to CitrusTool's config folder.",
+            ),
+        ] {
+            ui.horizontal_top(|ui| {
+                ui.label(RichText::new(n).color(p.on_surface_variant));
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(step).family(FontFamily::Name(MEDIUM.into())));
+                    ui.add(egui::Label::new(RichText::new(how).color(p.on_surface_variant)).wrap());
+                });
+            });
+            ui.add_space(6.0);
+        }
+        ui.horizontal_wrapped(|ui| {
+            let dump = ui.add_enabled(idle, filled(p, "Use console dump…"));
+            if idle {
+                paint_state_layer(ui, &dump, p.on_primary, PILL);
+            }
+            if dump.clicked()
+                && let Some(dir) = rfd::FileDialog::new().set_directory(&start).pick_folder()
+            {
+                state.setup_from_dump(dir);
+            }
+            if ui
+                .add_enabled(idle, outlined(p, "Import key file…"))
+                .clicked()
+                && let Some(file) = rfd::FileDialog::new().set_directory(&start).pick_file()
+            {
+                state.setup_import(file);
+            }
+        });
+        ui.label(
+            RichText::new("Unencrypted files work without keys.")
+                .small()
+                .color(p.on_surface_variant),
+        );
+    });
+}
+
+/// Info or Verify before it ran (an inspect-only file starts here).
+fn run_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, action: QuickAction) {
+    let idle = state.running().is_none();
+    let inspect_only = matches!(state.form, Some(Form::Inspect(_)));
+    let mut run = false;
+    card(ui, p, |ui| {
+        let purpose = match action {
+            QuickAction::Verify => "Check the structure, every hash and every signature.",
+            _ => "What the file or project holds.",
+        };
+        action_head(ui, p, action.label(), purpose);
+        if inspect_only {
+            ui.add(
+                egui::Label::new(RichText::new(guide::INSPECT_ONLY).color(p.on_surface_variant))
+                    .wrap(),
+            );
+        }
+        ui.add_space(8.0);
+        let hint = format!("{} ({})", action.label(), action.key());
+        if primary_button(ui, p, &format!("Run {}", action.label()), &hint, idle) {
+            run = true;
+        }
+    });
+    if run {
+        state.choose_action(action);
+    }
 }
 
 /// Making a project from the selected homebrew ELF, with `citrustool new`'s fields.
@@ -360,24 +479,18 @@ fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let browse_dir = state.listing.dir.clone();
     let idle = state.running().is_none();
     let keys_missing = state.keys_count.is_none();
-    let sendable = state.sendable().is_some();
-    let console_set = state.settings.console.is_some();
-    let elf_allowed = state.elf_allowed;
-    let built = state.built.clone();
     let mut run = false;
-    let mut open_setup = false;
-    let mut send = false;
-    let mut elf = false;
+    let mut open_keys = false;
     let Some(Form::Unpack(request)) = &mut state.form else {
         return;
     };
-    let source = request.source.clone();
     card(ui, p, |ui| {
-        ui.label(
-            RichText::new("Unpack into a project folder you can edit.")
-                .family(FontFamily::Name(MEDIUM.into())),
+        action_head(
+            ui,
+            p,
+            "Unpack",
+            "Unpack into a project folder you can edit.",
         );
-        ui.add_space(10.0);
         egui::Grid::new("unpack-fields")
             .num_columns(2)
             .spacing([16.0, 10.0])
@@ -392,83 +505,39 @@ fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Encrypted titles need your console's keys.").color(p.warn));
-                if ui.link("Setup…").clicked() {
-                    open_setup = true;
+                if ui.link("Keys and seeds…").clicked() {
+                    open_keys = true;
                 }
             });
         }
-        if elf_allowed {
-            egui::CollapsingHeader::new(RichText::new("Advanced").color(p.on_surface_variant))
-                .id_salt("unpack-advanced")
-                .show(ui, |ui| {
-                    if ui
-                        .add_enabled(idle, outlined(p, "Export code for Ghidra"))
-                        .on_hover_text("Writes the code as an ARM ELF beside the file (E)")
-                        .clicked()
-                    {
-                        elf = true;
-                    }
-                });
-        }
         ui.add_space(8.0);
-        if primary_button(ui, p, "Unpack", "Unpack the title (X)", idle) {
+        if primary_button(ui, p, "Unpack", "Unpack the title (Ctrl+Enter)", idle) {
             run = true;
         }
-        if let Some(built) = built.filter(|b| b.project == source && b.kind == BuiltKind::Elf) {
-            ui.add_space(12.0);
-            result(ui, p, &built, false);
-        }
-        if sendable {
-            ui.add_space(8.0);
-            send = send_button(ui, p, idle && console_set);
-            if !console_set {
-                no_console_hint(ui, p);
-            }
-        }
     });
-    if open_setup {
-        state.sheet = Some(crate::state::Sheet::Keys);
-    }
-    if send {
-        state.send_open = true;
-    }
-    if elf {
-        state.export_elf();
+    if open_keys {
+        state.sheet = Some(Sheet::Keys);
     }
     if run {
         state.run_form();
     }
 }
 
-/// Building the selected project into an installable file, or sending its changes as a mod.
+/// Building the selected project into an installable file.
 fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let browse_dir = state.listing.dir.clone();
     let idle = state.running().is_none();
     let built = state.built.clone();
-    let blocked = state.blocked();
-    let elf_allowed = state.elf_allowed;
     let console_set = state.settings.console.is_some();
-    let is_mod = matches!(&state.form, Some(Form::Build(r)) if r.target == Target::Mod);
-    let preview = if is_mod {
-        state.preview().cloned()
-    } else {
-        None
-    };
     let mut chosen_target = None;
-    let mut chosen_destination = None;
     let mut run = false;
-    let mut elf = false;
     let mut send = false;
     let Some(Form::Build(request)) = &mut state.form else {
         return;
     };
     let project = request.project.clone();
     card(ui, p, |ui| {
-        ui.label(
-            RichText::new("Pack the project into an installable file, or send only its changes.")
-                .family(FontFamily::Name(MEDIUM.into())),
-        );
-        ui.add_space(10.0);
+        action_head(ui, p, "Build", "Pack the project into an installable file.");
         chosen_target = target_switch(ui, p, request);
         if let Some(target) = guide::target_of(request) {
             ui.add(
@@ -476,112 +545,270 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     .wrap(),
             );
         }
-        if is_mod {
-            ui.add_space(10.0);
-            ui.label(RichText::new("Send to").color(p.on_surface_variant));
-            let choices: Vec<(ModDestination, &str)> =
-                MOD_DESTINATIONS.iter().map(|d| (*d, d.label())).collect();
-            chosen_destination = segmented(ui, p, &choices, Some(request.destination));
-            match &preview {
-                Some(Ok(preview)) => {
-                    ui.label(format!(
-                        "{} will be sent",
-                        citrustool::deliver::files_text(preview.files)
-                    ));
-                    for line in &preview.not_exported {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("not sent: {line}")).color(p.warn),
-                            )
-                            .wrap(),
-                        );
-                    }
-                }
-                Some(Err(error)) => {
-                    ui.add(egui::Label::new(RichText::new(error).color(p.warn)).wrap());
-                }
-                None => {}
-            }
-            if let Some(reason) = blocked {
-                ui.add(egui::Label::new(RichText::new(reason).color(p.warn)).wrap());
-            }
-        }
         ui.add_space(10.0);
-        let shows_output = !is_mod
-            || matches!(
-                request.destination,
-                ModDestination::Folder | ModDestination::SdCard
-            );
         egui::Grid::new("build-fields")
             .num_columns(2)
             .spacing([16.0, 10.0])
             .show(ui, |ui| {
-                if shows_output {
-                    let (changed, entered) =
-                        output_row(ui, p, &mut request.output, &browse_dir, !is_mod);
-                    if changed {
-                        request.edited = true;
-                    }
-                    run |= entered;
-                }
-                // a mod on a device is replaced only through the confirm sheet
-                if !is_mod || request.destination == ModDestination::Folder {
-                    ui.label("");
-                    ui.checkbox(&mut request.replace, "Replace if it exists");
-                    ui.end_row();
-                }
-                if !is_mod {
-                    ui.label("");
-                    ui.checkbox(&mut request.verify, "Verify after building");
-                    ui.end_row();
-                }
+                let (changed, entered) = output_row(ui, p, &mut request.output, &browse_dir, true);
+                request.edited |= changed;
+                run |= entered;
+                ui.label("");
+                ui.checkbox(&mut request.replace, "Replace if it exists");
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut request.verify, "Verify after building");
+                ui.end_row();
             });
         egui::CollapsingHeader::new(RichText::new("Advanced").color(p.on_surface_variant))
             .id_salt("build-advanced")
-            .show(ui, |ui| {
-                if !is_mod {
-                    advanced(ui, p, request);
-                }
-                if elf_allowed {
-                    ui.add_space(6.0);
-                    if ui
-                        .add_enabled(idle, outlined(p, "Export code for Ghidra"))
-                        .on_hover_text("Writes the code as an ARM ELF beside the project (E)")
-                        .clicked()
-                    {
-                        elf = true;
-                    }
-                }
-            });
+            .show(ui, |ui| advanced(ui, p, request));
         ui.add_space(8.0);
-        let (label, hint) = if is_mod {
-            ("Build", "Send the changes as a mod (B)")
-        } else {
-            ("Build", "Build the project (B)")
-        };
-        if primary_button(ui, p, label, hint, idle && blocked.is_none()) {
+        if primary_button(ui, p, "Build", "Build the project (Ctrl+Enter)", idle) {
             run = true;
         }
-        if let Some(built) = built.filter(|b| b.project == project) {
+        // the build's result, or "Created" right after New project made this project
+        let ours = |b: &crate::state::Built| {
+            b.project == project && matches!(b.kind, BuiltKind::File | BuiltKind::New)
+        };
+        if let Some(built) = built.filter(ours) {
             ui.add_space(12.0);
             send |= result(ui, p, &built, console_set && idle);
+            if !console_set {
+                no_console_hint(ui, p);
+            }
         }
     });
     if let Some(target) = chosen_target {
         state.choose_target(target);
     }
-    if let Some(destination) = chosen_destination {
-        state.choose_destination(destination);
-    }
-    if elf {
-        state.export_elf();
-    }
     if send {
-        state.send_open = true;
+        state.choose_action(QuickAction::Send);
     }
     if run {
         state.run_form();
     }
+}
+
+/// Sending only the project's changes as a mod: to AzaharPlus, a folder, an SD card or the 3DS.
+fn mod_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+    let browse_dir = state.listing.dir.clone();
+    let idle = state.running().is_none();
+    let built = state.built.clone();
+    let blocked = state.blocked();
+    let preview = state.preview().cloned();
+    let confirm = state.confirm_here().cloned();
+    let mut chosen_destination = None;
+    let mut run = false;
+    let mut answer = None;
+    let Some(Form::Build(request)) = &mut state.form else {
+        return;
+    };
+    let project = request.project.clone();
+    card(ui, p, |ui| {
+        action_head(ui, p, "As a mod", Target::Mod.explain());
+        ui.label(RichText::new("Send to").color(p.on_surface_variant));
+        let choices: Vec<(ModDestination, &str)> =
+            MOD_DESTINATIONS.iter().map(|d| (*d, d.label())).collect();
+        chosen_destination = segmented(ui, p, &choices, Some(request.destination));
+        match &preview {
+            Some(Ok(preview)) => {
+                ui.label(format!(
+                    "{} will be sent",
+                    citrustool::deliver::files_text(preview.files)
+                ));
+                for line in &preview.not_exported {
+                    ui.add(
+                        egui::Label::new(RichText::new(format!("not sent: {line}")).color(p.warn))
+                            .wrap(),
+                    );
+                }
+            }
+            Some(Err(error)) => {
+                ui.add(egui::Label::new(RichText::new(error).color(p.warn)).wrap());
+            }
+            None => {}
+        }
+        if let Some(reason) = blocked {
+            ui.add(egui::Label::new(RichText::new(reason).color(p.warn)).wrap());
+        }
+        ui.add_space(10.0);
+        let shows_output = matches!(
+            request.destination,
+            ModDestination::Folder | ModDestination::SdCard
+        );
+        egui::Grid::new("mod-fields")
+            .num_columns(2)
+            .spacing([16.0, 10.0])
+            .show(ui, |ui| {
+                if shows_output {
+                    let (changed, entered) =
+                        output_row(ui, p, &mut request.output, &browse_dir, false);
+                    request.edited |= changed;
+                    run |= entered;
+                }
+                // a mod on a device is replaced only after the question below
+                if request.destination == ModDestination::Folder {
+                    ui.label("");
+                    ui.checkbox(&mut request.replace, "Replace if it exists");
+                    ui.end_row();
+                }
+            });
+        if let Some(confirm) = &confirm {
+            ui.add_space(10.0);
+            Frame::new()
+                .fill(p.container)
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Replace the mod?")
+                            .color(p.warn)
+                            .family(FontFamily::Name(MEDIUM.into())),
+                    );
+                    ui.add(egui::Label::new(&confirm.text).wrap());
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(filled(p, "Replace")).clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.add(outlined(p, "Cancel")).clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+        }
+        ui.add_space(8.0);
+        let ready = idle && blocked.is_none() && confirm.is_none();
+        if primary_button(ui, p, "Send mod", "Send the changes (Ctrl+Enter)", ready) {
+            run = true;
+        }
+        if let Some(built) = built.filter(|b| b.project == project && b.kind == BuiltKind::Mod) {
+            ui.add_space(12.0);
+            result(ui, p, &built, false);
+        }
+    });
+    if let Some(destination) = chosen_destination {
+        state.choose_destination(destination);
+    }
+    match answer {
+        Some(true) => state.confirm_replace(),
+        Some(false) => state.cancel_confirm(),
+        None => {}
+    }
+    if run {
+        state.run_form();
+    }
+}
+
+/// Sending the CIA to the 3DS: copied onto the SD card over FTP, or installed with FBI.
+fn send_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+    let idle = state.running().is_none();
+    let cia = state.sendable();
+    let ftp = state.settings.ftp_addr();
+    let host = state.settings.console_host();
+    let folder = state.settings.cia_folder.clone();
+    let mut choice = state.send_choice;
+    let mut run = false;
+    let mut open_console = false;
+    card(ui, p, |ui| {
+        let name = cia.as_deref().map(file_name).unwrap_or_default();
+        action_head(ui, p, "Send to 3DS", &format!("Send {name} to the 3DS."));
+        let choices: Vec<(SendChoice, &str)> =
+            SEND_CHOICES.iter().map(|c| (*c, c.label())).collect();
+        if let Some(chosen) = segmented(ui, p, &choices, Some(choice)) {
+            choice = chosen;
+        }
+        ui.add_space(6.0);
+        match (&ftp, &host) {
+            (Some(ftp), Some(host)) => {
+                let to = match choice {
+                    SendChoice::FtpToSd => {
+                        format!("To ftpd at {ftp}, into {folder} on the SD card.")
+                    }
+                    SendChoice::Fbi => format!(
+                        "To FBI at {host}: open Remote Install, then Receive URLs over the network."
+                    ),
+                };
+                ui.add(egui::Label::new(RichText::new(to).color(p.on_surface_variant)).wrap());
+            }
+            _ => {
+                ui.label(
+                    RichText::new("Set the console address in the CitrusTool menu > Console.")
+                        .color(p.warn),
+                );
+                if ui.link("Open Console settings").clicked() {
+                    open_console = true;
+                }
+            }
+        }
+        ui.add_space(8.0);
+        if primary_button(
+            ui,
+            p,
+            "Send",
+            "Send the CIA (Ctrl+Enter)",
+            idle && ftp.is_some() && cia.is_some(),
+        ) {
+            run = true;
+        }
+    });
+    state.send_choice = choice;
+    if open_console {
+        state.sheet = Some(Sheet::Console);
+    }
+    if run {
+        state.send(choice);
+    }
+}
+
+/// Exporting the code as an ARM ELF for Ghidra.
+fn elf_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+    let browse_dir = state.listing.dir.clone();
+    let idle = state.running().is_none();
+    let built = state.built.clone();
+    let subject = state.form.as_ref().map(|f| f.subject().to_path_buf());
+    let mut run = false;
+    card(ui, p, |ui| {
+        action_head(
+            ui,
+            p,
+            "Code for Ghidra",
+            "Write the game code as an ARM ELF that Ghidra can analyse.",
+        );
+        egui::Grid::new("elf-fields")
+            .num_columns(2)
+            .spacing([16.0, 10.0])
+            .show(ui, |ui| {
+                let (_, entered) = output_row(ui, p, &mut state.elf_output, &browse_dir, true);
+                run |= entered;
+                ui.label("");
+                ui.checkbox(&mut state.elf_replace, "Replace if it exists");
+                ui.end_row();
+            });
+        ui.add_space(8.0);
+        if primary_button(ui, p, "Export", "Export the code (Ctrl+Enter)", idle) {
+            run = true;
+        }
+        if let Some(built) =
+            built.filter(|b| Some(&b.project) == subject.as_ref() && b.kind == BuiltKind::Elf)
+        {
+            ui.add_space(12.0);
+            result(ui, p, &built, false);
+        }
+    });
+    if run {
+        state.export_elf();
+    }
+}
+
+/// Why Send to 3DS cannot run yet.
+fn no_console_hint(ui: &mut Ui, p: &Palette) {
+    ui.label(
+        RichText::new("Set the console address in the CitrusTool menu > Console to send it.")
+            .color(p.on_surface_variant),
+    );
 }
 
 /// The end of the loop: what was made, where it is, and what to do with it. Whether the user
@@ -640,27 +867,17 @@ fn result(ui: &mut Ui, p: &Palette, built: &crate::state::Built, can_send: bool)
                         .output
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("cia"));
-                if cia && send_button(ui, p, can_send) {
+                if cia
+                    && ui
+                        .add_enabled(can_send, outlined(p, "Send to 3DS"))
+                        .on_hover_text("Copy it to the SD card or install it with FBI (T)")
+                        .clicked()
+                {
                     send = true;
                 }
             });
-            if !can_send && built.kind == BuiltKind::File {
-                no_console_hint(ui, p);
-            }
         });
     send
-}
-
-/// "Send to 3DS": opens the choice between copying and installing. Whether it was clicked.
-fn send_button(ui: &mut Ui, p: &Palette, enabled: bool) -> bool {
-    ui.add_enabled(enabled, outlined(p, "Send to 3DS"))
-        .on_hover_text("Copy it to the SD card or install it with FBI (T)")
-        .clicked()
-}
-
-/// Why "Send to 3DS" is off.
-fn no_console_hint(ui: &mut Ui, p: &Palette) {
-    ui.label(RichText::new("Set the console address in Setup").color(p.on_surface_variant));
 }
 
 /// Opens `dir` in the system's file manager.
@@ -691,7 +908,11 @@ fn show_in_folder(file: &std::path::Path) {
 
 /// The build targets as a segmented button; the one chosen this frame.
 fn target_switch(ui: &mut Ui, p: &Palette, request: &mut BuildRequest) -> Option<Target> {
-    let targets = guide::targets(request);
+    // a mod is its own action now
+    let targets: Vec<Target> = guide::targets(request)
+        .into_iter()
+        .filter(|t| *t != Target::Mod)
+        .collect();
     let current = guide::target_of(request);
     let choices: Vec<(Target, &str)> = targets.iter().map(|t| (*t, t.label())).collect();
     segmented(ui, p, &choices, current)
@@ -738,29 +959,6 @@ fn advanced(ui: &mut Ui, p: &Palette, request: &mut BuildRequest) {
             }
             ui.end_row();
         });
-}
-
-/// Info and Verify of the selection, as secondary actions.
-fn details_row(ui: &mut Ui, p: &Palette, state: &mut GuiState, title: bool) {
-    let idle = state.running().is_none();
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Details").color(p.on_surface_variant));
-        if ui
-            .add_enabled(idle, tonal("Info"))
-            .on_hover_text("What the file or project holds (I)")
-            .clicked()
-        {
-            state.info();
-        }
-        if title
-            && ui
-                .add_enabled(idle, tonal("Verify"))
-                .on_hover_text("Check structure, hashes and signatures (V)")
-                .clicked()
-        {
-            state.verify();
-        }
-    });
 }
 
 /// A card's output row: label, field and a folder (unpack) or file (build) picker. Whether the

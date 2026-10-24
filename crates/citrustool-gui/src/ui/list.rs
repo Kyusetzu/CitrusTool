@@ -46,15 +46,21 @@ pub(super) fn folder_list(ui: &mut Ui, state: &mut GuiState) {
     let row = folder_row_height(ui.style());
     let mut clicked = None;
     let mut activated = None;
-    let mut area = egui::ScrollArea::vertical().auto_shrink(false);
-    if std::mem::take(&mut state.reveal_selection) {
-        // only visible rows are laid out, so the selection is scrolled to explicitly
-        let pitch = row + ui.spacing().item_spacing.y;
-        let middle = (ui.available_height() / 2.0).max(0.0);
-        area =
-            area.vertical_scroll_offset((pitch * state.listing.selected as f32 - middle).max(0.0));
-    }
+    let reveal = std::mem::take(&mut state.reveal_selection);
+    let pitch = row + ui.spacing().item_spacing.y;
+    let selected = state.listing.selected;
+    let area = egui::ScrollArea::vertical().auto_shrink(false);
     area.show_rows(ui, row, state.listing.entries.len(), |ui, rows| {
+        if reveal {
+            // only visible rows are laid out: the selected row's place follows from the first
+            // row shown, and the scroll area keeps the target inside its range
+            let top = ui.cursor().top() - rows.start as f32 * pitch;
+            let target = egui::Rect::from_min_size(
+                egui::pos2(ui.max_rect().left(), top + selected as f32 * pitch),
+                egui::vec2(1.0, row),
+            );
+            ui.scroll_to_rect(target, Some(egui::Align::Center));
+        }
         for i in rows {
             let entry = &state.listing.entries[i];
             let selected = state.listing.selected == i;

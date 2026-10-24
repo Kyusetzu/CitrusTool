@@ -319,8 +319,10 @@ pub struct GuiState {
     pub sd_cards: Vec<PathBuf>,
     /// A replace waiting for the user's yes.
     pub confirm: Option<Confirm>,
-    /// The "Send to 3DS" choice is open.
-    pub send_open: bool,
+    /// Where Code for Ghidra writes the ELF, as typed.
+    pub elf_output: String,
+    /// Code for Ghidra may replace an existing ELF.
+    pub elf_replace: bool,
     /// The format Setup's "Export key file…" writes.
     pub keys_format: citrustool::keys_cmd::ExportFormat,
     /// What Setup's "Test connection" found.
@@ -396,7 +398,8 @@ impl GuiState {
             mount_roots: Vec::new(),
             sd_cards: Vec::new(),
             confirm: None,
-            send_open: false,
+            elf_output: String::new(),
+            elf_replace: false,
             keys_format: citrustool::keys_cmd::ExportFormat::Azahar,
             console_result: None,
             mod_preview: None,
@@ -448,6 +451,11 @@ impl GuiState {
         self.pane = Pane::Job;
         self.mod_preview = None;
         self.action = default_action(&entry.kind);
+        self.elf_output = ExportElfRequest::new(&entry.path)
+            .output
+            .display()
+            .to_string();
+        self.elf_replace = false;
         self.elf_allowed = match entry.kind {
             EntryKind::Project => guide::elf_allowed(&entry.path),
             EntryKind::Title(kind) => matches!(
@@ -629,18 +637,19 @@ impl GuiState {
 
     /// Exports the selected project's code as an ELF beside it.
     pub fn export_elf(&mut self) {
-        let (subject, replace, keys) = match &self.form {
-            Some(Form::Build(request)) => (request.project.clone(), request.replace, None),
-            Some(Form::Unpack(request)) => {
-                (request.source.clone(), request.replace, self.job_key_file())
-            }
+        let (subject, keys) = match &self.form {
+            Some(Form::Build(request)) => (request.project.clone(), None),
+            Some(Form::Unpack(request)) => (request.source.clone(), self.job_key_file()),
             _ => return,
         };
         if self.job.is_some() || !self.elf_allowed {
             return;
         }
-        let elf = ExportElfRequest::new(&subject);
-        let (what, action) = elf.action(keys, replace);
+        let mut elf = ExportElfRequest::new(&subject);
+        if !self.elf_output.trim().is_empty() {
+            elf.output = self.listing.dir.join(self.elf_output.trim());
+        }
+        let (what, action) = elf.action(keys, self.elf_replace);
         self.building = Some(Built {
             project: subject,
             output: elf.output.clone(),
@@ -679,11 +688,12 @@ impl GuiState {
     /// Makes `action` the editor's; Info and Verify run at once, Build and As a mod set the
     /// target, Files reads the project's files.
     pub fn choose_action(&mut self, action: QuickAction) {
-        if self
-            .listing
-            .selected()
-            .is_none_or(|entry| !quick_actions(&entry.kind, self.elf_allowed).contains(&action))
-        {
+        // a project offers Send to 3DS for the CIA it was just built into
+        let offered = self.listing.selected().is_some_and(|entry| {
+            quick_actions(&entry.kind, self.elf_allowed).contains(&action)
+                || (action == QuickAction::Send && self.sendable().is_some())
+        });
+        if !offered {
             return;
         }
         self.action = Some(action);
@@ -1300,7 +1310,7 @@ impl GuiState {
     /// A path dropped on the window: a folder is opened, a file is selected in its folder. While
     /// Setup is open, drops are ignored.
     pub fn drop_path(&mut self, path: &Path) {
-        if self.confirm.is_some() || self.send_open {
+        if self.confirm.is_some() {
             self.status = Some(Status::Info(
                 "answer the open question before dropping files".to_string(),
             ));
