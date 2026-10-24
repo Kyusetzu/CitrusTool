@@ -1,0 +1,318 @@
+//! CLI tests of `citrustool text` on synthetic projects (made-up text only).
+
+use std::path::Path;
+
+use assert_cmd::Command;
+use citrustool_text::testing::{
+    bcfnt_bytes, msbt_bytes, msbt_raw, project_with, text, umsbt_bytes,
+};
+use predicates::prelude::*;
+
+const TALK: &str = "0000/romfs/Script/Talk/NPC_Test.umsbt";
+
+fn project() -> tempfile::TempDir {
+    let mut widths = vec![('?', 7u8), (' ', 4)];
+    widths.extend(('a'..='z').map(|c| (c, 10)));
+    widths.extend(('A'..='Z').map(|c| (c, 12)));
+    project_with(&[
+        (
+            TALK,
+            umsbt_bytes(&[
+                msbt_bytes(&[("001", "Hello there"), ("002", "Bye")]),
+                msbt_bytes(&[("001", "Hola"), ("002", "Adios")]),
+            ]),
+        ),
+        (
+            "0000/romfs/Script/Str/STR_Test.umsbt",
+            umsbt_bytes(&[msbt_raw(None, &[text("Apple")], &[])]),
+        ),
+        ("0000/romfs/Script/CTR_GardenPlus.msbp", vec![0]),
+        (
+            "0000/romfs/Font/Garden_msg_size16.bcfnt",
+            bcfnt_bytes(&widths),
+        ),
+    ])
+}
+
+fn citrustool(dir: &Path) -> Command {
+    let mut cmd = Command::cargo_bin("citrustool").unwrap();
+    cmd.env("CITRUSTOOL_CONFIG_DIR", dir.join("config"));
+    cmd.arg("text");
+    cmd
+}
+
+#[test]
+fn text_list_labels_files() {
+    let dir = project();
+    citrustool(dir.path())
+        .args(["list"])
+        .arg(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "profile: Animal Crossing: New Leaf",
+        ))
+        .stdout(predicate::str::contains(format!(
+            "Dialogue           {TALK}  2 parts, 4 messages"
+        )))
+        .stdout(predicate::str::contains(
+            "Message project    0000/romfs/Script/CTR_GardenPlus.msbp  shown, not edited",
+        ))
+        .stdout(predicate::str::contains("4 text files"));
+    citrustool(dir.path())
+        .args(["list", "--class", "strings"])
+        .arg(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 text file\n"));
+}
+
+#[test]
+fn text_show_prints_markup_and_fit() {
+    let dir = project();
+    citrustool(dir.path())
+        .arg("show")
+        .arg(dir.path())
+        .args(["NPC_Test.umsbt", "--part", "English", "--label", "001"])
+        .assert()
+        .success()
+        .stdout(predicate::str::diff(format!(
+            "{TALK} (Dialogue)\n[English] #0 001\n  Hello there\n  fit: page 1: 106 of 320 px\n"
+        )));
+}
+
+#[test]
+fn text_set_then_show() {
+    let dir = project();
+    citrustool(dir.path())
+        .arg("set")
+        .arg(dir.path())
+        .args([
+            "Script/Talk/NPC_Test.umsbt",
+            "--part",
+            "Spanish",
+            "--index",
+            "1",
+        ])
+        .args(["--text", "Hasta luego{page}amigo"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(format!(
+            "saved {TALK}: 1 message changed"
+        )));
+    citrustool(dir.path())
+        .arg("show")
+        .arg(dir.path())
+        .args(["NPC_Test.umsbt", "--part", "2", "--index", "1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("  Hasta luego{page}amigo\n"))
+        .stdout(predicate::str::contains("page 2: 50 of 320 px"));
+    // a line that is too wide is saved, with a warning
+    citrustool(dir.path())
+        .arg("set")
+        .arg(dir.path())
+        .args([
+            "NPC_Test.umsbt",
+            "--label",
+            "002",
+            "--text",
+            &"x".repeat(40),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "warning: page 1, line 1 is 80 px too wide",
+        ));
+    // bad markup changes nothing
+    citrustool(dir.path())
+        .arg("set")
+        .arg(dir.path())
+        .args(["NPC_Test.umsbt", "--label", "001", "--text", "oops{page"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("line 1, column 5"));
+}
+
+#[test]
+fn text_set_reads_stdin() {
+    let dir = project();
+    citrustool(dir.path())
+        .arg("set")
+        .arg(dir.path())
+        .args(["NPC_Test.umsbt", "--label", "002", "--text", "-"])
+        .write_stdin("See you\nsoon\n")
+        .assert()
+        .success();
+    citrustool(dir.path())
+        .arg("show")
+        .arg(dir.path())
+        .args(["NPC_Test.umsbt", "--part", "English", "--label", "002"])
+        .assert()
+        .stdout(predicate::str::contains("  See you\n  soon\n  fit"));
+}
+
+#[test]
+fn text_search_prints_hits() {
+    let dir = project();
+    citrustool(dir.path())
+        .arg("search")
+        .arg(dir.path())
+        .arg("HOLA")
+        .assert()
+        .success()
+        .stdout(predicate::str::diff(format!(
+            "{TALK} [Spanish] #0 001: Hola\n1 hit in 2 files\n"
+        )));
+}
+
+#[test]
+fn text_export_import_roundtrip() {
+    let dir = project();
+    let csv = dir.path().join("text.csv");
+    citrustool(dir.path())
+        .arg("export")
+        .arg(dir.path())
+        .arg("-o")
+        .arg(&csv)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("exported 5 messages"));
+    let edited = std::fs::read_to_string(&csv)
+        .unwrap()
+        .replace(",Bye\r\n", ",Goodbye\r\n");
+    std::fs::write(&csv, edited).unwrap();
+    citrustool(dir.path())
+        .arg("import")
+        .arg(dir.path())
+        .arg(&csv)
+        .arg("--apply")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "1 message changes\nwrote {TALK}\n"
+        )));
+    citrustool(dir.path())
+        .arg("search")
+        .arg(dir.path())
+        .arg("goodbye")
+        .assert()
+        .stdout(predicate::str::contains("1 hit "));
+}
+
+#[test]
+fn text_import_dry_run_by_default() {
+    let dir = project();
+    let csv = dir.path().join("in.csv");
+    std::fs::write(
+        &csv,
+        format!("file,part,label,index,original,text\r\n{TALK},English,001,0,,Hi\r\n{TALK},English,001,0,,{{oops\r\n"),
+    )
+    .unwrap();
+    citrustool(dir.path())
+        .arg("import")
+        .arg(dir.path())
+        .arg(&csv)
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains(
+            "error: line 3: the same message as line 2",
+        ))
+        .stdout(predicate::str::contains(format!("not written: {TALK}")))
+        .stderr(predicate::str::contains("some rows have errors"));
+    let good = dir.path().join("good.csv");
+    std::fs::write(
+        &good,
+        format!("file,part,label,index,original,text\r\n{TALK},English,001,0,,Hi\r\n"),
+    )
+    .unwrap();
+    citrustool(dir.path())
+        .arg("import")
+        .arg(dir.path())
+        .arg(&good)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("dry run: nothing was written"));
+    citrustool(dir.path())
+        .arg("search")
+        .arg(dir.path())
+        .arg("Hello")
+        .assert()
+        .stdout(predicate::str::contains("1 hit "));
+}
+
+#[test]
+fn text_check_exits_zero_on_warnings() {
+    let dir = project();
+    citrustool(dir.path())
+        .arg("set")
+        .arg(dir.path())
+        .args([
+            "NPC_Test.umsbt",
+            "--label",
+            "002",
+            "--text",
+            &"x".repeat(40),
+        ])
+        .assert()
+        .success();
+    citrustool(dir.path())
+        .arg("check")
+        .arg(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "{TALK} [English] #1: 1 line too wide (widest 400 of 320 px)"
+        )))
+        .stdout(predicate::str::contains("English is "))
+        .stdout(predicate::str::contains(
+            "checked 2 files: 1 line too wide, 1 size warning\n",
+        ));
+    std::fs::write(
+        dir.path().join("0000/romfs/Script/Str/Broken.umsbt"),
+        [1, 2],
+    )
+    .unwrap();
+    citrustool(dir.path())
+        .arg("check")
+        .arg(dir.path())
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains(
+            "error: 0000/romfs/Script/Str/Broken.umsbt",
+        ));
+}
+
+#[test]
+fn text_restore_file() {
+    let dir = project();
+    let before = std::fs::read(dir.path().join(TALK)).unwrap();
+    citrustool(dir.path())
+        .arg("restore")
+        .arg(dir.path())
+        .arg("NPC_Test.umsbt")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("nothing to restore"));
+    citrustool(dir.path())
+        .arg("set")
+        .arg(dir.path())
+        .args(["NPC_Test.umsbt", "--label", "001", "--text", "Changed"])
+        .assert()
+        .success();
+    citrustool(dir.path())
+        .arg("restore")
+        .arg(dir.path())
+        .args(["NPC_Test.umsbt", "--label", "001"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("restored message 0"));
+    citrustool(dir.path())
+        .arg("restore")
+        .arg(dir.path())
+        .arg("NPC_Test.umsbt")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("restored"));
+    assert_eq!(std::fs::read(dir.path().join(TALK)).unwrap(), before);
+}

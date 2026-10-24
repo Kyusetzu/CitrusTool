@@ -54,9 +54,15 @@ pub struct TagName {
     /// Where length-prefixed UTF-16 strings start in the parameter.
     #[serde(default)]
     pub strings_at: Option<usize>,
-    /// The characters a text box keeps for this variable.
-    #[serde(default)]
-    pub width_chars: u32,
+}
+
+/// The room the fit check keeps for a tag the game replaces with text.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Variable {
+    pub group: u16,
+    pub kind: u16,
+    /// Pixels at 100 %.
+    pub width: u32,
 }
 
 /// One game's (or the generic) profile.
@@ -79,6 +85,8 @@ pub struct Profile {
     pub classes: Vec<FileClass>,
     #[serde(default, rename = "tag")]
     pub tags: Vec<TagName>,
+    #[serde(default, rename = "variable")]
+    pub variables: Vec<Variable>,
 }
 
 const GENERIC: &str = include_str!("../profiles/generic.toml");
@@ -184,6 +192,14 @@ impl Profile {
         self.all_tags().find(|t| t.name == name)
     }
 
+    /// The room kept for variable (`group`, `kind`), if the profile knows it.
+    pub fn variable_width(&self, group: u16, kind: u16) -> Option<u32> {
+        self.variables
+            .iter()
+            .find(|v| v.group == group && v.kind == kind)
+            .map(|v| v.width)
+    }
+
     /// Whether tag (`group`, `kind`) breaks the page.
     pub fn is_page(&self, group: u16, kind: u16) -> bool {
         self.page_tag == (group, kind)
@@ -281,7 +297,9 @@ mod tests {
         assert!(!p.class_of("Script/Flow/a.msbf").unwrap().editable);
         assert_eq!(p.tag(7, 0).unwrap().name, "pause");
         assert_eq!(p.tag(0, 4).unwrap().name, "page", "generic names apply too");
-        assert_eq!(p.tag_named("player").unwrap().width_chars, 8);
+        assert_eq!(p.tag_named("player").unwrap().kind, 8);
+        assert_eq!(p.variable_width(5, 8), Some(80));
+        assert_eq!(p.variable_width(5, 30), None);
     }
 
     #[test]

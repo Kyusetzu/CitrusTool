@@ -1,0 +1,466 @@
+//! `citrustool text`: the game text of a project (CitrusTool-Text). Each command has a `*_text`
+//! function the front ends reuse; the CLI prints its result.
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+use anyhow::{Result, anyhow, bail};
+use citrustool_text::csv_io::{self, Scope};
+use citrustool_text::lms::TextFile;
+use citrustool_text::markup;
+use citrustool_text::measure::measure;
+use citrustool_text::project::TextProject;
+use citrustool_text::search::{self, Query};
+
+use crate::front::text::{class_word, fit_problems, fit_summary, open, save_summary};
+
+/// Which message of a file a command works on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Which {
+    Label(String),
+    Index(usize),
+}
+
+/// "1 hit", "2 hits".
+fn count(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+fn print(text: String) -> Result<()> {
+    io::stdout().write_all(text.as_bytes())?;
+    Ok(())
+}
+
+fn part_of(project: &TextProject, file: &TextFile, part: Option<&str>) -> Result<Option<usize>> {
+    let Some(name) = part else {
+        return Ok(None);
+    };
+    match project.profile.part_index(name) {
+        Some(p) if p < file.parts.len() => Ok(Some(p)),
+        _ => bail!(
+            "the file has no part {name:?}; its parts are {}",
+            (0..file.parts.len())
+                .map(|p| project.profile.part_name(p))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn index_of(file: &TextFile, part: usize, which: &Which) -> Result<usize> {
+    let msbt = &file.parts[part];
+    match which {
+        Which::Index(i) if *i < msbt.messages.len() => Ok(*i),
+        Which::Index(i) => bail!(
+            "there is no message {i} (the part has {})",
+            msbt.messages.len()
+        ),
+        Which::Label(label) => msbt
+            .labels
+            .iter()
+            .position(|l| l.as_deref() == Some(label.as_str()))
+            .ok_or_else(|| anyhow!("there is no message labelled {label:?}")),
+    }
+}
+
+/// The text files with their class, part and message counts.
+pub fn list_text(dir: &Path, class: Option<&str>) -> Result<String> {
+    let project = open(dir)?;
+    let mut out = format!("profile: {}\n", project.profile.name);
+    let mut listed = 0;
+    for entry in project.files() {
+        if class.is_some_and(|id| entry.class.as_ref().is_none_or(|c| c.id != id)) {
+            continue;
+        }
+        listed += 1;
+        let facts = if !entry.editable() {
+            "shown, not edited".to_string()
+        } else {
+            match project.load(&entry.path) {
+                Ok(file) => {
+                    let messages: usize = file.parts.iter().map(|p| p.messages.len()).sum();
+                    let changed = if entry.changed { ", changed" } else { "" };
+                    format!(
+                        "{}, {}{changed}",
+                        count(file.parts.len(), "part", "parts"),
+                        count(messages, "message", "messages")
+                    )
+                }
+                Err(err) => format!("cannot be read: {err}"),
+            }
+        };
+        out.push_str(&format!(
+            "{:<18} {}  {facts}\n",
+            class_word(&entry),
+            entry.path
+        ));
+    }
+    out.push_str(&format!("{}\n", count(listed, "text file", "text files")));
+    Ok(out)
+}
+
+pub fn run_list(dir: &Path, class: Option<&str>) -> Result<()> {
+    print(list_text(dir, class)?)
+}
+
+/// Messages as markup, each with its fit check.
+pub fn show_text(
+    dir: &Path,
+    file: &str,
+    part: Option<&str>,
+    which: Option<&Which>,
+) -> Result<String> {
+    let project = open(dir)?;
+    let path = project.find(file)?;
+    let text = project.load(&path)?;
+    let part = part_of(&project, &text, part)?;
+    let class = project.class_of(&path);
+    let text_box = class.and_then(|c| c.text_box.as_ref());
+    let font = class.and_then(|c| project.font(c));
+    let mut out = format!(
+        "{path} ({})\n",
+        class.map_or("Text file", |c| c.label.as_str())
+    );
+    for (p, msbt) in text.parts.iter().enumerate() {
+        if part.is_some_and(|only| only != p) {
+            continue;
+        }
+        let only = match which {
+            Some(which) => Some(index_of(&text, p, which)?),
+            None => None,
+        };
+        for (i, message) in msbt.messages.iter().enumerate() {
+            if only.is_some_and(|o| o != i) {
+                continue;
+            }
+            let label = msbt.labels[i].as_deref().unwrap_or("-");
+            out.push_str(&format!(
+                "[{}] #{i} {label}\n",
+                project.profile.part_name(p)
+            ));
+            for line in markup::print(message.tokens(), project.profile).split('\n') {
+                out.push_str(&format!("  {line}\n"));
+            }
+            if let (Some(text_box), Some(font)) = (text_box, font.as_ref()) {
+                let fit = measure(message.tokens(), project.profile, text_box, font);
+                out.push_str(&format!("  fit: {}\n", fit_summary(&fit)));
+                for problem in fit_problems(&fit) {
+                    out.push_str(&format!("  ! {problem}\n"));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn run_show(dir: &Path, file: &str, part: Option<&str>, which: Option<&Which>) -> Result<()> {
+    print(show_text(dir, file, part, which)?)
+}
+
+/// The messages that match, one per line.
+pub fn search_text(
+    dir: &Path,
+    query: &str,
+    class: Option<&str>,
+    part: Option<&str>,
+    markup: bool,
+    cancel: &dyn Fn() -> bool,
+) -> Result<String> {
+    let project = open(dir)?;
+    let part = match part {
+        Some(name) => Some(
+            project
+                .profile
+                .part_index(name)
+                .ok_or_else(|| anyhow!("there is no part {name:?}"))?,
+        ),
+        None => None,
+    };
+    let query = Query {
+        text: query.to_string(),
+        class: class.map(str::to_string),
+        part,
+        markup,
+    };
+    let mut out = String::new();
+    let summary = search::search(&project, &query, cancel, &mut |hit| {
+        out.push_str(&format!(
+            "{} [{}] #{} {}: {}\n",
+            hit.path,
+            project.profile.part_name(hit.part),
+            hit.index,
+            hit.label.as_deref().unwrap_or("-"),
+            hit.line
+        ));
+    });
+    for (path, why) in &summary.unreadable {
+        out.push_str(&format!("not searched: {path}: {why}\n"));
+    }
+    if summary.cancelled {
+        bail!("cancelled");
+    }
+    out.push_str(&format!(
+        "{} in {}\n",
+        count(summary.hits, "hit", "hits"),
+        count(summary.files, "file", "files")
+    ));
+    Ok(out)
+}
+
+pub fn run_search(
+    dir: &Path,
+    query: &str,
+    class: Option<&str>,
+    part: Option<&str>,
+    markup: bool,
+) -> Result<()> {
+    let cancel = citrus_core::output::Cancel::default();
+    crate::signals::install(&cancel)?;
+    print(search_text(dir, query, class, part, markup, &|| {
+        cancel.is_cancelled()
+    })?)
+}
+
+/// Writes the CSV and says how many messages it holds.
+pub fn export_text(
+    dir: &Path,
+    output: &Path,
+    class: Option<&str>,
+    file: Option<&str>,
+    replace: bool,
+) -> Result<String> {
+    let project = open(dir)?;
+    let file = match file {
+        Some(name) => Some(project.find(name)?),
+        None => None,
+    };
+    let scope = Scope {
+        class: class.map(str::to_string),
+        file,
+    };
+    let report = csv_io::export(&project, &scope, output, replace)?;
+    let mut out = format!(
+        "exported {} to {}\n",
+        count(report.rows, "message", "messages"),
+        output.display()
+    );
+    for (path, why) in &report.unreadable {
+        out.push_str(&format!("left out {path}: {why}\n"));
+    }
+    Ok(out)
+}
+
+pub fn run_export(
+    dir: &Path,
+    output: &Path,
+    class: Option<&str>,
+    file: Option<&str>,
+    replace: bool,
+) -> Result<()> {
+    print(export_text(dir, output, class, file, replace)?)
+}
+
+/// What an import changes (dry run) or changed, and whether any row has an error.
+pub fn import_text(dir: &Path, csv: &Path, apply: bool) -> Result<(String, bool)> {
+    let project = open(dir)?;
+    let report = csv_io::import(&project, csv, apply)?;
+    let mut out = match report.changed.len() {
+        1 => "1 message changes\n".to_string(),
+        n => format!("{n} messages change\n"),
+    };
+    for error in &report.errors {
+        out.push_str(&format!("error: line {}: {}\n", error.line, error.what));
+    }
+    for warning in &report.warnings {
+        out.push_str(&format!("warning: {warning}\n"));
+    }
+    for path in &report.skipped_files {
+        out.push_str(&format!("not written: {path} (a row has an error)\n"));
+    }
+    if apply {
+        for path in &report.written {
+            out.push_str(&format!("wrote {path}\n"));
+        }
+    } else if !report.changed.is_empty() {
+        out.push_str("dry run: nothing was written; add --apply to write\n");
+    }
+    Ok((out, !report.errors.is_empty()))
+}
+
+pub fn run_import(dir: &Path, csv: &Path, apply: bool) -> Result<()> {
+    let (out, errors) = import_text(dir, csv, apply)?;
+    print(out)?;
+    if errors {
+        bail!("some rows have errors");
+    }
+    Ok(())
+}
+
+/// Sets one message from markup and saves the file.
+pub fn set_text(
+    dir: &Path,
+    file: &str,
+    part: Option<&str>,
+    which: &Which,
+    markup_text: &str,
+) -> Result<String> {
+    let project = open(dir)?;
+    let path = project.find(file)?;
+    let mut text = project.load(&path)?;
+    let part = part_of(&project, &text, part)?.unwrap_or(0);
+    let index = index_of(&text, part, which)?;
+    let tokens = markup::parse(markup_text, project.profile)?;
+    text.parts[part].messages[index].set_tokens(tokens);
+    let report = project.save(&path, &text)?;
+    let mut out = format!("saved {path}: {}\n", save_summary(&report));
+    for warning in &report.warnings {
+        out.push_str(&format!("warning: {warning}\n"));
+    }
+    let class = project.class_of(&path);
+    if let (Some(text_box), Some(font)) = (
+        class.and_then(|c| c.text_box.as_ref()),
+        class.and_then(|c| project.font(c)),
+    ) {
+        let fit = measure(
+            text.parts[part].messages[index].tokens(),
+            project.profile,
+            text_box,
+            &font,
+        );
+        for problem in fit_problems(&fit) {
+            out.push_str(&format!("warning: {problem}\n"));
+        }
+    }
+    Ok(out)
+}
+
+pub fn run_set(
+    dir: &Path,
+    file: &str,
+    part: Option<&str>,
+    which: &Which,
+    markup_text: &str,
+) -> Result<()> {
+    let markup_text = if markup_text == "-" {
+        let mut text = String::new();
+        io::stdin().read_to_string(&mut text)?;
+        text.strip_suffix('\n').map(str::to_string).unwrap_or(text)
+    } else {
+        markup_text.to_string()
+    };
+    print(set_text(dir, file, part, which, &markup_text)?)
+}
+
+/// The lines too wide and the size warnings over the project; true when a file could not be read.
+pub fn check_text(dir: &Path, class: Option<&str>) -> Result<(String, bool)> {
+    let project = open(dir)?;
+    let mut out = String::new();
+    let (mut files, mut wide, mut sizes, mut unreadable) = (0, 0, 0, false);
+    for entry in project.files() {
+        let Some(entry_class) = entry.class.as_ref().filter(|c| c.editable) else {
+            continue;
+        };
+        if class.is_some_and(|id| id != entry_class.id) {
+            continue;
+        }
+        files += 1;
+        let text = match project.load(&entry.path) {
+            Ok(text) => text,
+            Err(err) => {
+                out.push_str(&format!("error: {}: {err}\n", entry.path));
+                unreadable = true;
+                continue;
+            }
+        };
+        if let (Some(text_box), Some(font)) =
+            (entry_class.text_box.as_ref(), project.font(entry_class))
+        {
+            for (p, msbt) in text.parts.iter().enumerate() {
+                for (i, message) in msbt.messages.iter().enumerate() {
+                    let fit = measure(message.tokens(), project.profile, text_box, &font);
+                    let over = fit.over_count();
+                    if over > 0 {
+                        wide += over;
+                        let widest = fit
+                            .pages
+                            .iter()
+                            .flatten()
+                            .map(|l| l.width)
+                            .max()
+                            .unwrap_or(0);
+                        out.push_str(&format!(
+                            "{} [{}] #{i}: {} too wide (widest {widest} of {} px)\n",
+                            entry.path,
+                            project.profile.part_name(p),
+                            count(over, "line", "lines"),
+                            text_box.width
+                        ));
+                    }
+                }
+            }
+        }
+        if entry.changed {
+            let report = project.report(&entry.path, &text)?;
+            for warning in &report.warnings {
+                sizes += 1;
+                out.push_str(&format!("{}: {warning}\n", entry.path));
+            }
+        }
+    }
+    out.push_str(&format!(
+        "checked {}: {} too wide, {}\n",
+        count(files, "file", "files"),
+        count(wide, "line", "lines"),
+        count(sizes, "size warning", "size warnings")
+    ));
+    Ok((out, unreadable))
+}
+
+pub fn run_check(dir: &Path, class: Option<&str>) -> Result<()> {
+    let (out, unreadable) = check_text(dir, class)?;
+    print(out)?;
+    if unreadable {
+        bail!("some text files could not be read");
+    }
+    Ok(())
+}
+
+/// Puts the original of a file, or of one message, back.
+pub fn restore_text(
+    dir: &Path,
+    file: &str,
+    part: Option<&str>,
+    which: Option<&Which>,
+) -> Result<String> {
+    let project = open(dir)?;
+    let path = project.find(file)?;
+    match which {
+        Some(which) => {
+            let text = project.load(&path)?;
+            let part = part_of(&project, &text, part)?.unwrap_or(0);
+            let index = index_of(&text, part, which)?;
+            let report = project.restore_message(&path, part, index)?;
+            Ok(format!(
+                "restored message {index} of {path}: {}\n",
+                save_summary(&report)
+            ))
+        }
+        None if project.restore_file(&path)? => Ok(format!("restored {path} as unpacked\n")),
+        None => Ok(format!(
+            "nothing to restore: {path} was never saved by CitrusTool-Text\n"
+        )),
+    }
+}
+
+pub fn run_restore(
+    dir: &Path,
+    file: &str,
+    part: Option<&str>,
+    which: Option<&Which>,
+) -> Result<()> {
+    print(restore_text(dir, file, part, which)?)
+}

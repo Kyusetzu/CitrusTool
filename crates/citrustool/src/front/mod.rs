@@ -10,6 +10,7 @@ pub mod requests;
 pub mod settings;
 pub mod setup;
 pub mod summary;
+pub mod text;
 pub mod title;
 pub mod tone;
 

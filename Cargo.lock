@@ -796,6 +796,7 @@ dependencies = [
  "assert_cmd",
  "citrus-core",
  "citrustool",
+ "citrustool-text",
  "clap",
  "ctrlc",
  "libc",

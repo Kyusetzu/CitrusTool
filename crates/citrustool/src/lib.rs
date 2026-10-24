@@ -17,6 +17,7 @@ pub mod ops;
 pub mod plain_cmd;
 pub mod send_cmd;
 pub mod signals;
+pub mod text_cmd;
 pub mod verify_cmd;
 
 /// Whether `err` is a cancellation by Ctrl+C or SIGTERM.

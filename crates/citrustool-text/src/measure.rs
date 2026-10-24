@@ -75,9 +75,8 @@ pub fn measure(tokens: &[Token], profile: &Profile, text_box: &TextBox, font: &F
                     fit.pages.push(std::mem::take(&mut page));
                 } else if size_tag == Some((*group, *kind)) && params.len() >= 2 {
                     scale = f64::from(u16::from_le_bytes([params[0], params[1]])) / 100.0;
-                } else if let Some(named) = profile.tag(*group, *kind).filter(|t| t.width_chars > 0)
-                {
-                    width += f64::from(named.width_chars * font.widest()) * scale;
+                } else if let Some(room) = profile.variable_width(*group, *kind) {
+                    width += f64::from(room) * scale;
                 } else if profile.variable_groups.contains(group) {
                     let note = "a variable is not counted".to_string();
                     if !fit.notes.contains(&note) {
@@ -162,7 +161,7 @@ mod tests {
     #[test]
     fn variable_reserves_its_width() {
         let f = fit("hi {player}", Some(3), 320);
-        assert_eq!(widths(&f), vec![vec![20 + 4 + 8 * 10]]);
+        assert_eq!(widths(&f), vec![vec![20 + 4 + 80]]);
         assert!(f.notes.is_empty());
     }
 

@@ -68,15 +68,55 @@ kind = 18
 name = "forms"
 strings_at = 2
 
-# Player name and town name: the box keeps room for 8 characters.
 [[tag]]
 group = 5
 kind = 8
 name = "player"
-width_chars = 8
 
 [[tag]]
 group = 5
 kind = 5
 name = "town"
-width_chars = 8
+
+# The room the fit check keeps for text the game fills in: the least room the original
+# translations leave beside each variable in a dialogue line (measured over all five languages,
+# rounded down to 8 px), so the originals fit and longer edits are caught.
+[[variable]]
+group = 5
+kind = 8
+width = 80
+
+[[variable]]
+group = 5
+kind = 5
+width = 80
+
+[[variable]]
+group = 5
+kind = 0
+width = 88
+
+[[variable]]
+group = 5
+kind = 1
+width = 88
+
+[[variable]]
+group = 5
+kind = 6
+width = 96
+
+[[variable]]
+group = 5
+kind = 7
+width = 104
+
+[[variable]]
+group = 5
+kind = 16
+width = 160
+
+[[variable]]
+group = 5
+kind = 19
+width = 144

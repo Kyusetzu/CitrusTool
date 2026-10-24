@@ -13,6 +13,7 @@ test-support = ["citrus-core/test-support"]
 tempfile.workspace = true
 anyhow.workspace = true
 citrus-core.workspace = true
+citrustool-text.workspace = true
 clap.workspace = true
 serde.workspace = true
 sha2.workspace = true

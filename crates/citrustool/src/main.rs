@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use citrustool::keys_cmd::ExportFormat;
 use citrustool::{
     build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, info_cmd, is_cancelled, keys_cmd,
-    layeredfs_cmd, new_cmd, send_cmd, signals, verify_cmd,
+    layeredfs_cmd, new_cmd, send_cmd, signals, text_cmd, verify_cmd,
 };
 
 #[derive(Parser)]
@@ -194,9 +194,131 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         keys: Option<PathBuf>,
     },
+    /// Game text (CitrusTool-Text): list, show, search, edit, export and import messages
+    #[command(subcommand)]
+    Text(TextCommand),
     /// Work with the key file
     #[command(subcommand)]
     Keys(KeysCommand),
+}
+
+/// Which message: by label or by index (one of the two).
+#[derive(clap::Args)]
+#[group(multiple = false)]
+struct MessageArgs {
+    /// The message's label
+    #[arg(long, value_name = "LABEL")]
+    label: Option<String>,
+    /// The message's index (for files without labels)
+    #[arg(long, value_name = "N")]
+    index: Option<usize>,
+}
+
+impl MessageArgs {
+    fn which(&self) -> Option<text_cmd::Which> {
+        match (&self.label, self.index) {
+            (Some(label), _) => Some(text_cmd::Which::Label(label.clone())),
+            (None, Some(index)) => Some(text_cmd::Which::Index(index)),
+            (None, None) => None,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum TextCommand {
+    /// List the project's text files with their kind, parts and message counts
+    List {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// Only files of this class (dialogue, strings, letter, …)
+        #[arg(long, value_name = "CLASS")]
+        class: Option<String>,
+    },
+    /// Show messages as markup, with the check whether each line fits the text box
+    Show {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// The text file: its path, its RomFS path, or its name
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// Only this part (a language name, or its number)
+        #[arg(long, value_name = "PART")]
+        part: Option<String>,
+        #[command(flatten)]
+        message: MessageArgs,
+    },
+    /// Search the text of all files
+    Search {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "QUERY")]
+        query: String,
+        #[arg(long, value_name = "CLASS")]
+        class: Option<String>,
+        #[arg(long, value_name = "PART")]
+        part: Option<String>,
+        /// Search the markup (tags included) instead of the plain text
+        #[arg(long)]
+        markup: bool,
+    },
+    /// Export the text as CSV for translating
+    Export {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(short, long, value_name = "CSV")]
+        output: PathBuf,
+        #[arg(long, value_name = "CLASS")]
+        class: Option<String>,
+        /// Only this text file
+        #[arg(long, value_name = "FILE")]
+        file: Option<String>,
+        /// Replace CSV if it already exists
+        #[arg(long)]
+        force: bool,
+    },
+    /// Import a CSV made by export: shows what changes, and writes with --apply
+    Import {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "CSV")]
+        csv: PathBuf,
+        /// Write the files whose rows have no errors
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Set one message from markup and save the file
+    Set {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// The part to change (the first one when left out)
+        #[arg(long, value_name = "PART")]
+        part: Option<String>,
+        #[command(flatten)]
+        message: MessageArgs,
+        /// The new text as markup, or - to read it from standard input
+        #[arg(long, value_name = "MARKUP", allow_hyphen_values = true)]
+        text: String,
+    },
+    /// Check every message against its text box and every saved file against its size
+    Check {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(long, value_name = "CLASS")]
+        class: Option<String>,
+    },
+    /// Put the original of a file (or with --label/--index, of one message) back
+    Restore {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+        #[arg(long, value_name = "PART")]
+        part: Option<String>,
+        #[command(flatten)]
+        message: MessageArgs,
+    },
 }
 
 #[derive(Subcommand)]
@@ -251,6 +373,56 @@ enum BuildAs {
     Cia,
     /// A CCI (CIA projects of games only)
     Cci,
+}
+
+fn run_text(command: TextCommand) -> anyhow::Result<()> {
+    match command {
+        TextCommand::List { project, class } => text_cmd::run_list(&project, class.as_deref()),
+        TextCommand::Show {
+            project,
+            file,
+            part,
+            message,
+        } => text_cmd::run_show(&project, &file, part.as_deref(), message.which().as_ref()),
+        TextCommand::Search {
+            project,
+            query,
+            class,
+            part,
+            markup,
+        } => text_cmd::run_search(&project, &query, class.as_deref(), part.as_deref(), markup),
+        TextCommand::Export {
+            project,
+            output,
+            class,
+            file,
+            force,
+        } => text_cmd::run_export(&project, &output, class.as_deref(), file.as_deref(), force),
+        TextCommand::Import {
+            project,
+            csv,
+            apply,
+        } => text_cmd::run_import(&project, &csv, apply),
+        TextCommand::Set {
+            project,
+            file,
+            part,
+            message,
+            text,
+        } => {
+            let which = message
+                .which()
+                .ok_or_else(|| anyhow::anyhow!("say which message: --label or --index"))?;
+            text_cmd::run_set(&project, &file, part.as_deref(), &which, &text)
+        }
+        TextCommand::Check { project, class } => text_cmd::run_check(&project, class.as_deref()),
+        TextCommand::Restore {
+            project,
+            file,
+            part,
+            message,
+        } => text_cmd::run_restore(&project, &file, part.as_deref(), message.which().as_ref()),
+    }
 }
 
 fn main() -> ExitCode {
@@ -343,6 +515,7 @@ fn main() -> ExitCode {
                 force,
             },
         ),
+        Command::Text(command) => run_text(command),
         Command::Keys(KeysCommand::Status { keys }) => keys_cmd::run_status(keys.as_deref()),
         Command::Keys(KeysCommand::Import { file, force }) => keys_cmd::run_import(&file, force),
         Command::Keys(KeysCommand::Export {
