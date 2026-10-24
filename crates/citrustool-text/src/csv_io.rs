@@ -1,0 +1,358 @@
+//! Export and import of a project's text as CSV (RFC 4180, UTF-8): one row per message and
+//! part, with the columns `file,part,label,index,original,text`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+use crate::TextError;
+use crate::bcfnt::FontWidths;
+use crate::lms::TextFile;
+use crate::markup;
+use crate::measure::measure;
+use crate::project::TextProject;
+
+/// The header row.
+pub const COLUMNS: [&str; 6] = ["file", "part", "label", "index", "original", "text"];
+
+/// What to export: everything, one class, or one file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Scope {
+    pub class: Option<String>,
+    pub file: Option<String>,
+}
+
+/// One row an import changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowRef {
+    /// The CSV line the row starts on (1 is the header).
+    pub line: usize,
+    pub file: String,
+    pub part: usize,
+    pub index: usize,
+}
+
+/// One row an import cannot take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowError {
+    pub line: usize,
+    pub what: String,
+}
+
+/// What an import does (dry run) or did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ImportReport {
+    pub changed: Vec<RowRef>,
+    pub errors: Vec<RowError>,
+    pub warnings: Vec<String>,
+    /// Files written (only when applying).
+    pub written: Vec<String>,
+    /// Files left untouched because one of their rows has an error.
+    pub skipped_files: Vec<String>,
+}
+
+/// Writes the CSV of `scope` to `out`; returns the number of rows.
+pub fn export(
+    project: &TextProject,
+    scope: &Scope,
+    out: &Path,
+    replace: bool,
+) -> Result<usize, TextError> {
+    let mut text = write_record(&COLUMNS);
+    let mut rows = 0;
+    for entry in project.files() {
+        let Some(class) = entry.class.as_ref().filter(|c| c.editable) else {
+            continue;
+        };
+        if scope.class.as_ref().is_some_and(|id| *id != class.id)
+            || scope.file.as_ref().is_some_and(|f| *f != entry.path)
+        {
+            continue;
+        }
+        let Ok(file) = project.load(&entry.path) else {
+            continue;
+        };
+        let original = project
+            .original(&entry.path)?
+            .unwrap_or_else(|| file.clone());
+        for (p, part) in file.parts.iter().enumerate() {
+            let part_name = project.profile.part_name(p);
+            for (i, message) in part.messages.iter().enumerate() {
+                let before = original
+                    .parts
+                    .get(p)
+                    .and_then(|o| o.messages.get(i))
+                    .unwrap_or(message);
+                let label = part.labels.get(i).cloned().flatten().unwrap_or_default();
+                text.push_str(&write_record(&[
+                    &entry.path,
+                    &part_name,
+                    &label,
+                    &i.to_string(),
+                    &markup::print(before.tokens(), project.profile),
+                    &markup::print(message.tokens(), project.profile),
+                ]));
+                rows += 1;
+            }
+        }
+    }
+    citrus_core::output::write_file_atomic(
+        out,
+        &[],
+        citrus_core::output::WriteOptions {
+            force: replace,
+            private: false,
+        },
+        |w| w.write_all(text.as_bytes()),
+    )?;
+    Ok(rows)
+}
+
+/// Reads the CSV at `csv` and, with `apply`, writes the files whose rows all take.
+pub fn import(project: &TextProject, csv: &Path, apply: bool) -> Result<ImportReport, TextError> {
+    let text = std::fs::read_to_string(csv).map_err(|source| TextError::Io {
+        path: csv.to_path_buf(),
+        source,
+    })?;
+    let mut records = read_records(&text)?.into_iter();
+    let (_, header) = records
+        .next()
+        .ok_or_else(|| TextError::format("CSV", "the file is empty"))?;
+    let mut column = [0usize; 6];
+    for (k, name) in COLUMNS.iter().enumerate() {
+        column[k] = header
+            .iter()
+            .position(|h| h.trim() == *name)
+            .ok_or_else(|| TextError::format("CSV", format!("there is no column `{name}`")))?;
+    }
+    let mut report = ImportReport::default();
+    let mut files: BTreeMap<String, Option<TextFile>> = BTreeMap::new();
+    let mut bad: BTreeSet<String> = BTreeSet::new();
+    let mut touched: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen: HashMap<(String, usize, usize), usize> = HashMap::new();
+    let mut fonts: HashMap<String, Option<FontWidths>> = HashMap::new();
+    for (line, fields) in records {
+        let field = |k: usize| fields.get(column[k]).map(String::as_str).unwrap_or("");
+        let path = field(0).to_string();
+        let mut fail = |what: String, bad: &mut BTreeSet<String>, loaded: bool| {
+            report.errors.push(RowError { line, what });
+            if loaded {
+                bad.insert(path.clone());
+            }
+        };
+        let file = files
+            .entry(path.clone())
+            .or_insert_with(|| project.load(&path).ok());
+        let Some(file) = file.as_mut() else {
+            fail(
+                format!("`{path}` is not a text file of the project"),
+                &mut bad,
+                false,
+            );
+            continue;
+        };
+        let Some(part) = project
+            .profile
+            .part_index(field(1))
+            .filter(|&p| p < file.parts.len())
+        else {
+            fail(
+                format!("`{}` is not a part of `{path}`", field(1)),
+                &mut bad,
+                true,
+            );
+            continue;
+        };
+        let Some(index) = field(3)
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|&i| i < file.parts[part].messages.len())
+        else {
+            fail(
+                format!("`{}` is not a message index of `{path}`", field(3)),
+                &mut bad,
+                true,
+            );
+            continue;
+        };
+        let label = file.parts[part].labels[index].clone().unwrap_or_default();
+        if !field(2).is_empty() && field(2) != label {
+            fail(
+                format!(
+                    "the label `{}` does not match the file's `{label}`",
+                    field(2)
+                ),
+                &mut bad,
+                true,
+            );
+            continue;
+        }
+        if let Some(first) = seen.insert((path.clone(), part, index), line) {
+            fail(format!("the same message as line {first}"), &mut bad, true);
+            continue;
+        }
+        let message = &mut file.parts[part].messages[index];
+        if markup::print(message.tokens(), project.profile) == field(5) {
+            continue;
+        }
+        let tokens = match markup::parse(field(5), project.profile) {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                fail(err.to_string(), &mut bad, true);
+                continue;
+            }
+        };
+        message.set_tokens(tokens);
+        if !file.parts[part]
+            .encoding
+            .can_encode(&file.parts[part].messages[index].plain_text())
+        {
+            fail(
+                "the file stores only Latin-1 characters".into(),
+                &mut bad,
+                true,
+            );
+            continue;
+        }
+        if let Some(class) = project.class_of(&path) {
+            if let Some(text_box) = &class.text_box {
+                let font = fonts
+                    .entry(class.id.clone())
+                    .or_insert_with(|| project.font(class));
+                if let Some(font) = font {
+                    let fit = measure(
+                        file.parts[part].messages[index].tokens(),
+                        project.profile,
+                        text_box,
+                        font,
+                    );
+                    if fit.over_count() > 0 {
+                        report.warnings.push(format!(
+                            "line {line}: {} line(s) wider than {} px",
+                            fit.over_count(),
+                            text_box.width
+                        ));
+                    }
+                }
+            }
+        }
+        touched.entry(path.clone()).or_insert(line);
+        report.changed.push(RowRef {
+            line,
+            file: path,
+            part,
+            index,
+        });
+    }
+    for (path, first_line) in &touched {
+        if bad.contains(path) {
+            continue;
+        }
+        let Some(Some(file)) = files.get(path) else {
+            continue;
+        };
+        let result = if apply {
+            project.save(path, file)
+        } else {
+            project.report(path, file)
+        };
+        match result {
+            Ok(saved) => {
+                report
+                    .warnings
+                    .extend(saved.warnings.iter().map(|w| format!("{path}: {w}")));
+                if apply {
+                    report.written.push(path.clone());
+                }
+            }
+            Err(err) => {
+                report.errors.push(RowError {
+                    line: *first_line,
+                    what: err.to_string(),
+                });
+                bad.insert(path.clone());
+            }
+        }
+    }
+    report.skipped_files = bad.into_iter().collect();
+    report.errors.sort_by_key(|e| e.line);
+    Ok(report)
+}
+
+/// The fields of each record, with the line each starts on.
+pub fn read_records(text: &str) -> Result<Vec<(usize, Vec<String>)>, TextError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut records = Vec::new();
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut chars = text.chars().peekable();
+    let (mut line, mut start) = (1, 1);
+    let mut quoted = false;
+    let mut any = false;
+    while let Some(c) = chars.next() {
+        any = true;
+        if quoted {
+            match c {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => quoted = false,
+                c => {
+                    if c == '\n' {
+                        line += 1;
+                    }
+                    field.push(c);
+                }
+            }
+            continue;
+        }
+        match c {
+            '"' if field.is_empty() => quoted = true,
+            ',' => fields.push(std::mem::take(&mut field)),
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' => {
+                fields.push(std::mem::take(&mut field));
+                records.push((start, std::mem::take(&mut fields)));
+                line += 1;
+                start = line;
+                any = false;
+            }
+            c => field.push(c),
+        }
+    }
+    if quoted {
+        return Err(TextError::format(
+            "CSV",
+            format!("a quoted field from line {start} is not closed"),
+        ));
+    }
+    if any {
+        fields.push(field);
+        records.push((start, fields));
+    }
+    Ok(records)
+}
+
+/// One CSV record, with a CRLF line end.
+pub fn write_record(fields: &[&str]) -> String {
+    let mut out = String::new();
+    for (k, field) in fields.iter().enumerate() {
+        if k > 0 {
+            out.push(',');
+        }
+        if field.contains([',', '"', '\n', '\r']) {
+            out.push('"');
+            out.push_str(&field.replace('"', "\"\""));
+            out.push('"');
+        } else {
+            out.push_str(field);
+        }
+    }
+    out.push_str("\r\n");
+    out
+}
+
+#[cfg(test)]
+#[path = "csv_tests.rs"]
+mod tests;

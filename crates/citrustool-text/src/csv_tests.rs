@@ -1,0 +1,198 @@
+use super::*;
+use crate::lms::Token;
+use crate::testing::{msbt_bytes, msbt_raw, project_with, text, umsbt_bytes};
+
+const TALK: &str = "0000/romfs/Script/Talk/A.umsbt";
+const STR: &str = "0000/romfs/Script/Str/B.umsbt";
+
+fn project() -> (tempfile::TempDir, TextProject) {
+    let talk = umsbt_bytes(&[
+        msbt_bytes(&[("001", "Hello, \"you\"\nthere"), ("002", "Bye")]),
+        msbt_bytes(&[("001", "Hola"), ("002", "Adios")]),
+    ]);
+    let strings = umsbt_bytes(&[msbt_raw(None, &[text("Apple"), text("Pear")], &[])]);
+    let dir = project_with(&[(TALK, talk), (STR, strings)]);
+    let project = TextProject::open(dir.path(), Some(0x0004_0000_0019_8F00)).unwrap();
+    (dir, project)
+}
+
+fn csv(dir: &tempfile::TempDir, rows: &[[&str; 6]]) -> std::path::PathBuf {
+    let path = dir.path().join("in.csv");
+    let mut text = write_record(&COLUMNS);
+    for row in rows {
+        text.push_str(&write_record(row));
+    }
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn records_quote_and_unquote() {
+    let line = write_record(&["a", "b,c", "say \"hi\"", "two\nlines", ""]);
+    assert_eq!(line, "a,\"b,c\",\"say \"\"hi\"\"\",\"two\nlines\",\r\n");
+    let parsed = read_records(&format!("\u{feff}x,y\r\n{line}last,row")).unwrap();
+    assert_eq!(parsed[0], (1, vec!["x".to_string(), "y".to_string()]));
+    assert_eq!(parsed[1].0, 2);
+    assert_eq!(
+        parsed[1].1,
+        vec!["a", "b,c", "say \"hi\"", "two\nlines", ""]
+    );
+    assert_eq!(parsed[2], (4, vec!["last".to_string(), "row".to_string()]));
+    assert!(read_records("\"open").is_err());
+}
+
+#[test]
+fn export_then_import_unchanged_changes_nothing() {
+    let (dir, project) = project();
+    let out = dir.path().join("all.csv");
+    assert_eq!(export(&project, &Scope::default(), &out, false).unwrap(), 6);
+    let report = import(&project, &out, true).unwrap();
+    assert_eq!(report, ImportReport::default());
+    // the file exists now: only with replace
+    assert!(export(&project, &Scope::default(), &out, false).is_err());
+    assert_eq!(
+        export(
+            &project,
+            &Scope {
+                class: Some("strings".into()),
+                file: None
+            },
+            &out,
+            true
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        export(
+            &project,
+            &Scope {
+                class: None,
+                file: Some(TALK.into())
+            },
+            &out,
+            true
+        )
+        .unwrap(),
+        4
+    );
+}
+
+#[test]
+fn import_dry_run_writes_nothing() {
+    let (dir, project) = project();
+    let before = std::fs::read(dir.path().join(TALK)).unwrap();
+    let path = csv(&dir, &[[TALK, "English", "002", "1", "Bye", "Goodbye"]]);
+    let report = import(&project, &path, false).unwrap();
+    assert_eq!(
+        report.changed,
+        vec![RowRef {
+            line: 2,
+            file: TALK.into(),
+            part: 0,
+            index: 1
+        }]
+    );
+    assert!(report.written.is_empty());
+    assert_eq!(std::fs::read(dir.path().join(TALK)).unwrap(), before);
+}
+
+#[test]
+fn import_applies_only_files_without_errors() {
+    let (dir, project) = project();
+    let path = csv(
+        &dir,
+        &[
+            [TALK, "Spanish", "002", "1", "", "Chao"],
+            [STR, "English", "", "0", "", "Apfel{"],
+            [STR, "English", "", "1", "", "Birne"],
+        ],
+    );
+    let report = import(&project, &path, true).unwrap();
+    assert_eq!(report.written, vec![TALK.to_string()]);
+    assert_eq!(report.skipped_files, vec![STR.to_string()]);
+    assert_eq!(
+        project.load(TALK).unwrap().parts[1].messages[1].plain_text(),
+        "Chao"
+    );
+    assert_eq!(
+        project.load(STR).unwrap().parts[0].messages[1].plain_text(),
+        "Pear"
+    );
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].line, 3);
+    assert!(
+        report.errors[0].what.contains("line 1, column 6"),
+        "{}",
+        report.errors[0].what
+    );
+}
+
+#[test]
+fn import_reports_missing_file_changed_label_duplicate_and_bad_markup() {
+    let (dir, project) = project();
+    let path = csv(
+        &dir,
+        &[
+            [
+                "0000/romfs/Script/Talk/None.umsbt",
+                "English",
+                "001",
+                "0",
+                "",
+                "x",
+            ],
+            [TALK, "English", "009", "0", "", "x"],
+            [TALK, "Klingon", "001", "0", "", "x"],
+            [TALK, "English", "001", "7", "", "x"],
+            [TALK, "English", "001", "zero", "", "x"],
+            [TALK, "English", "002", "1", "", "one"],
+            [TALK, "English", "002", "1", "", "two"],
+        ],
+    );
+    let report = import(&project, &path, true).unwrap();
+    let lines: Vec<usize> = report.errors.iter().map(|e| e.line).collect();
+    assert_eq!(lines, vec![2, 3, 4, 5, 6, 8], "{:?}", report.errors);
+    assert!(report.errors[1].what.contains("label"));
+    assert!(
+        report.errors[5].what.contains("line 7"),
+        "names the first row: {}",
+        report.errors[5].what
+    );
+    assert!(report.written.is_empty());
+    let bad_header = dir.path().join("bad.csv");
+    std::fs::write(&bad_header, "file,text\r\n").unwrap();
+    assert!(import(&project, &bad_header, false).is_err());
+}
+
+#[test]
+fn original_column_comes_from_the_backup() {
+    let (dir, project) = project();
+    let mut file = project.load(TALK).unwrap();
+    file.parts[0].messages[1].set_tokens(vec![Token::Text("Later".into())]);
+    project.save(TALK, &file).unwrap();
+    let out = dir.path().join("t.csv");
+    export(
+        &project,
+        &Scope {
+            class: None,
+            file: Some(TALK.into()),
+        },
+        &out,
+        false,
+    )
+    .unwrap();
+    let rows = read_records(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let row = &rows[2].1;
+    assert_eq!(
+        row,
+        &vec![
+            TALK.to_string(),
+            "English".into(),
+            "002".into(),
+            "1".into(),
+            "Bye".into(),
+            "Later".into()
+        ]
+    );
+}
