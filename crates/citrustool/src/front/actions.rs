@@ -1,0 +1,185 @@
+//! The quick actions of a selection: what can be done with it, in the order a front end lists
+//! them, with the key letter that chooses each one.
+
+use citrus_core::detect::FileKind;
+
+use crate::front::listing::{EntryKind, extractable};
+
+/// One thing the selection can do; choosing it shows its editor (Info and Verify run at once).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickAction {
+    Unpack,
+    Info,
+    Verify,
+    Send,
+    Elf,
+    Build,
+    Mod,
+    Files,
+    New,
+    Decompress,
+}
+
+impl QuickAction {
+    /// The label every front end uses.
+    pub fn label(self) -> &'static str {
+        match self {
+            QuickAction::Unpack => "Unpack",
+            QuickAction::Info => "Info",
+            QuickAction::Verify => "Verify",
+            QuickAction::Send => "Send to 3DS",
+            QuickAction::Elf => "Code for Ghidra",
+            QuickAction::Build => "Build",
+            QuickAction::Mod => "As a mod",
+            QuickAction::Files => "Files",
+            QuickAction::New => "New project",
+            QuickAction::Decompress => "Decompress",
+        }
+    }
+
+    /// The key that chooses it (as in the TUI): decompressing is the code's unpacking.
+    pub fn key(self) -> char {
+        match self {
+            QuickAction::Unpack | QuickAction::Decompress => 'X',
+            QuickAction::Info => 'I',
+            QuickAction::Verify => 'V',
+            QuickAction::Send => 'T',
+            QuickAction::Elf => 'E',
+            QuickAction::Build => 'B',
+            QuickAction::Mod => 'M',
+            QuickAction::Files => 'F',
+            QuickAction::New => 'N',
+        }
+    }
+
+    /// Whether choosing it runs it: Info and Verify have no options.
+    pub fn runs_at_once(self) -> bool {
+        matches!(self, QuickAction::Info | QuickAction::Verify)
+    }
+}
+
+/// The quick actions of a selection of `kind`; `elf_allowed` says whether a project has code to
+/// export.
+pub fn quick_actions(kind: &EntryKind, elf_allowed: bool) -> Vec<QuickAction> {
+    use QuickAction::*;
+    match kind {
+        EntryKind::Title(FileKind::Cia) => vec![Unpack, Info, Verify, Send, Elf],
+        EntryKind::Title(FileKind::Ncch) => vec![Unpack, Info, Verify, Elf],
+        EntryKind::Title(kind) if extractable(*kind) => vec![Unpack, Info, Verify],
+        EntryKind::Title(_) => vec![Info, Verify],
+        EntryKind::Project if elf_allowed => vec![Build, Mod, Files, Elf, Info],
+        EntryKind::Project => vec![Build, Mod, Files, Info],
+        EntryKind::Elf => vec![New],
+        EntryKind::Code => vec![Decompress],
+        _ => Vec::new(),
+    }
+}
+
+/// The action a new selection of `kind` shows first.
+pub fn default_action(kind: &EntryKind) -> Option<QuickAction> {
+    quick_actions(kind, false).first().copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn actions(kind: EntryKind) -> Vec<QuickAction> {
+        quick_actions(&kind, false)
+    }
+
+    #[test]
+    fn actions_follow_the_table() {
+        use QuickAction::*;
+        assert_eq!(
+            actions(EntryKind::Title(FileKind::Cia)),
+            [Unpack, Info, Verify, Send, Elf]
+        );
+        assert_eq!(
+            actions(EntryKind::Title(FileKind::Ncch)),
+            [Unpack, Info, Verify, Elf]
+        );
+        for kind in [
+            FileKind::Ncsd,
+            FileKind::ExeFs,
+            FileKind::RomFs,
+            FileKind::Ivfc,
+            FileKind::Firm,
+        ] {
+            assert_eq!(
+                actions(EntryKind::Title(kind)),
+                [Unpack, Info, Verify],
+                "{kind}"
+            );
+        }
+        for kind in [
+            FileKind::Tmd,
+            FileKind::Ticket,
+            FileKind::Certificate,
+            FileKind::Crr,
+            FileKind::Cro,
+            FileKind::Smdh,
+        ] {
+            assert_eq!(actions(EntryKind::Title(kind)), [Info, Verify], "{kind}");
+        }
+        assert_eq!(
+            quick_actions(&EntryKind::Project, true),
+            [Build, Mod, Files, Elf, Info]
+        );
+        assert_eq!(
+            quick_actions(&EntryKind::Project, false),
+            [Build, Mod, Files, Info]
+        );
+        assert_eq!(actions(EntryKind::Elf), [New]);
+        assert_eq!(actions(EntryKind::Code), [Decompress]);
+        for kind in [
+            EntryKind::Folder,
+            EntryKind::Parent,
+            EntryKind::Other,
+            EntryKind::Pending,
+        ] {
+            assert!(actions(kind.clone()).is_empty(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn defaults_per_kind() {
+        use QuickAction::*;
+        assert_eq!(
+            default_action(&EntryKind::Title(FileKind::Cia)),
+            Some(Unpack)
+        );
+        assert_eq!(default_action(&EntryKind::Title(FileKind::Tmd)), Some(Info));
+        assert_eq!(default_action(&EntryKind::Project), Some(Build));
+        assert_eq!(default_action(&EntryKind::Elf), Some(New));
+        assert_eq!(default_action(&EntryKind::Code), Some(Decompress));
+        assert_eq!(default_action(&EntryKind::Folder), None);
+    }
+
+    #[test]
+    fn labels_and_letters() {
+        use QuickAction::*;
+        let all = [
+            Unpack, Info, Verify, Send, Elf, Build, Mod, Files, New, Decompress,
+        ];
+        let labels: Vec<&str> = all.iter().map(|a| a.label()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Unpack",
+                "Info",
+                "Verify",
+                "Send to 3DS",
+                "Code for Ghidra",
+                "Build",
+                "As a mod",
+                "Files",
+                "New project",
+                "Decompress"
+            ]
+        );
+        let keys: String = all.iter().map(|a| a.key()).collect();
+        assert_eq!(keys, "XIVTEBMFNX");
+        assert!(Info.runs_at_once() && Verify.runs_at_once() && !Build.runs_at_once());
+    }
+}
