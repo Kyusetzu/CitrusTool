@@ -1544,6 +1544,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn files_view_lists_the_edit() {
+        let f = fixture();
+        edited(&f);
+        let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label("Files (F)").click();
+        harness.run();
+        harness.get_by_label("a.txt");
+        harness.get_by_label("changed");
+        harness.get_by_label_contains("1 file changed since unpacking");
+        harness.get_by_label("a.txt").click();
+        harness.run();
+        harness.get_by_label("0000/romfs/a.txt");
+        harness.get_by_label("Show in folder");
+    }
+
+    #[test]
+    fn show_only_changes_filters() {
+        let f = fixture();
+        edited(&f);
+        let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label("Files (F)").click();
+        harness.run();
+        harness.get_by_label("Z.bin");
+        harness.get_by_label("Show only changes").click();
+        harness.run();
+        assert!(harness.query_by_label("Z.bin").is_none());
+        harness.get_by_label("a.txt");
+    }
+
+    #[test]
+    fn files_result_for_another_project_is_not_shown() {
+        let f = fixture();
+        edited(&f);
+        citrustool::ops::extract(
+            &f.dir.path().join("game.cia"),
+            &f.dir.path().join("second"),
+            Some(&f.keys),
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.choose_action(citrustool::front::actions::QuickAction::Files);
+        state.tick();
+        assert!(state.files.is_some());
+        select(&mut state, "second/");
+        state.choose_action(citrustool::front::actions::QuickAction::Files);
+        let harness = harness(state);
+        // the second project is unchanged: its folders stay closed and nothing is marked
+        assert!(harness.query_by_label("changed").is_none());
+        harness.get_by_label("0000");
+        assert_eq!(
+            harness.state().files.as_ref().unwrap().project,
+            f.dir.path().join("second")
+        );
+    }
+
+    #[test]
     fn foreign_mod_asks_before_replacing() {
         let f = fixture();
         edited(&f);

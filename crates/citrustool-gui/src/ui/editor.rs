@@ -893,7 +893,7 @@ fn open_folder(dir: &std::path::Path) {
 }
 
 /// Opens the folder holding `file` in the system's file manager.
-fn show_in_folder(file: &std::path::Path) {
+pub(super) fn show_in_folder(file: &std::path::Path) {
     let dir = file.parent().unwrap_or(file);
     let opener = if cfg!(target_os = "windows") {
         "explorer"
