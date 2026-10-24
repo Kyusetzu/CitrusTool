@@ -823,6 +823,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "citrustool-text"
+version = "0.1.0"
+dependencies = [
+ "citrus-core",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
 name = "citrustool-tui"
 version = "0.1.0"
 dependencies = [

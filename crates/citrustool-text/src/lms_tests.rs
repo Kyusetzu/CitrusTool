@@ -1,0 +1,157 @@
+use super::*;
+use crate::testing::{Piece, message, msbt_bytes, msbt_raw, text, umsbt_bytes};
+
+fn sample() -> Vec<u8> {
+    let messages = vec![
+        text("Hello\nthere"),
+        message(&[
+            Piece::Tag(0, 3, &[2, 0]),
+            Piece::T("red"),
+            Piece::End(0, 3),
+            Piece::Tag(0, 4, &[]),
+            Piece::T("next"),
+        ]),
+        text(""),
+    ];
+    msbt_raw(
+        Some(&["001", "002", "003"]),
+        &messages,
+        &[(*b"XYZ1", vec![1, 2, 3, 4, 5])],
+    )
+}
+
+#[test]
+fn roundtrip_keeps_every_byte() {
+    let bytes = sample();
+    assert_eq!(Msbt::parse(&bytes).unwrap().to_bytes(), bytes);
+}
+
+#[test]
+fn umsbt_roundtrip_keeps_every_byte() {
+    let bytes = umsbt_bytes(&[sample(), msbt_bytes(&[("a", "b")]), sample()]);
+    let file = TextFile::parse(&bytes, true).unwrap();
+    assert_eq!(file.parts.len(), 3);
+    assert_eq!(file.to_bytes(), bytes);
+}
+
+#[test]
+fn tokens_split_text_tags_and_ends() {
+    let msbt = Msbt::parse(&sample()).unwrap();
+    assert_eq!(
+        msbt.messages[1].tokens(),
+        &[
+            Token::Tag {
+                group: 0,
+                kind: 3,
+                params: vec![2, 0]
+            },
+            Token::Text("red".into()),
+            Token::End { group: 0, kind: 3 },
+            Token::Tag {
+                group: 0,
+                kind: 4,
+                params: vec![]
+            },
+            Token::Text("next".into()),
+        ]
+    );
+    assert_eq!(msbt.messages[0].plain_text(), "Hello\nthere");
+    assert!(msbt.messages[2].tokens().is_empty());
+}
+
+#[test]
+fn editing_one_message_rewrites_only_txt2() {
+    let mut msbt = Msbt::parse(&sample()).unwrap();
+    msbt.messages[0].set_tokens(vec![Token::Text("A much longer greeting".into())]);
+    assert!(msbt.messages[0].is_edited());
+    let bytes = msbt.to_bytes();
+    let again = Msbt::parse(&bytes).unwrap();
+    assert_eq!(again.messages[0].plain_text(), "A much longer greeting");
+    assert_eq!(
+        again.messages[1],
+        Msbt::parse(&sample()).unwrap().messages[1]
+    );
+    assert_eq!(again.labels, msbt.labels);
+    let size = u32::from_le_bytes(bytes[0x12..0x16].try_into().unwrap()) as usize;
+    assert_eq!(size, bytes.len());
+    // the unknown section is still there, byte for byte
+    let at = bytes.windows(4).position(|w| w == b"XYZ1").unwrap();
+    assert_eq!(&bytes[at + 16..at + 21], &[1, 2, 3, 4, 5]);
+    // the same tokens again are no edit
+    let mut same = Msbt::parse(&sample()).unwrap();
+    let tokens = same.messages[1].tokens().to_vec();
+    same.messages[1].set_tokens(tokens);
+    assert!(!same.messages[1].is_edited());
+}
+
+#[test]
+fn labels_come_from_the_hash_table() {
+    let msbt = Msbt::parse(&sample()).unwrap();
+    assert_eq!(
+        msbt.labels,
+        vec![Some("001".into()), Some("002".into()), Some("003".into())]
+    );
+}
+
+#[test]
+fn msbt_without_labels_has_none() {
+    let bytes = msbt_raw(None, &[text("x"), text("y")], &[]);
+    let msbt = Msbt::parse(&bytes).unwrap();
+    assert_eq!(msbt.labels, vec![None, None]);
+    assert_eq!(msbt.to_bytes(), bytes);
+}
+
+#[test]
+fn truncated_input_is_an_error_not_a_panic() {
+    let bytes = sample();
+    for len in 0..bytes.len() - 1 {
+        let _ = Msbt::parse(&bytes[..len]);
+    }
+    let file = umsbt_bytes(&[sample(), sample()]);
+    for len in 0..file.len() - 1 {
+        let _ = TextFile::parse(&file[..len], true);
+    }
+    assert!(Msbt::parse(&bytes[..0x30]).is_err());
+}
+
+#[test]
+fn big_endian_is_unsupported() {
+    let mut bytes = sample();
+    bytes[8] = 0xFE;
+    bytes[9] = 0xFF;
+    assert!(matches!(
+        Msbt::parse(&bytes),
+        Err(TextError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn eight_bit_files_read_as_utf8_or_latin1() {
+    let mut utf8 = msbt_raw(None, &["Grüße\0".as_bytes().to_vec()], &[]);
+    utf8[0x0C] = 0;
+    let msbt = Msbt::parse(&utf8).unwrap();
+    assert_eq!(msbt.encoding, Encoding::Utf8);
+    assert_eq!(msbt.messages[0].plain_text(), "Grüße");
+    assert_eq!(msbt.to_bytes(), utf8);
+    let latin_body = b"Maulw\xfcrfe\n\x0e\x01\x00\x02\x00\x00\x00\0".to_vec();
+    let mut latin = msbt_raw(None, &[latin_body], &[]);
+    latin[0x0C] = 0;
+    let mut msbt = Msbt::parse(&latin).unwrap();
+    assert_eq!(msbt.encoding, Encoding::Latin1);
+    assert_eq!(msbt.messages[0].plain_text(), "Maulwürfe\n");
+    assert_eq!(
+        msbt.messages[0].tokens()[1],
+        Token::Tag {
+            group: 1,
+            kind: 2,
+            params: vec![]
+        }
+    );
+    assert_eq!(msbt.to_bytes(), latin);
+    assert!(!Encoding::Latin1.can_encode("€"));
+    // edited back to the same tokens, it is written the same way
+    let tokens = msbt.messages[0].tokens().to_vec();
+    msbt.messages[0].set_tokens(vec![Token::Text("x".into())]);
+    msbt.messages[0].set_tokens(tokens);
+    assert_eq!(msbt.to_bytes(), latin);
+}

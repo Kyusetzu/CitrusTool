@@ -1,0 +1,141 @@
+//! Synthetic text files for tests in this crate and in the front ends. They hold made-up text
+//! only, never game text.
+
+/// One piece of a synthetic message.
+#[derive(Debug, Clone, Copy)]
+pub enum Piece<'a> {
+    T(&'a str),
+    Tag(u16, u16, &'a [u8]),
+    End(u16, u16),
+}
+
+/// The TXT2 bytes of one message, with its terminating NUL.
+pub fn message(pieces: &[Piece]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for piece in pieces {
+        match piece {
+            Piece::T(text) => text
+                .encode_utf16()
+                .for_each(|u| out.extend_from_slice(&u.to_le_bytes())),
+            Piece::Tag(group, kind, params) => {
+                for v in [0x0E, *group, *kind, params.len() as u16] {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out.extend_from_slice(params);
+            }
+            Piece::End(group, kind) => {
+                for v in [0x0F, *group, *kind] {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+    }
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// The message of plain `text`.
+pub fn text(text: &str) -> Vec<u8> {
+    message(&[Piece::T(text)])
+}
+
+/// The LMS label hash, as the games compute it.
+pub fn label_hash(name: &str, slots: u32) -> u32 {
+    name.bytes().fold(0u32, |h, b| {
+        h.wrapping_mul(0x492).wrapping_add(u32::from(b))
+    }) % slots
+}
+
+fn section(out: &mut Vec<u8>, magic: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(data);
+    while out.len() % 16 != 0 {
+        out.push(0xAB);
+    }
+}
+
+/// An MSBT (LE, UTF-16, version 3) with `messages` (raw TXT2 bytes each), an `LBL1` when
+/// `labels` is given (one per message), an `ATR1` of 4 zero bytes per message, and `extra`
+/// sections after TXT2.
+pub fn msbt_raw(
+    labels: Option<&[&str]>,
+    messages: &[Vec<u8>],
+    extra: &[([u8; 4], Vec<u8>)],
+) -> Vec<u8> {
+    let mut sections: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    if let Some(labels) = labels {
+        let slots = 7u32;
+        let mut buckets: Vec<Vec<(usize, &str)>> = vec![Vec::new(); slots as usize];
+        for (i, name) in labels.iter().enumerate() {
+            buckets[label_hash(name, slots) as usize].push((i, name));
+        }
+        let mut data = slots.to_le_bytes().to_vec();
+        let mut entries = Vec::new();
+        let base = 4 + 8 * slots as usize;
+        for bucket in &buckets {
+            data.extend_from_slice(&(bucket.len() as u32).to_le_bytes());
+            data.extend_from_slice(&((base + entries.len()) as u32).to_le_bytes());
+            for (i, name) in bucket {
+                entries.push(name.len() as u8);
+                entries.extend_from_slice(name.as_bytes());
+                entries.extend_from_slice(&(*i as u32).to_le_bytes());
+            }
+        }
+        data.extend_from_slice(&entries);
+        sections.push((*b"LBL1", data));
+    }
+    let mut atr = (messages.len() as u32).to_le_bytes().to_vec();
+    atr.extend_from_slice(&4u32.to_le_bytes());
+    atr.extend(std::iter::repeat_n(0u8, 4 * messages.len()));
+    sections.push((*b"ATR1", atr));
+    let mut txt = (messages.len() as u32).to_le_bytes().to_vec();
+    let mut offset = 4 + 4 * messages.len();
+    for m in messages {
+        txt.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += m.len();
+    }
+    for m in messages {
+        txt.extend_from_slice(m);
+    }
+    sections.push((*b"TXT2", txt));
+    sections.extend(extra.iter().cloned());
+    let mut out = Vec::new();
+    out.extend_from_slice(b"MsgStdBn");
+    out.extend_from_slice(&[0xFF, 0xFE, 0, 0, 1, 3]);
+    out.extend_from_slice(&(sections.len() as u16).to_le_bytes());
+    out.extend_from_slice(&[0; 0x20 - 0x10]);
+    for (magic, data) in &sections {
+        section(&mut out, magic, data);
+    }
+    let size = out.len() as u32;
+    out[0x12..0x16].copy_from_slice(&size.to_le_bytes());
+    out
+}
+
+/// An MSBT with a label and a plain text per message.
+pub fn msbt_bytes(messages: &[(&str, &str)]) -> Vec<u8> {
+    let labels: Vec<&str> = messages.iter().map(|(label, _)| *label).collect();
+    let texts: Vec<Vec<u8>> = messages.iter().map(|(_, t)| text(t)).collect();
+    msbt_raw(Some(&labels), &texts, &[])
+}
+
+/// A UMSBT holding `parts` (whole MSBTs), laid out like the games' files.
+pub fn umsbt_bytes(parts: &[Vec<u8>]) -> Vec<u8> {
+    let table = ((parts.len() + 1) * 8).div_ceil(16) * 16;
+    let mut out = vec![0u8; table];
+    let mut offset = table;
+    for (i, part) in parts.iter().enumerate() {
+        out[8 * i..8 * i + 4].copy_from_slice(&(offset as u32).to_le_bytes());
+        out[8 * i + 4..8 * i + 8].copy_from_slice(&(part.len() as u32).to_le_bytes());
+        offset += part.len().div_ceil(16) * 16;
+    }
+    for part in parts {
+        out.extend_from_slice(part);
+        while out.len() % 16 != 0 {
+            out.push(0);
+        }
+    }
+    out
+}
