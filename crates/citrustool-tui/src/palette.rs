@@ -44,6 +44,8 @@ pub struct Styles {
     pub warn: Style,
     pub ok: Style,
     pub error: Style,
+    /// A file editable as text: blue, the GUI's text tag.
+    pub text_tag: Style,
 }
 
 /// The status styles for `ground`; warnings are bold too.
@@ -53,10 +55,16 @@ pub fn styles(ground: Ground) -> Styles {
         // xterm 256-colour tones: dark orange, dark green, dark red, all above 4.5:1 on white
         Ground::Light => (Color::Indexed(130), Color::Indexed(22), Color::Indexed(124)),
     };
+    // light blue on deep blue, or deep blue on light blue (xterm 189/24 and 18/153)
+    let (tag_fg, tag_bg) = match ground {
+        Ground::Dark => (Color::Indexed(189), Color::Indexed(24)),
+        Ground::Light => (Color::Indexed(18), Color::Indexed(153)),
+    };
     Styles {
         warn: Style::new().fg(warn).add_modifier(Modifier::BOLD),
         ok: Style::new().fg(ok),
         error: Style::new().fg(error),
+        text_tag: Style::new().fg(tag_fg).bg(tag_bg),
     }
 }
 

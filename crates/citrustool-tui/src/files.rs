@@ -11,9 +11,11 @@ use citrustool::front::text::count;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
-use crate::text::{list, move_in};
+use crate::text::move_in;
 
 /// What the app does after a key on the Files screen.
 pub enum Reply {
@@ -30,6 +32,8 @@ struct Row {
     describe: Option<String>,
     state: FileState,
     category: Option<Category>,
+    /// Editable as text: the word shows as the blue tag.
+    editable: bool,
 }
 
 pub struct FilesScreen {
@@ -47,6 +51,15 @@ impl FilesScreen {
             LoadedProject::load(project, &Cancel::default()).map_err(|e| format!("{e:#}"))?;
         let tree = file_tree(&loaded);
         let classes = text_classes(project);
+        let editable: std::collections::HashSet<String> = citrustool::front::text::open(project)
+            .map(|text| {
+                text.files()
+                    .into_iter()
+                    .filter(|entry| entry.editable())
+                    .map(|entry| entry.path)
+                    .collect()
+            })
+            .unwrap_or_default();
         let rows: Vec<Row> = flatten(&tree)
             .into_iter()
             .map(|node| Row {
@@ -55,6 +68,7 @@ impl FilesScreen {
                 describe: node.kind.as_ref().map(|k| k.describe()),
                 state: node.state,
                 category: node.kind.as_ref().map(|k| k.category),
+                editable: editable.contains(&node.path),
             })
             .collect();
         let present: std::collections::BTreeSet<Category> =
@@ -126,25 +140,44 @@ impl FilesScreen {
             count(visible.len(), "file", "files")
         ));
         let inner = block.inner(area);
-        let rows: Vec<String> = visible
-            .iter()
-            .map(|r| {
-                let mut facts: Vec<&str> = r.describe.iter().map(String::as_str).collect();
-                facts.extend(r.state.word());
-                format!(
-                    "{:<12} {}  {}",
-                    r.word.as_deref().unwrap_or("-"),
-                    r.path,
-                    facts.join(", ")
-                )
-                .trim_end()
-                .to_string()
-            })
-            .collect();
-        let lines = if rows.is_empty() {
+        let tag = crate::palette::status().text_tag;
+        let height = usize::from(inner.height).max(1);
+        let first = self.cursor.saturating_sub(height - 1);
+        let lines: Vec<Line> = if visible.is_empty() {
             vec!["  nothing to show".into()]
         } else {
-            list(rows, self.cursor, usize::from(inner.height))
+            visible
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(height)
+                .map(|(i, r)| {
+                    let mut facts: Vec<&str> = r.describe.iter().map(String::as_str).collect();
+                    facts.extend(r.state.word());
+                    let word = r.word.as_deref().unwrap_or("-");
+                    let rest = format!(
+                        "{} {}  {}",
+                        " ".repeat(12usize.saturating_sub(word.chars().count())),
+                        r.path,
+                        facts.join(", ")
+                    );
+                    let word = if r.editable {
+                        Span::styled(word.to_string(), tag)
+                    } else {
+                        Span::raw(word.to_string())
+                    };
+                    let line = Line::from(vec![
+                        Span::raw(if i == self.cursor { "> " } else { "  " }),
+                        word,
+                        Span::raw(rest.trim_end().to_string()),
+                    ]);
+                    if i == self.cursor {
+                        line.style(Style::new().add_modifier(Modifier::BOLD))
+                    } else {
+                        line
+                    }
+                })
+                .collect()
         };
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
@@ -195,6 +228,36 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("all files"), "{text}");
+    }
+
+    /// The style of the first cell of `word` on the row holding `path`.
+    fn word_style(app: &App, path: &str, word: &str) -> ratatui::style::Style {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        for y in 0..30 {
+            let line: String = (0..100).map(|x| buffer[(x, y)].symbol()).collect();
+            if line.contains(path) {
+                let x = line.find(word).unwrap() as u16;
+                return buffer[(x, y)].style();
+            }
+        }
+        panic!("no row for {path}");
+    }
+
+    #[test]
+    fn editable_text_files_carry_the_blue_tag() {
+        let (_f, app) = opened();
+        let tag = crate::palette::status().text_tag;
+        let talk = word_style(&app, "NPC_Test.umsbt", "Dialogue");
+        assert_eq!((talk.fg, talk.bg), (tag.fg, tag.bg));
+        let plain = word_style(&app, "exheader.bin", "System");
+        assert_ne!(plain.bg, tag.bg);
+        // the marker file is text the profile shows but does not edit
+        let marker = word_style(&app, "CTR_GardenPlus.msbp", "Message project");
+        assert_ne!(marker.bg, tag.bg);
     }
 
     #[test]
