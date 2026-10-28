@@ -172,6 +172,12 @@ pub struct TextPane {
     pub pending_message: Option<(String, usize, usize)>,
     /// A file this pane just saved, for the Files tree to mark changed.
     pub saved: Option<String>,
+    /// The expert window is open, showing the open file.
+    pub expert: bool,
+    /// The expert view's caches: the project's colours, the open part's tags, the size check.
+    pub colors: Option<Vec<citrustool_text::msbp::NamedColor>>,
+    file_tags: Option<((String, usize), Vec<TagUses>)>,
+    size_check: Option<(u64, Result<citrustool_text::project::SaveReport, String>)>,
     fonts: BTreeMap<String, Option<FontWidths>>,
 }
 
@@ -185,6 +191,10 @@ impl TextPane {
             open: None,
             leave: None,
             pending_select: None,
+            expert: false,
+            colors: None,
+            file_tags: None,
+            size_check: None,
             load_error: None,
             moved: None,
             pending_message: None,
@@ -341,6 +351,104 @@ impl TextPane {
                 false
             }
         }
+    }
+
+    /// The open file with its unsaved edits applied, or the first edit that does not parse.
+    fn edited_file(&self) -> Option<Result<TextFile, String>> {
+        let open = self.open.as_ref()?;
+        let mut file = open.file.clone();
+        for (&(part, index), draft) in &open.drafts {
+            match markup::parse(draft, self.text.profile) {
+                Ok(tokens) => file.parts[part].messages[index].set_tokens(tokens),
+                Err(err) => {
+                    return Some(Err(format!(
+                        "{} #{index}: {err}",
+                        self.text.profile.part_name(part)
+                    )));
+                }
+            }
+        }
+        Some(Ok(file))
+    }
+
+    /// What saving now would give: sizes against the original and the class's limit. Computed
+    /// again only when the edits change.
+    pub fn size_report(&mut self) -> Option<Result<citrustool_text::project::SaveReport, String>> {
+        use std::hash::{Hash, Hasher};
+        let open = self.open.as_ref()?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (&open.path, &open.drafts).hash(&mut hasher);
+        let key = hasher.finish();
+        if self.size_check.as_ref().is_none_or(|(k, _)| *k != key) {
+            let path = open.path.clone();
+            let report = self
+                .edited_file()?
+                .and_then(|file| self.text.report(&path, &file).map_err(|e| e.to_string()));
+            self.size_check = Some((key, report));
+        }
+        self.size_check.as_ref().map(|(_, r)| r.clone())
+    }
+
+    /// The project's colours (read once).
+    pub fn colors(&mut self) -> &[citrustool_text::msbp::NamedColor] {
+        let text = &self.text;
+        self.colors.get_or_insert_with(|| text.colors())
+    }
+
+    /// The tags of the open part, grouped by name, the most used instances first (at most 12
+    /// per name). Read again when the file or part changes.
+    pub fn file_tags(&mut self) -> &[TagUses] {
+        let Some(open) = self.open.as_ref() else {
+            return &[];
+        };
+        let key = (open.path.clone(), open.part);
+        if self.file_tags.as_ref().is_none_or(|(k, _)| *k != key) {
+            let mut counts: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+            let messages = open
+                .file
+                .parts
+                .get(open.part)
+                .map_or(0, |p| p.messages.len());
+            for i in 0..messages {
+                let shown = open.markup(&self.text, open.part, i);
+                for tag in markup::tags(&shown) {
+                    *counts
+                        .entry(tag_name(tag).to_string())
+                        .or_default()
+                        .entry(tag.to_string())
+                        .or_default() += 1;
+                }
+            }
+            let grouped = counts
+                .into_iter()
+                .map(|(name, uses)| {
+                    let mut uses: Vec<(String, usize)> = uses.into_iter().collect();
+                    uses.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    (name, uses.into_iter().take(12).map(|(t, _)| t).collect())
+                })
+                .collect();
+            self.file_tags = Some((key, grouped));
+        }
+        self.file_tags.as_ref().map_or(&[], |(_, t)| t.as_slice())
+    }
+
+    /// Puts the whole open file back as unpacked, dropping its unsaved edits.
+    pub fn restore_file(&mut self) {
+        let Some(open) = self.open.as_ref() else {
+            return;
+        };
+        let (path, part, index) = (open.path.clone(), open.part, open.index);
+        let result = self.text.restore_file(&path);
+        self.load(&path);
+        if let Some(open) = self.open.as_mut() {
+            (open.part, open.index) = (part, index);
+            open.result = Some(match result {
+                Ok(true) => Status::Info("Restored the file as unpacked".into()),
+                Ok(false) => Status::Info("The file is as unpacked already".into()),
+                Err(err) => Status::Error(err.to_string()),
+            });
+        }
+        self.refresh_entries();
     }
 
     /// Drops the unsaved edits of the open file.
@@ -716,6 +824,15 @@ pub fn mark_saved(tree: &mut [citrustool::front::files::FileNode], path: &str) -
 /// The problems of a fit, for the preview's footer.
 pub fn problems(fit: &Fit) -> Vec<String> {
     fit_problems(fit)
+}
+
+/// A tag name and its most used instances in a part ("color", ["{color:2}", …]).
+pub type TagUses = (String, Vec<String>);
+
+/// A tag's name: "color" for `{color:2}`, "5.8" for `{5.8:0a00}`, "/color" for `{/color}`.
+pub fn tag_name(tag: &str) -> &str {
+    let inner = tag.trim_start_matches('{').trim_end_matches('}');
+    inner.split([':', '|']).next().unwrap_or(inner)
 }
 
 #[cfg(test)]

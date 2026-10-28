@@ -485,66 +485,32 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         )
         .labelled_by(heading.id);
     if response.changed() {
-        open.edit(&text, markup_text);
-    }
-    // the preview: one box per page, each line with its width against the box
-    match fit {
-        Some(Ok(fit)) => {
-            for (n, page) in fit.pages.iter().enumerate() {
-                Frame::new()
-                    .stroke(egui::Stroke::new(1.0, p.outline_variant))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(format!("Page {}", n + 1))
-                                .small()
-                                .color(p.on_surface_variant),
-                        );
-                        for line in page {
-                            ui.horizontal(|ui| {
-                                let over = line.over().is_some();
-                                ui.label(RichText::new(&line.text).color(if over {
-                                    p.warn
-                                } else {
-                                    p.on_surface
-                                }));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    width_bar(ui, p, line.width, line.limit);
-                                });
-                            });
-                        }
-                    });
-                ui.add_space(4.0);
-            }
-            for problem in problems(&fit) {
-                ui.label(RichText::new(problem).color(p.warn));
-            }
+        let before = open.markup(&text, part, index);
+        if citrustool_text::markup::protected_edit(&before, &markup_text) {
+            open.edit(&text, markup_text);
+        } else {
+            open.result = Some(Status::Error(PROTECTED.into()));
         }
+    }
+    // one line on the fit: the first problem, or that it fits
+    match fit {
+        Some(Ok(fit)) => match problems(&fit).as_slice() {
+            [] => {
+                ui.label(RichText::new("Fits the text box").small().color(p.ok));
+            }
+            [first, rest @ ..] => {
+                let more = if rest.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({} more)", rest.len())
+                };
+                ui.label(RichText::new(format!("{first}{more}")).color(p.warn));
+            }
+        },
         Some(Err(err)) => {
             ui.label(RichText::new(err.to_string()).color(p.warn));
         }
-        None => {
-            ui.label(
-                RichText::new("This kind of file has no text box to check against.")
-                    .small()
-                    .color(p.on_surface_variant),
-            );
-        }
-    }
-    if let Some(original) = open
-        .original
-        .as_ref()
-        .and_then(|o| o.parts.get(part))
-        .and_then(|m| m.messages.get(index))
-    {
-        egui::CollapsingHeader::new("Original")
-            .id_salt(("text-original", &open.path, part, index))
-            .show(ui, |ui| {
-                let shown = citrustool_text::markup::print(original.tokens(), text.profile);
-                ui.label(RichText::new(shown).color(p.on_surface_variant));
-            });
+        None => {}
     }
     let mut save = ui.input_mut(|i| {
         i.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -552,25 +518,16 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             egui::Key::S,
         ))
     });
-    let mut restore = false;
     let mut revert = false;
+    let mut expert = false;
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        let unsaved = open.unsaved() > 0;
         if ui
-            .add_enabled(unsaved, filled(p, "Save"))
+            .add_enabled(open.unsaved() > 0, filled(p, "Save"))
             .on_hover_text("Save the file (Ctrl+S)")
             .clicked()
         {
             save = true;
-        }
-        let has_original = open.original.is_some();
-        if ui
-            .add_enabled(has_original, outlined(p, "Restore original"))
-            .on_hover_text("Put this message back as unpacked, and save")
-            .clicked()
-        {
-            restore = true;
         }
         if ui
             .add_enabled(
@@ -581,6 +538,13 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             .clicked()
         {
             revert = true;
+        }
+        if ui
+            .add(outlined(p, "Expert view…"))
+            .on_hover_text("Every tag, colour, the preview, the original and the file's details, in their own window (or double-click the file)")
+            .clicked()
+        {
+            expert = true;
         }
     });
     if let Some(result) = &open.result {
@@ -596,8 +560,47 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     if save && open.unsaved() > 0 {
         pane.save();
     }
-    if restore {
-        pane.restore_message();
+    if expert {
+        pane.expert = true;
+    }
+}
+
+/// The note when a basic edit would touch a tag.
+pub(super) const PROTECTED: &str =
+    "Tags are protected here: double-click the file for the expert view.";
+
+/// The preview: one box per page, each line with its width against the box.
+pub(super) fn pages(ui: &mut Ui, p: &Palette, fit: &citrustool_text::measure::Fit) {
+    for (n, page) in fit.pages.iter().enumerate() {
+        Frame::new()
+            .stroke(egui::Stroke::new(1.0, p.outline_variant))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!("Page {}", n + 1))
+                        .small()
+                        .color(p.on_surface_variant),
+                );
+                for line in page {
+                    ui.horizontal(|ui| {
+                        let over = line.over().is_some();
+                        ui.label(RichText::new(&line.text).color(if over {
+                            p.warn
+                        } else {
+                            p.on_surface
+                        }));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            width_bar(ui, p, line.width, line.limit);
+                        });
+                    });
+                }
+            });
+        ui.add_space(4.0);
+    }
+    for problem in problems(fit) {
+        ui.label(RichText::new(problem).color(p.warn));
     }
 }
 
@@ -624,7 +627,7 @@ fn width_bar(ui: &mut Ui, p: &Palette, width: u32, limit: u32) {
 }
 
 /// The markup with each `{tag}` as a muted chip.
-fn highlight(text: &str, normal: Color32, muted: Color32, chip: Color32) -> LayoutJob {
+pub(super) fn highlight(text: &str, normal: Color32, muted: Color32, chip: Color32) -> LayoutJob {
     let mut job = LayoutJob::default();
     let font = FontId::proportional(14.0);
     let plain = TextFormat::simple(font.clone(), normal);
@@ -818,8 +821,11 @@ mod tests {
         harness.get_by_label("English");
         harness.get_by_label("Spanish");
         harness.get_by_label("001  Hello there");
-        harness.get_by_label("Page 1");
-        harness.get_by_label("106 / 320 px");
+        // the basic view: one fit line, no preview, no original
+        harness.get_by_label("Fits the text box");
+        assert!(harness.query_by_label("Page 1").is_none());
+        assert!(harness.query_by_label("Restore original").is_none());
+        harness.get_by_label("Expert view…");
         harness.get_by_label("Spanish").click();
         harness.run();
         harness.get_by_label("001  Hola");
@@ -858,11 +864,6 @@ mod tests {
                 .next()
                 .is_none()
         );
-        // the original stays available
-        harness.get_by_label("Original");
-        harness.get_by_label("Restore original").click();
-        harness.run();
-        assert_eq!(saved_text(&f, TALK, 0, 0), "Hello there");
     }
 
     #[test]
@@ -880,18 +881,114 @@ mod tests {
     }
 
     #[test]
-    fn bad_markup_blocks_saving() {
+    fn the_basic_view_protects_tags() {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_talk(&mut harness);
         type_into(&mut harness, None, "{page");
         assert!(
             harness
+                .query_all_by_label_contains("Tags are protected here")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("unsaved")
+                .next()
+                .is_none()
+        );
+    }
+
+    fn open_expert(harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
+        open_talk(harness);
+        harness.get_by_label("Expert view…").click();
+        harness.run();
+    }
+
+    const EXPERT_EDITOR: &str = "English · 001 · markup";
+
+    fn draft(harness: &egui_kittest::Harness<'static, crate::state::GuiState>) -> Option<String> {
+        let open = harness.state().texts[0].open.as_ref().unwrap();
+        open.drafts.get(&(open.part, open.index)).cloned()
+    }
+
+    #[test]
+    fn double_click_opens_the_expert_view() {
+        let f = fixture();
+        with_text(&f);
+        // short frames, so the two clicks count as a double-click
+        let mut harness =
+            super::super::tests::harness_stepping(state_at(&f, "project/"), 1.0 / 60.0);
+        harness.get_by_label("Files (F)").click();
+        harness.run();
+        // half a second, so the Files click does not make the two below a triple-click
+        for _ in 0..30 {
+            harness.step();
+        }
+        harness.get_by_label("NPC_Test.umsbt").click();
+        harness.get_by_label("NPC_Test.umsbt").click();
+        harness.run();
+        harness.get_by_label("Page break");
+        harness.get_by_label(EXPERT_EDITOR);
+        harness.get_by_label("Close").click();
+        harness.run();
+        assert!(harness.query_by_label("Page break").is_none());
+    }
+
+    #[test]
+    fn the_toolbar_inserts_tags_at_the_cursor() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        harness.get_by_label("Page break").click();
+        harness.run();
+        assert_eq!(draft(&harness).as_deref(), Some("Hello there{page}"));
+        // without an MSBP the colours are numbers; without a selection only the colour goes in
+        harness.get_by_label("2").click();
+        harness.run();
+        assert!(
+            draft(&harness).unwrap().contains("{color:2}"),
+            "{:?}",
+            draft(&harness)
+        );
+        // the basic view shares the edit
+        assert!(
+            harness
+                .query_all_by_label_contains("1 unsaved")
+                .next()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn the_expert_tabs_show_languages_and_info() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        harness.get_by_label("Fits the text box");
+        harness.get_by_label("Original & languages").click();
+        harness.run();
+        harness.get_by_label("Hola");
+        harness.get_by_label("Info").click();
+        harness.run();
+        harness.get_by_label("Utf16");
+        harness.get_by_label("3 (UMSBT)");
+    }
+
+    #[test]
+    fn bad_markup_blocks_saving() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        type_into(&mut harness, Some(EXPERT_EDITOR), "{page");
+        assert!(
+            harness
                 .query_all_by_label_contains("is not closed")
                 .next()
                 .is_some()
         );
-        harness.get_by_label("Save").click();
+        harness.get_all_by_label("Save").last().unwrap().click();
         harness.run();
         assert!(
             harness
@@ -932,8 +1029,7 @@ mod tests {
         // a variable shows by its name, and the box keeps its room
         harness.get_by_label("002  Hi {player}").click();
         harness.run();
-        harness.get_by_label("Hi ‹player›");
-        harness.get_by_label("106 / 320 px");
+        harness.get_by_label("Fits the text box");
         assert_eq!(saved_text(&f, TALK, 0, 0), "Hello there");
     }
 

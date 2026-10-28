@@ -4,6 +4,7 @@
 //! running action at the bottom.
 
 mod editor;
+mod expert;
 mod files;
 mod list;
 mod menu;
@@ -169,6 +170,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         )
         .show(ui, |ui| editor::editor(ui, state));
     menu::sheet(ui, state);
+    expert::draw(ui, state);
 }
 
 /// The frame of a modal sheet: container-high with the window's corner, shadow and margin.
@@ -341,9 +343,15 @@ pub(crate) mod tests {
     pub(crate) use citrustool::front::testing::{Fixture, fixture};
 
     pub(crate) fn harness(state: GuiState) -> Harness<'static, GuiState> {
+        harness_stepping(state, 0.25)
+    }
+
+    /// The harness with `step_dt` seconds per frame (a double-click needs short frames).
+    pub(crate) fn harness_stepping(state: GuiState, step_dt: f32) -> Harness<'static, GuiState> {
         let theme = state.theme;
         let mut harness = Harness::builder()
             .with_size(eframe::egui::vec2(1100.0, 700.0))
+            .with_step_dt(step_dt)
             .with_context_setup(move |ctx| {
                 crate::theme::install_fonts(ctx, false);
                 crate::theme::install_style(ctx, theme);

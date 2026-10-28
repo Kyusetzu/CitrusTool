@@ -93,6 +93,7 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     });
     ui.add_space(8.0);
     let mut chosen = None;
+    let mut open_expert = false;
     let selected = state.files.as_ref().and_then(|v| v.selected.clone());
     ui.columns(2, |columns| {
         {
@@ -118,10 +119,12 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     let rows = Rows {
                         pane,
                         show: view.show,
+                        expert: std::cell::RefCell::new(false),
                     };
                     for node in tree {
                         tree_row(ui, p, node, selected.as_deref(), &mut chosen, &rows);
                     }
+                    open_expert = rows.expert.into_inner();
                 });
         }
         let node = selected
@@ -145,6 +148,9 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         if !ask && let Some(view) = state.files.as_mut() {
             view.selected = Some(path);
         }
+        if open_expert && let Some(pane) = state.texts.iter_mut().find(|t| t.project == project) {
+            pane.expert = true;
+        }
     }
     // a file the text pane saved is changed now
     let saved = state
@@ -167,6 +173,8 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
 struct Rows<'a> {
     pane: Option<&'a crate::text::TextPane>,
     show: Option<Category>,
+    /// Set by a double-click on an editable text file.
+    expert: std::cell::RefCell<bool>,
 }
 
 impl Rows<'_> {
@@ -220,8 +228,12 @@ fn tree_row(
     }
     ui.horizontal(|ui| {
         let response = ui.selectable_label(selected == Some(node.path.as_str()), &node.name);
-        if response.clicked() {
+        if response.clicked() || response.double_clicked() {
             *chosen = Some(node.path.clone());
+        }
+        // a double-click on an editable text file opens its expert window
+        if response.double_clicked() && super::text::editable_text(rows.pane, &node.path) {
+            *rows.expert.borrow_mut() = true;
         }
         if let Some(word) = rows.word(node) {
             if super::text::editable_text(rows.pane, &node.path) {
