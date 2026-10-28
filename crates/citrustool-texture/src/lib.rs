@@ -3,8 +3,14 @@
 //! DARC archives, LZ11), and exports and imports them as a folder of PNG files. Front ends hold
 //! no format logic; they call this crate.
 
+pub mod cgfx;
+pub mod clim;
+pub mod darc;
 pub mod etc1;
+pub mod lz11;
 pub mod pica;
+#[doc(hidden)]
+pub mod testing;
 
 use thiserror::Error;
 

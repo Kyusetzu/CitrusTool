@@ -1,0 +1,148 @@
+//! DARC (`.arc`): an archive of named files. After a 0x1C-byte header comes a table of 12-byte
+//! entries (name offset with bit 24 for folders; for files the data offset and size, for folders
+//! the parent and the index after their last entry), then the UTF-16 names, then the data.
+//! Replacing a file with one of the same size keeps every offset, so order and alignment stay.
+
+use crate::TextureError;
+
+const WHAT: &str = "DARC";
+
+/// One file of the archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DarcFile {
+    /// Its path in the archive, folders joined by `/` (the root's `.` left out).
+    pub path: String,
+    pub offset: usize,
+    pub size: usize,
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn name_at(b: &[u8], at: usize) -> Option<String> {
+    let mut units = Vec::new();
+    let mut i = at;
+    loop {
+        let u = u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+        i += 2;
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// The files of a DARC, in table order.
+pub fn files(b: &[u8]) -> Result<Vec<DarcFile>, TextureError> {
+    let bad = |why: &str| TextureError::format(WHAT, why);
+    if b.get(..4) != Some(b"darc".as_slice()) {
+        return Err(bad("no darc header"));
+    }
+    let table = u32_at(b, 0x10).ok_or_else(|| bad("the header ends early"))? as usize;
+    let count = u32_at(b, table + 8).ok_or_else(|| bad("the table ends early"))? as usize;
+    if count == 0 || count > b.len() / 12 {
+        return Err(bad("a table count that does not fit"));
+    }
+    let names = table + 12 * count;
+    let mut out = Vec::new();
+    // the folders open around the current entry: (name, index after their last entry)
+    let mut open: Vec<(String, usize)> = Vec::new();
+    for i in 0..count {
+        while open.last().is_some_and(|&(_, end)| i >= end) {
+            open.pop();
+        }
+        let at = table + 12 * i;
+        let attr = u32_at(b, at).ok_or_else(|| bad("the table ends early"))?;
+        let (a, z) = (
+            u32_at(b, at + 4).ok_or_else(|| bad("the table ends early"))? as usize,
+            u32_at(b, at + 8).ok_or_else(|| bad("the table ends early"))? as usize,
+        );
+        let name = name_at(b, names + (attr & 0x00FF_FFFF) as usize)
+            .ok_or_else(|| bad("a name is outside the file"))?;
+        if attr & 0x0100_0000 != 0 {
+            open.push((name, z.max(i + 1)));
+            continue;
+        }
+        if a.checked_add(z).is_none_or(|end| end > b.len()) {
+            return Err(bad("a file runs past the end"));
+        }
+        let mut path: Vec<&str> = open
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .filter(|n| !n.is_empty() && *n != ".")
+            .collect();
+        path.push(&name);
+        out.push(DarcFile {
+            path: path.join("/"),
+            offset: a,
+            size: z,
+        });
+    }
+    Ok(out)
+}
+
+/// The archive with `file` replaced by `data` of the same size.
+pub fn replace(b: &[u8], file: &DarcFile, data: &[u8]) -> Result<Vec<u8>, TextureError> {
+    if data.len() != file.size || file.offset + file.size > b.len() {
+        return Err(TextureError::format(
+            WHAT,
+            format!(
+                "{} bytes for {} where {} fit",
+                data.len(),
+                file.path,
+                file.size
+            ),
+        ));
+    }
+    let mut out = b.to_vec();
+    out[file.offset..file.offset + file.size].copy_from_slice(data);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::darc_bytes;
+
+    #[test]
+    fn files_have_their_folders_in_the_path() {
+        let b = darc_bytes(&[
+            ("blyt/menu.bclyt", vec![1; 10]),
+            ("timg/a.bclim", vec![2; 40]),
+            ("timg/b.bclim", vec![3; 40]),
+            ("top.bin", vec![4; 3]),
+        ]);
+        let list = files(&b).unwrap();
+        let paths: Vec<&str> = list.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["blyt/menu.bclyt", "timg/a.bclim", "timg/b.bclim", "top.bin"]
+        );
+        assert_eq!(list[1].offset % 0x80, 0);
+        assert_eq!(&b[list[2].offset..list[2].offset + 40], &[3u8; 40]);
+    }
+
+    #[test]
+    fn replacing_keeps_everything_else() {
+        let b = darc_bytes(&[("a.bclim", vec![1; 16]), ("b.bin", vec![2; 8])]);
+        let list = files(&b).unwrap();
+        let out = replace(&b, &list[0], &[9; 16]).unwrap();
+        assert_eq!(files(&out).unwrap(), list);
+        assert_eq!(&out[list[1].offset..list[1].offset + 8], &[2u8; 8]);
+        assert!(replace(&b, &list[0], &[9; 15]).is_err());
+    }
+
+    #[test]
+    fn broken_archives_are_errors() {
+        let b = darc_bytes(&[("a.bin", vec![1; 16])]);
+        assert!(files(b"darc").is_err());
+        for cut in [8, 0x20, 0x30, b.len() - 4] {
+            let _ = files(&b[..cut]);
+        }
+        let mut bad = b.clone();
+        bad[0x1C + 8..0x1C + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(files(&bad).is_err());
+    }
+}
