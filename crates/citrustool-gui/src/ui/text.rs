@@ -604,7 +604,9 @@ pub(super) fn line_job(line: &citrustool_text::measure::LineFit, ink: &Ink) -> L
                 });
             TextFormat::simple(FontId::proportional(size.clamp(4.0, 64.0)), color)
         };
-        job.append(&run.text, 0.0, format);
+        // a tag keeps a little room before it, so neighbouring tags do not run together
+        let space = if run.marker { 4.0 } else { 0.0 };
+        job.append(&run.text, space, format);
     }
     job
 }
@@ -997,6 +999,22 @@ mod tests {
                 .next()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn the_tags_are_listed_once_under_the_editor() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        harness.get_by_label("Page break").click();
+        harness.run();
+        // one list: the file's tags and this message's, each once
+        assert!(harness.query_by_label("Tags here").is_none());
+        harness.get_by_label("Tags");
+        assert_eq!(harness.query_all_by_label("page").count(), 1);
+        let editor = harness.get_by_label(EXPERT_EDITOR).rect();
+        let list = harness.get_by_label("Tags").rect();
+        assert!(list.top() > editor.bottom(), "the list is under the editor");
     }
 
     #[test]
@@ -1406,6 +1424,8 @@ mod preview_tests {
         assert_eq!(formats[1], (Color32::from_rgb(0, 0, 255), 21.0));
         assert_eq!(formats[2].0, Color32::GRAY);
         assert_eq!(job.sections[2].format.background, Color32::LIGHT_GRAY);
+        // tags stand apart from each other and from the text
+        assert!(job.sections[2].leading_space > 0.0);
         // a colour the project does not have falls back to the text colour
         assert_eq!(formats[3].0, Color32::BLACK);
     }

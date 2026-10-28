@@ -244,7 +244,7 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             (end, end)
         });
     let mut insert: Option<(String, Option<String>)> = None;
-    toolbar(ui, p, text.profile, &colors, &file_tags, &mut insert);
+    toolbar(ui, p, text.profile, &colors, &mut insert);
     ui.add_space(6.0);
     let label = open.file.parts[part].labels[index]
         .clone()
@@ -275,6 +275,7 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     if response.changed() {
         open.edit(&text, markup_text.clone());
     }
+    tag_list(ui, p, text.profile, &file_tags, &markup_text, &mut insert);
     if let Some((before, after)) = insert {
         let (edited, cursor) = insert_at(&markup_text, selection, &before, after.as_deref());
         open.edit(&text, edited);
@@ -285,33 +286,6 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             state.store(ui.ctx(), id);
         }
         ui.ctx().memory_mut(|m| m.request_focus(id));
-    }
-    // the message's tags, each explained on hover
-    let tags = citrustool_text::markup::tags(&markup_text);
-    if !tags.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Tags here")
-                    .small()
-                    .color(p.on_surface_variant),
-            );
-            let mut seen = std::collections::BTreeSet::new();
-            for tag in tags {
-                let name = crate::text::tag_name(tag);
-                if !seen.insert(name.to_string()) {
-                    continue;
-                }
-                egui::Frame::new()
-                    .fill(p.container_highest)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(6, 1))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(name).small().monospace());
-                    })
-                    .response
-                    .on_hover_text(explain(text.profile, name));
-            }
-        });
     }
     ui.label(
         RichText::new(
@@ -382,7 +356,6 @@ fn toolbar(
     p: &Palette,
     profile: &citrustool_text::profile::Profile,
     colors: &[citrustool_text::msbp::NamedColor],
-    file_tags: &[(String, Vec<String>)],
     insert: &mut Option<(String, Option<String>)>,
 ) {
     ui.horizontal_wrapped(|ui| {
@@ -462,28 +435,62 @@ fn toolbar(
             *insert = Some(("{color:65535}".into(), None));
         }
     });
-    if !file_tags.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Tags in this file");
-            for (name, uses) in file_tags {
-                ui.menu_button(name, |ui| {
-                    ui.label(
-                        RichText::new(explain(profile, name))
-                            .small()
-                            .color(p.on_surface_variant),
-                    );
-                    for tag in uses {
-                        if ui.button(tag).clicked() {
-                            *insert = Some((tag.clone(), None));
-                            ui.close();
-                        }
-                    }
-                })
-                .response
-                .on_hover_text(explain(profile, name));
-            }
-        });
+}
+
+/// The tags of the file and of this message, once each, under the editor: the message's in the
+/// ink, the others muted; each opens its forms to insert and explains itself on hover.
+fn tag_list(
+    ui: &mut Ui,
+    p: &Palette,
+    profile: &citrustool_text::profile::Profile,
+    file_tags: &[crate::text::TagUses],
+    markup: &str,
+    insert: &mut Option<(String, Option<String>)>,
+) {
+    let mut names: std::collections::BTreeMap<String, Vec<String>> =
+        file_tags.iter().cloned().collect();
+    let mut here = std::collections::BTreeSet::new();
+    for tag in citrustool_text::markup::tags(markup) {
+        let name = crate::text::tag_name(tag).to_string();
+        let uses = names.entry(name.clone()).or_default();
+        if !uses.iter().any(|u| u == tag) {
+            uses.push(tag.to_string());
+        }
+        here.insert(name);
     }
+    if names.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        // a name never breaks inside: the row wraps instead
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        ui.label(RichText::new("Tags").small().color(p.on_surface_variant))
+            .on_hover_text("The tags of this file; the ones in this message are in full ink");
+        for (name, uses) in &names {
+            let shown = RichText::new(name).small().monospace();
+            let shown = if here.contains(name) {
+                shown.color(p.on_surface).strong()
+            } else {
+                shown.color(p.on_surface_variant)
+            };
+            ui.menu_button(shown, |ui| {
+                ui.label(
+                    RichText::new(explain(profile, name))
+                        .small()
+                        .color(p.on_surface_variant),
+                );
+                for tag in uses {
+                    if ui.button(tag).clicked() {
+                        *insert = Some((tag.clone(), None));
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text(explain(profile, name));
+        }
+    });
 }
 
 /// Preview, Original & languages, Info.
