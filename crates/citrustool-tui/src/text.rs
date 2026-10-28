@@ -195,7 +195,25 @@ pub struct TextScreen {
     import: Option<(PathBuf, ImportReport)>,
     /// Leaving a file with unsaved edits waits for w, d or Esc.
     leaving: bool,
+    /// The expert view: tags editable, the tag menu, and the panels.
+    expert: bool,
+    /// The markup the editor started from (the basic view keeps its tags).
+    editing_from: String,
+    /// The expert editor's tag menu: (label, markup to insert), and the selected row.
+    menu: Option<(Vec<(String, String)>, usize)>,
+    panel: Panel,
 }
+
+/// The expert view's panel under the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    Preview,
+    Languages,
+    Info,
+}
+
+/// The note when a basic edit would touch a tag.
+const PROTECTED: &str = "Tags are protected here: E opens the expert view, where they are editable";
 
 impl TextScreen {
     pub fn open(project: &Path) -> Result<TextScreen, String> {
@@ -217,6 +235,10 @@ impl TextScreen {
             hit: 0,
             import: None,
             leaving: false,
+            expert: false,
+            editing_from: String::new(),
+            menu: None,
+            panel: Panel::Preview,
         };
         screen.regroup();
         Ok(screen)
@@ -359,10 +381,26 @@ impl TextScreen {
 
     pub fn handle(&mut self, key: KeyEvent) -> Reply {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if let (Some((items, at)), Some(editor)) = (&mut self.menu, &mut self.editor) {
+            match key.code {
+                KeyCode::Esc => self.menu = None,
+                KeyCode::Enter => {
+                    if let Some((_, insert)) = items.get(*at) {
+                        editor.paste(insert);
+                    }
+                    self.menu = None;
+                }
+                code => move_in(at, items.len(), code),
+            }
+            return Reply::Stay;
+        }
         if let Some(editor) = &mut self.editor {
             match key.code {
                 KeyCode::Esc => self.editor = None,
                 KeyCode::Char('s') if ctrl => return self.keep_edit(),
+                KeyCode::Char('t') if ctrl && self.expert => {
+                    self.menu = Some((self.tag_menu(), 0));
+                }
                 // other Ctrl or Alt keys are shortcuts, not text
                 KeyCode::Char(_) if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {}
                 _ => editor.handle(key),
@@ -504,10 +542,27 @@ impl TextScreen {
                     KeyCode::Char('e') if len > 0 => {
                         if let (Some(open), Some(index)) = (&self.open, self.index()) {
                             let tokens = open.file.parts[self.part].messages[index].tokens();
-                            self.editor =
-                                Some(Editor::new(&markup::print(tokens, self.text.profile)));
+                            self.editing_from = markup::print(tokens, self.text.profile);
+                            self.editor = Some(Editor::new(&self.editing_from));
                             self.level = Level::Message;
                         }
+                    }
+                    KeyCode::Char('E') => {
+                        self.expert = !self.expert;
+                        return Reply::Status(Status::Info(if self.expert {
+                            "expert view: tags editable, Ctrl+T tag menu in the editor, v panels"
+                                .into()
+                        } else {
+                            "basic view: tags are protected".into()
+                        }));
+                    }
+                    KeyCode::Char('v') if self.expert => {
+                        self.panel = match self.panel {
+                            Panel::Preview => Panel::Languages,
+                            Panel::Languages => Panel::Info,
+                            Panel::Info => Panel::Preview,
+                        };
+                        self.level = Level::Message;
                     }
                     KeyCode::Char('w') => return self.write(),
                     KeyCode::Char('r') => return self.restore(),
@@ -552,6 +607,9 @@ impl TextScreen {
         let Some(editor) = &self.editor else {
             return Reply::Stay;
         };
+        if !self.expert && !markup::protected_edit(&self.editing_from, &editor.value()) {
+            return Reply::Status(Status::Error(PROTECTED.into()));
+        }
         let tokens = match markup::parse(&editor.value(), self.text.profile) {
             Ok(tokens) => tokens,
             Err(err) => return Reply::Status(Status::Error(err.to_string())),
@@ -708,8 +766,15 @@ impl TextScreen {
 
     /// The keys of where the screen is.
     pub fn footer(&self) -> String {
+        if self.menu.is_some() {
+            return "Enter insert  Up/Down choose  Esc close".into();
+        }
         if self.editor.is_some() {
-            return "Ctrl+S keep  Esc cancel  Enter new line".into();
+            return if self.expert {
+                "Ctrl+S keep  Ctrl+T tags  Esc cancel  Enter new line".into()
+            } else {
+                "Ctrl+S keep  Esc cancel  Enter new line  (tags protected)".into()
+            };
         }
         if let Some((input, _)) = &self.input {
             return match input {
@@ -724,10 +789,11 @@ impl TextScreen {
                 "Enter open  S search  x export  i import  Esc back  ? help".into()
             }
             Level::Messages => {
-                "Enter show  e edit  w write  Tab language  / filter  S search  Esc back".into()
+                "Enter show  e edit  E expert  w write  Tab lang  / filter  S search  Esc back"
+                    .into()
             }
             Level::Message => {
-                "e edit  w write  r restore  Tab language  Up/Down next  Esc back".into()
+                "e edit  E expert  v panel  w write  r restore  Tab language  Esc back".into()
             }
             Level::Hits => "Enter open  Up/Down choose  Esc back".into(),
             Level::Import => "a apply  Esc back".into(),
@@ -754,6 +820,9 @@ impl TextScreen {
             if open.unsaved {
                 crumbs.push("unsaved".into());
             }
+        }
+        if self.expert {
+            crumbs.push("expert".into());
         }
         let block = Block::bordered().title(format!(" {} ", crumbs.join(" · ")));
         let inner = block.inner(area);
@@ -856,6 +925,25 @@ impl TextScreen {
                 popup,
             );
         }
+        if let Some((items, at)) = &self.menu {
+            let width = 48.min(area.width.saturating_sub(2));
+            let height = (items.len() as u16 + 2)
+                .min(area.height.saturating_sub(2))
+                .max(3);
+            let popup = Rect {
+                x: area.x + area.width.saturating_sub(width) / 2,
+                y: area.y + area.height.saturating_sub(height) / 2,
+                width,
+                height,
+            };
+            let rows: Vec<String> = items.iter().map(|(label, _)| label.clone()).collect();
+            frame.render_widget(Clear, popup);
+            frame.render_widget(
+                Paragraph::new(list(rows, *at, usize::from(height.saturating_sub(2))))
+                    .block(Block::bordered().title(" insert a tag ")),
+                popup,
+            );
+        }
     }
 
     fn message_rows(&self) -> Vec<String> {
@@ -881,7 +969,6 @@ impl TextScreen {
         let Some(open) = &self.open else {
             return Vec::new();
         };
-        let font = open.font.clone();
         let msbt = &open.file.parts[self.part];
         let label = msbt.labels[index].clone().unwrap_or_else(|| "-".into());
         let tokens = msbt.messages[index].tokens();
@@ -892,42 +979,166 @@ impl TextScreen {
         for line in markup::print(tokens, self.text.profile).split('\n') {
             lines.push(Line::from(format!("  {line}")));
         }
+        lines.push(Line::from(""));
         let class = self.text.class_of(&open.path);
-        if let (Some(text_box), Some(font)) = (class.and_then(|c| c.text_box.as_ref()), font) {
-            let fit = measure(tokens, self.text.profile, text_box, &font);
-            lines.push(Line::from(""));
-            for (p, page) in fit.pages.iter().enumerate() {
-                lines.push(Line::from(format!("page {}", p + 1)).style(bold()));
-                for line in page {
-                    let text = format!("  {:>3}/{} {}", line.width, line.limit, line.text);
-                    lines.push(if line.over().is_some() {
-                        Line::styled(text, crate::palette::status().error)
-                    } else {
-                        Line::from(text)
-                    });
+        let fit = match (class.and_then(|c| c.text_box.as_ref()), &open.font) {
+            (Some(text_box), Some(font)) => {
+                Some(measure(tokens, self.text.profile, text_box, font))
+            }
+            _ => None,
+        };
+        if !self.expert {
+            // the basic view: one line on the fit
+            if let Some(fit) = &fit {
+                let problems = fit_problems(fit);
+                lines.push(match problems.first() {
+                    None => Line::from("fits the text box"),
+                    Some(first) => {
+                        let more = match problems.len() - 1 {
+                            0 => String::new(),
+                            n => format!(" ({n} more)"),
+                        };
+                        Line::styled(format!("! {first}{more}"), crate::palette::status().error)
+                    }
+                });
+            }
+            return lines;
+        }
+        match self.panel {
+            Panel::Preview => {
+                lines.push(Line::from("preview").style(bold()));
+                if let Some(fit) = &fit {
+                    for (p, page) in fit.pages.iter().enumerate() {
+                        lines.push(Line::from(format!("page {}", p + 1)).style(bold()));
+                        for line in page {
+                            let text = format!("  {:>3}/{} {}", line.width, line.limit, line.text);
+                            lines.push(if line.over().is_some() {
+                                Line::styled(text, crate::palette::status().error)
+                            } else {
+                                Line::from(text)
+                            });
+                        }
+                    }
+                    for problem in fit_problems(fit) {
+                        lines.push(Line::styled(
+                            format!("! {problem}"),
+                            crate::palette::status().error,
+                        ));
+                    }
+                } else {
+                    lines.push(Line::from("no text box to check against"));
                 }
             }
-            for problem in fit_problems(&fit) {
-                lines.push(Line::styled(
-                    format!("! {problem}"),
-                    crate::palette::status().error,
-                ));
+            Panel::Languages => {
+                lines.push(Line::from("original & languages").style(bold()));
+                let original = open
+                    .original
+                    .as_ref()
+                    .unwrap_or(&open.file)
+                    .parts
+                    .get(self.part)
+                    .and_then(|p| p.messages.get(index));
+                if let Some(original) = original {
+                    lines.push(Line::from("original"));
+                    for line in markup::print(original.tokens(), self.text.profile).split('\n') {
+                        lines.push(Line::from(format!("  {line}")));
+                    }
+                }
+                let label = msbt.labels[index].clone();
+                for (n, part) in open.file.parts.iter().enumerate() {
+                    let at = match &label {
+                        Some(label) => part
+                            .labels
+                            .iter()
+                            .position(|l| l.as_deref() == Some(label.as_str())),
+                        None => (index < part.messages.len()).then_some(index),
+                    };
+                    let shown = at.map_or("-".to_string(), |at| {
+                        markup::print(part.messages[at].tokens(), self.text.profile)
+                            .replace('\n', " / ")
+                    });
+                    lines.push(Line::from(format!(
+                        "{}: {shown}",
+                        self.text.profile.part_name(n)
+                    )));
+                }
             }
-        }
-        if let Some(original) = open
-            .original
-            .as_ref()
-            .and_then(|o| o.parts.get(self.part))
-            .and_then(|p| p.messages.get(index))
-            .filter(|o| o.tokens() != tokens)
-        {
-            lines.push(Line::from(""));
-            lines.push(Line::from("original").style(bold()));
-            for line in markup::print(original.tokens(), self.text.profile).split('\n') {
-                lines.push(Line::from(format!("  {line}")));
+            Panel::Info => {
+                lines.push(Line::from("info").style(bold()));
+                let attributes = msbt.attribute(index).map_or("none".into(), |a| {
+                    a.iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
+                let bytes = citrustool_text::lms::encode(tokens, msbt.encoding);
+                for (key, value) in [
+                    ("label", label.clone()),
+                    (
+                        "message",
+                        format!("{} of {}", index + 1, msbt.messages.len()),
+                    ),
+                    ("attributes", attributes),
+                    ("encoding", format!("{:?}", msbt.encoding)),
+                    (
+                        "parts",
+                        format!(
+                            "{} ({})",
+                            open.file.parts.len(),
+                            if open.file.umsbt { "UMSBT" } else { "MSBT" }
+                        ),
+                    ),
+                    ("kind", class.map_or("-".into(), |c| c.label.clone())),
+                    (
+                        "bytes",
+                        bytes
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
+                ] {
+                    lines.push(Line::from(format!("{key:<9} {value}")));
+                }
             }
         }
         lines
+    }
+
+    /// The expert editor's tag menu: page, pause, sizes, the project's colours, then the tags
+    /// used in the open part.
+    fn tag_menu(&self) -> Vec<(String, String)> {
+        let mut items: Vec<(String, String)> = vec![
+            ("Page break".into(), "{page}".into()),
+            ("Pause 30 frames".into(), "{pause:30}".into()),
+        ];
+        for size in [75, 100, 150, 200] {
+            items.push((format!("Size {size} %"), format!("{{size:{size}}}")));
+        }
+        let colors = self.text.colors();
+        if colors.is_empty() {
+            for i in 0..7 {
+                items.push((format!("Colour {i}"), format!("{{color:{i}}}")));
+            }
+        } else {
+            for c in colors {
+                let name = c.name.clone().unwrap_or_else(|| c.index.to_string());
+                items.push((format!("Colour {name}"), format!("{{color:{}}}", c.index)));
+            }
+        }
+        items.push(("Default colour".into(), "{color:65535}".into()));
+        if let Some(open) = &self.open {
+            let mut seen = std::collections::BTreeSet::new();
+            for message in &open.file.parts[self.part].messages {
+                let shown = markup::print(message.tokens(), self.text.profile);
+                for tag in markup::tags(&shown) {
+                    if seen.insert(tag.to_string()) && seen.len() <= 40 {
+                        items.push((format!("In this file: {tag}"), tag.to_string()));
+                    }
+                }
+            }
+        }
+        items
     }
 
     fn import_lines(&self) -> Vec<Line<'static>> {
@@ -1093,7 +1304,14 @@ mod tests {
         );
         assert!(text.contains("#0 001"), "{text}");
         assert!(text.contains("  Hello there"), "{text}");
+        // the basic view: one fit line; the expert view shows the pages
+        assert!(text.contains("fits the text box"), "{text}");
+        assert!(!text.contains("106/320"), "{text}");
+        s.app.handle(key(KeyCode::Char('E')));
+        let text = screen(&s.app, 80, 24);
+        assert!(text.contains("expert"), "{text}");
         assert!(text.contains("106/320 Hello there"), "{text}");
+        s.app.handle(key(KeyCode::Char('E')));
         s.app.handle(key(KeyCode::Down));
         assert!(screen(&s.app, 80, 24).contains("#1 002"));
         s.app.handle(key(KeyCode::Esc));
@@ -1105,6 +1323,7 @@ mod tests {
     fn edit_and_write_saves() {
         let mut s = setup();
         to_first_message(&mut s.app);
+        s.app.handle(key(KeyCode::Char('E')));
         s.app.handle(key(KeyCode::Char('e')));
         typed(&mut s.app, "! {page}Again");
         assert!(screen(&s.app, 80, 24).contains("Hello there! {page}Again▏"));
@@ -1120,15 +1339,63 @@ mod tests {
         assert_eq!(saved_text(&s, 0, 0), "Hello there! Again");
         assert!(screen(&s.app, 80, 24).contains("saved: 1 message changed"));
         // the original is shown beside the change, and r puts it back
+        s.app.handle(key(KeyCode::Char('v')));
         assert!(screen(&s.app, 80, 24).contains("original"));
         s.app.handle(key(KeyCode::Char('r')));
         assert_eq!(saved_text(&s, 0, 0), "Hello there");
     }
 
     #[test]
+    fn the_basic_editor_protects_tags() {
+        let mut s = setup();
+        to_first_message(&mut s.app);
+        s.app.handle(key(KeyCode::Char('e')));
+        typed(&mut s.app, "{page}");
+        s.app.handle(ctrl('s'));
+        let text = screen(&s.app, 80, 24);
+        assert!(text.contains("Tags are protected here"), "{text}");
+        assert!(text.contains("Ctrl+S keep"), "the editor stays: {text}");
+        // text alone is kept
+        s.app.handle(key(KeyCode::Esc));
+        s.app.handle(key(KeyCode::Char('e')));
+        typed(&mut s.app, "!");
+        s.app.handle(ctrl('s'));
+        assert!(screen(&s.app, 80, 24).contains("Hello there!"));
+    }
+
+    #[test]
+    fn the_expert_tag_menu_inserts_at_the_cursor() {
+        let mut s = setup();
+        to_first_message(&mut s.app);
+        s.app.handle(key(KeyCode::Char('E')));
+        s.app.handle(key(KeyCode::Char('e')));
+        s.app.handle(ctrl('t'));
+        let text = screen(&s.app, 80, 24);
+        assert!(text.contains("Page break"), "{text}");
+        assert!(text.contains("Default colour"), "{text}");
+        s.app.handle(key(KeyCode::Enter));
+        assert!(screen(&s.app, 80, 24).contains("Hello there{page}▏"));
+    }
+
+    #[test]
+    fn the_expert_panels_show_languages_and_info() {
+        let mut s = setup();
+        to_first_message(&mut s.app);
+        s.app.handle(key(KeyCode::Char('E')));
+        s.app.handle(key(KeyCode::Char('v')));
+        let text = screen(&s.app, 80, 30);
+        assert!(text.contains("Spanish: Hola"), "{text}");
+        s.app.handle(key(KeyCode::Char('v')));
+        let text = screen(&s.app, 80, 30);
+        assert!(text.contains("encoding  Utf16"), "{text}");
+        assert!(text.contains("label     001"), "{text}");
+    }
+
+    #[test]
     fn bad_markup_keeps_the_editor_open() {
         let mut s = setup();
         to_first_message(&mut s.app);
+        s.app.handle(key(KeyCode::Char('E')));
         s.app.handle(key(KeyCode::Char('e')));
         typed(&mut s.app, "{page");
         s.app.handle(ctrl('s'));
