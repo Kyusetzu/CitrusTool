@@ -438,15 +438,32 @@ pub(crate) mod tests {
     #[test]
     fn double_click_opens_and_up_returns() {
         let f = fixture();
-        let mut state = state_at(&f, "project/");
+        let mut state = state_at(&f, "keys/");
         let at = state.listing.selected;
         state.activate(at);
-        assert_eq!(state.listing.dir, f.dir.path().join("project"));
+        assert_eq!(state.listing.dir, f.dir.path().join("keys"));
         let mut harness = harness(state);
         harness.key_press(egui::Key::Backspace);
         harness.run();
         assert_eq!(harness.state().listing.dir, f.dir.path());
-        assert_eq!(harness.state().listing.selected().unwrap().name, "project/");
+        assert_eq!(harness.state().listing.selected().unwrap().name, "keys/");
+    }
+
+    #[test]
+    fn double_click_on_a_project_opens_its_files() {
+        let f = fixture();
+        let mut state = state_at(&f, "project/");
+        let at = state.listing.selected;
+        state.activate(at);
+        assert_eq!(state.listing.dir, f.dir.path());
+        assert_eq!(
+            state.action,
+            Some(citrustool::front::actions::QuickAction::Files)
+        );
+        let mut harness = harness(state);
+        harness.run();
+        harness.get_by_label("Show only changes");
+        harness.get_by_label("0000");
     }
 
     #[test]

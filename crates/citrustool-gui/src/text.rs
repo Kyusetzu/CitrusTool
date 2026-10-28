@@ -162,8 +162,6 @@ pub struct TextPane {
     pub open: Option<OpenFile>,
     /// A file chosen while the open one has unsaved edits: waiting for Save, Discard or Cancel.
     pub leave: Option<String>,
-    /// The Files tree shows only text files.
-    pub only_text: bool,
     /// A file to select in the Files tree once it is read.
     pub pending_select: Option<String>,
     /// A text file that could not be read, and why.
@@ -186,7 +184,6 @@ impl TextPane {
             entries: BTreeMap::new(),
             open: None,
             leave: None,
-            only_text: false,
             pending_select: None,
             load_error: None,
             moved: None,
@@ -733,6 +730,7 @@ mod tests {
             dir,
             state,
             size: None,
+            kind: None,
             children,
         }
     }

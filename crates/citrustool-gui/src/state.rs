@@ -273,6 +273,10 @@ pub struct FilesView {
     /// How many files changed (computed once).
     pub changed: usize,
     pub only_changes: bool,
+    /// The category the tree is filtered to, if any.
+    pub show: Option<citrustool::front::kinds::Category>,
+    /// The categories of the project's files, for the filter (computed once).
+    pub categories: Vec<citrustool::front::kinds::Category>,
     /// The selected file's project-relative path.
     pub selected: Option<String>,
 }
@@ -845,18 +849,20 @@ impl GuiState {
                 Some(view) if view.stamp.is_some() && view.stamp == stamp => view,
                 cached => {
                     // a re-read keeps the filter and the selection the user had
-                    let (only_changes, selected) = cached
-                        .map(|view| (view.only_changes, view.selected))
+                    let (only_changes, show, selected) = cached
+                        .map(|view| (view.only_changes, view.show, view.selected))
                         .unwrap_or_default();
                     let loaded = citrus_core::project::LoadedProject::load(&project, cancel)?;
                     let tree = citrustool::front::files::file_tree(&loaded);
                     FilesView {
+                        categories: categories(&tree),
                         changes: citrustool::front::files::changes_only(&tree),
                         changed: citrustool::front::files::changed_count(&tree),
                         project,
                         stamp,
                         tree,
                         only_changes,
+                        show,
                         selected,
                     }
                 }
@@ -1438,6 +1444,18 @@ impl GuiState {
     pub fn activate(&mut self, index: usize) {
         self.reveal_selection = true;
         self.listing.selected = index.min(self.listing.entries.len().saturating_sub(1));
+        self.listing.resolve_selected();
+        // a project opens in its Files view, with every file's kind; its folder stays reachable
+        // through the path bar
+        if self
+            .listing
+            .selected()
+            .is_some_and(|entry| entry.kind == EntryKind::Project)
+        {
+            self.sync_form();
+            self.choose_action(QuickAction::Files);
+            return;
+        }
         if let Err(message) = self.listing.enter() {
             self.status = Some(Status::Error(message));
         }
@@ -1550,4 +1568,15 @@ fn asks_about(confirm: &Confirm, request: &BuildRequest) -> bool {
         && request.target == Target::Mod
         && Some(request.destination) == confirm.destination
         && request.output == confirm.output
+}
+
+/// The categories present in `tree`, in their order.
+fn categories(
+    tree: &[citrustool::front::files::FileNode],
+) -> Vec<citrustool::front::kinds::Category> {
+    let present: std::collections::BTreeSet<_> = citrustool::front::files::flatten(tree)
+        .into_iter()
+        .filter_map(|node| node.kind.as_ref().map(|k| k.category))
+        .collect();
+    present.into_iter().collect()
 }

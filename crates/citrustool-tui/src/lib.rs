@@ -4,6 +4,7 @@
 pub mod app;
 pub mod browser;
 pub mod dialog;
+pub mod files;
 pub mod palette;
 pub mod report;
 pub mod terminal;

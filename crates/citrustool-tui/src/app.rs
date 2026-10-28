@@ -35,7 +35,8 @@ const HELP_KEYS_WIDTH: usize = 20;
 
 pub const HELP: &[(&str, &str)] = &[
     ("Up/Down, PgUp/PgDn", "move or scroll"),
-    ("Enter", "open the selected folder"),
+    ("Enter", "open the selected folder, or a project's files"),
+    ("Right", "open the selected folder, also a project's"),
     ("i", "info of the selected title or project"),
     ("v", "verify the selected title"),
     ("x", "unpack the selected title, or decompress code"),
@@ -82,6 +83,8 @@ pub enum Screen {
     },
     /// A project's game text (CitrusTool-Text).
     Text(Box<crate::text::TextScreen>),
+    /// A project's files with their kinds.
+    Files(Box<crate::files::FilesScreen>),
 }
 
 /// What a path typed on the setup screen is for.
@@ -124,6 +127,8 @@ pub enum Status {
 }
 
 pub struct App {
+    /// The Files screen a text file was opened from: Esc on the Text screen returns to it.
+    files_behind: Option<Box<crate::files::FilesScreen>>,
     pub browser: Browser,
     pub keys: Option<PathBuf>,
     pub screen: Screen,
@@ -188,6 +193,7 @@ impl App {
             retry: None,
             report_cia: None,
             quit_anyway: false,
+            files_behind: None,
         }
     }
 
@@ -434,8 +440,32 @@ impl App {
                 crate::text::Reply::Status(status) => self.status = Some(status),
                 crate::text::Reply::Help => self.help = true,
                 crate::text::Reply::Close => {
-                    self.screen = Screen::Browser;
+                    self.screen = match self.files_behind.take() {
+                        Some(files) => Screen::Files(files),
+                        None => Screen::Browser,
+                    };
                     self.status = None;
+                }
+            }
+            return;
+        }
+        if let Screen::Files(screen) = &mut self.screen {
+            match screen.handle(key) {
+                crate::files::Reply::Stay => {}
+                crate::files::Reply::Close => self.screen = Screen::Browser,
+                crate::files::Reply::OpenText(path) => {
+                    match crate::text::TextScreen::open_at(&screen.project, &path) {
+                        Ok(text) => {
+                            let Screen::Files(files) =
+                                std::mem::replace(&mut self.screen, Screen::Text(Box::new(text)))
+                            else {
+                                unreachable!()
+                            };
+                            self.files_behind = Some(files);
+                            self.status = None;
+                        }
+                        Err(err) => self.status = Some(Status::Error(err)),
+                    }
                 }
             }
             return;
@@ -752,7 +782,25 @@ impl App {
                 KeyCode::PageUp => self.browser.move_by(-10),
                 KeyCode::Home => self.browser.home(),
                 KeyCode::End => self.browser.end(),
-                KeyCode::Enter => {
+                KeyCode::Enter
+                    if self
+                        .browser
+                        .selected()
+                        .is_some_and(|entry| entry.kind == EntryKind::Project) =>
+                {
+                    // a project opens as its files, each with its kind; Right enters its folder
+                    let project = self.browser.selected().map(|e| e.path.clone());
+                    if let Some(project) = project {
+                        match crate::files::FilesScreen::open(&project) {
+                            Ok(screen) => {
+                                self.status = None;
+                                self.screen = Screen::Files(Box::new(screen));
+                            }
+                            Err(err) => self.status = Some(Status::Error(err)),
+                        }
+                    }
+                }
+                KeyCode::Enter | KeyCode::Right => {
                     self.status = match self.browser.enter() {
                         Ok(()) => None,
                         Err(message) => Some(Status::Error(message)),
@@ -910,6 +958,7 @@ impl App {
             }
             Screen::Setup(input) => self.draw_setup(frame, main, input.as_ref()),
             Screen::Text(screen) => screen.draw(frame, main),
+            Screen::Files(screen) => screen.draw(frame, main),
             Screen::Confirm { text, .. } => {
                 let lines = vec![
                     Line::from(text.clone()),
@@ -1032,6 +1081,7 @@ impl App {
             Screen::Send { .. } => "Enter send  Esc cancel".into(),
             Screen::Running { .. } => "Esc cancel".into(),
             Screen::Text(screen) => screen.footer(),
+            Screen::Files(screen) => screen.footer(),
         }
     }
 

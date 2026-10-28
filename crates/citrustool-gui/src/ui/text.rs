@@ -750,7 +750,24 @@ mod tests {
         let f = fixture();
         let harness = files_harness(&f);
         assert_eq!(harness.query_all_by_label("Dialogue").count(), 2);
-        harness.get_by_label("Text files only");
+        harness.get_by_label("Show");
+    }
+
+    #[test]
+    fn other_files_show_their_kind() {
+        let f = fixture();
+        let mut cgfx = b"CGFX\xff\xfe\x14\x00".to_vec();
+        cgfx.extend([0; 12]);
+        cgfx.extend(b"DATA\0\0\0\0");
+        cgfx.extend(1u32.to_le_bytes());
+        cgfx.extend([0; 124]);
+        std::fs::write(f.dir.path().join("project/0000/romfs/m.bcres"), cgfx).unwrap();
+        let mut harness = files_harness(&f);
+        harness.get_by_label("Model");
+        // the row is below the test window's fold, where a click does not land
+        harness.state_mut().files.as_mut().unwrap().selected = Some("0000/romfs/m.bcres".into());
+        harness.run();
+        harness.get_by_label("Model · CGFX · 1 model");
     }
 
     #[test]
@@ -759,7 +776,9 @@ mod tests {
         std::fs::write(f.dir.path().join("project/0000/romfs/a.txt"), b"edited").unwrap();
         let mut harness = files_harness(&f);
         harness.get_by_label("a.txt");
-        harness.get_by_label("Text files only").click();
+        harness.get_by_label("Show").click();
+        harness.run();
+        harness.get_by_label("Text files").click();
         harness.run();
         assert!(harness.query_by_label("a.txt").is_none());
         harness.get_by_label("NPC_Test.umsbt");

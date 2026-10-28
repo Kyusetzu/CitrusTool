@@ -7,6 +7,7 @@ use super::outlined;
 use crate::state::{Form, GuiState};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::files::{FileNode, FileState};
+use citrustool::front::kinds::Category;
 
 /// The project's files, read in the background when the view opens.
 pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
@@ -50,7 +51,7 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         }
     }
     // the text pane opens with the view, so the tree can name text files
-    let has_text = state.text_pane().is_some();
+    state.text_pane();
     if let (Some(pane), Some(view)) = (
         state.texts.iter_mut().find(|t| t.project == project),
         state.files.as_mut(),
@@ -62,17 +63,23 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         return;
     };
     let mut refresh = false;
-    let mut only_text = state
-        .texts
-        .iter()
-        .find(|t| t.project == project)
-        .is_some_and(|t| t.only_text);
     ui.horizontal(|ui| {
         ui.label(RichText::new("Files").family(FontFamily::Name(MEDIUM.into())));
         ui.add_space(12.0);
         ui.checkbox(&mut view.only_changes, "Show only changes");
-        if has_text {
-            ui.checkbox(&mut only_text, "Text files only");
+        if !view.categories.is_empty() {
+            ui.add_space(12.0);
+            let label = ui.label("Show");
+            egui::ComboBox::from_id_salt("files-show")
+                .selected_text(view.show.map_or("All files".to_string(), files_of))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut view.show, None, "All files");
+                    for category in view.categories.clone() {
+                        ui.selectable_value(&mut view.show, Some(category), files_of(category));
+                    }
+                })
+                .response
+                .labelled_by(label.id);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
@@ -84,9 +91,6 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             }
         });
     });
-    if let Some(pane) = state.texts.iter_mut().find(|t| t.project == project) {
-        pane.only_text = only_text;
-    }
     ui.add_space(8.0);
     let mut chosen = None;
     let selected = state.files.as_ref().and_then(|v| v.selected.clone());
@@ -111,7 +115,10 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                                 .color(p.on_surface_variant),
                         );
                     }
-                    let rows = Rows { pane, only_text };
+                    let rows = Rows {
+                        pane,
+                        show: view.show,
+                    };
                     for node in tree {
                         tree_row(ui, p, node, selected.as_deref(), &mut chosen, &rows);
                     }
@@ -156,29 +163,36 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     }
 }
 
-/// What tree rows need from the text pane: class words, and the text-only filter.
+/// What tree rows need: the text pane's class words, and the category filter.
 struct Rows<'a> {
     pane: Option<&'a crate::text::TextPane>,
-    only_text: bool,
+    show: Option<Category>,
 }
 
 impl Rows<'_> {
-    fn word(&self, path: &str) -> Option<String> {
-        super::text::tree_word(self.pane, path)
+    /// A text file's class ("Dialogue"), else the file's category ("Model").
+    fn word(&self, node: &FileNode) -> Option<String> {
+        super::text::tree_word(self.pane, &node.path)
+            .or_else(|| node.kind.as_ref().map(|k| k.category.label().to_string()))
     }
 
-    /// Whether the node is shown: everything, or with the filter only text files and the
-    /// folders that hold one.
+    /// Whether the node is shown: everything, or with the filter only files of its category
+    /// and the folders that hold one.
     fn shows(&self, node: &FileNode) -> bool {
-        if !self.only_text {
+        let Some(show) = self.show else {
             return true;
-        }
+        };
         if node.dir {
             node.children.iter().any(|c| self.shows(c))
         } else {
-            self.word(&node.path).is_some()
+            node.kind.as_ref().is_some_and(|k| k.category == show)
         }
     }
+}
+
+/// "Model files": a filter choice.
+fn files_of(category: Category) -> String {
+    format!("{} files", category.label())
 }
 
 /// One row of the tree: a folder (expanded when it holds changes) or a file with its state.
@@ -209,7 +223,7 @@ fn tree_row(
         if response.clicked() {
             *chosen = Some(node.path.clone());
         }
-        if let Some(word) = rows.word(&node.path) {
+        if let Some(word) = rows.word(node) {
             ui.label(RichText::new(word).small().color(p.on_surface_variant));
         }
         if let Some(word) = node.state.word() {
@@ -236,6 +250,9 @@ fn details(ui: &mut Ui, p: &Palette, project: &std::path::Path, node: Option<&Fi
             .color(p.on_surface_variant)
             .small(),
     );
+    if let Some(kind) = &node.kind {
+        ui.label(format!("{} · {}", kind.category.label(), kind.describe()));
+    }
     let mut facts = Vec::new();
     if let Some(size) = node.size {
         facts.push(citrustool::deliver::size_text(size));

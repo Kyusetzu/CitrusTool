@@ -3,6 +3,8 @@
 
 use citrus_core::project::LoadedProject;
 
+use crate::front::kinds::{FileKind, detect};
+
 /// What happened to a file since the project was unpacked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileState {
@@ -24,6 +26,8 @@ pub struct FileNode {
     /// A folder is Changed when anything below it is not Unchanged.
     pub state: FileState,
     pub size: Option<u64>,
+    /// What the file is, read when the tree was built; None for folders and unknown files.
+    pub kind: Option<FileKind>,
     pub children: Vec<FileNode>,
 }
 
@@ -32,7 +36,8 @@ pub struct FileNode {
 pub fn file_tree(project: &LoadedProject) -> Vec<FileNode> {
     let root = &project.root;
     let size_on_disk = |path: &str| std::fs::metadata(root.join(path)).ok().map(|m| m.len());
-    let mut flat: Vec<(String, FileState, Option<u64>)> = Vec::new();
+    let mut flat: Vec<Flat> = Vec::new();
+    let system = || Some(FileKind::system());
     for (i, content) in project.manifest.content.iter().enumerate() {
         let changes = &project.changes[i];
         let ncch = &content.ncch;
@@ -47,7 +52,7 @@ pub fn file_tree(project: &LoadedProject) -> Vec<FileNode> {
                 } else {
                     FileState::Unchanged
                 };
-                flat.push((blob.file.clone(), state, size_on_disk(&blob.file)));
+                flat.push((blob.file.clone(), state, size_on_disk(&blob.file), system()));
             }
         }
         if let Some(exefs) = &ncch.exefs {
@@ -57,7 +62,17 @@ pub fn file_tree(project: &LoadedProject) -> Vec<FileNode> {
                 } else {
                     FileState::Unchanged
                 };
-                flat.push((file.file.file.clone(), state, size_on_disk(&file.file.file)));
+                let kind = if file.name.trim_start_matches('.') == "code" {
+                    Some(FileKind::code())
+                } else {
+                    system()
+                };
+                flat.push((
+                    file.file.file.clone(),
+                    state,
+                    size_on_disk(&file.file.file),
+                    kind,
+                ));
             }
         }
         let romfs = format!("{}/romfs", content.folder);
@@ -73,16 +88,18 @@ pub fn file_tree(project: &LoadedProject) -> Vec<FileNode> {
                     };
                     let path = format!("{romfs}/{file}");
                     let size = size_on_disk(&path);
-                    flat.push((path, state, size));
+                    let kind = detect(&root.join(&path));
+                    flat.push((path, state, size, kind));
                 }
                 for file in &romfs_changes.removed {
-                    flat.push((format!("{romfs}/{file}"), FileState::Removed, None));
+                    flat.push((format!("{romfs}/{file}"), FileState::Removed, None, None));
                 }
             }
             (None, Some(index)) => {
                 for file in &index.files {
                     let path = format!("{romfs}/{}", file.path);
-                    flat.push((path, FileState::Unchanged, Some(file.size)));
+                    let kind = detect(&root.join(&path));
+                    flat.push((path, FileState::Unchanged, Some(file.size), kind));
                 }
             }
             (None, None) => {}
@@ -91,21 +108,29 @@ pub fn file_tree(project: &LoadedProject) -> Vec<FileNode> {
     for patch in &project.patches {
         let path = format!("patches/{patch}");
         let size = size_on_disk(&path);
-        flat.push((path, FileState::Patch, size));
+        flat.push((path, FileState::Patch, size, None));
     }
     tree_from(flat)
 }
 
-/// The tree of the flat (path, state, size) list; each level is looked up by name, so a
+/// A file of the tree before it is one: path, state, size, kind.
+type Flat = (String, FileState, Option<u64>, Option<FileKind>);
+
+/// The tree of the flat (path, state, size, kind) list; each level is looked up by name, so a
 /// folder of thousands of files builds in linear time.
-fn tree_from(flat: Vec<(String, FileState, Option<u64>)>) -> Vec<FileNode> {
+fn tree_from(flat: Vec<Flat>) -> Vec<FileNode> {
     #[derive(Default)]
     struct Level {
         nodes: Vec<FileNode>,
         index: std::collections::HashMap<String, usize>,
         below: Vec<Level>,
     }
-    fn insert(level: &mut Level, rest: &str, prefix: &str, state: FileState, size: Option<u64>) {
+    fn insert(
+        level: &mut Level,
+        rest: &str,
+        prefix: &str,
+        file: (FileState, Option<u64>, Option<FileKind>),
+    ) {
         let (head, tail) = match rest.split_once('/') {
             Some((head, tail)) => (head, Some(tail)),
             None => (rest, None),
@@ -124,6 +149,7 @@ fn tree_from(flat: Vec<(String, FileState, Option<u64>)>) -> Vec<FileNode> {
                     dir: tail.is_some(),
                     state: FileState::Unchanged,
                     size: None,
+                    kind: None,
                     children: Vec::new(),
                 });
                 level.below.push(Level::default());
@@ -134,11 +160,14 @@ fn tree_from(flat: Vec<(String, FileState, Option<u64>)>) -> Vec<FileNode> {
         match tail {
             Some(tail) => {
                 let path = level.nodes[at].path.clone();
-                insert(&mut level.below[at], tail, &path, state, size);
+                insert(&mut level.below[at], tail, &path, file);
             }
             None => {
-                level.nodes[at].state = state;
-                level.nodes[at].size = size;
+                (
+                    level.nodes[at].state,
+                    level.nodes[at].size,
+                    level.nodes[at].kind,
+                ) = file;
             }
         }
     }
@@ -154,8 +183,8 @@ fn tree_from(flat: Vec<(String, FileState, Option<u64>)>) -> Vec<FileNode> {
             .collect()
     }
     let mut root = Level::default();
-    for (path, state, size) in flat {
-        insert(&mut root, &path, "", state, size);
+    for (path, state, size, kind) in flat {
+        insert(&mut root, &path, "", (state, size, kind));
     }
     let mut tree = into_nodes(root);
     finish(&mut tree);
@@ -199,6 +228,42 @@ pub fn changed_count(tree: &[FileNode]) -> usize {
             }
         })
         .sum()
+}
+
+/// Every file of the tree (not folders), depth first.
+pub fn flatten(tree: &[FileNode]) -> Vec<&FileNode> {
+    let mut out = Vec::new();
+    for node in tree {
+        if node.dir {
+            out.extend(flatten(&node.children));
+        } else {
+            out.push(node);
+        }
+    }
+    out
+}
+
+/// The text class of each text file the project's text profile names ("Dialogue"), by path.
+pub fn text_classes(project: &std::path::Path) -> std::collections::HashMap<String, String> {
+    let Ok(text) = crate::front::text::open(project) else {
+        return Default::default();
+    };
+    text.files()
+        .into_iter()
+        .filter_map(|entry| Some((entry.class.as_ref()?.label.clone(), entry.path)))
+        .map(|(label, path)| (path, label))
+        .collect()
+}
+
+/// The word shown beside a file: its text class, else its category.
+pub fn word(
+    node: &FileNode,
+    classes: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    classes
+        .get(&node.path)
+        .cloned()
+        .or_else(|| node.kind.as_ref().map(|k| k.category.label().to_string()))
 }
 
 impl FileState {
@@ -277,13 +342,41 @@ mod tests {
     }
 
     #[test]
+    fn files_carry_their_kind() {
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        std::fs::write(project.join("0000/romfs/t.msbt"), b"MsgStdBn").unwrap();
+        let loaded = LoadedProject::load(&project, &Cancel::default()).unwrap();
+        let tree = file_tree(&loaded);
+        let kind = |path: &str| find(&tree, path).and_then(|n| n.kind.clone());
+        assert_eq!(kind("0000/romfs/t.msbt").unwrap().format, "MSBT");
+        assert_eq!(kind("0000/romfs/a.txt"), None);
+        let system = find_where(&tree, &|n| n.name.starts_with("exheader")).unwrap();
+        assert_eq!(system.kind, Some(FileKind::system()));
+    }
+
+    fn find_where<'a>(
+        nodes: &'a [FileNode],
+        f: &dyn Fn(&FileNode) -> bool,
+    ) -> Option<&'a FileNode> {
+        nodes.iter().find_map(|n| {
+            if !n.dir && f(n) {
+                Some(n)
+            } else {
+                find_where(&n.children, f)
+            }
+        })
+    }
+
+    #[test]
     fn a_flat_folder_of_many_files_builds_fast() {
-        let flat: Vec<(String, FileState, Option<u64>)> = (0..40_000)
+        let flat: Vec<Flat> = (0..40_000)
             .map(|i| {
                 (
                     format!("0000/romfs/f{i:05}.bin"),
                     FileState::Unchanged,
                     Some(1),
+                    None,
                 )
             })
             .collect();

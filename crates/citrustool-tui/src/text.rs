@@ -222,6 +222,25 @@ impl TextScreen {
         Ok(screen)
     }
 
+    /// The Text screen with the file at `path` open, as the Files screen opens it.
+    pub fn open_at(project: &Path, path: &str) -> Result<TextScreen, String> {
+        let mut screen = TextScreen::open(project)?;
+        let found = screen.groups.iter().enumerate().find_map(|(g, group)| {
+            let f = group.files.iter().position(|e| e.path == path)?;
+            Some((g, f, group.files[f].editable()))
+        });
+        let Some((group, file, editable)) = found else {
+            return Err(format!("{path} is not a text file of this project"));
+        };
+        (screen.group, screen.file) = (group, file);
+        screen.level = Level::Files;
+        if editable {
+            screen.open_file(path)?;
+            screen.level = Level::Messages;
+        }
+        Ok(screen)
+    }
+
     fn regroup(&mut self) {
         let mut groups: Vec<Group> = Vec::new();
         for entry in self.text.files() {
@@ -949,7 +968,7 @@ fn bold() -> Style {
 }
 
 /// Moves `at` in a list of `len` by the navigation key `code`.
-fn move_in(at: &mut usize, len: usize, code: KeyCode) {
+pub(crate) fn move_in(at: &mut usize, len: usize, code: KeyCode) {
     let last = len.saturating_sub(1);
     *at = match code {
         KeyCode::Down => (*at + 1).min(last),
@@ -963,7 +982,7 @@ fn move_in(at: &mut usize, len: usize, code: KeyCode) {
 }
 
 /// The rows around `selected` that fit `height`, the selected one marked.
-fn list(rows: Vec<String>, selected: usize, height: usize) -> Vec<Line<'static>> {
+pub(crate) fn list(rows: Vec<String>, selected: usize, height: usize) -> Vec<Line<'static>> {
     let height = height.max(1);
     let start = selected.saturating_sub(height - 1);
     rows.into_iter()

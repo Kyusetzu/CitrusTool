@@ -5,6 +5,7 @@ pub mod actions;
 pub mod files;
 pub mod guide;
 pub mod jobs;
+pub mod kinds;
 pub mod listing;
 pub mod requests;
 pub mod settings;

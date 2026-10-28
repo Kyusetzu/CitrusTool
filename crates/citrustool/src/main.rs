@@ -5,8 +5,8 @@ use clap::{Parser, Subcommand};
 
 use citrustool::keys_cmd::ExportFormat;
 use citrustool::{
-    build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, info_cmd, is_cancelled, keys_cmd,
-    layeredfs_cmd, new_cmd, send_cmd, signals, text_cmd, verify_cmd,
+    build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, files_cmd, info_cmd, is_cancelled,
+    keys_cmd, layeredfs_cmd, new_cmd, send_cmd, signals, text_cmd, verify_cmd,
 };
 
 #[derive(Parser)]
@@ -120,6 +120,18 @@ enum Command {
         /// The 3DS with FBI open in Remote Install > Receive URLs over the network, as address[:port]
         #[arg(long, value_name = "ADDRESS")]
         fbi: Option<String>,
+    },
+    /// List a project's files with what each one is (text, model, texture, sound, …)
+    Files {
+        /// The project folder
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// Only files of this kind (text, model, texture, animation, layout, archive, font, sound, shader, effect, code, system, compressed)
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Only files changed since unpacking
+        #[arg(long)]
+        changed: bool,
     },
     /// Decompress BLZ-compressed code (an ExeFS `.code`, ctrtool's "LZSS") into plain code
     Decompress {
@@ -452,6 +464,11 @@ fn main() -> ExitCode {
             },
         ),
         Command::Verify { file, keys } => verify_cmd::run_verify(&file, keys.as_deref()),
+        Command::Files {
+            project,
+            kind,
+            changed,
+        } => files_cmd::run_files(&project, kind.as_deref(), changed),
         Command::Decompress {
             input,
             output,

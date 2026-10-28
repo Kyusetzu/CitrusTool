@@ -6,6 +6,7 @@ pub mod decompress_cmd;
 pub mod deliver;
 pub mod export_elf_cmd;
 pub mod extract_cmd;
+pub mod files_cmd;
 pub mod front;
 pub mod info_cmd;
 pub mod keys_cmd;
