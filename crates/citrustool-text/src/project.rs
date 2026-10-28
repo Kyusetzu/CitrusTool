@@ -213,6 +213,18 @@ impl TextProject {
         read_bounded(&backup, MAX_TEXT_FILE).map(Some)
     }
 
+    /// The colours of the project's first MSBP (empty without one, or when it cannot be read).
+    pub fn colors(&self) -> Vec<crate::msbp::NamedColor> {
+        self.files()
+            .into_iter()
+            .filter(|entry| entry.path.to_ascii_lowercase().ends_with(".msbp"))
+            .find_map(|entry| {
+                let bytes = std::fs::read(self.root.join(&entry.path)).ok()?;
+                crate::msbp::colors(&bytes).ok()
+            })
+            .unwrap_or_default()
+    }
+
     /// The file as unpacked, if CitrusTool-Text saved it since.
     pub fn original(&self, path: &str) -> Result<Option<TextFile>, TextError> {
         match self.original_bytes(path)? {

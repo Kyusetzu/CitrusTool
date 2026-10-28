@@ -15,6 +15,31 @@ pub struct MarkupError {
     pub what: String,
 }
 
+/// The `{…}` pieces of markup, left to right: `{{` and `}}` are literal braces, any other `{`
+/// opens a tag that runs to the next `}` (or the end).
+pub fn tags(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            i += 2;
+        } else if rest.starts_with('{') {
+            let end = rest.find('}').map_or(text.len(), |e| i + e + 1);
+            out.push(&text[i..end]);
+            i = end;
+        } else {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    out
+}
+
+/// Whether `new` keeps every tag of `old`, unchanged and in order: an edit of the text alone.
+pub fn protected_edit(old: &str, new: &str) -> bool {
+    tags(old) == tags(new)
+}
+
 /// The markup of `tokens`, with the profile's names.
 pub fn print(tokens: &[Token], profile: &Profile) -> String {
     let mut out = String::new();

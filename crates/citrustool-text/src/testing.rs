@@ -114,6 +114,31 @@ pub fn msbt_raw(
     out
 }
 
+/// An MSBP with a colour table (CLR1) and, with `named`, the colours' names (CLB1).
+pub fn msbp_bytes(colors: &[(&str, [u8; 4])], named: bool) -> Vec<u8> {
+    let mut clr = (colors.len() as u32).to_le_bytes().to_vec();
+    for (_, rgba) in colors {
+        clr.extend_from_slice(rgba);
+    }
+    let mut sections = vec![(*b"CLR1", clr)];
+    if named {
+        let names: Vec<&str> = colors.iter().map(|(n, _)| *n).collect();
+        let lbl = msbt_raw(Some(&names), &[], &[]);
+        // the LBL1 of an MSBT with these labels is CLB1's layout
+        let size = u32::from_le_bytes(lbl[0x24..0x28].try_into().unwrap()) as usize;
+        sections.push((*b"CLB1", lbl[0x30..0x30 + size].to_vec()));
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"MsgPrjBn");
+    out.extend_from_slice(&[0xFF, 0xFE, 0, 0, 0, 3]);
+    out.extend_from_slice(&(sections.len() as u16).to_le_bytes());
+    out.extend_from_slice(&[0; 0x20 - 0x10]);
+    for (magic, data) in &sections {
+        section(&mut out, magic, data);
+    }
+    out
+}
+
 /// An MSBT with a label and a plain text per message.
 pub fn msbt_bytes(messages: &[(&str, &str)]) -> Vec<u8> {
     let labels: Vec<&str> = messages.iter().map(|(label, _)| *label).collect();

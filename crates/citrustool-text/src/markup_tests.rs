@@ -109,3 +109,25 @@ fn control_characters_that_would_break_the_file_are_refused() {
     }
     assert!(parse("tab\tand\nline", p).is_ok());
 }
+
+#[test]
+fn tags_are_the_brace_pieces() {
+    assert_eq!(
+        tags("a{pause:30}b{{c}}{color:2}d"),
+        vec!["{pause:30}", "{color:2}"]
+    );
+    assert_eq!(tags("plain"), Vec::<&str>::new());
+    // an unclosed brace runs to the end: it is a tag too
+    assert_eq!(tags("a{pau"), vec!["{pau"]);
+}
+
+#[test]
+fn protected_edits_keep_every_tag() {
+    let old = "Hi {player}, {pause:30}bye";
+    assert!(protected_edit(old, "Hello {player}, {pause:30}see you"));
+    assert!(!protected_edit(old, "Hi , {pause:30}bye"));
+    assert!(!protected_edit(old, "Hi {player}, {pause:31}bye"));
+    assert!(!protected_edit(old, "Hi {player}, {pause:30}b{ye"));
+    assert!(!protected_edit(old, "Hi {pause:30}{player}, bye"));
+    assert!(protected_edit(old, "Hi {player}, {pause:30}{{bye}}"));
+}

@@ -242,3 +242,17 @@ fn a_file_without_parts_cannot_be_opened() {
     let project = TextProject::open(dir.path(), ACNL).unwrap();
     assert!(project.load(TALK).is_err());
 }
+
+#[test]
+fn colours_come_from_the_project_msbp() {
+    let msbp = crate::testing::msbp_bytes(&[("Red", [255, 0, 0, 255])], true);
+    let dir = project_with(&[
+        (TALK, talk()),
+        ("0000/romfs/Script/CTR_GardenPlus.msbp", msbp),
+    ]);
+    let project = TextProject::open(dir.path(), ACNL).unwrap();
+    let colors = project.colors();
+    assert_eq!(colors[0].name.as_deref(), Some("Red"));
+    let (_dir, without) = self::project();
+    assert!(without.colors().is_empty());
+}

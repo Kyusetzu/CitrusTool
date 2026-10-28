@@ -8,6 +8,7 @@ pub mod csv_io;
 pub mod lms;
 pub mod markup;
 pub mod measure;
+pub mod msbp;
 pub mod profile;
 pub mod project;
 pub mod search;

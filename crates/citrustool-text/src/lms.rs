@@ -262,6 +262,17 @@ pub struct Msbt {
 }
 
 impl Msbt {
+    /// Message `index`'s attribute bytes (ATR1), if the file has them.
+    pub fn attribute(&self, index: usize) -> Option<&[u8]> {
+        let atr = self.sections.iter().find(|s| &s.magic == b"ATR1")?;
+        let count = read_u32(&atr.data, 0)? as usize;
+        let size = read_u32(&atr.data, 4)? as usize;
+        if index >= count || size == 0 {
+            return None;
+        }
+        atr.data.get(8 + index * size..8 + (index + 1) * size)
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Msbt, TextError> {
         let what = "MSBT";
         if bytes.len() < HEADER || &bytes[..8] != b"MsgStdBn" {
@@ -404,7 +415,7 @@ fn txt2(messages: &[Message], encoding: Encoding) -> Vec<u8> {
     out
 }
 
-fn parse_labels(data: &[u8], count: usize) -> Result<Vec<Option<String>>, TextError> {
+pub(crate) fn parse_labels(data: &[u8], count: usize) -> Result<Vec<Option<String>>, TextError> {
     let what = "LBL1";
     let bad = || TextError::format(what, "the label table ends early");
     let slots = read_u32(data, 0).ok_or_else(bad)? as usize;

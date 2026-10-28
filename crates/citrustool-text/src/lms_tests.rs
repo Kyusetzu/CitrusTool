@@ -189,3 +189,15 @@ fn utf8_with_binary_tag_parameters_stays_utf8() {
 fn a_umsbt_without_parts_is_an_error() {
     assert!(TextFile::parse(&[0u8; 16], true).is_err());
 }
+
+#[test]
+fn attributes_are_read_per_message() {
+    let mut bytes = msbt_raw(Some(&["a", "b"]), &[text("x"), text("y")], &[]);
+    // the test MSBT's ATR1 holds 4 zero bytes per message; make the second one distinct
+    let at = bytes.windows(4).position(|w| w == b"ATR1").unwrap() + 16 + 8 + 4;
+    bytes[at..at + 4].copy_from_slice(&[1, 2, 3, 4]);
+    let msbt = Msbt::parse(&bytes).unwrap();
+    assert_eq!(msbt.attribute(0), Some(&[0u8, 0, 0, 0][..]));
+    assert_eq!(msbt.attribute(1), Some(&[1u8, 2, 3, 4][..]));
+    assert_eq!(msbt.attribute(2), None);
+}

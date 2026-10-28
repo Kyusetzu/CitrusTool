@@ -98,3 +98,20 @@ fn real_dialogue_font_widths() {
     );
     assert_eq!(widths.glyph_count(), 3888);
 }
+
+#[test]
+fn real_msbp_colours() {
+    let Some(dir) = std::env::var_os("CITRUSTOOL_CIA_DIR") else {
+        return;
+    };
+    let msbp = Path::new(&dir).join(
+        "Animal Crossing - New Leaf - Welcome Amiibo v5.0.0/0000/romfs/Script/CTR_GardenPlus.msbp",
+    );
+    let Ok(bytes) = std::fs::read(&msbp) else {
+        eprintln!("no ACNL project in CITRUSTOOL_CIA_DIR; skipped");
+        return;
+    };
+    let colors = citrustool_text::msbp::colors(&bytes).unwrap();
+    assert_eq!(colors.len(), 7);
+    assert!(colors.iter().all(|c| c.name.is_some()), "{colors:?}");
+}
