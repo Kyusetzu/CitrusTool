@@ -224,7 +224,20 @@ fn tree_row(
             *chosen = Some(node.path.clone());
         }
         if let Some(word) = rows.word(node) {
-            ui.label(RichText::new(word).small().color(p.on_surface_variant));
+            if super::text::editable_text(rows.pane, &node.path) {
+                // editable as text: a blue tag, the one coloured mark in the tree
+                egui::Frame::new()
+                    .fill(p.text_tag)
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(6, 1))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(word).small().color(p.on_text_tag));
+                    })
+                    .response
+                    .on_hover_text("Editable text: select the file to edit it");
+            } else {
+                ui.label(RichText::new(word).small().color(p.on_surface_variant));
+            }
         }
         if let Some(word) = node.state.word() {
             let colour = match node.state {

@@ -282,6 +282,12 @@ pub(super) fn tree_word(pane: Option<&TextPane>, path: &str) -> Option<String> {
     entry.class.as_ref().map(|c| c.label.clone())
 }
 
+/// Whether `path` is a text file the text pane edits: its tree word becomes the blue text tag.
+pub(super) fn editable_text(pane: Option<&TextPane>, path: &str) -> bool {
+    pane.and_then(|pane| pane.entry(path))
+        .is_some_and(citrustool_text::project::TextEntry::editable)
+}
+
 /// The selected text file in the Files view's right column. Returns false when `path` is not a
 /// text file (the plain details show instead).
 pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
@@ -743,6 +749,26 @@ mod tests {
         harness: &'a egui_kittest::Harness<'static, crate::state::GuiState>,
     ) -> egui_kittest::Node<'a> {
         harness.get_by_role(egui::accesskit::Role::MultilineTextInput)
+    }
+
+    #[test]
+    fn only_editable_text_files_get_the_text_tag() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        let pane = harness.state_mut().text_pane().map(|p| &*p);
+        assert!(super::editable_text(
+            pane,
+            "0000/romfs/Script/Talk/NPC_Test.umsbt"
+        ));
+        assert!(!super::editable_text(
+            pane,
+            "0000/romfs/Font/Garden_msg_size16.bcfnt"
+        ));
+        assert!(!super::editable_text(pane, "0000/romfs/a.txt"));
+        assert!(!super::editable_text(
+            None,
+            "0000/romfs/Script/Talk/NPC_Test.umsbt"
+        ));
     }
 
     #[test]
