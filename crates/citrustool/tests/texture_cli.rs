@@ -11,10 +11,20 @@ const LAYOUT: &str = "0000/romfs/Layout/menu.arc";
 
 fn project() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("citrus.toml"), "[[content]]\nfolder = \"0000\"\n").unwrap();
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "[[content]]\nfolder = \"0000\"\n",
+    )
+    .unwrap();
     for (rel, bytes) in [
-        (MODEL, cgfx_bytes(&[("bark", 16, 8, Format::Rgb565, 1)], &[])),
-        (LAYOUT, darc_bytes(&[("timg/button.bclim", clim_bytes(8, 8, Format::Rgba4))])),
+        (
+            MODEL,
+            cgfx_bytes(&[("bark", 16, 8, Format::Rgb565, 1)], &[]),
+        ),
+        (
+            LAYOUT,
+            darc_bytes(&[("timg/button.bclim", clim_bytes(8, 8, Format::Rgba4))]),
+        ),
     ] {
         let path = dir.path().join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -72,7 +82,10 @@ fn export_edit_import_and_restore() {
         .stderr(contains("--force"));
     let png = folder.join("0000/romfs/Layout/menu.arc/timg/button.png");
     let mut image = read_png(&png).unwrap();
-    image.pixels.iter_mut().for_each(|px| *px = [0, 0, 255, 255]);
+    image
+        .pixels
+        .iter_mut()
+        .for_each(|px| *px = [0, 0, 255, 255]);
     write_png(&png, &image).unwrap();
     let before = std::fs::read(p.path().join(LAYOUT)).unwrap();
     citrustool()
