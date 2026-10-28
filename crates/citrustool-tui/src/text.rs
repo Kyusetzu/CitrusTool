@@ -202,6 +202,8 @@ pub struct TextScreen {
     /// The expert editor's tag menu: (label, markup to insert), and the selected row.
     menu: Option<(Vec<(String, String)>, usize)>,
     panel: Panel,
+    /// The project's colours, read once for the tag menu.
+    colors: Vec<citrustool_text::msbp::NamedColor>,
 }
 
 /// The expert view's panel under the message.
@@ -239,7 +241,9 @@ impl TextScreen {
             editing_from: String::new(),
             menu: None,
             panel: Panel::Preview,
+            colors: Vec::new(),
         };
+        screen.colors = screen.text.colors();
         screen.regroup();
         Ok(screen)
     }
@@ -1115,7 +1119,7 @@ impl TextScreen {
         for size in [75, 100, 150, 200] {
             items.push((format!("Size {size} %"), format!("{{size:{size}}}")));
         }
-        let colors = self.text.colors();
+        let colors = &self.colors;
         if colors.is_empty() {
             for i in 0..7 {
                 items.push((format!("Colour {i}"), format!("{{color:{i}}}")));

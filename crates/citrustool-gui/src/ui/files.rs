@@ -148,7 +148,11 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         if !ask && let Some(view) = state.files.as_mut() {
             view.selected = Some(path);
         }
-        if open_expert && let Some(pane) = state.texts.iter_mut().find(|t| t.project == project) {
+        // not while the leave question waits: the window would show the file being left
+        if open_expert
+            && !ask
+            && let Some(pane) = state.texts.iter_mut().find(|t| t.project == project)
+        {
             pane.expert = true;
         }
     }

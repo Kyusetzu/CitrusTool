@@ -35,6 +35,8 @@ pub(super) fn windows(ui: &mut Ui, state: &mut GuiState) {
             .as_ref()
             .map(|o| o.path.rsplit('/').next().unwrap_or(&o.path).to_string())
         else {
+            // no open file: the window closes rather than popping up with the next one
+            pane.expert = false;
             continue;
         };
         let title = format!("{name} – CitrusTool Text");
@@ -307,7 +309,24 @@ pub(super) fn insert_at(
             .map_or(text.len(), |(at, _)| at)
     };
     let len = text.chars().count();
-    let (from, to) = (from.min(len), to.min(len).max(from.min(len)));
+    let (mut from, mut to) = (from.min(len), to.min(len).max(from.min(len)));
+    // an edge inside a tag moves out of it: a cursor or an end to the tag's end, a start to its
+    // start
+    for tag in citrustool_text::markup::tags(text) {
+        let at = tag.as_ptr() as usize - text.as_ptr() as usize;
+        let start = text[..at].chars().count();
+        let end = start + tag.chars().count();
+        if from == to && from > start && from < end {
+            (from, to) = (end, end);
+        } else {
+            if from > start && from < end {
+                from = start;
+            }
+            if to > start && to < end {
+                to = end;
+            }
+        }
+    }
     let (start, end) = (byte(from), byte(to));
     let mut out = String::with_capacity(text.len() + before.len() + 16);
     out.push_str(&text[..start]);
@@ -765,6 +784,15 @@ mod tests {
         assert_eq!(
             insert_at("äö", (1, 1), "{page}", None),
             ("ä{page}ö".into(), 7)
+        );
+        // an edge inside a tag moves out of it: nothing goes into a tag
+        assert_eq!(
+            insert_at("a{pause:30}b", (4, 4), "{page}", None),
+            ("a{pause:30}{page}b".into(), 17)
+        );
+        assert_eq!(
+            insert_at("lo{pause:30}x", (1, 5), "{color:2}", Some("{color:65535}")),
+            ("l{color:2}o{pause:30}{color:65535}x".into(), 34)
         );
         // a cursor past the end lands at the end
         assert_eq!(insert_at("a", (9, 9), "x", None), ("ax".into(), 2));

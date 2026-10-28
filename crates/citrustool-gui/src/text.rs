@@ -253,6 +253,9 @@ impl TextPane {
     /// Opens the file at `path` (an editable text file), dropping unsaved edits.
     pub fn load(&mut self, path: &str) {
         self.leave = None;
+        // what the expert view computed from the file as it was
+        self.file_tags = None;
+        self.size_check = None;
         if !self.entry(path).is_some_and(TextEntry::editable) {
             self.open = None;
             return;
@@ -438,15 +441,24 @@ impl TextPane {
             return;
         };
         let (path, part, index) = (open.path.clone(), open.part, open.index);
-        let result = self.text.restore_file(&path);
+        let restored = match self.text.restore_file(&path) {
+            Ok(restored) => restored,
+            Err(err) => {
+                // nothing changed on disk: the edits stay
+                if let Some(open) = self.open.as_mut() {
+                    open.result = Some(Status::Error(format!("Not restored: {err}")));
+                }
+                return;
+            }
+        };
         self.load(&path);
         if let Some(open) = self.open.as_mut() {
             (open.part, open.index) = (part, index);
-            open.result = Some(match result {
-                Ok(true) => Status::Info("Restored the file as unpacked".into()),
-                Ok(false) => Status::Info("The file is as unpacked already".into()),
-                Err(err) => Status::Error(err.to_string()),
-            });
+            open.result = Some(Status::Info(if restored {
+                "Restored the file as unpacked".into()
+            } else {
+                "The file is as unpacked already".into()
+            }));
         }
         self.refresh_entries();
     }

@@ -486,7 +486,11 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         .labelled_by(heading.id);
     if response.changed() {
         let before = open.markup(&text, part, index);
-        if citrustool_text::markup::protected_edit(&before, &markup_text) {
+        let parses = |m: &str| citrustool_text::markup::parse(m, text.profile).is_ok();
+        // a lone brace would start or end a tag: refused like a tag edit
+        if citrustool_text::markup::protected_edit(&before, &markup_text)
+            && (parses(&markup_text) || !parses(&before))
+        {
             open.edit(&text, markup_text);
         } else {
             open.result = Some(Status::Error(PROTECTED.into()));
@@ -567,7 +571,7 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
 
 /// The note when a basic edit would touch a tag.
 pub(super) const PROTECTED: &str =
-    "Tags are protected here: double-click the file for the expert view.";
+    "Tags are protected here (braces too): double-click the file for the expert view.";
 
 /// The preview: one box per page, each line with its width against the box.
 pub(super) fn pages(ui: &mut Ui, p: &Palette, fit: &citrustool_text::measure::Fit) {
@@ -974,6 +978,99 @@ mod tests {
         harness.run();
         harness.get_by_label("Utf16");
         harness.get_by_label("3 (UMSBT)");
+    }
+
+    #[test]
+    fn a_failed_file_restore_keeps_the_edits() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        type_into(&mut harness, Some(EXPERT_EDITOR), "!");
+        harness.get_all_by_label("Save").last().unwrap().click();
+        harness.run();
+        type_into(&mut harness, Some(EXPERT_EDITOR), "?");
+        // the file's folder cannot be written: the restore fails
+        let folder = f.dir.path().join("project/0000/romfs/Script/Talk");
+        let mut perms = std::fs::metadata(&folder).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o555);
+        std::fs::set_permissions(&folder, perms.clone()).unwrap();
+        harness.get_by_label("Restore original file").click();
+        harness.run();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&folder, perms).unwrap();
+        assert_eq!(draft(&harness).as_deref(), Some("Hello there!?"));
+    }
+
+    #[test]
+    fn caches_follow_a_save() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        assert!(
+            !harness.state_mut().texts[0]
+                .file_tags()
+                .iter()
+                .any(|(n, _)| n == "page")
+        );
+        let before = harness.state_mut().texts[0]
+            .size_report()
+            .unwrap()
+            .unwrap()
+            .size;
+        harness.get_by_label("Page break").click();
+        harness.run();
+        harness.get_all_by_label("Save").last().unwrap().click();
+        harness.run();
+        let pane = &mut harness.state_mut().texts[0];
+        assert!(pane.file_tags().iter().any(|(n, _)| n == "page"));
+        assert!(pane.size_report().unwrap().unwrap().size > before);
+    }
+
+    #[test]
+    fn the_basic_view_refuses_a_lone_brace() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        type_into(&mut harness, None, "}");
+        assert!(
+            harness
+                .query_all_by_label_contains("unsaved")
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_expert_window_closes_without_an_open_file() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        // the Files view moves to a plain file and the text file closes (as a load error does)
+        let state = harness.state_mut();
+        state.files.as_mut().unwrap().selected = Some("0000/romfs/a.txt".into());
+        state.texts[0].open = None;
+        harness.run();
+        assert!(!harness.state().texts[0].expert);
+    }
+
+    #[test]
+    fn a_double_click_waiting_on_the_leave_question_opens_no_expert() {
+        let f = fixture();
+        with_text(&f);
+        let mut harness =
+            super::super::tests::harness_stepping(state_at(&f, "project/"), 1.0 / 60.0);
+        harness.get_by_label("Files (F)").click();
+        harness.run();
+        open_talk(&mut harness);
+        type_into(&mut harness, None, "!");
+        for _ in 0..30 {
+            harness.step();
+        }
+        harness.get_by_label("NPC_Other.umsbt").click();
+        harness.get_by_label("NPC_Other.umsbt").click();
+        harness.run();
+        harness.get_by_label("NPC_Test.umsbt has unsaved edits");
+        assert!(!harness.state().texts[0].expert);
     }
 
     #[test]
