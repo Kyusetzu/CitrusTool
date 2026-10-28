@@ -39,25 +39,30 @@ editable = false
 group = 0
 kind = 0
 name = "ruby"
+description = "Shows small reading aid (furigana) above the following base characters; used in Japanese text."
 
 [[tag]]
 group = 0
 kind = 1
 name = "font"
+description = "Switches the font (Animal Crossing ignores it)."
 
 [[tag]]
 group = 0
 kind = 2
 name = "size"
+description = "Text size in percent of the current size; 100 goes back to the size before the last change."
 value = "u16"
 
 [[tag]]
 group = 0
 kind = 3
 name = "color"
+description = "Colours the following text with the project's colour N (from its MSBP); FFFF (65535) goes back to the normal colour."
 value = "u16"
 
 [[tag]]
 group = 0
 kind = 4
 name = "page"
+description = "Waits for the player to press A, then starts a new page."

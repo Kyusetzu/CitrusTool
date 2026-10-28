@@ -244,7 +244,7 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             (end, end)
         });
     let mut insert: Option<(String, Option<String>)> = None;
-    toolbar(ui, p, &colors, &file_tags, &mut insert);
+    toolbar(ui, p, text.profile, &colors, &file_tags, &mut insert);
     ui.add_space(6.0);
     let label = open.file.parts[part].labels[index]
         .clone()
@@ -285,6 +285,33 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             state.store(ui.ctx(), id);
         }
         ui.ctx().memory_mut(|m| m.request_focus(id));
+    }
+    // the message's tags, each explained on hover
+    let tags = citrustool_text::markup::tags(&markup_text);
+    if !tags.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Tags here")
+                    .small()
+                    .color(p.on_surface_variant),
+            );
+            let mut seen = std::collections::BTreeSet::new();
+            for tag in tags {
+                let name = crate::text::tag_name(tag);
+                if !seen.insert(name.to_string()) {
+                    continue;
+                }
+                egui::Frame::new()
+                    .fill(p.container_highest)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(6, 1))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(name).small().monospace());
+                    })
+                    .response
+                    .on_hover_text(explain(text.profile, name));
+            }
+        });
     }
     ui.label(
         RichText::new(
@@ -344,28 +371,16 @@ pub(super) fn insert_at(
     (out, cursor)
 }
 
-/// What a tag does, for its button's tooltip.
-fn explain(name: &str) -> &'static str {
-    match name {
-        "page" => "Ends the page: the next text starts in a fresh box.",
-        "pause" => "Waits before the text goes on, in frames (60 = one second).",
-        "size" => "Text size in percent from here on (100 = normal).",
-        "color" => "Text colour from here on; the default colour (65535) ends it.",
-        "player" => "The player's name, filled in by the game.",
-        "town" => "The town's name, filled in by the game.",
-        "gender" => "Picks one of its words by the gender of whom it is about.",
-        "article" => "Picks the article that fits the word the game fills in.",
-        "forms" => "Picks the form of a word the game fills in.",
-        "ruby" => "Reading aid (furigana) over the text.",
-        "font" => "Switches the font.",
-        _ => "Meaning unknown: inserted exactly as it appears in this file.",
-    }
+/// What a tag does, for its tooltip.
+pub(super) fn explain(profile: &citrustool_text::profile::Profile, name: &str) -> String {
+    profile.describe(name)
 }
 
 /// The tag buttons: page, pause, size, colour, then the tags used in this file.
 fn toolbar(
     ui: &mut Ui,
     p: &Palette,
+    profile: &citrustool_text::profile::Profile,
     colors: &[citrustool_text::msbp::NamedColor],
     file_tags: &[(String, Vec<String>)],
     insert: &mut Option<(String, Option<String>)>,
@@ -373,7 +388,7 @@ fn toolbar(
     ui.horizontal_wrapped(|ui| {
         if ui
             .add(outlined(p, "Page break"))
-            .on_hover_text(explain("page"))
+            .on_hover_text(explain(profile, "page"))
             .clicked()
         {
             *insert = Some(("{page}".into(), None));
@@ -382,10 +397,10 @@ fn toolbar(
         let mut frames = ui.data(|d| d.get_temp::<u32>(pause)).unwrap_or(30);
         if ui
             .add(outlined(p, "Pause"))
-            .on_hover_text(explain("pause"))
+            .on_hover_text(explain(profile, "wait_frames"))
             .clicked()
         {
-            *insert = Some((format!("{{pause:{frames}}}"), None));
+            *insert = Some((format!("{{wait_frames:{frames}}}"), None));
         }
         ui.add(
             egui::DragValue::new(&mut frames)
@@ -394,11 +409,11 @@ fn toolbar(
         );
         ui.data_mut(|d| d.insert_temp(pause, frames));
         ui.separator();
-        ui.label("Size").on_hover_text(explain("size"));
+        ui.label("Size").on_hover_text(explain(profile, "size"));
         for size in SIZES {
             if ui
                 .add(outlined(p, &format!("{size} %")))
-                .on_hover_text(explain("size"))
+                .on_hover_text(explain(profile, "size"))
                 .clicked()
             {
                 *insert = Some((format!("{{size:{size}}}"), Some("{size:100}".into())));
@@ -406,7 +421,7 @@ fn toolbar(
         }
     });
     ui.horizontal_wrapped(|ui| {
-        ui.label("Colour").on_hover_text(explain("color"));
+        ui.label("Colour").on_hover_text(explain(profile, "color"));
         let numbers: Vec<(u16, Option<String>, Option<[u8; 4]>)> = if colors.is_empty() {
             (0..7).map(|i| (i, None, None)).collect()
         } else {
@@ -433,7 +448,7 @@ fn toolbar(
             }
             if ui
                 .add(button)
-                .on_hover_text(format!("Colour {index}: {}", explain("color")))
+                .on_hover_text(format!("Colour {index}: {}", explain(profile, "color")))
                 .clicked()
             {
                 *insert = Some((format!("{{color:{index}}}"), Some("{color:65535}".into())));
@@ -441,7 +456,7 @@ fn toolbar(
         }
         if ui
             .add(outlined(p, "Default colour"))
-            .on_hover_text(explain("color"))
+            .on_hover_text(explain(profile, "color"))
             .clicked()
         {
             *insert = Some(("{color:65535}".into(), None));
@@ -453,7 +468,7 @@ fn toolbar(
             for (name, uses) in file_tags {
                 ui.menu_button(name, |ui| {
                     ui.label(
-                        RichText::new(explain(name))
+                        RichText::new(explain(profile, name))
                             .small()
                             .color(p.on_surface_variant),
                     );
@@ -465,7 +480,7 @@ fn toolbar(
                     }
                 })
                 .response
-                .on_hover_text(explain(name));
+                .on_hover_text(explain(profile, name));
             }
         });
     }
@@ -769,6 +784,26 @@ pub(super) fn draw(ui: &mut Ui, state: &mut GuiState) {
 #[cfg(test)]
 mod tests {
     use super::insert_at;
+
+    #[test]
+    fn tooltips_come_from_the_profile() {
+        let acnl = citrustool_text::profile::Profile::for_title(Some(0x0004_0000_0019_8F00));
+        assert!(super::explain(acnl, "wait_frames").contains("frames"));
+        // old names, numbers and closing tags find the same description
+        assert_eq!(
+            super::explain(acnl, "pause"),
+            super::explain(acnl, "wait_frames")
+        );
+        assert_eq!(
+            super::explain(acnl, "7.0"),
+            super::explain(acnl, "wait_frames")
+        );
+        assert_eq!(
+            super::explain(acnl, "/color"),
+            super::explain(acnl, "color")
+        );
+        assert!(super::explain(acnl, "99.1").starts_with("Meaning unknown"));
+    }
 
     #[test]
     fn insert_goes_in_at_the_cursor_or_wraps_the_selection() {

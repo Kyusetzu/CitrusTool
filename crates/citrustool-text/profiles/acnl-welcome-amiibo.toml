@@ -43,40 +43,1505 @@ id = "keyboard"
 label = "Keyboard text"
 globs = ["Layout/Swkbd/message/**/*.msbt"]
 
+# Every tag the game's text uses, named after what the game's code does with it
+# (docs/research/2026-10-28-acnl-text-tags.md). "uncertain" marks a guess from where the
+# tag is used rather than from the code. Group 0 (ruby, font, size, colour, page) comes from
+# the generic profile.
+
+# Group 2: Animations of special characters (Resetti, Don, Jonny, Katrina, Lyle...) via talk-event callback.
 [[tag]]
-group = 7
+group = 2
 kind = 0
-name = "pause"
-value = "u32"
-
-# Grammar: the alternative forms (gender, article) as length-prefixed UTF-16 strings.
+name = "npc_action_0"
+description = "Plays special animation/pose 0 of the speaking special character (seen with Jonny) (uncertain)."
 [[tag]]
-group = 14
+group = 2
+kind = 1
+name = "npc_action_1"
+description = "Plays special animation/pose 1 of the speaking special character (seen with Resetti) (uncertain)."
+[[tag]]
+group = 2
+kind = 2
+name = "npc_action_2"
+description = "Plays special animation/pose 2 of the speaking special character (seen with Resetti/Don/Nook) (uncertain)."
+[[tag]]
+group = 2
+kind = 3
+name = "npc_action_3"
+description = "Plays special animation/pose 3 of the speaking special character (seen with Resetti) (uncertain)."
+[[tag]]
+group = 2
+kind = 4
+name = "npc_action_4"
+description = "Plays special animation/pose 4 of the speaking special character (seen with Resetti/Don) (uncertain)."
+[[tag]]
+group = 2
+kind = 5
+name = "npc_action_5"
+description = "Plays special animation/pose 5 of the speaking special character (seen with Resetti/Don) (uncertain)."
+[[tag]]
+group = 2
 kind = 6
-name = "gender"
-strings_at = 0
-
+name = "npc_action_6"
+description = "Plays special animation/pose 6 of the speaking special character (seen with Resetti/Don) (uncertain)."
 [[tag]]
-group = 14
+group = 2
+kind = 7
+name = "npc_action_7"
+description = "Plays special animation/pose 7 of the speaking special character (seen with Resetti/Don) (uncertain)."
+[[tag]]
+group = 2
+kind = 8
+name = "npc_action_8"
+description = "Plays special animation/pose 8 of the speaking special character (seen with Resetti/Don/Nook) (uncertain)."
+[[tag]]
+group = 2
+kind = 9
+name = "npc_action_9"
+description = "Plays special animation/pose 9 of the speaking special character (seen with Copper/Booker) (uncertain)."
+[[tag]]
+group = 2
 kind = 10
-name = "article"
-strings_at = 0
-
+name = "npc_action_10"
+description = "Plays special animation/pose 10 of the speaking special character (seen with Resetti (center)) (uncertain)."
 [[tag]]
-group = 14
-kind = 18
-name = "forms"
-strings_at = 2
+group = 2
+kind = 11
+name = "npc_action_11"
+description = "Plays special animation/pose 11 of the speaking special character (seen with Resetti (center)) (uncertain)."
+[[tag]]
+group = 2
+kind = 12
+name = "npc_action_12"
+description = "Plays special animation/pose 12 of the speaking special character (seen with Resetti (center)) (uncertain)."
+[[tag]]
+group = 2
+kind = 13
+name = "npc_action_13"
+description = "Plays special animation/pose 13 of the speaking special character (seen with Resetti (center)) (uncertain)."
+[[tag]]
+group = 2
+kind = 14
+name = "npc_action_14"
+description = "Plays special animation/pose 14 of the speaking special character (seen with Katrina) (uncertain)."
+[[tag]]
+group = 2
+kind = 15
+name = "npc_action_15"
+description = "Plays special animation/pose 15 of the speaking special character (seen with Katrina) (uncertain)."
+[[tag]]
+group = 2
+kind = 16
+name = "npc_action_16"
+description = "Plays special animation/pose 16 of the speaking special character (seen with C.J./fish judge) (uncertain)."
+[[tag]]
+group = 2
+kind = 17
+name = "npc_action_17"
+description = "Plays special animation/pose 17 of the speaking special character (seen with Lyle) (uncertain)."
 
+# Group 3: Villager emotion animations (47 ids, 0 = neutral).
+[[tag]]
+group = 3
+kind = 0
+name = "emote_neutral"
+description = "Returns the speaking villager to the neutral talking pose (no emotion)."
+[[tag]]
+group = 3
+kind = 1
+name = "emote_happiness"
+description = "Makes the speaking villager play the \"happiness\" emotion animation."
+[[tag]]
+group = 3
+kind = 2
+name = "emote_laughter"
+description = "Makes the speaking villager play the \"laughter\" emotion animation."
+[[tag]]
+group = 3
+kind = 3
+name = "emote_joy"
+description = "Makes the speaking villager play the \"joy\" emotion animation."
+[[tag]]
+group = 3
+kind = 4
+name = "emote_love"
+description = "Makes the speaking villager play the \"love\" emotion animation."
+[[tag]]
+group = 3
+kind = 5
+name = "emote_glee"
+description = "Makes the speaking villager play the \"glee\" emotion animation."
+[[tag]]
+group = 3
+kind = 6
+name = "emote_anger"
+description = "Makes the speaking villager play the \"anger\" emotion animation."
+[[tag]]
+group = 3
+kind = 7
+name = "emote_aggravation"
+description = "Makes the speaking villager play the \"aggravation\" emotion animation."
+[[tag]]
+group = 3
+kind = 8
+name = "emote_outrage"
+description = "Makes the speaking villager play the \"outrage\" emotion animation."
+[[tag]]
+group = 3
+kind = 9
+name = "emote_worry"
+description = "Makes the speaking villager play the \"worry\" emotion animation."
+[[tag]]
+group = 3
+kind = 10
+name = "emote_sighing"
+description = "Makes the speaking villager play the \"sighing\" emotion animation."
+[[tag]]
+group = 3
+kind = 11
+name = "emote_thought"
+description = "Makes the speaking villager play the \"thought\" emotion animation."
+[[tag]]
+group = 3
+kind = 12
+name = "emote_sadness"
+description = "Makes the speaking villager play the \"sadness\" emotion animation."
+[[tag]]
+group = 3
+kind = 13
+name = "emote_distress"
+description = "Makes the speaking villager play the \"distress\" emotion animation."
+[[tag]]
+group = 3
+kind = 14
+name = "emote_sorrow"
+description = "Makes the speaking villager play the \"sorrow\" emotion animation."
+[[tag]]
+group = 3
+kind = 15
+name = "emote_alarmed"
+description = "Makes the speaking villager play the \"alarmed\" emotion animation."
+[[tag]]
+group = 3
+kind = 16
+name = "emote_surprise"
+description = "Makes the speaking villager play the \"surprise\" emotion animation."
+[[tag]]
+group = 3
+kind = 17
+name = "emote_disbelief"
+description = "Makes the speaking villager play the \"disbelief\" emotion animation."
+[[tag]]
+group = 3
+kind = 18
+name = "emote_shocked"
+description = "Makes the speaking villager play the \"shocked\" emotion animation."
+[[tag]]
+group = 3
+kind = 19
+name = "emote_cold_chill"
+description = "Makes the speaking villager play the \"cold chill\" emotion animation."
+[[tag]]
+group = 3
+kind = 20
+name = "emote_fearful"
+description = "Makes the speaking villager play the \"fearful\" emotion animation."
+[[tag]]
+group = 3
+kind = 21
+name = "emote_agreement"
+description = "Makes the speaking villager play the \"agreement\" emotion animation."
+[[tag]]
+group = 3
+kind = 22
+name = "emote_inspiration"
+description = "Makes the speaking villager play the \"inspiration\" emotion animation."
+[[tag]]
+group = 3
+kind = 23
+name = "emote_curiosity"
+description = "Makes the speaking villager play the \"curiosity\" emotion animation."
+[[tag]]
+group = 3
+kind = 24
+name = "emote_heartbreak"
+description = "Makes the speaking villager play the \"heartbreak\" emotion animation."
+[[tag]]
+group = 3
+kind = 25
+name = "emote_sleepy"
+description = "Makes the speaking villager play the \"sleepy\" emotion animation."
+[[tag]]
+group = 3
+kind = 26
+name = "emote_bashfulness"
+description = "Makes the speaking villager play the \"bashfulness\" emotion animation."
+[[tag]]
+group = 3
+kind = 27
+name = "emote_resignation"
+description = "Makes the speaking villager play the \"resignation\" emotion animation."
+[[tag]]
+group = 3
+kind = 28
+name = "emote_mischief"
+description = "Makes the speaking villager play the \"mischief\" emotion animation."
+[[tag]]
+group = 3
+kind = 29
+name = "emote_delight"
+description = "Makes the speaking villager play the \"delight\" emotion animation."
+[[tag]]
+group = 3
+kind = 30
+name = "emote_sneezing"
+description = "Makes the speaking villager play the \"sneezing\" emotion animation."
+[[tag]]
+group = 3
+kind = 31
+name = "emote_yell_stars"
+description = "Makes the speaking villager play the \"yell stars\" emotion animation."
+[[tag]]
+group = 3
+kind = 32
+name = "emote_greeting"
+description = "Makes the speaking villager play the \"greeting\" emotion animation."
+[[tag]]
+group = 3
+kind = 33
+name = "emote_pride"
+description = "Makes the speaking villager play the \"pride\" emotion animation."
+[[tag]]
+group = 3
+kind = 34
+name = "emote_34"
+description = "Makes the speaking villager play the \"emote 34\" emotion animation."
+[[tag]]
+group = 3
+kind = 35
+name = "emote_glare"
+description = "Makes the speaking villager play the \"glare\" emotion animation."
+[[tag]]
+group = 3
+kind = 36
+name = "emote_sheepishness"
+description = "Makes the speaking villager play the \"sheepishness\" emotion animation."
+[[tag]]
+group = 3
+kind = 37
+name = "emote_eyes_closed"
+description = "Makes the speaking villager play the \"eyes closed\" emotion animation."
+[[tag]]
+group = 3
+kind = 38
+name = "emote_sunniness"
+description = "Makes the speaking villager play the \"sunniness\" emotion animation."
+[[tag]]
+group = 3
+kind = 39
+name = "emote_shyness"
+description = "Makes the speaking villager play the \"shyness\" emotion animation."
+[[tag]]
+group = 3
+kind = 40
+name = "emote_disagreement"
+description = "Makes the speaking villager play the \"disagreement\" emotion animation."
+[[tag]]
+group = 3
+kind = 41
+name = "emote_mistaken"
+description = "Makes the speaking villager play the \"mistaken\" emotion animation."
+[[tag]]
+group = 3
+kind = 42
+name = "emote_flourish"
+description = "Makes the speaking villager play the \"flourish\" emotion animation."
+[[tag]]
+group = 3
+kind = 43
+name = "emote_daydreaming"
+description = "Makes the speaking villager play the \"daydreaming\" emotion animation."
+[[tag]]
+group = 3
+kind = 44
+name = "emote_showmanship"
+description = "Makes the speaking villager play the \"showmanship\" emotion animation."
+[[tag]]
+group = 3
+kind = 45
+name = "emote_sleep_bubble"
+description = "Makes the speaking villager play the \"sleep bubble\" emotion animation."
+[[tag]]
+group = 3
+kind = 46
+name = "emote_shrunk_funk_shuffle"
+description = "Makes the speaking villager play the \"shrunk funk shuffle\" emotion animation."
+
+# Group 4: Numbers: date/time of now, number and date variables by slot, sizes.
+[[tag]]
+group = 4
+kind = 0
+name = "year"
+description = "Inserts the current year."
+[[tag]]
+group = 4
+kind = 1
+name = "month_name"
+description = "Inserts the current month name."
+[[tag]]
+group = 4
+kind = 2
+name = "day"
+description = "Inserts the current day of the month."
+[[tag]]
+group = 4
+kind = 3
+name = "hour"
+description = "Inserts the current hour."
+[[tag]]
+group = 4
+kind = 4
+name = "minute"
+description = "Inserts the current minute (two digits)."
+[[tag]]
+group = 4
+kind = 5
+name = "number_misc"
+description = "Inserts a number prepared by the game (used once, by the café owner)."
+[[tag]]
+group = 4
+kind = 6
+name = "count"
+description = "Inserts number variable N as a count (days, people, items)."
+[[tag]]
+group = 4
+kind = 7
+name = "count_goal"
+description = "Inserts number variable N as a goal or score (tour fish, points, minutes)."
+[[tag]]
+group = 4
+kind = 8
+name = "points"
+description = "Inserts number variable N as points or taps."
+[[tag]]
+group = 4
+kind = 9
+name = "number"
+description = "Inserts number variable N (general numbers and prices)."
+[[tag]]
+group = 4
+kind = 10
+name = "price_offer"
+description = "Inserts number variable N as a Bell price that is being offered."
+[[tag]]
+group = 4
+kind = 11
+name = "bells"
+description = "Inserts number variable N as an amount of Bells."
+[[tag]]
+group = 4
+kind = 12
+name = "price"
+description = "Inserts number variable N as a shop price in Bells."
+[[tag]]
+group = 4
+kind = 13
+name = "year_var"
+description = "Inserts year from date variable N."
+[[tag]]
+group = 4
+kind = 14
+name = "month_var"
+description = "Inserts month from date variable N."
+[[tag]]
+group = 4
+kind = 15
+name = "day_var"
+description = "Inserts day of month from date variable N."
+[[tag]]
+group = 4
+kind = 16
+name = "hour_var"
+description = "Inserts hour from time variable N (for appointments)."
+[[tag]]
+group = 4
+kind = 17
+name = "minute_var"
+description = "Inserts minute from time variable N."
+[[tag]]
+group = 4
+kind = 18
+name = "bells_total"
+description = "Inserts a large total amount of Bells (town sale)."
+[[tag]]
+group = 4
+kind = 19
+name = "fish_size"
+description = "Inserts the size of the caught fish."
+[[tag]]
+group = 4
+kind = 20
+name = "insect_size"
+description = "Inserts the size of the caught bug in mm."
+
+# Group 5: Names and words: player, villager, town, catchphrase, word lists.
 [[tag]]
 group = 5
-kind = 8
-name = "player"
-
+kind = 0
+name = "player_name"
+description = "Inserts the player's name."
+[[tag]]
+group = 5
+kind = 1
+name = "villager_name"
+description = "Inserts the speaking villager's name."
+[[tag]]
+group = 5
+kind = 2
+name = "other_villager_name"
+description = "Inserts the name of another villager in town."
+[[tag]]
+group = 5
+kind = 3
+name = "other_villager_name_2"
+description = "Inserts the name of a second other villager (uncertain)."
+[[tag]]
+group = 5
+kind = 4
+name = "villager_name_var"
+description = "Inserts the villager name stored in slot N."
 [[tag]]
 group = 5
 kind = 5
-name = "town"
+name = "town_name"
+description = "Inserts the name of the town the conversation takes place in."
+aliases = ["town"]
+[[tag]]
+group = 5
+kind = 6
+name = "home_town_name"
+description = "Inserts the player's (home) town name."
+[[tag]]
+group = 5
+kind = 7
+name = "catchphrase"
+description = "Inserts the speaking villager's catchphrase."
+[[tag]]
+group = 5
+kind = 8
+name = "player_nickname"
+description = "Inserts what the villager calls the player (nickname if set, else name)."
+aliases = ["player"]
+[[tag]]
+group = 5
+kind = 9
+name = "weekday_name"
+description = "Inserts the current day of the week."
+[[tag]]
+group = 5
+kind = 10
+name = "word_title"
+description = "Inserts a random word from list slot N (magazine-style titles) (uncertain)."
+[[tag]]
+group = 5
+kind = 11
+name = "player_star_sign"
+description = "Inserts the player's star sign."
+[[tag]]
+group = 5
+kind = 12
+name = "villager_star_sign"
+description = "Inserts the speaking villager's star sign."
+[[tag]]
+group = 5
+kind = 14
+name = "word_drink_food"
+description = "Inserts a random drink/food word from slot N (uncertain)."
+[[tag]]
+group = 5
+kind = 15
+name = "word_object"
+description = "Inserts a random object word from slot N (uncertain)."
+[[tag]]
+group = 5
+kind = 16
+name = "word_group"
+description = "Inserts a random word for a group of people/creatures from slot N (uncertain)."
+[[tag]]
+group = 5
+kind = 17
+name = "word_sport"
+description = "Inserts a random sport/hobby word from slot N."
+[[tag]]
+group = 5
+kind = 18
+name = "word_activity"
+description = "Inserts a random activity/skill word from slot N (uncertain)."
+[[tag]]
+group = 5
+kind = 19
+name = "word_food"
+description = "Inserts a random food word from slot N."
+[[tag]]
+group = 5
+kind = 20
+name = "word_music"
+description = "Inserts a random music word from slot N (uncertain)."
+[[tag]]
+group = 5
+kind = 21
+name = "kk_song_var"
+description = "Inserts a K.K. Slider song title from slot N."
+[[tag]]
+group = 5
+kind = 22
+name = "am_pm"
+description = "Inserts AM or PM for the current time."
+[[tag]]
+group = 5
+kind = 23
+name = "word_23"
+description = "Inserts a game-prepared word (one Italian use) (uncertain)."
+[[tag]]
+group = 5
+kind = 24
+name = "am_pm_var"
+description = "Inserts AM or PM for time variable N."
+[[tag]]
+group = 5
+kind = 25
+name = "day_part_var"
+description = "Inserts the part-of-day word for time variable N (non-English)."
+[[tag]]
+group = 5
+kind = 26
+name = "native_fruit"
+description = "Inserts the town's native fruit."
+[[tag]]
+group = 5
+kind = 27
+name = "mayor_name_alt"
+description = "Inserts the mayor's name (café owner lines) (uncertain)."
+[[tag]]
+group = 5
+kind = 28
+name = "mayor_name"
+description = "Inserts the mayor's name."
+[[tag]]
+group = 5
+kind = 29
+name = "book_title"
+description = "Inserts a random book title from slot N."
+[[tag]]
+group = 5
+kind = 30
+name = "season_name"
+description = "Inserts a season name from slot N."
+[[tag]]
+group = 5
+kind = 31
+name = "word_creature"
+description = "Inserts a random creature/profession word from slot N (uncertain)."
+[[tag]]
+group = 5
+kind = 32
+name = "fortune_result"
+description = "Inserts Katrina's fortune result (uncertain)."
+[[tag]]
+group = 5
+kind = 33
+name = "flower_name"
+description = "Inserts a flower name from slot N."
+[[tag]]
+group = 5
+kind = 34
+name = "villager_name_var2"
+description = "Inserts the villager name stored in slot N (gift target)."
+[[tag]]
+group = 5
+kind = 35
+name = "word_theme"
+description = "Inserts a style/theme word from slot N (Puzzle League stories) (uncertain)."
+[[tag]]
+group = 5
+kind = 36
+name = "other_player_name"
+description = "Inserts the name of another resident player."
+[[tag]]
+group = 5
+kind = 37
+name = "error_text"
+description = "Inserts a system error message/code."
+
+# Group 6: Markers in the nickname list; no effect while talking.
+[[tag]]
+group = 6
+kind = 0
+name = "nickname_name_part"
+description = "Marks where the player's name goes in a nickname template (uncertain)."
+[[tag]]
+group = 6
+kind = 1
+name = "nickname_fixed"
+description = "Marks a nickname that does not contain the player name (uncertain)."
+
+# Group 7: Timing and flow: waits, auto-advance, instant text, skip lock, greeting, voice.
+[[tag]]
+group = 7
+kind = 0
+name = "wait_frames"
+value = "u32"
+description = "Pauses the typing for N frames (about 60 per second) before continuing."
+aliases = ["pause"]
+[[tag]]
+group = 7
+kind = 1
+name = "wait_button"
+description = "Stops until the player presses A or B, then continues in the same box."
+[[tag]]
+group = 7
+kind = 2
+name = "instant_on"
+description = "Following text appears at once without typing or voice."
+[[tag]]
+group = 7
+kind = 3
+name = "instant_off"
+description = "Ends instant text; normal typing and voice resume."
+[[tag]]
+group = 7
+kind = 4
+name = "no_skip_on"
+description = "The player can no longer speed up the text (used during songs)."
+[[tag]]
+group = 7
+kind = 5
+name = "no_skip_off"
+description = "The player can speed up the text again."
+[[tag]]
+group = 7
+kind = 6
+name = "greeting_start"
+description = "Starts the default greeting; if the villager has a custom greeting it replaces the text up to 7.7."
+[[tag]]
+group = 7
+kind = 7
+name = "greeting_end"
+description = "Ends the replaceable greeting started by 7.6."
+[[tag]]
+group = 7
+kind = 8
+name = "auto_close_frames"
+value = "u32"
+description = "Closes/ends the message automatically after N frames without a button press."
+[[tag]]
+group = 7
+kind = 9
+name = "auto_advance_frames"
+value = "u32"
+description = "Moves on to the next page automatically after N frames."
+[[tag]]
+group = 7
+kind = 10
+name = "voice_normal"
+description = "Switches the talking voice back to the normal style (uncertain)."
+[[tag]]
+group = 7
+kind = 11
+name = "voice_loud"
+description = "Switches the talking voice to an excited/loud style (uncertain)."
+[[tag]]
+group = 7
+kind = 12
+name = "voice_weak"
+description = "Switches the talking voice to a weak/strained style (coughs, groans) (uncertain)."
+[[tag]]
+group = 7
+kind = 13
+name = "talk_event_13"
+description = "Triggers talk event 13 (show/offer item pose) (uncertain)."
+[[tag]]
+group = 7
+kind = 14
+name = "talk_event_14"
+description = "Triggers talk event 14 (drink/reaction pose) (uncertain)."
+[[tag]]
+group = 7
+kind = 15
+name = "talk_event_15"
+description = "Triggers talk event 15 (hand over item) (uncertain)."
+[[tag]]
+group = 7
+kind = 16
+name = "talk_event_16"
+description = "Triggers talk event 16 (finish handing over item) (uncertain)."
+[[tag]]
+group = 7
+kind = 18
+name = "talk_event_args"
+description = "Triggers a scripted talk event with arguments (e.g. start of a mini-game) (uncertain)."
+
+# Group 8: Answer menus whose answers jump to messages (villager talk).
+[[tag]]
+group = 8
+kind = 0
+name = "choice_2_jump"
+description = "Shows a menu with 2 answers; each answer jumps to its message and makes the player react."
+[[tag]]
+group = 8
+kind = 1
+name = "choice_3_jump"
+description = "Shows a menu with 3 answers; each answer jumps to its message and makes the player react."
+[[tag]]
+group = 8
+kind = 2
+name = "choice_4_jump"
+description = "Shows a menu with 4 answers; each answer jumps to its message and makes the player react."
+[[tag]]
+group = 8
+kind = 3
+name = "choice_5_jump"
+description = "Shows a menu with 5 answers; each answer jumps to its message and makes the player react."
+[[tag]]
+group = 8
+kind = 4
+name = "choice_6_jump"
+description = "Shows a menu with 6 answers; each answer jumps to its message and makes the player react."
+[[tag]]
+group = 8
+kind = 5
+name = "choice_2_jump_cancel"
+description = "Shows a menu with 2 answers that B can cancel (last answer); each answer jumps to its message."
+[[tag]]
+group = 8
+kind = 6
+name = "choice_3_jump_cancel"
+description = "Shows a menu with 3 answers that B can cancel (last answer); each answer jumps to its message."
+[[tag]]
+group = 8
+kind = 7
+name = "choice_4_jump_cancel"
+description = "Shows a menu with 4 answers that B can cancel (last answer); each answer jumps to its message."
+[[tag]]
+group = 8
+kind = 8
+name = "choice_5_jump_cancel"
+description = "Shows a menu with 5 answers that B can cancel (last answer); each answer jumps to its message."
+[[tag]]
+group = 8
+kind = 10
+name = "choice_2_jump_ext"
+description = "Shows a 2-answer menu whose branch targets come from an 8-entry list (uncertain)."
+
+# Group 9: Jump to a random message from 2-8 candidates.
+[[tag]]
+group = 9
+kind = 0
+name = "random_jump_2"
+description = "Jumps to one of 2 given messages at random."
+[[tag]]
+group = 9
+kind = 1
+name = "random_jump_3"
+description = "Jumps to one of 3 given messages at random."
+[[tag]]
+group = 9
+kind = 2
+name = "random_jump_4"
+description = "Jumps to one of 4 given messages at random."
+[[tag]]
+group = 9
+kind = 3
+name = "random_jump_5"
+description = "Jumps to one of 5 given messages at random."
+[[tag]]
+group = 9
+kind = 4
+name = "random_jump_6"
+description = "Jumps to one of 6 given messages at random."
+[[tag]]
+group = 9
+kind = 5
+name = "random_jump_7"
+description = "Jumps to one of 7 given messages at random."
+[[tag]]
+group = 9
+kind = 6
+name = "random_jump_8"
+description = "Jumps to one of 8 given messages at random."
+
+# Group 10: Jump to a message depending on game state (time, weekday, month, flags).
+[[tag]]
+group = 10
+kind = 0
+name = "branch_event_a"
+description = "Jumps to one of two messages depending on a talk-event check (uncertain)."
+[[tag]]
+group = 10
+kind = 1
+name = "branch_player_flag"
+description = "Jumps to one of two messages depending on a player flag (likely gender) (uncertain)."
+[[tag]]
+group = 10
+kind = 3
+name = "branch_percent_a"
+description = "Jumps by a 0-100 percentage value in steps of 10 (uncertain)."
+[[tag]]
+group = 10
+kind = 4
+name = "branch_percent_b"
+description = "Jumps by a second 0-100 percentage value in steps of 10 (uncertain)."
+[[tag]]
+group = 10
+kind = 6
+name = "branch_hour_range"
+description = "Jumps to the first message if the current hour is in the range, else to the second."
+[[tag]]
+group = 10
+kind = 7
+name = "branch_time_6"
+description = "Jumps by time of day in six periods (uncertain)."
+[[tag]]
+group = 10
+kind = 8
+name = "branch_time_8"
+description = "Jumps by time of day in eight 3-hour periods."
+[[tag]]
+group = 10
+kind = 9
+name = "branch_weekday"
+description = "Jumps by day of the week."
+[[tag]]
+group = 10
+kind = 10
+name = "branch_random_2"
+description = "Jumps to one of two messages by a game check (random/odds) (uncertain)."
+[[tag]]
+group = 10
+kind = 11
+name = "branch_event_b"
+description = "Jumps to one of two messages depending on a talk-event check (uncertain)."
+[[tag]]
+group = 10
+kind = 12
+name = "branch_amount"
+description = "Jumps depending on whether a stored amount reaches the threshold (uncertain)."
+[[tag]]
+group = 10
+kind = 13
+name = "branch_count_8"
+description = "Jumps by a player count value (0-7) (uncertain)."
+[[tag]]
+group = 10
+kind = 16
+name = "branch_season"
+description = "Jumps by season (uncertain)."
+[[tag]]
+group = 10
+kind = 17
+name = "branch_month"
+description = "Jumps by month."
+[[tag]]
+group = 10
+kind = 18
+name = "branch_count_5"
+description = "Jumps by a small count (0-4) (uncertain)."
+[[tag]]
+group = 10
+kind = 22
+name = "branch_event_c"
+description = "Jumps to one of two messages by a villager-state check (uncertain)."
+[[tag]]
+group = 10
+kind = 23
+name = "branch_event_d"
+description = "Jumps to one of two messages by a talk-event check (uncertain)."
+[[tag]]
+group = 10
+kind = 24
+name = "branch_compare"
+description = "Jumps depending on a compared game value (uncertain)."
+[[tag]]
+group = 10
+kind = 26
+name = "branch_player_state"
+description = "Jumps to one of two messages by a player-state check (uncertain)."
+[[tag]]
+group = 10
+kind = 27
+name = "branch_flag_3"
+description = "Jumps to one of two messages depending on a flag (uncertain)."
+[[tag]]
+group = 10
+kind = 31
+name = "branch_museum"
+description = "Jumps by a museum-related count (uncertain)."
+
+# Group 11: Villager reaction at the end of a line (via window callback).
+[[tag]]
+group = 11
+kind = 1
+name = "npc_end_reaction_1"
+description = "Ends the line with villager reaction 1 (mood change / leaving), param = strength (uncertain)."
+[[tag]]
+group = 11
+kind = 2
+name = "npc_end_reaction_2"
+description = "Ends the line with villager reaction 2 (mood change / leaving), param = strength (uncertain)."
+[[tag]]
+group = 11
+kind = 3
+name = "npc_end_reaction_3"
+description = "Ends the line with villager reaction 3 (mood change / leaving), param = strength (uncertain)."
+[[tag]]
+group = 11
+kind = 4
+name = "npc_end_reaction_4"
+description = "Ends the line with villager reaction 4 (mood change / leaving), param = strength (uncertain)."
+[[tag]]
+group = 11
+kind = 5
+name = "npc_end_reaction_5"
+description = "Ends the line with villager reaction 5 (mood change / leaving), param = strength (uncertain)."
+
+# Group 12: Staging for three-way conversations.
+[[tag]]
+group = 12
+kind = 0
+name = "conv3_select_speaker_a"
+description = "Sets up the first participant of a three-way conversation (uncertain)."
+[[tag]]
+group = 12
+kind = 1
+name = "conv3_select_speaker_b"
+description = "Sets up the second participant of a three-way conversation (uncertain)."
+[[tag]]
+group = 12
+kind = 2
+name = "conv3_select_speaker_c"
+description = "Sets up the third participant of a three-way conversation (uncertain)."
+[[tag]]
+group = 12
+kind = 3
+name = "conv3_stage_action_3"
+description = "Applies staging action 3 (who looks at whom) in a three-way conversation (uncertain)."
+[[tag]]
+group = 12
+kind = 4
+name = "conv3_stage_action_4"
+description = "Applies staging action 4 (who looks at whom) in a three-way conversation (uncertain)."
+[[tag]]
+group = 12
+kind = 5
+name = "conv3_stage_action_5"
+description = "Applies staging action 5 (who looks at whom) in a three-way conversation (uncertain)."
+[[tag]]
+group = 12
+kind = 6
+name = "conv3_stage_action_6"
+description = "Applies staging action 6 (who looks at whom) in a three-way conversation (uncertain)."
+[[tag]]
+group = 12
+kind = 7
+name = "conv3_stage_action_7"
+description = "Applies staging action 7 (who looks at whom) in a three-way conversation (uncertain)."
+[[tag]]
+group = 12
+kind = 8
+name = "conv3_stage_action_8"
+description = "Applies staging action 8 (who looks at whom) in a three-way conversation (uncertain)."
+[[tag]]
+group = 12
+kind = 9
+name = "conv3_stage_end"
+description = "Ends three-way conversation staging for this line (uncertain)."
+
+# Group 13: Sounds, jingles, song notes, shout window, menu style.
+[[tag]]
+group = 13
+kind = 0
+name = "sound"
+description = "Plays sound effect N from a fixed list (index 2 goes to the speaker instead)."
+[[tag]]
+group = 13
+kind = 1
+name = "jingle_start"
+description = "Plays a start jingle (e.g. tour \"GO!\") (uncertain)."
+[[tag]]
+group = 13
+kind = 2
+name = "jingle_punchline"
+description = "Plays a short jingle after a punchline (Dr. Shrunk) (uncertain)."
+[[tag]]
+group = 13
+kind = 3
+name = "wait_event_page"
+description = "Waits for a speaker event to finish, then starts a new page automatically (uncertain)."
+[[tag]]
+group = 13
+kind = 4
+name = "npc_effect_start"
+description = "Starts a speaker effect at level N (shouting/emphasis) (uncertain)."
+[[tag]]
+group = 13
+kind = 5
+name = "npc_effect_end"
+description = "Ends the speaker effect started by 13.4 (uncertain)."
+[[tag]]
+group = 13
+kind = 6
+name = "song_note_hold"
+description = "Marks a held note in Kapp'n's song."
+[[tag]]
+group = 13
+kind = 7
+name = "song_note"
+description = "Marks the next sung syllable in Kapp'n's song."
+[[tag]]
+group = 13
+kind = 8
+name = "choice_style"
+description = "Sets the layout of the next answer menu (2 = shop/price menus)."
+[[tag]]
+group = 13
+kind = 9
+name = "shout_on"
+description = "Turns on the shouting text-box style (uncertain)."
+[[tag]]
+group = 13
+kind = 10
+name = "shout_off"
+description = "Turns the shouting text-box style off again (uncertain)."
+[[tag]]
+group = 13
+kind = 11
+name = "special_window_on"
+description = "Turns on a special window/voice effect (Wisp in the lamp) (uncertain)."
+[[tag]]
+group = 13
+kind = 12
+name = "special_window_off"
+description = "Turns the special window/voice effect off (uncertain)."
+
+# Group 14: Articles, capitalisation, gender/number word choice, language-specific forms.
+[[tag]]
+group = 14
+kind = 0
+name = "word_info"
+description = "Grammar data for the word in a name list; not shown."
+[[tag]]
+group = 14
+kind = 1
+name = "article_definite"
+description = "Puts the definite article (\"the\") of the next inserted word."
+[[tag]]
+group = 14
+kind = 2
+name = "article_indefinite"
+description = "Puts the indefinite article (\"a/an\") of the next inserted word."
+[[tag]]
+group = 14
+kind = 3
+name = "capitalize"
+description = "Capitalises the first letter of the next inserted word."
+[[tag]]
+group = 14
+kind = 4
+name = "title_case"
+description = "Inserts the next word in title form (no article, capitalised) (uncertain)."
+[[tag]]
+group = 14
+kind = 5
+name = "gender_last_villager"
+strings_at = 0
+description = "Chooses the male or female word by the gender of the villager just mentioned."
+[[tag]]
+group = 14
+kind = 6
+name = "gender_player"
+strings_at = 0
+description = "Chooses the male or female word by the player's gender."
+aliases = ["gender"]
+[[tag]]
+group = 14
+kind = 7
+name = "gender_target_villager"
+strings_at = 0
+description = "Chooses the male or female word by the gender of the villager the event is about (uncertain)."
+[[tag]]
+group = 14
+kind = 8
+name = "gender_slot"
+strings_at = 2
+description = "Chooses the male or female word by the gender of the person in slot N."
+[[tag]]
+group = 14
+kind = 9
+name = "plural_number"
+strings_at = 2
+description = "Chooses singular or plural word by number variable N."
+[[tag]]
+group = 14
+kind = 10
+name = "fr_contraction"
+strings_at = 0
+description = "French: picks the elided/contracted preposition form (de/d'/du) for the next word (uncertain)."
+aliases = ["article"]
+[[tag]]
+group = 14
+kind = 16
+name = "it_place_preposition"
+description = "Italian: inserts the right preposition/article before a town name (uncertain)."
+[[tag]]
+group = 14
+kind = 17
+name = "it_euphonic"
+description = "Italian: inserts a linking word form that fits the next name (uncertain)."
+[[tag]]
+group = 14
+kind = 18
+name = "agreement"
+strings_at = 2
+description = "Picks the word ending that agrees in gender/number with a referenced word (es/fr/it/de)."
+aliases = ["forms"]
+
+# Group 15: Answer menus for flow scripts, 2-6 answers, with/without B cancel.
+[[tag]]
+group = 15
+kind = 0
+name = "choice_2"
+description = "Shows a menu with 2 answers that must be picked; the player reacts with the given emote."
+[[tag]]
+group = 15
+kind = 1
+name = "choice_3"
+description = "Shows a menu with 3 answers that must be picked; the player reacts with the given emote."
+[[tag]]
+group = 15
+kind = 2
+name = "choice_4"
+description = "Shows a menu with 4 answers that must be picked; the player reacts with the given emote."
+[[tag]]
+group = 15
+kind = 3
+name = "choice_5"
+description = "Shows a menu with 5 answers that must be picked; the player reacts with the given emote."
+[[tag]]
+group = 15
+kind = 4
+name = "choice_6"
+description = "Shows a menu with 6 answers that must be picked; the player reacts with the given emote."
+[[tag]]
+group = 15
+kind = 5
+name = "choice_2_cancel"
+description = "Shows a menu with 2 answers; B picks the last answer."
+[[tag]]
+group = 15
+kind = 6
+name = "choice_3_cancel"
+description = "Shows a menu with 3 answers; B picks the last answer."
+[[tag]]
+group = 15
+kind = 7
+name = "choice_4_cancel"
+description = "Shows a menu with 4 answers; B picks the last answer."
+[[tag]]
+group = 15
+kind = 8
+name = "choice_5_cancel"
+description = "Shows a menu with 5 answers; B picks the last answer."
+[[tag]]
+group = 15
+kind = 9
+name = "choice_6_cancel"
+description = "Shows a menu with 6 answers; B picks the last answer."
+[[tag]]
+group = 15
+kind = 10
+name = "choice_2_plain"
+description = "Shows a 2-answer menu without reaction emotes."
+
+# Group 16: Cut-scene actions (Tom Nook / arrival).
+[[tag]]
+group = 16
+kind = 0
+name = "scene_action_0"
+description = "Triggers scene action 0 with index N (Tom Nook / town-arrival cut-scene) (uncertain)."
+[[tag]]
+group = 16
+kind = 1
+name = "scene_action_1"
+description = "Triggers scene action 1 with index N (Tom Nook / town-arrival cut-scene) (uncertain)."
+[[tag]]
+group = 16
+kind = 2
+name = "scene_action_2"
+description = "Triggers scene action 2 with index N (Tom Nook / town-arrival cut-scene) (uncertain)."
+[[tag]]
+group = 16
+kind = 3
+name = "scene_action_3"
+description = "Triggers scene action 3 with index N (Tom Nook / town-arrival cut-scene) (uncertain)."
+
+# Group 17: Names from slots: player, villager, town, item, PWP, design.
+[[tag]]
+group = 17
+kind = 0
+name = "player_name_var"
+description = "Inserts the player name stored in slot N."
+[[tag]]
+group = 17
+kind = 1
+name = "villager_name_slot"
+description = "Inserts the villager name stored in slot N."
+[[tag]]
+group = 17
+kind = 2
+name = "town_name_var"
+description = "Inserts the town name stored in slot N."
+[[tag]]
+group = 17
+kind = 3
+name = "item_name_var"
+description = "Inserts the item name stored in slot N."
+[[tag]]
+group = 17
+kind = 4
+name = "title_word_var"
+description = "Inserts a title/description word from slot N (uncertain)."
+[[tag]]
+group = 17
+kind = 5
+name = "design_name"
+description = "Inserts the name of a custom design."
+[[tag]]
+group = 17
+kind = 6
+name = "pwp_name_var"
+description = "Inserts a public works project name from slot N."
+[[tag]]
+group = 17
+kind = 7
+name = "dream_address"
+description = "Inserts the Dream Address."
+[[tag]]
+group = 17
+kind = 8
+name = "ui_text_var"
+description = "Inserts a UI text prepared by the game (uncertain)."
+[[tag]]
+group = 17
+kind = 9
+name = "clothing_theme_var"
+description = "Inserts a clothing theme/series from slot N."
+
+# Group 18: Special words for events, museum, HHA, badges, Cyrus, tours.
+[[tag]]
+group = 18
+kind = 0
+name = "quiz_answer"
+description = "Inserts the correct answer of a villager quiz."
+[[tag]]
+group = 18
+kind = 1
+name = "signature_target"
+description = "Inserts the group of people whose signatures are being collected."
+[[tag]]
+group = 18
+kind = 2
+name = "gift_wish_word"
+description = "Inserts the kind of gift wished for (Toy Day) (uncertain)."
+[[tag]]
+group = 18
+kind = 3
+name = "fear_word_a"
+description = "Inserts a thing the villager fears (Halloween) (uncertain)."
+[[tag]]
+group = 18
+kind = 4
+name = "fear_word_b"
+description = "Inserts another thing the villager fears (Halloween) (uncertain)."
+[[tag]]
+group = 18
+kind = 5
+name = "dish_name"
+description = "Inserts a dish name (Harvest Festival)."
+[[tag]]
+group = 18
+kind = 6
+name = "shop_item_category"
+description = "Inserts a category of items listed on a shop door (uncertain)."
+[[tag]]
+group = 18
+kind = 7
+name = "museum_exhibit"
+description = "Inserts a museum exhibit/room name."
+[[tag]]
+group = 18
+kind = 8
+name = "custom_design_a"
+description = "Inserts a furniture customisation design name (uncertain)."
+[[tag]]
+group = 18
+kind = 9
+name = "custom_design_b"
+description = "Inserts a second furniture customisation design name (uncertain)."
+[[tag]]
+group = 18
+kind = 10
+name = "custom_part_a"
+description = "Inserts a furniture part to customise (uncertain)."
+[[tag]]
+group = 18
+kind = 11
+name = "custom_part_b"
+description = "Inserts another furniture part to customise (uncertain)."
+[[tag]]
+group = 18
+kind = 12
+name = "exhibit_theme"
+description = "Inserts a museum exhibition theme (uncertain)."
+[[tag]]
+group = 18
+kind = 13
+name = "shrunk_joke"
+description = "Inserts the name of Dr. Shrunk's joke (emotion)."
+[[tag]]
+group = 18
+kind = 14
+name = "shrunk_ability"
+description = "Inserts the name of a joke ability (uncertain)."
+[[tag]]
+group = 18
+kind = 15
+name = "kk_song"
+description = "Inserts the K.K. song being played."
+[[tag]]
+group = 18
+kind = 16
+name = "hairstyle_model"
+description = "Inserts whose look the hairstyle copies (uncertain)."
+[[tag]]
+group = 18
+kind = 19
+name = "game_answer"
+description = "Inserts the right answer of a villager mini-game."
+[[tag]]
+group = 18
+kind = 20
+name = "wish_text"
+description = "Inserts a wish phrase (uncertain)."
+[[tag]]
+group = 18
+kind = 21
+name = "tour_destination"
+description = "Inserts the tour/ship destination."
+[[tag]]
+group = 18
+kind = 22
+name = "aprilfool_role"
+description = "Inserts a role/title word (April Fools) (uncertain)."
+[[tag]]
+group = 18
+kind = 23
+name = "aprilfool_dream_job"
+description = "Inserts a dream job word (April Fools) (uncertain)."
+[[tag]]
+group = 18
+kind = 24
+name = "aprilfool_skill"
+description = "Inserts a skill/activity word (April Fools) (uncertain)."
+[[tag]]
+group = 18
+kind = 25
+name = "player_comment"
+description = "Inserts the player's profile comment."
+[[tag]]
+group = 18
+kind = 27
+name = "hha_color_word"
+description = "Inserts the colour/style word of an HHA rating (uncertain)."
+[[tag]]
+group = 18
+kind = 28
+name = "hha_room"
+description = "Inserts a room name in the HHA rating."
+[[tag]]
+group = 18
+kind = 29
+name = "hha_theme"
+description = "Inserts the HHA theme name."
+[[tag]]
+group = 18
+kind = 30
+name = "furniture_series"
+description = "Inserts a furniture series name."
+[[tag]]
+group = 18
+kind = 31
+name = "badge_name"
+description = "Inserts the name of a badge."
+[[tag]]
+group = 18
+kind = 32
+name = "home_address"
+description = "Inserts the player's home address."
+[[tag]]
+group = 18
+kind = 33
+name = "system_name"
+description = "Inserts another console's/user's name."
+[[tag]]
+group = 18
+kind = 34
+name = "sender_name"
+description = "Inserts the sender name of a delivery/letter."
+
+# Group 19: 2D system dialog button setup (system strings only).
+[[tag]]
+group = 19
+kind = 1
+name = "dialog_buttons_1"
+description = "Sets the button layout of a 2D system dialog (uncertain)."
+[[tag]]
+group = 19
+kind = 2
+name = "dialog_buttons_2"
+description = "Sets two-button labels/ids of a 2D system dialog (uncertain)."
+[[tag]]
+group = 19
+kind = 3
+name = "dialog_default"
+description = "Sets the default/cancel button of a 2D system dialog (uncertain)."
+
+# Group 20: Desert Island Escape words.
+[[tag]]
+group = 20
+kind = 0
+name = "island_tool"
+description = "Inserts a Desert Island Escape tool/item name."
+[[tag]]
+group = 20
+kind = 1
+name = "island_enemy"
+description = "Inserts a Desert Island Escape animal/enemy name."
+[[tag]]
+group = 20
+kind = 2
+name = "island_fruit"
+description = "Inserts a Desert Island Escape food name."
+[[tag]]
+group = 20
+kind = 3
+name = "island_character"
+description = "Inserts the name of the Desert Island Escape character."
+[[tag]]
+group = 20
+kind = 4
+name = "island_agreement"
+strings_at = 0
+description = "Picks the article/word form that agrees with an island word (non-English) (uncertain)."
 
 # The room the fit check keeps for text the game fills in: the least room the original
 # translations leave beside each variable in a dialogue line (measured over all five languages,

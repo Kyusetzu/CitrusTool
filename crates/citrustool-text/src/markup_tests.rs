@@ -43,8 +43,9 @@ fn print_then_parse_is_identity() {
     let text = print(&tokens, p);
     assert_eq!(
         text,
-        "{3.15}Hey {{you}}!\nLine two{pause:20}{color:2}red{/color}{page}{13.4:02cd}\
-         {gender|o|a}{forms:1001|el|la\\|x\\}|}{/13.4}"
+        "{emote_alarmed}Hey {{you}}!\nLine two{wait_frames:20}{color:2}red{/color}{page}\
+         {npc_effect_start:02cd}{gender_player|o|a}{agreement:1001|el|la\\|x\\}|}\
+         {/npc_effect_start}"
     );
     assert_eq!(parse(&text, p).unwrap(), tokens);
 }
@@ -88,7 +89,7 @@ fn string_params_keep_their_prefix_bytes() {
     // parameters that are not strings after all stay hex
     let odd = tag(14, 6, &[1, 2, 3]);
     let text = print(std::slice::from_ref(&odd), p);
-    assert_eq!(text, "{gender:010203}");
+    assert_eq!(text, "{gender_player:010203}");
     assert_eq!(parse(&text, p).unwrap(), vec![odd]);
 }
 
@@ -130,4 +131,19 @@ fn protected_edits_keep_every_tag() {
     assert!(!protected_edit(old, "Hi {player}, {pause:30}b{ye"));
     assert!(!protected_edit(old, "Hi {pause:30}{player}, bye"));
     assert!(protected_edit(old, "Hi {player}, {pause:30}{{bye}}"));
+}
+
+#[test]
+fn old_tag_names_still_parse_and_print_by_the_new_name() {
+    let p = acnl();
+    let tokens = parse("{pause:30}a", p).unwrap();
+    assert_eq!(tokens[0], tag(7, 0, &30u32.to_le_bytes()));
+    assert_eq!(print(&tokens, p), "{wait_frames:30}a");
+    assert!(
+        p.tag(7, 0)
+            .unwrap()
+            .description
+            .as_deref()
+            .is_some_and(|d| d.contains("frames"))
+    );
 }

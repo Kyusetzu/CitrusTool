@@ -203,7 +203,7 @@ mod tests {
         let (hits, _) = run(
             &project,
             Query {
-                text: "{pause".into(),
+                text: "{wait_frames".into(),
                 ..Query::default()
             },
         );
@@ -211,13 +211,13 @@ mod tests {
         let (hits, _) = run(
             &project,
             Query {
-                text: "{pause".into(),
+                text: "{wait_frames".into(),
                 markup: true,
                 ..Query::default()
             },
         );
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].line, "{pause:20}Bye");
+        assert_eq!(hits[0].line, "{wait_frames:20}Bye");
     }
 
     #[test]

@@ -54,6 +54,12 @@ pub struct TagName {
     /// Where length-prefixed UTF-16 strings start in the parameter.
     #[serde(default)]
     pub strings_at: Option<usize>,
+    /// What the tag does, for a tooltip.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Earlier names that still parse.
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 /// The room the fit check keeps for a tag the game replaces with text.
@@ -189,7 +195,24 @@ impl Profile {
     }
 
     pub fn tag_named(&self, name: &str) -> Option<&TagName> {
-        self.all_tags().find(|t| t.name == name)
+        self.all_tags().find(|t| t.name == name).or_else(|| {
+            self.all_tags()
+                .find(|t| t.aliases.iter().any(|a| a == name))
+        })
+    }
+
+    /// What a tag does, for a tooltip: its description, found by name, old name or number
+    /// ("5.8"); a closing tag ("/color") explains its opening one.
+    pub fn describe(&self, name: &str) -> String {
+        let name = name.trim_start_matches('/');
+        let named = self.tag_named(name).or_else(|| {
+            let (group, kind) = name.split_once('.')?;
+            self.tag(group.parse().ok()?, kind.parse().ok()?)
+        });
+        match named.and_then(|t| t.description.clone()) {
+            Some(description) => description,
+            None => "Meaning unknown: inserted exactly as it appears in the file.".into(),
+        }
     }
 
     /// The room kept for variable (`group`, `kind`), if the profile knows it.
@@ -295,8 +318,10 @@ mod tests {
         assert_eq!((text_box.lines, text_box.width), (Some(3), 320));
         assert_eq!(dialogue.heap_limit, Some(440_320));
         assert!(!p.class_of("Script/Flow/a.msbf").unwrap().editable);
-        assert_eq!(p.tag(7, 0).unwrap().name, "pause");
+        assert_eq!(p.tag(7, 0).unwrap().name, "wait_frames");
         assert_eq!(p.tag(0, 4).unwrap().name, "page", "generic names apply too");
+        assert_eq!(p.tag_named("player_nickname").unwrap().kind, 8);
+        // the old name still finds it
         assert_eq!(p.tag_named("player").unwrap().kind, 8);
         assert_eq!(p.variable_width(5, 8), Some(80));
         assert_eq!(p.variable_width(5, 30), None);

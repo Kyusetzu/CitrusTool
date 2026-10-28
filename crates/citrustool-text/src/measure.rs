@@ -116,11 +116,17 @@ pub fn measure(tokens: &[Token], profile: &Profile, text_box: &TextBox, font: &F
                     end_line(&mut page, &mut width, &mut line, &mut runs);
                     fit.pages.push(std::mem::take(&mut page));
                 } else if size_tag == Some((*group, *kind)) && params.len() >= 2 {
-                    percent = u16::from_le_bytes([params[0], params[1]]);
-                    scale = f64::from(percent) / 100.0;
+                    // percent of the normal size; 101 leaves the size as it is
+                    // (docs/research/2026-10-28-acnl-text-tags.md)
+                    let value = u16::from_le_bytes([params[0], params[1]]);
+                    if value != 101 {
+                        percent = value;
+                        scale = f64::from(value) / 100.0;
+                    }
                 } else if color_tag == Some((*group, *kind)) && params.len() >= 2 {
                     let value = u16::from_le_bytes([params[0], params[1]]);
-                    color = (value != DEFAULT_COLOR).then_some(value);
+                    // 0 is the project's default colour, as 0xFFFF ends a coloured run
+                    color = (value != DEFAULT_COLOR && value != 0).then_some(value);
                 } else {
                     let shown = crate::markup::print(std::slice::from_ref(token), profile);
                     let shown = shown.trim_start_matches('{').trim_end_matches('}');
@@ -223,7 +229,7 @@ mod tests {
     #[test]
     fn variable_reserves_its_width() {
         let f = fit("hi {player}", Some(3), 320);
-        assert_eq!(f.pages[0][0].text, "hi ‹player›");
+        assert_eq!(f.pages[0][0].text, "hi ‹player_nickname›");
         assert_eq!(widths(&f), vec![vec![20 + 4 + 80]]);
         assert!(f.notes.is_empty());
     }
@@ -279,12 +285,33 @@ mod tests {
             runs(&f, 0, 1),
             vec![
                 ("e".into(), None, 150, false),
-                ("pause:30".into(), None, 150, true),
-                ("player".into(), None, 150, true),
+                ("wait_frames:30".into(), None, 150, true),
+                ("player_nickname".into(), None, 150, true),
             ]
         );
         // the line text stays as before: variables only
-        assert_eq!(f.pages[0][1].text, "e‹player›");
+        assert_eq!(f.pages[0][1].text, "e‹player_nickname›");
+    }
+
+    #[test]
+    fn sizes_are_percent_of_normal() {
+        // the game's own text repeats {size:150} up to seven times in one message, so the
+        // values do not multiply; 101 leaves the size as it is
+        let f = fit(
+            "{size:150}a{size:150}b{size:100}c{size:200}{size:101}d",
+            Some(3),
+            320,
+        );
+        let sizes: Vec<u16> = f.pages[0][0].runs.iter().map(|r| r.size).collect();
+        assert_eq!(sizes, vec![150, 100, 200]);
+        assert_eq!(widths(&f), vec![vec![15 + 15 + 10 + 20]]);
+    }
+
+    #[test]
+    fn colour_zero_is_the_default_colour() {
+        let f = fit("{color:0}a{color:3}b", Some(3), 320);
+        let colours: Vec<Option<u16>> = f.pages[0][0].runs.iter().map(|r| r.color).collect();
+        assert_eq!(colours, vec![None, Some(3)]);
     }
 
     #[test]

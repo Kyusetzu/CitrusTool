@@ -15,7 +15,7 @@ use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::app::Status;
@@ -930,10 +930,11 @@ impl TextScreen {
             );
         }
         if let Some((items, at)) = &self.menu {
-            let width = 48.min(area.width.saturating_sub(2));
-            let height = (items.len() as u16 + 2)
+            let width = 72.min(area.width.saturating_sub(2));
+            // the list, then the selected tag's explanation on up to three lines
+            let height = (items.len() as u16 + 6)
                 .min(area.height.saturating_sub(2))
-                .max(3);
+                .max(7);
             let popup = Rect {
                 x: area.x + area.width.saturating_sub(width) / 2,
                 y: area.y + area.height.saturating_sub(height) / 2,
@@ -941,12 +942,25 @@ impl TextScreen {
                 height,
             };
             let rows: Vec<String> = items.iter().map(|(label, _)| label.clone()).collect();
+            let block = Block::bordered().title(" insert a tag ");
+            let inner = block.inner(popup);
+            let [list_area, about] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(4)]).areas(inner);
             frame.render_widget(Clear, popup);
+            frame.render_widget(block, popup);
             frame.render_widget(
-                Paragraph::new(list(rows, *at, usize::from(height.saturating_sub(2))))
-                    .block(Block::bordered().title(" insert a tag ")),
-                popup,
+                Paragraph::new(list(rows, *at, usize::from(list_area.height))),
+                list_area,
             );
+            if let Some((_, insert)) = items.get(*at) {
+                let about_text = self.text.profile.describe(crate::text::tag_name(insert));
+                frame.render_widget(
+                    Paragraph::new(about_text)
+                        .wrap(ratatui::widgets::Wrap { trim: true })
+                        .style(Style::new().add_modifier(Modifier::DIM)),
+                    about,
+                );
+            }
         }
     }
 
@@ -1015,12 +1029,14 @@ impl TextScreen {
                     for (p, page) in fit.pages.iter().enumerate() {
                         lines.push(Line::from(format!("page {}", p + 1)).style(bold()));
                         for line in page {
-                            let text = format!("  {:>3}/{} {}", line.width, line.limit, line.text);
-                            lines.push(if line.over().is_some() {
-                                Line::styled(text, crate::palette::status().error)
+                            let width = format!("  {:>3}/{} ", line.width, line.limit);
+                            let mut spans = vec![if line.over().is_some() {
+                                Span::styled(width, crate::palette::status().error)
                             } else {
-                                Line::from(text)
-                            });
+                                Span::raw(width)
+                            }];
+                            spans.extend(line.runs.iter().map(|run| self.run_span(run)));
+                            lines.push(Line::from(spans));
                         }
                     }
                     for problem in fit_problems(fit) {
@@ -1109,12 +1125,34 @@ impl TextScreen {
         lines
     }
 
+    /// A preview run: text in the project's colour (bold when larger than normal), a tag dim
+    /// in ‹›.
+    fn run_span(&self, run: &citrustool_text::measure::Run) -> Span<'static> {
+        if run.marker {
+            return Span::styled(
+                format!("‹{}›", run.text),
+                Style::new().add_modifier(Modifier::DIM),
+            );
+        }
+        let mut style = Style::new();
+        if let Some(c) = run
+            .color
+            .and_then(|i| self.colors.iter().find(|c| c.index == i))
+        {
+            style = style.fg(ratatui::style::Color::Rgb(c.rgba[0], c.rgba[1], c.rgba[2]));
+        }
+        if run.size > 100 {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        Span::styled(run.text.clone(), style)
+    }
+
     /// The expert editor's tag menu: page, pause, sizes, the project's colours, then the tags
     /// used in the open part.
     fn tag_menu(&self) -> Vec<(String, String)> {
         let mut items: Vec<(String, String)> = vec![
             ("Page break".into(), "{page}".into()),
-            ("Pause 30 frames".into(), "{pause:30}".into()),
+            ("Wait 30 frames".into(), "{wait_frames:30}".into()),
         ];
         for size in [75, 100, 150, 200] {
             items.push((format!("Size {size} %"), format!("{{size:{size}}}")));
@@ -1212,6 +1250,12 @@ pub(crate) fn list(rows: Vec<String>, selected: usize, height: usize) -> Vec<Lin
             }
         })
         .collect()
+}
+
+/// A tag's name in its markup: "color" for `{color:2}`, "/color" for `{/color}`.
+fn tag_name(tag: &str) -> &str {
+    let inner = tag.trim_start_matches('{').trim_end_matches('}');
+    inner.split([':', '|']).next().unwrap_or(inner)
 }
 
 #[cfg(test)]
@@ -1377,6 +1421,11 @@ mod tests {
         let text = screen(&s.app, 80, 24);
         assert!(text.contains("Page break"), "{text}");
         assert!(text.contains("Default colour"), "{text}");
+        // the selected tag is explained under the list
+        assert!(text.contains("new page"), "{text}");
+        s.app.handle(key(KeyCode::Down));
+        assert!(screen(&s.app, 80, 24).contains("frames"));
+        s.app.handle(key(KeyCode::Up));
         s.app.handle(key(KeyCode::Enter));
         assert!(screen(&s.app, 80, 24).contains("Hello there{page}▏"));
     }

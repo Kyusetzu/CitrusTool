@@ -1158,7 +1158,7 @@ mod tests {
         harness.run();
         harness.get_by_label("001  Other");
         // a variable shows by its name, and the box keeps its room
-        harness.get_by_label("002  Hi {player}").click();
+        harness.get_by_label("002  Hi {player_nickname}").click();
         harness.run();
         harness.get_by_label("Fits the text box");
         assert_eq!(saved_text(&f, TALK, 0, 0), "Hello there");
