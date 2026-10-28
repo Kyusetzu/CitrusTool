@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use citrustool::front::text::count;
 use citrustool_texture::folder::{self, Filter, ImportReport};
 use citrustool_texture::pica::Rgba;
-use citrustool_texture::project::{TextureEntry, TextureProject};
+use citrustool_texture::project::{Holder, TextureEntry, TextureProject};
 use eframe::egui;
 
 use crate::state::{GuiState, Status};
@@ -71,6 +71,15 @@ pub fn view(image: &Rgba, channel: Channel) -> egui::ColorImage {
 /// The file whose textures the pane shows.
 pub struct OpenTextures {
     pub path: String,
+    pub holder: Option<Holder>,
+    /// The file's modification time when it was read: a newer one reads it again.
+    pub stamp: Option<std::time::SystemTime>,
+    /// Changed since unpacking (an original is kept).
+    pub changed: bool,
+    /// The Files pane's own view: alpha on or off, always level 1 (the expert window keeps
+    /// `channel` and `level`).
+    pub pane_alpha: bool,
+    pub pane_big: Option<((usize, bool), egui::TextureHandle)>,
     pub images: Vec<(TextureEntry, Rgba)>,
     pub selected: usize,
     pub channel: Channel,
@@ -112,18 +121,35 @@ impl TexturePane {
         })
     }
 
-    /// Shows the file at `path`, decoding it once.
+    fn stamp(&self, path: &str) -> Option<std::time::SystemTime> {
+        std::fs::metadata(self.project.join(path))
+            .and_then(|m| m.modified())
+            .ok()
+    }
+
+    /// Shows the file at `path`, decoding it once, and again when it changed on disk.
     pub fn choose(&mut self, path: &str) {
-        if self.open.as_ref().is_some_and(|o| o.path == path)
+        let stamp = self.stamp(path);
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.path == path && o.stamp == stamp)
             || self.load_error.as_ref().is_some_and(|(p, _)| p == path)
         {
             return;
         }
+        // the same file read again keeps what the user chose
+        let kept = self.open.take().filter(|o| o.path == path);
         match self.textures.images(path) {
             Ok(images) => {
                 self.load_error = None;
-                self.open = Some(OpenTextures {
+                let mut open = OpenTextures {
                     path: path.to_string(),
+                    holder: self.textures.holder(path).ok(),
+                    stamp,
+                    changed: self.textures.changed(path),
+                    pane_alpha: true,
+                    pane_big: None,
                     thumbs: images.iter().map(|_| None).collect(),
                     images,
                     selected: 0,
@@ -132,7 +158,13 @@ impl TexturePane {
                     level: 0,
                     levels: None,
                     big: None,
-                });
+                };
+                if let Some(old) = kept {
+                    open.selected = old.selected.min(open.images.len().saturating_sub(1));
+                    (open.channel, open.zoom, open.level, open.pane_alpha) =
+                        (old.channel, old.zoom, old.level, old.pane_alpha);
+                }
+                self.open = Some(open);
             }
             Err(err) => {
                 self.open = None;
@@ -161,7 +193,24 @@ impl TexturePane {
         levels.get(open.level as usize).or(levels.first()).cloned()
     }
 
-    /// Exports the open file's textures to a folder next to the project, "<project> textures".
+    /// Puts the open file back as unpacked and shows it again.
+    pub fn restore(&mut self) {
+        let Some(path) = self.open.as_ref().map(|o| o.path.clone()) else {
+            return;
+        };
+        self.exported = Some(match self.textures.restore(&path) {
+            Ok(true) => Status::Info(format!("Restored {path} as unpacked")),
+            Ok(false) => Status::Info(format!("{path} is as unpacked already")),
+            Err(err) => Status::Error(format!("Not restored: {err}")),
+        });
+        if let Some(open) = self.open.as_mut() {
+            open.stamp = None;
+        }
+        self.choose(&path);
+    }
+
+    /// Exports the open file's textures to its own folder in "<project> textures" next to the
+    /// project; a folder that is not empty is left alone.
     pub fn export_file(&mut self) {
         let Some(open) = self.open.as_ref() else {
             return;
@@ -170,14 +219,24 @@ impl TexturePane {
             .project
             .file_name()
             .map_or_else(|| "project".into(), |n| n.to_string_lossy().into_owned());
+        let file = open.path.rsplit('/').next().unwrap_or(&open.path);
         let out = self
             .project
             .parent()
             .unwrap_or(&self.project)
-            .join(format!("{name} textures"));
+            .join(format!("{name} textures"))
+            .join(file);
+        if out.exists() && std::fs::read_dir(&out).is_ok_and(|mut d| d.next().is_some()) {
+            self.exported = Some(Status::Error(format!(
+                "{} is not empty: its PNGs may hold your edits; import or move them first",
+                out.display()
+            )));
+            return;
+        }
         let filter = Filter {
             prefix: Some(open.path.clone()),
             only_changed: false,
+            romfs: None,
         };
         self.exported = Some(
             match folder::export(&self.textures, &filter, &out, &Default::default()) {
@@ -206,6 +265,8 @@ pub struct TextureCard {
     pub task: TextureTask,
     pub output: String,
     pub only_changed: bool,
+    /// Only this RomFS folder ("Fish"); all when empty.
+    pub only_folder: String,
     pub folder: String,
     /// The last export: its project and line.
     pub exported: Option<(PathBuf, String)>,
@@ -281,6 +342,7 @@ impl GuiState {
         let filter = Filter {
             prefix: None,
             only_changed: self.texture_card.only_changed,
+            romfs: Some(self.texture_card.only_folder.trim().to_string()).filter(|f| !f.is_empty()),
         };
         self.texture_start("export the textures".into(), move |cancel| {
             let textures = TextureProject::open(&project)?;

@@ -159,7 +159,8 @@ impl Rgba {
 
 /// The stored size of one level: at least 8 in each direction (a whole tile).
 pub fn level_size(width: usize, height: usize, level: u32) -> (usize, usize) {
-    ((width >> level).max(8), (height >> level).max(8))
+    let shrink = |v: usize| v.checked_shr(level).unwrap_or(0).max(8);
+    (shrink(width), shrink(height))
 }
 
 /// The bytes of `levels` levels of a `width`×`height` texture.

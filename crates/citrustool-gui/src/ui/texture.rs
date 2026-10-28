@@ -54,6 +54,14 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 TextureTask::Export => {
                     let (_, entered) = output_row(ui, p, &mut card.output, &browse_dir, false);
                     run |= entered;
+                    let label = ui.label("Only this RomFS folder");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut card.only_folder)
+                            .hint_text("e.g. Fish; empty: every folder")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(label.id);
+                    ui.end_row();
                     ui.label("");
                     ui.checkbox(&mut card.only_changed, "Only files changed since unpacking");
                     ui.end_row();
@@ -232,12 +240,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         ui.label(RichText::new(format!("These textures cannot be read: {why}")).color(p.warn));
         return true;
     }
-    let holder = pane
-        .textures
-        .files()
-        .into_iter()
-        .find(|f| f.path == path)
-        .map(|f| f.holder);
+    let holder = pane.open.as_ref().and_then(|o| o.holder);
     let Some(open) = pane.open.as_mut() else {
         return true;
     };
@@ -313,29 +316,58 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         ui.label(RichText::new(&entry.name).family(FontFamily::Name(MEDIUM.into())));
         ui.label(RichText::new(entry.facts()).color(p.on_surface_variant));
     });
-    let mut alpha = open.channel == Channel::Rgba;
-    if ui
-        .checkbox(&mut alpha, "Alpha")
-        .on_hover_text("Show transparency on a checkerboard; off shows the colours alone")
-        .changed()
+    // the pane's own view: alpha on or off at level 1; the expert window keeps its choices
+    ui.checkbox(&mut open.pane_alpha, "Alpha")
+        .on_hover_text("Show transparency on a checkerboard; off shows the colours alone");
+    let key = (open.selected, open.pane_alpha);
+    if open.pane_big.as_ref().is_none_or(|(k, _)| *k != key)
+        && let Some((_, image)) = open.images.get(open.selected)
     {
-        open.channel = if alpha { Channel::Rgba } else { Channel::Rgb };
+        let channel = if open.pane_alpha {
+            Channel::Rgba
+        } else {
+            Channel::Rgb
+        };
+        let texture = ui.ctx().load_texture(
+            format!("texture-pane-{}-{key:?}", open.path),
+            view(image, channel),
+            egui::TextureOptions::NEAREST,
+        );
+        open.pane_big = Some((key, texture));
     }
-    if open.channel != Channel::Rgba && open.channel != Channel::Rgb {
-        open.channel = Channel::Rgba;
-    }
-    open.level = 0;
-    if let Some(texture) = big_texture(ui, pane) {
+    if let Some((_, texture)) = open.pane_big.clone() {
         let max = egui::vec2(ui.available_width(), 320.0);
         picture(ui, p, &texture, max, 8.0);
     }
+    let changed = open.changed;
     ui.add_space(6.0);
-    if ui
-        .add(outlined(p, "Expert view…"))
-        .on_hover_text("Channels, zoom, mip levels, the facts and which models use it, in its own window (or double-click the file)")
-        .clicked()
-    {
-        pane.expert = true;
+    let mut restore = false;
+    ui.horizontal(|ui| {
+        if ui
+            .add(outlined(p, "Expert view…"))
+            .on_hover_text("Channels, zoom, mip levels, the facts and which models use it, in its own window (or double-click the file)")
+            .clicked()
+        {
+            pane.expert = true;
+        }
+        if changed
+            && ui
+                .add(outlined(p, "Restore original"))
+                .on_hover_text("Put this file back as unpacked")
+                .clicked()
+        {
+            restore = true;
+        }
+    });
+    if restore {
+        pane.restore();
+    }
+    if let Some(result) = &pane.exported {
+        let (line, tone) = match result {
+            Status::Info(line) => (line, p.ok),
+            Status::Error(line) => (line, p.warn),
+        };
+        ui.add(egui::Label::new(RichText::new(line).color(tone)).wrap());
     }
     true
 }
@@ -679,6 +711,137 @@ mod tests {
         harness.get_by_label("Close").click();
         harness.run();
         assert!(harness.query_all_by_label("Zoom").next().is_none());
+    }
+
+    fn open_model(harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
+        harness.get_by_label("tree.bcres").click();
+        harness.run();
+    }
+
+    fn pane<'a>(
+        harness: &'a egui_kittest::Harness<'static, crate::state::GuiState>,
+    ) -> &'a crate::texture::TexturePane {
+        &harness.state().texture_panes[0]
+    }
+
+    #[test]
+    fn the_expert_choices_survive_the_files_pane() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_model(&mut harness);
+        harness.get_by_label("Expert view…").click();
+        harness.run();
+        harness.get_by_label("Red").click();
+        harness.run();
+        assert_eq!(
+            pane(&harness).open.as_ref().unwrap().channel,
+            crate::texture::Channel::Red
+        );
+    }
+
+    #[test]
+    fn export_this_file_goes_to_its_own_folder_once() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_model(&mut harness);
+        harness.get_by_label("Expert view…").click();
+        harness.run();
+        harness.get_by_label("Export this file's textures").click();
+        harness.run();
+        assert!(
+            f.dir
+                .path()
+                .join("project textures/tree.bcres/textures.toml")
+                .is_file()
+        );
+        harness.get_by_label("Export this file's textures").click();
+        harness.run();
+        assert!(
+            harness
+                .query_all_by_label_contains("is not empty")
+                .next()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_changed_file_offers_restore_and_new_pixels_show() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_model(&mut harness);
+        let project = f.dir.path().join("project");
+        let textures = citrustool_texture::project::TextureProject::open(&project).unwrap();
+        let (entry, mut image) = textures.images(MODEL).unwrap().remove(0);
+        image
+            .pixels
+            .iter_mut()
+            .for_each(|p| *p = [255, 255, 255, 255]);
+        textures.replace(MODEL, &[(entry, image)]).unwrap();
+        harness.run();
+        // changed on disk outside the pane: it reads the file again
+        assert_eq!(
+            pane(&harness).open.as_ref().unwrap().images[0].1.pixels[0],
+            [255, 255, 255, 255]
+        );
+        harness.get_by_label("Restore original").click();
+        harness.run();
+        assert!(
+            !textures
+                .files()
+                .iter()
+                .any(|t| t.path == MODEL && t.changed)
+        );
+        assert_ne!(
+            pane(&harness).open.as_ref().unwrap().images[0].1.pixels[0],
+            [255, 255, 255, 255]
+        );
+    }
+
+    #[test]
+    fn a_texture_window_opens_beside_unsaved_text_edits() {
+        let f = fixture();
+        super::super::text::tests::with_text(&f);
+        with_textures(&f);
+        let mut harness =
+            super::super::tests::harness_stepping(state_at(&f, "project/"), 1.0 / 60.0);
+        harness.get_by_label("Files (F)").click();
+        harness.run();
+        // the dialogue file is below the test window's fold: choose it directly
+        harness.state_mut().files.as_mut().unwrap().selected =
+            Some("0000/romfs/Script/Talk/NPC_Test.umsbt".into());
+        harness.run();
+        super::super::text::tests::type_into(&mut harness, None, "!");
+        for _ in 0..30 {
+            harness.step();
+        }
+        harness.get_by_label("tree.bcres").click();
+        harness.get_by_label("tree.bcres").click();
+        harness.run();
+        // a texture file is no text file: nothing asks, the window opens and the edits stay
+        assert!(harness.state().texture_panes.iter().any(|t| t.expert));
+        assert_eq!(harness.state().texts[0].unsaved(), 1);
+    }
+
+    #[test]
+    fn the_card_exports_one_romfs_folder() {
+        let f = fixture();
+        with_textures(&f);
+        let out = f.dir.path().join("pngs");
+        let mut state = state_at(&f, "project/");
+        state.texture_card.output = out.display().to_string();
+        state.texture_card.only_folder = "Layout".into();
+        let mut harness = harness(state);
+        harness.get_by_label("Textures (G)").click();
+        harness.run();
+        harness.get_by_label("Only this RomFS folder");
+        harness.get_all_by_label("Export").last().unwrap().click();
+        harness.run();
+        assert!(
+            harness
+                .query_all_by_label_contains("Exported 1 texture of 1 file")
+                .next()
+                .is_some()
+        );
     }
 
     #[test]

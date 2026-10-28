@@ -184,6 +184,8 @@ mod tests {
         round_trip(&[7u8; 100]);
         // a run long enough for the 4-byte form
         round_trip(&vec![9u8; 0x2000]);
+        // longer than the longest reference (0x10110): several references
+        round_trip(&vec![3u8; 0x30000]);
         let mixed: Vec<u8> = (0..20_000u32)
             .map(|i| (i * 7 % 251) as u8 ^ (i / 300) as u8)
             .collect();

@@ -163,7 +163,7 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             view.selected = Some(path.clone());
         }
         // not while the leave question waits: the window would show the file being left
-        if open_expert && texture {
+        if open_expert && texture && !ask {
             if let Some(pane) = state.texture_pane() {
                 pane.choose(&path);
                 pane.expert = true;

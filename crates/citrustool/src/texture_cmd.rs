@@ -75,6 +75,7 @@ pub fn export_textures(
     let filter = Filter {
         prefix: prefix.map(str::to_string),
         only_changed: changed,
+        romfs: None,
     };
     let report = folder::export(&project, &filter, out, &Cancel::default())?;
     Ok(export_summary(&report, out))

@@ -143,6 +143,18 @@ impl TextureScreen {
             (Level::Files | Level::Textures, KeyCode::Char('x')) => {
                 self.input = Some((Input::Export, TextField::new(&suggested(&self.project))));
             }
+            (Level::Files, KeyCode::Char('r')) => {
+                let Some(path) = self.files.get(self.file).map(|f| f.path.clone()) else {
+                    return Reply::Stay;
+                };
+                let reply = match self.textures.restore(&path) {
+                    Ok(true) => Status::Info(format!("restored {path} as unpacked")),
+                    Ok(false) => Status::Info(format!("{path} is as unpacked already")),
+                    Err(err) => Status::Error(err.to_string()),
+                };
+                self.files = self.textures.files();
+                return Reply::Status(reply);
+            }
             (Level::Files, KeyCode::Char('i')) => {
                 self.input = Some((Input::Import, TextField::new(&suggested(&self.project))));
             }
@@ -194,6 +206,7 @@ impl TextureScreen {
                         let filter = Filter {
                             prefix,
                             only_changed: false,
+                            romfs: None,
                         };
                         let report = folder::export(&textures, &filter, &out, cancel)?;
                         Ok(Outcome {
@@ -307,7 +320,7 @@ impl TextureScreen {
             };
         }
         match self.level {
-            Level::Files => "Enter open  x export  i import  Esc back".into(),
+            Level::Files => "Enter open  x export  i import  r restore  Esc back".into(),
             Level::Textures => "x export this file  Up/Down move  Esc back".into(),
             Level::Import => "a apply  Esc back".into(),
         }
@@ -378,6 +391,27 @@ mod tests {
         app.handle(key(KeyCode::Esc));
         app.handle(key(KeyCode::Esc));
         assert!(matches!(app.screen, Screen::Browser));
+    }
+
+    #[test]
+    fn r_restores_a_changed_file() {
+        let (f, mut app) = opened();
+        let project = f.dir.path().join("project");
+        let textures = citrustool_texture::project::TextureProject::open(&project).unwrap();
+        let before = std::fs::read(project.join(MODEL)).unwrap();
+        let (entry, mut image) = textures.images(MODEL).unwrap().remove(0);
+        image
+            .pixels
+            .iter_mut()
+            .for_each(|p| *p = [255, 255, 255, 255]);
+        textures.replace(MODEL, &[(entry, image)]).unwrap();
+        app.handle(key(KeyCode::Esc));
+        app.handle(key(KeyCode::Char('g')));
+        assert!(screen(&app, 100, 24).contains("tree.bcres, changed"));
+        app.handle(key(KeyCode::Down));
+        app.handle(key(KeyCode::Char('r')));
+        assert_eq!(std::fs::read(project.join(MODEL)).unwrap(), before);
+        assert!(!screen(&app, 100, 24).contains("tree.bcres, changed"));
     }
 
     #[test]

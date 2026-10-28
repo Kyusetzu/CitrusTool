@@ -118,6 +118,10 @@ pub fn textures(b: &[u8]) -> Result<Vec<CgfxTexture>, TextureError> {
         {
             return Err(bad(format!("texture {name} is {width}×{height}")));
         }
+        // a 4096 texture has 13 levels down to 1; more is a broken file
+        if levels > 13 {
+            return Err(bad(format!("texture {name} claims {levels} mip levels")));
+        }
         if crate::pica::data_size(format, width, height, levels) > size {
             return Err(bad(format!(
                 "texture {name} has fewer bytes than its size needs"
@@ -214,6 +218,18 @@ mod tests {
         assert_eq!(&out[t.offset..t.offset + 64], &[7u8; 64]);
         assert_eq!(&out[..t.offset], &bytes[..t.offset]);
         assert!(replace(&bytes, t, &[0u8; 63]).is_err());
+    }
+
+    #[test]
+    fn a_huge_mip_count_is_an_error() {
+        let mut bytes = cgfx_bytes(&[("wood", 8, 8, Format::L8, 1)], &[]);
+        let t = textures(&bytes).unwrap().remove(0);
+        // the TXOB's level count sits 0x28 after its type word; find it by its value
+        let txob = bytes.windows(4).position(|w| w == b"TXOB").unwrap() - 4;
+        bytes[txob + 0x28..txob + 0x2C].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(textures(&bytes).is_err());
+        assert_eq!(crate::pica::level_size(8, 8, 200), (8, 8));
+        let _ = t;
     }
 
     #[test]

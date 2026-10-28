@@ -24,6 +24,8 @@ pub struct Filter {
     pub prefix: Option<String>,
     /// Only files changed since unpacking.
     pub only_changed: bool,
+    /// Only files in this RomFS folder (RomFS-relative, e.g. "Fish" or "Layout/menu").
+    pub romfs: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -108,8 +110,14 @@ fn png_path(entry: &TextureEntry) -> String {
     format!("{}.png", parts.join("/"))
 }
 
-/// Writes `image` as an 8-bit RGBA PNG.
+/// Writes `image` as an 8-bit RGBA PNG; a link at `path` is refused, not followed.
 pub fn write_png(path: &Path, image: &Rgba) -> Result<(), TextureError> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(TextureError::Png(format!(
+            "{} is a link; not written through it",
+            path.display()
+        )));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|source| TextureError::Io {
             path: parent.to_path_buf(),
@@ -192,6 +200,38 @@ fn manifest_path(folder: &Path) -> PathBuf {
     folder.join(MANIFEST)
 }
 
+/// Whether `path` is `prefix` or below it, whole path parts only.
+fn below(path: &str, prefix: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
+impl Filter {
+    fn takes(&self, file: &crate::project::TextureFile) -> bool {
+        let romfs = file.path.split_once("/romfs/").map_or("", |(_, r)| r);
+        self.prefix.as_ref().is_none_or(|p| below(&file.path, p))
+            && self.romfs.as_ref().is_none_or(|r| below(romfs, r))
+            && (!self.only_changed || file.changed)
+    }
+}
+
+/// Refuses an export folder inside the project (its PNGs would end up in a build).
+fn outside_project(project: &TextureProject, out: &Path) -> Result<(), TextureError> {
+    let root = std::fs::canonicalize(&project.root).map_err(|source| TextureError::Io {
+        path: project.root.clone(),
+        source,
+    })?;
+    let existing = out.ancestors().find(|a| a.exists()).unwrap_or(out);
+    let real = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    if real.starts_with(&root) {
+        return Err(TextureError::Png(format!(
+            "{} is inside the project; export to a folder outside it",
+            out.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Exports the project's textures (as `filter` chooses) to `out` as PNG files and a manifest.
 pub fn export(
     project: &TextureProject,
@@ -199,18 +239,15 @@ pub fn export(
     out: &Path,
     cancel: &Cancel,
 ) -> Result<ExportReport, TextureError> {
+    outside_project(project, out)?;
     let mut report = ExportReport::default();
     let mut manifest = Manifest::default();
+    let mut used = std::collections::HashSet::new();
     for file in project.files() {
         if cancel.is_cancelled() {
             return Err(TextureError::Cancelled);
         }
-        if filter
-            .prefix
-            .as_ref()
-            .is_some_and(|p| !file.path.starts_with(p.as_str()))
-            || (filter.only_changed && !file.changed)
-        {
+        if !filter.takes(&file) {
             continue;
         }
         let images = match project.images(&file.path) {
@@ -222,7 +259,14 @@ pub fn export(
         };
         report.files += 1;
         for (entry, image) in images {
-            let png = png_path(&entry);
+            // names that become the same safe path get a number
+            let mut png = png_path(&entry);
+            let stem = png.trim_end_matches(".png").to_string();
+            let mut n = 2;
+            while !used.insert(png.to_ascii_lowercase()) {
+                png = format!("{stem}~{n}.png");
+                n += 1;
+            }
             write_png(&out.join(&png), &image)?;
             manifest.textures.push(Record {
                 png,
@@ -353,24 +397,33 @@ pub fn import(
                 .iter()
                 .map(|(_, e, i)| (e.clone(), i.clone()))
                 .collect();
-            project.replace(&file, &pairs)?;
+            if let Err(err) = project.replace(&file, &pairs) {
+                // what was written stays recorded, so the next import does not count it again
+                save_manifest(folder, &manifest)?;
+                return Err(err);
+            }
             for (k, _, image) in &list {
                 manifest.textures[*k].hash = hash(image);
             }
             report.written.push(file);
         }
-        let text = toml::to_string(&manifest).map_err(|e| TextureError::Png(e.to_string()))?;
-        std::fs::write(manifest_path(folder), text).map_err(|source| TextureError::Io {
-            path: manifest_path(folder),
-            source,
-        })?;
+        save_manifest(folder, &manifest)?;
     }
     Ok(report)
+}
+
+fn save_manifest(folder: &Path, manifest: &Manifest) -> Result<(), TextureError> {
+    let text = toml::to_string(manifest).map_err(|e| TextureError::Png(e.to_string()))?;
+    std::fs::write(manifest_path(folder), text).map_err(|source| TextureError::Io {
+        path: manifest_path(folder),
+        source,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pica::Format;
     use crate::project::tests::{LAYOUT, MODEL, sample};
 
     fn exported() -> (tempfile::TempDir, tempfile::TempDir, TextureProject) {
@@ -483,6 +536,123 @@ mod tests {
             assert_eq!(image.pixels[0][3], 255);
             assert_eq!(image.pixels.len(), 64);
         }
+    }
+
+    #[test]
+    fn sixteen_bit_palette_and_one_bit_pngs_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.png");
+        let write = |colour, depth, bytes: &[u8], palette: Option<Vec<u8>>| {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut e = png::Encoder::new(file, 8, 8);
+            e.set_color(colour);
+            e.set_depth(depth);
+            if let Some(palette) = palette {
+                e.set_palette(palette);
+            }
+            e.write_header().unwrap().write_image_data(bytes).unwrap();
+        };
+        write(
+            png::ColorType::Rgba,
+            png::BitDepth::Sixteen,
+            &[0xAB; 8 * 8 * 8],
+            None,
+        );
+        assert_eq!(read_png(&path).unwrap().pixels[0], [0xAB; 4]);
+        write(
+            png::ColorType::Indexed,
+            png::BitDepth::Eight,
+            &[1; 64],
+            Some(vec![0, 0, 0, 10, 20, 30]),
+        );
+        assert_eq!(read_png(&path).unwrap().pixels[0], [10, 20, 30, 255]);
+        write(
+            png::ColorType::Grayscale,
+            png::BitDepth::One,
+            &[0xFF; 8],
+            None,
+        );
+        assert_eq!(read_png(&path).unwrap().pixels[0], [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn names_that_clash_get_their_own_png() {
+        let dir = crate::project::tests::project_with(&[(
+            "0000/romfs/m.bcres",
+            crate::testing::cgfx_bytes(
+                &[("a b", 8, 8, Format::L8, 1), ("a_b", 16, 8, Format::L8, 1)],
+                &[],
+            ),
+        )]);
+        let project = TextureProject::open(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        export(&project, &Filter::default(), out.path(), &Cancel::default()).unwrap();
+        // untouched, the folder imports nothing: each texture kept its own PNG
+        let report = import(&project, out.path(), false, &Cancel::default()).unwrap();
+        assert!(
+            report.changes.is_empty() && report.refused.is_empty(),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_prefix_matches_whole_path_parts() {
+        let (_dir, _, project) = exported();
+        let out = tempfile::tempdir().unwrap();
+        let filter = Filter {
+            prefix: Some("0000/romfs/Model/tree.bc".into()),
+            ..Filter::default()
+        };
+        let report = export(&project, &filter, out.path(), &Cancel::default()).unwrap();
+        assert_eq!(report.files, 0);
+        let filter = Filter {
+            romfs: Some("Layout".into()),
+            ..Filter::default()
+        };
+        let report = export(&project, &filter, out.path(), &Cancel::default()).unwrap();
+        assert_eq!(report.files, 1);
+    }
+
+    #[test]
+    fn exports_stay_out_of_the_project_and_do_not_follow_links() {
+        let (dir, _, project) = exported();
+        let inside = dir.path().join("0000/romfs/pngs");
+        assert!(export(&project, &Filter::default(), &inside, &Cancel::default()).is_err());
+        let out = tempfile::tempdir().unwrap();
+        let target = out.path().join("elsewhere.txt");
+        std::fs::write(&target, b"keep").unwrap();
+        let link = out.path().join("0000/romfs/Model/tree.bcres/bark.png");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(export(&project, &Filter::default(), out.path(), &Cancel::default()).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn an_apply_that_fails_midway_records_what_it_wrote() {
+        let (dir, out, project) = exported();
+        for png in [
+            "0000/romfs/Layout/menu.arc/timg/button.png",
+            "0000/romfs/Model/tree.bcres/bark.png",
+        ] {
+            let path = out.path().join(png);
+            let mut image = read_png(&path).unwrap();
+            image.pixels.iter_mut().for_each(|p| *p = [9, 9, 9, 255]);
+            write_png(&path, &image).unwrap();
+        }
+        // the model's folder cannot be written: Layout (first) is written, Model fails
+        let model_dir = dir.path().join("0000/romfs/Model");
+        let mut perms = std::fs::metadata(&model_dir).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o555);
+        std::fs::set_permissions(&model_dir, perms.clone()).unwrap();
+        let result = import(&project, out.path(), true, &Cancel::default());
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&model_dir, perms).unwrap();
+        assert!(result.is_err());
+        // the written one is recorded: only the model's PNG is left to import
+        let again = import(&project, out.path(), false, &Cancel::default()).unwrap();
+        assert_eq!(again.changes.len(), 1, "{again:?}");
+        assert!(again.changes[0].0.contains("tree.bcres"));
     }
 
     #[test]

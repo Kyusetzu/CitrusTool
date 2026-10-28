@@ -252,8 +252,13 @@ impl TextureProject {
         out
     }
 
-    /// `path` if it names one of the project's texture files: (its holder).
-    fn holder(&self, path: &str) -> Result<Holder, TextureError> {
+    /// Whether the file at `path` was changed since unpacking (its original is kept).
+    pub fn changed(&self, path: &str) -> bool {
+        self.root.join(ORIGINALS).join(path).is_file()
+    }
+
+    /// How the file at `path` holds its textures, if it is one of the project's texture files.
+    pub fn holder(&self, path: &str) -> Result<Holder, TextureError> {
         let refuse = || TextureError::NotTexture(path.to_string());
         if path.contains('\\')
             || path.starts_with('/')
@@ -597,6 +602,26 @@ pub(crate) mod tests {
             assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), before);
             assert!(!p.restore(path).unwrap());
         }
+    }
+
+    #[test]
+    fn nested_archive_folders_name_their_images() {
+        let nested = darc_bytes(&[
+            ("a/b/deep.bclim", clim_bytes(8, 8, Format::L8)),
+            ("a/top.bclim", clim_bytes(8, 8, Format::A8)),
+        ]);
+        let dir = project_with(&[("0000/romfs/n.arc", nested)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let inner: Vec<Option<String>> = p
+            .entries("0000/romfs/n.arc")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.inner)
+            .collect();
+        assert_eq!(
+            inner,
+            vec![Some("a/b/deep.bclim".into()), Some("a/top.bclim".into())]
+        );
     }
 
     #[test]

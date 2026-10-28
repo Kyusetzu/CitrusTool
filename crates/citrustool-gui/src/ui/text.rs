@@ -699,7 +699,7 @@ pub(super) fn highlight(text: &str, normal: Color32, muted: Color32, chip: Color
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use eframe::egui;
     use egui_kittest::kittest::Queryable;
 
@@ -714,7 +714,7 @@ mod tests {
 
     /// The fixture's project with two dialogue files, the ACNL marker and a font where every
     /// letter is 10 px.
-    fn with_text(f: &Fixture) {
+    pub(crate) fn with_text(f: &Fixture) {
         let project = f.dir.path().join("project");
         let write = |rel: &str, bytes: Vec<u8>| {
             let path = project.join(rel);
@@ -758,7 +758,7 @@ mod tests {
         harness
     }
 
-    fn open_talk(harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
+    pub(crate) fn open_talk(harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
         harness.get_by_label("NPC_Test.umsbt").click();
         harness.run();
     }
@@ -769,7 +769,7 @@ mod tests {
     }
 
     /// Clicks the field labelled `label` (or the message editor) and types `text` into it.
-    fn type_into(
+    pub(crate) fn type_into(
         harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>,
         label: Option<&str>,
         text: &str,
