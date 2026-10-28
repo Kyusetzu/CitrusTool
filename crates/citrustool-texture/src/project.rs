@@ -158,6 +158,35 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Whether a file of `holder` holds a texture: a CGFX with a texture dictionary that is not
+/// empty, an archive with a BCLIM. (Model-only CGFX files and archives of layouts alone are
+/// left out.)
+fn has_textures(path: &Path, holder: Holder) -> bool {
+    match holder {
+        Holder::Cgfx => {
+            use std::io::Read;
+            let mut head = Vec::new();
+            if std::fs::File::open(path)
+                .and_then(|f| f.take(0x40).read_to_end(&mut head))
+                .is_err()
+            {
+                return false;
+            }
+            let data = head
+                .get(6..8)
+                .map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+            head.get(data..data + 4) == Some(b"DATA".as_slice())
+                && head
+                    .get(data + 16..data + 20)
+                    .is_some_and(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) > 0)
+        }
+        Holder::Darc | Holder::PackedDarc => read_bounded(path)
+            .and_then(|bytes| TextureProject::archive(holder, bytes))
+            .and_then(|archive| darc_images(&archive))
+            .is_ok_and(|images| !images.is_empty()),
+    }
+}
+
 fn head(path: &Path) -> Vec<u8> {
     use std::io::Read;
     let mut head = Vec::new();
@@ -208,7 +237,10 @@ impl TextureProject {
             );
             for path in paths {
                 let name = path.rsplit('/').next().unwrap_or(&path);
-                if let Some(holder) = Holder::of(name, &head(&self.root.join(&path))) {
+                let full = self.root.join(&path);
+                if let Some(holder) =
+                    Holder::of(name, &head(&full)).filter(|&h| has_textures(&full, h))
+                {
                     out.push(TextureFile {
                         changed: self.root.join(ORIGINALS).join(&path).is_file(),
                         path,
@@ -331,6 +363,34 @@ impl TextureProject {
             .into_iter()
             .zip(files)
             .map(|(e, f)| Ok((e, clim::decode(&archive[f.offset..f.offset + f.size])?)))
+            .collect()
+    }
+
+    /// Every mip level of the CGFX texture `name` in the file at `path`, largest first (a BCLIM
+    /// has one).
+    pub fn levels(&self, path: &str, name: &str) -> Result<Vec<Rgba>, TextureError> {
+        let (holder, bytes) = self.read(path)?;
+        if holder != Holder::Cgfx {
+            let (_, image) = self
+                .images(path)?
+                .into_iter()
+                .find(|(e, _)| e.name == name)
+                .ok_or_else(|| TextureError::NotTexture(format!("{path}: {name}")))?;
+            return Ok(vec![image]);
+        }
+        let t = cgfx::textures(&bytes)?
+            .into_iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| TextureError::NotTexture(format!("{path}: {name}")))?;
+        let mut at = t.offset;
+        (0..t.levels)
+            .map(|level| {
+                let (w, h) = pica::level_size(t.width, t.height, level);
+                let size = w * h * t.format.bits() / 8;
+                let image = pica::decode(t.format, &bytes[at..(at + size).min(bytes.len())], w, h)?;
+                at += size;
+                Ok(image)
+            })
             .collect()
     }
 
@@ -471,11 +531,16 @@ pub(crate) mod tests {
             "face.bclim",
             clim_bytes(8, 8, Format::La4),
         )]));
+        // files without textures: a model-only CGFX, an archive without images
+        let bare = cgfx_bytes(&[], &["bark"]);
+        let plain = darc_bytes(&[("blyt/a.bclyt", vec![0; 8])]);
         project_with(&[
             (MODEL, model),
             (LAYOUT, layout),
             (ICONS, icons),
             ("0000/romfs/a.txt", b"x".to_vec()),
+            ("0000/romfs/Model/bare.bcres", bare),
+            ("0000/romfs/Layout/plain.arc", plain),
         ])
     }
 
@@ -532,6 +597,21 @@ pub(crate) mod tests {
             assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), before);
             assert!(!p.restore(path).unwrap());
         }
+    }
+
+    #[test]
+    fn levels_get_smaller() {
+        let dir = sample();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let sizes: Vec<(usize, usize)> = p
+            .levels(MODEL, "bark")
+            .unwrap()
+            .iter()
+            .map(|l| (l.width, l.height))
+            .collect();
+        assert_eq!(sizes, vec![(16, 8), (8, 8)]);
+        assert_eq!(p.levels(LAYOUT, "button").unwrap().len(), 1);
+        assert!(p.levels(MODEL, "nope").is_err());
     }
 
     #[test]

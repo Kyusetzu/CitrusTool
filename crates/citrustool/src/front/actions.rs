@@ -18,6 +18,8 @@ pub enum QuickAction {
     Files,
     /// The game text of a project (CitrusTool-Text): search, export, import.
     Text,
+    /// The textures of a project (CitrusTool-Texture): export and import a PNG folder.
+    Textures,
     New,
     Decompress,
 }
@@ -35,6 +37,7 @@ impl QuickAction {
             QuickAction::Mod => "As a mod",
             QuickAction::Files => "Files",
             QuickAction::Text => "Text",
+            QuickAction::Textures => "Textures",
             QuickAction::New => "New project",
             QuickAction::Decompress => "Decompress",
         }
@@ -52,6 +55,7 @@ impl QuickAction {
             QuickAction::Mod => 'M',
             QuickAction::Files => 'F',
             QuickAction::Text => 'W',
+            QuickAction::Textures => 'G',
             QuickAction::New => 'N',
         }
     }
@@ -72,8 +76,8 @@ pub fn quick_actions(kind: &EntryKind, elf_allowed: bool) -> Vec<QuickAction> {
         EntryKind::Title(FileKind::Ncch) if elf_allowed => vec![Unpack, Info, Verify, Elf],
         EntryKind::Title(kind) if extractable(*kind) => vec![Unpack, Info, Verify],
         EntryKind::Title(_) => vec![Info, Verify],
-        EntryKind::Project if elf_allowed => vec![Build, Mod, Files, Text, Elf, Info],
-        EntryKind::Project => vec![Build, Mod, Files, Text, Info],
+        EntryKind::Project if elf_allowed => vec![Build, Mod, Files, Text, Textures, Elf, Info],
+        EntryKind::Project => vec![Build, Mod, Files, Text, Textures, Info],
         EntryKind::Elf => vec![New],
         EntryKind::Code => vec![Decompress],
         _ => Vec::new(),
@@ -139,11 +143,11 @@ mod tests {
         }
         assert_eq!(
             quick_actions(&EntryKind::Project, true),
-            [Build, Mod, Files, Text, Elf, Info]
+            [Build, Mod, Files, Text, Textures, Elf, Info]
         );
         assert_eq!(
             quick_actions(&EntryKind::Project, false),
-            [Build, Mod, Files, Text, Info]
+            [Build, Mod, Files, Text, Textures, Info]
         );
         assert_eq!(actions(EntryKind::Elf), [New]);
         assert_eq!(actions(EntryKind::Code), [Decompress]);

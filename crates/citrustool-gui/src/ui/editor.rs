@@ -102,6 +102,7 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
                 Some(QuickAction::Decompress) => decompress_card(ui, &p, state),
                 Some(QuickAction::Files) => super::files::files(ui, &p, state),
                 Some(QuickAction::Text) => super::text::card(ui, &p, state),
+                Some(QuickAction::Textures) => super::texture::card(ui, &p, state),
                 Some(action @ (QuickAction::Info | QuickAction::Verify)) => {
                     run_card(ui, &p, state, action)
                 }

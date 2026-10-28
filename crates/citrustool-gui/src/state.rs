@@ -277,6 +277,8 @@ pub struct FilesView {
     pub show: Option<citrustool::front::kinds::Category>,
     /// The categories of the project's files, for the filter (computed once).
     pub categories: Vec<citrustool::front::kinds::Category>,
+    /// The files CitrusTool-Texture edits (project-relative).
+    pub texture_files: std::collections::BTreeSet<String>,
     /// The selected file's project-relative path.
     pub selected: Option<String>,
 }
@@ -389,6 +391,14 @@ pub struct GuiState {
     pub(crate) text_slot: std::sync::Arc<std::sync::Mutex<Option<crate::text::TextDone>>>,
     /// A close was asked for once with unsaved text edits; the next one closes.
     pub(crate) close_anyway: bool,
+    /// CitrusTool-Texture: the texture panes of projects.
+    pub texture_panes: Vec<crate::texture::TexturePane>,
+    /// The Textures card's fields and results.
+    pub texture_card: crate::texture::TextureCard,
+    /// The running action is a Textures card job.
+    pub(crate) texture_job: bool,
+    /// Where a running Textures card job puts its result.
+    pub(crate) texture_slot: std::sync::Arc<std::sync::Mutex<Option<crate::texture::TextureDone>>>,
 }
 
 /// A jump in the report view.
@@ -463,6 +473,10 @@ impl GuiState {
             text_job: false,
             text_slot: Default::default(),
             close_anyway: false,
+            texture_panes: Vec::new(),
+            texture_card: Default::default(),
+            texture_job: false,
+            texture_slot: Default::default(),
         }
     }
 
@@ -785,6 +799,7 @@ impl GuiState {
             Some(QuickAction::Verify) => self.verify(),
             Some(QuickAction::Files) => self.refresh_files(),
             Some(QuickAction::Text) => self.run_text_card(),
+            Some(QuickAction::Textures) => self.run_texture_card(),
             Some(_) => self.run_form(),
             None => {}
         }
@@ -854,8 +869,12 @@ impl GuiState {
                         .unwrap_or_default();
                     let loaded = citrus_core::project::LoadedProject::load(&project, cancel)?;
                     let tree = citrustool::front::files::file_tree(&loaded);
+                    let texture_files = citrustool_texture::project::TextureProject::open(&project)
+                        .map(|t| t.files().into_iter().map(|f| f.path).collect())
+                        .unwrap_or_default();
                     FilesView {
                         categories: categories(&tree),
+                        texture_files,
                         changes: citrustool::front::files::changes_only(&tree),
                         changed: citrustool::front::files::changed_count(&tree),
                         project,
@@ -980,7 +999,8 @@ impl GuiState {
         let card_subject = self.card_subject.take();
         let files_job = std::mem::take(&mut self.files_job);
         let text_job = std::mem::take(&mut self.text_job);
-        if text_job {
+        let texture_job = std::mem::take(&mut self.texture_job);
+        if text_job || texture_job {
             // a Text card job shows its result in the card and the status line, never a report
             self.status = Some(match &result {
                 Ok(outcome) => Status::Info(outcome.text.trim().to_string()),
@@ -989,7 +1009,11 @@ impl GuiState {
                 }
                 Err(err) => Status::Error(format!("{}: {err:#}", job.what)),
             });
-            self.text_done();
+            if text_job {
+                self.text_done();
+            } else {
+                self.texture_done();
+            }
             return;
         }
         // the item the user looks at now, before a finished unpack selects its project

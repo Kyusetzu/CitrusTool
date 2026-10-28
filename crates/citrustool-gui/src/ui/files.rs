@@ -118,6 +118,7 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     }
                     let rows = Rows {
                         pane,
+                        textures: &view.texture_files,
                         show: view.show,
                         expert: std::cell::RefCell::new(false),
                     };
@@ -131,7 +132,16 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             .as_deref()
             .and_then(|path| state.files.as_ref().and_then(|v| find(&v.tree, path)))
             .cloned();
+        let is_texture = |path: &str| {
+            state
+                .files
+                .as_ref()
+                .is_some_and(|v| v.texture_files.contains(path))
+        };
         let shown = match &node {
+            Some(node) if !node.dir && is_texture(&node.path) => {
+                super::texture::pane(&mut columns[1], p, state, &node.path)
+            }
             Some(node) if !node.dir => super::text::pane(&mut columns[1], p, state, &node.path),
             _ => false,
         };
@@ -145,11 +155,20 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             .iter_mut()
             .find(|t| t.project == project)
             .is_some_and(|pane| pane.ask_before(&path));
+        let texture = state
+            .files
+            .as_ref()
+            .is_some_and(|v| v.texture_files.contains(&path));
         if !ask && let Some(view) = state.files.as_mut() {
-            view.selected = Some(path);
+            view.selected = Some(path.clone());
         }
         // not while the leave question waits: the window would show the file being left
-        if open_expert
+        if open_expert && texture {
+            if let Some(pane) = state.texture_pane() {
+                pane.choose(&path);
+                pane.expert = true;
+            }
+        } else if open_expert
             && !ask
             && let Some(pane) = state.texts.iter_mut().find(|t| t.project == project)
         {
@@ -176,6 +195,8 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
 /// What tree rows need: the text pane's class words, and the category filter.
 struct Rows<'a> {
     pane: Option<&'a crate::text::TextPane>,
+    /// The files CitrusTool-Texture edits.
+    textures: &'a std::collections::BTreeSet<String>,
     show: Option<Category>,
     /// Set by a double-click on an editable text file.
     expert: std::cell::RefCell<bool>,
@@ -235,12 +256,26 @@ fn tree_row(
         if response.clicked() || response.double_clicked() {
             *chosen = Some(node.path.clone());
         }
-        // a double-click on an editable text file opens its expert window
-        if response.double_clicked() && super::text::editable_text(rows.pane, &node.path) {
+        // a double-click on an editable text or texture file opens its expert window
+        let texture = rows.textures.contains(&node.path);
+        if response.double_clicked()
+            && (texture || super::text::editable_text(rows.pane, &node.path))
+        {
             *rows.expert.borrow_mut() = true;
         }
         if let Some(word) = rows.word(node) {
-            if super::text::editable_text(rows.pane, &node.path) {
+            if texture {
+                // editable as textures: the texture tag, the tree's second hue
+                egui::Frame::new()
+                    .fill(p.texture_tag)
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(6, 1))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(word).small().color(p.on_texture_tag));
+                    })
+                    .response
+                    .on_hover_text("Editable textures: select the file to see them");
+            } else if super::text::editable_text(rows.pane, &node.path) {
                 // editable as text: a blue tag, the one coloured mark in the tree
                 egui::Frame::new()
                     .fill(p.text_tag)

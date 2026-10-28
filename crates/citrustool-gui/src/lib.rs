@@ -4,6 +4,7 @@
 pub mod icon;
 pub mod state;
 pub mod text;
+pub mod texture;
 pub mod theme;
 pub mod ui;
 

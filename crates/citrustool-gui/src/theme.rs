@@ -30,6 +30,9 @@ pub struct Palette {
     /// The tag of a file CitrusTool can edit as text: the one hue in the tree.
     pub text_tag: Color32,
     pub on_text_tag: Color32,
+    /// The tag of a file CitrusTool can edit as textures: the tree's second hue.
+    pub texture_tag: Color32,
+    pub on_texture_tag: Color32,
 }
 
 const fn grey(v: u8) -> Color32 {
@@ -57,6 +60,8 @@ pub fn palette(theme: Theme) -> Palette {
             ok: Color32::from_rgb(0x2B, 0x67, 0x2D),
             text_tag: Color32::from_rgb(0xD6, 0xE3, 0xFF),
             on_text_tag: Color32::from_rgb(0x00, 0x45, 0x8F),
+            texture_tag: Color32::from_rgb(0xFF, 0xDD, 0xB8),
+            on_texture_tag: Color32::from_rgb(0x6A, 0x38, 0x00),
         },
         Theme::Dark => Palette {
             surface: grey(0x13),
@@ -76,6 +81,8 @@ pub fn palette(theme: Theme) -> Palette {
             ok: Color32::from_rgb(0x9C, 0xD4, 0x9A),
             text_tag: Color32::from_rgb(0x00, 0x45, 0x8F),
             on_text_tag: Color32::from_rgb(0xD6, 0xE3, 0xFF),
+            texture_tag: Color32::from_rgb(0x6A, 0x38, 0x00),
+            on_texture_tag: Color32::from_rgb(0xFF, 0xDD, 0xB8),
         },
     }
 }

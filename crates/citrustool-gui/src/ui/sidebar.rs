@@ -162,6 +162,28 @@ pub(super) fn icon(
             line(vec![at(-4.0, -3.0), at(4.0, -3.0)]),
             line(vec![at(-4.0, 0.0), at(2.0, 0.0)]),
         ],
+        // a picture: a frame, a hill and the sun
+        QuickAction::Textures => vec![
+            closed(vec![
+                at(-7.0, -6.0),
+                at(7.0, -6.0),
+                at(7.0, 6.0),
+                at(-7.0, 6.0),
+            ]),
+            line(vec![
+                at(-7.0, 4.0),
+                at(-2.0, -1.0),
+                at(2.0, 3.0),
+                at(4.0, 1.0),
+                at(7.0, 4.0),
+            ]),
+            closed(vec![
+                at(2.0, -4.0),
+                at(4.0, -4.0),
+                at(4.0, -2.0),
+                at(2.0, -2.0),
+            ]),
+        ],
         // a plus
         QuickAction::New => vec![
             line(vec![at(0.0, -6.0), at(0.0, 6.0)]),

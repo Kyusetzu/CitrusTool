@@ -11,6 +11,7 @@ mod menu;
 mod report;
 mod sidebar;
 mod text;
+mod texture;
 mod topbar;
 
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
@@ -171,6 +172,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         .show(ui, |ui| editor::editor(ui, state));
     menu::sheet(ui, state);
     expert::draw(ui, state);
+    texture::windows(ui, state);
 }
 
 /// The frame of a modal sheet: container-high with the window's corner, shadow and margin.
@@ -1449,6 +1451,7 @@ pub(crate) mod tests {
                     "As a mod (M)",
                     "Files (F)",
                     "Text (W)",
+                    "Textures (G)",
                     "Code for Ghidra (E)",
                     "Info (I)",
                 ][..],
