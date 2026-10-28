@@ -85,7 +85,7 @@ mod tests {
         LineFit {
             width,
             limit: 320,
-            text: String::new(),
+            ..LineFit::default()
         }
     }
 

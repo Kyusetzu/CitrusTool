@@ -511,7 +511,16 @@ fn preview(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         );
     }
     match pane.fit() {
-        Some(Ok(fit)) => super::text::pages(ui, p, &fit),
+        Some(Ok(fit)) => {
+            let colors = pane.colors().to_vec();
+            let ink = super::text::Ink {
+                colors: &colors,
+                text: p.on_surface,
+                muted: p.on_surface_variant,
+                chip: p.container_highest,
+            };
+            super::text::pages(ui, p, &fit, &ink);
+        }
         Some(Err(err)) => {
             ui.label(RichText::new(err.to_string()).color(p.warn));
         }

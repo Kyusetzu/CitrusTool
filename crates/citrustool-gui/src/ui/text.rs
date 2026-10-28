@@ -574,7 +574,42 @@ pub(super) const PROTECTED: &str =
     "Tags are protected here (braces too): double-click the file for the expert view.";
 
 /// The preview: one box per page, each line with its width against the box.
-pub(super) fn pages(ui: &mut Ui, p: &Palette, fit: &citrustool_text::measure::Fit) {
+/// How the preview draws a line: the game's colours by index, the text colour for the rest,
+/// and the muted chip colours for tags.
+pub(super) struct Ink<'a> {
+    pub colors: &'a [citrustool_text::msbp::NamedColor],
+    pub text: Color32,
+    pub muted: Color32,
+    pub chip: Color32,
+}
+
+/// One preview line as a layout: each run in its colour and size, each tag as a small chip.
+pub(super) fn line_job(line: &citrustool_text::measure::LineFit, ink: &Ink) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    for run in &line.runs {
+        let size = 14.0 * f32::from(run.size) / 100.0;
+        let format = if run.marker {
+            TextFormat {
+                font_id: FontId::monospace(10.0),
+                color: ink.muted,
+                background: ink.chip,
+                ..Default::default()
+            }
+        } else {
+            let color = run
+                .color
+                .and_then(|i| ink.colors.iter().find(|c| c.index == i))
+                .map_or(ink.text, |c| {
+                    Color32::from_rgb(c.rgba[0], c.rgba[1], c.rgba[2])
+                });
+            TextFormat::simple(FontId::proportional(size.clamp(4.0, 64.0)), color)
+        };
+        job.append(&run.text, 0.0, format);
+    }
+    job
+}
+
+pub(super) fn pages(ui: &mut Ui, p: &Palette, fit: &citrustool_text::measure::Fit, ink: &Ink) {
     for (n, page) in fit.pages.iter().enumerate() {
         Frame::new()
             .stroke(egui::Stroke::new(1.0, p.outline_variant))
@@ -589,12 +624,11 @@ pub(super) fn pages(ui: &mut Ui, p: &Palette, fit: &citrustool_text::measure::Fi
                 );
                 for line in page {
                     ui.horizontal(|ui| {
-                        let over = line.over().is_some();
-                        ui.label(RichText::new(&line.text).color(if over {
-                            p.warn
-                        } else {
-                            p.on_surface
-                        }));
+                        if line.over().is_some() {
+                            ui.label(RichText::new("!").color(p.warn).strong())
+                                .on_hover_text("This line is wider than the box");
+                        }
+                        ui.label(line_job(line, ink));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             width_bar(ui, p, line.width, line.limit);
                         });
@@ -1324,5 +1358,55 @@ mod tests {
             .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
             .collect();
         assert_eq!(chips, vec!["{page}"]);
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use citrustool_text::measure::{LineFit, Run};
+    use citrustool_text::msbp::NamedColor;
+
+    #[test]
+    fn a_line_draws_colours_sizes_and_tag_chips() {
+        let run = |text: &str, color, size, marker| Run {
+            text: text.into(),
+            color,
+            size,
+            marker,
+        };
+        let line = LineFit {
+            runs: vec![
+                run("a", None, 100, false),
+                run("b", Some(2), 150, false),
+                run("pause:30", None, 100, true),
+                run("c", Some(9), 100, false),
+            ],
+            ..LineFit::default()
+        };
+        let colors = [NamedColor {
+            index: 2,
+            name: Some("Blue".into()),
+            rgba: [0, 0, 255, 255],
+        }];
+        let ink = Ink {
+            colors: &colors,
+            text: Color32::BLACK,
+            muted: Color32::GRAY,
+            chip: Color32::LIGHT_GRAY,
+        };
+        let job = line_job(&line, &ink);
+        let formats: Vec<_> = job
+            .sections
+            .iter()
+            .map(|s| (s.format.color, s.format.font_id.size))
+            .collect();
+        assert_eq!(job.text, "abpause:30c");
+        assert_eq!(formats[0], (Color32::BLACK, 14.0));
+        assert_eq!(formats[1], (Color32::from_rgb(0, 0, 255), 21.0));
+        assert_eq!(formats[2].0, Color32::GRAY);
+        assert_eq!(job.sections[2].format.background, Color32::LIGHT_GRAY);
+        // a colour the project does not have falls back to the text colour
+        assert_eq!(formats[3].0, Color32::BLACK);
     }
 }

@@ -5,12 +5,41 @@ use crate::lms::Token;
 use crate::profile::{Profile, TextBox};
 
 /// One line: its width and the box's limit, in pixels, and its text (a variable shown as
-/// ‹name›).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// ‹name›), and the same line as runs for a preview that draws colours, sizes and tags.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LineFit {
     pub width: u32,
     pub limit: u32,
     pub text: String,
+    pub runs: Vec<Run>,
+}
+
+/// A piece of a line drawn one way: text in a colour (an index into the project's colours,
+/// None for the default) and a size in percent, or (`marker`) a tag shown by its markup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    pub text: String,
+    pub color: Option<u16>,
+    pub size: u16,
+    pub marker: bool,
+}
+
+/// The colour tag's value that ends a coloured run.
+const DEFAULT_COLOR: u16 = 0xFFFF;
+
+/// Adds `text` to the line's runs, joining the last run when it is drawn the same way.
+fn push_run(runs: &mut Vec<Run>, text: &str, color: Option<u16>, size: u16, marker: bool) {
+    match runs.last_mut() {
+        Some(last) if !marker && !last.marker && last.color == color && last.size == size => {
+            last.text.push_str(text);
+        }
+        _ => runs.push(Run {
+            text: text.to_string(),
+            color,
+            size,
+            marker,
+        }),
+    }
 }
 
 impl LineFit {
@@ -41,32 +70,40 @@ impl Fit {
 /// Measures `tokens` in `text_box` with `font`.
 pub fn measure(tokens: &[Token], profile: &Profile, text_box: &TextBox, font: &FontWidths) -> Fit {
     let size_tag = profile.tag_named("size").map(|t| (t.group, t.kind));
+    let color_tag = profile.tag_named("color").map(|t| (t.group, t.kind));
+    let mut runs: Vec<Run> = Vec::new();
+    let mut color: Option<u16> = None;
+    let mut percent: u16 = 100;
     let mut fit = Fit::default();
     let mut page: Vec<LineFit> = Vec::new();
     let mut width = 0.0f64;
     let mut line = String::new();
     let mut scale = 1.0f64;
     let limit = text_box.width;
-    let end_line = |page: &mut Vec<LineFit>, width: &mut f64, line: &mut String| {
-        page.push(LineFit {
-            width: width.round() as u32,
-            limit,
-            text: std::mem::take(line),
-        });
-        *width = 0.0;
-    };
+    let end_line =
+        |page: &mut Vec<LineFit>, width: &mut f64, line: &mut String, runs: &mut Vec<Run>| {
+            page.push(LineFit {
+                width: width.round() as u32,
+                limit,
+                text: std::mem::take(line),
+                runs: std::mem::take(runs),
+            });
+            *width = 0.0;
+        };
     for token in tokens {
         match token {
             Token::Text(text) => {
                 for c in text.chars() {
                     if c == '\n' {
-                        end_line(&mut page, &mut width, &mut line);
+                        end_line(&mut page, &mut width, &mut line, &mut runs);
                         if text_box.lines.is_some_and(|n| page.len() as u32 >= n) {
                             fit.pages.push(std::mem::take(&mut page));
                         }
                     } else {
                         width += f64::from(font.advance(c)) * scale;
                         line.push(c);
+                        let mut buf = [0u8; 4];
+                        push_run(&mut runs, c.encode_utf8(&mut buf), color, percent, false);
                     }
                 }
             }
@@ -76,18 +113,27 @@ pub fn measure(tokens: &[Token], profile: &Profile, text_box: &TextBox, font: &F
                 params,
             } => {
                 if profile.is_page(*group, *kind) {
-                    end_line(&mut page, &mut width, &mut line);
+                    end_line(&mut page, &mut width, &mut line, &mut runs);
                     fit.pages.push(std::mem::take(&mut page));
                 } else if size_tag == Some((*group, *kind)) && params.len() >= 2 {
-                    scale = f64::from(u16::from_le_bytes([params[0], params[1]])) / 100.0;
-                } else if let Some(room) = profile.variable_width(*group, *kind) {
-                    width += f64::from(room) * scale;
-                    line.push_str(&variable_name(profile, *group, *kind));
-                } else if profile.variable_groups.contains(group) {
-                    line.push_str(&variable_name(profile, *group, *kind));
-                    let note = "a variable is not counted".to_string();
-                    if !fit.notes.contains(&note) {
-                        fit.notes.push(note);
+                    percent = u16::from_le_bytes([params[0], params[1]]);
+                    scale = f64::from(percent) / 100.0;
+                } else if color_tag == Some((*group, *kind)) && params.len() >= 2 {
+                    let value = u16::from_le_bytes([params[0], params[1]]);
+                    color = (value != DEFAULT_COLOR).then_some(value);
+                } else {
+                    let shown = crate::markup::print(std::slice::from_ref(token), profile);
+                    let shown = shown.trim_start_matches('{').trim_end_matches('}');
+                    push_run(&mut runs, shown, color, percent, true);
+                    if let Some(room) = profile.variable_width(*group, *kind) {
+                        width += f64::from(room) * scale;
+                        line.push_str(&variable_name(profile, *group, *kind));
+                    } else if profile.variable_groups.contains(group) {
+                        line.push_str(&variable_name(profile, *group, *kind));
+                        let note = "a variable is not counted".to_string();
+                        if !fit.notes.contains(&note) {
+                            fit.notes.push(note);
+                        }
                     }
                 }
             }
@@ -96,7 +142,7 @@ pub fn measure(tokens: &[Token], profile: &Profile, text_box: &TextBox, font: &F
     }
     // the last line, unless the message ended right after a page break
     if width > 0.0 || !line.is_empty() || !page.is_empty() || fit.pages.is_empty() {
-        end_line(&mut page, &mut width, &mut line);
+        end_line(&mut page, &mut width, &mut line, &mut runs);
     }
     if !page.is_empty() {
         fit.pages.push(page);
@@ -198,11 +244,47 @@ mod tests {
             LineFit {
                 width: 50,
                 limit: 50,
-                text: String::new(),
+                ..LineFit::default()
             }
             .over(),
             None
         );
+    }
+
+    fn runs(fit: &Fit, page: usize, line: usize) -> Vec<(String, Option<u16>, u16, bool)> {
+        fit.pages[page][line]
+            .runs
+            .iter()
+            .map(|r| (r.text.clone(), r.color, r.size, r.marker))
+            .collect()
+    }
+
+    #[test]
+    fn runs_carry_colour_size_and_markers() {
+        let f = fit(
+            "a{color:2}bc{color:65535}d\n{size:150}e{pause:30}{player}",
+            Some(3),
+            320,
+        );
+        assert_eq!(
+            runs(&f, 0, 0),
+            vec![
+                ("a".into(), None, 100, false),
+                ("bc".into(), Some(2), 100, false),
+                ("d".into(), None, 100, false),
+            ]
+        );
+        // the colour and size carry over line breaks; tags show as markers
+        assert_eq!(
+            runs(&f, 0, 1),
+            vec![
+                ("e".into(), None, 150, false),
+                ("pause:30".into(), None, 150, true),
+                ("player".into(), None, 150, true),
+            ]
+        );
+        // the line text stays as before: variables only
+        assert_eq!(f.pages[0][1].text, "e‹player›");
     }
 
     #[test]
