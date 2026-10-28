@@ -1,7 +1,7 @@
 //! BCLIM: a layout image. The pixels come first, stored at the next powers of two (at least 8)
 //! of the image's size; a 0x28-byte footer follows: the CLIM header and the `imag` block
 //! (width, height, format in BCLIM's own numbering). The visible image is the padded image's
-//! bottom-left part once the rows are turned upright.
+//! top-left part.
 
 use crate::TextureError;
 use crate::pica::{self, Format, Rgba};
@@ -58,11 +58,10 @@ pub fn read(b: &[u8]) -> Result<Clim, TextureError> {
 pub fn decode(b: &[u8]) -> Result<Rgba, TextureError> {
     let c = read(b)?;
     let full = pica::decode(c.format, b, c.stored_width, c.stored_height)?;
-    let top = c.stored_height - c.height;
     let mut out = Rgba::new(c.width, c.height);
     for y in 0..c.height {
         for x in 0..c.width {
-            out.pixels[y * c.width + x] = full.get(x, top + y);
+            out.pixels[y * c.width + x] = full.get(x, y);
         }
     }
     Ok(out)
@@ -82,10 +81,9 @@ pub fn replace(b: &[u8], image: &Rgba) -> Result<Vec<u8>, TextureError> {
         ));
     }
     let mut full = pica::decode(c.format, b, c.stored_width, c.stored_height)?;
-    let top = c.stored_height - c.height;
     for y in 0..c.height {
         for x in 0..c.width {
-            full.pixels[(top + y) * c.stored_width + x] = image.get(x, y);
+            full.pixels[y * c.stored_width + x] = image.get(x, y);
         }
     }
     let data = pica::encode(c.format, &full)?;
@@ -112,12 +110,12 @@ mod tests {
     }
 
     #[test]
-    fn the_visible_part_is_the_bottom_left_of_the_stored_image() {
+    fn the_visible_part_is_the_top_left_of_the_stored_image() {
         let b = clim_bytes(8, 4, Format::L8);
         let full = pica::decode(Format::L8, &b, 8, 8).unwrap();
         let visible = decode(&b).unwrap();
-        assert_eq!(visible.get(0, 0), full.get(0, 4));
-        assert_eq!(visible.get(7, 3), full.get(7, 7));
+        assert_eq!(visible.get(0, 0), full.get(0, 0));
+        assert_eq!(visible.get(7, 3), full.get(7, 3));
     }
 
     #[test]
@@ -134,7 +132,7 @@ mod tests {
         // the padding rows keep their pixels
         let before = pica::decode(Format::L8, &b, 8, 8).unwrap();
         let after = pica::decode(Format::L8, &out, 8, 8).unwrap();
-        assert_eq!(before.get(3, 1), after.get(3, 1));
+        assert_eq!(before.get(3, 6), after.get(3, 6));
         assert!(replace(&b, &Rgba::new(8, 8)).is_err());
     }
 

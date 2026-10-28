@@ -1,7 +1,6 @@
 //! The PICA200's texture formats. A texture is stored in 8×8 tiles, left to right and top to
-//! bottom over the stored image; inside a tile the pixels follow the Z (Morton) order; the stored
-//! image is upside down (its first row is the picture's bottom row). ETC1 tiles hold four 4×4
-//! blocks in Z order. Images here are RGBA with the top row first.
+//! bottom; inside a tile the pixels follow the Z (Morton) order; the first row is the picture's
+//! top row. ETC1 tiles hold four 4×4 blocks in Z order. Images here are RGBA, top row first.
 
 // pixel math reads as x and y over the block or tile, as the formats describe it
 #![allow(clippy::needless_range_loop)]
@@ -330,7 +329,6 @@ pub fn decode(
             ),
         ));
     }
-    // the stored image, bottom row first; flipped at the end
     let mut stored = Rgba::new(width, height);
     if format.lossy() {
         let mut at = 0;
@@ -369,13 +367,7 @@ pub fn decode(
             }
         }
     }
-    let mut image = Rgba::new(width, height);
-    for y in 0..height {
-        for x in 0..width {
-            image.set(x, y, stored.get(x, height - 1 - y));
-        }
-    }
-    Ok(image)
+    Ok(stored)
 }
 
 /// One level's stored bytes for `image`.
@@ -387,7 +379,7 @@ pub fn encode(format: Format, image: &Rgba) -> Result<Vec<u8>, TextureError> {
             format!("{width}×{height} is not whole 8×8 tiles"),
         ));
     }
-    let stored = |x: usize, y: usize| image.get(x, height - 1 - y);
+    let stored = |x: usize, y: usize| image.get(x, y);
     let mut out = vec![0u8; width * height * format.bits() / 8];
     if format.lossy() {
         let mut at = 0;
@@ -533,12 +525,13 @@ mod tests {
     }
 
     #[test]
-    fn tiles_follow_the_z_order_and_the_image_is_upside_down() {
-        // one 8×8 L8 tile whose bytes count up: byte k is Z-order position k of the stored image
+    fn tiles_follow_the_z_order_top_row_first() {
+        // one 8×8 L8 tile whose bytes count up: byte k is Z-order position k, the top row first
+        // (the owner saw every texture upside down when the rows were flipped)
         let data: Vec<u8> = (0..64).collect();
         let image = decode(Format::L8, &data, 8, 8).unwrap();
-        // stored (0,0) is byte 0, stored (1,0) byte 1, stored (0,1) byte 2, stored (2,0) byte 4
-        let stored = |x: usize, y: usize| image.get(x, 7 - y)[0];
+        // (0,0) is byte 0, (1,0) byte 1, (0,1) byte 2, (2,0) byte 4
+        let stored = |x: usize, y: usize| image.get(x, y)[0];
         assert_eq!(
             [stored(0, 0), stored(1, 0), stored(0, 1), stored(2, 0)],
             [0, 1, 2, 4]
