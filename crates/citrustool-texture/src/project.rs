@@ -1,0 +1,553 @@
+//! An unpacked project seen as textures: its texture files (CGFX `.bcres`, DARC `.arc` holding
+//! BCLIM images, and LZ11-packed DARCs), the textures in them, and replacing them. The first
+//! change of a file keeps the file as unpacked under [`ORIGINALS`], so it can be restored and a
+//! build still finds every file.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::pica::{self, Format, Rgba};
+use crate::{TextureError, cgfx, clim, darc, lz11};
+
+/// Where the files as unpacked are kept, relative to the project.
+pub const ORIGINALS: &str = ".citrus/texture/original";
+
+/// The largest texture file read (the largest ACNL `.bcres` is a few MiB).
+const MAX_FILE: u64 = 64 << 20;
+
+/// How a file holds its textures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Holder {
+    /// A CGFX `.bcres`: textures by name.
+    Cgfx,
+    /// A DARC `.arc`: BCLIM images by path.
+    Darc,
+    /// An LZ11-packed DARC.
+    PackedDarc,
+}
+
+impl Holder {
+    /// What the file is, by its name and first bytes; None for a file without textures.
+    pub fn of(name: &str, head: &[u8]) -> Option<Holder> {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".bcres") && head.starts_with(b"CGFX") {
+            Some(Holder::Cgfx)
+        } else if lower.ends_with(".arc") && head.starts_with(b"darc") {
+            Some(Holder::Darc)
+        } else if (lower.contains("_lz.") || lower.ends_with(".lz")) && head.first() == Some(&0x11)
+        {
+            Some(Holder::PackedDarc)
+        } else {
+            None
+        }
+    }
+}
+
+/// One texture of the project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextureEntry {
+    /// The file, project-relative.
+    pub file: String,
+    /// The image's path inside an archive (None for a CGFX texture).
+    pub inner: Option<String>,
+    /// The texture's name (a CGFX texture's, or the image file's name without `.bclim`).
+    pub name: String,
+    pub width: usize,
+    pub height: usize,
+    pub format: Format,
+    pub levels: u32,
+}
+
+impl TextureEntry {
+    /// "wood · 64×64 · ETC1A4", or with mip levels "· 3 levels".
+    pub fn facts(&self) -> String {
+        let mut out = format!("{}×{} · {}", self.width, self.height, self.format.name());
+        if self.levels > 1 {
+            out.push_str(&format!(" · {} levels", self.levels));
+        }
+        out
+    }
+}
+
+/// One texture file of the project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextureFile {
+    /// Project-relative.
+    pub path: String,
+    pub holder: Holder,
+    /// Changed since unpacking (an original is kept).
+    pub changed: bool,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    #[serde(default)]
+    content: Vec<Content>,
+}
+
+#[derive(Deserialize)]
+struct Content {
+    folder: String,
+}
+
+/// An unpacked project seen as textures.
+#[derive(Debug, Clone)]
+pub struct TextureProject {
+    pub root: PathBuf,
+    folders: Vec<String>,
+}
+
+fn io(path: &Path) -> impl Fn(std::io::Error) -> TextureError + '_ {
+    move |source| TextureError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>, TextureError> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_FILE + 1).read_to_end(&mut bytes))
+        .map_err(io(path))?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(TextureError::format(
+            "texture file",
+            format!("{} is larger than 64 MiB", path.display()),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn write(target: &Path, bytes: &[u8], force: bool) -> Result<(), TextureError> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(io(parent))?;
+    }
+    citrus_core::output::write_file_atomic(
+        target,
+        &[],
+        citrus_core::output::WriteOptions {
+            force,
+            private: false,
+        },
+        |w| w.write_all(bytes),
+    )?;
+    Ok(())
+}
+
+/// The files below `dir` (project-relative paths), without following links.
+fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = format!("{prefix}/{name}");
+        if kind.is_dir() {
+            walk(&entry.path(), &rel, out);
+        } else if kind.is_file() {
+            out.push(rel);
+        }
+    }
+}
+
+fn head(path: &Path) -> Vec<u8> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.take(8).read_to_end(&mut head);
+    }
+    head
+}
+
+/// The BCLIM images of a DARC as (path in the archive, file entry).
+fn darc_images(bytes: &[u8]) -> Result<Vec<darc::DarcFile>, TextureError> {
+    Ok(darc::files(bytes)?
+        .into_iter()
+        .filter(|f| f.path.to_ascii_lowercase().ends_with(".bclim"))
+        .collect())
+}
+
+fn image_name(inner: &str) -> String {
+    let file = inner.rsplit('/').next().unwrap_or(inner);
+    file.strip_suffix(".bclim").unwrap_or(file).to_string()
+}
+
+impl TextureProject {
+    pub fn open(root: &Path) -> Result<TextureProject, TextureError> {
+        let not_project = || {
+            TextureError::Project(format!(
+                "{} is not an unpacked project (no readable citrus.toml)",
+                root.display()
+            ))
+        };
+        let text = std::fs::read_to_string(root.join("citrus.toml")).map_err(|_| not_project())?;
+        let manifest: Manifest = toml::from_str(&text).map_err(|_| not_project())?;
+        Ok(TextureProject {
+            root: root.to_path_buf(),
+            folders: manifest.content.into_iter().map(|c| c.folder).collect(),
+        })
+    }
+
+    /// The project's texture files, by path.
+    pub fn files(&self) -> Vec<TextureFile> {
+        let mut out = Vec::new();
+        for folder in &self.folders {
+            let mut paths = Vec::new();
+            walk(
+                &self.root.join(folder).join("romfs"),
+                &format!("{folder}/romfs"),
+                &mut paths,
+            );
+            for path in paths {
+                let name = path.rsplit('/').next().unwrap_or(&path);
+                if let Some(holder) = Holder::of(name, &head(&self.root.join(&path))) {
+                    out.push(TextureFile {
+                        changed: self.root.join(ORIGINALS).join(&path).is_file(),
+                        path,
+                        holder,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// `path` if it names one of the project's texture files: (its holder).
+    fn holder(&self, path: &str) -> Result<Holder, TextureError> {
+        let refuse = || TextureError::NotTexture(path.to_string());
+        if path.contains('\\')
+            || path.starts_with('/')
+            || path
+                .split('/')
+                .any(|c| c.is_empty() || c == "." || c == "..")
+            || !self.folders.iter().any(|f| {
+                path.strip_prefix(f.as_str())
+                    .is_some_and(|r| r.starts_with("/romfs/"))
+            })
+        {
+            return Err(refuse());
+        }
+        let full = self.inside(&self.root.join(path), path)?;
+        let name = path.rsplit('/').next().unwrap_or(path);
+        Holder::of(name, &head(&full)).ok_or_else(refuse)
+    }
+
+    /// `full`, refused unless it stays inside the project: no link on the way out of it.
+    fn inside(&self, full: &Path, path: &str) -> Result<PathBuf, TextureError> {
+        let refuse = || TextureError::NotTexture(path.to_string());
+        if std::fs::symlink_metadata(full).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(refuse());
+        }
+        let root = std::fs::canonicalize(&self.root).map_err(|_| refuse())?;
+        let existing = full.ancestors().find(|a| a.exists()).ok_or_else(refuse)?;
+        let real = std::fs::canonicalize(existing).map_err(|_| refuse())?;
+        if real.starts_with(&root) {
+            Ok(full.to_path_buf())
+        } else {
+            Err(refuse())
+        }
+    }
+
+    fn read(&self, path: &str) -> Result<(Holder, Vec<u8>), TextureError> {
+        let holder = self.holder(path)?;
+        let bytes = read_bounded(&self.inside(&self.root.join(path), path)?)?;
+        Ok((holder, bytes))
+    }
+
+    /// The DARC bytes of a file (unpacked when it is LZ11-packed).
+    fn archive(holder: Holder, bytes: Vec<u8>) -> Result<Vec<u8>, TextureError> {
+        match holder {
+            Holder::PackedDarc => lz11::decompress(&bytes),
+            _ => Ok(bytes),
+        }
+    }
+
+    /// The textures of the file at `path`.
+    pub fn entries(&self, path: &str) -> Result<Vec<TextureEntry>, TextureError> {
+        let (holder, bytes) = self.read(path)?;
+        if holder == Holder::Cgfx {
+            return Ok(cgfx::textures(&bytes)?
+                .into_iter()
+                .map(|t| TextureEntry {
+                    file: path.to_string(),
+                    inner: None,
+                    name: t.name,
+                    width: t.width,
+                    height: t.height,
+                    format: t.format,
+                    levels: t.levels,
+                })
+                .collect());
+        }
+        let archive = Self::archive(holder, bytes)?;
+        darc_images(&archive)?
+            .into_iter()
+            .map(|f| {
+                let c = clim::read(&archive[f.offset..f.offset + f.size])?;
+                Ok(TextureEntry {
+                    file: path.to_string(),
+                    name: image_name(&f.path),
+                    inner: Some(f.path),
+                    width: c.width,
+                    height: c.height,
+                    format: c.format,
+                    levels: 1,
+                })
+            })
+            .collect()
+    }
+
+    /// The images of the file at `path`, level 0, in [`TextureProject::entries`]' order.
+    pub fn images(&self, path: &str) -> Result<Vec<(TextureEntry, Rgba)>, TextureError> {
+        let (holder, bytes) = self.read(path)?;
+        let entries = self.entries(path)?;
+        if holder == Holder::Cgfx {
+            let textures = cgfx::textures(&bytes)?;
+            return entries
+                .into_iter()
+                .zip(textures)
+                .map(|(e, t)| {
+                    let image = pica::decode(
+                        t.format,
+                        &bytes[t.offset..t.offset + t.size],
+                        t.width,
+                        t.height,
+                    )?;
+                    Ok((e, image))
+                })
+                .collect();
+        }
+        let archive = Self::archive(holder, bytes)?;
+        let files = darc_images(&archive)?;
+        entries
+            .into_iter()
+            .zip(files)
+            .map(|(e, f)| Ok((e, clim::decode(&archive[f.offset..f.offset + f.size])?)))
+            .collect()
+    }
+
+    /// Replaces textures of the file at `path` with images of their size, keeping the file as
+    /// unpacked before its first change. Every other byte of the file stays.
+    pub fn replace(
+        &self,
+        path: &str,
+        changes: &[(TextureEntry, Rgba)],
+    ) -> Result<(), TextureError> {
+        let (holder, bytes) = self.read(path)?;
+        for (entry, image) in changes {
+            if entry.file != path {
+                return Err(TextureError::NotTexture(entry.file.clone()));
+            }
+            if (image.width, image.height) != (entry.width, entry.height) {
+                return Err(TextureError::format(
+                    "image",
+                    format!(
+                        "{} is {}×{}, the texture {}×{}",
+                        entry.name, image.width, image.height, entry.width, entry.height
+                    ),
+                ));
+            }
+        }
+        let out = match holder {
+            Holder::Cgfx => {
+                let textures = cgfx::textures(&bytes)?;
+                let mut out = bytes.clone();
+                for (entry, image) in changes {
+                    let t = textures
+                        .iter()
+                        .find(|t| t.name == entry.name)
+                        .ok_or_else(|| {
+                            TextureError::NotTexture(format!("{path}: {}", entry.name))
+                        })?;
+                    let data = pica::encode_levels(t.format, image, t.levels)?;
+                    out = cgfx::replace(&out, t, &data)?;
+                }
+                out
+            }
+            Holder::Darc | Holder::PackedDarc => {
+                let mut archive = Self::archive(holder, bytes.clone())?;
+                let files = darc_images(&archive)?;
+                for (entry, image) in changes {
+                    let f = files
+                        .iter()
+                        .find(|f| Some(&f.path) == entry.inner.as_ref())
+                        .ok_or_else(|| {
+                            TextureError::NotTexture(format!("{path}: {}", entry.name))
+                        })?;
+                    let new = clim::replace(&archive[f.offset..f.offset + f.size], image)?;
+                    archive = darc::replace(&archive, f, &new)?;
+                }
+                if holder == Holder::PackedDarc {
+                    lz11::compress(&archive)
+                } else {
+                    archive
+                }
+            }
+        };
+        let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+        if !backup.is_file() {
+            write(&backup, &bytes, false)?;
+        }
+        write(&self.inside(&self.root.join(path), path)?, &out, true)
+    }
+
+    /// Puts the file at `path` back as unpacked; false when it was not changed.
+    pub fn restore(&self, path: &str) -> Result<bool, TextureError> {
+        self.holder(path)?;
+        let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+        if !backup.is_file() {
+            return Ok(false);
+        }
+        let original = read_bounded(&backup)?;
+        write(&self.inside(&self.root.join(path), path)?, &original, true)?;
+        std::fs::remove_file(&backup).map_err(io(&backup))?;
+        Ok(true)
+    }
+
+    /// Which `.bcres` files use each texture name in their materials (read from every file).
+    pub fn references(&self) -> HashMap<String, Vec<String>> {
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for file in self
+            .files()
+            .into_iter()
+            .filter(|f| f.holder == Holder::Cgfx)
+        {
+            let Ok(bytes) = read_bounded(&self.root.join(&file.path)) else {
+                continue;
+            };
+            for name in cgfx::references(&bytes) {
+                out.entry(name).or_default().push(file.path.clone());
+            }
+        }
+        out.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::testing::{cgfx_bytes, clim_bytes, darc_bytes};
+
+    pub(crate) fn project_with(files: &[(&str, Vec<u8>)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("citrus.toml"),
+            "[[content]]\nfolder = \"0000\"\n",
+        )
+        .unwrap();
+        for (rel, bytes) in files {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        dir
+    }
+
+    pub(crate) const MODEL: &str = "0000/romfs/Model/tree.bcres";
+    pub(crate) const LAYOUT: &str = "0000/romfs/Layout/menu.arc";
+    pub(crate) const ICONS: &str = "0000/romfs/Icon/face_icon_LZ.bin";
+
+    pub(crate) fn sample() -> tempfile::TempDir {
+        let model = cgfx_bytes(
+            &[
+                ("bark", 16, 8, Format::Rgb565, 2),
+                ("leaf", 8, 8, Format::Etc1A4, 1),
+            ],
+            &["leaf", "far"],
+        );
+        let layout = darc_bytes(&[
+            ("blyt/menu.bclyt", vec![0; 12]),
+            ("timg/button.bclim", clim_bytes(24, 8, Format::Rgba4)),
+        ]);
+        let icons = lz11::compress(&darc_bytes(&[(
+            "face.bclim",
+            clim_bytes(8, 8, Format::La4),
+        )]));
+        project_with(&[
+            (MODEL, model),
+            (LAYOUT, layout),
+            (ICONS, icons),
+            ("0000/romfs/a.txt", b"x".to_vec()),
+        ])
+    }
+
+    #[test]
+    fn files_and_entries() {
+        let dir = sample();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let files: Vec<(String, Holder)> =
+            p.files().into_iter().map(|f| (f.path, f.holder)).collect();
+        assert_eq!(
+            files,
+            vec![
+                (ICONS.to_string(), Holder::PackedDarc),
+                (LAYOUT.to_string(), Holder::Darc),
+                (MODEL.to_string(), Holder::Cgfx),
+            ]
+        );
+        let model = p.entries(MODEL).unwrap();
+        assert_eq!(model[0].facts(), "16×8 · RGB565 · 2 levels");
+        let layout = p.entries(LAYOUT).unwrap();
+        assert_eq!(
+            (layout[0].name.as_str(), layout[0].inner.as_deref()),
+            ("button", Some("timg/button.bclim"))
+        );
+        assert_eq!((layout[0].width, layout[0].height), (24, 8));
+        assert_eq!(p.entries(ICONS).unwrap()[0].format, Format::La4);
+        assert!(p.entries("0000/romfs/a.txt").is_err());
+        assert!(p.entries("0000/romfs/../citrus.toml").is_err());
+    }
+
+    #[test]
+    fn replace_keeps_an_original_and_restore_brings_it_back() {
+        let dir = sample();
+        let p = TextureProject::open(dir.path()).unwrap();
+        for path in [MODEL, LAYOUT, ICONS] {
+            let before = std::fs::read(dir.path().join(path)).unwrap();
+            let (entry, image) = p.images(path).unwrap().remove(0);
+            let mut white = image.clone();
+            white
+                .pixels
+                .iter_mut()
+                .for_each(|px| *px = [255, 255, 255, 255]);
+            p.replace(path, &[(entry.clone(), white.clone())]).unwrap();
+            let (_, after) = p.images(path).unwrap().remove(0);
+            assert_eq!(after.get(0, 0), [255, 255, 255, 255], "{path}");
+            assert!(p.files().iter().any(|f| f.path == path && f.changed));
+            // a second change keeps the first original
+            p.replace(path, &[(entry, image)]).unwrap();
+            assert_eq!(
+                std::fs::read(dir.path().join(ORIGINALS).join(path)).unwrap(),
+                before
+            );
+            assert!(p.restore(path).unwrap());
+            assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), before);
+            assert!(!p.restore(path).unwrap());
+        }
+    }
+
+    #[test]
+    fn replace_refuses_another_size() {
+        let dir = sample();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let entry = p.entries(MODEL).unwrap().remove(0);
+        assert!(p.replace(MODEL, &[(entry, Rgba::new(8, 8))]).is_err());
+        assert!(!dir.path().join(ORIGINALS).join(MODEL).exists());
+    }
+
+    #[test]
+    fn references_name_the_files_that_use_a_texture() {
+        let dir = sample();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let refs = p.references();
+        assert_eq!(refs.get("far"), Some(&vec![MODEL.to_string()]));
+    }
+}

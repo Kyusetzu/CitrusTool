@@ -7,8 +7,10 @@ pub mod cgfx;
 pub mod clim;
 pub mod darc;
 pub mod etc1;
+pub mod folder;
 pub mod lz11;
 pub mod pica;
+pub mod project;
 #[doc(hidden)]
 pub mod testing;
 
@@ -23,6 +25,27 @@ pub enum TextureError {
     /// A format feature this crate does not handle.
     #[error("{0} is not supported")]
     Unsupported(String),
+    /// Reading or writing a file failed.
+    #[error("{}: {source}", .path.display())]
+    Io {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    /// Writing a file failed (the target stays as it was).
+    #[error(transparent)]
+    Output(#[from] citrus_core::output::OutputError),
+    /// The folder is not an unpacked project.
+    #[error("{0}")]
+    Project(String),
+    /// A path that is not one of the project's texture files.
+    #[error("{0} is not a texture file of this project")]
+    NotTexture(String),
+    /// A PNG that cannot be read or written.
+    #[error("{0}")]
+    Png(String),
+    /// The action was cancelled.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 impl TextureError {
