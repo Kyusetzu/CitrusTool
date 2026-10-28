@@ -145,7 +145,7 @@ pub(crate) mod tests {
         while app.browser.selected().unwrap().name != "game.cia" {
             app.handle(key(KeyCode::Down));
         }
-        let text = screen(&app, 100, 20);
+        let text = screen(&app, 100, 22);
         for action in ["i info", "v verify", "x unpack"] {
             assert!(text.contains(action), "{action}\n{text}");
         }
@@ -153,7 +153,7 @@ pub(crate) mod tests {
         while app.browser.selected().unwrap().name != "project/" {
             app.handle(key(KeyCode::Down));
         }
-        let text = screen(&app, 100, 20);
+        let text = screen(&app, 100, 22);
         assert!(text.contains("b build"), "{text}");
         assert!(text.contains("Project · Game"), "{text}");
     }

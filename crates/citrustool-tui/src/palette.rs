@@ -46,6 +46,8 @@ pub struct Styles {
     pub error: Style,
     /// A file editable as text: blue, the GUI's text tag.
     pub text_tag: Style,
+    /// A file editable as textures: amber, the GUI's texture tag.
+    pub texture_tag: Style,
 }
 
 /// The status styles for `ground`; warnings are bold too.
@@ -56,6 +58,11 @@ pub fn styles(ground: Ground) -> Styles {
         Ground::Light => (Color::Indexed(130), Color::Indexed(22), Color::Indexed(124)),
     };
     // light blue on deep blue, or deep blue on light blue (xterm 189/24 and 18/153)
+    // dark amber on light amber, or the reverse (xterm 94/223 and 223/94)
+    let (texture_fg, texture_bg) = match ground {
+        Ground::Dark => (Color::Indexed(223), Color::Indexed(94)),
+        Ground::Light => (Color::Indexed(94), Color::Indexed(223)),
+    };
     let (tag_fg, tag_bg) = match ground {
         Ground::Dark => (Color::Indexed(189), Color::Indexed(24)),
         Ground::Light => (Color::Indexed(18), Color::Indexed(153)),
@@ -65,6 +72,7 @@ pub fn styles(ground: Ground) -> Styles {
         ok: Style::new().fg(ok),
         error: Style::new().fg(error),
         text_tag: Style::new().fg(tag_fg).bg(tag_bg),
+        texture_tag: Style::new().fg(texture_fg).bg(texture_bg),
     }
 }
 

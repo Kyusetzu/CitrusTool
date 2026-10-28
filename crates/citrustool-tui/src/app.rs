@@ -46,6 +46,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("t", "send the selected or built CIA to the 3DS"),
     ("e", "ELF of a project, CIA or CXI (E replaces it)"),
     ("w", "text of the selected project: search, edit, export"),
+    ("g", "textures of the selected project: PNG export, import"),
     ("s", "setup: keys, seeds, how to play"),
     ("k", "key details"),
     ("Esc", "back, or cancel the running action"),
@@ -85,6 +86,8 @@ pub enum Screen {
     Text(Box<crate::text::TextScreen>),
     /// A project's files with their kinds.
     Files(Box<crate::files::FilesScreen>),
+    /// A project's textures (CitrusTool-Texture).
+    Textures(Box<crate::texture::TextureScreen>),
 }
 
 /// What a path typed on the setup screen is for.
@@ -449,10 +452,43 @@ impl App {
             }
             return;
         }
+        if let Screen::Textures(screen) = &mut self.screen {
+            match screen.handle(key) {
+                crate::texture::Reply::Stay => {}
+                crate::texture::Reply::Status(status) => self.status = Some(status),
+                crate::texture::Reply::Close => {
+                    self.screen = match self.files_behind.take() {
+                        Some(files) => Screen::Files(files),
+                        None => Screen::Browser,
+                    };
+                    self.status = None;
+                }
+                crate::texture::Reply::Start(what, job) => {
+                    self.files_behind = None;
+                    self.start(what, job);
+                }
+            }
+            return;
+        }
         if let Screen::Files(screen) = &mut self.screen {
             match screen.handle(key) {
                 crate::files::Reply::Stay => {}
                 crate::files::Reply::Close => self.screen = Screen::Browser,
+                crate::files::Reply::OpenTextures(path) => {
+                    match crate::texture::TextureScreen::open_at(&screen.project, &path) {
+                        Ok(textures) => {
+                            let Screen::Files(files) = std::mem::replace(
+                                &mut self.screen,
+                                Screen::Textures(Box::new(textures)),
+                            ) else {
+                                unreachable!()
+                            };
+                            self.files_behind = Some(files);
+                            self.status = None;
+                        }
+                        Err(err) => self.status = Some(Status::Error(err)),
+                    }
+                }
                 crate::files::Reply::OpenText(path) => {
                     match crate::text::TextScreen::open_at(&screen.project, &path) {
                         Ok(text) => {
@@ -874,6 +910,19 @@ impl App {
                         }
                     }
                 }
+                KeyCode::Char('g') => {
+                    if let Some(entry) = self.browser.selected()
+                        && entry.kind == EntryKind::Project
+                    {
+                        match crate::texture::TextureScreen::open(&entry.path) {
+                            Ok(screen) => {
+                                self.status = None;
+                                self.screen = Screen::Textures(Box::new(screen));
+                            }
+                            Err(err) => self.status = Some(Status::Error(err)),
+                        }
+                    }
+                }
                 KeyCode::Char('w') => {
                     if let Some(entry) = self.browser.selected()
                         && entry.kind == EntryKind::Project
@@ -959,6 +1008,7 @@ impl App {
             Screen::Setup(input) => self.draw_setup(frame, main, input.as_ref()),
             Screen::Text(screen) => screen.draw(frame, main),
             Screen::Files(screen) => screen.draw(frame, main),
+            Screen::Textures(screen) => screen.draw(frame, main),
             Screen::Confirm { text, .. } => {
                 let lines = vec![
                     Line::from(text.clone()),
@@ -1082,6 +1132,7 @@ impl App {
             Screen::Running { .. } => "Esc cancel".into(),
             Screen::Text(screen) => screen.footer(),
             Screen::Files(screen) => screen.footer(),
+            Screen::Textures(screen) => screen.footer(),
         }
     }
 
@@ -1264,7 +1315,7 @@ pub(crate) mod tests {
         text
     }
 
-    fn wait_until_done(app: &mut App) {
+    pub(crate) fn wait_until_done(app: &mut App) {
         for _ in 0..400 {
             app.tick();
             if !app.is_running() {

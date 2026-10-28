@@ -24,6 +24,8 @@ pub enum Reply {
     Close,
     /// Open this project-relative text file in the Text screen.
     OpenText(String),
+    /// Open this project-relative texture file in the Textures screen.
+    OpenTextures(String),
 }
 
 struct Row {
@@ -34,6 +36,8 @@ struct Row {
     category: Option<Category>,
     /// Editable as text: the word shows as the blue tag.
     editable: bool,
+    /// Editable as textures: the word shows as the texture tag.
+    texture: bool,
 }
 
 pub struct FilesScreen {
@@ -50,6 +54,10 @@ impl FilesScreen {
         let loaded =
             LoadedProject::load(project, &Cancel::default()).map_err(|e| format!("{e:#}"))?;
         let tree = file_tree(&loaded);
+        let texture_files: std::collections::BTreeSet<String> =
+            citrustool_texture::project::TextureProject::open(project)
+                .map(|t| t.files().into_iter().map(|f| f.path).collect())
+                .unwrap_or_default();
         let classes = text_classes(project);
         let editable: std::collections::HashSet<String> = citrustool::front::text::open(project)
             .map(|text| {
@@ -69,6 +77,7 @@ impl FilesScreen {
                 state: node.state,
                 category: node.kind.as_ref().map(|k| k.category),
                 editable: editable.contains(&node.path),
+                texture: texture_files.contains(&node.path),
             })
             .collect();
         let present: std::collections::BTreeSet<Category> =
@@ -112,13 +121,13 @@ impl FilesScreen {
                 self.only_changes = !self.only_changes;
                 self.cursor = 0;
             }
-            KeyCode::Enter => {
-                if let Some(row) = self.visible().get(self.cursor)
-                    && row.category == Some(Category::Text)
-                {
+            KeyCode::Enter => match self.visible().get(self.cursor) {
+                Some(row) if row.texture => return Reply::OpenTextures(row.path.clone()),
+                Some(row) if row.category == Some(Category::Text) => {
                     return Reply::OpenText(row.path.clone());
                 }
-            }
+                _ => {}
+            },
             code => move_in(&mut self.cursor, len, code),
         }
         Reply::Stay
@@ -161,7 +170,9 @@ impl FilesScreen {
                         r.path,
                         facts.join(", ")
                     );
-                    let word = if r.editable {
+                    let word = if r.texture {
+                        Span::styled(word.to_string(), crate::palette::status().texture_tag)
+                    } else if r.editable {
                         Span::styled(word.to_string(), tag)
                     } else {
                         Span::raw(word.to_string())
@@ -287,6 +298,40 @@ mod tests {
         assert!(matches!(app.screen, Screen::Files(_)));
         app.handle(key(KeyCode::Esc));
         assert!(matches!(app.screen, Screen::Browser));
+    }
+
+    #[test]
+    fn enter_on_a_texture_file_opens_its_textures() {
+        let f = crate::browser::tests::fixture();
+        let model = f.dir.path().join("project/0000/romfs/Model/tree.bcres");
+        std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+        std::fs::write(
+            &model,
+            citrustool_texture::testing::cgfx_bytes(
+                &[("bark", 8, 8, citrustool_texture::pica::Format::L8, 1)],
+                &[],
+            ),
+        )
+        .unwrap();
+        let mut app = App::new(f.dir.path().into(), Some(f.keys.clone()));
+        while app.browser.selected().unwrap().name != "project/" {
+            app.handle(key(KeyCode::Down));
+        }
+        app.handle(key(KeyCode::Enter));
+        // a CGFX of textures alone is of the kind Texture; f cycles the kinds to it
+        for _ in 0..20 {
+            if screen(&app, 100, 30).contains("> Texture") {
+                break;
+            }
+            app.handle(key(KeyCode::Char('f')));
+        }
+        assert!(screen(&app, 100, 30).contains("> Texture"));
+        app.handle(key(KeyCode::Enter));
+        assert!(matches!(app.screen, Screen::Textures(_)));
+        assert!(screen(&app, 100, 30).contains("bark"));
+        app.handle(key(KeyCode::Esc));
+        app.handle(key(KeyCode::Esc));
+        assert!(matches!(app.screen, Screen::Files(_)));
     }
 
     #[test]

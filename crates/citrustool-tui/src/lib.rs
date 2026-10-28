@@ -9,4 +9,5 @@ pub mod palette;
 pub mod report;
 pub mod terminal;
 pub mod text;
+pub mod texture;
 pub mod worker;
