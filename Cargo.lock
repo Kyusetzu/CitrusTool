@@ -836,6 +836,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "citrustool-texture"
+version = "0.1.0"
+dependencies = [
+ "citrus-core",
+ "png",
+ "serde",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
 name = "citrustool-tui"
 version = "0.1.0"
 dependencies = [
