@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use citrustool::keys_cmd::ExportFormat;
 use citrustool::{
     build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, files_cmd, info_cmd, is_cancelled,
-    keys_cmd, layeredfs_cmd, new_cmd, send_cmd, signals, text_cmd, verify_cmd,
+    keys_cmd, layeredfs_cmd, new_cmd, send_cmd, signals, text_cmd, texture_cmd, verify_cmd,
 };
 
 #[derive(Parser)]
@@ -209,6 +209,9 @@ enum Command {
     /// Game text (CitrusTool-Text): list, show, search, edit, export and import messages
     #[command(subcommand)]
     Text(TextCommand),
+    /// Game textures (CitrusTool-Texture): list, export as PNG, import changed PNGs, restore
+    #[command(subcommand)]
+    Texture(TextureCommand),
     /// Work with the key file
     #[command(subcommand)]
     Keys(KeysCommand),
@@ -234,6 +237,53 @@ impl MessageArgs {
             (None, None) => None,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum TextureCommand {
+    /// List the project's texture files, or with FILE that file's textures
+    List {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// A texture file (project-relative path)
+        #[arg(value_name = "FILE")]
+        file: Option<String>,
+    },
+    /// Export textures as PNG files with a textures.toml for importing them back
+    Export {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// The folder to write (new or empty)
+        #[arg(short, long, value_name = "FOLDER")]
+        output: PathBuf,
+        /// Only files whose project-relative path starts with this
+        #[arg(long, value_name = "PATH")]
+        only: Option<String>,
+        /// Only files changed since unpacking
+        #[arg(long)]
+        changed: bool,
+        /// Export into a folder that is not empty
+        #[arg(long)]
+        force: bool,
+    },
+    /// Import the PNGs of an export folder that changed: shows what changes, writes with --apply
+    Import {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// The export folder
+        #[arg(value_name = "FOLDER")]
+        folder: PathBuf,
+        /// Write the changes
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Put a texture file back as unpacked
+    Restore {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -387,6 +437,25 @@ enum BuildAs {
     Cci,
 }
 
+fn run_texture(command: TextureCommand) -> anyhow::Result<()> {
+    match command {
+        TextureCommand::List { project, file } => texture_cmd::run_list(&project, file.as_deref()),
+        TextureCommand::Export {
+            project,
+            output,
+            only,
+            changed,
+            force,
+        } => texture_cmd::run_export(&project, &output, only.as_deref(), changed, force),
+        TextureCommand::Import {
+            project,
+            folder,
+            apply,
+        } => texture_cmd::run_import(&project, &folder, apply),
+        TextureCommand::Restore { project, file } => texture_cmd::run_restore(&project, &file),
+    }
+}
+
 fn run_text(command: TextCommand) -> anyhow::Result<()> {
     match command {
         TextCommand::List { project, class } => text_cmd::run_list(&project, class.as_deref()),
@@ -533,6 +602,7 @@ fn main() -> ExitCode {
             },
         ),
         Command::Text(command) => run_text(command),
+        Command::Texture(command) => run_texture(command),
         Command::Keys(KeysCommand::Status { keys }) => keys_cmd::run_status(keys.as_deref()),
         Command::Keys(KeysCommand::Import { file, force }) => keys_cmd::run_import(&file, force),
         Command::Keys(KeysCommand::Export {
