@@ -11,6 +11,8 @@ pub mod cwav;
 pub mod decode;
 pub mod dsp;
 pub mod edit;
+pub mod folder;
+pub mod project;
 pub mod resample;
 #[doc(hidden)]
 pub mod testing;

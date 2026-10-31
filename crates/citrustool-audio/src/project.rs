@@ -1,0 +1,722 @@
+//! An unpacked project seen as audio: its streams (`.bcstm`) and sound archives (`.bcsar`), the
+//! items in them (a stream, or one wave of the archive), and replacing them. The first change of
+//! a file keeps it as unpacked under [`ORIGINALS`]; the last imported audio of an item is kept
+//! under [`SOURCES`] as a 16-bit WAV, so later edits start from it and not from re-decoded ADPCM.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::edit::{self, Edit, Layout, Prepared};
+use crate::wav::{self, Audio};
+use crate::{AudioError, csar, cstm, cwar, cwav};
+
+/// Where the files as unpacked are kept, relative to the project.
+pub const ORIGINALS: &str = ".citrus/audio/original";
+/// Where each replaced item's last imported audio is kept, relative to the project.
+pub const SOURCES: &str = ".citrus/audio/source";
+
+/// The largest audio file read (ACNL's archive is 32 MiB).
+const MAX_FILE: u64 = 128 << 20;
+
+/// What an audio file is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Holder {
+    /// A music stream (BCSTM).
+    Stream,
+    /// The sound archive (BCSAR): sound effects in wave archives.
+    Archive,
+}
+
+impl Holder {
+    /// What the file is, by its name and first bytes; None for a file without audio.
+    pub fn of(name: &str, head: &[u8]) -> Option<Holder> {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".bcstm") && head.starts_with(b"CSTM") {
+            Some(Holder::Stream)
+        } else if lower.ends_with(".bcsar") && head.starts_with(b"CSAR") {
+            Some(Holder::Archive)
+        } else {
+            None
+        }
+    }
+}
+
+/// One audio file of the project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFile {
+    pub path: String,
+    pub holder: Holder,
+    /// Changed since unpacking (its original is kept).
+    pub changed: bool,
+}
+
+/// One item: a stream, or one wave of a sound archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioItem {
+    /// The file, project-relative.
+    pub file: String,
+    /// For a wave: (wave archive, index in it).
+    pub wave: Option<(usize, usize)>,
+    /// A stream's file name without extension, or the wave's name ("BANK/003").
+    pub name: String,
+    pub rate: u32,
+    pub channels: usize,
+    pub samples: u32,
+    /// (start, end) in samples.
+    pub looping: Option<(u32, u32)>,
+    /// A stream's tracks: the channels of each.
+    pub tracks: Vec<Vec<u8>>,
+    /// What plays a wave (sounds and banks).
+    pub used_by: Vec<String>,
+}
+
+/// "1:42" for `samples` at `rate`.
+pub fn clock(samples: u32, rate: u32) -> String {
+    let seconds = f64::from(samples) / f64::from(rate.max(1));
+    if seconds < 10.0 {
+        return format!("{seconds:.1} s");
+    }
+    let s = seconds.round() as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn thousands(v: u32) -> String {
+    let s = v.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl AudioItem {
+    /// "2 channels · 1 track · 32,728 Hz · 1:42 · loops 0:12–1:42".
+    pub fn facts(&self) -> String {
+        let mut parts = vec![if self.channels == 1 {
+            "1 channel".to_string()
+        } else {
+            format!("{} channels", self.channels)
+        }];
+        match self.tracks.len() {
+            0 => {}
+            1 => parts.push("1 track".into()),
+            n => parts.push(format!("{n} tracks")),
+        }
+        parts.push(format!("{} Hz", thousands(self.rate)));
+        parts.push(clock(self.samples, self.rate));
+        if let Some((s, e)) = self.looping {
+            parts.push(format!(
+                "loops {}–{}",
+                clock(s, self.rate),
+                clock(e, self.rate)
+            ));
+        }
+        parts.join(" · ")
+    }
+
+    /// The channel layout an import is converted to.
+    pub fn layout(&self) -> Layout {
+        Layout {
+            channels: self.channels,
+            tracks: self.tracks.clone(),
+        }
+    }
+
+    /// A key unique in the project: the file, and for a wave its name.
+    pub fn key(&self) -> String {
+        match self.wave {
+            Some(_) => format!("{}#{}", self.file, self.name),
+            None => self.file.clone(),
+        }
+    }
+
+    /// Where the item's last imported audio is kept, relative to the project.
+    fn source_path(&self) -> String {
+        match self.wave {
+            Some((a, i)) => format!("{SOURCES}/{}/{a}_{i}.wav", self.file),
+            None => format!("{SOURCES}/{}.wav", self.file),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    #[serde(default)]
+    content: Vec<Content>,
+}
+
+#[derive(Deserialize)]
+struct Content {
+    folder: String,
+}
+
+/// An unpacked project seen as audio.
+#[derive(Debug, Clone)]
+pub struct AudioProject {
+    pub root: PathBuf,
+    folders: Vec<String>,
+}
+
+fn io(path: &Path) -> impl Fn(std::io::Error) -> AudioError + '_ {
+    move |source| AudioError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>, AudioError> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_FILE + 1).read_to_end(&mut bytes))
+        .map_err(io(path))?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(AudioError::format(
+            "audio file",
+            format!("{} is larger than 128 MiB", path.display()),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn write(target: &Path, bytes: &[u8], force: bool) -> Result<(), AudioError> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(io(parent))?;
+    }
+    citrus_core::output::write_file_atomic(
+        target,
+        &[],
+        citrus_core::output::WriteOptions {
+            force,
+            private: false,
+        },
+        |w| w.write_all(bytes),
+    )?;
+    Ok(())
+}
+
+/// The files below `dir` (project-relative paths), without following links.
+fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = format!("{prefix}/{name}");
+        if kind.is_dir() {
+            walk(&entry.path(), &rel, out);
+        } else if kind.is_file() {
+            out.push(rel);
+        }
+    }
+}
+
+fn head(path: &Path) -> Vec<u8> {
+    use std::io::Read;
+    let mut buf = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut buf))
+        .map_or_else(|_| Vec::new(), |n| buf[..n].to_vec())
+}
+
+/// 16-bit samples as audio from -1 to 1.
+fn to_audio(rate: u32, pcm: &[Vec<i16>], looping: Option<(u32, u32)>) -> Audio {
+    Audio {
+        rate,
+        channels: pcm
+            .iter()
+            .map(|c| c.iter().map(|&v| f32::from(v) / 32768.0).collect())
+            .collect(),
+        looping: looping.map(|(s, e)| (s as usize, e as usize)),
+    }
+}
+
+impl AudioProject {
+    pub fn open(root: &Path) -> Result<AudioProject, AudioError> {
+        let not_project = || {
+            AudioError::Project(format!(
+                "{} is not an unpacked project (no readable citrus.toml)",
+                root.display()
+            ))
+        };
+        let text = std::fs::read_to_string(root.join("citrus.toml")).map_err(|_| not_project())?;
+        let manifest: Manifest = toml::from_str(&text).map_err(|_| not_project())?;
+        Ok(AudioProject {
+            root: root.to_path_buf(),
+            folders: manifest.content.into_iter().map(|c| c.folder).collect(),
+        })
+    }
+
+    /// The project's audio files, by path.
+    pub fn files(&self) -> Vec<AudioFile> {
+        let mut out = Vec::new();
+        for folder in &self.folders {
+            let mut paths = Vec::new();
+            walk(
+                &self.root.join(folder).join("romfs"),
+                &format!("{folder}/romfs"),
+                &mut paths,
+            );
+            for path in paths {
+                let name = path.rsplit('/').next().unwrap_or(&path);
+                if let Some(holder) = Holder::of(name, &head(&self.root.join(&path))) {
+                    out.push(AudioFile {
+                        changed: self.changed(&path),
+                        path,
+                        holder,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the file at `path` was changed since unpacking (its original is kept).
+    pub fn changed(&self, path: &str) -> bool {
+        self.root.join(ORIGINALS).join(path).is_file()
+    }
+
+    /// What the file at `path` is, if it is one of the project's audio files.
+    pub fn holder(&self, path: &str) -> Result<Holder, AudioError> {
+        let refuse = || AudioError::NotAudio(path.to_string());
+        if path.contains('\\')
+            || path.starts_with('/')
+            || path
+                .split('/')
+                .any(|c| c.is_empty() || c == "." || c == "..")
+            || !self.folders.iter().any(|f| {
+                path.strip_prefix(f.as_str())
+                    .is_some_and(|r| r.starts_with("/romfs/"))
+            })
+        {
+            return Err(refuse());
+        }
+        let full = self.inside(&self.root.join(path), path)?;
+        let name = path.rsplit('/').next().unwrap_or(path);
+        Holder::of(name, &head(&full)).ok_or_else(refuse)
+    }
+
+    /// `full`, refused unless it stays inside the project: no link on the way out of it.
+    fn inside(&self, full: &Path, path: &str) -> Result<PathBuf, AudioError> {
+        let refuse = || AudioError::NotAudio(path.to_string());
+        if std::fs::symlink_metadata(full).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(refuse());
+        }
+        let root = std::fs::canonicalize(&self.root).map_err(|_| refuse())?;
+        let existing = full.ancestors().find(|a| a.exists()).ok_or_else(refuse)?;
+        let real = std::fs::canonicalize(existing).map_err(|_| refuse())?;
+        if real.starts_with(&root) {
+            Ok(full.to_path_buf())
+        } else {
+            Err(refuse())
+        }
+    }
+
+    fn read(&self, path: &str) -> Result<(Holder, Vec<u8>), AudioError> {
+        let holder = self.holder(path)?;
+        let bytes = read_bounded(&self.inside(&self.root.join(path), path)?)?;
+        Ok((holder, bytes))
+    }
+
+    /// The bytes of the file at `path` as unpacked (the kept original, else the file).
+    fn read_original(&self, path: &str) -> Result<Vec<u8>, AudioError> {
+        self.holder(path)?;
+        let backup = self.root.join(ORIGINALS).join(path);
+        if backup.is_file() {
+            read_bounded(&self.inside(&backup, path)?)
+        } else {
+            Ok(self.read(path)?.1)
+        }
+    }
+
+    /// The items of the file at `path`.
+    pub fn items(&self, path: &str) -> Result<Vec<AudioItem>, AudioError> {
+        let (holder, bytes) = self.read(path)?;
+        items_of(path, holder, &bytes)
+    }
+
+    /// The item's samples as the file holds them now.
+    pub fn pcm(&self, item: &AudioItem) -> Result<Vec<Vec<i16>>, AudioError> {
+        let (holder, bytes) = self.read(&item.file)?;
+        pcm_of(item, holder, &bytes)
+    }
+
+    /// The item's samples as unpacked.
+    pub fn original_pcm(&self, item: &AudioItem) -> Result<Vec<Vec<i16>>, AudioError> {
+        let holder = self.holder(&item.file)?;
+        pcm_of(item, holder, &self.read_original(&item.file)?)
+    }
+
+    /// The item's last imported audio (in the item's rate and channels), if it was replaced.
+    pub fn source(&self, item: &AudioItem) -> Option<Audio> {
+        let path = self.root.join(item.source_path());
+        let bytes = read_bounded(&path).ok()?;
+        wav::read(&bytes).ok()
+    }
+
+    /// Replaces `item` with `audio` (any rate; mono, stereo or the item's channel count) and
+    /// `edit` on top. Without a loop of its own, the audio loops whole when the item looped.
+    pub fn replace(&self, item: &AudioItem, audio: &Audio, edit: &Edit) -> Result<(), AudioError> {
+        self.replace_all(&[(item.clone(), audio.clone(), *edit)])
+    }
+
+    /// [`AudioProject::replace`] for several items; each file is written once.
+    pub fn replace_all(&self, changes: &[(AudioItem, Audio, Edit)]) -> Result<(), AudioError> {
+        let mut prepared = Vec::new();
+        let mut sources = Vec::new();
+        for (item, audio, edit) in changes {
+            let mut converted = edit::convert(audio, item.rate, &item.layout())?;
+            if converted.looping.is_none() && item.looping.is_some() {
+                converted.looping = Some((0, converted.len()));
+            }
+            prepared.push((item.clone(), edit::apply(&converted, edit)?));
+            sources.push((item.source_path(), converted));
+        }
+        self.write_items(&prepared)?;
+        for (path, converted) in sources {
+            let pcm: Vec<Vec<i16>> = converted
+                .channels
+                .iter()
+                .map(|c| {
+                    c.iter()
+                        .map(|&v| (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+                        .collect()
+                })
+                .collect();
+            write(
+                &self.root.join(path),
+                &wav::write(converted.rate, &pcm, converted.looping),
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Applies `edit` to the item: to its last imported audio, else to what the file holds.
+    pub fn edit(&self, item: &AudioItem, edit: &Edit) -> Result<(), AudioError> {
+        let audio = match self.source(item) {
+            Some(a) => a,
+            None => to_audio(item.rate, &self.original_pcm(item)?, item.looping),
+        };
+        self.write_items(&[(item.clone(), edit::apply(&audio, edit)?)])
+    }
+
+    /// Writes prepared audio into the items' files, keeping each file's original first.
+    fn write_items(&self, items: &[(AudioItem, Prepared)]) -> Result<(), AudioError> {
+        let mut by_file: BTreeMap<&str, Vec<&(AudioItem, Prepared)>> = BTreeMap::new();
+        for entry in items {
+            by_file
+                .entry(entry.0.file.as_str())
+                .or_default()
+                .push(entry);
+        }
+        for (path, list) in by_file {
+            let (holder, bytes) = self.read(path)?;
+            let out = match holder {
+                Holder::Stream => {
+                    let (item, p) = list
+                        .last()
+                        .map(|e| (&e.0, &e.1))
+                        .expect("one entry at least");
+                    if item.wave.is_some() {
+                        return Err(AudioError::NotAudio(item.key()));
+                    }
+                    let mut pcm = p.pcm.clone();
+                    if let Some((_, end)) = p.looping {
+                        pcm.iter_mut().for_each(|c| c.truncate(end));
+                    }
+                    cstm::write(&bytes, &pcm, p.looping.map(|(s, _)| s as u32))?
+                }
+                Holder::Archive => {
+                    let archive = csar::read(&bytes)?;
+                    let mut per_warc: BTreeMap<usize, Vec<(usize, Vec<u8>)>> = BTreeMap::new();
+                    for (item, p) in list.iter().map(|e| (&e.0, &e.1)) {
+                        let (a, i) = item.wave.ok_or_else(|| AudioError::NotAudio(item.key()))?;
+                        let warc = archive
+                            .wave_archives
+                            .get(a)
+                            .and_then(|w| archive.file(&bytes, w.file))
+                            .ok_or_else(|| AudioError::NotAudio(item.key()))?;
+                        let (at, size) = *cwar::waves(warc)?
+                            .get(i)
+                            .ok_or_else(|| AudioError::NotAudio(item.key()))?;
+                        let version = cwav::read(&warc[at..at + size])?.version;
+                        let wave = cwav::write(version, item.rate, &p.pcm, p.looping)?;
+                        per_warc.entry(a).or_default().push((i, wave));
+                    }
+                    let mut changes = HashMap::new();
+                    for (a, waves) in per_warc {
+                        let id = archive.wave_archives[a].file;
+                        let warc = archive.file(&bytes, id).expect("checked above");
+                        changes.insert(id, cwar::replace(warc, &waves)?);
+                    }
+                    csar::replace(&bytes, &archive, &changes)?
+                }
+            };
+            let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+            if !backup.is_file() {
+                write(&backup, &bytes, false)?;
+            }
+            write(&self.inside(&self.root.join(path), path)?, &out, true)?;
+        }
+        Ok(())
+    }
+
+    /// Puts the file at `path` back as unpacked and forgets its items' imported audio; false
+    /// when it was not changed.
+    pub fn restore(&self, path: &str) -> Result<bool, AudioError> {
+        self.holder(path)?;
+        let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+        let sources = [
+            self.root.join(SOURCES).join(format!("{path}.wav")),
+            self.root.join(SOURCES).join(path),
+        ];
+        for s in &sources {
+            if s.is_file() {
+                std::fs::remove_file(s).map_err(io(s))?;
+            } else if s.is_dir() {
+                std::fs::remove_dir_all(s).map_err(io(s))?;
+            }
+        }
+        if !backup.is_file() {
+            return Ok(false);
+        }
+        let original = read_bounded(&backup)?;
+        write(&self.inside(&self.root.join(path), path)?, &original, true)?;
+        std::fs::remove_file(&backup).map_err(io(&backup))?;
+        Ok(true)
+    }
+}
+
+/// The items of an audio file's bytes.
+fn items_of(path: &str, holder: Holder, bytes: &[u8]) -> Result<Vec<AudioItem>, AudioError> {
+    match holder {
+        Holder::Stream => {
+            let s = cstm::read(bytes)?;
+            let stem = path.rsplit('/').next().unwrap_or(path);
+            let stem = stem.rsplit_once('.').map_or(stem, |(s, _)| s);
+            Ok(vec![AudioItem {
+                file: path.to_string(),
+                wave: None,
+                name: stem.to_string(),
+                rate: s.rate,
+                channels: s.channels,
+                samples: s.samples,
+                looping: s.looping.then_some((s.loop_start, s.samples)),
+                tracks: s.tracks.iter().map(|t| t.channels.clone()).collect(),
+                used_by: Vec::new(),
+            }])
+        }
+        Holder::Archive => {
+            let archive = csar::read(bytes)?;
+            let mut warcs: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+            let mut out = Vec::new();
+            for w in archive.waves(bytes)? {
+                let file = archive
+                    .file(bytes, archive.wave_archives[w.archive].file)
+                    .unwrap_or_default();
+                let list = match warcs.get(&w.archive) {
+                    Some(l) => l.clone(),
+                    None => {
+                        let l = cwar::waves(file)?;
+                        warcs.insert(w.archive, l.clone());
+                        l
+                    }
+                };
+                let Some(&(at, size)) = list.get(w.index) else {
+                    continue;
+                };
+                let Ok(info) = cwav::read(&file[at..at + size]) else {
+                    continue;
+                };
+                out.push(AudioItem {
+                    file: path.to_string(),
+                    wave: Some((w.archive, w.index)),
+                    name: w.name,
+                    rate: info.rate,
+                    channels: info.channels,
+                    samples: info.samples,
+                    looping: info.looping.then_some((info.loop_start, info.samples)),
+                    tracks: Vec::new(),
+                    used_by: w.used_by,
+                });
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// An item's samples from its file's bytes.
+fn pcm_of(item: &AudioItem, holder: Holder, bytes: &[u8]) -> Result<Vec<Vec<i16>>, AudioError> {
+    match (holder, item.wave) {
+        (Holder::Stream, None) => Ok(cstm::decode(bytes)?.1),
+        (Holder::Archive, Some((a, i))) => {
+            let archive = csar::read(bytes)?;
+            let warc = archive
+                .wave_archives
+                .get(a)
+                .and_then(|w| archive.file(bytes, w.file))
+                .ok_or_else(|| AudioError::NotAudio(item.key()))?;
+            let (at, size) = *cwar::waves(warc)?
+                .get(i)
+                .ok_or_else(|| AudioError::NotAudio(item.key()))?;
+            Ok(cwav::decode(&warc[at..at + size])?.1)
+        }
+        _ => Err(AudioError::NotAudio(item.key())),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::edit::LoopChoice;
+    use crate::testing::{ArchiveSpec, csar_bytes, cstm_bytes, cwar_bytes, tone};
+
+    pub(crate) const STREAM: &str = "0000/romfs/Sound/stream/town.bcstm";
+    pub(crate) const ARCHIVE: &str = "0000/romfs/Sound/game.bcsar";
+
+    fn warc(len: usize) -> Vec<u8> {
+        let w = cwav::write(
+            0x0201_0000,
+            16_000,
+            &[tone(len, 16_000, 300.0, 9000.0)],
+            None,
+        )
+        .unwrap();
+        cwar_bytes(&[w.clone(), w])
+    }
+
+    pub(crate) fn sample() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("citrus.toml"),
+            "[[content]]\nfolder = \"0000\"\n",
+        )
+        .unwrap();
+        let ch = tone(30_000, 32_728, 440.0, 9000.0);
+        let stream = cstm_bytes(&[ch.clone(), ch], 32_728, Some(&[&[0, 1]]), Some(14_336));
+        let archive = csar_bytes(&ArchiveSpec {
+            wave_archives: vec![warc(300), warc(400), warc(500)],
+        });
+        for (rel, bytes) in [
+            (STREAM, stream),
+            (ARCHIVE, archive),
+            ("0000/romfs/notes.txt", b"x".to_vec()),
+        ] {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        dir
+    }
+
+    fn stereo(len: usize, rate: u32) -> Audio {
+        let c: Vec<f32> = tone(len, rate, 220.0, 16_000.0)
+            .iter()
+            .map(|&v| f32::from(v) / 32768.0)
+            .collect();
+        Audio {
+            rate,
+            channels: vec![c.clone(), c],
+            looping: None,
+        }
+    }
+
+    #[test]
+    fn files_and_items() {
+        let dir = sample();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let files = p.files();
+        assert_eq!(
+            files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            [ARCHIVE, STREAM]
+        );
+        let stream = p.items(STREAM).unwrap();
+        assert_eq!(stream.len(), 1);
+        assert_eq!(stream[0].name, "town");
+        assert_eq!(
+            stream[0].facts(),
+            "2 channels · 1 track · 32,728 Hz · 0.9 s · loops 0.4 s–0.9 s"
+        );
+        let waves = p.items(ARCHIVE).unwrap();
+        assert_eq!(waves.len(), 6);
+        assert_eq!(waves[0].name, "BANK_A/000");
+        assert_eq!(waves[0].used_by, ["BANK_A", "SE_SEQ"]);
+        assert!(p.items("0000/romfs/notes.txt").is_err());
+        assert!(p.items("../x.bcstm").is_err());
+    }
+
+    #[test]
+    fn replacing_a_stream_keeps_the_original_and_the_source() {
+        let dir = sample();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let item = p.items(STREAM).unwrap().remove(0);
+        p.replace(&item, &stereo(44_100 * 2, 44_100), &Edit::default())
+            .unwrap();
+        assert!(p.changed(STREAM));
+        let now = p.items(STREAM).unwrap().remove(0);
+        // resampled to the original's rate; looping whole because the original looped
+        assert_eq!(now.rate, 32_728);
+        assert_eq!(now.looping.map(|l| l.0), Some(0));
+        assert_eq!(now.samples, 65_456);
+        assert_eq!(p.original_pcm(&now).unwrap()[0].len(), 30_000);
+        assert_eq!(p.source(&now).unwrap().len(), 65_456);
+        // an edit starts from the source, not from the encoded stream
+        p.edit(
+            &now,
+            &Edit {
+                trim: Some((0, 20_000)),
+                looping: LoopChoice::Off,
+                ..Edit::default()
+            },
+        )
+        .unwrap();
+        let edited = p.items(STREAM).unwrap().remove(0);
+        assert_eq!((edited.samples, edited.looping), (20_000, None));
+        assert!(p.restore(STREAM).unwrap());
+        assert_eq!(p.items(STREAM).unwrap()[0], item);
+        assert!(p.source(&item).is_none());
+        assert!(!p.restore(STREAM).unwrap());
+    }
+
+    #[test]
+    fn replacing_waves_of_the_archive() {
+        let dir = sample();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let waves = p.items(ARCHIVE).unwrap();
+        let mono = Audio {
+            channels: vec![stereo(8000, 22_050).channels[0].clone()],
+            ..stereo(8000, 22_050)
+        };
+        p.replace_all(&[
+            (waves[0].clone(), mono.clone(), Edit::default()),
+            (
+                waves[3].clone(),
+                stereo(4000, 16_000),
+                Edit {
+                    gain_db: -6.0,
+                    ..Edit::default()
+                },
+            ),
+        ])
+        .unwrap();
+        let now = p.items(ARCHIVE).unwrap();
+        assert_eq!(now.len(), 6);
+        assert_eq!((now[0].rate, now[0].samples), (16_000, 5805));
+        assert_eq!(now[3].samples, 4000);
+        assert_eq!(now[1], waves[1]);
+        assert_eq!(p.pcm(&now[5]).unwrap(), p.original_pcm(&waves[5]).unwrap());
+        assert!(p.restore(ARCHIVE).unwrap());
+        assert_eq!(p.items(ARCHIVE).unwrap(), waves);
+    }
+}

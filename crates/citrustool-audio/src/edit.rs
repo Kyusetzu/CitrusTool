@@ -33,6 +33,17 @@ pub struct Edit {
     pub looping: LoopChoice,
 }
 
+/// Whether audio of `source` channels can go into an item of `layout` (see [`convert`]).
+pub fn fits(source: usize, layout: &Layout) -> Result<(), AudioError> {
+    let target = layout.channels;
+    if source == 0 || source == target || source <= 2 {
+        return Ok(());
+    }
+    Err(AudioError::Audio(format!(
+        "{source} channels cannot go into an item of {target}; use mono, stereo or {target} channels"
+    )))
+}
+
 /// `audio` at `rate` with `layout`'s channels: mono goes to every channel; stereo goes to each
 /// two-channel track as left and right and to each one-channel track (and channel outside a
 /// track) as a mono mix; audio with the item's own channel count stays as it is.
@@ -79,9 +90,8 @@ pub fn convert(audio: &Audio, rate: u32, layout: &Layout) -> Result<Audio, Audio
         }
         out.into_iter().map(|c| c.unwrap_or_else(mix)).collect()
     } else {
-        return Err(AudioError::Audio(format!(
-            "{source} channels cannot go into an item of {target}; use mono, stereo or {target} channels"
-        )));
+        fits(source, layout)?;
+        unreachable!("fits refuses every other count")
     };
     let scale = f64::from(rate) / f64::from(audio.rate);
     let len = mapped[0].len();
