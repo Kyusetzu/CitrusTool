@@ -184,6 +184,29 @@ pub(super) fn icon(
                 at(2.0, -2.0),
             ]),
         ],
+        // a speaker and a sound wave
+        QuickAction::Audio => vec![
+            closed(vec![
+                at(-7.0, -2.0),
+                at(-4.0, -2.0),
+                at(0.0, -6.0),
+                at(0.0, 6.0),
+                at(-4.0, 2.0),
+                at(-7.0, 2.0),
+            ]),
+            line(vec![
+                at(3.0, -3.0),
+                at(4.0, -1.0),
+                at(4.0, 1.0),
+                at(3.0, 3.0),
+            ]),
+            line(vec![
+                at(5.5, -5.5),
+                at(7.0, -2.0),
+                at(7.0, 2.0),
+                at(5.5, 5.5),
+            ]),
+        ],
         // a plus
         QuickAction::New => vec![
             line(vec![at(0.0, -6.0), at(0.0, 6.0)]),

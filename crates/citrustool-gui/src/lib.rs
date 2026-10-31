@@ -1,7 +1,9 @@
 //! `citrustool-gui` as a library: the GUI state model and its drawing. The binary only parses its
 //! arguments and opens the window; tests drive the state and the UI headless.
 
+pub mod audio;
 pub mod icon;
+pub mod player;
 pub mod state;
 pub mod text;
 pub mod texture;

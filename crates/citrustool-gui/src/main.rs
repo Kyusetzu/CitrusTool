@@ -51,6 +51,8 @@ fn main() -> ExitCode {
     state.theme_file = citrus_core::keys::default_config_dir().map(|d| d.join(THEME_FILE));
     state.settings_file = settings_file;
     state.settings = settings;
+    // the app plays through the system's output (tests use a silent player)
+    state.player = citrustool_gui::player::Player::system();
     state.places = Some(citrustool::deliver::places::PlacesEnv::current());
     state.mount_roots = citrustool::deliver::places::default_mount_roots();
     state.refresh_sd_cards();

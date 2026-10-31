@@ -1,0 +1,228 @@
+//! Listening to audio in the app: the samples go to the system's default output (cpal) on its own
+//! thread, resampled to the device's rate, looping when the item loops. Tests use a player
+//! without a device, which only keeps track of what would play.
+
+use std::sync::{Arc, Mutex};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+/// What is playing.
+#[derive(Default)]
+struct Shared {
+    /// What the UI asked for ("file" or "file#wave", plus "original" for the unpacked sound).
+    key: Option<String>,
+    /// Interleaved frames at the device's rate, ready once resampled.
+    frames: Vec<f32>,
+    channels: usize,
+    /// The loop (start, end) in device frames.
+    looping: Option<(usize, usize)>,
+    position: usize,
+    /// Device frames per source sample.
+    ratio: f64,
+    ready: bool,
+}
+
+/// Plays one sound at a time.
+pub struct Player {
+    shared: Arc<Mutex<Shared>>,
+    /// The open output; `None` until the first sound, or without a device.
+    stream: Option<cpal::Stream>,
+    /// (rate, channels) of the device, once opened.
+    device: Option<(u32, usize)>,
+    /// Whether to use the system's output at all (tests do not).
+    system: bool,
+    /// Why nothing can be heard.
+    pub error: Option<String>,
+}
+
+impl Player {
+    /// A player for the system's default output.
+    pub fn system() -> Player {
+        Player {
+            system: true,
+            ..Player::silent()
+        }
+    }
+
+    /// A player without a device: it keeps track of what would play.
+    pub fn silent() -> Player {
+        Player {
+            shared: Arc::default(),
+            stream: None,
+            device: None,
+            system: false,
+            error: None,
+        }
+    }
+
+    fn open(&mut self) -> Result<(u32, usize), String> {
+        if let Some(d) = self.device {
+            return Ok(d);
+        }
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or("no audio output device found")?;
+        let config = device
+            .default_output_config()
+            .map_err(|e| format!("the audio output cannot be used: {e}"))?;
+        let rate = config.sample_rate().0;
+        let channels = usize::from(config.channels());
+        let shared = self.shared.clone();
+        let fill = move |out: &mut [f32]| {
+            let Ok(mut s) = shared.lock() else {
+                out.fill(0.0);
+                return;
+            };
+            if !s.ready || s.key.is_none() || s.channels == 0 {
+                out.fill(0.0);
+                return;
+            }
+            let from = s.channels;
+            for frame in out.chunks_mut(channels) {
+                if s.position * from >= s.frames.len() {
+                    match s.looping {
+                        Some((start, _)) => s.position = start,
+                        None => {
+                            frame.fill(0.0);
+                            s.key = None;
+                            continue;
+                        }
+                    }
+                }
+                let at = s.position * from;
+                for (c, v) in frame.iter_mut().enumerate() {
+                    *v = s.frames[at + c.min(from - 1)];
+                }
+                s.position += 1;
+                if let Some((start, end)) = s.looping
+                    && s.position >= end
+                {
+                    s.position = start;
+                }
+            }
+        };
+        let error = |e| eprintln!("audio output: {e}");
+        let stream = match config.sample_format() {
+            cpal::SampleFormat::F32 => device.build_output_stream(
+                &config.config(),
+                move |out: &mut [f32], _| fill(out),
+                error,
+                None,
+            ),
+            cpal::SampleFormat::I16 => {
+                let mut buffer = Vec::new();
+                device.build_output_stream(
+                    &config.config(),
+                    move |out: &mut [i16], _| {
+                        buffer.resize(out.len(), 0.0);
+                        fill(&mut buffer);
+                        for (o, v) in out.iter_mut().zip(&buffer) {
+                            *o = (v * 32767.0) as i16;
+                        }
+                    },
+                    error,
+                    None,
+                )
+            }
+            other => return Err(format!("the audio output wants {other} samples")),
+        }
+        .map_err(|e| format!("the audio output cannot be opened: {e}"))?;
+        stream
+            .play()
+            .map_err(|e| format!("the audio output does not start: {e}"))?;
+        self.stream = Some(stream);
+        self.device = Some((rate, channels));
+        Ok((rate, channels))
+    }
+
+    /// Plays `pcm` at `rate` (the first two channels: a multi-track stream's first track),
+    /// looping over `looping` (start, end) in samples.
+    pub fn play(
+        &mut self,
+        key: String,
+        pcm: Arc<Vec<Vec<i16>>>,
+        rate: u32,
+        looping: Option<(usize, usize)>,
+    ) {
+        self.error = None;
+        let device_rate = if self.system {
+            match self.open() {
+                Ok((r, _)) => r,
+                Err(e) => {
+                    self.error = Some(e);
+                    return;
+                }
+            }
+        } else {
+            rate
+        };
+        let ratio = f64::from(device_rate) / f64::from(rate.max(1));
+        if let Ok(mut s) = self.shared.lock() {
+            *s = Shared {
+                key: Some(key.clone()),
+                ratio,
+                ..Shared::default()
+            };
+        }
+        let shared = self.shared.clone();
+        // resampling a long stream takes a moment: off the UI thread
+        std::thread::spawn(move || {
+            let used: Vec<&Vec<i16>> = pcm.iter().take(2).collect();
+            let channels: Vec<Vec<f32>> = used
+                .iter()
+                .map(|c| {
+                    let f: Vec<f32> = c.iter().map(|&v| f32::from(v) / 32768.0).collect();
+                    citrustool_audio::resample::resample(&f, rate, device_rate)
+                })
+                .collect();
+            let len = channels.first().map_or(0, Vec::len);
+            let mut frames = Vec::with_capacity(len * channels.len());
+            for i in 0..len {
+                for c in &channels {
+                    frames.push(c[i]);
+                }
+            }
+            let at = |v: usize| ((v as f64 * ratio).round() as usize).min(len);
+            if let Ok(mut s) = shared.lock()
+                && s.key.as_deref() == Some(key.as_str())
+            {
+                s.channels = channels.len();
+                s.frames = frames;
+                s.looping = looping.map(|(a, b)| (at(a), at(b))).filter(|(a, b)| a < b);
+                s.ready = true;
+            }
+        });
+    }
+
+    pub fn stop(&mut self) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.key = None;
+        }
+    }
+
+    /// What plays now, and where (in samples of the source), once it has started.
+    pub fn playing(&self) -> Option<(String, Option<usize>)> {
+        let s = self.shared.lock().ok()?;
+        let key = s.key.clone()?;
+        let at = s
+            .ready
+            .then(|| (s.position as f64 / s.ratio.max(1e-9)) as usize);
+        Some((key, at))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_player_tracks_what_would_play() {
+        let mut p = Player::silent();
+        assert!(p.playing().is_none());
+        p.play("a".into(), Arc::new(vec![vec![0; 100]]), 8000, None);
+        assert_eq!(p.playing().map(|(k, _)| k), Some("a".to_string()));
+        p.stop();
+        assert!(p.playing().is_none());
+    }
+}

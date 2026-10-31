@@ -661,7 +661,8 @@ pub(crate) mod tests {
         let edited = p.items(STREAM).unwrap().remove(0);
         assert_eq!((edited.samples, edited.looping), (20_000, None));
         // a new import without a loop of its own loops whole: the stream looped as unpacked
-        p.replace(&edited, &stereo(10_000, 32_728), &Edit::default()).unwrap();
+        p.replace(&edited, &stereo(10_000, 32_728), &Edit::default())
+            .unwrap();
         assert_eq!(p.items(STREAM).unwrap()[0].looping, Some((0, 10_000)));
         assert!(p.restore(STREAM).unwrap());
         assert_eq!(p.items(STREAM).unwrap()[0], item);

@@ -1,0 +1,729 @@
+//! The GUI's state for CitrusTool-Audio: a project's audio pane (the open file's items, the
+//! selected item's samples and waveform, the expert window's edits) and the Audio card's export
+//! and import jobs.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use citrustool::front::text::count;
+use citrustool_audio::edit::{self, Edit, LoopChoice};
+use citrustool_audio::folder::{self, Filter, ImportReport};
+use citrustool_audio::project::{AudioItem, AudioProject, Holder};
+use citrustool_audio::wav::Audio;
+
+use crate::state::{GuiState, Status};
+
+/// Panes kept open at once.
+const PANES: usize = 2;
+/// Columns of a waveform.
+pub const PEAKS: usize = 1024;
+
+/// A waveform: for each column, the lowest and highest sample (-1 to 1) of every channel mixed.
+pub fn peaks(pcm: &[Vec<i16>], columns: usize) -> Vec<(f32, f32)> {
+    let len = pcm.first().map_or(0, Vec::len);
+    if len == 0 || columns == 0 {
+        return Vec::new();
+    }
+    (0..columns)
+        .map(|c| {
+            let (a, b) = (
+                c * len / columns,
+                ((c + 1) * len / columns)
+                    .max(c * len / columns + 1)
+                    .min(len),
+            );
+            let mut lo = 0.0f32;
+            let mut hi = 0.0f32;
+            for ch in pcm {
+                for &v in &ch[a..b] {
+                    let v = f32::from(v) / 32768.0;
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+            (lo, hi)
+        })
+        .collect()
+}
+
+/// The expert window's edits, in samples of the item's rate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditForm {
+    /// For which item (its key) the form was filled.
+    pub key: String,
+    pub trim: (usize, usize),
+    pub gain_db: f32,
+    pub normalise: bool,
+    pub looping: bool,
+    pub loop_range: (usize, usize),
+}
+
+impl EditForm {
+    /// The form for `item` of `len` samples, as it is now.
+    pub fn of(item: &AudioItem, len: usize) -> EditForm {
+        let looping = item.looping.map(|(s, e)| (s as usize, e as usize));
+        EditForm {
+            key: item.key(),
+            trim: (0, len),
+            gain_db: 0.0,
+            normalise: false,
+            looping: looping.is_some(),
+            loop_range: looping.unwrap_or((0, len)),
+        }
+    }
+
+    /// The edit it asks for; the loop is given in the trimmed audio's time.
+    pub fn edit(&self) -> Edit {
+        let (start, end) = self.trim;
+        Edit {
+            trim: Some((start, end)),
+            gain_db: self.gain_db,
+            normalise: self.normalise.then_some(0.98),
+            looping: if self.looping {
+                let (a, b) = self.loop_range;
+                LoopChoice::At(a.saturating_sub(start), b.min(end).saturating_sub(start))
+            } else {
+                LoopChoice::Off
+            },
+        }
+    }
+}
+
+/// The file shown in a project's audio pane.
+pub struct OpenAudio {
+    pub path: String,
+    pub holder: Holder,
+    /// The file's modification time when read.
+    pub stamp: Option<std::time::SystemTime>,
+    pub changed: bool,
+    pub items: Vec<AudioItem>,
+    pub selected: usize,
+    /// The archive list's filter.
+    pub filter: String,
+    /// The selected item's samples as the file holds them now, and as unpacked.
+    pub pcm: Option<(usize, Arc<Vec<Vec<i16>>>)>,
+    pub original: Option<(usize, Arc<Vec<Vec<i16>>>)>,
+    /// The selected item's waveform.
+    pub peaks: Option<(usize, Vec<(f32, f32)>)>,
+    /// The expert window's edits.
+    pub form: Option<EditForm>,
+}
+
+/// One project's audio.
+pub struct AudioPane {
+    pub project: PathBuf,
+    pub audio: AudioProject,
+    pub open: Option<OpenAudio>,
+    /// A file that could not be read, and why.
+    pub load_error: Option<(String, String)>,
+    /// The expert window is open, showing the open file's selected item.
+    pub expert: bool,
+    /// The last line of Export, Import, Apply or Restore.
+    pub status: Option<Status>,
+    /// A checked import of the file's folder, waiting for Apply.
+    pub checked: Option<(String, ImportReport)>,
+}
+
+impl AudioPane {
+    pub fn open(project: &std::path::Path) -> Result<AudioPane, String> {
+        Ok(AudioPane {
+            project: project.to_path_buf(),
+            audio: AudioProject::open(project).map_err(|e| e.to_string())?,
+            open: None,
+            load_error: None,
+            expert: false,
+            status: None,
+            checked: None,
+        })
+    }
+
+    fn stamp(&self, path: &str) -> Option<std::time::SystemTime> {
+        std::fs::metadata(self.project.join(path))
+            .and_then(|m| m.modified())
+            .ok()
+    }
+
+    /// Shows the file at `path`, read again when it changed on disk.
+    pub fn choose(&mut self, path: &str) {
+        let stamp = self.stamp(path);
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.path == path && o.stamp == stamp)
+            || self.load_error.as_ref().is_some_and(|(p, _)| p == path)
+        {
+            return;
+        }
+        let kept = self.open.take().filter(|o| o.path == path);
+        let read = self
+            .audio
+            .holder(path)
+            .and_then(|h| Ok((h, self.audio.items(path)?)));
+        match read {
+            Ok((holder, items)) => {
+                self.load_error = None;
+                let mut open = OpenAudio {
+                    path: path.to_string(),
+                    holder,
+                    stamp,
+                    changed: self.audio.changed(path),
+                    items,
+                    selected: 0,
+                    filter: String::new(),
+                    pcm: None,
+                    original: None,
+                    peaks: None,
+                    form: None,
+                };
+                if let Some(old) = kept {
+                    open.selected = old.selected.min(open.items.len().saturating_sub(1));
+                    open.filter = old.filter;
+                }
+                self.open = Some(open);
+            }
+            Err(err) => {
+                self.open = None;
+                self.load_error = Some((path.to_string(), err.to_string()));
+            }
+        }
+    }
+
+    /// The selected item.
+    pub fn item(&self) -> Option<&AudioItem> {
+        let open = self.open.as_ref()?;
+        open.items.get(open.selected)
+    }
+
+    /// Selects item `i`.
+    pub fn select(&mut self, i: usize) {
+        if let Some(open) = self.open.as_mut()
+            && i < open.items.len()
+            && i != open.selected
+        {
+            open.selected = i;
+            open.pcm = None;
+            open.original = None;
+            open.peaks = None;
+            open.form = None;
+        }
+    }
+
+    /// The selected item's samples now (decoded once).
+    pub fn pcm(&mut self) -> Option<Arc<Vec<Vec<i16>>>> {
+        let item = self.item()?.clone();
+        let open = self.open.as_mut()?;
+        if let Some((i, pcm)) = &open.pcm
+            && *i == open.selected
+        {
+            return Some(pcm.clone());
+        }
+        match self.audio.pcm(&item) {
+            Ok(pcm) => {
+                let pcm = Arc::new(pcm);
+                open.pcm = Some((open.selected, pcm.clone()));
+                Some(pcm)
+            }
+            Err(err) => {
+                self.status = Some(Status::Error(format!("Cannot decode {}: {err}", item.name)));
+                None
+            }
+        }
+    }
+
+    /// The selected item's samples as unpacked.
+    pub fn original(&mut self) -> Option<Arc<Vec<Vec<i16>>>> {
+        let item = self.item()?.clone();
+        let open = self.open.as_mut()?;
+        if let Some((i, pcm)) = &open.original
+            && *i == open.selected
+        {
+            return Some(pcm.clone());
+        }
+        let pcm = Arc::new(self.audio.original_pcm(&item).ok()?);
+        open.original = Some((open.selected, pcm.clone()));
+        Some(pcm)
+    }
+
+    /// The selected item's waveform.
+    pub fn peaks(&mut self) -> Option<Vec<(f32, f32)>> {
+        if let Some(open) = &self.open
+            && let Some((i, p)) = &open.peaks
+            && *i == open.selected
+        {
+            return Some(p.clone());
+        }
+        let pcm = self.pcm()?;
+        let p = peaks(&pcm, PEAKS);
+        let open = self.open.as_mut()?;
+        open.peaks = Some((open.selected, p.clone()));
+        Some(p)
+    }
+
+    /// The selected item's audio before edits: its last import, else what the file holds.
+    pub fn source(&mut self) -> Option<Audio> {
+        let item = self.item()?.clone();
+        if let Some(a) = self.audio.source(&item) {
+            return Some(a);
+        }
+        let pcm = self.original()?;
+        Some(Audio {
+            rate: item.rate,
+            channels: pcm
+                .iter()
+                .map(|c| c.iter().map(|&v| f32::from(v) / 32768.0).collect())
+                .collect(),
+            looping: item.looping.map(|(s, e)| (s as usize, e as usize)),
+        })
+    }
+
+    /// The expert form for the selected item, filled from its source when first needed.
+    pub fn form(&mut self) -> Option<&mut EditForm> {
+        let key = self.item()?.key();
+        let fresh = self
+            .open
+            .as_ref()?
+            .form
+            .as_ref()
+            .is_none_or(|f| f.key != key);
+        if fresh {
+            let item = self.item()?.clone();
+            let len = self.source().map_or(item.samples as usize, |a| a.len());
+            let mut form = EditForm::of(&item, len);
+            if let Some(a) = self.audio.source(&item) {
+                form.looping = a.looping.is_some();
+                form.loop_range = a.looping.unwrap_or((0, len));
+            }
+            self.open.as_mut()?.form = Some(form);
+        }
+        self.open.as_mut()?.form.as_mut()
+    }
+
+    /// The selected item's source with the form's edits, as it would be written.
+    pub fn preview(&mut self) -> Option<edit::Prepared> {
+        let audio = self.source()?;
+        let e = self.form()?.edit();
+        edit::apply(&audio, &e).ok()
+    }
+
+    /// The file was written: read it again, keep the selection.
+    fn reload(&mut self) {
+        let Some(path) = self.open.as_ref().map(|o| o.path.clone()) else {
+            return;
+        };
+        if let Some(open) = self.open.as_mut() {
+            open.stamp = None;
+        }
+        self.choose(&path);
+        if let Some(open) = self.open.as_mut() {
+            open.pcm = None;
+            open.original = None;
+            open.peaks = None;
+            open.form = None;
+        }
+    }
+
+    /// Writes the form's edits into the file.
+    pub fn apply_edits(&mut self) {
+        let (Some(item), Some(e)) = (self.item().cloned(), self.form().map(|f| f.edit())) else {
+            return;
+        };
+        self.status = Some(match self.audio.edit(&item, &e) {
+            Ok(()) => Status::Info(format!("Wrote {} with the edits", item.name)),
+            Err(err) => Status::Error(format!("Not written: {err}")),
+        });
+        self.reload();
+    }
+
+    /// Replaces the selected item with the audio file at `path`.
+    pub fn import_source(&mut self, path: &std::path::Path) {
+        let Some(item) = self.item().cloned() else {
+            return;
+        };
+        let read = std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                let ext = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase());
+                citrustool_audio::decode::read(&bytes, ext.as_deref()).map_err(|e| e.to_string())
+            })
+            .and_then(|audio| {
+                self.audio
+                    .replace(&item, &audio, &Edit::default())
+                    .map_err(|e| e.to_string())
+            });
+        self.status = Some(match read {
+            Ok(()) => Status::Info(format!(
+                "Replaced {} with {}",
+                item.name,
+                path.file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+            )),
+            Err(err) => Status::Error(format!("Not replaced: {err}")),
+        });
+        self.reload();
+    }
+
+    /// Puts the open file back as unpacked.
+    pub fn restore(&mut self) {
+        let Some(path) = self.open.as_ref().map(|o| o.path.clone()) else {
+            return;
+        };
+        self.status = Some(match self.audio.restore(&path) {
+            Ok(true) => Status::Info(format!("Restored {path} as unpacked")),
+            Ok(false) => Status::Info(format!("{path} is as unpacked already")),
+            Err(err) => Status::Error(format!("Not restored: {err}")),
+        });
+        self.reload();
+    }
+
+    /// The open file's own folder in "<project> audio" next to the project.
+    pub fn file_folder(&self) -> Option<PathBuf> {
+        let open = self.open.as_ref()?;
+        let name = self
+            .project
+            .file_name()
+            .map_or_else(|| "project".into(), |n| n.to_string_lossy().into_owned());
+        let file = open.path.rsplit('/').next().unwrap_or(&open.path);
+        Some(
+            self.project
+                .parent()
+                .unwrap_or(&self.project)
+                .join(format!("{name} audio"))
+                .join(file),
+        )
+    }
+
+    /// Exports the open file's items to [`AudioPane::file_folder`]; a folder that is not empty is
+    /// left alone.
+    pub fn export_file(&mut self) {
+        let (Some(open), Some(out)) = (self.open.as_ref(), self.file_folder()) else {
+            return;
+        };
+        if out.exists() && std::fs::read_dir(&out).is_ok_and(|mut d| d.next().is_some()) {
+            self.status = Some(Status::Error(format!(
+                "{} is not empty: its WAVs may hold your edits; import or move them first",
+                out.display()
+            )));
+            return;
+        }
+        let filter = Filter {
+            prefix: Some(open.path.clone()),
+            ..Filter::default()
+        };
+        self.status = Some(
+            match folder::export(&self.audio, &filter, &out, &Default::default()) {
+                Ok(report) => Status::Info(format!(
+                    "Exported {} to {}",
+                    count(report.items, "item", "items"),
+                    out.display()
+                )),
+                Err(err) => Status::Error(format!("Not exported: {err}")),
+            },
+        );
+    }
+
+    /// Imports the changed files of [`AudioPane::file_folder`]: a check first (kept in
+    /// `checked`), then with `apply` the writing.
+    pub fn import_file(&mut self, apply: bool) {
+        let (Some(path), Some(dir)) = (
+            self.open.as_ref().map(|o| o.path.clone()),
+            self.file_folder(),
+        ) else {
+            return;
+        };
+        self.checked = None;
+        if !dir.join(folder::MANIFEST).is_file() {
+            self.status = Some(Status::Error(format!(
+                "Nothing to import: Export this file first, edit its WAVs in {}, then Import",
+                dir.display()
+            )));
+            return;
+        }
+        let report = match folder::import(&self.audio, &dir, apply, &Default::default()) {
+            Ok(report) => report,
+            Err(err) => {
+                self.status = Some(Status::Error(format!("Not imported: {err}")));
+                return;
+            }
+        };
+        let changes = count(report.changes.len(), "change", "changes");
+        let mut line = if apply {
+            format!("Imported {changes}")
+        } else if report.changes.is_empty() {
+            format!("No changed audio files in {}", dir.display())
+        } else {
+            let names: Vec<&str> = report
+                .changes
+                .iter()
+                .take(5)
+                .map(|c| c.1.as_str())
+                .collect();
+            format!("{changes} ready: {}", names.join(", "))
+        };
+        for (file, why) in &report.refused {
+            line.push_str(&format!("\nrefused: {file}: {why}"));
+        }
+        self.status = Some(if report.refused.is_empty() {
+            Status::Info(line)
+        } else {
+            Status::Error(line)
+        });
+        if apply {
+            self.reload();
+        } else if !report.changes.is_empty() {
+            self.checked = Some((path, report));
+        }
+    }
+}
+
+/// What to listen to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listen {
+    /// The selected item as the file holds it now.
+    Now,
+    /// As unpacked.
+    Original,
+    /// With the expert form's edits, before they are written.
+    Preview,
+}
+
+/// Plays the pane's selected item through `player`.
+pub fn listen(pane: &mut AudioPane, player: &mut crate::player::Player, how: Listen) {
+    let Some(item) = pane.item().cloned() else {
+        return;
+    };
+    let (pcm, looping, tag) = match how {
+        Listen::Now => (
+            pane.pcm(),
+            item.looping.map(|(s, e)| (s as usize, e as usize)),
+            "",
+        ),
+        Listen::Original => (pane.original(), None, "#original"),
+        Listen::Preview => match pane.preview() {
+            Some(p) => (Some(Arc::new(p.pcm)), p.looping, "#preview"),
+            None => (None, None, ""),
+        },
+    };
+    if let Some(pcm) = pcm {
+        player.play(format!("{}{tag}", item.key()), pcm, item.rate, looping);
+    }
+}
+
+/// What the Audio card does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioTask {
+    #[default]
+    Export,
+    Import,
+}
+
+/// The Audio card's fields and last results.
+#[derive(Debug, Clone)]
+pub struct AudioCard {
+    pub task: AudioTask,
+    pub output: String,
+    pub only_changed: bool,
+    pub streams: bool,
+    pub effects: bool,
+    pub folder: String,
+    /// The last export: its project and line.
+    pub exported: Option<(PathBuf, String)>,
+    /// The last import: its project and folder, the report, and whether it was applied.
+    pub import: Option<(PathBuf, String, ImportReport, bool)>,
+}
+
+impl Default for AudioCard {
+    fn default() -> Self {
+        AudioCard {
+            task: AudioTask::default(),
+            output: String::new(),
+            only_changed: false,
+            streams: true,
+            effects: true,
+            folder: String::new(),
+            exported: None,
+            import: None,
+        }
+    }
+}
+
+/// What a finished Audio card job hands back.
+#[derive(Debug, Clone)]
+pub enum AudioDone {
+    Exported(PathBuf, String),
+    Imported(PathBuf, String, ImportReport, bool),
+}
+
+impl GuiState {
+    /// The selected project's audio pane, opened when first needed.
+    pub fn audio_pane(&mut self) -> Option<&mut AudioPane> {
+        let project = self.text_project()?;
+        if !self.audio_panes.iter().any(|t| t.project == project) {
+            let pane = AudioPane::open(&project).ok()?;
+            while self.audio_panes.len() >= PANES {
+                self.audio_panes.remove(0);
+            }
+            self.audio_panes.push(pane);
+        }
+        self.audio_panes.iter_mut().find(|t| t.project == project)
+    }
+
+    fn audio_start(
+        &mut self,
+        what: String,
+        f: impl FnOnce(&citrus_core::output::Cancel) -> anyhow::Result<AudioDone> + Send + 'static,
+    ) {
+        let slot = self.audio_slot.clone();
+        self.audio_job = true;
+        self.start(what, move |cancel| {
+            let done = f(cancel)?;
+            let text = match &done {
+                AudioDone::Exported(_, line) => line.clone(),
+                AudioDone::Imported(_, _, report, applied) => {
+                    if *applied {
+                        format!(
+                            "Imported: {} written",
+                            count(report.written.len(), "file", "files")
+                        )
+                    } else {
+                        format!(
+                            "Checked: {} change",
+                            count(report.changes.len(), "item", "items")
+                        )
+                    }
+                }
+            };
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(done);
+            }
+            Ok(citrustool::ops::Outcome {
+                text: format!("{text}\n"),
+                ..Default::default()
+            })
+        });
+    }
+
+    /// Exports the selected project's audio to the card's folder in the background.
+    pub fn audio_export(&mut self) {
+        let Some(project) = self.text_project() else {
+            return;
+        };
+        let output = PathBuf::from(self.audio_card.output.trim());
+        if output.as_os_str().is_empty() || !(self.audio_card.streams || self.audio_card.effects) {
+            return;
+        }
+        let filter = Filter {
+            prefix: None,
+            only_changed: self.audio_card.only_changed,
+            streams: self.audio_card.streams,
+            effects: self.audio_card.effects,
+        };
+        self.audio_start("export the audio".into(), move |cancel| {
+            let audio = AudioProject::open(&project)?;
+            if output.exists() && std::fs::read_dir(&output)?.next().is_some() {
+                anyhow::bail!("{} is not empty: choose a new folder", output.display());
+            }
+            let report = folder::export(&audio, &filter, &output, cancel)?;
+            let mut line = format!(
+                "Exported {} of {} to {}",
+                count(report.items, "item", "items"),
+                count(report.files, "file", "files"),
+                output.display()
+            );
+            if !report.skipped.is_empty() {
+                line.push_str(&format!(
+                    " ({} could not be read)",
+                    count(report.skipped.len(), "item", "items")
+                ));
+            }
+            Ok(AudioDone::Exported(project, line))
+        });
+    }
+
+    /// Checks (or with `apply` writes) the import of the card's folder in the background.
+    pub fn audio_import(&mut self, apply: bool) {
+        let Some(project) = self.text_project() else {
+            return;
+        };
+        let folder_path = self.audio_card.folder.trim().to_string();
+        if folder_path.is_empty() {
+            return;
+        }
+        let what = if apply {
+            "import the audio"
+        } else {
+            "check the audio import"
+        };
+        self.audio_start(what.into(), move |cancel| {
+            let audio = AudioProject::open(&project)?;
+            let report = folder::import(&audio, std::path::Path::new(&folder_path), apply, cancel)?;
+            Ok(AudioDone::Imported(project, folder_path, report, apply))
+        });
+    }
+
+    /// Runs the card's task (its primary button).
+    pub fn run_audio_card(&mut self) {
+        match self.audio_card.task {
+            AudioTask::Export => self.audio_export(),
+            AudioTask::Import => self.audio_import(false),
+        }
+    }
+
+    /// Takes a finished Audio card job's result (from [`GuiState::tick`]).
+    pub(crate) fn audio_done(&mut self) {
+        let Some(done) = self.audio_slot.lock().ok().and_then(|mut s| s.take()) else {
+            return;
+        };
+        match done {
+            AudioDone::Exported(project, line) => {
+                self.audio_card.exported = Some((project, line));
+            }
+            AudioDone::Imported(project, folder_path, report, applied) => {
+                if applied {
+                    for pane in self.audio_panes.iter_mut().filter(|t| t.project == project) {
+                        pane.open = None;
+                        pane.load_error = None;
+                    }
+                    if let Some(files) = self.files.as_mut().filter(|f| f.project == project) {
+                        files.stamp = None;
+                    }
+                }
+                self.audio_card.import = Some((project, folder_path, report, applied));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peaks_follow_the_samples() {
+        let pcm = vec![vec![0i16, 16_384, -16_384, 0]];
+        assert_eq!(peaks(&pcm, 2), vec![(0.0, 0.5), (-0.5, 0.0)]);
+        assert!(peaks(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn the_form_turns_into_an_edit_in_trimmed_time() {
+        let item = AudioItem {
+            file: "f".into(),
+            wave: None,
+            name: "f".into(),
+            rate: 1000,
+            channels: 1,
+            samples: 1000,
+            looping: Some((200, 1000)),
+            tracks: Vec::new(),
+            used_by: Vec::new(),
+        };
+        let mut f = EditForm::of(&item, 1000);
+        assert_eq!(f.loop_range, (200, 1000));
+        f.trim = (100, 900);
+        assert_eq!(f.edit().looping, LoopChoice::At(100, 800));
+        f.looping = false;
+        assert_eq!(f.edit().looping, LoopChoice::Off);
+    }
+}

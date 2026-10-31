@@ -279,6 +279,8 @@ pub struct FilesView {
     pub categories: Vec<citrustool::front::kinds::Category>,
     /// The files CitrusTool-Texture edits (project-relative).
     pub texture_files: std::collections::BTreeSet<String>,
+    /// The files CitrusTool-Audio edits (project-relative).
+    pub audio_files: std::collections::BTreeSet<String>,
     /// The selected file's project-relative path.
     pub selected: Option<String>,
 }
@@ -401,6 +403,16 @@ pub struct GuiState {
     pub(crate) texture_job: bool,
     /// Where a running Textures card job puts its result.
     pub(crate) texture_slot: std::sync::Arc<std::sync::Mutex<Option<crate::texture::TextureDone>>>,
+    /// CitrusTool-Audio: the audio panes of projects.
+    pub audio_panes: Vec<crate::audio::AudioPane>,
+    /// The Audio card's fields and results.
+    pub audio_card: crate::audio::AudioCard,
+    /// The running action is an Audio card job.
+    pub(crate) audio_job: bool,
+    /// Where a running Audio card job puts its result.
+    pub(crate) audio_slot: std::sync::Arc<std::sync::Mutex<Option<crate::audio::AudioDone>>>,
+    /// Plays audio (silent until the app sets the system's output).
+    pub player: crate::player::Player,
 }
 
 /// A jump in the report view.
@@ -480,6 +492,11 @@ impl GuiState {
             texture_card: Default::default(),
             texture_job: false,
             texture_slot: Default::default(),
+            audio_panes: Vec::new(),
+            audio_card: Default::default(),
+            audio_job: false,
+            audio_slot: Default::default(),
+            player: crate::player::Player::silent(),
         }
     }
 
@@ -803,6 +820,7 @@ impl GuiState {
             Some(QuickAction::Files) => self.refresh_files(),
             Some(QuickAction::Text) => self.run_text_card(),
             Some(QuickAction::Textures) => self.run_texture_card(),
+            Some(QuickAction::Audio) => self.run_audio_card(),
             Some(_) => self.run_form(),
             None => {}
         }
@@ -875,9 +893,13 @@ impl GuiState {
                     let texture_files = citrustool_texture::project::TextureProject::open(&project)
                         .map(|t| t.files().into_iter().map(|f| f.path).collect())
                         .unwrap_or_default();
+                    let audio_files = citrustool_audio::project::AudioProject::open(&project)
+                        .map(|a| a.files().into_iter().map(|f| f.path).collect())
+                        .unwrap_or_default();
                     FilesView {
                         categories: categories(&tree),
                         texture_files,
+                        audio_files,
                         changes: citrustool::front::files::changes_only(&tree),
                         changed: citrustool::front::files::changed_count(&tree),
                         project,
@@ -1008,7 +1030,8 @@ impl GuiState {
         let files_job = std::mem::take(&mut self.files_job);
         let text_job = std::mem::take(&mut self.text_job);
         let texture_job = std::mem::take(&mut self.texture_job);
-        if text_job || texture_job {
+        let audio_job = std::mem::take(&mut self.audio_job);
+        if text_job || texture_job || audio_job {
             // a Text card job shows its result in the card and the status line, never a report
             self.status = Some(match &result {
                 Ok(outcome) => Status::Info(outcome.text.trim().to_string()),
@@ -1019,8 +1042,10 @@ impl GuiState {
             });
             if text_job {
                 self.text_done();
-            } else {
+            } else if texture_job {
                 self.texture_done();
+            } else {
+                self.audio_done();
             }
             return;
         }

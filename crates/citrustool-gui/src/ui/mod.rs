@@ -3,6 +3,7 @@
 //! for the selection in the middle ([`workbench`]), Setup for keys in a sheet ([`setup`]), and the
 //! running action at the bottom.
 
+mod audio;
 mod editor;
 mod expert;
 mod files;
@@ -173,6 +174,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     menu::sheet(ui, state);
     expert::draw(ui, state);
     texture::windows(ui, state);
+    audio::windows(ui, state);
 }
 
 /// The frame of a modal sheet: container-high with the window's corner, shadow and margin.
@@ -1461,6 +1463,7 @@ pub(crate) mod tests {
                     "Files (F)",
                     "Text (W)",
                     "Textures (G)",
+                    "Audio (A)",
                     "Code for Ghidra (E)",
                     "Info (I)",
                 ][..],
