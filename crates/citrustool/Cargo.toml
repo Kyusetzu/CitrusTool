@@ -6,7 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-# The shared test fixture (`front::testing`) for the TUI's and the GUI's tests.
+# The shared test fixture (`front::testing`) for the GUI's tests.
 test-support = ["citrus-core/test-support"]
 
 [dependencies]

@@ -1,8 +1,8 @@
 #!/bin/sh
 # Builds and installs CitrusTool from this checkout with cargo.
 #
-#   scripts/install.sh            all three programs: citrustool, citrustool-tui, citrustool-gui
-#   scripts/install.sh gui tui    only the named ones (cli, tui, gui)
+#   scripts/install.sh            both programs: citrustool and citrustool-gui
+#   scripts/install.sh gui        only the named ones (cli, gui)
 #
 # The programs go to cargo's bin folder (~/.cargo/bin unless CARGO_INSTALL_ROOT or CARGO_HOME
 # say otherwise). On Linux the GUI also gets a desktop entry and an icon in ~/.local/share, so it
@@ -38,16 +38,15 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 if [ "$#" -eq 0 ]; then
-    set -- cli tui gui
+    set -- cli gui
 fi
 
 for part in "$@"; do
     case "$part" in
         cli) crate=citrustool ;;
-        tui) crate=citrustool-tui ;;
         gui) crate=citrustool-gui ;;
         *)
-            echo "unknown part '$part' (expected cli, tui or gui)" >&2
+            echo "unknown part '$part' (expected cli or gui)" >&2
             exit 2
             ;;
     esac
@@ -56,6 +55,11 @@ for part in "$@"; do
 done
 
 bin_dir="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin"
+
+# the terminal UI is gone; an older install of it would linger and no longer be updated
+if [ -e "$bin_dir/citrustool-tui" ]; then
+    cargo uninstall citrustool-tui >/dev/null 2>&1 && echo "==> removed the old citrustool-tui"
+fi
 
 case " $* " in
     *" gui "*)

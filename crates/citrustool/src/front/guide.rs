@@ -1,6 +1,6 @@
 //! What the front ends say about the three jobs: unpacking a title, building a project back into
-//! something that runs, and what that needs. One place for every sentence, so the GUI and the TUI
-//! say the same.
+//! something that runs, and what that needs. One place for every sentence, so every screen
+//! says the same.
 
 use std::path::Path;
 
@@ -295,12 +295,6 @@ pub const GUI_ACTIONS: SetupActions = SetupActions {
     import: "\"Import key file…\"",
 };
 
-/// The TUI's keys.
-pub const TUI_ACTIONS: SetupActions = SetupActions {
-    dump: "d (use a console dump)",
-    import: "m (import a key file)",
-};
-
 /// The setup page: keys, seeds, and how to play what was built. `keys` is the key file's state:
 /// how many keys it holds, or `None` when it cannot be read; `actions` names the front end's
 /// setup actions.
@@ -494,7 +488,7 @@ mod tests {
             Path::new("/k/keys.txt"),
             None,
             true,
-            &TUI_ACTIONS,
+            &GUI_ACTIONS,
             None,
             Some(Path::new("/az")),
         );

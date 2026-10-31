@@ -81,7 +81,7 @@ pub(super) fn report(ui: &mut Ui, state: &mut GuiState, back: Option<&str>) {
         summary_card(ui, &p, summary);
         ui.add_space(8.0);
     }
-    // the verdict and its count of exceptions read as one line, as in the TUI; the count jumps
+    // the verdict and its count of exceptions read as one line; the count jumps
     // to the first exception
     let suffix = exception_suffix(report.exceptions());
     let verdict = match &report.result {

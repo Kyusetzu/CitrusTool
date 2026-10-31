@@ -14,8 +14,8 @@ On Linux the GUI needs a desktop session (X11 or Wayland) and a graphics driver 
 ## Linux: the install script
 
 ```sh
-scripts/install.sh            # citrustool, citrustool-tui and citrustool-gui
-scripts/install.sh gui        # only the GUI (parts: cli, tui, gui)
+scripts/install.sh            # citrustool and citrustool-gui
+scripts/install.sh gui        # only the GUI (parts: cli, gui)
 ```
 
 The script runs `cargo install --locked` for each program, which puts them in `~/.cargo/bin`
@@ -34,7 +34,6 @@ and the icon; your keys and settings stay.
 
 ```sh
 cargo install --locked --path crates/citrustool-gui
-cargo install --locked --path crates/citrustool-tui
 cargo install --locked --path crates/citrustool
 ```
 
@@ -48,11 +47,11 @@ CitrusTool ships no keys. They come from your own console, once:
 2. On the 3DS, start GodMode9, open the HOME menu, choose *Lua scripts…* and run `CitrusToolDump`.
    It only reads from the console and writes a new folder `0:/gm9/out/citrustool-<date>-<time>/`.
 3. Copy that folder to your computer.
-4. In the GUI open **Setup**, press **Use console dump…** and pick the folder. In the TUI
-   press `s`, then `d`. On the command line: `citrustool keys derive <folder>`.
+4. In the GUI open **Setup**, press **Use console dump…** and pick the folder.
+   On the command line: `citrustool keys derive <folder>`.
 
-Already have an `aes_keys.txt` from Azahar or Citra? Use **Import key file…** in Setup (`m` in the
-TUI, `citrustool keys import <file>` on the command line) instead.
+Already have an `aes_keys.txt` from Azahar or Citra? Use **Import key file…** in Setup (`citrustool keys import <file>` on the
+command line) instead.
 
 The keys land in CitrusTool's config folder:
 
@@ -67,22 +66,22 @@ The keys land in CitrusTool's config folder:
 
 ### Exporting the keys for an emulator
 
-**Setup → Export key file…** (TUI: `s`, then `e`; CLI: `citrustool keys export <file>`) writes
+**Setup → Export key file…** (CLI: `citrustool keys export <file>`) writes
 the keys to a file another emulator reads. There are two formats: Azahar's `keys.txt`, or Citra's
-`aes_keys.txt` (Tab in the TUI). An Azahar file replaces all of AzaharPlus's built-in keys. Keep the
+`aes_keys.txt`. An Azahar file replaces all of AzaharPlus's built-in keys. Keep the
 exported file as private as the key file itself.
 
 ## Homebrew
 
-Select a homebrew `.elf` (as devkitARM links it) and press **Create project** (TUI: `n`; CLI:
+Select a homebrew `.elf` (as devkitARM links it) and press **Create project** (CLI:
 `citrustool new`). That makes a project you can build For the emulator or For the console like any
 other. Icon, banner, RomFS folder and the ExHeader values are optional. Compressed code (an ExeFS
-`.code`) gets **Decompress** instead (TUI: `x`; CLI: `citrustool decompress`).
+`.code`) gets **Decompress** instead (CLI: `citrustool decompress`).
 
 ## Sending to the 3DS
 
 CitrusTool reaches the 3DS over your home network. Enter the console's address once in
-**Setup** under Console (`c` in the TUI); the address is shown on the 3DS by the programs below.
+**Setup** under Console; the address is shown on the 3DS by the programs below.
 **Test connection** checks it.
 
 - **Mods and CIA files over FTP** need [ftpd](https://github.com/mtheall/ftpd) running on the 3DS
@@ -101,8 +100,3 @@ CitrusTool reaches the 3DS over your home network. Enter the console's address o
 
 A mod folder that CitrusTool did not write is never replaced without asking. The settings live in
 `settings.toml` in the config folder; they hold no passwords.
-
-## TUI colours on a light terminal
-
-The TUI reads `COLORFGBG` to tell a light terminal from a dark one. Terminals that do not set it are
-treated as dark; start the TUI with `CITRUSTOOL_TUI_THEME=light citrustool-tui` instead.

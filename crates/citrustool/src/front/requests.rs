@@ -63,13 +63,11 @@ impl BuildKind {
     }
 }
 
-/// The names of the dialogs' fields, the same in every front end.
+/// The names of the dialogs' fields.
 pub mod field {
     pub const OUTPUT: &str = "Output";
     pub const CRYPTO: &str = "Crypto";
     pub const BUILD_AS: &str = "Build as";
-    pub const REPLACE: &str = "Replace";
-    pub const VERIFY: &str = "Verify";
 }
 
 /// Every build mode, in the order a front end offers them.

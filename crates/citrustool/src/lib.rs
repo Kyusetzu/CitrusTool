@@ -1,4 +1,4 @@
-//! The `citrustool` commands as a library: the CLI binary dispatches to them, and the TUI uses
+//! The `citrustool` commands as a library: the CLI binary dispatches to them, and the GUI uses
 //! [`ops`] to run them and show their reports.
 
 pub mod build_cmd;

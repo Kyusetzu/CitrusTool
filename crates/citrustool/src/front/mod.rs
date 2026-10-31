@@ -1,4 +1,4 @@
-//! Front-end logic without a toolkit, shared by the TUI and the GUI: actions on a worker thread,
+//! Front-end logic without a toolkit, used by the GUI: actions on a worker thread,
 //! the folder listing with title detection, and the extract and build requests.
 
 pub mod actions;

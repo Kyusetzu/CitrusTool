@@ -184,7 +184,7 @@ pub(super) fn sheet_frame(ui: &Ui, p: &Palette) -> Frame {
         .inner_margin(ui.spacing().window_margin)
 }
 
-/// Dropped files, the folder list's keys and the action letters (as in the TUI: X unpack,
+/// Dropped files, the folder list's keys and the action letters (X unpack,
 /// B build, I info, V verify, S setup, K key details). Keys only act while Setup is closed and no
 /// text field has the focus.
 fn input(ui: &mut Ui, state: &mut GuiState) {

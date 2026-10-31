@@ -43,7 +43,7 @@ impl QuickAction {
         }
     }
 
-    /// The key that chooses it (as in the TUI): decompressing is the code's unpacking.
+    /// The key that chooses it: decompressing is the code's unpacking.
     pub fn key(self) -> char {
         match self {
             QuickAction::Unpack | QuickAction::Decompress => 'X',

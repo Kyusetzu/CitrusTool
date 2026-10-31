@@ -1,5 +1,5 @@
 //! The commands as functions that return their report instead of printing it, shared by the CLI
-//! (which prints the report) and the TUI (which shows it).
+//! (which prints the report) and the GUI (which shows it).
 
 use std::io::Write;
 use std::path::Path;
@@ -31,7 +31,7 @@ impl Outcome {
 }
 
 /// Runs `f`. Outside a [`crate::notes::capture`] (the CLI) its notes go to stderr as they come;
-/// inside one (the TUI) they are collected into the outcome. When `f` fails, collected notes are
+/// inside one (the GUI) they are collected into the outcome. When `f` fails, collected notes are
 /// passed on to the outer capture before the error, so that none is lost.
 fn with_notes(f: impl FnOnce() -> Result<(String, Option<anyhow::Error>)>) -> Result<Outcome> {
     if !crate::notes::is_capturing() {

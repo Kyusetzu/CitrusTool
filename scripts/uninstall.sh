@@ -1,6 +1,6 @@
 #!/bin/sh
-# Removes what scripts/install.sh installed: the three programs and the GUI's desktop entry and
-# icon. Keys, the seed database and settings in ~/.config/citrustool stay where they are.
+# Removes what scripts/install.sh installed: the programs (and the terminal UI of older versions)
+# and the GUI's desktop entry and icon. Keys, the seed database and settings in ~/.config/citrustool stay where they are.
 set -eu
 
 if command -v cargo >/dev/null 2>&1; then
