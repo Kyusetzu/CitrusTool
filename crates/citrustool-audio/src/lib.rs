@@ -3,7 +3,11 @@
 //! writes the files that hold the audio, converts WAV, FLAC, OGG and MP3 for import, and exports
 //! and imports a folder of WAV files. Front ends hold no format logic; they call this crate.
 
+mod bin;
+pub mod csar;
 pub mod cstm;
+pub mod cwar;
+pub mod cwav;
 pub mod decode;
 pub mod dsp;
 pub mod edit;

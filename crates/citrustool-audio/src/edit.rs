@@ -223,10 +223,7 @@ mod tests {
     fn trim_gain_normalise_and_loop() {
         let mut a = audio(1, 1000, 8000);
         a.looping = Some((300, 1000));
-        let Prepared {
-            pcm,
-            looping: l,
-        } = apply(
+        let Prepared { pcm, looping: l } = apply(
             &a,
             &Edit {
                 trim: Some((100, 900)),

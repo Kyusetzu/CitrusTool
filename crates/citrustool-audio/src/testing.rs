@@ -123,3 +123,323 @@ pub fn cstm_bytes(
 ) -> Vec<u8> {
     cstm::write(&shell(pcm.len(), rate, tracks), pcm, loop_start).expect("a valid synthetic stream")
 }
+
+/// A wave archive of `waves` (CWAV bytes), as [`crate::cwar::replace`] writes one.
+pub fn cwar_bytes(waves: &[Vec<u8>]) -> Vec<u8> {
+    let mut shell = b"CWAR".to_vec();
+    shell.extend_from_slice(&0xFEFFu16.to_le_bytes());
+    shell.extend_from_slice(&0x40u16.to_le_bytes());
+    shell.extend_from_slice(&0x0100_0000u32.to_le_bytes());
+    shell.extend_from_slice(&0u32.to_le_bytes());
+    shell.extend_from_slice(&2u16.to_le_bytes());
+    shell.extend_from_slice(&[0, 0]);
+    for (kind, at) in [(0x6800u16, 0x40u32), (0x6801, 0x60)] {
+        shell.extend_from_slice(&kind.to_le_bytes());
+        shell.extend_from_slice(&[0, 0]);
+        shell.extend_from_slice(&at.to_le_bytes());
+        shell.extend_from_slice(&0x20u32.to_le_bytes());
+    }
+    shell.resize(0x40, 0);
+    let mut info = b"INFO".to_vec();
+    info.extend_from_slice(&0x20u32.to_le_bytes());
+    info.extend_from_slice(&(waves.len() as u32).to_le_bytes());
+    info.resize(0x20, 0);
+    let mut file = b"FILE".to_vec();
+    file.extend_from_slice(&0x20u32.to_le_bytes());
+    file.resize(0x20, 0);
+    // a shell with as many empty slots as waves, then every slot filled
+    let mut info_payload = vec![0u8; 4 + 12 * waves.len()];
+    info_payload[..4].copy_from_slice(&(waves.len() as u32).to_le_bytes());
+    for i in 0..waves.len() {
+        let e = 4 + 12 * i;
+        info_payload[e..e + 2].copy_from_slice(&0x1F00u16.to_le_bytes());
+        info_payload[e + 4..e + 8].copy_from_slice(&0x18u32.to_le_bytes());
+    }
+    let info = crate::cstm::block(b"INFO", 8, &info_payload);
+    let mut out = shell;
+    out[0x18..0x1C].copy_from_slice(&0x40u32.to_le_bytes());
+    out[0x1C..0x20].copy_from_slice(&(info.len() as u32).to_le_bytes());
+    out[0x24..0x28].copy_from_slice(&((0x40 + info.len()) as u32).to_le_bytes());
+    out.extend(info);
+    out.extend(file);
+    let changes: Vec<(usize, Vec<u8>)> = waves.iter().cloned().enumerate().collect();
+    crate::cwar::replace(&out, &changes).expect("a valid synthetic wave archive")
+}
+
+fn put_u32(v: &mut [u8], at: usize, x: u32) {
+    v[at..at + 4].copy_from_slice(&x.to_le_bytes());
+}
+
+/// A reference table: count, then (kind, offset from the table) for each entry, then the entries
+/// (each padded to 4).
+fn ref_table(entries: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![0u8; 4 + 8 * entries.len()];
+    put_u32(&mut out, 0, entries.len() as u32);
+    for (i, (kind, body)) in entries.iter().enumerate() {
+        let at = out.len();
+        out[4 + 8 * i..6 + 8 * i].copy_from_slice(&kind.to_le_bytes());
+        put_u32(&mut out, 8 + 8 * i, at as u32);
+        out.extend_from_slice(body);
+        out.resize(out.len().div_ceil(4) * 4, 0);
+    }
+    out
+}
+
+/// A file with a 0x40-byte header and `blocks` (kind, bytes), each padded to 0x20.
+fn container(magic: &[u8; 4], version: u32, blocks: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let mut out = magic.to_vec();
+    out.extend_from_slice(&0xFEFFu16.to_le_bytes());
+    out.extend_from_slice(&0x40u16.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(blocks.len() as u16).to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.resize(0x40, 0);
+    for (i, (kind, body)) in blocks.iter().enumerate() {
+        let at = out.len();
+        let size = body.len().div_ceil(0x20) * 0x20;
+        out[0x14 + 12 * i..0x16 + 12 * i].copy_from_slice(&kind.to_le_bytes());
+        put_u32(&mut out, 0x18 + 12 * i, at as u32);
+        put_u32(&mut out, 0x1C + 12 * i, size as u32);
+        out.extend_from_slice(body);
+        out.resize(at + size, 0);
+    }
+    let total = out.len() as u32;
+    put_u32(&mut out, 0xC, total);
+    out
+}
+
+/// A block: magic, size, then `payload` placed `head` bytes in.
+fn named_block(magic: &[u8; 4], head: usize, payload: &[u8]) -> Vec<u8> {
+    let mut out = magic.to_vec();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.resize(head, 0);
+    out.extend_from_slice(payload);
+    let size = out.len().div_ceil(0x20) * 0x20;
+    out.resize(size, 0);
+    put_u32(&mut out, 4, size as u32);
+    out
+}
+
+/// Files packed for a FILE block: each at a multiple of 0x20 from the payload's start at
+/// block + 0x20; returns the payload (from block + 8) and each file's offset from block + 8.
+fn pack(files: &[&[u8]]) -> (Vec<u8>, Vec<usize>) {
+    let mut payload = vec![0u8; 0x18];
+    let mut at = Vec::new();
+    for f in files {
+        payload.resize((payload.len() - 0x18).div_ceil(0x20) * 0x20 + 0x18, 0);
+        at.push(payload.len());
+        payload.extend_from_slice(f);
+    }
+    (payload, at)
+}
+
+/// A group (CGRP) embedding `files` (ID, bytes).
+pub fn cgrp_bytes(files: &[(u32, &[u8])]) -> Vec<u8> {
+    let bytes: Vec<&[u8]> = files.iter().map(|f| f.1).collect();
+    let (payload, at) = pack(&bytes);
+    let entries: Vec<(u16, Vec<u8>)> = files
+        .iter()
+        .zip(&at)
+        .map(|((id, f), o)| {
+            let mut e = vec![0u8; 16];
+            put_u32(&mut e, 0, *id);
+            e[4..6].copy_from_slice(&0x1F00u16.to_le_bytes());
+            put_u32(&mut e, 8, *o as u32);
+            put_u32(&mut e, 12, f.len() as u32);
+            (0x7900, e)
+        })
+        .collect();
+    let info = named_block(b"INFO", 8, &ref_table(&entries));
+    let file = named_block(b"FILE", 8, &payload);
+    let ex = named_block(b"INFX", 8, &[0u8; 8]);
+    container(
+        b"CGRP",
+        0x0101_0000,
+        &[(0x7800, info), (0x7801, file), (0x7802, ex)],
+    )
+}
+
+/// A CWSD whose wave table names `waves` (wave archive ID, index).
+pub fn cwsd_bytes(waves: &[(u32, u32)]) -> Vec<u8> {
+    wave_table_file(b"CWSD", 0x6800, waves)
+}
+
+/// A CBNK whose wave table names `waves` (wave archive ID, index).
+pub fn cbnk_bytes(waves: &[(u32, u32)]) -> Vec<u8> {
+    wave_table_file(b"CBNK", 0x5800, waves)
+}
+
+fn wave_table_file(magic: &[u8; 4], kind: u16, waves: &[(u32, u32)]) -> Vec<u8> {
+    let mut table = (waves.len() as u32).to_le_bytes().to_vec();
+    for (w, i) in waves {
+        table.extend_from_slice(&w.to_le_bytes());
+        table.extend_from_slice(&i.to_le_bytes());
+    }
+    let mut payload = vec![0u8; 0x10];
+    payload[..2].copy_from_slice(&0x0100u16.to_le_bytes());
+    put_u32(&mut payload, 4, 0x10);
+    payload.extend(table);
+    container(
+        magic,
+        0x0100_0000,
+        &[(kind, named_block(b"INFO", 8, &payload))],
+    )
+}
+
+/// The parts of a synthetic sound archive.
+pub struct ArchiveSpec {
+    /// Wave archives' CWARs: the first is embedded in the group and its own file entry points
+    /// into the group (as in ACNL); the second lives only in the group; the rest stand alone.
+    pub wave_archives: Vec<Vec<u8>>,
+}
+
+/// A sound archive: a sequence "SE_SEQ" playing bank "BANK_A" (wave archive 0), a wave sound
+/// "SE_WAVE" whose CWSD plays wave archive 1, a stream sound naming `stream/x.bcstm`, and group
+/// "GROUP_A" embedding wave archives 0 and 1.
+pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
+    let names = ["SE_SEQ", "BANK_A", "SE_WAVE", "GROUP_A", "STRM_X"];
+    let w = &spec.wave_archives;
+    assert!(w.len() >= 2);
+    // file IDs: 0 = warc 0, 1 = warc 1, 2 = CWSD, 3 = bank, 4 = group, 5 = stream, 6.. = warcs 2..
+    let cwsd = cwsd_bytes(&[(0x0500_0001, 0)]);
+    let bank = cbnk_bytes(&[(0x0500_0000, 0), (0x0500_0000, 1)]);
+    // wave archive 1 comes first, so resizing it moves wave archive 0 inside the group
+    let group = cgrp_bytes(&[(1, &w[1]), (0, &w[0])]);
+    let mut top: Vec<&[u8]> = vec![&cwsd, &bank, &group];
+    for extra in &w[2..] {
+        top.push(extra);
+    }
+    let (payload, at) = pack(&top);
+    // where warc 0 lies inside the group, from FILE + 8
+    let inner = crate::csar::test_group_offsets(&group);
+    let file_entry = |data: Option<(usize, usize)>| -> (u16, Vec<u8>) {
+        let mut e = vec![0u8; 8 + 12];
+        e[..2].copy_from_slice(&0x220Cu16.to_le_bytes());
+        put_u32(&mut e, 4, 8);
+        e[8..10].copy_from_slice(&0x1F00u16.to_le_bytes());
+        let (o, s) = data.map_or((u32::MAX, 0), |(o, s)| (o as u32, s as u32));
+        put_u32(&mut e, 12, o);
+        put_u32(&mut e, 16, s);
+        (0x220C, e)
+    };
+    let mut files = vec![
+        file_entry(Some((at[2] + inner[1], w[0].len()))),
+        file_entry(None),
+        file_entry(Some((at[0], cwsd.len()))),
+        file_entry(Some((at[1], bank.len()))),
+        file_entry(Some((at[2], group.len()))),
+        {
+            let mut e = vec![0u8; 8];
+            e[..2].copy_from_slice(&0x220Du16.to_le_bytes());
+            put_u32(&mut e, 4, 8);
+            e.extend_from_slice(b"stream/x.bcstm\0");
+            (0x220D, e)
+        },
+    ];
+    for (i, extra) in w[2..].iter().enumerate() {
+        files.push(file_entry(Some((at[3 + i], extra.len()))));
+    }
+    let sound = |file: u32, kind: u16, name: u32, detail: Vec<u8>| -> (u16, Vec<u8>) {
+        let mut e = vec![0u8; 0x1C];
+        put_u32(&mut e, 0, file);
+        e[0xC..0xE].copy_from_slice(&kind.to_le_bytes());
+        put_u32(&mut e, 0x10, 0x1C);
+        put_u32(&mut e, 0x14, 1);
+        put_u32(&mut e, 0x18, name);
+        e.extend(detail);
+        (0x2200, e)
+    };
+    let seq_detail = {
+        let mut d = vec![0u8; 8];
+        d[..2].copy_from_slice(&0x0100u16.to_le_bytes());
+        put_u32(&mut d, 4, 8);
+        d.extend_from_slice(&1u32.to_le_bytes());
+        d.extend_from_slice(&0x0300_0000u32.to_le_bytes());
+        d
+    };
+    let sounds = ref_table(&[
+        sound(0x0400_0000, 0x2203, 0, seq_detail),
+        sound(2, 0x2202, 2, vec![0u8; 8]),
+        sound(5, 0x2201, 4, vec![0u8; 8]),
+    ]);
+    let banks = {
+        let mut e = vec![0u8; 0x14];
+        put_u32(&mut e, 0, 3);
+        e[4..6].copy_from_slice(&0x0100u16.to_le_bytes());
+        put_u32(&mut e, 8, 0x14);
+        put_u32(&mut e, 0xC, 1);
+        put_u32(&mut e, 0x10, 1);
+        e.extend_from_slice(&1u32.to_le_bytes());
+        e.extend_from_slice(&0x0500_0000u32.to_le_bytes());
+        ref_table(&[(0x2206, e)])
+    };
+    let warc_files: Vec<u32> = [0, 1]
+        .into_iter()
+        .chain((0..w.len() - 2).map(|i| 6 + i as u32))
+        .collect();
+    let warcs = ref_table(
+        &warc_files
+            .iter()
+            .map(|f| {
+                let mut e = vec![0u8; 0xC];
+                put_u32(&mut e, 0, *f);
+                (0x2207, e)
+            })
+            .collect::<Vec<_>>(),
+    );
+    let groups = {
+        let mut e = vec![0u8; 0xC];
+        put_u32(&mut e, 0, 4);
+        put_u32(&mut e, 4, 1);
+        put_u32(&mut e, 8, 3);
+        ref_table(&[(0x2208, e)])
+    };
+    let files = ref_table(&files);
+    let empty = ref_table(&[]);
+    let tables: [(u16, &Vec<u8>); 8] = [
+        (0x2100, &sounds),
+        (0x2104, &empty),
+        (0x2101, &banks),
+        (0x2103, &warcs),
+        (0x2105, &groups),
+        (0x2102, &empty),
+        (0x2106, &files),
+        (0x220B, &empty),
+    ];
+    let mut info = vec![0u8; 64];
+    for (i, (kind, t)) in tables.iter().enumerate() {
+        info.resize(info.len().div_ceil(4) * 4, 0);
+        let at = info.len();
+        info[8 * i..8 * i + 2].copy_from_slice(&kind.to_le_bytes());
+        put_u32(&mut info, 8 * i + 4, at as u32);
+        info.extend_from_slice(t);
+    }
+    let strg = {
+        let mut table = vec![0u8; 4 + 12 * names.len()];
+        put_u32(&mut table, 0, names.len() as u32);
+        for (i, n) in names.iter().enumerate() {
+            let at = table.len();
+            table[4 + 12 * i..6 + 12 * i].copy_from_slice(&0x1F01u16.to_le_bytes());
+            put_u32(&mut table, 8 + 12 * i, at as u32);
+            put_u32(&mut table, 12 + 12 * i, n.len() as u32 + 1);
+            table.extend_from_slice(n.as_bytes());
+            table.push(0);
+        }
+        let mut p = vec![0u8; 16];
+        p[..2].copy_from_slice(&0x2400u16.to_le_bytes());
+        put_u32(&mut p, 4, 16);
+        p[8..10].copy_from_slice(&0x2401u16.to_le_bytes());
+        p.extend(table);
+        p
+    };
+    container(
+        b"CSAR",
+        0x0203_0000,
+        &[
+            (0x2000, named_block(b"STRG", 8, &strg)),
+            (0x2001, named_block(b"INFO", 8, &info)),
+            (0x2002, named_block(b"FILE", 8, &payload[..])),
+        ],
+    )
+}

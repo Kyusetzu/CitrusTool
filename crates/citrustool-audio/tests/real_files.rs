@@ -101,3 +101,64 @@ fn every_stream_decodes_and_a_re_encode_sounds_the_same() {
         assert!(worst > 25.0, "worst SNR {worst:.1}");
     }
 }
+
+#[test]
+fn every_archive_wave_decodes_and_a_replace_keeps_every_other_file() {
+    use citrustool_audio::{csar, cwar, cwav};
+    use std::collections::HashMap;
+    for romfs in romfs() {
+        let mut files = Vec::new();
+        walk(&romfs, &mut files);
+        files.retain(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("bcsar"))
+        });
+        assert_eq!(files.len(), 1, "{}", romfs.display());
+        let b = std::fs::read(&files[0]).unwrap();
+        let a = csar::read(&b).unwrap();
+        let waves = a.waves(&b).unwrap();
+        let named = waves
+            .iter()
+            .filter(|w| !w.name.starts_with("WARC_"))
+            .count();
+        let mut decoded = 0;
+        for warc in &a.wave_archives {
+            let Some(bytes) = a.file(&b, warc.file) else {
+                continue;
+            };
+            for (at, size) in cwar::waves(bytes).unwrap() {
+                let (w, pcm) = cwav::decode(&bytes[at..at + size]).unwrap();
+                assert!(pcm.iter().all(|c| c.len() == w.samples as usize));
+                decoded += 1;
+            }
+        }
+        assert_eq!(decoded, waves.len());
+        eprintln!(
+            "{}: {} sounds, {} waves ({} named by a user), {} streams named",
+            romfs.display(),
+            a.sounds.len(),
+            waves.len(),
+            named,
+            a.streams().len()
+        );
+        // replace the first wave of the first wave archive inside a group, else the first one
+        let target = a
+            .wave_archives
+            .iter()
+            .find(|w| a.groups.iter().any(|g| g.embeds(w.file)))
+            .unwrap_or(&a.wave_archives[0])
+            .file;
+        let old = a.file(&b, target).unwrap().to_vec();
+        let new_wave = cwav::write(0x0201_0000, 32_728, &[vec![1000; 20_000]], None).unwrap();
+        let new = cwar::replace(&old, &[(0, new_wave)]).unwrap();
+        let out = csar::replace(&b, &a, &HashMap::from([(target, new.clone())])).unwrap();
+        let back = csar::read(&out).unwrap();
+        assert_eq!(back.file(&out, target).unwrap(), &new[..]);
+        for id in 0..a.files.len() as u32 {
+            if id != target && !a.groups.iter().any(|g| g.file == id && g.embeds(target)) {
+                assert_eq!(back.file(&out, id), a.file(&b, id), "file {id}");
+            }
+        }
+        assert_eq!(back.waves(&out).unwrap().len(), waves.len());
+    }
+}

@@ -5,6 +5,7 @@
 //! version, tracks and every field CitrusTool does not change stay as they were.
 
 use crate::AudioError;
+use crate::bin::Reader;
 use crate::dsp::{self, Coefs};
 
 const WHAT: &str = "BCSTM";
@@ -52,63 +53,10 @@ struct Layout {
     last_padded: usize,
 }
 
-struct Reader<'a> {
-    b: &'a [u8],
-}
-
-impl Reader<'_> {
-    fn bad(why: impl Into<String>) -> AudioError {
-        AudioError::format(WHAT, why)
-    }
-    fn get<const N: usize>(&self, at: usize) -> Result<[u8; N], AudioError> {
-        at.checked_add(N)
-            .and_then(|end| self.b.get(at..end))
-            .map(|s| s.try_into().expect("length checked"))
-            .ok_or_else(|| Self::bad(format!("ends before offset {at:#x}")))
-    }
-    fn u8(&self, at: usize) -> Result<u8, AudioError> {
-        Ok(self.get::<1>(at)?[0])
-    }
-    fn u16(&self, at: usize) -> Result<u16, AudioError> {
-        Ok(u16::from_le_bytes(self.get(at)?))
-    }
-    fn u32(&self, at: usize) -> Result<u32, AudioError> {
-        Ok(u32::from_le_bytes(self.get(at)?))
-    }
-    fn i16(&self, at: usize) -> Result<i16, AudioError> {
-        Ok(i16::from_le_bytes(self.get(at)?))
-    }
-    fn usize(&self, at: usize) -> Result<usize, AudioError> {
-        Ok(self.u32(at)? as usize)
-    }
-    /// A reference (type, offset) at `at`, its offset taken from `base`; `None` when it is null.
-    fn reference(&self, at: usize, base: usize) -> Result<Option<(u16, usize)>, AudioError> {
-        let (kind, offset) = (self.u16(at)?, self.u32(at + 4)?);
-        if kind == 0 || offset == u32::MAX {
-            return Ok(None);
-        }
-        Ok(Some((kind, base + offset as usize)))
-    }
-    /// The entries of the reference table at `at`.
-    fn table(&self, at: usize) -> Result<Vec<usize>, AudioError> {
-        let count = self.usize(at)?;
-        if count > 64 {
-            return Err(Self::bad(format!("a table of {count} entries")));
-        }
-        (0..count)
-            .map(|i| {
-                self.reference(at + 4 + 8 * i, at)?
-                    .map(|(_, o)| o)
-                    .ok_or_else(|| Self::bad("a null table entry"))
-            })
-            .collect()
-    }
-}
-
 fn layout(b: &[u8]) -> Result<Layout, AudioError> {
-    let r = Reader { b };
+    let r = Reader::new(WHAT, b);
     if r.get::<4>(0)? != *b"CSTM" || r.u16(4)? != 0xFEFF {
-        return Err(Reader::bad("not a little-endian CSTM file"));
+        return Err(r.bad("not a little-endian CSTM file"));
     }
     let version = r.u32(8)?;
     let sections = usize::from(r.u16(0x10)?);
@@ -121,15 +69,15 @@ fn layout(b: &[u8]) -> Result<Layout, AudioError> {
         }
     }
     let [Some(info), Some(_), Some(data)] = found else {
-        return Err(Reader::bad("missing its INFO, SEEK or DATA block"));
+        return Err(r.bad("missing its INFO, SEEK or DATA block"));
     };
     if r.get::<4>(info.0)? != *b"INFO" || r.get::<4>(data.0)? != *b"DATA" {
-        return Err(Reader::bad("a block without its magic"));
+        return Err(r.bad("a block without its magic"));
     }
     let base = info.0 + 8;
     let (_, stream_info) = r
         .reference(base, base)?
-        .ok_or_else(|| Reader::bad("no stream info"))?;
+        .ok_or_else(|| r.bad("no stream info"))?;
     let si = stream_info;
     let (codec, looping, channels) = (r.u8(si)?, r.u8(si + 1)? != 0, usize::from(r.u8(si + 2)?));
     let f = |i: usize| r.usize(si + 4 + 4 * i);
@@ -137,7 +85,7 @@ fn layout(b: &[u8]) -> Result<Layout, AudioError> {
     let (blocks, block_size, block_samples) = (f(3)?, f(4)?, f(5)?);
     let (last_size, last_samples, last_padded) = (f(6)?, f(7)?, f(8)?);
     if channels == 0 || channels > 16 || rate == 0 || blocks == 0 || block_samples == 0 {
-        return Err(Reader::bad("an empty or impossible stream"));
+        return Err(r.bad("an empty or impossible stream"));
     }
     if codec > 2 {
         return Err(AudioError::Unsupported(format!("codec {codec}")));
@@ -148,14 +96,14 @@ fn layout(b: &[u8]) -> Result<Layout, AudioError> {
         || last_padded < last_size
         || need > b.len()
     {
-        return Err(Reader::bad("block sizes that do not add up"));
+        return Err(r.bad("block sizes that do not add up"));
     }
     let mut tracks = Vec::new();
     if let Some((_, table)) = r.reference(base + 8, base)? {
         for t in r.table(table)? {
             let (_, indices) = r
                 .reference(t + 4, t)?
-                .ok_or_else(|| Reader::bad("a track without channels"))?;
+                .ok_or_else(|| r.bad("a track without channels"))?;
             let count = r.usize(indices)?.min(16);
             tracks.push(Track {
                 volume: r.u8(t)?,
@@ -170,12 +118,10 @@ fn layout(b: &[u8]) -> Result<Layout, AudioError> {
     }
     let (_, table) = r
         .reference(base + 16, base)?
-        .ok_or_else(|| Reader::bad("no channel table"))?;
+        .ok_or_else(|| r.bad("no channel table"))?;
     let entries = r.table(table)?;
     if entries.len() != channels {
-        return Err(Reader::bad(
-            "a channel table that does not match the channel count",
-        ));
+        return Err(r.bad("a channel table that does not match the channel count"));
     }
     let dsp = entries
         .iter()
@@ -187,7 +133,7 @@ fn layout(b: &[u8]) -> Result<Layout, AudioError> {
                 Some(d) => {
                     r.get::<0x2E>(*d)?;
                 }
-                None => return Err(Reader::bad("a DSP-ADPCM channel without its coefficients")),
+                None => return Err(r.bad("a DSP-ADPCM channel without its coefficients")),
             }
         }
     }
@@ -252,7 +198,7 @@ pub fn decode(b: &[u8]) -> Result<(Stream, Vec<Vec<i16>>), AudioError> {
                 .collect(),
             _ => {
                 let d = l.dsp[c].expect("checked in layout");
-                let r = Reader { b };
+                let r = Reader::new(WHAT, b);
                 dsp::decode(
                     &bytes,
                     &coefs_at(b, d),
@@ -409,7 +355,7 @@ pub fn write(
 }
 
 /// A block: magic, size, `payload` after `head` header bytes, padded to 0x20.
-fn block(magic: &[u8; 4], head: usize, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn block(magic: &[u8; 4], head: usize, payload: &[u8]) -> Vec<u8> {
     let size = (head + payload.len()).div_ceil(0x20) * 0x20;
     let mut out = Vec::with_capacity(size);
     out.extend_from_slice(magic);
