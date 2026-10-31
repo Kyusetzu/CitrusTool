@@ -419,37 +419,123 @@ pub fn encode(format: Format, image: &Rgba) -> Result<Vec<u8>, TextureError> {
     Ok(out)
 }
 
-/// `image` halved (each 2×2 averaged), but never below 8 in a direction.
-pub fn halve(image: &Rgba) -> Rgba {
-    let w = (image.width / 2).max(8).min(image.width);
-    let h = (image.height / 2).max(8).min(image.height);
-    let (sx, sy) = (image.width / w, image.height / h);
-    let mut out = Rgba::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let mut sum = [0u32; 4];
-            for dy in 0..sy {
-                for dx in 0..sx {
-                    let p = image.get(x * sx + dx, y * sy + dy);
-                    for k in 0..4 {
-                        sum[k] += u32::from(p[k]);
-                    }
+/// `image` scaled down to `width`×`height` for a mipmap: a Lanczos-3 filter in linear light on
+/// premultiplied alpha, so a checkerboard turns light grey (not sRGB 128) and transparent pixels
+/// do not darken the edges next to them.
+pub fn shrink(image: &Rgba, width: usize, height: usize) -> Rgba {
+    let to_linear: Vec<f32> = (0..256)
+        .map(|v| {
+            let c = v as f32 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        })
+        .collect();
+    let to_srgb = |c: f32| {
+        let c = c.clamp(0.0, 1.0);
+        let v = if c <= 0.0031308 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (v * 255.0).round() as u8
+    };
+    let src: Vec<[f32; 4]> = image
+        .pixels
+        .iter()
+        .map(|p| {
+            let a = f32::from(p[3]) / 255.0;
+            [
+                to_linear[usize::from(p[0])] * a,
+                to_linear[usize::from(p[1])] * a,
+                to_linear[usize::from(p[2])] * a,
+                a,
+            ]
+        })
+        .collect();
+    let rows = resample(&src, image.width, image.height, width, true);
+    let both = resample(&rows, width, image.height, height, false);
+    let mut out = Rgba::new(width, height);
+    for (o, p) in out.pixels.iter_mut().zip(&both) {
+        let a = p[3].clamp(0.0, 1.0);
+        *o = if a <= 0.0 {
+            [0, 0, 0, 0]
+        } else {
+            [
+                to_srgb(p[0] / a),
+                to_srgb(p[1] / a),
+                to_srgb(p[2] / a),
+                (a * 255.0).round() as u8,
+            ]
+        };
+    }
+    out
+}
+
+/// One direction of [`shrink`]: `src` (`w`×`h`) to `to` columns (`across`) or rows.
+fn resample(src: &[[f32; 4]], w: usize, h: usize, to: usize, across: bool) -> Vec<[f32; 4]> {
+    let from = if across { w } else { h };
+    let lanczos = |x: f32| {
+        let x = x.abs();
+        if x < 1e-6 {
+            1.0
+        } else if x >= 3.0 {
+            0.0
+        } else {
+            let px = std::f32::consts::PI * x;
+            3.0 * px.sin() * (px / 3.0).sin() / (px * px)
+        }
+    };
+    let scale = (from as f32 / to as f32).max(1.0);
+    // each output position's taps: (source index, weight), the weights summing to 1
+    let taps: Vec<Vec<(usize, f32)>> = (0..to)
+        .map(|i| {
+            let centre = (i as f32 + 0.5) * from as f32 / to as f32 - 0.5;
+            let reach = (3.0 * scale).ceil() as isize;
+            let mid = centre.floor() as isize;
+            let mut taps: Vec<(usize, f32)> = (mid - reach..=mid + reach + 1)
+                .map(|j| {
+                    let at = j.clamp(0, from as isize - 1) as usize;
+                    (at, lanczos((j as f32 - centre) / scale))
+                })
+                .filter(|&(_, wt)| wt != 0.0)
+                .collect();
+            let sum: f32 = taps.iter().map(|t| t.1).sum();
+            taps.iter_mut().for_each(|t| t.1 /= sum);
+            taps
+        })
+        .collect();
+    let (ow, oh) = if across { (to, h) } else { (w, to) };
+    let mut out = vec![[0.0; 4]; ow * oh];
+    for y in 0..oh {
+        for x in 0..ow {
+            let (i, line) = if across { (x, y) } else { (y, x) };
+            let mut sum = [0.0f32; 4];
+            for &(at, wt) in &taps[i] {
+                let p = if across {
+                    src[line * w + at]
+                } else {
+                    src[at * w + line]
+                };
+                for k in 0..4 {
+                    sum[k] += p[k] * wt;
                 }
             }
-            let n = (sx * sy) as u32;
-            out.set(x, y, sum.map(|s| ((s + n / 2) / n) as u8));
+            out[y * ow + x] = sum;
         }
     }
     out
 }
 
-/// All `levels` levels' bytes for `image`, the smaller levels made by halving.
+/// All `levels` levels' bytes for `image`, each smaller level scaled down from `image` itself.
 pub fn encode_levels(format: Format, image: &Rgba, levels: u32) -> Result<Vec<u8>, TextureError> {
     let mut out = encode(format, image)?;
-    let mut level = image.clone();
-    for _ in 1..levels.max(1) {
-        level = halve(&level);
-        out.extend(encode(format, &level)?);
+    for level in 1..levels.max(1) {
+        let (w, h) = level_size(image.width, image.height, level);
+        let (w, h) = (w.min(image.width), h.min(image.height));
+        out.extend(encode(format, &shrink(image, w, h))?);
     }
     Ok(out)
 }
@@ -549,6 +635,47 @@ mod tests {
         assert_eq!(data_size(Format::L8, 16, 8, 3), 16 * 8 + 8 * 8 + 8 * 8);
         let bytes = encode_levels(Format::Rgb565, &gradient(32, 16), 3).unwrap();
         assert_eq!(bytes.len(), data_size(Format::Rgb565, 32, 16, 3));
+    }
+
+    #[test]
+    fn mipmaps_mix_in_linear_light() {
+        // a black and white checkerboard is light grey to the eye, not sRGB 128
+        let mut image = Rgba::new(16, 16);
+        for y in 0..16 {
+            for x in 0..16 {
+                let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+                image.set(x, y, [v, v, v, 255]);
+            }
+        }
+        let small = shrink(&image, 8, 8);
+        let p = small.get(3, 3);
+        assert!((180..=195).contains(&p[0]), "{p:?}");
+        assert_eq!(p[3], 255);
+    }
+
+    #[test]
+    fn transparent_pixels_do_not_darken_mipmaps() {
+        // white leaves on fully transparent black: the edge stays white, only less opaque
+        let mut image = Rgba::new(16, 16);
+        for y in 0..16 {
+            for x in 0..8 {
+                image.set(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let small = shrink(&image, 8, 8);
+        let edge = small.get(3, 4);
+        assert!(edge[3] > 0 && edge[3] < 255, "{edge:?}");
+        assert!(edge[0] >= 250, "{edge:?}");
+        assert_eq!(small.get(7, 4)[3], 0);
+    }
+
+    #[test]
+    fn every_level_comes_from_the_full_image() {
+        let image = gradient(64, 32);
+        let bytes = encode_levels(Format::Rgba8, &image, 3).unwrap();
+        let start = data_size(Format::Rgba8, 64, 32, 2);
+        let third = decode(Format::Rgba8, &bytes[start..], 16, 8).unwrap();
+        assert_eq!(third, shrink(&image, 16, 8));
     }
 
     #[test]

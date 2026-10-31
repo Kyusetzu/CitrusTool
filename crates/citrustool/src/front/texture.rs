@@ -34,6 +34,9 @@ pub fn export_summary(report: &ExportReport, out: &Path) -> String {
         text.push_str(&format!("not exported: {file}: {why}\n"));
     }
     text.push_str(
+        "note: only the full-size image is exported; on import the mipmaps are rebuilt from it\n",
+    );
+    text.push_str(
         "note: alpha is exported as stored; many model textures use it as a mask, not as transparency\n",
     );
     text
@@ -63,4 +66,15 @@ pub fn import_summary(report: &ImportReport, applied: bool) -> String {
         text.push_str("dry run: nothing was written (--apply writes)\n");
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_export_says_mipmaps_are_rebuilt() {
+        let text = export_summary(&ExportReport::default(), Path::new("out"));
+        assert!(text.contains("mipmaps"), "{text}");
+    }
 }
