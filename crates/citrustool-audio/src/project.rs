@@ -374,9 +374,22 @@ impl AudioProject {
     pub fn replace_all(&self, changes: &[(AudioItem, Audio, Edit)]) -> Result<(), AudioError> {
         let mut prepared = Vec::new();
         let mut sources = Vec::new();
+        // whether each item looped as unpacked (not as last imported)
+        let mut originals: HashMap<&str, Vec<AudioItem>> = HashMap::new();
+        for (item, _, _) in changes {
+            if !originals.contains_key(item.file.as_str()) {
+                let holder = self.holder(&item.file)?;
+                let items = items_of(&item.file, holder, &self.read_original(&item.file)?)?;
+                originals.insert(item.file.as_str(), items);
+            }
+        }
         for (item, audio, edit) in changes {
             let mut converted = edit::convert(audio, item.rate, &item.layout())?;
-            if converted.looping.is_none() && item.looping.is_some() {
+            let looped = originals[item.file.as_str()]
+                .iter()
+                .find(|o| o.wave == item.wave)
+                .map_or(item.looping.is_some(), |o| o.looping.is_some());
+            if converted.looping.is_none() && looped {
                 converted.looping = Some((0, converted.len()));
             }
             prepared.push((item.clone(), edit::apply(&converted, edit)?));
@@ -580,45 +593,9 @@ fn pcm_of(item: &AudioItem, holder: Holder, bytes: &[u8]) -> Result<Vec<Vec<i16>
 pub(crate) mod tests {
     use super::*;
     use crate::edit::LoopChoice;
-    use crate::testing::{ArchiveSpec, csar_bytes, cstm_bytes, cwar_bytes, tone};
+    use crate::testing::tone;
 
-    pub(crate) const STREAM: &str = "0000/romfs/Sound/stream/town.bcstm";
-    pub(crate) const ARCHIVE: &str = "0000/romfs/Sound/game.bcsar";
-
-    fn warc(len: usize) -> Vec<u8> {
-        let w = cwav::write(
-            0x0201_0000,
-            16_000,
-            &[tone(len, 16_000, 300.0, 9000.0)],
-            None,
-        )
-        .unwrap();
-        cwar_bytes(&[w.clone(), w])
-    }
-
-    pub(crate) fn sample() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("citrus.toml"),
-            "[[content]]\nfolder = \"0000\"\n",
-        )
-        .unwrap();
-        let ch = tone(30_000, 32_728, 440.0, 9000.0);
-        let stream = cstm_bytes(&[ch.clone(), ch], 32_728, Some(&[&[0, 1]]), Some(14_336));
-        let archive = csar_bytes(&ArchiveSpec {
-            wave_archives: vec![warc(300), warc(400), warc(500)],
-        });
-        for (rel, bytes) in [
-            (STREAM, stream),
-            (ARCHIVE, archive),
-            ("0000/romfs/notes.txt", b"x".to_vec()),
-        ] {
-            let path = dir.path().join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, bytes).unwrap();
-        }
-        dir
-    }
+    pub(crate) use crate::testing::{ARCHIVE, STREAM, sample_project as sample};
 
     fn stereo(len: usize, rate: u32) -> Audio {
         let c: Vec<f32> = tone(len, rate, 220.0, 16_000.0)
@@ -683,6 +660,9 @@ pub(crate) mod tests {
         .unwrap();
         let edited = p.items(STREAM).unwrap().remove(0);
         assert_eq!((edited.samples, edited.looping), (20_000, None));
+        // a new import without a loop of its own loops whole: the stream looped as unpacked
+        p.replace(&edited, &stereo(10_000, 32_728), &Edit::default()).unwrap();
+        assert_eq!(p.items(STREAM).unwrap()[0].looping, Some((0, 10_000)));
         assert!(p.restore(STREAM).unwrap());
         assert_eq!(p.items(STREAM).unwrap()[0], item);
         assert!(p.source(&item).is_none());

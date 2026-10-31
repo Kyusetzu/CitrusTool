@@ -2,6 +2,7 @@
 //! the folder listing with title detection, and the extract and build requests.
 
 pub mod actions;
+pub mod audio;
 pub mod files;
 pub mod guide;
 pub mod jobs;

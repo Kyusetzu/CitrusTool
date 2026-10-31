@@ -443,3 +443,43 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
         ],
     )
 }
+
+/// A stream in [`sample_project`]: two channels, one track, looping from 14,336.
+pub const STREAM: &str = "0000/romfs/Sound/stream/town.bcstm";
+/// The sound archive in [`sample_project`] (see [`csar_bytes`]).
+pub const ARCHIVE: &str = "0000/romfs/Sound/game.bcsar";
+
+fn sample_warc(len: usize) -> Vec<u8> {
+    let w = crate::cwav::write(
+        0x0201_0000,
+        16_000,
+        &[tone(len, 16_000, 300.0, 9000.0)],
+        None,
+    )
+    .expect("a valid wave");
+    cwar_bytes(&[w.clone(), w])
+}
+
+/// An unpacked project with [`STREAM`], [`ARCHIVE`] and a text file.
+pub fn sample_project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let write = |rel: &str, bytes: &[u8]| {
+        let path = dir.path().join(rel);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("a folder");
+        std::fs::write(path, bytes).expect("a file");
+    };
+    write("citrus.toml", b"[[content]]\nfolder = \"0000\"\n");
+    let ch = tone(30_000, 32_728, 440.0, 9000.0);
+    write(
+        STREAM,
+        &cstm_bytes(&[ch.clone(), ch], 32_728, Some(&[&[0, 1]]), Some(14_336)),
+    );
+    write(
+        ARCHIVE,
+        &csar_bytes(&ArchiveSpec {
+            wave_archives: vec![sample_warc(300), sample_warc(400), sample_warc(500)],
+        }),
+    );
+    write("0000/romfs/notes.txt", b"x");
+    dir
+}

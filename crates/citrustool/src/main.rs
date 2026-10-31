@@ -5,8 +5,9 @@ use clap::{Parser, Subcommand};
 
 use citrustool::keys_cmd::ExportFormat;
 use citrustool::{
-    build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, files_cmd, info_cmd, is_cancelled,
-    keys_cmd, layeredfs_cmd, new_cmd, send_cmd, signals, text_cmd, texture_cmd, verify_cmd,
+    audio_cmd, build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, files_cmd, info_cmd,
+    is_cancelled, keys_cmd, layeredfs_cmd, new_cmd, send_cmd, signals, text_cmd, texture_cmd,
+    verify_cmd,
 };
 
 #[derive(Parser)]
@@ -212,6 +213,9 @@ enum Command {
     /// Game textures (CitrusTool-Texture): list, export as PNG, import changed PNGs, restore
     #[command(subcommand)]
     Texture(TextureCommand),
+    /// Music and sound effects (CitrusTool-Audio): list, export as WAV, import, replace, restore
+    #[command(subcommand)]
+    Audio(AudioCommand),
     /// Work with the key file
     #[command(subcommand)]
     Keys(KeysCommand),
@@ -278,6 +282,85 @@ enum TextureCommand {
         apply: bool,
     },
     /// Put a texture file back as unpacked
+    Restore {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AudioCommand {
+    /// List the project's music streams and sound archives, or with FILE its items
+    List {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// An audio file (project-relative path)
+        #[arg(value_name = "FILE")]
+        file: Option<String>,
+    },
+    /// Export music and effects as WAV files with an audio.toml for importing them back
+    Export {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// The folder to write (new or empty)
+        #[arg(short, long, value_name = "FOLDER")]
+        output: PathBuf,
+        /// Only files whose project-relative path starts with this
+        #[arg(long, value_name = "PATH")]
+        only: Option<String>,
+        /// Only files changed since unpacking
+        #[arg(long)]
+        changed: bool,
+        /// Only the music streams
+        #[arg(long)]
+        streams: bool,
+        /// Only the sound effects (the sound archive's waves)
+        #[arg(long)]
+        effects: bool,
+        /// Export into a folder that is not empty
+        #[arg(long)]
+        force: bool,
+    },
+    /// Import the changed files of an export folder (WAV, or FLAC/OGG/MP3 of the same name): shows what changes, writes with --apply
+    Import {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// The export folder
+        #[arg(value_name = "FOLDER")]
+        folder: PathBuf,
+        /// Write the changes
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Replace one item with an audio file (WAV, FLAC, OGG, MP3), or without SOURCE edit it as it is
+    Replace {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// A stream's path, or an archive wave as PATH#NAME/003 (see `audio list`)
+        #[arg(value_name = "ITEM")]
+        item: String,
+        /// The new audio; converted to the item's rate and channels
+        #[arg(value_name = "SOURCE")]
+        source: Option<PathBuf>,
+        /// Loop from..to: samples (14336), seconds (12.5) or m:ss.mmm
+        #[arg(long = "loop", value_name = "FROM..TO")]
+        looping: Option<String>,
+        /// Do not loop
+        #[arg(long, conflicts_with = "looping")]
+        no_loop: bool,
+        /// Keep only from..to (in the source's time)
+        #[arg(long, value_name = "FROM..TO")]
+        trim: Option<String>,
+        /// Change the level in dB (negative is quieter)
+        #[arg(long, value_name = "DB", allow_hyphen_values = true)]
+        gain: Option<f32>,
+        /// Bring the loudest sample just below full scale
+        #[arg(long, conflicts_with = "gain")]
+        normalise: bool,
+    },
+    /// Put an audio file back as unpacked
     Restore {
         #[arg(value_name = "PROJECT")]
         project: PathBuf,
@@ -435,6 +518,58 @@ enum BuildAs {
     Cia,
     /// A CCI (CIA projects of games only)
     Cci,
+}
+
+fn run_audio(command: AudioCommand) -> anyhow::Result<()> {
+    match command {
+        AudioCommand::List { project, file } => audio_cmd::run_list(&project, file.as_deref()),
+        AudioCommand::Export {
+            project,
+            output,
+            only,
+            changed,
+            streams,
+            effects,
+            force,
+        } => audio_cmd::run_export(
+            &project,
+            &output,
+            &audio_cmd::ExportChoice {
+                prefix: only.as_deref(),
+                changed,
+                streams,
+                effects,
+                force,
+            },
+        ),
+        AudioCommand::Import {
+            project,
+            folder,
+            apply,
+        } => audio_cmd::run_import(&project, &folder, apply),
+        AudioCommand::Replace {
+            project,
+            item,
+            source,
+            looping,
+            no_loop,
+            trim,
+            gain,
+            normalise,
+        } => audio_cmd::run_replace(
+            &project,
+            &item,
+            source.as_deref(),
+            &audio_cmd::EditFlags {
+                looping: looping.as_deref(),
+                no_loop,
+                trim: trim.as_deref(),
+                gain,
+                normalise,
+            },
+        ),
+        AudioCommand::Restore { project, file } => audio_cmd::run_restore(&project, &file),
+    }
 }
 
 fn run_texture(command: TextureCommand) -> anyhow::Result<()> {
@@ -603,6 +738,7 @@ fn main() -> ExitCode {
         ),
         Command::Text(command) => run_text(command),
         Command::Texture(command) => run_texture(command),
+        Command::Audio(command) => run_audio(command),
         Command::Keys(KeysCommand::Status { keys }) => keys_cmd::run_status(keys.as_deref()),
         Command::Keys(KeysCommand::Import { file, force }) => keys_cmd::run_import(&file, force),
         Command::Keys(KeysCommand::Export {

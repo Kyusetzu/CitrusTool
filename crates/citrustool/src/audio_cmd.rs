@@ -1,0 +1,299 @@
+//! `citrustool audio`: list, export, import and replace a project's music and sound effects, and
+//! restore files.
+
+use std::io::{self, Write};
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use citrus_core::output::Cancel;
+use citrustool_audio::edit::{Edit, LoopChoice};
+use citrustool_audio::folder::{self, Filter};
+
+use crate::front::audio::{export_summary, holder_word, import_summary, open, parse_range};
+use crate::front::text::count;
+
+fn print(text: String) -> Result<()> {
+    io::stdout().write_all(text.as_bytes())?;
+    Ok(())
+}
+
+/// The audio files, or with `file` its items.
+pub fn list_audio(dir: &Path, file: Option<&str>) -> Result<String> {
+    let project = open(dir)?;
+    let mut out = String::new();
+    match file {
+        Some(file) => {
+            let items = project.items(file)?;
+            for i in &items {
+                out.push_str(&format!("{:<40} {}", i.name, i.facts()));
+                if !i.used_by.is_empty() {
+                    let shown: Vec<&str> = i.used_by.iter().take(3).map(String::as_str).collect();
+                    let more = i.used_by.len().saturating_sub(3);
+                    out.push_str(&format!(" · used by {}", shown.join(", ")));
+                    if more > 0 {
+                        out.push_str(&format!(" and {more} more"));
+                    }
+                }
+                out.push('\n');
+            }
+            out.push_str(&format!("{}\n", count(items.len(), "item", "items")));
+        }
+        None => {
+            let files = project.files();
+            for f in &files {
+                let changed = if f.changed { ", changed" } else { "" };
+                out.push_str(&format!(
+                    "{:<14} {}{changed}\n",
+                    holder_word(f.holder),
+                    f.path
+                ));
+            }
+            out.push_str(&format!(
+                "{}\n",
+                count(files.len(), "audio file", "audio files")
+            ));
+        }
+    }
+    Ok(out)
+}
+
+pub fn run_list(dir: &Path, file: Option<&str>) -> Result<()> {
+    print(list_audio(dir, file)?)
+}
+
+/// What an export takes.
+pub struct ExportChoice<'a> {
+    pub prefix: Option<&'a str>,
+    pub changed: bool,
+    pub streams: bool,
+    pub effects: bool,
+    pub force: bool,
+}
+
+/// Exports to `out`, which must be new or empty unless `force`.
+pub fn export_audio(dir: &Path, out: &Path, choice: &ExportChoice) -> Result<String> {
+    let project = open(dir)?;
+    if out.exists() && std::fs::read_dir(out)?.next().is_some() && !choice.force {
+        bail!(
+            "{} is not empty (--force exports into it anyway)",
+            out.display()
+        );
+    }
+    // neither flag means both
+    let both = !choice.streams && !choice.effects;
+    let filter = Filter {
+        prefix: choice.prefix.map(str::to_string),
+        only_changed: choice.changed,
+        streams: choice.streams || both,
+        effects: choice.effects || both,
+    };
+    let report = folder::export(&project, &filter, out, &Cancel::default())?;
+    Ok(export_summary(&report, out))
+}
+
+pub fn run_export(dir: &Path, out: &Path, choice: &ExportChoice) -> Result<()> {
+    print(export_audio(dir, out, choice)?)
+}
+
+pub fn import_audio(dir: &Path, folder_path: &Path, apply: bool) -> Result<String> {
+    let project = open(dir)?;
+    let report = folder::import(&project, folder_path, apply, &Cancel::default())?;
+    Ok(import_summary(&report, apply))
+}
+
+pub fn run_import(dir: &Path, folder_path: &Path, apply: bool) -> Result<()> {
+    print(import_audio(dir, folder_path, apply)?)
+}
+
+/// How a replace or edit changes the item, as typed.
+#[derive(Default)]
+pub struct EditFlags<'a> {
+    pub looping: Option<&'a str>,
+    pub no_loop: bool,
+    pub trim: Option<&'a str>,
+    pub gain: Option<f32>,
+    pub normalise: bool,
+}
+
+fn edit_of(flags: &EditFlags, rate: u32) -> Result<Edit> {
+    let range = |text: &str, what: &str| {
+        parse_range(text, rate).with_context(|| {
+            format!("{what} {text:?}: give start..end as samples, seconds or m:ss.mmm")
+        })
+    };
+    Ok(Edit {
+        trim: flags.trim.map(|t| range(t, "--trim")).transpose()?,
+        gain_db: flags.gain.unwrap_or(0.0),
+        normalise: flags.normalise.then_some(0.98),
+        looping: match (flags.no_loop, flags.looping) {
+            (true, _) => LoopChoice::Off,
+            (false, Some(l)) => {
+                let (a, b) = range(l, "--loop")?;
+                LoopChoice::At(a, b)
+            }
+            (false, None) => LoopChoice::Keep,
+        },
+    })
+}
+
+/// Replaces an item (`file`, or `file#NAME/003` for an archive wave) with the audio in `source`,
+/// or with no `source` applies the edits to the item as it is.
+pub fn replace_item(
+    dir: &Path,
+    item: &str,
+    source: Option<&Path>,
+    flags: &EditFlags,
+) -> Result<String> {
+    let project = open(dir)?;
+    let (file, name) = match item.split_once('#') {
+        Some((f, n)) => (f, Some(n)),
+        None => (item, None),
+    };
+    let items = project.items(file)?;
+    let target = items
+        .iter()
+        .find(|i| match name {
+            Some(n) => i.wave.is_some() && i.name == n,
+            None => i.wave.is_none(),
+        })
+        .with_context(|| match name {
+            Some(n) => format!("{file} has no wave {n} (citrustool audio list shows them)"),
+            None => format!("{file} is a sound archive; name a wave as {file}#NAME"),
+        })?;
+    match source {
+        Some(path) => {
+            let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase());
+            let audio = citrustool_audio::decode::read(&bytes, ext.as_deref())?;
+            // trim and loop are given in the source's own time, before it is converted
+            let edit = edit_of(flags, audio.rate)?;
+            let scale = f64::from(target.rate) / f64::from(audio.rate);
+            let at = |v: usize| (v as f64 * scale).round() as usize;
+            let edit = Edit {
+                trim: edit.trim.map(|(a, b)| (at(a), at(b))),
+                looping: match edit.looping {
+                    LoopChoice::At(a, b) => LoopChoice::At(at(a), at(b)),
+                    other => other,
+                },
+                ..edit
+            };
+            project.replace(target, &audio, &edit)?;
+        }
+        None => project.edit(target, &edit_of(flags, target.rate)?)?,
+    }
+    let now = project
+        .items(file)?
+        .into_iter()
+        .find(|i| i.key() == target.key())
+        .map(|i| i.facts())
+        .unwrap_or_default();
+    Ok(format!("replaced {}: {now}\n", target.key()))
+}
+
+pub fn run_replace(dir: &Path, item: &str, source: Option<&Path>, flags: &EditFlags) -> Result<()> {
+    print(replace_item(dir, item, source, flags)?)
+}
+
+pub fn run_restore(dir: &Path, file: &str) -> Result<()> {
+    let project = open(dir)?;
+    print(if project.restore(file)? {
+        format!("restored {file} as unpacked\n")
+    } else {
+        format!("{file} is as unpacked already\n")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use citrustool_audio::testing::{ARCHIVE, STREAM, sample_project, tone};
+    use citrustool_audio::wav;
+
+    #[test]
+    fn list_files_and_items() {
+        let dir = sample_project();
+        let files = list_audio(dir.path(), None).unwrap();
+        assert!(
+            files.contains("Sound archive  0000/romfs/Sound/game.bcsar"),
+            "{files}"
+        );
+        assert!(files.ends_with("2 audio files\n"));
+        let waves = list_audio(dir.path(), Some(ARCHIVE)).unwrap();
+        assert!(waves.contains("BANK_A/000"), "{waves}");
+        assert!(waves.contains("used by BANK_A, SE_SEQ"), "{waves}");
+    }
+
+    #[test]
+    fn replace_with_flags_then_restore() {
+        let dir = sample_project();
+        let src = dir.path().join("../new-theme.wav");
+        let ch = tone(32_000, 32_000, 330.0, 9000.0);
+        std::fs::write(&src, wav::write(32_000, &[ch.clone(), ch], None)).unwrap();
+        let flags = EditFlags {
+            looping: Some("0.25..1.0"),
+            trim: Some("0..1.0"),
+            ..EditFlags::default()
+        };
+        let text = replace_item(dir.path(), STREAM, Some(&src), &flags).unwrap();
+        assert!(
+            text.starts_with("replaced 0000/romfs/Sound/stream/town.bcstm: 2 channels"),
+            "{text}"
+        );
+        assert!(text.contains("loops"), "{text}");
+        // an edit without a source: no loop now
+        let text = replace_item(
+            dir.path(),
+            STREAM,
+            None,
+            &EditFlags {
+                no_loop: true,
+                ..EditFlags::default()
+            },
+        )
+        .unwrap();
+        assert!(!text.contains("loops"), "{text}");
+        assert!(replace_item(dir.path(), ARCHIVE, Some(&src), &EditFlags::default()).is_err());
+        let wave = format!("{ARCHIVE}#SE_WAVE/000");
+        assert!(
+            replace_item(
+                dir.path(),
+                &wave,
+                Some(&src),
+                &EditFlags {
+                    gain: Some(-3.0),
+                    ..EditFlags::default()
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            list_audio(dir.path(), None)
+                .unwrap()
+                .contains("game.bcsar, changed")
+        );
+        std::fs::remove_file(src).unwrap();
+    }
+
+    #[test]
+    fn export_and_import_round() {
+        let dir = sample_project();
+        let out = tempfile::tempdir().unwrap();
+        let choice = ExportChoice {
+            prefix: None,
+            changed: false,
+            streams: true,
+            effects: false,
+            force: false,
+        };
+        let text = export_audio(dir.path(), out.path(), &choice).unwrap();
+        assert!(text.starts_with("exported 1 item of 1 file"), "{text}");
+        assert!(export_audio(dir.path(), out.path(), &choice).is_err());
+        let text = import_audio(dir.path(), out.path(), false).unwrap();
+        assert!(
+            text.contains("0 items change, 0 refused, 1 unchanged"),
+            "{text}"
+        );
+    }
+}
