@@ -104,8 +104,10 @@ pub struct TexturePane {
     pub expert: bool,
     /// Which model files use each texture name (read on demand).
     pub used_by: Option<HashMap<String, Vec<String>>>,
-    /// The last "Export this file" line.
+    /// The last "Export" or "Import" line for the open file.
     pub exported: Option<Status>,
+    /// A checked import of a file's folder, waiting for Apply: the file and what it would change.
+    pub checked: Option<(String, ImportReport)>,
 }
 
 impl TexturePane {
@@ -118,6 +120,7 @@ impl TexturePane {
             expert: false,
             used_by: None,
             exported: None,
+            checked: None,
         })
     }
 
@@ -209,23 +212,29 @@ impl TexturePane {
         self.choose(&path);
     }
 
-    /// Exports the open file's textures to its own folder in "<project> textures" next to the
-    /// project; a folder that is not empty is left alone.
-    pub fn export_file(&mut self) {
-        let Some(open) = self.open.as_ref() else {
-            return;
-        };
+    /// The open file's own folder in "<project> textures" next to the project.
+    pub fn file_folder(&self) -> Option<PathBuf> {
+        let open = self.open.as_ref()?;
         let name = self
             .project
             .file_name()
             .map_or_else(|| "project".into(), |n| n.to_string_lossy().into_owned());
         let file = open.path.rsplit('/').next().unwrap_or(&open.path);
-        let out = self
-            .project
-            .parent()
-            .unwrap_or(&self.project)
-            .join(format!("{name} textures"))
-            .join(file);
+        Some(
+            self.project
+                .parent()
+                .unwrap_or(&self.project)
+                .join(format!("{name} textures"))
+                .join(file),
+        )
+    }
+
+    /// Exports the open file's textures to [`TexturePane::file_folder`]; a folder that is not
+    /// empty is left alone.
+    pub fn export_file(&mut self) {
+        let (Some(open), Some(out)) = (self.open.as_ref(), self.file_folder()) else {
+            return;
+        };
         if out.exists() && std::fs::read_dir(&out).is_ok_and(|mut d| d.next().is_some()) {
             self.exported = Some(Status::Error(format!(
                 "{} is not empty: its PNGs may hold your edits; import or move them first",
@@ -248,6 +257,64 @@ impl TexturePane {
                 Err(err) => Status::Error(format!("Not exported: {err}")),
             },
         );
+    }
+
+    /// Imports the changed PNGs of [`TexturePane::file_folder`]: a check first (kept in
+    /// `checked`), then with `apply` the writing, after which the file is shown again.
+    pub fn import_file(&mut self, apply: bool) {
+        let (Some(path), Some(folder)) = (
+            self.open.as_ref().map(|o| o.path.clone()),
+            self.file_folder(),
+        ) else {
+            return;
+        };
+        self.checked = None;
+        if !folder.join("textures.toml").is_file() {
+            self.exported = Some(Status::Error(format!(
+                "Nothing to import: Export this file first, edit its PNGs in {}, then Import",
+                folder.display()
+            )));
+            return;
+        }
+        let report = match folder::import(&self.textures, &folder, apply, &Default::default()) {
+            Ok(report) => report,
+            Err(err) => {
+                self.exported = Some(Status::Error(format!("Not imported: {err}")));
+                return;
+            }
+        };
+        let changes = count(report.changes.len(), "change", "changes");
+        let mut line = if apply {
+            format!("Imported {changes}; the mipmaps were rebuilt")
+        } else if report.changes.is_empty() {
+            format!("No changed PNGs in {}", folder.display())
+        } else {
+            format!(
+                "{changes} ready: {}",
+                report
+                    .changes
+                    .iter()
+                    .map(|c| c.1.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        for (png, why) in &report.refused {
+            line.push_str(&format!("\nrefused: {png}: {why}"));
+        }
+        self.exported = Some(if report.refused.is_empty() {
+            Status::Info(line)
+        } else {
+            Status::Error(line)
+        });
+        if apply {
+            if let Some(open) = self.open.as_mut() {
+                open.stamp = None;
+            }
+            self.choose(&path);
+        } else if !report.changes.is_empty() {
+            self.checked = Some((path, report));
+        }
     }
 }
 

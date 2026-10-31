@@ -362,6 +362,54 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     if restore {
         pane.restore();
     }
+    ui.add_space(4.0);
+    transfer(ui, p, pane);
+    true
+}
+
+/// Export and Import of the open file's own PNG folder, with Apply after a check and the last
+/// result line; the pane and the expert window both show it.
+fn transfer(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
+    let folder = pane
+        .file_folder()
+        .map(|f| f.display().to_string())
+        .unwrap_or_default();
+    let path = pane.open.as_ref().map(|o| o.path.clone());
+    let ready = pane
+        .checked
+        .as_ref()
+        .is_some_and(|(checked, _)| Some(checked) == path.as_ref());
+    let mut job = None;
+    ui.horizontal(|ui| {
+        if ui
+            .add(outlined(p, "Export"))
+            .on_hover_text(format!(
+                "Write this file's textures as PNG files to {folder}, to edit in any image \
+                 program (only the full-size images; Import rebuilds the mipmaps)"
+            ))
+            .clicked()
+        {
+            job = Some(0);
+        }
+        if ui
+            .add(outlined(p, "Import"))
+            .on_hover_text(format!(
+                "Check which edited PNGs in {folder} replace a texture; Apply writes them"
+            ))
+            .clicked()
+        {
+            job = Some(1);
+        }
+        if ready && primary_button(ui, p, "Apply", "Write the checked PNGs into the file", true) {
+            job = Some(2);
+        }
+    });
+    match job {
+        Some(0) => pane.export_file(),
+        Some(1) => pane.import_file(false),
+        Some(2) => pane.import_file(true),
+        _ => {}
+    }
     if let Some(result) = &pane.exported {
         let (line, tone) = match result {
             Status::Info(line) => (line, p.ok),
@@ -369,7 +417,6 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         };
         ui.add(egui::Label::new(RichText::new(line).color(tone)).wrap());
     }
-    true
 }
 
 /// Draws the expert window of every texture pane that has one open.
@@ -603,25 +650,7 @@ fn expert_detail(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, height: f32) 
         }
     });
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if ui
-            .add(outlined(p, "Export this file's textures"))
-            .on_hover_text(
-                "PNG files and textures.toml in a folder next to the project, ready for the \
-                 Textures card's Import",
-            )
-            .clicked()
-        {
-            pane.export_file();
-        }
-        if let Some(result) = &pane.exported {
-            let (line, tone) = match result {
-                Status::Info(line) => (line, p.ok),
-                Status::Error(line) => (line, p.warn),
-            };
-            ui.add(egui::Label::new(RichText::new(line).color(tone)).truncate());
-        }
-    });
+    transfer(ui, p, pane);
 }
 
 /// "Level 1 · 32×32".
@@ -746,7 +775,7 @@ mod tests {
         open_model(&mut harness);
         harness.get_by_label("Expert view…").click();
         harness.run();
-        harness.get_by_label("Export this file's textures").click();
+        harness.get_all_by_label("Export").last().unwrap().click();
         harness.run();
         assert!(
             f.dir
@@ -754,7 +783,7 @@ mod tests {
                 .join("project textures/tree.bcres/textures.toml")
                 .is_file()
         );
-        harness.get_by_label("Export this file's textures").click();
+        harness.get_all_by_label("Export").last().unwrap().click();
         harness.run();
         assert!(
             harness
@@ -762,6 +791,70 @@ mod tests {
                 .next()
                 .is_some()
         );
+    }
+
+    fn find_png(dir: &std::path::Path, stem: &str) -> std::path::PathBuf {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                let found = find_png(&path, stem);
+                if !found.as_os_str().is_empty() {
+                    return found;
+                }
+            } else if path.file_name().unwrap() == format!("{stem}.png").as_str() {
+                return path;
+            }
+        }
+        std::path::PathBuf::new()
+    }
+
+    #[test]
+    fn the_pane_exports_and_imports_this_file() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_model(&mut harness);
+        harness.get_by_label("Export").click();
+        harness.run();
+        let folder = f.dir.path().join("project textures/tree.bcres");
+        let png = find_png(&folder, "bark");
+        let mut image = citrustool_texture::folder::read_png(&png).unwrap();
+        image
+            .pixels
+            .iter_mut()
+            .for_each(|p| *p = [255, 255, 255, 255]);
+        citrustool_texture::folder::write_png(&png, &image).unwrap();
+        // the first click only checks
+        harness.get_by_label("Import").click();
+        harness.run();
+        assert!(!pane(&harness).open.as_ref().unwrap().changed);
+        harness.get_by_label_contains("1 change");
+        harness.get_by_label("Apply").click();
+        harness.run();
+        let open = pane(&harness).open.as_ref().unwrap();
+        assert!(open.changed);
+        assert_eq!(open.images[0].1.pixels[0], [255, 255, 255, 255]);
+        harness.get_by_label("Restore original");
+    }
+
+    #[test]
+    fn import_without_an_export_says_where_it_looks() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_model(&mut harness);
+        harness.get_by_label("Import").click();
+        harness.run();
+        harness.get_by_label_contains("Export this file first");
+    }
+
+    #[test]
+    fn the_expert_window_exports_and_imports_too() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_model(&mut harness);
+        harness.get_by_label("Expert view…").click();
+        harness.run();
+        assert_eq!(harness.query_all_by_label("Export").count(), 2);
+        assert_eq!(harness.query_all_by_label("Import").count(), 2);
     }
 
     #[test]
