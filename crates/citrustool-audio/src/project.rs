@@ -43,6 +43,32 @@ impl Holder {
     }
 }
 
+/// What an import replaces in a stream with several tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Target {
+    /// The whole piece: it goes into the first track.
+    #[default]
+    Whole,
+    /// One track (from 0): fitted to the stream's length; the other tracks stay bit for bit.
+    Track(usize),
+}
+
+/// What happens to the other tracks when a whole piece replaces a stream with several.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Others {
+    /// Silent: the game then plays just the new piece, however it mixes the tracks.
+    Mute,
+    /// As the file holds them, cut or filled with silence to the new length.
+    Keep,
+}
+
+/// Where an import goes. A whole piece for a stream with several tracks needs `others`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Placement {
+    pub target: Target,
+    pub others: Option<Others>,
+}
+
 /// One audio file of the project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioFile {
@@ -66,8 +92,10 @@ pub struct AudioItem {
     pub samples: u32,
     /// (start, end) in samples.
     pub looping: Option<(u32, u32)>,
-    /// A stream's tracks: the channels of each.
+    /// A stream's tracks: the channels of each (without a track table, the channels in pairs).
     pub tracks: Vec<Vec<u8>>,
+    /// Each track's volume (of 127), as the game mixes them.
+    pub track_volumes: Vec<u8>,
     /// What plays a wave (sounds and banks).
     pub used_by: Vec<String>,
 }
@@ -376,33 +404,143 @@ impl AudioProject {
     /// Replaces `item` with `audio` (any rate; mono, stereo or the item's channel count) and
     /// `edit` on top. Without a loop of its own, the audio loops whole when the item looped.
     pub fn replace(&self, item: &AudioItem, audio: &Audio, edit: &Edit) -> Result<(), AudioError> {
-        self.replace_all(&[(item.clone(), audio.clone(), *edit)])
+        self.replace_placed(item, audio, edit, Placement::default())
+    }
+
+    /// [`AudioProject::replace`] into `placement` (a whole piece, or one track).
+    pub fn replace_placed(
+        &self,
+        item: &AudioItem,
+        audio: &Audio,
+        edit: &Edit,
+        placement: Placement,
+    ) -> Result<(), AudioError> {
+        self.replace_all_placed(&[(item.clone(), audio.clone(), *edit, placement)])
     }
 
     /// [`AudioProject::replace`] for several items; each file is written once.
     pub fn replace_all(&self, changes: &[(AudioItem, Audio, Edit)]) -> Result<(), AudioError> {
+        let placed: Vec<_> = changes
+            .iter()
+            .map(|(i, a, e)| (i.clone(), a.clone(), *e, Placement::default()))
+            .collect();
+        self.replace_all_placed(&placed)
+    }
+
+    /// The item's audio before edits as the file holds it now: its last import, else decoded.
+    fn base(&self, item: &AudioItem) -> Result<Audio, AudioError> {
+        match self.source(item) {
+            Some(a) if a.channels.len() == item.channels => Ok(a),
+            _ => Ok(to_audio(item.rate, &self.pcm(item)?, item.looping)),
+        }
+    }
+
+    /// [`AudioProject::replace_all`] with each import's placement.
+    pub fn replace_all_placed(
+        &self,
+        changes: &[(AudioItem, Audio, Edit, Placement)],
+    ) -> Result<(), AudioError> {
         let mut prepared = Vec::new();
         let mut sources = Vec::new();
         // whether each item looped as unpacked (not as last imported)
         let mut originals: HashMap<&str, Vec<AudioItem>> = HashMap::new();
-        for (item, _, _) in changes {
+        for (item, ..) in changes {
             if !originals.contains_key(item.file.as_str()) {
                 let holder = self.holder(&item.file)?;
                 let items = items_of(&item.file, holder, &self.read_original(&item.file)?)?;
                 originals.insert(item.file.as_str(), items);
             }
         }
-        for (item, audio, edit) in changes {
-            let mut converted = edit::convert(audio, item.rate, &item.layout())?;
+        for (item, audio, edit, placement) in changes {
             let looped = originals[item.file.as_str()]
                 .iter()
                 .find(|o| o.wave == item.wave)
                 .map_or(item.looping.is_some(), |o| o.looping.is_some());
-            if converted.looping.is_none() && looped {
-                converted.looping = Some((0, converted.len()));
+            let several = item.tracks.len() > 1;
+            let track_layout = |t: &[u8]| Layout {
+                channels: t.len(),
+                tracks: Vec::new(),
+            };
+            match placement.target {
+                Target::Track(n) => {
+                    let track = item.tracks.get(n).ok_or_else(|| {
+                        AudioError::Audio(format!("{} has no track {}", item.name, n + 1))
+                    })?;
+                    let base = self.base(item)?;
+                    let new = edit::convert(audio, item.rate, &track_layout(track))?;
+                    // the edit's level only: the stream keeps its length and loop
+                    let level = Edit {
+                        gain_db: edit.gain_db,
+                        normalise: edit.normalise,
+                        looping: edit::LoopChoice::Off,
+                        trim: None,
+                    };
+                    let new = edit::apply(&new, &level)?;
+                    let mut full = base.clone();
+                    for (k, &c) in track.iter().enumerate() {
+                        let samples: Vec<f32> =
+                            new.pcm[k].iter().map(|&v| f32::from(v) / 32768.0).collect();
+                        full.channels[usize::from(c)] = edit::fit(&samples, base.len());
+                    }
+                    let keep = (0..item.channels)
+                        .map(|c| !track.contains(&(c as u8)))
+                        .collect();
+                    let p = edit::apply(
+                        &full,
+                        &Edit {
+                            looping: edit::LoopChoice::Keep,
+                            ..Edit::default()
+                        },
+                    )?;
+                    prepared.push((item.clone(), p, keep));
+                    sources.push((item.source_path(), full));
+                }
+                Target::Whole if several => {
+                    let others = placement.others.ok_or_else(|| {
+                        AudioError::Audio(format!(
+                            "{} has {} tracks: choose whether its other tracks are muted or kept",
+                            item.name,
+                            item.tracks.len()
+                        ))
+                    })?;
+                    let mut first =
+                        edit::convert(audio, item.rate, &track_layout(&item.tracks[0]))?;
+                    if first.looping.is_none() && looped {
+                        first.looping = Some((0, first.len()));
+                    }
+                    let len = first.len();
+                    let base = match others {
+                        Others::Keep => Some(self.base(item)?),
+                        Others::Mute => None,
+                    };
+                    let channels = (0..item.channels)
+                        .map(
+                            |c| match item.tracks[0].iter().position(|&t| usize::from(t) == c) {
+                                Some(k) => first.channels[k].clone(),
+                                None => base.as_ref().map_or_else(
+                                    || vec![0.0; len],
+                                    |b| edit::fit(&b.channels[c], len),
+                                ),
+                            },
+                        )
+                        .collect();
+                    let full = Audio {
+                        rate: item.rate,
+                        channels,
+                        looping: first.looping,
+                    };
+                    prepared.push((item.clone(), edit::apply(&full, edit)?, Vec::new()));
+                    sources.push((item.source_path(), full));
+                }
+                Target::Whole => {
+                    let mut converted = edit::convert(audio, item.rate, &item.layout())?;
+                    if converted.looping.is_none() && looped {
+                        converted.looping = Some((0, converted.len()));
+                    }
+                    prepared.push((item.clone(), edit::apply(&converted, edit)?, Vec::new()));
+                    sources.push((item.source_path(), converted));
+                }
             }
-            prepared.push((item.clone(), edit::apply(&converted, edit)?));
-            sources.push((item.source_path(), converted));
         }
         // the sources first, so an edit never starts from older audio than the file holds;
         // if the files cannot be written, the sources go back to what they were
@@ -446,12 +584,13 @@ impl AudioProject {
                 self.unpacked(item)?.looping,
             ),
         };
-        self.write_items(&[(item.clone(), edit::apply(&audio, edit)?)])
+        self.write_items(&[(item.clone(), edit::apply(&audio, edit)?, Vec::new())])
     }
 
     /// Writes prepared audio into the items' files, keeping each file's original first.
-    fn write_items(&self, items: &[(AudioItem, Prepared)]) -> Result<(), AudioError> {
-        let mut by_file: BTreeMap<&str, Vec<&(AudioItem, Prepared)>> = BTreeMap::new();
+    /// Each entry's channels marked in its mask stay as the file encodes them.
+    fn write_items(&self, items: &[Write]) -> Result<(), AudioError> {
+        let mut by_file: BTreeMap<&str, Vec<&Write>> = BTreeMap::new();
         for entry in items {
             by_file
                 .entry(entry.0.file.as_str())
@@ -462,9 +601,9 @@ impl AudioProject {
             let (holder, bytes) = self.read(path)?;
             let out = match holder {
                 Holder::Stream => {
-                    let (item, p) = list
+                    let (item, p, keep) = list
                         .last()
-                        .map(|e| (&e.0, &e.1))
+                        .map(|e| (&e.0, &e.1, &e.2))
                         .expect("one entry at least");
                     if item.wave.is_some() {
                         return Err(AudioError::NotAudio(item.key()));
@@ -473,7 +612,7 @@ impl AudioProject {
                     if let Some((_, end)) = p.looping {
                         pcm.iter_mut().for_each(|c| c.truncate(end));
                     }
-                    cstm::write(&bytes, &pcm, p.looping.map(|(s, _)| s as u32))?
+                    cstm::write_keeping(&bytes, &pcm, p.looping.map(|(s, _)| s as u32), keep)?
                 }
                 Holder::Archive => {
                     let archive = csar::read(&bytes)?;
@@ -545,6 +684,9 @@ impl AudioProject {
     }
 }
 
+/// An item's prepared audio for writing, and the channels to keep as the file encodes them.
+type Write = (AudioItem, Prepared, Vec<bool>);
+
 /// Puts source files back as they were before a failed replace.
 fn undo(before: &[(PathBuf, Option<Vec<u8>>)]) {
     for (path, bytes) in before {
@@ -570,7 +712,11 @@ fn items_of(path: &str, holder: Holder, bytes: &[u8]) -> Result<Vec<AudioItem>, 
                 channels: s.channels,
                 samples: s.samples,
                 looping: s.looping.then_some((s.loop_start, s.samples)),
-                tracks: s.tracks.iter().map(|t| t.channels.clone()).collect(),
+                tracks: cstm::tracks(&s)
+                    .iter()
+                    .map(|t| t.channels.clone())
+                    .collect(),
+                track_volumes: cstm::tracks(&s).iter().map(|t| t.volume).collect(),
                 used_by: Vec::new(),
             }])
         }
@@ -605,6 +751,7 @@ fn items_of(path: &str, holder: Holder, bytes: &[u8]) -> Result<Vec<AudioItem>, 
                     samples: info.samples,
                     looping: info.looping.then_some((info.loop_start, info.samples)),
                     tracks: Vec::new(),
+                    track_volumes: Vec::new(),
                     used_by: w.used_by,
                 });
             }
@@ -851,5 +998,134 @@ mod review_tests {
         std::os::unix::fs::symlink(outside.path(), &sources).unwrap();
         let _ = p.restore(STREAM);
         assert!(keep.is_file(), "deleted through the link");
+    }
+}
+#[cfg(test)]
+mod track_tests {
+    use super::*;
+    use crate::testing::{cstm_bytes, sample_project, tone};
+
+    const SHOP: &str = "0000/romfs/Sound/stream/shop.bcstm";
+
+    fn shop() -> (tempfile::TempDir, AudioProject, AudioItem) {
+        let dir = sample_project();
+        let (a, b) = (
+            tone(40_000, 32_728, 300.0, 9000.0),
+            tone(40_000, 32_728, 800.0, 3000.0),
+        );
+        let bytes = cstm_bytes(
+            &[a.clone(), a, b.clone(), b],
+            32_728,
+            Some(&[&[0, 1], &[2, 3]]),
+            Some(14_336),
+        );
+        std::fs::write(dir.path().join(SHOP), bytes).unwrap();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let item = p.items(SHOP).unwrap().remove(0);
+        (dir, p, item)
+    }
+
+    fn mono(len: usize, freq: f64) -> Audio {
+        let c = tone(len, 22_050, freq, 12_000.0)
+            .iter()
+            .map(|&v| f32::from(v) / 32768.0)
+            .collect();
+        Audio {
+            rate: 22_050,
+            channels: vec![c],
+            looping: None,
+        }
+    }
+
+    fn place(target: Target, others: Option<Others>) -> Placement {
+        Placement { target, others }
+    }
+
+    #[test]
+    fn a_stream_lists_its_tracks_and_volumes() {
+        let (_d, _p, item) = shop();
+        assert_eq!(item.tracks, [vec![0, 1], vec![2, 3]]);
+        assert_eq!(item.track_volumes, [100, 100]);
+    }
+
+    #[test]
+    fn one_track_is_fitted_and_the_others_stay_bit_for_bit() {
+        let (_d, p, item) = shop();
+        let before = p.pcm(&item).unwrap();
+        p.replace_placed(
+            &item,
+            &mono(5000, 600.0),
+            &Edit::default(),
+            place(Target::Track(1), None),
+        )
+        .unwrap();
+        let now = p.items(SHOP).unwrap().remove(0);
+        assert_eq!((now.samples, now.looping), (item.samples, item.looping));
+        let after = p.pcm(&now).unwrap();
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[1], before[1]);
+        assert_ne!(after[2], before[2]);
+        assert_eq!(after[2], after[3]);
+        // filled with silence after the new track's end
+        assert!(after[2][10_000..].iter().all(|&v| v.abs() < 8));
+    }
+
+    #[test]
+    fn a_whole_piece_asks_about_the_other_tracks() {
+        let (_d, p, item) = shop();
+        let err = p
+            .replace_placed(
+                &item,
+                &mono(20_000, 600.0),
+                &Edit::default(),
+                place(Target::Whole, None),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("2 tracks"), "{err}");
+        assert!(!p.changed(SHOP));
+    }
+
+    #[test]
+    fn a_whole_piece_mutes_or_keeps_the_other_tracks() {
+        let (_d, p, item) = shop();
+        let before = p.pcm(&item).unwrap();
+        p.replace_placed(
+            &item,
+            &mono(20_000, 600.0),
+            &Edit::default(),
+            place(Target::Whole, Some(Others::Mute)),
+        )
+        .unwrap();
+        let now = p.items(SHOP).unwrap().remove(0);
+        let pcm = p.pcm(&now).unwrap();
+        assert!(pcm[2].iter().chain(&pcm[3]).all(|&v| v == 0));
+        assert!(pcm[0].iter().any(|&v| v.abs() > 5000));
+        p.replace_placed(
+            &now,
+            &mono(20_000, 600.0),
+            &Edit::default(),
+            place(Target::Whole, Some(Others::Keep)),
+        )
+        .unwrap();
+        let kept = p.pcm(&p.items(SHOP).unwrap()[0]).unwrap();
+        // the other tracks as the file held them before this import: muted now
+        assert!(kept[2].iter().all(|&v| v == 0));
+        p.restore(SHOP).unwrap();
+        let item = p.items(SHOP).unwrap().remove(0);
+        p.replace_placed(
+            &item,
+            &mono(20_000, 600.0),
+            &Edit::default(),
+            place(Target::Whole, Some(Others::Keep)),
+        )
+        .unwrap();
+        let kept = p.pcm(&p.items(SHOP).unwrap()[0]).unwrap();
+        let err: f64 = kept[2]
+            .iter()
+            .zip(&before[2])
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
+            .sum::<f64>()
+            / kept[2].len() as f64;
+        assert!(err < 40.0, "{err}");
     }
 }

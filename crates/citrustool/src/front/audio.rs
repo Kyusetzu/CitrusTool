@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use citrustool_audio::folder::{ExportReport, ImportReport};
-use citrustool_audio::project::{AudioProject, Holder};
+use citrustool_audio::project::{AudioProject, Holder, Others};
 
 use crate::front::text::count;
 
@@ -19,6 +19,37 @@ pub fn holder_word(holder: Holder) -> &'static str {
         Holder::Stream => "Music stream",
         Holder::Archive => "Sound archive",
     }
+}
+
+/// What happens to a stream's other tracks, as typed: "mute" or "keep".
+pub fn parse_others(text: &str) -> Option<Others> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "mute" => Some(Others::Mute),
+        "keep" => Some(Others::Keep),
+        _ => None,
+    }
+}
+
+/// "tracks 1: channels 0, 1 at 118 · 2: channels 2, 3 at 58", for a stream of several tracks.
+pub fn tracks_line(tracks: &[Vec<u8>], volumes: &[u8]) -> Option<String> {
+    if tracks.len() < 2 {
+        return None;
+    }
+    let parts: Vec<String> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let ch: Vec<String> = t.iter().map(u8::to_string).collect();
+            let what = if t.len() == 1 { "channel" } else { "channels" };
+            format!(
+                "{}: {what} {} at {}",
+                i + 1,
+                ch.join(", "),
+                volumes.get(i).copied().unwrap_or(127)
+            )
+        })
+        .collect();
+    Some(format!("tracks {}", parts.join(" · ")))
 }
 
 /// A time as typed: samples ("14336"), seconds ("12.5") or minutes and seconds ("1:02.250").
@@ -83,6 +114,12 @@ pub fn import_summary(report: &ImportReport, applied: bool) -> String {
         report.refused.len(),
         report.unchanged
     ));
+    if !report.ask_others.is_empty() {
+        text.push_str(&format!(
+            "note: {} replace a stream of several tracks; --others mute silences its other tracks, --others keep keeps them\n",
+            count(report.ask_others.len(), "whole piece", "whole pieces")
+        ));
+    }
     if applied {
         text.push_str(&format!(
             "wrote {}\n",
@@ -108,5 +145,16 @@ mod tests {
         assert_eq!(parse_range("1..2.5", 1000), Some((1, 2500)));
         assert_eq!(parse_range("5..5", 1000), None);
         assert_eq!(time(62_250, 1000), "1:02.250");
+    }
+
+    #[test]
+    fn others_and_tracks() {
+        assert_eq!(parse_others(" Mute"), Some(Others::Mute));
+        assert_eq!(parse_others("x"), None);
+        assert_eq!(
+            tracks_line(&[vec![0, 1], vec![2]], &[118, 58]).unwrap(),
+            "tracks 1: channels 0, 1 at 118 · 2: channel 2 at 58"
+        );
+        assert_eq!(tracks_line(&[vec![0, 1]], &[127]), None);
     }
 }

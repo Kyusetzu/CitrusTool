@@ -200,6 +200,19 @@ fn coefs_at(b: &[u8], at: usize) -> Coefs {
     std::array::from_fn(|k| i16::from_le_bytes([b[at + 2 * k], b[at + 2 * k + 1]]))
 }
 
+/// Channel `c`'s bytes, block after block (the last block without its padding).
+fn channel_bytes(b: &[u8], l: &Layout, c: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for blk in 0..l.blocks {
+        let last = blk == l.blocks - 1;
+        let stride = if last { l.last_padded } else { l.block_size };
+        let start = l.data + blk * l.block_size * l.stream.channels + c * stride;
+        let size = if last { l.last_size } else { l.block_size };
+        bytes.extend_from_slice(&b[start..start + size]);
+    }
+    bytes
+}
+
 /// The stream's facts and every channel's samples.
 pub fn decode(b: &[u8]) -> Result<(Stream, Vec<Vec<i16>>), AudioError> {
     let l = layout(b)?;
@@ -252,6 +265,34 @@ pub fn write(
     channels: &[Vec<i16>],
     loop_start: Option<u32>,
 ) -> Result<Vec<u8>, AudioError> {
+    write_keeping(original, channels, loop_start, &[])
+}
+
+/// The stream's tracks: its track table, or without one the channels in pairs (a last single
+/// channel alone), at full volume and centred.
+pub fn tracks(stream: &Stream) -> Vec<Track> {
+    if !stream.tracks.is_empty() {
+        return stream.tracks.clone();
+    }
+    (0..stream.channels as u8)
+        .collect::<Vec<_>>()
+        .chunks(2)
+        .map(|c| Track {
+            volume: 127,
+            pan: 64,
+            channels: c.to_vec(),
+        })
+        .collect()
+}
+
+/// [`write`], keeping the channels marked in `keep` as the original encodes them (bit for bit)
+/// when the length and the loop stay as they were; otherwise they are encoded from `channels`.
+pub fn write_keeping(
+    original: &[u8],
+    channels: &[Vec<i16>],
+    loop_start: Option<u32>,
+    keep: &[bool],
+) -> Result<Vec<u8>, AudioError> {
     let l = layout(original)?;
     if l.stream.codec != 2 {
         return Err(AudioError::Unsupported(format!(
@@ -292,12 +333,26 @@ pub fn write(
     let last_samples = samples - (blocks - 1) * block_samples;
     let last_size = dsp::bytes_for(last_samples);
     let last_padded = last_size.div_ceil(0x20) * 0x20;
+    // a kept channel takes the original's bytes, only while the blocks stay the same
+    let same = samples == l.stream.samples as usize
+        && loop_start.map(|s| s as u32) == l.stream.looping.then_some(l.stream.loop_start);
     let encoded: Vec<(Coefs, Vec<u8>, Vec<i16>)> = pcm
         .iter()
-        .map(|c| {
-            let coefs = dsp::coefficients(c);
-            let bytes = dsp::encode(c, &coefs);
-            let decoded = dsp::decode(&bytes, &coefs, c.len(), 0, 0);
+        .enumerate()
+        .map(|(c, ch)| {
+            if same && keep.get(c).copied().unwrap_or(false) {
+                let d = l.dsp[c].expect("checked in layout");
+                let coefs = coefs_at(original, d);
+                // only the bytes the samples need: some streams claim spare bytes in their
+                // last block, which the new block layout has no room for
+                let mut bytes = channel_bytes(original, &l, c);
+                bytes.resize(dsp::bytes_for(samples), 0);
+                let decoded = dsp::decode(&bytes, &coefs, samples, 0, 0);
+                return (coefs, bytes, decoded);
+            }
+            let coefs = dsp::coefficients(ch);
+            let bytes = dsp::encode(ch, &coefs);
+            let decoded = dsp::decode(&bytes, &coefs, ch.len(), 0, 0);
             (coefs, bytes, decoded)
         })
         .collect();
@@ -537,5 +592,90 @@ mod tests {
         let mut bad = b.clone();
         bad[at] = 5;
         assert!(read(&bad).is_err());
+    }
+
+    #[test]
+    fn kept_channels_keep_their_bytes() {
+        let a = tone(30_000, 32_728, 300.0, 8_000.0);
+        let b = tone(30_000, 32_728, 500.0, 8_000.0);
+        let orig = cstm_bytes(
+            &[a.clone(), a.clone(), b.clone(), b.clone()],
+            32_728,
+            Some(&[&[0, 1], &[2, 3]]),
+            Some(14_336),
+        );
+        let (_, pcm) = decode(&orig).unwrap();
+        let new = tone(30_000, 32_728, 900.0, 8_000.0);
+        let out = write_keeping(
+            &orig,
+            &[new.clone(), new, pcm[2].clone(), pcm[3].clone()],
+            Some(14_336),
+            &[false, false, true, true],
+        )
+        .unwrap();
+        let (lo, ln) = (layout(&orig).unwrap(), layout(&out).unwrap());
+        let chan = |b: &[u8], l: &Layout, c: usize| {
+            b[l.data + c * 0x2000..l.data + (c + 1) * 0x2000].to_vec()
+        };
+        assert_eq!(chan(&out, &ln, 2), chan(&orig, &lo, 2));
+        assert_eq!(chan(&out, &ln, 3), chan(&orig, &lo, 3));
+        assert_ne!(chan(&out, &ln, 0), chan(&orig, &lo, 0));
+        // the kept channels' coefficients and loop context are the original's
+        let d = |b: &[u8], l: &Layout, c: usize| {
+            b[l.dsp[c].unwrap()..l.dsp[c].unwrap() + 0x2E].to_vec()
+        };
+        assert_eq!(d(&out, &ln, 3), d(&orig, &lo, 3));
+    }
+
+    #[test]
+    fn streams_without_a_track_table_have_tracks_of_pairs() {
+        let c = tone(1000, 32_728, 300.0, 8_000.0);
+        let b = cstm_bytes(&vec![c.clone(); 4], 32_728, None, None);
+        let t = tracks(&read(&b).unwrap());
+        assert_eq!(
+            t.iter().map(|t| t.channels.clone()).collect::<Vec<_>>(),
+            [vec![0, 1], vec![2, 3]]
+        );
+        assert_eq!((t[0].volume, t[0].pan), (127, 64));
+        let b = cstm_bytes(&[c], 32_728, None, None);
+        assert_eq!(tracks(&read(&b).unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn a_kept_channel_whose_last_block_claims_spare_bytes() {
+        // 14,336 + 60 samples: the last block needs 40 bytes and is padded to 64
+        let a = tone(14_396, 32_728, 300.0, 8_000.0);
+        let small = cstm_bytes(&[a.clone(), a.clone()], 32_728, None, None);
+        // as some game streams do, the last block claims 70 bytes, padded to 96 per channel
+        let l = layout(&small).unwrap();
+        let last = l.data + 0x2000 * 2;
+        let mut orig = small[..last].to_vec();
+        for c in 0..2 {
+            orig.extend_from_slice(&small[last + 64 * c..last + 64 * (c + 1)]);
+            orig.extend_from_slice(&[0u8; 32]);
+        }
+        let si = 0x40 + 8 + 0x18;
+        orig[si + 4 + 24..si + 8 + 24].copy_from_slice(&70u32.to_le_bytes());
+        orig[si + 4 + 32..si + 8 + 32].copy_from_slice(&96u32.to_le_bytes());
+        let data_at = l.data - 0x20;
+        let data_size = (orig.len() - data_at) as u32;
+        orig[data_at + 4..data_at + 8].copy_from_slice(&data_size.to_le_bytes());
+        let total = orig.len() as u32;
+        orig[0xC..0x10].copy_from_slice(&total.to_le_bytes());
+        for i in 0..3 {
+            if u16::from_le_bytes([orig[0x14 + 12 * i], orig[0x15 + 12 * i]]) == DATA {
+                orig[0x1C + 12 * i..0x20 + 12 * i].copy_from_slice(&data_size.to_le_bytes());
+            }
+        }
+        let (_, pcm) = decode(&orig).unwrap();
+        let new = tone(14_396, 32_728, 900.0, 8_000.0);
+        let out = write_keeping(&orig, &[pcm[0].clone(), new], None, &[true, false]).unwrap();
+        let (s, back) = decode(&out).unwrap();
+        assert_eq!(s.samples, 14_396);
+        assert_eq!(back[0], pcm[0]);
+        assert_eq!(
+            out.len(),
+            u32::from_le_bytes(out[0xC..0x10].try_into().unwrap()) as usize
+        );
     }
 }

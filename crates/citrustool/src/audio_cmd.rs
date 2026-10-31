@@ -9,7 +9,11 @@ use citrus_core::output::Cancel;
 use citrustool_audio::edit::{Edit, LoopChoice};
 use citrustool_audio::folder::{self, Filter};
 
-use crate::front::audio::{export_summary, holder_word, import_summary, open, parse_range};
+use citrustool_audio::project::{Others, Placement, Target};
+
+use crate::front::audio::{
+    export_summary, holder_word, import_summary, open, parse_range, tracks_line,
+};
 use crate::front::text::count;
 
 fn print(text: String) -> Result<()> {
@@ -26,6 +30,9 @@ pub fn list_audio(dir: &Path, file: Option<&str>) -> Result<String> {
             let items = project.items(file)?;
             for i in &items {
                 out.push_str(&format!("{:<40} {}", i.name, i.facts()));
+                if let Some(line) = tracks_line(&i.tracks, &i.track_volumes) {
+                    out.push_str(&format!(" · {line}"));
+                }
                 if !i.used_by.is_empty() {
                     let shown: Vec<&str> = i.used_by.iter().take(3).map(String::as_str).collect();
                     let more = i.used_by.len().saturating_sub(3);
@@ -95,14 +102,24 @@ pub fn run_export(dir: &Path, out: &Path, choice: &ExportChoice) -> Result<()> {
     print(export_audio(dir, out, choice)?)
 }
 
-pub fn import_audio(dir: &Path, folder_path: &Path, apply: bool) -> Result<String> {
+pub fn import_audio(
+    dir: &Path,
+    folder_path: &Path,
+    apply: bool,
+    others: Option<Others>,
+) -> Result<String> {
     let project = open(dir)?;
-    let report = folder::import(&project, folder_path, apply, &Cancel::default())?;
+    let report = folder::import(&project, folder_path, apply, others, &Cancel::default())?;
     Ok(import_summary(&report, apply))
 }
 
-pub fn run_import(dir: &Path, folder_path: &Path, apply: bool) -> Result<()> {
-    print(import_audio(dir, folder_path, apply)?)
+pub fn run_import(
+    dir: &Path,
+    folder_path: &Path,
+    apply: bool,
+    others: Option<Others>,
+) -> Result<()> {
+    print(import_audio(dir, folder_path, apply, others)?)
 }
 
 /// How a replace or edit changes the item, as typed.
@@ -113,6 +130,10 @@ pub struct EditFlags<'a> {
     pub trim: Option<&'a str>,
     pub gain: Option<f32>,
     pub normalise: bool,
+    /// One track to replace (from 1), for a stream of several.
+    pub track: Option<usize>,
+    /// What happens to the other tracks when a whole piece replaces a stream of several.
+    pub others: Option<Others>,
 }
 
 fn edit_of(flags: &EditFlags, rate: u32) -> Result<Edit> {
@@ -182,8 +203,17 @@ pub fn replace_item(
                 },
                 ..edit
             };
-            project.replace(target, &audio, &edit)?;
+            let placement = Placement {
+                target: match flags.track {
+                    Some(0) => bail!("--track counts from 1"),
+                    Some(t) => Target::Track(t - 1),
+                    None => Target::Whole,
+                },
+                others: flags.others,
+            };
+            project.replace_placed(target, &audio, &edit, placement)?;
         }
+        None if flags.track.is_some() => bail!("--track needs a SOURCE file for the track"),
         None => project.edit(target, &edit_of(flags, target.rate)?)?,
     }
     let now = project
@@ -293,7 +323,7 @@ mod tests {
         let text = export_audio(dir.path(), out.path(), &choice).unwrap();
         assert!(text.starts_with("exported 1 item of 1 file"), "{text}");
         assert!(export_audio(dir.path(), out.path(), &choice).is_err());
-        let text = import_audio(dir.path(), out.path(), false).unwrap();
+        let text = import_audio(dir.path(), out.path(), false, None).unwrap();
         assert!(
             text.contains("0 items change, 0 refused, 1 unchanged"),
             "{text}"
@@ -310,5 +340,68 @@ mod tests {
         let e = edit_of(&flags, 1000).unwrap();
         // the edit counts the loop from the trim start, and it ends with the trim
         assert_eq!(e.looping, LoopChoice::At(1000, 4000));
+    }
+
+    #[test]
+    fn tracks_in_list_and_replace() {
+        let dir = sample_project();
+        let (a, b) = (
+            tone(40_000, 32_728, 300.0, 9000.0),
+            tone(40_000, 32_728, 800.0, 3000.0),
+        );
+        let shop = "0000/romfs/Sound/stream/shop.bcstm";
+        let bytes = citrustool_audio::testing::cstm_bytes(
+            &[a.clone(), a, b.clone(), b],
+            32_728,
+            Some(&[&[0, 1], &[2, 3]]),
+            Some(14_336),
+        );
+        std::fs::write(dir.path().join(shop), bytes).unwrap();
+        let list = list_audio(dir.path(), Some(shop)).unwrap();
+        assert!(
+            list.contains("tracks 1: channels 0, 1 at 100 · 2: channels 2, 3 at 100"),
+            "{list}"
+        );
+        let src = dir.path().join("../layer.wav");
+        let c = tone(8000, 22_050, 600.0, 9000.0);
+        std::fs::write(&src, wav::write(22_050, &[c], None)).unwrap();
+        let whole = replace_item(dir.path(), shop, Some(&src), &EditFlags::default());
+        assert!(whole.unwrap_err().to_string().contains("2 tracks"));
+        let text = replace_item(
+            dir.path(),
+            shop,
+            Some(&src),
+            &EditFlags {
+                track: Some(2),
+                ..EditFlags::default()
+            },
+        )
+        .unwrap();
+        assert!(text.contains("loops"), "the stream keeps its loop: {text}");
+        assert!(
+            replace_item(
+                dir.path(),
+                shop,
+                None,
+                &EditFlags {
+                    track: Some(2),
+                    ..EditFlags::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            replace_item(
+                dir.path(),
+                shop,
+                Some(&src),
+                &EditFlags {
+                    others: Some(Others::Mute),
+                    ..EditFlags::default()
+                }
+            )
+            .is_ok()
+        );
+        std::fs::remove_file(src).unwrap();
     }
 }

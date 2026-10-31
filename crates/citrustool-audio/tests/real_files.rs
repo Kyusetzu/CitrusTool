@@ -162,3 +162,41 @@ fn every_archive_wave_decodes_and_a_replace_keeps_every_other_file() {
         assert_eq!(back.waves(&out).unwrap().len(), waves.len());
     }
 }
+
+#[test]
+fn replacing_one_track_keeps_every_other_channel_of_every_stream() {
+    let mut checked = 0;
+    for romfs in romfs() {
+        let mut files = Vec::new();
+        walk(&romfs, &mut files);
+        files.retain(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bcstm")));
+        for path in files {
+            let bytes = std::fs::read(&path).unwrap();
+            let (s, pcm) = cstm::decode(&bytes).unwrap();
+            let tracks = cstm::tracks(&s);
+            if tracks.len() < 2 {
+                continue;
+            }
+            let last = tracks.last().unwrap();
+            let mut new = pcm.clone();
+            let mut keep = vec![true; s.channels];
+            for &c in &last.channels {
+                new[usize::from(c)] = vec![0; s.samples as usize];
+                keep[usize::from(c)] = false;
+            }
+            let loop_start = s.looping.then_some(s.loop_start);
+            let out = cstm::write_keeping(&bytes, &new, loop_start, &keep).unwrap();
+            let (t, back) = cstm::decode(&out).unwrap();
+            assert_eq!((t.samples, t.looping, t.loop_start), (s.samples, s.looping, s.loop_start));
+            for c in 0..s.channels {
+                if keep[c] {
+                    assert_eq!(back[c], pcm[c], "{} channel {c}", path.display());
+                } else {
+                    assert!(back[c].iter().all(|&v| v == 0));
+                }
+            }
+            checked += 1;
+        }
+    }
+    eprintln!("{checked} streams with several tracks checked");
+}

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::AudioError;
 use crate::edit::Edit;
-use crate::project::{AudioItem, AudioProject, Holder};
+use crate::project::{AudioItem, AudioProject, Holder, Others, Placement, Target};
 use crate::wav;
 
 /// The manifest's file name in an export folder.
@@ -46,6 +46,9 @@ struct Record {
     file: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wave: Option<String>,
+    /// One track of a stream with several (from 0); without it, the whole stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track: Option<usize>,
     hash: String,
 }
 
@@ -74,6 +77,9 @@ pub struct ImportReport {
     pub unchanged: usize,
     /// Files written (with `apply`).
     pub written: Vec<String>,
+    /// Whole pieces for streams with several tracks, which need to know what happens to the
+    /// other tracks ("file: name"); an apply without that choice refuses them.
+    pub ask_others: Vec<String>,
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -99,6 +105,12 @@ fn safe(part: &str) -> String {
     } else {
         out
     }
+}
+
+/// The WAV's path in the folder for one track of `item` ("<stream>.track2.wav").
+fn track_path(item: &AudioItem, track: usize) -> String {
+    let whole = wav_path(item);
+    format!("{}.track{}.wav", whole.trim_end_matches(".wav"), track + 1)
 }
 
 /// The WAV's path in the folder for `item`.
@@ -205,22 +217,42 @@ pub fn export(
                     continue;
                 }
             };
-            let mut path = wav_path(&item);
-            let stem = path.trim_end_matches(".wav").to_string();
-            let mut n = 2;
-            while !used.insert(path.to_ascii_lowercase()) {
-                path = format!("{stem}~{n}.wav");
-                n += 1;
-            }
             let looping = item.looping.map(|(s, e)| (s as usize, e as usize));
-            let bytes = wav::write(item.rate, &pcm, looping);
-            write_file(&out.join(&path), &bytes)?;
-            manifest.items.push(Record {
-                wav: path,
-                file: item.file.clone(),
-                wave: item.wave.map(|_| item.name.clone()),
-                hash: hash(&bytes),
-            });
+            // a stream of several tracks: the game's mix as the whole, then each track
+            let several = item.tracks.len() > 1;
+            let mut files: Vec<(String, Option<usize>, Vec<Vec<i16>>)> = Vec::new();
+            if several {
+                let all = vec![true; item.tracks.len()];
+                files.push((
+                    wav_path(&item),
+                    None,
+                    crate::edit::mix(&pcm, &item.tracks, &item.track_volumes, &all),
+                ));
+                for (t, chans) in item.tracks.iter().enumerate() {
+                    let track = chans.iter().map(|&c| pcm[usize::from(c)].clone()).collect();
+                    files.push((track_path(&item, t), Some(t), track));
+                }
+            } else {
+                files.push((wav_path(&item), None, pcm.clone()));
+            }
+            for (wanted, track, pcm) in files {
+                let mut path = wanted;
+                let stem = path.trim_end_matches(".wav").to_string();
+                let mut n = 2;
+                while !used.insert(path.to_ascii_lowercase()) {
+                    path = format!("{stem}~{n}.wav");
+                    n += 1;
+                }
+                let bytes = wav::write(item.rate, &pcm, looping);
+                write_file(&out.join(&path), &bytes)?;
+                manifest.items.push(Record {
+                    wav: path,
+                    file: item.file.clone(),
+                    wave: item.wave.map(|_| item.name.clone()),
+                    track,
+                    hash: hash(&bytes),
+                });
+            }
             report.items += 1;
         }
     }
@@ -264,10 +296,13 @@ fn audio_file(
 /// Finds the audio files of `folder` that changed since the export; with `apply`, writes them
 /// into the project's files and records them in the manifest, so the same folder imports nothing
 /// the next time.
+/// `others` says what happens to the other tracks when a whole piece replaces a stream with
+/// several (see [`ImportReport::ask_others`]).
 pub fn import(
     project: &AudioProject,
     folder: &Path,
     apply: bool,
+    others: Option<Others>,
     cancel: &Cancel,
 ) -> Result<ImportReport, AudioError> {
     let text = std::fs::read_to_string(manifest_path(folder)).map_err(|source| AudioError::Io {
@@ -277,8 +312,8 @@ pub fn import(
     let mut manifest: Manifest =
         toml::from_str(&text).map_err(|e| AudioError::Audio(format!("{MANIFEST}: {e}")))?;
     let mut report = ImportReport::default();
-    let mut changes: BTreeMap<String, Vec<(usize, AudioItem, crate::wav::Audio, String)>> =
-        BTreeMap::new();
+    type Change = (usize, AudioItem, crate::wav::Audio, String, Placement);
+    let mut changes: BTreeMap<String, Vec<Change>> = BTreeMap::new();
     let mut items: BTreeMap<String, Result<Vec<AudioItem>, String>> = BTreeMap::new();
     for (k, record) in manifest.items.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -353,33 +388,105 @@ pub fn import(
                 continue;
             }
         };
+        let several = item.tracks.len() > 1;
+        let target = match record.track {
+            Some(t) if t < item.tracks.len() => Target::Track(t),
+            Some(t) => {
+                report
+                    .refused
+                    .push((shown, format!("{} has no track {}", item.name, t + 1)));
+                continue;
+            }
+            None => Target::Whole,
+        };
         // the channels must fit before anything is written
-        if let Err(err) = crate::edit::fits(audio.channels.len(), &item.layout()) {
+        let layout = match target {
+            Target::Track(t) => crate::edit::Layout {
+                channels: item.tracks[t].len(),
+                tracks: Vec::new(),
+            },
+            Target::Whole if several => crate::edit::Layout {
+                channels: item.tracks[0].len(),
+                tracks: Vec::new(),
+            },
+            Target::Whole => item.layout(),
+        };
+        if let Err(err) = crate::edit::fits(audio.channels.len(), &layout) {
             report.refused.push((shown, err.to_string()));
             continue;
         }
-        report
-            .changes
-            .push((shown, format!("{}: {}", record.file, item.name)));
-        changes
-            .entry(record.file.clone())
-            .or_default()
-            .push((k, item, audio, file_hash));
+        let what = match target {
+            Target::Track(t) => format!("{}: {} track {}", record.file, item.name, t + 1),
+            Target::Whole => format!("{}: {}", record.file, item.name),
+        };
+        if target == Target::Whole && several && others.is_none() {
+            report.ask_others.push(what.clone());
+            if apply {
+                report.refused.push((
+                    shown,
+                    format!(
+                        "{} has {} tracks: choose whether its other tracks are muted or kept",
+                        item.name,
+                        item.tracks.len()
+                    ),
+                ));
+                continue;
+            }
+        }
+        report.changes.push((shown, what));
+        changes.entry(record.file.clone()).or_default().push((
+            k,
+            item,
+            audio,
+            file_hash,
+            Placement { target, others },
+        ));
     }
     if apply {
         for (file, list) in changes {
             if cancel.is_cancelled() {
                 return Err(AudioError::Cancelled);
             }
-            let batch: Vec<_> = list
+            // a whole piece replaces its stream's tracks: a changed track of it is left out
+            let whole: Vec<String> = list
                 .iter()
-                .map(|(_, i, a, _)| (i.clone(), a.clone(), Edit::default()))
+                .filter(|c| c.4.target == Target::Whole)
+                .map(|c| c.1.key())
                 .collect();
-            if let Err(err) = project.replace_all(&batch) {
+            let (list, dropped): (Vec<_>, Vec<_>) = list
+                .into_iter()
+                .partition(|c| c.4.target == Target::Whole || !whole.contains(&c.1.key()));
+            for c in dropped {
+                let wav = manifest.items[c.0].wav.clone();
+                report.changes.retain(|ch| ch.0 != wav);
+                report.refused.push((
+                    wav,
+                    "its whole stream is imported too; import the track on its own".into(),
+                ));
+            }
+            let streams = list.iter().all(|c| c.1.wave.is_none());
+            let result = if streams {
+                // one at a time: each track goes over what the one before wrote
+                list.iter().try_for_each(|(_, i, a, _, p)| {
+                    let now = project
+                        .items(&i.file)?
+                        .into_iter()
+                        .find(|n| n.key() == i.key())
+                        .unwrap_or_else(|| i.clone());
+                    project.replace_placed(&now, a, &Edit::default(), *p)
+                })
+            } else {
+                let batch: Vec<_> = list
+                    .iter()
+                    .map(|(_, i, a, _, p)| (i.clone(), a.clone(), Edit::default(), *p))
+                    .collect();
+                project.replace_all_placed(&batch)
+            };
+            if let Err(err) = result {
                 save_manifest(folder, &manifest)?;
                 return Err(err);
             }
-            for (k, _, _, h) in &list {
+            for (k, _, _, h, _) in &list {
                 manifest.items[*k].hash = h.clone();
             }
             report.written.push(file);
@@ -429,7 +536,7 @@ mod tests {
     #[test]
     fn an_unchanged_folder_imports_nothing_and_a_changed_one_once() {
         let (_dir, out, project) = exported();
-        let r = import(&project, out.path(), false, &Cancel::default()).unwrap();
+        let r = import(&project, out.path(), false, None, &Cancel::default()).unwrap();
         assert_eq!((r.changes.len(), r.unchanged), (0, 7));
         // a new wave for an effect, and a FLAC-named file is not there: the WAV is taken
         let wave = out.path().join("0000/romfs/Sound/game/SE_WAVE/000.wav");
@@ -438,7 +545,7 @@ mod tests {
             wav::write(44_100, &[tone(4410, 44_100, 880.0, 8000.0)], None),
         )
         .unwrap();
-        let dry = import(&project, out.path(), false, &Cancel::default()).unwrap();
+        let dry = import(&project, out.path(), false, None, &Cancel::default()).unwrap();
         assert_eq!(
             dry.changes,
             [(
@@ -447,11 +554,11 @@ mod tests {
             )]
         );
         assert!(!project.changed(ARCHIVE));
-        let done = import(&project, out.path(), true, &Cancel::default()).unwrap();
+        let done = import(&project, out.path(), true, None, &Cancel::default()).unwrap();
         assert_eq!(done.written, [ARCHIVE]);
         assert!(project.changed(ARCHIVE));
         assert!(!project.changed(STREAM));
-        let again = import(&project, out.path(), false, &Cancel::default()).unwrap();
+        let again = import(&project, out.path(), false, None, &Cancel::default()).unwrap();
         assert!(again.changes.is_empty());
     }
 
@@ -465,7 +572,7 @@ mod tests {
             wav::write(32_728, &[c.clone(), c.clone(), c], None),
         )
         .unwrap();
-        let r = import(&project, out.path(), true, &Cancel::default()).unwrap();
+        let r = import(&project, out.path(), true, None, &Cancel::default()).unwrap();
         assert_eq!(r.refused.len(), 1);
         assert!(!project.changed(STREAM));
         assert!(
@@ -495,8 +602,83 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        let r = import(&project, out.path(), false, &Cancel::default()).unwrap();
+        let r = import(&project, out.path(), false, None, &Cancel::default()).unwrap();
         assert_eq!(r.changes.len(), 1, "{r:?}");
         assert_eq!(r.changes[0].0, "0000/romfs/Sound/stream/town.flac");
+    }
+
+    fn with_shop(dir: &Path) {
+        let (a, b) = (
+            tone(40_000, 32_728, 300.0, 9000.0),
+            tone(40_000, 32_728, 800.0, 3000.0),
+        );
+        let bytes = crate::testing::cstm_bytes(
+            &[a.clone(), a, b.clone(), b],
+            32_728,
+            Some(&[&[0, 1], &[2, 3]]),
+            Some(14_336),
+        );
+        std::fs::write(dir.join("0000/romfs/Sound/stream/shop.bcstm"), bytes).unwrap();
+    }
+
+    #[test]
+    fn several_tracks_export_their_mix_and_each_track() {
+        let dir = sample();
+        with_shop(dir.path());
+        let project = AudioProject::open(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let filter = Filter {
+            effects: false,
+            ..Filter::default()
+        };
+        let r = export(&project, &filter, out.path(), &Cancel::default()).unwrap();
+        assert_eq!(r.items, 2);
+        let base = out.path().join("0000/romfs/Sound/stream");
+        for (name, channels) in [
+            ("shop.wav", 2),
+            ("shop.track1.wav", 2),
+            ("shop.track2.wav", 2),
+        ] {
+            let a = wav::read(&std::fs::read(base.join(name)).unwrap()).unwrap();
+            assert_eq!(a.channels.len(), channels, "{name}");
+        }
+        // one track changed: it alone goes in
+        let c = tone(3000, 22_050, 600.0, 9000.0);
+        std::fs::write(
+            base.join("shop.track2.wav"),
+            wav::write(22_050, std::slice::from_ref(&c), None),
+        )
+        .unwrap();
+        let r = import(&project, out.path(), true, None, &Cancel::default()).unwrap();
+        assert_eq!(r.changes.len(), 1, "{r:?}");
+        assert!(r.changes[0].1.ends_with("shop track 2"));
+        assert!(r.ask_others.is_empty());
+        // the whole mix changed: it asks, and only applies with a choice
+        std::fs::write(
+            base.join("shop.wav"),
+            wav::write(22_050, &[c.clone(), c], None),
+        )
+        .unwrap();
+        let dry = import(&project, out.path(), false, None, &Cancel::default()).unwrap();
+        assert_eq!(dry.ask_others.len(), 1);
+        let refused = import(&project, out.path(), true, None, &Cancel::default()).unwrap();
+        assert!(
+            refused.written.is_empty() && refused.refused.len() == 1,
+            "{refused:?}"
+        );
+        let done = import(
+            &project,
+            out.path(),
+            true,
+            Some(Others::Mute),
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert_eq!(done.written.len(), 1);
+        let item = project
+            .items("0000/romfs/Sound/stream/shop.bcstm")
+            .unwrap()
+            .remove(0);
+        assert!(project.pcm(&item).unwrap()[2].iter().all(|&v| v == 0));
     }
 }

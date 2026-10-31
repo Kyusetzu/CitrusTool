@@ -333,6 +333,9 @@ enum AudioCommand {
         /// Write the changes
         #[arg(long)]
         apply: bool,
+        /// For a whole piece replacing a stream of several tracks: mute or keep its other tracks
+        #[arg(long, value_name = "mute|keep", value_parser = parse_others)]
+        others: Option<citrustool_audio::project::Others>,
     },
     /// Replace one item with an audio file (WAV, FLAC, OGG, MP3), or without SOURCE edit it as it is
     Replace {
@@ -359,6 +362,12 @@ enum AudioCommand {
         /// Bring the loudest sample just below full scale
         #[arg(long, conflicts_with = "gain")]
         normalise: bool,
+        /// Replace only this track of a stream of several (from 1); it is fitted to the stream
+        #[arg(long, value_name = "N")]
+        track: Option<usize>,
+        /// For a whole piece replacing a stream of several tracks: mute or keep its other tracks
+        #[arg(long, value_name = "mute|keep", value_parser = parse_others, conflicts_with = "track")]
+        others: Option<citrustool_audio::project::Others>,
     },
     /// Put an audio file back as unpacked
     Restore {
@@ -520,6 +529,10 @@ enum BuildAs {
     Cci,
 }
 
+fn parse_others(text: &str) -> Result<citrustool_audio::project::Others, String> {
+    citrustool::front::audio::parse_others(text).ok_or_else(|| "mute or keep".to_string())
+}
+
 fn run_audio(command: AudioCommand) -> anyhow::Result<()> {
     match command {
         AudioCommand::List { project, file } => audio_cmd::run_list(&project, file.as_deref()),
@@ -546,7 +559,8 @@ fn run_audio(command: AudioCommand) -> anyhow::Result<()> {
             project,
             folder,
             apply,
-        } => audio_cmd::run_import(&project, &folder, apply),
+            others,
+        } => audio_cmd::run_import(&project, &folder, apply, others),
         AudioCommand::Replace {
             project,
             item,
@@ -556,6 +570,8 @@ fn run_audio(command: AudioCommand) -> anyhow::Result<()> {
             trim,
             gain,
             normalise,
+            track,
+            others,
         } => audio_cmd::run_replace(
             &project,
             &item,
@@ -566,6 +582,8 @@ fn run_audio(command: AudioCommand) -> anyhow::Result<()> {
                 trim: trim.as_deref(),
                 gain,
                 normalise,
+                track,
+                others,
             },
         ),
         AudioCommand::Restore { project, file } => audio_cmd::run_restore(&project, &file),

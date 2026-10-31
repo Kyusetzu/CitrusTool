@@ -8,7 +8,7 @@ use std::sync::Arc;
 use citrustool::front::text::count;
 use citrustool_audio::edit::{self, Edit, LoopChoice};
 use citrustool_audio::folder::{self, Filter, ImportReport};
-use citrustool_audio::project::{AudioItem, AudioProject, Holder};
+use citrustool_audio::project::{AudioItem, AudioProject, Holder, Others, Placement, Target};
 use citrustool_audio::wav::Audio;
 
 use crate::state::{GuiState, Status};
@@ -107,6 +107,13 @@ pub struct OpenAudio {
     pub peaks: Option<(usize, Vec<(f32, f32)>)>,
     /// The expert window's edits.
     pub form: Option<EditForm>,
+    /// Which tracks to listen to and to draw (all when the list is shorter).
+    pub listen_tracks: Vec<bool>,
+    /// Where the expert window's "Import file…" goes.
+    pub import_target: Target,
+    /// A file picked for a whole piece of a stream with several tracks, waiting for the choice of
+    /// what happens to the other tracks.
+    pub pending_file: Option<PathBuf>,
 }
 
 /// One project's audio.
@@ -174,6 +181,9 @@ impl AudioPane {
                     original: None,
                     peaks: None,
                     form: None,
+                    listen_tracks: Vec::new(),
+                    import_target: Target::Whole,
+                    pending_file: None,
                 };
                 if let Some(old) = kept {
                     open.selected = old.selected.min(open.items.len().saturating_sub(1));
@@ -205,7 +215,46 @@ impl AudioPane {
             open.original = None;
             open.peaks = None;
             open.form = None;
+            open.listen_tracks.clear();
+            open.import_target = Target::Whole;
+            open.pending_file = None;
         }
+    }
+
+    /// Whether track `t` of the selected item is listened to.
+    pub fn listens_to(&self, t: usize) -> bool {
+        self.open
+            .as_ref()
+            .and_then(|o| o.listen_tracks.get(t).copied())
+            .unwrap_or(true)
+    }
+
+    /// Turns listening to track `t` on or off; the waveform follows.
+    pub fn set_listen(&mut self, t: usize, on: bool) {
+        let Some(n) = self.item().map(|i| i.tracks.len()) else {
+            return;
+        };
+        if let Some(open) = self.open.as_mut() {
+            open.listen_tracks.resize(n, true);
+            if let Some(v) = open.listen_tracks.get_mut(t) {
+                *v = on;
+            }
+            open.peaks = None;
+        }
+    }
+
+    /// `pcm` of the selected item as stereo of the tracks listened to, as the game mixes them.
+    pub fn mixed(&self, pcm: &[Vec<i16>]) -> Vec<Vec<i16>> {
+        let Some(item) = self.item() else {
+            return Vec::new();
+        };
+        let chosen: Vec<bool> = (0..item.tracks.len()).map(|t| self.listens_to(t)).collect();
+        let tracks = if item.tracks.len() > 1 {
+            item.tracks.as_slice()
+        } else {
+            &[]
+        };
+        citrustool_audio::edit::mix(pcm, tracks, &item.track_volumes, &chosen)
     }
 
     /// The selected item's samples now (decoded once).
@@ -253,7 +302,7 @@ impl AudioPane {
             return Some(p.clone());
         }
         let pcm = self.pcm()?;
-        let p = peaks(&pcm, PEAKS);
+        let p = peaks(&self.mixed(&pcm), PEAKS);
         let open = self.open.as_mut()?;
         open.peaks = Some((open.selected, p.clone()));
         Some(p)
@@ -340,7 +389,7 @@ impl AudioPane {
     }
 
     /// Replaces the selected item with the audio file at `path`.
-    pub fn import_source(&mut self, path: &std::path::Path) {
+    pub fn import_source(&mut self, path: &std::path::Path, placement: Placement) {
         let Some(item) = self.item().cloned() else {
             return;
         };
@@ -354,13 +403,16 @@ impl AudioPane {
             })
             .and_then(|audio| {
                 self.audio
-                    .replace(&item, &audio, &Edit::default())
+                    .replace_placed(&item, &audio, &Edit::default(), placement)
                     .map_err(|e| e.to_string())
             });
+        let what = match placement.target {
+            Target::Track(t) => format!("track {} of {}", t + 1, item.name),
+            Target::Whole => item.name.clone(),
+        };
         self.status = Some(match read {
             Ok(()) => Status::Info(format!(
-                "Replaced {} with {}",
-                item.name,
+                "Replaced {what} with {}",
                 path.file_name()
                     .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
             )),
@@ -430,7 +482,7 @@ impl AudioPane {
 
     /// Imports the changed files of [`AudioPane::file_folder`]: a check first (kept in
     /// `checked`), then with `apply` the writing.
-    pub fn import_file(&mut self, apply: bool) {
+    pub fn import_file(&mut self, apply: bool, others: Option<Others>) {
         let (Some(path), Some(dir)) = (
             self.open.as_ref().map(|o| o.path.clone()),
             self.file_folder(),
@@ -445,7 +497,7 @@ impl AudioPane {
             )));
             return;
         }
-        let report = match folder::import(&self.audio, &dir, apply, &Default::default()) {
+        let report = match folder::import(&self.audio, &dir, apply, others, &Default::default()) {
             Ok(report) => report,
             Err(err) => {
                 self.status = Some(Status::Error(format!("Not imported: {err}")));
@@ -511,7 +563,8 @@ pub fn listen(pane: &mut AudioPane, player: &mut crate::player::Player, how: Lis
         },
     };
     if let Some(pcm) = pcm {
-        player.play(format!("{}{tag}", item.key()), pcm, item.rate, looping);
+        let stereo = Arc::new(pane.mixed(&pcm));
+        player.play(format!("{}{tag}", item.key()), stereo, item.rate, looping);
     }
 }
 
@@ -647,7 +700,7 @@ impl GuiState {
     }
 
     /// Checks (or with `apply` writes) the import of the card's folder in the background.
-    pub fn audio_import(&mut self, apply: bool) {
+    pub fn audio_import(&mut self, apply: bool, others: Option<Others>) {
         let Some(project) = self.text_project() else {
             return;
         };
@@ -662,7 +715,13 @@ impl GuiState {
         };
         self.audio_start(what.into(), move |cancel| {
             let audio = AudioProject::open(&project)?;
-            let report = folder::import(&audio, std::path::Path::new(&folder_path), apply, cancel)?;
+            let report = folder::import(
+                &audio,
+                std::path::Path::new(&folder_path),
+                apply,
+                others,
+                cancel,
+            )?;
             Ok(AudioDone::Imported(project, folder_path, report, apply))
         });
     }
@@ -671,7 +730,7 @@ impl GuiState {
     pub fn run_audio_card(&mut self) {
         match self.audio_card.task {
             AudioTask::Export => self.audio_export(),
-            AudioTask::Import => self.audio_import(false),
+            AudioTask::Import => self.audio_import(false, None),
         }
     }
 
@@ -722,6 +781,7 @@ mod tests {
             samples: 1000,
             looping: Some((200, 1000)),
             tracks: Vec::new(),
+            track_volumes: Vec::new(),
             used_by: Vec::new(),
         };
         let mut f = EditForm::of(&item, 1000);

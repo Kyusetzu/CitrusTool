@@ -161,6 +161,53 @@ pub fn apply(audio: &Audio, edit: &Edit) -> Result<Prepared, AudioError> {
     Ok(Prepared { pcm, looping })
 }
 
+/// `channel` cut or filled with silence to `len` samples.
+pub fn fit(channel: &[f32], len: usize) -> Vec<f32> {
+    let mut out = channel[..channel.len().min(len)].to_vec();
+    out.resize(len, 0.0);
+    out
+}
+
+/// Stereo for listening: the `chosen` tracks mixed as the game mixes them, each at its volume
+/// (of 127); a one-channel track goes to both sides. Without tracks (a wave), its first two
+/// channels.
+pub fn mix(pcm: &[Vec<i16>], tracks: &[Vec<u8>], volumes: &[u8], chosen: &[bool]) -> Vec<Vec<i16>> {
+    let len = pcm.first().map_or(0, Vec::len);
+    if tracks.is_empty() {
+        return match pcm.len() {
+            0 => Vec::new(),
+            1 => vec![pcm[0].clone(), pcm[0].clone()],
+            _ => pcm[..2].to_vec(),
+        };
+    }
+    let mut out = vec![vec![0f32; len]; 2];
+    for (t, chans) in tracks.iter().enumerate() {
+        if !chosen.get(t).copied().unwrap_or(true) {
+            continue;
+        }
+        let gain = f32::from(volumes.get(t).copied().unwrap_or(127)) / 127.0;
+        let side = |s: usize| {
+            chans
+                .get(s.min(chans.len().saturating_sub(1)))
+                .map(|&c| usize::from(c))
+        };
+        for (s, o) in out.iter_mut().enumerate() {
+            if let Some(c) = side(s).filter(|&c| c < pcm.len()) {
+                for (v, &x) in o.iter_mut().zip(&pcm[c]) {
+                    *v += f32::from(x) * gain;
+                }
+            }
+        }
+    }
+    out.iter()
+        .map(|c| {
+            c.iter()
+                .map(|&v| v.round().clamp(-32768.0, 32767.0) as i16)
+                .collect()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +333,18 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn mixing_tracks_for_listening() {
+        let pcm = vec![vec![1000i16; 4], vec![2000; 4], vec![127; 4], vec![-127; 4]];
+        let tracks = vec![vec![0u8, 1], vec![2, 3]];
+        let both = mix(&pcm, &tracks, &[127, 127], &[true, true]);
+        assert_eq!((both[0][0], both[1][0]), (1127, 1873));
+        let second = mix(&pcm, &tracks, &[127, 64], &[false, true]);
+        assert_eq!((second[0][0], second[1][0]), (64, -64));
+        assert_eq!(mix(&pcm[..1], &[], &[], &[]).len(), 2);
+        assert_eq!(fit(&[1.0, 2.0, 3.0], 2), vec![1.0, 2.0]);
+        assert_eq!(fit(&[1.0], 3), vec![1.0, 0.0, 0.0]);
     }
 }

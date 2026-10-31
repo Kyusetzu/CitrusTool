@@ -17,6 +17,7 @@ use crate::theme::{MEDIUM, Palette};
 use citrustool::front::audio::{holder_word, time};
 use citrustool::front::text::count;
 use citrustool_audio::project::{AudioItem, Holder};
+use citrustool_audio::project::{Others, Placement, Target};
 
 /// The Audio card.
 pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
@@ -29,7 +30,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         .filter(|f| Some(&f.project) == project.as_ref())
         .map(|f| f.audio_files.len());
     let mut run = false;
-    let mut apply = false;
+    let mut apply: Option<Option<Others>> = None;
     let card = &mut state.audio_card;
     card_frame(ui, p, |ui| {
         let purpose = match files {
@@ -144,12 +145,10 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                         });
                     if !*applied && !report.changes.is_empty() && *folder == card.folder.trim() {
                         ui.add_space(6.0);
-                        if ui
-                            .add_enabled(idle, filled(p, "Apply"))
-                            .on_hover_text("Write the changed audio into the project")
-                            .clicked()
+                        if let Some(choice) =
+                            apply_buttons(ui, p, idle, !report.ask_others.is_empty())
                         {
-                            apply = true;
+                            apply = Some(choice);
                         }
                     }
                 }
@@ -159,9 +158,74 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     if run {
         state.run_audio_card();
     }
-    if apply {
-        state.audio_import(true);
+    if let Some(others) = apply {
+        state.audio_import(true, others);
     }
+}
+
+/// Apply, or for whole pieces of streams with several tracks one Apply per choice of what happens
+/// to the other tracks; returns the choice clicked.
+fn apply_buttons(ui: &mut Ui, p: &Palette, enabled: bool, ask: bool) -> Option<Option<Others>> {
+    if !ask {
+        return ui
+            .add_enabled(enabled, filled(p, "Apply"))
+            .on_hover_text("Write the changed audio into the project")
+            .clicked()
+            .then_some(None);
+    }
+    ui.add(
+        egui::Label::new(
+            RichText::new("A whole piece goes into a stream of several tracks: it replaces track 1. The other tracks:")
+                .color(p.on_surface_variant),
+        )
+        .wrap(),
+    );
+    let mut out = None;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(enabled, filled(p, "Apply, mute the others"))
+            .on_hover_text("The game then plays just the new piece, however it mixes the tracks")
+            .clicked()
+        {
+            out = Some(Some(Others::Mute));
+        }
+        if ui
+            .add_enabled(enabled, outlined(p, "Apply, keep the others"))
+            .on_hover_text("The other tracks stay, cut or filled with silence to the new length")
+            .clicked()
+        {
+            out = Some(Some(Others::Keep));
+        }
+    });
+    out
+}
+
+/// Checkboxes for the tracks to listen to and draw; true when one changed.
+fn track_row(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, item: &AudioItem) -> bool {
+    if item.tracks.len() < 2 {
+        return false;
+    }
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Listen to").color(p.on_surface_variant));
+        for t in 0..item.tracks.len() {
+            let mut on = pane.listens_to(t);
+            let ch: Vec<String> = item.tracks[t].iter().map(u8::to_string).collect();
+            let volume = item.track_volumes.get(t).copied().unwrap_or(127);
+            if ui
+                .checkbox(&mut on, format!("Track {}", t + 1))
+                .on_hover_text(format!(
+                    "Channels {} at volume {volume} of 127; the game mixes the tracks it plays",
+                    ch.join(", ")
+                ))
+                .changed()
+            {
+                pane.set_listen(t, on);
+                changed = true;
+            }
+        }
+    });
+    changed
 }
 
 /// Markers drawn on a waveform, in samples.
@@ -460,6 +524,10 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         )
         .on_hover_text(item.used_by.join(", "));
     }
+    if track_row(ui, p, pane, &item) && playing.as_ref().is_some_and(|(k, _)| *k == item.key()) {
+        // listening already: go on with the tracks chosen now
+        ask = Some(Some(Listen::Now));
+    }
     ui.add_space(4.0);
     let peaks = pane.peaks().unwrap_or_default();
     let len = pane
@@ -565,6 +633,10 @@ fn transfer(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
         .checked
         .as_ref()
         .is_some_and(|(checked, _)| Some(checked) == path.as_ref());
+    let ask = pane
+        .checked
+        .as_ref()
+        .is_some_and(|(_, report)| !report.ask_others.is_empty());
     let mut job = None;
     ui.horizontal(|ui| {
         if ui
@@ -585,14 +657,22 @@ fn transfer(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
         {
             job = Some(1);
         }
-        if ready && primary_button(ui, p, "Apply", "Write the checked audio into the file", true) {
+        if ready && !ask && primary_button(ui, p, "Apply", "Write the checked audio into the file", true) {
             job = Some(2);
         }
     });
+    let mut others = None;
+    if ready
+        && ask
+        && let Some(choice) = apply_buttons(ui, p, true, true)
+    {
+        job = Some(2);
+        others = choice;
+    }
     match job {
         Some(0) => pane.export_file(),
-        Some(1) => pane.import_file(false),
-        Some(2) => pane.import_file(true),
+        Some(1) => pane.import_file(false, None),
+        Some(2) => pane.import_file(true, others),
         _ => {}
     }
     status_line(ui, p, &pane.status);
@@ -721,24 +801,25 @@ fn expert_detail(
     if let Some(users) = used_by(&item) {
         ui.add(egui::Label::new(RichText::new(users).small().color(p.on_surface_variant)).wrap());
     }
-    if !item.tracks.is_empty() {
-        let tracks: Vec<String> = item
-            .tracks
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let ch: Vec<String> = t.iter().map(u8::to_string).collect();
-                format!("track {}: channels {}", i + 1, ch.join(", "))
-            })
-            .collect();
-        ui.label(
-            RichText::new(tracks.join(" · "))
-                .small()
-                .color(p.on_surface_variant),
-        )
-        .on_hover_text(
-            "An import goes into every track: stereo as left and right, mono to each channel",
-        );
+    let mut relisten = false;
+    if track_row(ui, p, pane, &item) {
+        relisten = player
+            .playing()
+            .is_some_and(|(k, _)| k.starts_with(&item.key()));
+    }
+    if item.tracks.len() > 1
+        && let Some(open) = pane.open.as_mut()
+    {
+        let mut targets = vec![(Target::Whole, "Whole piece".to_string())];
+        targets
+            .extend((0..item.tracks.len()).map(|t| (Target::Track(t), format!("Track {}", t + 1))));
+        let labels: Vec<(Target, &str)> = targets.iter().map(|(t, l)| (*t, l.as_str())).collect();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Import into").color(p.on_surface_variant));
+            if let Some(t) = segmented(ui, p, &labels, Some(open.import_target)) {
+                open.import_target = t;
+            }
+        });
     }
     ui.add_space(6.0);
     // the waveform of the audio before edits, with the edit markers
@@ -752,7 +833,7 @@ fn expert_detail(
                 .iter()
                 .map(|c| c.iter().map(|&v| (v * 32767.0) as i16).collect())
                 .collect();
-            crate::audio::peaks(&pcm, crate::audio::PEAKS)
+            crate::audio::peaks(&pane.mixed(&pcm), crate::audio::PEAKS)
         })
         .unwrap_or_default();
     let playhead = player.playing().and_then(|(k, at)| {
@@ -884,6 +965,58 @@ fn expert_detail(
                 .clicked();
         }
     });
+    if let Some(file) = pane.open.as_ref().and_then(|o| o.pending_file.clone()) {
+        let mut choice: Option<Option<Others>> = None;
+        egui::Frame::new()
+            .fill(p.container)
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(format!(
+                        "{} goes into track 1 of {} tracks. The other tracks:",
+                        file.file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                        item.tracks.len()
+                    ))
+                    .wrap(),
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(filled(p, "Mute them"))
+                        .on_hover_text("The game then plays just this piece")
+                        .clicked()
+                    {
+                        choice = Some(Some(Others::Mute));
+                    }
+                    if ui
+                        .add(outlined(p, "Keep them"))
+                        .on_hover_text("They stay, cut or filled with silence to the new length")
+                        .clicked()
+                    {
+                        choice = Some(Some(Others::Keep));
+                    }
+                    if ui.add(outlined(p, "Cancel")).clicked() {
+                        choice = Some(None);
+                    }
+                });
+            });
+        if let Some(others) = choice {
+            if let Some(open) = pane.open.as_mut() {
+                open.pending_file = None;
+            }
+            if others.is_some() {
+                player.stop();
+                pane.import_source(
+                    &file,
+                    Placement {
+                        target: Target::Whole,
+                        others,
+                    },
+                );
+            }
+        }
+    }
     ui.add_space(6.0);
     if primary_button(
         ui,
@@ -914,9 +1047,34 @@ fn expert_detail(
             dialog = dialog.set_directory(dir);
         }
         if let Some(file) = dialog.pick_file() {
-            player.stop();
-            pane.import_source(&file);
+            let target = pane
+                .open
+                .as_ref()
+                .map_or(Target::Whole, |o| o.import_target);
+            if target == Target::Whole && item.tracks.len() > 1 {
+                // the other tracks: asked below before anything is written
+                if let Some(open) = pane.open.as_mut() {
+                    open.pending_file = Some(file);
+                }
+            } else {
+                player.stop();
+                pane.import_source(
+                    &file,
+                    Placement {
+                        target,
+                        others: None,
+                    },
+                );
+            }
         }
+    }
+    if relisten && ask.is_none() {
+        let how = match player.playing().map(|(k, _)| k) {
+            Some(k) if k.ends_with("#preview") => Listen::Preview,
+            Some(k) if k.ends_with("#original") => Listen::Original,
+            _ => Listen::Now,
+        };
+        ask = Some(Some(how));
     }
     if restore {
         player.stop();
@@ -1087,5 +1245,105 @@ mod tests {
         harness.get_by_label("Check").click();
         harness.run();
         harness.get_by_label_contains("0 items change · 0 refused · 1 unchanged");
+    }
+
+    const SHOP: &str = "0000/romfs/Sound/stream/shop.bcstm";
+
+    fn with_shop(f: &Fixture) {
+        use citrustool_audio::testing::{cstm_bytes, tone};
+        let (a, b) = (
+            tone(40_000, 32_728, 300.0, 9000.0),
+            tone(40_000, 32_728, 800.0, 3000.0),
+        );
+        let bytes = cstm_bytes(
+            &[a.clone(), a, b.clone(), b],
+            32_728,
+            Some(&[&[0, 1], &[2, 3]]),
+            Some(14_336),
+        );
+        let to = f.dir.path().join("project").join(SHOP);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(to, bytes).unwrap();
+    }
+
+    #[test]
+    fn tracks_can_be_chosen_for_listening() {
+        let f = fixture();
+        with_shop(&f);
+        let mut harness = files_harness(&f);
+        harness.get_by_label("shop.bcstm").click();
+        harness.run();
+        harness.get_by_label("Track 2").click();
+        harness.run();
+        assert!(!harness.state().audio_panes[0].listens_to(1));
+        harness.get_by_label("Play").click();
+        harness.run();
+        // the player gets stereo: track 1 alone
+        let pane = &harness.state().audio_panes[0];
+        let pcm = pane.open.as_ref().unwrap().pcm.as_ref().unwrap().1.clone();
+        let mixed = pane.mixed(&pcm);
+        assert_eq!(mixed.len(), 2);
+        let alone: Vec<i16> = pcm[0]
+            .iter()
+            .map(|&v| ((f32::from(v) * 100.0 / 127.0).round()) as i16)
+            .collect();
+        assert_eq!(mixed[0], alone);
+    }
+
+    #[test]
+    fn a_whole_piece_asks_before_apply() {
+        let f = fixture();
+        with_shop(&f);
+        let mut harness = files_harness(&f);
+        harness.get_by_label("shop.bcstm").click();
+        harness.run();
+        harness.get_by_label("Export").click();
+        harness.run();
+        let dir = f
+            .dir
+            .path()
+            .join("project audio/shop.bcstm/0000/romfs/Sound/stream");
+        assert!(dir.join("shop.track2.wav").is_file());
+        let c = citrustool_audio::testing::tone(20_000, 22_050, 500.0, 8000.0);
+        std::fs::write(
+            dir.join("shop.wav"),
+            citrustool_audio::wav::write(22_050, &[c.clone(), c], None),
+        )
+        .unwrap();
+        harness.get_by_label("Import").click();
+        harness.run();
+        harness.get_by_label("Apply, mute the others").click();
+        harness.run();
+        let pane = &harness.state().audio_panes[0];
+        assert!(pane.open.as_ref().unwrap().changed);
+        let item = pane.item().unwrap().clone();
+        let pcm = pane.audio.pcm(&item).unwrap();
+        assert!(pcm[2].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn the_expert_asks_about_the_other_tracks_for_a_picked_file() {
+        let f = fixture();
+        with_shop(&f);
+        let mut harness = files_harness(&f);
+        harness.get_by_label("shop.bcstm").click();
+        harness.run();
+        harness.get_by_label("Expert view…").click();
+        harness.run();
+        harness.get_by_label("Whole piece");
+        let file = f.dir.path().join("piece.wav");
+        let c = citrustool_audio::testing::tone(20_000, 22_050, 500.0, 8000.0);
+        std::fs::write(&file, citrustool_audio::wav::write(22_050, &[c], None)).unwrap();
+        harness.state_mut().audio_panes[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .pending_file = Some(file);
+        harness.run();
+        harness.get_by_label("Keep them").click();
+        harness.run();
+        let pane = &harness.state().audio_panes[0];
+        assert!(pane.open.as_ref().unwrap().pending_file.is_none());
+        assert!(pane.open.as_ref().unwrap().changed);
     }
 }
