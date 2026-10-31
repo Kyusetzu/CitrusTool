@@ -33,4 +33,5 @@ rfd = "0.17.2"
 citrustool = { path = "crates/citrustool" }
 citrustool-text = { path = "crates/citrustool-text" }
 citrustool-texture = { path = "crates/citrustool-texture" }
+citrustool-audio = { path = "crates/citrustool-audio" }
 png = "0.18"

@@ -1,0 +1,52 @@
+//! CitrusTool-Audio: the music streams (BCSTM) and the sound archive's waves (BCSAR → CWAR →
+//! CWAV) of an unpacked project. It decodes and encodes DSP-ADPCM with its own encoder, reads and
+//! writes the files that hold the audio, converts WAV, FLAC, OGG and MP3 for import, and exports
+//! and imports a folder of WAV files. Front ends hold no format logic; they call this crate.
+
+pub mod cstm;
+pub mod dsp;
+#[doc(hidden)]
+pub mod testing;
+
+use thiserror::Error;
+
+/// What went wrong while reading or writing audio.
+#[derive(Debug, Error)]
+pub enum AudioError {
+    /// The bytes are not the format they claim to be, or end too early.
+    #[error("{what}: {why}")]
+    Format { what: &'static str, why: String },
+    /// A format feature this crate does not handle.
+    #[error("{0} is not supported")]
+    Unsupported(String),
+    /// Reading or writing a file failed.
+    #[error("{}: {source}", .path.display())]
+    Io {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    /// Writing a file failed (the target stays as it was).
+    #[error(transparent)]
+    Output(#[from] citrus_core::output::OutputError),
+    /// The folder is not an unpacked project.
+    #[error("{0}")]
+    Project(String),
+    /// A path or name that is not one of the project's audio items.
+    #[error("{0} is not an audio item of this project")]
+    NotAudio(String),
+    /// Audio that cannot be used as it is (channels, length, a file that cannot be decoded).
+    #[error("{0}")]
+    Audio(String),
+    /// The action was cancelled.
+    #[error("cancelled")]
+    Cancelled,
+}
+
+impl AudioError {
+    pub(crate) fn format(what: &'static str, why: impl Into<String>) -> AudioError {
+        AudioError::Format {
+            what,
+            why: why.into(),
+        }
+    }
+}
