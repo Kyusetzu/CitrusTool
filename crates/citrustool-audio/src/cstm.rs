@@ -463,7 +463,10 @@ mod tests {
             (l.blocks, l.block_size, l.block_samples),
             (3, 0x2000, 14_336)
         );
-        assert_eq!((l.stream.samples, l.last_size, l.last_padded), (14_336 * 2 + 100, 64, 64));
+        assert_eq!(
+            (l.stream.samples, l.last_size, l.last_padded),
+            (14_336 * 2 + 100, 64, 64)
+        );
     }
 
     #[test]

@@ -4,9 +4,13 @@
 //! and imports a folder of WAV files. Front ends hold no format logic; they call this crate.
 
 pub mod cstm;
+pub mod decode;
 pub mod dsp;
+pub mod edit;
+pub mod resample;
 #[doc(hidden)]
 pub mod testing;
+pub mod wav;
 
 use thiserror::Error;
 
