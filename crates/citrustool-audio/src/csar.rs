@@ -102,6 +102,9 @@ pub struct Archive {
     /// (offset, size) of the FILE block, and where the header records its size.
     file_block: (usize, usize),
     file_record: usize,
+    /// The FILE block comes after the header's table and every other block, so a rebuild can
+    /// grow or shrink it in place.
+    file_last: bool,
 }
 
 /// The archive's tables.
@@ -228,11 +231,10 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
                 }
             }
             0x220D => {
-                let end = r.b[at..].iter().position(|&c| c == 0).unwrap_or(0);
+                let tail = r.b.get(at..).ok_or_else(|| r.bad("a path past the end"))?;
+                let end = tail.iter().take(1024).position(|&c| c == 0).unwrap_or(0);
                 FileEntry {
-                    data: FileData::External(
-                        String::from_utf8_lossy(&r.b[at..at + end]).into_owned(),
-                    ),
+                    data: FileData::External(String::from_utf8_lossy(&tail[..end]).into_owned()),
                     record: None,
                 }
             }
@@ -264,6 +266,10 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
         files,
         file_block: (file.0, file.1),
         file_record: file.2,
+        file_last: file.0 >= 0x14 + 12 * blocks.len()
+            && blocks
+                .values()
+                .all(|b| b.0 == file.0 || b.0 + b.1 <= file.0),
     })
 }
 
@@ -278,8 +284,9 @@ fn group_files(b: &[u8], at: usize, size: usize) -> Result<Vec<Embedded>, AudioE
     for i in 0..usize::from(r.u16(0x10)?).min(4) {
         let e = 0x14 + 12 * i;
         match r.u16(e)? {
-            0x7800 => info = Some(r.usize(e + 4)?),
-            0x7801 => file = Some(r.usize(e + 4)?),
+            // the first of each, as the rebuild takes it
+            0x7800 if info.is_none() => info = Some(r.usize(e + 4)?),
+            0x7801 if file.is_none() => file = Some(r.usize(e + 4)?),
             _ => {}
         }
     }
@@ -451,6 +458,11 @@ pub fn replace(
     archive: &Archive,
     changes: &HashMap<u32, Vec<u8>>,
 ) -> Result<Vec<u8>, AudioError> {
+    if !archive.file_last {
+        return Err(AudioError::Unsupported(
+            "a sound archive whose FILE block is not last".into(),
+        ));
+    }
     for id in changes.keys() {
         if archive.file(b, *id).is_none() {
             return Err(AudioError::format(WHAT, format!("no internal file {id}")));
@@ -549,11 +561,15 @@ pub fn replace(
         let (at, size) = if let Some(i) = top.iter().position(|(_, _, ids)| ids.contains(&id)) {
             placed[i]
         } else if let Some(&(i, offset)) = inside.get(&id) {
-            let offset = group_of
-                .get(&i)
-                .and_then(|g| moved.get(&(*g, id)))
-                .copied()
-                .unwrap_or(offset);
+            let moved_to = group_of.get(&i).and_then(|g| moved.get(&(*g, id))).copied();
+            // a file inside another file's bytes can only follow them through a group's table
+            let outer_changed = top[i].2.iter().any(|t| changes.contains_key(t));
+            if moved_to.is_none() && (changes.contains_key(&id) || outer_changed) {
+                return Err(AudioError::Unsupported(format!(
+                    "file {id} lies inside another file that is not a group listing it"
+                )));
+            }
+            let offset = moved_to.unwrap_or(offset);
             let size = changes.get(&id).map_or_else(
                 || match f.data {
                     FileData::Internal(Some((_, s))) => s,
@@ -588,11 +604,13 @@ fn rebuild_group(
         let e = 0x14 + 12 * i;
         blocks.push((r.u16(e)?, r.usize(e + 4)?, r.usize(e + 8)?, e));
     }
-    blocks.sort_by_key(|b| b.1);
-    let file = blocks
+    // the first FILE block in the header, as group_files takes it
+    let file = *blocks
         .iter()
         .find(|b| b.0 == 0x7801)
         .ok_or_else(|| r.bad("no FILE block"))?;
+    let file = &file;
+    blocks.sort_by_key(|b| b.1);
     let mut payload = Vec::new();
     let mut places = Vec::new();
     let mut sorted: Vec<&Embedded> = embedded.iter().collect();
@@ -600,6 +618,18 @@ fn rebuild_group(
     let mut done: HashMap<usize, usize> = HashMap::new();
     for e in sorted {
         let offset = match done.get(&e.at) {
+            // two IDs on the same bytes cannot change apart
+            Some(_)
+                if changes.contains_key(&e.file)
+                    || embedded
+                        .iter()
+                        .any(|o| o.at == e.at && changes.contains_key(&o.file)) =>
+            {
+                return Err(AudioError::Unsupported(format!(
+                    "group file {} shares its bytes with another file",
+                    e.file
+                )));
+            }
             Some(&o) => o,
             None => {
                 // the payload starts at FILE + 0x20 (offsets from FILE + 8 begin at 0x18)
@@ -623,7 +653,10 @@ fn rebuild_group(
     let mut after = Vec::new();
     for b2 in blocks.iter().filter(|b2| b2.1 > file.1) {
         after.push((b2.3, out.len(), b2.2));
-        // the archive may count a group without its last block's padding
+        // the archive may count a group without its last block's padding, but no more
+        if b2.1 > g.len() || b2.1.saturating_add(b2.2) > g.len() + 0x20 {
+            return Err(r.bad("a block past the group's end"));
+        }
         let end = (b2.1 + b2.2).min(g.len());
         out.extend_from_slice(g.get(b2.1..end).unwrap_or_default());
         out.resize(out.len() + b2.2 - end.saturating_sub(b2.1), 0);
@@ -786,5 +819,24 @@ mod tests {
         let a = read(&b).unwrap();
         assert!(replace(&b, &a, &HashMap::from([(5, vec![0u8; 4])])).is_err());
         let _ = cwar::waves;
+    }
+
+    #[test]
+    fn crafted_fields_are_errors_not_panics() {
+        let b = csar_bytes(&spec());
+        let file = u32::from_le_bytes(b[0x30..0x34].try_into().unwrap()) as usize;
+        let new = warc(100, 250.0);
+        let bad = crate::testing::panics_on_mutations(&b, 0..file + 0x400, |m| {
+            if let Ok(a) = read(m) {
+                let _ = a.waves(m);
+                let _ = replace(m, &a, &HashMap::from([(0, new.clone()), (6, new.clone())]));
+            }
+        });
+        assert!(
+            bad.is_empty(),
+            "{} panics, first {:?}",
+            bad.len(),
+            &bad[..bad.len().min(8)]
+        );
     }
 }

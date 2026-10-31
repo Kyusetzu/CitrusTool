@@ -2,7 +2,6 @@
 //! channel layout, then trim, gain and loop, then 16-bit samples for the encoder.
 
 use crate::AudioError;
-use crate::dsp::FRAME_SAMPLES;
 use crate::resample::resample;
 use crate::wav::Audio;
 
@@ -106,8 +105,7 @@ pub fn convert(audio: &Audio, rate: u32, layout: &Layout) -> Result<Audio, Audio
     })
 }
 
-/// Audio ready for the encoder: 16-bit samples per channel and the loop (start on a 14-sample
-/// frame, end exclusive).
+/// Audio ready for the encoder: 16-bit samples per channel and the loop (end exclusive).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
     pub pcm: Vec<Vec<i16>>,
@@ -146,10 +144,8 @@ pub fn apply(audio: &Audio, edit: &Edit) -> Result<Prepared, AudioError> {
             .map(|(s, e)| (s.saturating_sub(start), e.saturating_sub(start))),
     };
     let looping = looping
-        .map(|(s, e)| {
-            let e = e.min(new_len);
-            (s / FRAME_SAMPLES * FRAME_SAMPLES, e)
-        })
+        // waves round the start to a frame when written, streams move it to a block
+        .map(|(s, e)| (s, e.min(new_len)))
         .filter(|(s, e)| s < e);
     for c in channels.iter_mut() {
         c.iter_mut().for_each(|v| *v *= gain);
@@ -242,7 +238,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pcm[0].len(), 800);
-        assert_eq!(l, Some((196, 800)));
+        assert_eq!(l, Some((200, 800)));
         let Prepared { pcm: loud, .. } = apply(
             &a,
             &Edit {
@@ -279,7 +275,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(at, Some((28, 500)));
+        assert_eq!(at, Some((29, 500)));
         assert!(
             apply(
                 &a,

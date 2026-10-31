@@ -266,13 +266,18 @@ impl AudioPane {
             return Some(a);
         }
         let pcm = self.original()?;
+        // without an import, the edits start from the file as unpacked, loop included
+        let looping = self
+            .audio
+            .unpacked(&item)
+            .map_or(item.looping, |u| u.looping);
         Some(Audio {
             rate: item.rate,
             channels: pcm
                 .iter()
                 .map(|c| c.iter().map(|&v| f32::from(v) / 32768.0).collect())
                 .collect(),
-            looping: item.looping.map(|(s, e)| (s as usize, e as usize)),
+            looping: looping.map(|(s, e)| (s as usize, e as usize)),
         })
     }
 
@@ -289,7 +294,7 @@ impl AudioPane {
             let item = self.item()?.clone();
             let len = self.source().map_or(item.samples as usize, |a| a.len());
             let mut form = EditForm::of(&item, len);
-            if let Some(a) = self.audio.source(&item) {
+            if let Some(a) = self.source() {
                 form.looping = a.looping.is_some();
                 form.loop_range = a.looping.unwrap_or((0, len));
             }

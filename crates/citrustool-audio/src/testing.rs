@@ -483,3 +483,36 @@ pub fn sample_project() -> tempfile::TempDir {
     write("0000/romfs/notes.txt", b"x");
     dir
 }
+
+/// Runs `f` on copies of `b` with every 4-byte field in `range` set to values that break sizes
+/// and offsets; returns the mutations that panicked.
+pub fn panics_on_mutations(
+    b: &[u8],
+    range: std::ops::Range<usize>,
+    f: impl Fn(&[u8]),
+) -> Vec<String> {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut out = Vec::new();
+    for at in range.step_by(2) {
+        if at + 4 > b.len() {
+            break;
+        }
+        for v in [
+            0xFFFF_FFFFu32,
+            0x8000_0001,
+            0x7FFF_FFF0,
+            0x0000_0040,
+            0x0300_0000,
+            0x0010_0000,
+        ] {
+            let mut m = b.to_vec();
+            m[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&m))).is_err() {
+                out.push(format!("{at:#x} = {v:#x}"));
+            }
+        }
+    }
+    std::panic::set_hook(hook);
+    out
+}

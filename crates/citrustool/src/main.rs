@@ -344,7 +344,7 @@ enum AudioCommand {
         /// The new audio; converted to the item's rate and channels
         #[arg(value_name = "SOURCE")]
         source: Option<PathBuf>,
-        /// Loop from..to: samples (14336), seconds (12.5) or m:ss.mmm
+        /// Loop from..to in the source's time (as --trim): samples (14336), seconds (12.5) or m:ss.mmm
         #[arg(long = "loop", value_name = "FROM..TO")]
         looping: Option<String>,
         /// Do not loop

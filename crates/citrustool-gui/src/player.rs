@@ -20,6 +20,8 @@ struct Shared {
     /// Device frames per source sample.
     ratio: f64,
     ready: bool,
+    /// Counts plays, so a slow resample of an earlier one never replaces a later one.
+    generation: u64,
 }
 
 /// Plays one sound at a time.
@@ -158,10 +160,13 @@ impl Player {
             rate
         };
         let ratio = f64::from(device_rate) / f64::from(rate.max(1));
+        let mut generation = 0;
         if let Ok(mut s) = self.shared.lock() {
+            generation = s.generation + 1;
             *s = Shared {
                 key: Some(key.clone()),
                 ratio,
+                generation,
                 ..Shared::default()
             };
         }
@@ -185,6 +190,7 @@ impl Player {
             }
             let at = |v: usize| ((v as f64 * ratio).round() as usize).min(len);
             if let Ok(mut s) = shared.lock()
+                && s.generation == generation
                 && s.key.as_deref() == Some(key.as_str())
             {
                 s.channels = channels.len();
@@ -224,5 +230,21 @@ mod tests {
         assert_eq!(p.playing().map(|(k, _)| k), Some("a".to_string()));
         p.stop();
         assert!(p.playing().is_none());
+    }
+
+    #[test]
+    fn a_late_resample_of_an_earlier_play_does_not_win() {
+        let mut p = Player::silent();
+        // the first play's samples take far longer to prepare than the second's
+        p.play(
+            "a".into(),
+            Arc::new(vec![vec![1; 30_000_000], vec![1; 30_000_000]]),
+            8000,
+            None,
+        );
+        p.play("a".into(), Arc::new(vec![vec![2; 10]]), 8000, None);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let s = p.shared.lock().unwrap();
+        assert_eq!(s.frames.len(), 10);
     }
 }

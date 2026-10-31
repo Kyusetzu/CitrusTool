@@ -121,15 +121,18 @@ fn edit_of(flags: &EditFlags, rate: u32) -> Result<Edit> {
             format!("{what} {text:?}: give start..end as samples, seconds or m:ss.mmm")
         })
     };
+    let trim = flags.trim.map(|t| range(t, "--trim")).transpose()?;
+    // both are given in the source's time; the edit counts the loop from the trim start
+    let (start, end) = trim.unwrap_or((0, usize::MAX));
     Ok(Edit {
-        trim: flags.trim.map(|t| range(t, "--trim")).transpose()?,
+        trim,
         gain_db: flags.gain.unwrap_or(0.0),
         normalise: flags.normalise.then_some(0.98),
         looping: match (flags.no_loop, flags.looping) {
             (true, _) => LoopChoice::Off,
             (false, Some(l)) => {
                 let (a, b) = range(l, "--loop")?;
-                LoopChoice::At(a, b)
+                LoopChoice::At(a.saturating_sub(start), b.min(end).saturating_sub(start))
             }
             (false, None) => LoopChoice::Keep,
         },
@@ -295,5 +298,17 @@ mod tests {
             text.contains("0 items change, 0 refused, 1 unchanged"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn loop_and_trim_are_both_in_the_source_time() {
+        let flags = EditFlags {
+            trim: Some("1000..5000"),
+            looping: Some("2000..6000"),
+            ..EditFlags::default()
+        };
+        let e = edit_of(&flags, 1000).unwrap();
+        // the edit counts the loop from the trim start, and it ends with the trim
+        assert_eq!(e.looping, LoopChoice::At(1000, 4000));
     }
 }

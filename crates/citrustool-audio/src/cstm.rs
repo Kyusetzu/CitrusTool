@@ -75,9 +75,20 @@ fn layout(b: &[u8]) -> Result<Layout, AudioError> {
         return Err(r.bad("a block without its magic"));
     }
     let base = info.0 + 8;
+    // what INFO holds must lie inside it: the writer copies INFO and patches it in place
+    let info_end = info
+        .0
+        .checked_add(info.1)
+        .filter(|&e| e <= b.len())
+        .ok_or_else(|| r.bad("an INFO block past the end"))?;
+    let in_info =
+        |at: usize, len: usize| at >= base && at.checked_add(len).is_some_and(|e| e <= info_end);
     let (_, stream_info) = r
         .reference(base, base)?
         .ok_or_else(|| r.bad("no stream info"))?;
+    if !in_info(stream_info, 0x38) {
+        return Err(r.bad("a stream info outside INFO"));
+    }
     let si = stream_info;
     let (codec, looping, channels) = (r.u8(si)?, r.u8(si + 1)? != 0, usize::from(r.u8(si + 2)?));
     let f = |i: usize| r.usize(si + 4 + 4 * i);
@@ -90,11 +101,26 @@ fn layout(b: &[u8]) -> Result<Layout, AudioError> {
     if codec > 2 {
         return Err(AudioError::Unsupported(format!("codec {codec}")));
     }
-    let need =
-        data.0 + DATA_PAYLOAD + (blocks - 1) * block_size * channels + last_padded * channels;
-    if (blocks - 1) * block_samples + last_samples != samples as usize
+    // bytes a block of n samples needs in this codec
+    let bytes = |n: usize| match codec {
+        0 => Some(n),
+        1 => n.checked_mul(2),
+        _ => Some(dsp::bytes_needed(n)),
+    };
+    let need = (blocks - 1)
+        .checked_mul(block_size)
+        .and_then(|v| v.checked_add(last_padded))
+        .and_then(|v| v.checked_mul(channels))
+        .and_then(|v| v.checked_add(data.0 + DATA_PAYLOAD));
+    let total = (blocks - 1)
+        .checked_mul(block_samples)
+        .and_then(|v| v.checked_add(last_samples));
+    if total != Some(samples as usize)
+        || last_samples > block_samples
         || last_padded < last_size
-        || need > b.len()
+        || bytes(block_samples).is_none_or(|n| blocks > 1 && block_size < n)
+        || bytes(last_samples).is_none_or(|n| last_size < n)
+        || need.is_none_or(|n| n > b.len())
     {
         return Err(r.bad("block sizes that do not add up"));
     }
@@ -105,6 +131,12 @@ fn layout(b: &[u8]) -> Result<Layout, AudioError> {
                 .reference(t + 4, t)?
                 .ok_or_else(|| r.bad("a track without channels"))?;
             let count = r.usize(indices)?.min(16);
+            let list =
+                r.b.get(indices + 4..indices + 4 + count)
+                    .unwrap_or_default();
+            if list.iter().any(|&c| usize::from(c) >= channels) {
+                return Err(r.bad("a track naming a channel the stream does not have"));
+            }
             tracks.push(Track {
                 volume: r.u8(t)?,
                 pan: r.u8(t + 1)?,
@@ -130,9 +162,8 @@ fn layout(b: &[u8]) -> Result<Layout, AudioError> {
     if codec == 2 {
         for d in dsp.iter() {
             match d {
-                Some(d) => {
-                    r.get::<0x2E>(*d)?;
-                }
+                Some(d) if in_info(*d, 0x2E) => {}
+                Some(_) => return Err(r.bad("DSP-ADPCM coefficients outside INFO")),
                 None => return Err(r.bad("a DSP-ADPCM channel without its coefficients")),
             }
         }
@@ -467,6 +498,44 @@ mod tests {
         }
         let mut bad = b.clone();
         bad[0x40 + 8 + 0x18 + 2] = 0;
+        assert!(read(&bad).is_err());
+    }
+
+    #[test]
+    fn crafted_fields_are_errors_not_panics() {
+        let ch = tone(20_000, 32_728, 300.0, 8_000.0);
+        let b = cstm_bytes(&[ch.clone(), ch], 32_728, Some(&[&[0, 1]]), Some(14_336));
+        let info = u32::from_le_bytes(b[0x1C..0x20].try_into().unwrap()) as usize;
+        let bad = crate::testing::panics_on_mutations(&b, 0..0x40 + info, |m| {
+            if let Ok((_, pcm)) = decode(m) {
+                let _ = write(m, &pcm, Some(0));
+            }
+        });
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    #[test]
+    fn a_sample_count_the_blocks_cannot_hold_is_an_error() {
+        let ch = tone(1000, 32_728, 300.0, 8_000.0);
+        let mut b = cstm_bytes(&[ch], 32_728, None, None);
+        let si = 0x40 + 8 + 0x18;
+        // 50 million samples in one block of 64 bytes
+        for field in [2usize, 7] {
+            b[si + 4 + 4 * field..si + 8 + 4 * field].copy_from_slice(&50_000_000u32.to_le_bytes());
+        }
+        assert!(read(&b).is_err());
+    }
+
+    #[test]
+    fn a_track_naming_a_missing_channel_is_an_error() {
+        let ch = tone(1000, 32_728, 300.0, 8_000.0);
+        let b = cstm_bytes(&[ch.clone(), ch], 32_728, Some(&[&[0, 1]]), None);
+        let s = read(&b).unwrap();
+        assert_eq!(s.tracks[0].channels, [0, 1]);
+        // the track's index table: count 2, then the bytes 0 and 1
+        let at = b.windows(6).position(|w| w == [2, 0, 0, 0, 0, 1]).unwrap() + 5;
+        let mut bad = b.clone();
+        bad[at] = 5;
         assert!(read(&bad).is_err());
     }
 }

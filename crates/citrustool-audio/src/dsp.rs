@@ -24,15 +24,25 @@ pub fn bytes_for(samples: usize) -> usize {
     samples.div_ceil(FRAME_SAMPLES) * FRAME_BYTES
 }
 
+/// The bytes that hold `samples` samples when the last frame is cut after its last sample (as
+/// some streams store their last block): its header and the bytes of its nibbles.
+pub fn bytes_needed(samples: usize) -> usize {
+    let rest = samples % FRAME_SAMPLES;
+    samples / FRAME_SAMPLES * FRAME_BYTES + if rest > 0 { 1 + rest.div_ceil(2) } else { 0 }
+}
+
 /// `samples` samples from `frames`, starting with history `hist1`, `hist2`; missing frames
 /// decode as silence.
 pub fn decode(frames: &[u8], coefs: &Coefs, samples: usize, hist1: i16, hist2: i16) -> Vec<i16> {
     let mut out = Vec::with_capacity(samples);
     let (mut h1, mut h2) = (i64::from(hist1), i64::from(hist2));
-    for frame in frames.chunks(FRAME_BYTES) {
-        if out.len() >= samples || frame.len() < FRAME_BYTES {
+    for chunk in frames.chunks(FRAME_BYTES) {
+        if out.len() >= samples {
             break;
         }
+        // a last frame cut after its last sample reads as if padded with zeros
+        let mut frame = [0u8; FRAME_BYTES];
+        frame[..chunk.len()].copy_from_slice(chunk);
         let pair = usize::from(frame[0] >> 4) & 7;
         let scale = 1i64 << (frame[0] & 0xF);
         let (c1, c2) = (i64::from(coefs[pair * 2]), i64::from(coefs[pair * 2 + 1]));
@@ -312,5 +322,16 @@ mod tests {
             c.hist2,
         );
         assert_eq!(rest, decoded[at..]);
+    }
+
+    #[test]
+    fn a_cut_last_frame_decodes_fully() {
+        let pcm = tone(14 * 3 + 5, 32_728.0, 440.0, 9000.0);
+        let coefs = coefficients(&pcm);
+        let bytes = encode(&pcm, &coefs);
+        let full = decode(&bytes, &coefs, pcm.len(), 0, 0);
+        let cut = &bytes[..bytes_needed(pcm.len())];
+        assert_eq!(cut.len(), 3 * 8 + 1 + 3);
+        assert_eq!(decode(cut, &coefs, pcm.len(), 0, 0), full);
     }
 }

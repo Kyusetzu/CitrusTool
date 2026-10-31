@@ -228,17 +228,37 @@ pub fn export(
     Ok(report)
 }
 
-/// The audio file for a record: the WAV, else a FLAC, OGG or MP3 of the same name; the newest
-/// one when there are several.
-fn audio_file(folder: &Path, wav: &str) -> Option<PathBuf> {
+/// A file that may hold a record's audio: path, bytes, changed since export, modified time.
+type Candidate = (
+    PathBuf,
+    Result<Vec<u8>, String>,
+    bool,
+    Option<std::time::SystemTime>,
+);
+
+/// The audio file for a record and its bytes: of the WAV and any FLAC, OGG or MP3 of the same
+/// name, one whose bytes differ from the export (the newest of those), else the WAV.
+fn audio_file(
+    folder: &Path,
+    wav: &str,
+    exported: &str,
+) -> Option<(PathBuf, Result<Vec<u8>, String>)> {
     let stem = wav.trim_end_matches(".wav");
-    crate::decode::EXTENSIONS
+    let mut found: Vec<Candidate> = crate::decode::EXTENSIONS
         .iter()
         .map(|e| folder.join(format!("{stem}.{e}")))
         .filter(|p| {
             p.is_file() && !std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
         })
-        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .map(|p| {
+            let bytes = crate::project::read_bounded(&p).map_err(|e| e.to_string());
+            let changed = bytes.as_ref().map_or(true, |b| hash(b) != exported);
+            let time = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+            (p, bytes, changed, time)
+        })
+        .collect();
+    found.sort_by_key(|f| (f.2, f.3));
+    found.pop().map(|(p, bytes, _, _)| (p, bytes))
 }
 
 /// Finds the audio files of `folder` that changed since the export; with `apply`, writes them
@@ -275,7 +295,7 @@ pub fn import(
                 .push((record.wav.clone(), "not a path inside the folder".into()));
             continue;
         }
-        let Some(path) = audio_file(folder, &record.wav) else {
+        let Some((path, bytes)) = audio_file(folder, &record.wav, &record.hash) else {
             report.unchanged += 1;
             continue;
         };
@@ -284,10 +304,10 @@ pub fn import(
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
-        let bytes = match std::fs::read(&path) {
+        let bytes = match bytes {
             Ok(b) => b,
             Err(err) => {
-                report.refused.push((shown, err.to_string()));
+                report.refused.push((shown, err));
                 continue;
             }
         };
@@ -457,5 +477,26 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn an_older_flac_beside_an_unchanged_wav_is_taken() {
+        let (_dir, out, project) = exported();
+        let wav = out.path().join("0000/romfs/Sound/stream/town.wav");
+        // a "FLAC" copied with its old time (WAV bytes: the reader takes them by their header)
+        let flac = out.path().join("0000/romfs/Sound/stream/town.flac");
+        let c = tone(5000, 32_728, 700.0, 8000.0);
+        std::fs::write(&flac, wav::write(32_728, &[c.clone(), c], None)).unwrap();
+        let old = std::fs::metadata(&wav).unwrap().modified().unwrap()
+            - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&flac)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let r = import(&project, out.path(), false, &Cancel::default()).unwrap();
+        assert_eq!(r.changes.len(), 1, "{r:?}");
+        assert_eq!(r.changes[0].0, "0000/romfs/Sound/stream/town.flac");
     }
 }

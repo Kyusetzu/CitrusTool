@@ -169,7 +169,7 @@ fn io(path: &Path) -> impl Fn(std::io::Error) -> AudioError + '_ {
     }
 }
 
-fn read_bounded(path: &Path) -> Result<Vec<u8>, AudioError> {
+pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>, AudioError> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -357,6 +357,15 @@ impl AudioProject {
         pcm_of(item, holder, &self.read_original(&item.file)?)
     }
 
+    /// The item as unpacked (its loop and length before any change).
+    pub fn unpacked(&self, item: &AudioItem) -> Result<AudioItem, AudioError> {
+        let holder = self.holder(&item.file)?;
+        items_of(&item.file, holder, &self.read_original(&item.file)?)?
+            .into_iter()
+            .find(|o| o.wave == item.wave)
+            .ok_or_else(|| AudioError::NotAudio(item.key()))
+    }
+
     /// The item's last imported audio (in the item's rate and channels), if it was replaced.
     pub fn source(&self, item: &AudioItem) -> Option<Audio> {
         let path = self.root.join(item.source_path());
@@ -395,8 +404,12 @@ impl AudioProject {
             prepared.push((item.clone(), edit::apply(&converted, edit)?));
             sources.push((item.source_path(), converted));
         }
-        self.write_items(&prepared)?;
-        for (path, converted) in sources {
+        // the sources first, so an edit never starts from older audio than the file holds;
+        // if the files cannot be written, the sources go back to what they were
+        let mut before = Vec::new();
+        for (path, converted) in &sources {
+            let target = self.inside(&self.root.join(path), path)?;
+            before.push((target.clone(), std::fs::read(&target).ok()));
             let pcm: Vec<Vec<i16>> = converted
                 .channels
                 .iter()
@@ -406,11 +419,19 @@ impl AudioProject {
                         .collect()
                 })
                 .collect();
-            write(
-                &self.root.join(path),
+            let written = write(
+                &target,
                 &wav::write(converted.rate, &pcm, converted.looping),
                 true,
-            )?;
+            );
+            if let Err(err) = written {
+                undo(&before);
+                return Err(err);
+            }
+        }
+        if let Err(err) = self.write_items(&prepared) {
+            undo(&before);
+            return Err(err);
         }
         Ok(())
     }
@@ -419,7 +440,11 @@ impl AudioProject {
     pub fn edit(&self, item: &AudioItem, edit: &Edit) -> Result<(), AudioError> {
         let audio = match self.source(item) {
             Some(a) => a,
-            None => to_audio(item.rate, &self.original_pcm(item)?, item.looping),
+            None => to_audio(
+                item.rate,
+                &self.original_pcm(item)?,
+                self.unpacked(item)?.looping,
+            ),
         };
         self.write_items(&[(item.clone(), edit::apply(&audio, edit)?)])
     }
@@ -494,6 +519,21 @@ impl AudioProject {
             self.root.join(SOURCES).join(format!("{path}.wav")),
             self.root.join(SOURCES).join(path),
         ];
+        // checked before anything changes: never delete through a link out of the project
+        for s in &sources {
+            if s.exists() || std::fs::symlink_metadata(s).is_ok() {
+                self.inside(s, path)?;
+            }
+        }
+        let restored = if backup.is_file() {
+            let original = read_bounded(&backup)?;
+            write(&self.inside(&self.root.join(path), path)?, &original, true)?;
+            std::fs::remove_file(&backup).map_err(io(&backup))?;
+            true
+        } else {
+            false
+        };
+        // the imported audio goes only once the file is back
         for s in &sources {
             if s.is_file() {
                 std::fs::remove_file(s).map_err(io(s))?;
@@ -501,13 +541,17 @@ impl AudioProject {
                 std::fs::remove_dir_all(s).map_err(io(s))?;
             }
         }
-        if !backup.is_file() {
-            return Ok(false);
-        }
-        let original = read_bounded(&backup)?;
-        write(&self.inside(&self.root.join(path), path)?, &original, true)?;
-        std::fs::remove_file(&backup).map_err(io(&backup))?;
-        Ok(true)
+        Ok(restored)
+    }
+}
+
+/// Puts source files back as they were before a failed replace.
+fn undo(before: &[(PathBuf, Option<Vec<u8>>)]) {
+    for (path, bytes) in before {
+        let _ = match bytes {
+            Some(b) => std::fs::write(path, b),
+            None => std::fs::remove_file(path),
+        };
     }
 }
 
@@ -699,5 +743,113 @@ pub(crate) mod tests {
         assert_eq!(p.pcm(&now[5]).unwrap(), p.original_pcm(&waves[5]).unwrap());
         assert!(p.restore(ARCHIVE).unwrap());
         assert_eq!(p.items(ARCHIVE).unwrap(), waves);
+    }
+}
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use crate::edit::LoopChoice;
+    use crate::testing::{STREAM, sample_project};
+
+    #[test]
+    fn edits_without_an_import_start_from_the_unpacked_loop() {
+        let dir = sample_project();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let item = p.items(STREAM).unwrap().remove(0);
+        p.edit(
+            &item,
+            &Edit {
+                trim: Some((0, 20_000)),
+                ..Edit::default()
+            },
+        )
+        .unwrap();
+        let now = p.items(STREAM).unwrap().remove(0);
+        // a second edit of the whole unpacked stream keeps its loop where it was unpacked
+        p.edit(
+            &now,
+            &Edit {
+                gain_db: -1.0,
+                ..Edit::default()
+            },
+        )
+        .unwrap();
+        let again = p.items(STREAM).unwrap().remove(0);
+        assert_eq!(
+            (again.samples, again.looping),
+            (30_000, Some((14_336, 30_000)))
+        );
+        let _ = LoopChoice::Keep;
+    }
+
+    fn stereo(len: usize) -> Audio {
+        let c: Vec<f32> = crate::testing::tone(len, 32_728, 220.0, 9000.0)
+            .iter()
+            .map(|&v| f32::from(v) / 32768.0)
+            .collect();
+        Audio {
+            rate: 32_728,
+            channels: vec![c.clone(), c],
+            looping: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_only(dir: &Path, on: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir,
+            std::fs::Permissions::from_mode(if on { 0o555 } else { 0o755 }),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_leaves_no_new_source_and_a_failed_restore_keeps_it() {
+        let dir = sample_project();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let item = p.items(STREAM).unwrap().remove(0);
+        let streams = dir.path().join("0000/romfs/Sound/stream");
+        read_only(&streams, true);
+        assert!(p.replace(&item, &stereo(5000), &Edit::default()).is_err());
+        read_only(&streams, false);
+        assert!(
+            p.source(&item).is_none(),
+            "a source for audio that was never written"
+        );
+        p.replace(&item, &stereo(5000), &Edit::default()).unwrap();
+        read_only(&streams, true);
+        assert!(p.restore(STREAM).is_err());
+        read_only(&streams, false);
+        assert!(
+            p.source(&item).is_some(),
+            "the source went before the file came back"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_citrus_folder_is_not_written_through() {
+        let dir = sample_project();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join(".citrus")).unwrap();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let item = p.items(STREAM).unwrap().remove(0);
+        assert!(p.replace(&item, &stereo(5000), &Edit::default()).is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        // a linked source folder: restore must not delete through it
+        std::fs::remove_file(dir.path().join(".citrus")).unwrap();
+        p.replace(&item, &stereo(5000), &Edit::default()).unwrap();
+        let sources = dir.path().join(SOURCES);
+        std::fs::remove_dir_all(&sources).unwrap();
+        let keep = outside
+            .path()
+            .join("0000/romfs/Sound/stream/town.bcstm.wav");
+        std::fs::create_dir_all(keep.parent().unwrap()).unwrap();
+        std::fs::write(&keep, b"someone else's").unwrap();
+        std::os::unix::fs::symlink(outside.path(), &sources).unwrap();
+        let _ = p.restore(STREAM);
+        assert!(keep.is_file(), "deleted through the link");
     }
 }
