@@ -1,5 +1,5 @@
-//! Settings the front ends remember between runs: where the console and AzaharPlus are, and the
-//! last destination for mods. Kept in `settings.toml` in the config folder; never credentials.
+//! Settings the front ends remember between runs: where the console and AzaharPlus are, the
+//! last destination for mods and the folder last browsed. Kept in `settings.toml` in the config folder; never credentials.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -56,6 +56,8 @@ pub struct Settings {
     pub azahar_dir: Option<PathBuf>,
     /// The destination last used for mods.
     pub mod_destination: Option<ModDestination>,
+    /// The folder last browsed (the one holding the projects), where the front ends start.
+    pub last_folder: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -66,7 +68,32 @@ impl Default for Settings {
             cia_folder: "/cias".to_string(),
             azahar_dir: None,
             mod_destination: None,
+            last_folder: None,
         }
+    }
+}
+
+/// The folder the front ends start in: the one given on the command line, else the folder last
+/// browsed while it still exists, else the current folder.
+pub fn start_folder(given: Option<PathBuf>, settings: &Settings) -> io::Result<PathBuf> {
+    match given {
+        Some(dir) => Ok(dir),
+        None => match settings.last_folder.clone().filter(|dir| dir.is_dir()) {
+            Some(dir) => Ok(dir),
+            None => std::env::current_dir(),
+        },
+    }
+}
+
+/// The folder to remember for a browsed `dir`: inside a project (or on one), the folder that
+/// holds it, so the next start shows the projects rather than one project's insides.
+pub fn folder_to_remember(dir: &Path) -> PathBuf {
+    let project = dir
+        .ancestors()
+        .find(|d| matches!(crate::ops::kind_of(d), Ok(crate::ops::Target::Project)));
+    match project.and_then(Path::parent) {
+        Some(parent) => parent.to_path_buf(),
+        None => dir.to_path_buf(),
     }
 }
 
@@ -121,6 +148,20 @@ impl Settings {
             .unwrap_or_default()
     }
 
+    /// Remembers the browsed `dir` (see [`folder_to_remember`]) and saves the settings to `file`
+    /// when that changed them; true if it did. A failed save is not an error worth showing.
+    pub fn remember_folder(&mut self, dir: &Path, file: Option<&Path>) -> bool {
+        let folder = folder_to_remember(dir);
+        if self.last_folder.as_ref() == Some(&folder) {
+            return false;
+        }
+        self.last_folder = Some(folder);
+        if let Some(file) = file {
+            let _ = self.save(file);
+        }
+        true
+    }
+
     /// Writes the settings to `file`, creating its folder.
     pub fn save(&self, file: &Path) -> io::Result<()> {
         if let Some(parent) = file.parent() {
@@ -149,6 +190,7 @@ mod tests {
             cia_folder: "/cia".into(),
             azahar_dir: Some(dir.path().join("az")),
             mod_destination: Some(ModDestination::SdCard),
+            last_folder: Some(dir.path().join("games")),
         };
         filled.save(&file).unwrap();
         assert_eq!(Settings::load(&file), filled);
@@ -204,5 +246,49 @@ mod tests {
         assert_eq!(parse_port(" 21 "), Some(21));
         assert_eq!(parse_port("0"), None);
         assert_eq!(parse_port("port"), None);
+    }
+
+    #[test]
+    fn the_start_folder_is_the_given_one_else_the_last_one_still_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let games = dir.path().join("games");
+        std::fs::create_dir(&games).unwrap();
+        let mut settings = Settings {
+            last_folder: Some(games.clone()),
+            ..Settings::default()
+        };
+        let given = dir.path().join("given");
+        assert_eq!(start_folder(Some(given.clone()), &settings).unwrap(), given);
+        assert_eq!(start_folder(None, &settings).unwrap(), games);
+        settings.last_folder = Some(dir.path().join("gone"));
+        assert_eq!(
+            start_folder(None, &settings).unwrap(),
+            std::env::current_dir().unwrap()
+        );
+    }
+
+    #[test]
+    fn inside_a_project_the_folder_holding_it_is_remembered() {
+        let f = crate::front::testing::fixture();
+        let projects = f.dir.path().join("project");
+        let parent = f.dir.path().to_path_buf();
+        assert_eq!(folder_to_remember(&projects), parent);
+        assert_eq!(folder_to_remember(&projects.join("0000")), parent);
+        assert_eq!(folder_to_remember(&parent), parent);
+    }
+
+    #[test]
+    fn remembering_saves_only_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(SETTINGS_FILE);
+        let mut settings = Settings::default();
+        assert!(settings.remember_folder(dir.path(), Some(&file)));
+        assert_eq!(
+            Settings::load(&file).last_folder.as_deref(),
+            Some(dir.path())
+        );
+        std::fs::remove_file(&file).unwrap();
+        assert!(!settings.remember_folder(dir.path(), Some(&file)));
+        assert!(!file.exists());
     }
 }

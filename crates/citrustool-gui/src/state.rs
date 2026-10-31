@@ -323,6 +323,8 @@ pub struct GuiState {
     pub settings: Settings,
     /// Where `settings` are remembered (none in tests).
     pub settings_file: Option<PathBuf>,
+    /// The browsed folder last remembered in the settings (checked once per change).
+    pub browsed: Option<PathBuf>,
     /// Where to look for AzaharPlus besides `settings` (none in tests, so they never find the
     /// owner's emulator).
     pub places: Option<PlacesEnv>,
@@ -440,6 +442,7 @@ impl GuiState {
             theme_file: None,
             settings: Settings::default(),
             settings_file: None,
+            browsed: None,
             places: None,
             mount_roots: Vec::new(),
             sd_cards: Vec::new(),
@@ -959,6 +962,11 @@ impl GuiState {
     pub fn tick(&mut self) {
         self.listing
             .detect_pending_within(DETECT_PER_TICK, DETECT_TIME_PER_TICK);
+        if self.browsed.as_ref() != Some(&self.listing.dir) {
+            self.browsed = Some(self.listing.dir.clone());
+            self.settings
+                .remember_folder(&self.listing.dir, self.settings_file.as_deref());
+        }
         let Some((job, _)) = &self.job else { return };
         let Some((result, notes)) = job.poll() else {
             return;

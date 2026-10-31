@@ -13,7 +13,7 @@ use clap::Parser;
     about = "A terminal UI for CitrusTool: browse, inspect, verify, extract and build 3DS titles"
 )]
 struct Cli {
-    /// The folder to start in [default: the current folder]
+    /// The folder to start in [default: the folder last browsed, else the current folder]
     #[arg(value_name = "DIR")]
     dir: Option<PathBuf>,
     /// Key file to read instead of the default one in the config directory
@@ -23,7 +23,13 @@ struct Cli {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let dir = match cli.dir.map_or_else(std::env::current_dir, Ok) {
+    let settings_file = citrus_core::keys::default_config_dir()
+        .map(|d| d.join(citrustool::front::settings::SETTINGS_FILE));
+    let settings = settings_file
+        .as_deref()
+        .map(citrustool::front::settings::Settings::load)
+        .unwrap_or_default();
+    let dir = match citrustool::front::settings::start_folder(cli.dir, &settings) {
         Ok(dir) => dir,
         Err(err) => {
             eprintln!("error: cannot determine the folder to start in: {err}");
@@ -33,11 +39,8 @@ fn main() -> ExitCode {
     let mut app = app::App::new(dir, cli.keys);
     // the app reads the default key file when none is given (tests never do)
     app.default_keys = true;
-    app.settings_file = citrus_core::keys::default_config_dir()
-        .map(|d| d.join(citrustool::front::settings::SETTINGS_FILE));
-    if let Some(file) = &app.settings_file {
-        app.settings = citrustool::front::settings::Settings::load(file);
-    }
+    app.settings_file = settings_file;
+    app.settings = settings;
     app.places = Some(citrustool::deliver::places::PlacesEnv::current());
     app.mount_roots = citrustool::deliver::places::default_mount_roots();
     match terminal::run(&mut app) {

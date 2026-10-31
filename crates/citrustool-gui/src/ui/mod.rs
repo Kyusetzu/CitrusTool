@@ -387,6 +387,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_browsed_folder_is_remembered() {
+        let f = fixture();
+        let mut state = state_at(&f, "sub/");
+        state.listing.enter().unwrap();
+        state.tick();
+        assert_eq!(state.settings.last_folder, Some(f.dir.path().join("sub")));
+    }
+
+    #[test]
     fn cards_follow_the_selection() {
         let f = fixture();
         let harness = harness(state_at(&f, "game.cia"));

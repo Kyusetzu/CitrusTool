@@ -159,6 +159,8 @@ pub struct App {
     pub settings: Settings,
     /// Where the settings are kept (the app; tests set a temporary one or none).
     pub settings_file: Option<PathBuf>,
+    /// The browsed folder last remembered in the settings (checked once per change).
+    pub browsed: Option<PathBuf>,
     /// Where to look for AzaharPlus (the app; tests leave it off).
     pub places: Option<PlacesEnv>,
     /// Where SD cards get mounted.
@@ -191,6 +193,7 @@ impl App {
             view: std::cell::Cell::new((0, 0)),
             settings: Settings::default(),
             settings_file: None,
+            browsed: None,
             places: None,
             mount_roots: Vec::new(),
             retry: None,
@@ -309,6 +312,11 @@ impl App {
             citrustool::front::listing::DETECT_PER_TICK,
             citrustool::front::listing::DETECT_TIME_PER_TICK,
         );
+        if self.browsed.as_ref() != Some(&self.browser.dir) {
+            self.browsed = Some(self.browser.dir.clone());
+            self.settings
+                .remember_folder(&self.browser.dir, self.settings_file.as_deref());
+        }
         if self.terminate.is_cancelled() {
             match &self.job {
                 Some(job) => job.cancel(),
@@ -1479,6 +1487,18 @@ pub(crate) mod tests {
             .map(|at| buffer[at].clone())
             .unwrap();
         assert_eq!(cell.fg, ratatui::style::Color::Reset);
+    }
+
+    #[test]
+    fn the_browsed_folder_is_remembered() {
+        let f = crate::browser::tests::fixture();
+        let mut app = App::new(f.dir.path().into(), Some(f.keys.clone()));
+        while app.browser.selected().unwrap().name != "sub/" {
+            app.handle(key(KeyCode::Down));
+        }
+        app.handle(key(KeyCode::Enter));
+        app.tick();
+        assert_eq!(app.settings.last_folder, Some(f.dir.path().join("sub")));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use eframe::egui::{Theme, ThemePreference};
     about = "A desktop UI for CitrusTool: browse, inspect, verify, extract and build 3DS titles"
 )]
 struct Cli {
-    /// The folder to start in [default: the current folder]
+    /// The folder to start in [default: the folder last browsed, else the current folder]
     #[arg(value_name = "DIR")]
     dir: Option<PathBuf>,
     /// Key file to read instead of the default one in the config directory
@@ -31,7 +31,13 @@ const THEME_FILE: &str = "gui-theme";
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let dir = match cli.dir.map_or_else(std::env::current_dir, Ok) {
+    let settings_file = citrus_core::keys::default_config_dir()
+        .map(|d| d.join(citrustool::front::settings::SETTINGS_FILE));
+    let settings = settings_file
+        .as_deref()
+        .map(citrustool::front::settings::Settings::load)
+        .unwrap_or_default();
+    let dir = match citrustool::front::settings::start_folder(cli.dir, &settings) {
         Ok(dir) => dir,
         Err(err) => {
             startup_error(&format!("cannot determine the folder to start in: {err}"));
@@ -43,11 +49,8 @@ fn main() -> ExitCode {
     state.default_keys = true;
     state.reread_keys();
     state.theme_file = citrus_core::keys::default_config_dir().map(|d| d.join(THEME_FILE));
-    state.settings_file = citrus_core::keys::default_config_dir()
-        .map(|d| d.join(citrustool::front::settings::SETTINGS_FILE));
-    if let Some(file) = &state.settings_file {
-        state.settings = citrustool::front::settings::Settings::load(file);
-    }
+    state.settings_file = settings_file;
+    state.settings = settings;
     state.places = Some(citrustool::deliver::places::PlacesEnv::current());
     state.mount_roots = citrustool::deliver::places::default_mount_roots();
     state.refresh_sd_cards();
