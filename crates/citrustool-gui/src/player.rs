@@ -195,10 +195,25 @@ impl Player {
             {
                 s.channels = channels.len();
                 s.frames = frames;
+                // a seek before the samples were ready
+                s.position = s.position.min(len);
                 s.looping = looping.map(|(a, b)| (at(a), at(b))).filter(|(a, b)| a < b);
                 s.ready = true;
             }
         });
+    }
+
+    /// Goes on playing from sample `at` of the source (within it).
+    pub fn seek(&mut self, at: usize) {
+        if let Ok(mut s) = self.shared.lock()
+            && s.key.is_some()
+        {
+            s.position = (at as f64 * s.ratio).round() as usize;
+            if s.ready {
+                let frames = s.frames.len() / s.channels.max(1);
+                s.position = s.position.min(frames);
+            }
+        }
     }
 
     pub fn stop(&mut self) {
@@ -230,6 +245,22 @@ mod tests {
         assert_eq!(p.playing().map(|(k, _)| k), Some("a".to_string()));
         p.stop();
         assert!(p.playing().is_none());
+    }
+
+    #[test]
+    fn a_seek_moves_what_plays() {
+        let mut p = Player::silent();
+        p.play("a".into(), Arc::new(vec![vec![0; 1000]]), 8000, None);
+        p.seek(600);
+        for _ in 0..100 {
+            if p.playing().is_some_and(|(_, at)| at.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(p.playing(), Some(("a".to_string(), Some(600))));
+        p.seek(5000);
+        assert_eq!(p.playing(), Some(("a".to_string(), Some(1000))));
     }
 
     #[test]

@@ -21,21 +21,25 @@ pub const PEAKS: usize = 1024;
 /// A waveform: for each column, the lowest and highest sample (-1 to 1) of every channel mixed.
 pub fn peaks(pcm: &[Vec<i16>], columns: usize) -> Vec<(f32, f32)> {
     let len = pcm.first().map_or(0, Vec::len);
-    if len == 0 || columns == 0 {
+    peaks_of(pcm, (0, len), columns)
+}
+
+/// The waveform of the samples `range` (start, end) only.
+pub fn peaks_of(pcm: &[Vec<i16>], range: (usize, usize), columns: usize) -> Vec<(f32, f32)> {
+    let len = pcm.first().map_or(0, Vec::len);
+    let (start, end) = (range.0.min(len), range.1.min(len));
+    if start >= end || columns == 0 {
         return Vec::new();
     }
+    let span = end - start;
     (0..columns)
         .map(|c| {
-            let (a, b) = (
-                c * len / columns,
-                ((c + 1) * len / columns)
-                    .max(c * len / columns + 1)
-                    .min(len),
-            );
+            let a = start + c * span / columns;
+            let b = (start + (c + 1) * span / columns).max(a + 1).min(end);
             let mut lo = 0.0f32;
             let mut hi = 0.0f32;
             for ch in pcm {
-                for &v in &ch[a..b] {
+                for &v in &ch[a.min(b)..b] {
                     let v = f32::from(v) / 32768.0;
                     lo = lo.min(v);
                     hi = hi.max(v);
@@ -44,6 +48,31 @@ pub fn peaks(pcm: &[Vec<i16>], columns: usize) -> Vec<(f32, f32)> {
             (lo, hi)
         })
         .collect()
+}
+
+/// The fewest samples a zoomed waveform shows.
+pub const MIN_VIEW: usize = 64;
+
+/// The part `view` (start, end) of `len` samples zoomed by `factor` (below 1 zooms in), keeping
+/// the sample `around` where it is on screen.
+pub fn zoom(view: (usize, usize), len: usize, around: usize, factor: f32) -> (usize, usize) {
+    let span = view.1.saturating_sub(view.0).max(1);
+    let new = ((span as f32 * factor).round() as usize).clamp(MIN_VIEW.min(len), len.max(1));
+    let around = around.clamp(view.0, view.1);
+    let frac = (around - view.0) as f64 / span as f64;
+    let start = (around as f64 - frac * new as f64).round().max(0.0) as usize;
+    let start = start.min(len.saturating_sub(new));
+    (start, start + new)
+}
+
+/// `view` moved by `by` samples, within `len`.
+pub fn pan(view: (usize, usize), len: usize, by: isize) -> (usize, usize) {
+    let span = view.1.saturating_sub(view.0);
+    let start = view
+        .0
+        .saturating_add_signed(by)
+        .min(len.saturating_sub(span));
+    (start, start + span)
 }
 
 /// The expert window's edits, in samples of the item's rate.
@@ -114,7 +143,24 @@ pub struct OpenAudio {
     /// A file picked for a whole piece of a stream with several tracks, waiting for the choice of
     /// what happens to the other tracks.
     pub pending_file: Option<PathBuf>,
+    /// Where a click on the waveform put the playhead, in samples: the next play starts there.
+    pub cursor: Option<usize>,
+    /// The part of the expert waveform shown (start, end), when zoomed in.
+    pub view: Option<(usize, usize)>,
+    /// The expert waveform's samples, kept between frames.
+    pub source_wave: Option<SourceWave>,
 }
+
+/// The selected item's source mixed as listened to, and the peaks of the part last drawn.
+pub struct SourceWave {
+    selected: usize,
+    tracks: Vec<bool>,
+    pcm: Vec<Vec<i16>>,
+    peaks: Option<((usize, usize), Peaks)>,
+}
+
+/// A waveform's lowest and highest sample per column.
+type Peaks = Vec<(f32, f32)>;
 
 /// One project's audio.
 pub struct AudioPane {
@@ -184,6 +230,9 @@ impl AudioPane {
                     listen_tracks: Vec::new(),
                     import_target: Target::Whole,
                     pending_file: None,
+                    cursor: None,
+                    view: None,
+                    source_wave: None,
                 };
                 if let Some(old) = kept {
                     open.selected = old.selected.min(open.items.len().saturating_sub(1));
@@ -215,6 +264,9 @@ impl AudioPane {
             open.original = None;
             open.peaks = None;
             open.form = None;
+            open.cursor = None;
+            open.view = None;
+            open.source_wave = None;
             open.listen_tracks.clear();
             open.import_target = Target::Whole;
             open.pending_file = None;
@@ -352,6 +404,61 @@ impl AudioPane {
         self.open.as_mut()?.form.as_mut()
     }
 
+    /// The expert waveform: the length of the selected item's source and the peaks of its part
+    /// `view` (all of it when `None`), mixed as listened to.
+    pub fn source_peaks(
+        &mut self,
+        view: Option<(usize, usize)>,
+    ) -> Option<(usize, Vec<(f32, f32)>)> {
+        let open = self.open.as_ref()?;
+        let (selected, tracks) = (open.selected, open.listen_tracks.clone());
+        let fresh = open
+            .source_wave
+            .as_ref()
+            .is_none_or(|w| w.selected != selected || w.tracks != tracks);
+        if fresh {
+            let a = self.source()?;
+            let pcm: Vec<Vec<i16>> = a
+                .channels
+                .iter()
+                .map(|c| c.iter().map(|&v| (v * 32767.0) as i16).collect())
+                .collect();
+            let pcm = self.mixed(&pcm);
+            self.open.as_mut()?.source_wave = Some(SourceWave {
+                selected,
+                tracks,
+                pcm,
+                peaks: None,
+            });
+        }
+        let wave = self.open.as_mut()?.source_wave.as_mut()?;
+        let len = wave.pcm.first().map_or(0, Vec::len);
+        let view = view.unwrap_or((0, len));
+        if wave.peaks.as_ref().is_none_or(|(v, _)| *v != view) {
+            wave.peaks = Some((view, peaks_of(&wave.pcm, view, PEAKS)));
+        }
+        Some((len, wave.peaks.as_ref()?.1.clone()))
+    }
+
+    /// A click on a waveform at sample `at`: the next play starts there, and what plays of the
+    /// selected item now (`playing`, the player's key) goes on from there. Returns where the
+    /// player should go, in the samples it plays.
+    pub fn click_at(&mut self, at: usize, playing: Option<&str>) -> Option<usize> {
+        let key = self.item()?.key();
+        let open = self.open.as_mut()?;
+        open.cursor = Some(at);
+        let playing = playing?;
+        if playing == format!("{key}#preview") {
+            // the preview starts at the trim start
+            let start = open.form.as_ref().map_or(0, |f| f.trim.0);
+            Some(at.saturating_sub(start))
+        } else if playing == key || playing == format!("{key}#original") {
+            Some(at)
+        } else {
+            None
+        }
+    }
+
     /// The selected item's source with the form's edits, as it would be written.
     pub fn preview(&mut self) -> Option<edit::Prepared> {
         let audio = self.source()?;
@@ -373,6 +480,9 @@ impl AudioPane {
             open.original = None;
             open.peaks = None;
             open.form = None;
+            open.cursor = None;
+            open.view = None;
+            open.source_wave = None;
         }
     }
 
@@ -564,7 +674,14 @@ pub fn listen(pane: &mut AudioPane, player: &mut crate::player::Player, how: Lis
     };
     if let Some(pcm) = pcm {
         let stereo = Arc::new(pane.mixed(&pcm));
-        player.play(format!("{}{tag}", item.key()), stereo, item.rate, looping);
+        let key = format!("{}{tag}", item.key());
+        player.play(key.clone(), stereo, item.rate, looping);
+        // a click on the waveform said where to start
+        if let Some(at) = pane.open.as_ref().and_then(|o| o.cursor)
+            && let Some(at) = pane.click_at(at, Some(&key))
+        {
+            player.seek(at);
+        }
     }
 }
 
@@ -762,6 +879,29 @@ impl GuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peaks_of_a_range_cover_only_it() {
+        let pcm = vec![vec![0i16, 16_384, -16_384, 0]];
+        assert_eq!(peaks_of(&pcm, (2, 4), 2), vec![(-0.5, 0.0), (0.0, 0.0)]);
+        // more columns than samples: each column shows the sample under it
+        assert_eq!(peaks_of(&pcm, (1, 2), 2), vec![(0.0, 0.5), (0.0, 0.5)]);
+    }
+
+    #[test]
+    fn zooming_keeps_the_point_under_the_pointer() {
+        assert_eq!(zoom((0, 1000), 1000, 500, 0.5), (250, 750));
+        assert_eq!(zoom((0, 1000), 1000, 0, 0.5), (0, 500));
+        // never past the ends, never narrower than the minimum, never wider than the whole
+        assert_eq!(zoom((900, 1000), 1000, 1000, 4.0), (600, 1000));
+        assert_eq!(
+            zoom((0, 100), 1000, 50, 0.01),
+            (50 - MIN_VIEW / 2, 50 + MIN_VIEW / 2)
+        );
+        assert_eq!(zoom((0, 1000), 1000, 500, 8.0), (0, 1000));
+        assert_eq!(pan((100, 300), 1000, -500), (0, 200));
+        assert_eq!(pan((100, 300), 1000, 900), (800, 1000));
+    }
 
     #[test]
     fn peaks_follow_the_samples() {

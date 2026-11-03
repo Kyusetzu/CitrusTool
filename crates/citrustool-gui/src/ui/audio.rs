@@ -245,26 +245,54 @@ enum Marker {
     LoopEnd,
 }
 
-/// A waveform of `len` samples drawn from `peaks`; with `form`, its trim and loop markers can be
-/// dragged.
+/// A waveform of `len` samples drawn from `peaks` (of the part `view` shows, else of all); a
+/// click returns the sample clicked. With `view`, Ctrl and the wheel zoom, the sideways wheel
+/// and a drag beside the markers move it; with `form`, its trim and loop markers can be dragged.
+#[allow(clippy::too_many_arguments)]
 fn waveform(
     ui: &mut Ui,
     p: &Palette,
     peaks: &[(f32, f32)],
     len: usize,
+    mut view: Option<&mut (usize, usize)>,
     height: f32,
     marks: Marks,
     form: Option<&mut EditForm>,
-) -> egui::Response {
+) -> (egui::Response, Option<usize>) {
     let width = ui.available_width().max(100.0);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, height), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, egui::CornerRadius::same(8), p.container_lowest);
     let len = len.max(1);
-    let x_of = |s: usize| rect.left() + rect.width() * (s.min(len) as f32 / len as f32);
-    let s_of =
-        |x: f32| (((x - rect.left()) / rect.width()).clamp(0.0, 1.0) * len as f32).round() as usize;
+    let (va, vb) = view.as_deref().copied().unwrap_or((0, len));
+    let span = vb.saturating_sub(va).max(1) as f32;
+    let x_of = |s: usize| rect.left() + rect.width() * ((s.min(len) as f32 - va as f32) / span);
+    let s_of = |x: f32| {
+        (va as f32 + ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) * span).round() as usize
+    };
+    let editing = form.is_some();
+    let clicked = response
+        .clicked()
+        .then(|| response.interact_pointer_pos())
+        .flatten()
+        .map(|pos| s_of(pos.x).min(len));
+    if let Some(v) = view.as_deref_mut()
+        && response.hovered()
+    {
+        let (zoom, sideways) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.x));
+        let pointer = response
+            .hover_pos()
+            .map_or(va + (vb - va) / 2, |pos| s_of(pos.x));
+        if zoom != 1.0 {
+            *v = crate::audio::zoom(*v, len, pointer, 1.0 / zoom);
+        }
+        if sideways != 0.0 {
+            let by = -(sideways / rect.width() * span) as isize;
+            *v = crate::audio::pan(*v, len, by);
+            ui.input_mut(|i| i.smooth_scroll_delta.x = 0.0);
+        }
+    }
     if let Some((a, b)) = marks.looping {
         let r = egui::Rect::from_x_y_ranges(x_of(a)..=x_of(b), rect.y_range());
         painter.rect_filled(r, 0.0, p.audio_tag.gamma_multiply(0.55));
@@ -350,6 +378,14 @@ fn waveform(
             ui.data_mut(|d| d.insert_temp(id, near));
         }
         let dragged: Option<Marker> = ui.data(|d| d.get_temp(id)).flatten();
+        if dragged.is_none()
+            && response.dragged()
+            && let Some(v) = view
+        {
+            // beside the markers, a drag moves what is shown
+            let by = -(response.drag_delta().x / rect.width() * span) as isize;
+            *v = crate::audio::pan(*v, len, by);
+        }
         if response.dragged()
             && let (Some(m), Some(pos)) = (dragged, response.interact_pointer_pos())
         {
@@ -365,7 +401,13 @@ fn waveform(
             ui.data_mut(|d| d.remove::<Option<Marker>>(id));
         }
     }
-    response
+    let label = if editing {
+        "Waveform with the edits"
+    } else {
+        "Waveform"
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, label));
+    (response, clicked)
 }
 
 /// The archive's items, filtered; returns the item clicked.
@@ -537,19 +579,22 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         .as_ref()
         .filter(|(k, _)| *k == item.key())
         .and_then(|(_, at)| *at);
-    waveform(
+    let cursor = pane.open.as_ref().and_then(|o| o.cursor);
+    let (_, clicked) = waveform(
         ui,
         p,
         &peaks,
         len,
+        None,
         96.0,
         Marks {
             looping: item.looping.map(|(s, e)| (s as usize, e as usize)),
-            playhead,
+            playhead: playhead.or(cursor),
             ..Marks::default()
         },
         None,
     );
+    let seek = clicked.and_then(|at| pane.click_at(at, playing.as_ref().map(|(k, _)| k.as_str())));
     ui.add_space(6.0);
     let mut restore = false;
     ui.horizontal(|ui| {
@@ -613,6 +658,9 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
             }
             None => state.player.stop(),
         }
+    }
+    if let Some(at) = seek {
+        state.player.seek(at);
     }
     if state.player.playing().is_some() {
         ui.ctx()
@@ -721,6 +769,48 @@ pub(super) fn windows(ui: &mut Ui, state: &mut GuiState) {
     }
 }
 
+/// Zooming the expert waveform: in and out around the playhead (else the middle), back to all
+/// of it, and which part is shown.
+fn zoom_row(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &mut (usize, usize),
+    len: usize,
+    around: Option<usize>,
+    rate: u32,
+) {
+    let around = around
+        .filter(|a| (view.0..=view.1).contains(a))
+        .unwrap_or(view.0 + (view.1 - view.0) / 2);
+    ui.horizontal(|ui| {
+        if ui
+            .add(outlined(p, "Zoom in"))
+            .on_hover_text("Show a quarter as much, around the playhead (or Ctrl and the wheel)")
+            .clicked()
+        {
+            *view = crate::audio::zoom(*view, len, around, 0.25);
+        }
+        if ui
+            .add_enabled(*view != (0, len), outlined(p, "Zoom out"))
+            .clicked()
+        {
+            *view = crate::audio::zoom(*view, len, around, 4.0);
+        }
+        if ui
+            .add_enabled(*view != (0, len), outlined(p, "Show all"))
+            .clicked()
+        {
+            *view = (0, len);
+        }
+        if *view != (0, len) {
+            ui.label(
+                RichText::new(format!("{} – {}", time(view.0, rate), time(view.1, rate)))
+                    .color(p.on_surface_variant),
+            );
+        }
+    });
+}
+
 /// A sample position named `name`, as a draggable number with its time beside it.
 fn sample_field(ui: &mut Ui, name: &str, value: &mut usize, max: usize, rate: u32) {
     let label = ui.label(name);
@@ -823,19 +913,10 @@ fn expert_detail(
     }
     ui.add_space(6.0);
     // the waveform of the audio before edits, with the edit markers
-    let source = pane.source();
-    let len = source.as_ref().map_or(item.samples as usize, |a| a.len());
-    let peaks = source
-        .as_ref()
-        .map(|a| {
-            let pcm: Vec<Vec<i16>> = a
-                .channels
-                .iter()
-                .map(|c| c.iter().map(|&v| (v * 32767.0) as i16).collect())
-                .collect();
-            crate::audio::peaks(&pane.mixed(&pcm), crate::audio::PEAKS)
-        })
-        .unwrap_or_default();
+    let view = pane.open.as_ref().and_then(|o| o.view);
+    let (len, peaks) = pane
+        .source_peaks(view)
+        .unwrap_or((item.samples as usize, Vec::new()));
     let playhead = player.playing().and_then(|(k, at)| {
         if k == format!("{}#preview", item.key()) {
             // the preview starts at the trim start
@@ -847,16 +928,41 @@ fn expert_detail(
             None
         }
     });
+    let cursor = pane.open.as_ref().and_then(|o| o.cursor);
+    let mut shown = view.unwrap_or((0, len));
+    zoom_row(ui, p, &mut shown, len, playhead.or(cursor), item.rate);
     let Some(form) = pane.form() else {
         return;
     };
     let marks = Marks {
         looping: form.looping.then_some(form.loop_range),
         trim: Some(form.trim),
-        playhead,
+        playhead: playhead.or(cursor),
     };
-    waveform(ui, p, &peaks, len, 180.0, marks, Some(form))
-        .on_hover_text("Drag the white lines to trim, the coloured ones to move the loop");
+    let (response, clicked) = waveform(
+        ui,
+        p,
+        &peaks,
+        len,
+        Some(&mut shown),
+        180.0,
+        marks,
+        Some(form),
+    );
+    response.on_hover_text(
+        "Click to move the playhead; drag the white lines to trim, the coloured ones to move the loop; Ctrl and the wheel zoom, a drag beside the lines moves along",
+    );
+    if let Some(open) = pane.open.as_mut() {
+        open.view = (shown != (0, len)).then_some(shown);
+    }
+    if let Some(at) = clicked
+        && let Some(at) = pane.click_at(at, player.playing().map(|(k, _)| k).as_deref())
+    {
+        player.seek(at);
+    }
+    let Some(form) = pane.form() else {
+        return;
+    };
     ui.add_space(8.0);
     let rate = item.rate;
     egui::Grid::new("audio-edits")
@@ -1182,6 +1288,78 @@ mod tests {
         assert!(pane.open.as_ref().unwrap().changed);
         harness.get_by_label("Restore original");
         harness.get_by_label("Original");
+    }
+
+    /// Waits for the player to start and says where it plays.
+    fn played_at(harness: &egui_kittest::Harness<'static, crate::state::GuiState>) -> usize {
+        for _ in 0..200 {
+            if let Some((_, Some(at))) = harness.state().player.playing() {
+                return at;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("nothing plays");
+    }
+
+    #[test]
+    fn a_click_on_the_waveform_moves_the_playhead() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        harness.get_by_label("town.bcstm").click();
+        harness.run();
+        let len = harness.state_mut().audio_panes[0].pcm().unwrap()[0].len();
+        // stopped: the click says where the next play starts
+        harness.get_by_label("Waveform").click();
+        harness.run();
+        let cursor = harness.state().audio_panes[0]
+            .open
+            .as_ref()
+            .unwrap()
+            .cursor
+            .unwrap();
+        assert!(cursor.abs_diff(len / 2) < len / 50, "{cursor} of {len}");
+        harness.get_by_label("Play").click();
+        harness.run();
+        assert_eq!(played_at(&harness), cursor);
+        // playing: it goes on from where the click was
+        harness.state_mut().player.seek(0);
+        assert_eq!(played_at(&harness), 0);
+        harness.get_by_label("Waveform").click();
+        harness.run();
+        assert_eq!(played_at(&harness), cursor);
+    }
+
+    #[test]
+    fn the_expert_waveform_zooms_in_and_out() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        harness.get_by_label("town.bcstm").click();
+        harness.run();
+        harness.get_by_label("Expert view…").click();
+        harness.run();
+        let view = |h: &egui_kittest::Harness<'static, crate::state::GuiState>| {
+            h.state().audio_panes[0].open.as_ref().unwrap().view
+        };
+        assert_eq!(view(&harness), None);
+        harness.get_by_label("Zoom in").click();
+        harness.run();
+        let (a, b) = view(&harness).expect("zoomed in");
+        let len = harness.state_mut().audio_panes[0].source().unwrap().len();
+        assert_eq!(b - a, (len as f32 * 0.25).round() as usize);
+        assert!((a..b).contains(&(len / 2)));
+        // a click in the zoomed waveform lands inside the part shown
+        harness.get_by_label("Waveform with the edits").click();
+        harness.run();
+        let cursor = harness.state().audio_panes[0]
+            .open
+            .as_ref()
+            .unwrap()
+            .cursor
+            .unwrap();
+        assert!(cursor.abs_diff(a + (b - a) / 2) < (b - a) / 50);
+        harness.get_by_label("Show all").click();
+        harness.run();
+        assert_eq!(view(&harness), None);
     }
 
     #[test]
