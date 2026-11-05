@@ -309,15 +309,6 @@ fn project_ids(dir: &Path, manifest: &citrus_core::project::Manifest) -> Option<
     None
 }
 
-/// The kind of the regular file at `path`.
-pub fn file_kind(path: &Path) -> EntryKind {
-    match kind_of(path) {
-        Ok(Target::File(kind)) => EntryKind::Title(kind),
-        Ok(_) => EntryKind::Other,
-        Err(err) => EntryKind::Unreadable(format!("{err:#}")),
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct Entry {
     /// The file name, folders with a trailing '/'.

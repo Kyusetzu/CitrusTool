@@ -113,20 +113,6 @@ impl Format {
         matches!(self, Format::Etc1 | Format::Etc1A4)
     }
 
-    /// Whether the format stores alpha.
-    pub fn has_alpha(self) -> bool {
-        matches!(
-            self,
-            Format::Rgba8
-                | Format::Rgba5551
-                | Format::Rgba4
-                | Format::La8
-                | Format::A8
-                | Format::La4
-                | Format::A4
-                | Format::Etc1A4
-        )
-    }
 }
 
 /// An RGBA image, top row first.

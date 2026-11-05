@@ -817,6 +817,7 @@ name = "citrustool-audio"
 version = "0.1.0"
 dependencies = [
  "citrus-core",
+ "citrustool-audio",
  "serde",
  "sha2",
  "symphonia",
@@ -850,6 +851,7 @@ name = "citrustool-model"
 version = "0.1.0"
 dependencies = [
  "citrus-core",
+ "citrustool-model",
  "citrustool-texture",
  "png",
  "serde",
@@ -864,6 +866,7 @@ name = "citrustool-text"
 version = "0.1.0"
 dependencies = [
  "citrus-core",
+ "citrustool-text",
  "citrustool-texture",
  "serde",
  "tempfile",
@@ -876,6 +879,7 @@ name = "citrustool-texture"
 version = "0.1.0"
 dependencies = [
  "citrus-core",
+ "citrustool-texture",
  "png",
  "serde",
  "sha2",

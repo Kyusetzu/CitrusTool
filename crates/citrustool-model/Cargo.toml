@@ -6,6 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 description = "CitrusTool-Model: game models (CGFX), a software renderer and exports for model editors"
 
+[features]
+# synthetic files for other crates' tests
+test-support = []
+
 [dependencies]
 citrus-core.workspace = true
 citrustool-texture.workspace = true
@@ -16,3 +20,5 @@ tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 
+[dev-dependencies]
+citrustool-model = { path = ".", features = ["test-support"] }

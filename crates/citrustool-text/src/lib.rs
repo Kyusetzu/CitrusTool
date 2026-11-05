@@ -12,7 +12,7 @@ pub mod msbp;
 pub mod profile;
 pub mod project;
 pub mod search;
-#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
 use thiserror::Error;

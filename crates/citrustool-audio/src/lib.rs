@@ -14,7 +14,7 @@ pub mod edit;
 pub mod folder;
 pub mod project;
 pub mod resample;
-#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 pub mod wav;
 

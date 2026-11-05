@@ -218,11 +218,6 @@ impl Ftp {
         Ok(reply.text.split('"').nth(1).unwrap_or("/").to_string())
     }
 
-    pub fn cwd(&mut self, path: &str) -> Result<(), FtpError> {
-        self.command_expect(&format!("CWD {path}"), &[250])
-            .map(|_| ())
-    }
-
     /// Creates `path` and every missing parent.
     pub fn mkdir_all(&mut self, path: &str) -> Result<(), FtpError> {
         let mut current = String::new();

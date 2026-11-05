@@ -688,6 +688,7 @@ fn rebuild_group(
 /// Where a CGRP's embedded files start, from the group's FILE block + 8 offset base used by the
 /// archive builder: each file's offset from the group's start.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn test_group_offsets(g: &[u8]) -> Vec<usize> {
     group_files(g, 0, g.len())
         .expect("a valid group")

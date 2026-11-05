@@ -6,6 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 description = "CitrusTool-Texture: game textures (CGFX, BCLIM, DARC, LZ11) for CitrusTool"
 
+[features]
+# synthetic files for other crates' tests
+test-support = []
+
 [dependencies]
 citrus-core.workspace = true
 png.workspace = true
@@ -14,3 +18,6 @@ tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+citrustool-texture = { path = ".", features = ["test-support"] }

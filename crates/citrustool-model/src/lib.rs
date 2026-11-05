@@ -16,7 +16,7 @@ pub mod pose;
 pub mod project;
 pub mod render;
 pub mod scene;
-#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
 use thiserror::Error;

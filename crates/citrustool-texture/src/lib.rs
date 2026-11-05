@@ -11,7 +11,7 @@ pub mod folder;
 pub mod lz11;
 pub mod pica;
 pub mod project;
-#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
 use thiserror::Error;
