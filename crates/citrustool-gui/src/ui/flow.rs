@@ -1,0 +1,323 @@
+//! A conversation's flow in the Files view: its nodes, and where each goes.
+
+use eframe::egui::{self, FontFamily, RichText, Ui};
+
+use crate::state::Status;
+use crate::text::{OpenFlow, TextPane};
+use crate::theme::{MEDIUM, Palette};
+use citrustool::front::text::count;
+use citrustool_text::flow::{self, FlowEdit, Kind, Node};
+
+use super::outlined;
+
+fn way(t: u16) -> String {
+    if t == flow::NOWHERE {
+        "end".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// A target's field: a number, with "End" for none.
+fn target_row(ui: &mut Ui, label: &str, target: u16, max: usize) -> Option<u16> {
+    let mut out = None;
+    ui.horizontal(|ui| {
+        let name = ui.label(label);
+        let mut end = target == flow::NOWHERE;
+        if ui.checkbox(&mut end, "End").changed() {
+            out = Some(if end { flow::NOWHERE } else { 0 });
+        }
+        if !end {
+            let mut v = usize::from(target);
+            if ui
+                .add(egui::DragValue::new(&mut v).range(0..=max.saturating_sub(1)))
+                .labelled_by(name.id)
+                .changed()
+            {
+                out = u16::try_from(v).ok();
+            }
+        }
+    });
+    out
+}
+
+fn details(ui: &mut Ui, p: &Palette, open: &mut OpenFlow) {
+    let Some(node) = open.flow.nodes.get(open.node).cloned() else {
+        return;
+    };
+    let index = open.node;
+    let total = open.flow.nodes.len();
+    ui.label(
+        RichText::new(format!("Node {index}: {}", node.kind.word()))
+            .family(FontFamily::Name(MEDIUM.into())),
+    );
+    match node.kind {
+        Kind::Message => {
+            ui.label(format!("File {}, message {}", node.a, node.b));
+        }
+        Kind::Branch => {
+            ui.label(format!(
+                "Query {} ({}, {})",
+                node.a, node.params[0], node.params[1]
+            ));
+        }
+        Kind::Event => {
+            ui.label(format!(
+                "Event {} ({}, {})",
+                node.a, node.params[0], node.params[1]
+            ));
+        }
+        _ => {}
+    }
+    if node.kind == Kind::Branch {
+        let cases = open.flow.cases_of(index).to_vec();
+        for (case, target) in cases.into_iter().enumerate() {
+            if let Some(new) = target_row(ui, &format!("Case {case}"), target, total) {
+                open.change(|b| {
+                    flow::apply(
+                        b,
+                        &[FlowEdit::Case {
+                            node: index,
+                            case,
+                            target: new,
+                        }],
+                    )
+                });
+            }
+        }
+    } else if let Some(new) = target_row(ui, "Goes on to", node.next, total) {
+        open.change(|b| {
+            flow::apply(
+                b,
+                &[FlowEdit::Next {
+                    node: index,
+                    target: new,
+                }],
+            )
+        });
+    }
+    if ui
+        .add(outlined(p, "Add event node"))
+        .on_hover_text("A new event after the last node; point another node at it to reach it")
+        .clicked()
+    {
+        let new = Node {
+            kind: Kind::Event,
+            variant: 0,
+            params: [0, 0],
+            next: flow::NOWHERE,
+            a: 0,
+            b: 0,
+            c: 0,
+        };
+        open.change(|b| flow::add_node(b, &new, &[]));
+        open.node = open.flow.nodes.len().saturating_sub(1);
+    }
+}
+
+/// The flow at `path` in the Files view.
+pub(super) fn pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if let Err(why) = pane.choose_flow(path) {
+        ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
+        ui.label(RichText::new(format!("This flow cannot be read: {why}")).color(p.warn));
+        return;
+    }
+    let Some(open) = pane.flow.as_mut() else {
+        return;
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
+        ui.label(
+            RichText::new(format!(
+                "{} · {}",
+                count(open.flow.nodes.len(), "node", "nodes"),
+                count(open.flow.entries.len(), "entry", "entries"),
+            ))
+            .color(p.on_surface_variant),
+        );
+    });
+    let entry_now = open
+        .flow
+        .entries
+        .iter()
+        .find(|(_, n)| usize::from(*n) == open.node)
+        .map_or("Go to an entry".to_string(), |(e, _)| e.clone());
+    let mut go_to = None;
+    egui::ComboBox::new(("flow-entry", path), "Entry")
+        .selected_text(entry_now)
+        .height(240.0)
+        .show_ui(ui, |ui| {
+            for (entry, node) in &open.flow.entries {
+                if ui.selectable_label(false, entry).clicked() {
+                    go_to = Some(usize::from(*node));
+                }
+            }
+        });
+    egui::ScrollArea::vertical()
+        .id_salt(("flow-nodes", path))
+        .max_height(170.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (i, n) in open.flow.nodes.iter().enumerate() {
+                let ways: Vec<String> = open.flow.targets(i).into_iter().map(way).collect();
+                let ways = if ways.is_empty() {
+                    "end".to_string()
+                } else {
+                    ways.join(", ")
+                };
+                let text = format!("{i}  {} -> {ways}", n.kind.word());
+                if ui.selectable_label(open.node == i, text).clicked() {
+                    go_to = Some(i);
+                }
+            }
+        });
+    if let Some(node) = go_to {
+        open.node = node;
+    }
+    ui.add_space(4.0);
+    details(ui, p, open);
+    let unsaved = open.unsaved();
+    let mut save = false;
+    let mut restore = false;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(unsaved, outlined(p, "Save to project"))
+            .on_hover_text("Write the changes into the file; its original is kept")
+            .clicked()
+        {
+            save = true;
+        }
+        if ui
+            .add_enabled(unsaved, outlined(p, "Discard"))
+            .on_hover_text("Forget what is not saved")
+            .clicked()
+        {
+            let saved = open.saved.clone();
+            open.change(|_| Ok(saved));
+        }
+        if ui
+            .add(outlined(p, "Restore original"))
+            .on_hover_text("Put this file back as unpacked")
+            .clicked()
+        {
+            restore = true;
+        }
+    });
+    match &open.status {
+        Some(Status::Info(line)) => {
+            ui.label(RichText::new(line).color(p.on_surface_variant));
+        }
+        Some(Status::Error(line)) => {
+            ui.label(RichText::new(line).color(p.warn));
+        }
+        None => {}
+    }
+    if save {
+        pane.save_flow();
+    }
+    if restore {
+        pane.restore_flow();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui_kittest::kittest::Queryable;
+
+    use super::super::tests::{fixture, harness, state_at};
+    use citrustool_text::flow::{self, FlowEdit};
+    use citrustool_text::testing::flow_bytes;
+
+    const FLOW: &str = "0000/romfs/Script/Flow/NPC_Test.msbf";
+
+    fn sample() -> Vec<u8> {
+        flow_bytes(
+            &[
+                ([4, 0xFF], [0, 0], 1, [0, 0, 0]),
+                ([2, 5], [0, 0], flow::NOWHERE, [9, 2, 0]),
+                ([1, 0xFF], [0, 0], flow::NOWHERE, [7, 8, 0]),
+            ],
+            &[2, flow::NOWHERE],
+            &[("start", 0)],
+        )
+    }
+
+    #[test]
+    fn a_flow_shows_saves_and_restores() {
+        let f = fixture();
+        let file = f.dir.path().join("project").join(FLOW);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, sample()).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("NPC_Test.msbf").click();
+        h.run();
+        h.get_by_label("3 nodes · 1 entry");
+        h.get_by_label("1  branch -> 2, end");
+        h.get_by_label("Node 0: entry");
+        h.get_by_label("1  branch -> 2, end").click();
+        h.run();
+        h.get_by_label("Case 0");
+        {
+            let open = h.state_mut().texts[0].flow.as_mut().unwrap();
+            open.change(|b| {
+                flow::apply(
+                    b,
+                    &[FlowEdit::Case {
+                        node: 1,
+                        case: 0,
+                        target: 0,
+                    }],
+                )
+            });
+        }
+        h.run();
+        assert_eq!(std::fs::read(&file).unwrap(), sample(), "not before saving");
+        h.get_by_label("1  branch -> 0, end");
+        h.get_by_label("Save to project").click();
+        h.run();
+        assert_ne!(std::fs::read(&file).unwrap(), sample());
+        h.get_by_label("Restore original").click();
+        h.run();
+        assert_eq!(std::fs::read(&file).unwrap(), sample());
+    }
+
+    #[test]
+    fn what_is_not_saved_waits_and_closing_says_so() {
+        let f = fixture();
+        let file = f.dir.path().join("project").join(FLOW);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, sample()).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("NPC_Test.msbf").click();
+        h.run();
+        let text = &mut h.state_mut().texts[0];
+        text.flow.as_mut().unwrap().change(|b| {
+            flow::apply(
+                b,
+                &[FlowEdit::Next {
+                    node: 0,
+                    target: flow::NOWHERE,
+                }],
+            )
+        });
+        let open = text.flow.take().unwrap();
+        text.flow_drafts.insert(open.path, open.bytes);
+        assert_eq!(text.unsaved_flow(), Some(FLOW));
+        text.choose_flow(FLOW).unwrap();
+        assert!(text.flow.as_ref().unwrap().unsaved());
+        assert_eq!(
+            text.flow.as_ref().unwrap().flow.nodes[0].next,
+            flow::NOWHERE
+        );
+        let state = h.state_mut();
+        assert!(matches!(
+            crate::close_step(state, true),
+            crate::CloseStep::Hold
+        ));
+    }
+}

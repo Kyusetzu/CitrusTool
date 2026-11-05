@@ -446,6 +446,67 @@ enum LayoutCommand {
 }
 
 #[derive(Subcommand)]
+enum FlowCommand {
+    /// A flow's entries and nodes
+    Show {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// A flow file, or archive::file.msbf
+        #[arg(value_name = "FILE")]
+        file: String,
+    },
+    /// Change where a node goes: shows what changes, writes with --apply
+    Edit {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+        #[arg(long, value_name = "N")]
+        node: usize,
+        /// The node it goes on to, or "end"
+        #[arg(long, value_name = "TARGET", conflicts_with = "case")]
+        next: Option<String>,
+        /// Which of a branch's cases, from 0
+        #[arg(long, value_name = "I", requires = "to")]
+        case: Option<usize>,
+        /// The node that case goes to, or "end"
+        #[arg(long, value_name = "TARGET", requires = "case")]
+        to: Option<String>,
+        /// Write the change
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Add a node at the end: shows what changes, writes with --apply
+    Add {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// Its kind: message, event, join or branch
+        #[arg(long, value_name = "KIND")]
+        kind: String,
+        /// The kind's second byte, as other nodes of the kind have it
+        #[arg(long, default_value_t = 0)]
+        variant: u8,
+        /// The node it goes on to, or "end"
+        #[arg(long, value_name = "TARGET", default_value = "end")]
+        next: String,
+        /// A branch's cases, each a node or "end"
+        #[arg(long, value_name = "TARGET", value_delimiter = ',')]
+        cases: Vec<String>,
+        /// The value at +0xA: a message's file, a query, an event
+        #[arg(long, default_value_t = 0)]
+        a: u16,
+        /// The value at +0xC: a message's number
+        #[arg(long, default_value_t = 0)]
+        b: u16,
+        /// Write the change
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ModelCommand {
     /// The files with models, and the models in them
     List {
@@ -735,6 +796,9 @@ enum AudioCommand {
 
 #[derive(Subcommand)]
 enum TextCommand {
+    /// Conversation flows (MSBF): their nodes and where they go
+    #[command(subcommand)]
+    Flow(FlowCommand),
     /// The title's names on the HOME Menu: shows them, with --language changes them with --apply
     Title {
         #[arg(value_name = "PROJECT")]
@@ -1319,6 +1383,41 @@ fn run_text(command: TextCommand) -> anyhow::Result<()> {
             text_cmd::run_set(&project, &file, part.as_deref(), &which, &text)
         }
         TextCommand::Check { project, class } => text_cmd::run_check(&project, class.as_deref()),
+        TextCommand::Flow(command) => match command {
+            FlowCommand::Show { project, file } => text_cmd::run_flow_show(&project, &file),
+            FlowCommand::Edit {
+                project,
+                file,
+                node,
+                next,
+                case,
+                to,
+                apply,
+            } => text_cmd::run_flow_edit(&project, &file, node, next, case.zip(to), apply),
+            FlowCommand::Add {
+                project,
+                file,
+                kind,
+                variant,
+                next,
+                cases,
+                a,
+                b,
+                apply,
+            } => text_cmd::run_flow_add(
+                &project,
+                &file,
+                text_cmd::NewNode {
+                    kind,
+                    variant,
+                    next,
+                    cases,
+                    a,
+                    b,
+                },
+                apply,
+            ),
+        },
         TextCommand::Title {
             project,
             language,

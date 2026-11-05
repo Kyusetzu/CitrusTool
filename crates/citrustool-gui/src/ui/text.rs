@@ -315,13 +315,17 @@ pub(super) fn editable_text(pane: Option<&TextPane>, path: &str) -> bool {
 }
 
 /// The editable text files inside the archive at `path`.
+fn is_flow(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".msbf")
+}
+
 pub(super) fn members_of(pane: Option<&TextPane>, path: &str) -> Vec<String> {
     let prefix = format!("{path}{}", citrustool_text::project::IN_ARCHIVE);
     pane.map_or(Vec::new(), |pane| {
         pane.entries
             .range(prefix.clone()..)
             .take_while(|(k, _)| k.starts_with(&prefix))
-            .filter(|(_, e)| e.editable())
+            .filter(|(k, e)| e.editable() || is_flow(k))
             .map(|(k, _)| k.clone())
             .collect()
     })
@@ -410,6 +414,10 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         .as_ref()
         .map_or("Text file", |c| c.label.as_str());
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
+    if is_flow(path) {
+        super::flow::pane(ui, p, pane, path);
+        return true;
+    }
     if !entry.editable() {
         ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));
         ui.label(RichText::new(path).color(p.on_surface_variant).small());

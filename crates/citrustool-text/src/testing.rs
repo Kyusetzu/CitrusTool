@@ -226,3 +226,45 @@ pub fn project_with(files: &[(&str, Vec<u8>)]) -> tempfile::TempDir {
     }
     dir
 }
+
+/// One node for `flow_bytes`: kind and second byte, the two parameters, next, then `a`, `b`, `c`.
+pub type TestNode = ([u8; 2], [u16; 2], u16, [u16; 3]);
+
+/// An MSBF of these nodes and branch targets, with entry nodes by name, all in one bucket.
+pub fn flow_bytes(nodes: &[TestNode], cases: &[u16], entries: &[(&str, u32)]) -> Vec<u8> {
+    let mut flow = Vec::new();
+    flow.extend_from_slice(&(nodes.len() as u16).to_le_bytes());
+    flow.extend_from_slice(&(cases.len() as u16).to_le_bytes());
+    flow.extend_from_slice(&[0; 12]);
+    for (head, params, next, [a, b, c]) in nodes {
+        flow.extend_from_slice(head);
+        flow.extend_from_slice(&[0, 0]);
+        for v in [params[0], params[1], *next, *a, *b, *c] {
+            flow.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for t in cases {
+        flow.extend_from_slice(&t.to_le_bytes());
+    }
+    let mut names = Vec::new();
+    names.extend_from_slice(&1u32.to_le_bytes());
+    names.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    names.extend_from_slice(&12u32.to_le_bytes());
+    for (name, node) in entries {
+        names.push(name.len() as u8);
+        names.extend_from_slice(name.as_bytes());
+        names.extend_from_slice(&node.to_le_bytes());
+    }
+    let mut out = b"MsgFlwBn\xff\xfe\0\0\0\x03\x02\0".to_vec();
+    out.resize(0x20, 0);
+    for (magic, body) in [(b"FLW3", &flow), (b"FEN1", &names)] {
+        out.extend_from_slice(magic);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(body);
+        out.resize(out.len().next_multiple_of(16), 0xAB);
+    }
+    let total = out.len() as u32;
+    out[0x12..0x16].copy_from_slice(&total.to_le_bytes());
+    out
+}

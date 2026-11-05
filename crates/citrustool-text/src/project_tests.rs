@@ -502,3 +502,52 @@ mod in_archives {
         assert_eq!(p.colors()[0].name.as_deref(), Some("packed"));
     }
 }
+
+#[test]
+fn a_flow_is_read_saved_and_restored_loose_and_in_an_archive() {
+    use crate::flow::{self, FlowEdit};
+    let bytes = crate::testing::flow_bytes(
+        &[
+            ([4, 0xFF], [0, 0], 1, [0, 0, 0]),
+            ([3, 0], [0, 0], flow::NOWHERE, [0, 0, 0]),
+        ],
+        &[],
+        &[("start", 0)],
+    );
+    let archive = citrustool_texture::testing::darc_bytes(&[("a.msbf", bytes.clone())]);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "[[content]]\nfolder = \"0000\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("0000/romfs/Script/Flow")).unwrap();
+    std::fs::write(dir.path().join("0000/romfs/Script/Flow/a.msbf"), &bytes).unwrap();
+    std::fs::write(dir.path().join("0000/romfs/Script/b.arc"), &archive).unwrap();
+    let p = TextProject::open(dir.path(), None).unwrap();
+    for (path, file) in [
+        (
+            "0000/romfs/Script/Flow/a.msbf",
+            "0000/romfs/Script/Flow/a.msbf",
+        ),
+        ("0000/romfs/Script/b.arc::a.msbf", "0000/romfs/Script/b.arc"),
+    ] {
+        let before = std::fs::read(dir.path().join(file)).unwrap();
+        let (old, f) = p.flow(path).unwrap();
+        assert_eq!(f.nodes.len(), 2);
+        assert!(!p.save_flow(path, &old).unwrap(), "the same bytes");
+        let new = flow::apply(
+            &old,
+            &[FlowEdit::Next {
+                node: 0,
+                target: flow::NOWHERE,
+            }],
+        )
+        .unwrap();
+        assert!(p.save_flow(path, &new).unwrap());
+        assert_eq!(p.flow(path).unwrap().1.nodes[0].next, flow::NOWHERE);
+        assert!(p.save_flow(path, b"junk").is_err());
+        assert!(p.restore_file(path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), before);
+    }
+}

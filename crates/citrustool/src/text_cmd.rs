@@ -6,6 +6,7 @@ use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
 use citrustool_text::csv_io::{self, Scope};
+use citrustool_text::flow;
 use citrustool_text::lms::TextFile;
 use citrustool_text::markup;
 use citrustool_text::measure::measure;
@@ -521,4 +522,153 @@ pub fn run_title(
 ) -> Result<()> {
     std::io::stdout().write_all(title(dir, language, names, apply)?.as_bytes())?;
     Ok(())
+}
+
+fn target(text: &str) -> Result<u16> {
+    if text == "end" {
+        return Ok(flow::NOWHERE);
+    }
+    text.parse()
+        .map_err(|_| anyhow!("{text} is no node: write a number or \"end\""))
+}
+
+fn way(t: u16) -> String {
+    if t == flow::NOWHERE {
+        "end".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// A flow as lines.
+pub fn flow_lines(f: &flow::Flow) -> String {
+    let mut out = String::new();
+    for (name, node) in &f.entries {
+        out.push_str(&format!("entry {name}: node {node}\n"));
+    }
+    for (i, n) in f.nodes.iter().enumerate() {
+        let ways: Vec<String> = f.targets(i).into_iter().map(way).collect();
+        let ways = if ways.is_empty() {
+            "end".to_string()
+        } else {
+            ways.join(", ")
+        };
+        let what = match n.kind {
+            flow::Kind::Message => format!("file {} message {}", n.a, n.b),
+            flow::Kind::Branch => format!("query {} ({}, {})", n.a, n.params[0], n.params[1]),
+            flow::Kind::Event => format!("event {} ({}, {})", n.a, n.params[0], n.params[1]),
+            _ => String::new(),
+        };
+        out.push_str(&format!("{i:>5} {:<8} -> {ways}  {what}\n", n.kind.word()));
+    }
+    out.push_str(&format!(
+        "{}, {}\n",
+        count(f.nodes.len(), "node", "nodes"),
+        count(f.entries.len(), "entry", "entries")
+    ));
+    out
+}
+
+pub fn run_flow_show(dir: &Path, file: &str) -> Result<()> {
+    print(flow_lines(&open(dir)?.flow(file)?.1))
+}
+
+fn flow_change(
+    project: &TextProject,
+    file: &str,
+    old: &[u8],
+    new: &[u8],
+    what: String,
+    apply: bool,
+) -> Result<()> {
+    if old == new {
+        return print(format!("{what}: nothing changes\n"));
+    }
+    if !apply {
+        return print(format!("{what}: not written; --apply writes it\n"));
+    }
+    project.save_flow(file, new)?;
+    print(format!(
+        "{what}. `citrustool text restore` brings the file back\n"
+    ))
+}
+
+pub fn run_flow_edit(
+    dir: &Path,
+    file: &str,
+    node: usize,
+    next: Option<String>,
+    case: Option<(usize, String)>,
+    apply: bool,
+) -> Result<()> {
+    let project = open(dir)?;
+    let (old, _) = project.flow(file)?;
+    let edit = match (next, case) {
+        (Some(t), _) => flow::FlowEdit::Next {
+            node,
+            target: target(&t)?,
+        },
+        (None, Some((case, t))) => flow::FlowEdit::Case {
+            node,
+            case,
+            target: target(&t)?,
+        },
+        (None, None) => bail!("--next or --case with --to"),
+    };
+    let new = flow::apply(&old, &[edit])?;
+    flow_change(&project, file, &old, &new, format!("node {node}"), apply)
+}
+
+/// The flags of `text flow add`.
+pub struct NewNode {
+    pub kind: String,
+    pub variant: u8,
+    pub next: String,
+    pub cases: Vec<String>,
+    pub a: u16,
+    pub b: u16,
+}
+
+pub fn run_flow_add(dir: &Path, file: &str, new: NewNode, apply: bool) -> Result<()> {
+    let kind = match new.kind.as_str() {
+        "message" => flow::Kind::Message,
+        "event" => flow::Kind::Event,
+        "join" => flow::Kind::Join,
+        "branch" => flow::Kind::Branch,
+        other => bail!("{other} is no kind: message, event, join or branch"),
+    };
+    let project = open(dir)?;
+    let (old, f) = project.flow(file)?;
+    let cases = new
+        .cases
+        .iter()
+        .map(|c| target(c))
+        .collect::<Result<Vec<u16>>>()?;
+    let node = flow::Node {
+        kind,
+        // a message, an entry and a join carry 0xFF there
+        variant: if matches!(kind, flow::Kind::Message | flow::Kind::Join) {
+            0xFF
+        } else {
+            new.variant
+        },
+        params: [0, 0],
+        next: if kind == flow::Kind::Branch {
+            flow::NOWHERE
+        } else {
+            target(&new.next)?
+        },
+        a: new.a,
+        b: new.b,
+        c: 0,
+    };
+    let bytes = flow::add_node(&old, &node, &cases)?;
+    flow_change(
+        &project,
+        file,
+        &old,
+        &bytes,
+        format!("node {} added", f.nodes.len()),
+        apply,
+    )
 }

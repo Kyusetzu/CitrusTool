@@ -352,3 +352,81 @@ fn a_bare_output_name_inside_the_project_is_refused() {
         .stderr(predicate::str::contains("inside the project"));
     assert!(!dir.path().join("0000/romfs/x.csv").exists());
 }
+
+#[test]
+fn a_flow_shows_changes_with_apply_and_grows() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "[[content]]\nfolder = \"0000\"\n",
+    )
+    .unwrap();
+    let flow = "0000/romfs/Script/Flow/a.msbf";
+    let file = dir.path().join(flow);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let before = citrustool_text::testing::flow_bytes(
+        &[
+            ([4, 0xFF], [0, 0], 1, [0, 0, 0]),
+            ([2, 5], [0, 0], 0xFFFF, [9, 1, 0]),
+            ([1, 0xFF], [0, 0], 0xFFFF, [7, 8, 0]),
+        ],
+        &[2],
+        &[("start", 0)],
+    );
+    std::fs::write(&file, &before).unwrap();
+    let run = |args: &[&str]| {
+        let mut c = assert_cmd::Command::cargo_bin("citrustool").unwrap();
+        c.args(["text", "flow", args[0]])
+            .arg(dir.path())
+            .arg(flow)
+            .args(&args[1..]);
+        c
+    };
+    run(&["show"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("entry start: node 0"))
+        .stdout(predicates::str::contains("branch   -> 2"))
+        .stdout(predicates::str::contains("file 7 message 8"))
+        .stdout(predicates::str::contains("3 nodes, 1 entry"));
+    run(&["edit", "--node", "0", "--next", "end"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("not written"));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    run(&["edit", "--node", "0", "--next", "end", "--apply"])
+        .assert()
+        .success();
+    run(&["edit", "--node", "1", "--case", "0", "--to", "0", "--apply"])
+        .assert()
+        .success();
+    run(&["edit", "--node", "0", "--next", "9"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("does not exist"));
+    run(&["edit", "--node", "1", "--next", "0"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("by its cases"));
+    run(&["add", "--kind", "event", "--a", "3", "--apply"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("node 3 added"));
+    run(&["add", "--kind", "branch", "--cases", "0,end", "--apply"])
+        .assert()
+        .success();
+    run(&["show"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("event 3"))
+        .stdout(predicates::str::contains("5 nodes"));
+    run(&["add", "--kind", "nonsense"]).assert().failure();
+    assert_cmd::Command::cargo_bin("citrustool")
+        .unwrap()
+        .args(["text", "restore"])
+        .arg(dir.path())
+        .arg(flow)
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}

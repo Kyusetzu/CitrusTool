@@ -330,7 +330,11 @@ impl TextProject {
             .iter()
             .find_map(|folder| path.strip_prefix(folder.as_str())?.strip_prefix("/romfs/"))
             .ok_or_else(refuse)?;
-        if !self.profile.class_of(rel).is_some_and(|c| c.editable) || umsbt_or_msbt(rel).is_none() {
+        let flow = rel.to_ascii_lowercase().ends_with(".msbf");
+        if !flow
+            && (!self.profile.class_of(rel).is_some_and(|c| c.editable)
+                || umsbt_or_msbt(rel).is_none())
+        {
             return Err(refuse());
         }
         Ok(rel)
@@ -408,6 +412,10 @@ impl TextProject {
 
     /// The messages of the text file at `path` (project-relative).
     pub fn load(&self, path: &str) -> Result<TextFile, TextError> {
+        // a flow has its own way in
+        if path.to_ascii_lowercase().ends_with(".msbf") {
+            return Err(TextError::NotText(path.to_string()));
+        }
         let bytes = self.read(path)?;
         TextFile::parse(&bytes, umsbt_or_msbt(path) == Some(true))
     }
@@ -502,6 +510,13 @@ impl TextProject {
                 }
             }
         }
+        self.write_file(path, &file.to_bytes())?;
+        self.report(path, file)
+    }
+
+    /// Writes the bytes of the file at `path`, in its archive if it is in one. The first change
+    /// keeps the original.
+    fn write_file(&self, path: &str, bytes: &[u8]) -> Result<(), TextError> {
         self.read(path)?;
         let (container, member) = split_member(path);
         let target = self.inside(&self.root.join(container), path)?;
@@ -510,7 +525,6 @@ impl TextProject {
         if !backup.is_file() {
             write(&backup, &current, false)?;
         }
-        let bytes = file.to_bytes();
         // what could not be read again must not be written
         if bytes.len() as u64 > MAX_TEXT_FILE {
             return Err(TextError::Project(format!(
@@ -518,16 +532,32 @@ impl TextProject {
             )));
         }
         let new = match member {
-            None => bytes,
-            Some(member) => with_member(&current, member, &bytes, path)?,
+            None => bytes.to_vec(),
+            Some(member) => with_member(&current, member, bytes, path)?,
         };
         if new.len() as u64 > MAX_ARCHIVE {
             return Err(TextError::Project(format!(
                 "{container} would be larger than 64 MiB"
             )));
         }
-        write(&target, &new, true)?;
-        self.report(path, file)
+        write(&target, &new, true)
+    }
+
+    /// The bytes of the flow at `path`, and what they say.
+    pub fn flow(&self, path: &str) -> Result<(Vec<u8>, crate::flow::Flow), TextError> {
+        let bytes = self.read(path)?;
+        let flow = crate::flow::read(&bytes)?;
+        Ok((bytes, flow))
+    }
+
+    /// Writes a changed flow; false when nothing changes. What does not read as a flow is refused.
+    pub fn save_flow(&self, path: &str, bytes: &[u8]) -> Result<bool, TextError> {
+        crate::flow::read(bytes)?;
+        if self.read(path)? == bytes {
+            return Ok(false);
+        }
+        self.write_file(path, bytes)?;
+        Ok(true)
     }
 
     /// Puts the original of `path` back; false when there is none.

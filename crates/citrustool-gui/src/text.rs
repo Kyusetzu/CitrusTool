@@ -154,7 +154,49 @@ impl OpenFile {
 
 /// One project's text: its text files and the open one.
 #[derive(Debug, Clone)]
+/// A flow being looked at or changed.
+pub struct OpenFlow {
+    pub path: String,
+    /// The bytes on disk.
+    pub saved: Vec<u8>,
+    /// With what is not saved.
+    pub bytes: Vec<u8>,
+    pub flow: citrustool_text::flow::Flow,
+    pub node: usize,
+    pub status: Option<crate::state::Status>,
+}
+
+impl OpenFlow {
+    pub fn unsaved(&self) -> bool {
+        self.bytes != self.saved
+    }
+
+    /// Applies a change, or says why not.
+    pub fn change(
+        &mut self,
+        make: impl FnOnce(&[u8]) -> Result<Vec<u8>, citrustool_text::TextError>,
+    ) {
+        match make(&self.bytes).and_then(|new| {
+            let flow = citrustool_text::flow::read(&new)?;
+            Ok((new, flow))
+        }) {
+            Ok((new, flow)) => {
+                self.bytes = new;
+                self.flow = flow;
+                self.status = None;
+            }
+            Err(err) => {
+                self.status = Some(crate::state::Status::Error(format!("Not changed: {err}")));
+            }
+        }
+    }
+}
+
 pub struct TextPane {
+    /// The flow open in the Files view.
+    pub flow: Option<OpenFlow>,
+    /// Changed flows not shown now, by path: leaving keeps them.
+    pub flow_drafts: std::collections::BTreeMap<String, Vec<u8>>,
     /// The text file chosen inside an archive in the Files view.
     pub member: Option<String>,
     /// Whether an archive with images and text shows its text.
@@ -198,6 +240,8 @@ impl TextPane {
             leave: None,
             pending_select: None,
             expert: false,
+            flow: None,
+            flow_drafts: Default::default(),
             colors: None,
             file_tags: None,
             size_check: None,
@@ -256,6 +300,74 @@ impl TextPane {
 
     pub fn unsaved(&self) -> usize {
         self.open.as_ref().map_or(0, OpenFile::unsaved)
+    }
+
+    /// A flow with changes not saved, if any.
+    pub fn unsaved_flow(&self) -> Option<&str> {
+        self.flow
+            .as_ref()
+            .filter(|f| f.unsaved())
+            .map(|f| f.path.as_str())
+            .or(self.flow_drafts.keys().next().map(String::as_str))
+    }
+
+    /// Opens the flow at `path`, with what was not saved of it; false when it cannot be read.
+    pub fn choose_flow(&mut self, path: &str) -> Result<(), String> {
+        if self.flow.as_ref().is_some_and(|f| f.path == path) {
+            return Ok(());
+        }
+        if let Some(old) = self.flow.take().filter(OpenFlow::unsaved) {
+            self.flow_drafts.insert(old.path, old.bytes);
+        }
+        let (saved, flow) = self.text.flow(path).map_err(|e| e.to_string())?;
+        let mut open = OpenFlow {
+            path: path.to_string(),
+            bytes: saved.clone(),
+            saved,
+            flow,
+            node: 0,
+            status: None,
+        };
+        if let Some(draft) = self.flow_drafts.remove(path) {
+            open.change(|_| Ok(draft));
+        }
+        self.flow = Some(open);
+        Ok(())
+    }
+
+    /// Writes the open flow.
+    pub fn save_flow(&mut self) {
+        let Some(open) = self.flow.as_mut() else {
+            return;
+        };
+        match self.text.save_flow(&open.path, &open.bytes) {
+            Ok(_) => {
+                open.saved = open.bytes.clone();
+                open.status = Some(crate::state::Status::Info(
+                    "Saved to the project; Restore original brings the file back".into(),
+                ));
+            }
+            Err(err) => {
+                open.status = Some(crate::state::Status::Error(format!("Not saved: {err}")));
+            }
+        }
+    }
+
+    /// Puts the open flow back as unpacked.
+    pub fn restore_flow(&mut self) {
+        let Some(path) = self.flow.as_ref().map(|f| f.path.clone()) else {
+            return;
+        };
+        let result = self.text.restore_file(&path);
+        self.flow = None;
+        self.flow_drafts.remove(&path);
+        let _ = self.choose_flow(&path);
+        if let Some(open) = self.flow.as_mut() {
+            open.status = Some(match result {
+                Ok(_) => crate::state::Status::Info("Restored as unpacked".into()),
+                Err(err) => crate::state::Status::Error(format!("Not restored: {err}")),
+            });
+        }
     }
 
     /// Chooses the file at `path`: it opens, unless the open one has unsaved edits (then
@@ -605,7 +717,11 @@ impl GuiState {
             let pane = TextPane::open(&project).ok()?;
             // panes with unsaved edits are never dropped
             while self.texts.len() >= PANES {
-                let Some(old) = self.texts.iter().position(|t| t.unsaved() == 0) else {
+                let Some(old) = self
+                    .texts
+                    .iter()
+                    .position(|t| t.unsaved() == 0 && t.unsaved_flow().is_none())
+                else {
                     break;
                 };
                 self.texts.remove(old);
@@ -618,8 +734,10 @@ impl GuiState {
     /// A project and file with unsaved text edits, if any.
     pub fn unsaved_text(&self) -> Option<(PathBuf, String)> {
         self.texts.iter().find_map(|t| {
-            let open = t.open.as_ref().filter(|o| o.unsaved() > 0)?;
-            Some((t.project.clone(), open.path.clone()))
+            if let Some(open) = t.open.as_ref().filter(|o| o.unsaved() > 0) {
+                return Some((t.project.clone(), open.path.clone()));
+            }
+            t.unsaved_flow().map(|f| (t.project.clone(), f.to_string()))
         })
     }
 

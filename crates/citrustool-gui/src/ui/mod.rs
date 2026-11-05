@@ -7,6 +7,7 @@ mod audio;
 mod editor;
 mod expert;
 mod files;
+mod flow;
 mod layout;
 mod list;
 mod menu;
