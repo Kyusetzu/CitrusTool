@@ -208,6 +208,27 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             Some(node) if wants_text => {
                 super::text::archive_pane(&mut columns[1], p, state, &node.path, &members)
             }
+            Some(node) if !node.dir && node.path.ends_with("/exefs/icon.bin") => {
+                super::texture::icon_pane(&mut columns[1], p, state, &node.path)
+            }
+            Some(node)
+                if !node.dir
+                    && node.path.ends_with("/exefs/banner.bin")
+                    && is_audio(&node.path) =>
+            {
+                let tabs = [(false, "Banner"), (true, "Sound")];
+                if let Some(choice) =
+                    super::segmented(&mut columns[1], p, &tabs, Some(state.banner_sound))
+                {
+                    state.banner_sound = choice;
+                }
+                columns[1].add_space(4.0);
+                if state.banner_sound {
+                    super::audio::pane(&mut columns[1], p, state, &node.path)
+                } else {
+                    super::model::pane(&mut columns[1], p, state, &node.path)
+                }
+            }
             Some(node) if !node.dir && is_layout(&node.path) => {
                 let also = is_texture(&node.path);
                 super::layout::pane(&mut columns[1], p, state, &node.path, also)

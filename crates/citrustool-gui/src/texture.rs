@@ -108,6 +108,17 @@ pub struct TexturePane {
     pub exported: Option<Status>,
     /// A checked import of a file's folder, waiting for Apply: the file and what it would change.
     pub checked: Option<(String, ImportReport)>,
+    /// The icon file's names being edited.
+    pub names: Option<IconNames>,
+}
+
+/// The icon file's names being edited in the Files view.
+pub struct IconNames {
+    pub path: String,
+    pub language: usize,
+    pub titles: Vec<citrustool_texture::smdh::Title>,
+    pub saved: Vec<citrustool_texture::smdh::Title>,
+    pub status: Option<Status>,
 }
 
 impl TexturePane {
@@ -121,6 +132,7 @@ impl TexturePane {
             used_by: None,
             exported: None,
             checked: None,
+            names: None,
         })
     }
 
@@ -220,6 +232,42 @@ impl TexturePane {
             open.stamp = None;
         }
         self.choose(&path);
+    }
+
+    /// The icon file's names, read when first asked for.
+    pub fn names(&mut self, path: &str) -> Option<&mut IconNames> {
+        if self.names.as_ref().is_none_or(|n| n.path != path) {
+            let titles = self.textures.titles(path).ok()?;
+            self.names = Some(IconNames {
+                path: path.to_string(),
+                language: 1,
+                saved: titles.clone(),
+                titles,
+                status: None,
+            });
+        }
+        self.names.as_mut()
+    }
+
+    /// Writes the names that changed.
+    pub fn save_names(&mut self) {
+        let Some(names) = self.names.as_mut() else {
+            return;
+        };
+        let changes: Vec<_> = names
+            .titles
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| names.saved.get(*i) != Some(*t))
+            .map(|(i, t)| (i, t.clone()))
+            .collect();
+        names.status = Some(match self.textures.save_titles(&names.path, &changes) {
+            Ok(_) => {
+                names.saved = names.titles.clone();
+                Status::Info("Saved to the project; Restore original brings the file back".into())
+            }
+            Err(err) => Status::Error(format!("Not saved: {err}")),
+        });
     }
 
     /// The open file's own folder in "<project> textures" next to the project.

@@ -672,7 +672,7 @@ pub fn font_bytes(first: u16) -> Vec<u8> {
     let sheet_at = tglp + 0x20;
     let sheet = pica::data_size(Format::A8, 16, 16, 1);
     let cwdh = sheet_at + sheet;
-    let cmap = cwdh + 0x10 + 3 * 4 + 1;
+    let cmap = cwdh + 0x10 + 3 * 4;
     b.extend(b"FINF");
     b.extend(0x20u32.to_le_bytes());
     b.extend([1, 10]);
@@ -705,7 +705,6 @@ pub fn font_bytes(first: u16) -> Vec<u8> {
     for _ in 0..4 {
         b.extend([0, 7, 8]);
     }
-    b.push(0);
     b.extend(b"CMAP");
     b.extend(0u32.to_le_bytes());
     b.extend(first.to_le_bytes());
@@ -714,5 +713,28 @@ pub fn font_bytes(first: u16) -> Vec<u8> {
     b.extend(0u16.to_le_bytes());
     b.extend(0u32.to_le_bytes());
     b.extend(0u16.to_le_bytes());
+    b
+}
+
+/// An SMDH with empty names and black icons.
+pub fn smdh_bytes() -> Vec<u8> {
+    let mut b = vec![0u8; crate::smdh::LEN];
+    b[..4].copy_from_slice(b"SMDH");
+    b
+}
+
+/// A CBMD of `parts` (index, bytes) and `sound`, the parts tightly packed.
+pub fn cbmd_bytes(parts: &[(usize, Vec<u8>)], sound: &[u8]) -> Vec<u8> {
+    let mut b = vec![0u8; 0x88];
+    b[..4].copy_from_slice(b"CBMD");
+    for (index, bytes) in parts {
+        let at = b.len() as u32;
+        b[8 + 4 * index..12 + 4 * index].copy_from_slice(&at.to_le_bytes());
+        b.extend_from_slice(bytes);
+    }
+    b.resize(b.len().next_multiple_of(0x20), 0);
+    let at = b.len() as u32;
+    b[0x84..0x88].copy_from_slice(&at.to_le_bytes());
+    b.extend_from_slice(sound);
     b
 }

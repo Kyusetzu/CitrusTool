@@ -22,3 +22,4 @@ toml.workspace = true
 
 [dev-dependencies]
 citrustool-model = { path = ".", features = ["test-support"] }
+citrustool-texture = { workspace = true, features = ["test-support"] }

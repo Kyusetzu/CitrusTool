@@ -119,3 +119,45 @@ fn export_edit_import_and_restore() {
         .stdout(contains("restored"));
     assert_eq!(std::fs::read(p.path().join(LAYOUT)).unwrap(), before);
 }
+
+#[test]
+fn a_titles_names_show_and_change_with_apply() {
+    let p = project();
+    let icon = p.path().join("0000/exefs/icon.bin");
+    std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
+    let before = citrustool_texture::testing::smdh_bytes();
+    std::fs::write(&icon, &before).unwrap();
+    let title = |args: &[&str]| {
+        let mut c = citrustool();
+        c.args(["text", "title"]).arg(p.path()).args(args);
+        c
+    };
+    title(&["--language", "English", "--short", "Mine"])
+        .assert()
+        .success()
+        .stdout(contains("would change"));
+    assert_eq!(std::fs::read(&icon).unwrap(), before);
+    title(&["--language", "English", "--short", "Mine", "--apply"])
+        .assert()
+        .success();
+    title(&[])
+        .assert()
+        .success()
+        .stdout(contains("English: Mine"));
+    let long = "x".repeat(64);
+    title(&["--language", "English", "--short", &long])
+        .assert()
+        .failure()
+        .stderr(contains("63 fit"));
+    title(&["--language", "Klingon", "--short", "a"])
+        .assert()
+        .failure()
+        .stderr(contains("none of"));
+    citrustool()
+        .args(["texture", "restore"])
+        .arg(p.path())
+        .arg("0000/exefs/icon.bin")
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&icon).unwrap(), before);
+}

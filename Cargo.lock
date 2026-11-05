@@ -818,6 +818,7 @@ version = "0.1.0"
 dependencies = [
  "citrus-core",
  "citrustool-audio",
+ "citrustool-texture",
  "serde",
  "sha2",
  "symphonia",

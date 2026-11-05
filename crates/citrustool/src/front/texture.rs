@@ -17,6 +17,8 @@ pub fn open(dir: &Path) -> Result<TextureProject, citrustool_texture::TextureErr
 pub fn holder_word(holder: Holder) -> &'static str {
     match holder {
         Holder::Cgfx => "Model textures",
+        Holder::Icon => "Title icon",
+        Holder::Banner => "Title banner",
         Holder::Darc => "Layout images",
         Holder::PackedDarc => "Packed images",
         Holder::PackedCgfx => "Packed model textures",

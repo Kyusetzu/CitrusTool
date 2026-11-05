@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use citrus_core::output::{Cancel, lies_inside};
-use citrustool_texture::{cgfx as texture_cgfx, lz11, pica};
+use citrustool_texture::{cbmd, cgfx as texture_cgfx, lz11, pica};
 use serde::Deserialize;
 
 use crate::ModelError;
@@ -196,10 +196,21 @@ pub struct ModelProject {
     folders: Vec<String>,
 }
 
-/// A CGFX file's bytes: as it is, or unpacked from LZ11 (Tomodachi Life's `_LZ.bin`).
+/// The banner, the one file of a project outside the RomFS with a model.
+const BANNER: &str = "exefs/banner.bin";
+const BANNER_HEAD: usize = 0x88;
+
+/// A CGFX file's bytes: as it is, unpacked from LZ11 (Tomodachi Life's `_LZ.bin`), or the first
+/// part of a banner.
 pub fn cgfx_bytes(name: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
     if bytes.starts_with(b"CGFX") {
         return Some(bytes);
+    }
+    // a banner: the part for all languages holds the model, the others its text
+    if is_banner(name, &bytes) {
+        let banner = cbmd::read(&bytes).ok()?;
+        let out = lz11::decompress(&banner.parts.first()?.bytes).ok()?;
+        return out.starts_with(b"CGFX").then_some(out);
     }
     if lz11::packed_name(name) && bytes.first() == Some(&0x11) {
         let out = lz11::decompress(&bytes).ok()?;
@@ -208,9 +219,14 @@ pub fn cgfx_bytes(name: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
     None
 }
 
+fn is_banner(name: &str, head: &[u8]) -> bool {
+    name.eq_ignore_ascii_case("banner.bin") && head.starts_with(b"CBMD")
+}
+
 /// Whether a file's name and first bytes say it may hold a CGFX file.
 pub fn may_hold_cgfx(name: &str, head: &[u8]) -> bool {
-    head.starts_with(b"CGFX") && name.to_ascii_lowercase().ends_with(".bcres")
+    is_banner(name, head)
+        || head.starts_with(b"CGFX") && name.to_ascii_lowercase().ends_with(".bcres")
         || (lz11::packed_name(name) && head.first() == Some(&0x11))
 }
 
@@ -331,6 +347,9 @@ impl ModelProject {
                 &format!("{folder}/romfs"),
                 &mut out,
             );
+            if self.root.join(folder).join(BANNER).is_file() {
+                out.push(format!("{folder}/{BANNER}"));
+            }
         }
         out
     }
@@ -343,7 +362,8 @@ impl ModelProject {
             || path
                 .split('/')
                 .any(|c| c.is_empty() || c == "." || c == "..")
-            || !path.split('/').nth(1).is_some_and(|c| c == "romfs")
+            || !(path.split('/').nth(1).is_some_and(|c| c == "romfs")
+                || path.split_once('/').is_some_and(|(_, rest)| rest == BANNER))
         {
             return Err(refuse());
         }
@@ -419,6 +439,15 @@ impl ModelProject {
         let raw = read_bounded(&target)?;
         let out = if raw.starts_with(b"CGFX") {
             cgfx.to_vec()
+        } else if raw.starts_with(b"CBMD") {
+            let refuse = |e: citrustool_texture::TextureError| ModelError::Export(e.to_string());
+            let mut banner = cbmd::read(&raw).map_err(refuse)?;
+            let part = banner
+                .parts
+                .first_mut()
+                .ok_or_else(|| ModelError::NotModel(path.to_string()))?;
+            part.bytes = lz11::compress(cgfx);
+            banner.write().map_err(refuse)?
         } else {
             lz11::compress(cgfx)
         };
@@ -714,6 +743,10 @@ fn head_of(path: &Path, name: &str) -> Option<Vec<u8>> {
         .ok()?;
     if bytes.starts_with(b"CGFX") {
         return Some(bytes);
+    }
+    if is_banner(name, &bytes) {
+        // the first part starts right behind the banner's head
+        bytes.drain(..BANNER_HEAD.min(bytes.len()));
     }
     let out = lz11::decompress_prefix(&bytes, 4096).ok()?;
     out.starts_with(b"CGFX").then_some(out)
@@ -1125,5 +1158,38 @@ mod tests {
         assert!(p.check_outside(&dir.path().join("0000/romfs/out")).is_err());
         let other = tempfile::tempdir().unwrap();
         assert!(p.check_outside(&other.path().join("new/folder")).is_ok());
+    }
+
+    #[test]
+    fn a_banner_shows_its_model_and_saves_back_into_its_part() {
+        let packed = lz11::compress(&cgfx_model());
+        let other = vec![0x11, 3, 0, 0, 0, 1, 2, 3];
+        let banner =
+            citrustool_texture::testing::cbmd_bytes(&[(0, packed), (1, other.clone())], &[7; 64]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("citrus.toml"),
+            "[[content]]\nfolder = \"0000\"\n",
+        )
+        .unwrap();
+        let path = "0000/exefs/banner.bin";
+        std::fs::create_dir_all(dir.path().join("0000/exefs")).unwrap();
+        std::fs::write(dir.path().join(path), &banner).unwrap();
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert_eq!(p.files(), [path]);
+        let cgfx = p.read(path).unwrap();
+        assert_eq!(cgfx, cgfx_model());
+        assert!(!p.model_names(path).unwrap().is_empty());
+        let mut changed = cgfx.clone();
+        changed.extend_from_slice(&[0; 16]);
+        p.save(path, &changed).unwrap();
+        assert_eq!(p.read(path).unwrap(), changed);
+        let now = std::fs::read(dir.path().join(path)).unwrap();
+        let read = cbmd::read(&now).unwrap();
+        assert_eq!(read.parts[1].bytes, other);
+        assert_eq!(read.sound, [7; 64]);
+        assert!(p.restore(path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), banner);
+        assert!(p.read("0000/exefs/code.bin").is_err());
     }
 }

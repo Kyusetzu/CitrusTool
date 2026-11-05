@@ -18,6 +18,9 @@ pub fn holder_word(holder: Holder) -> &'static str {
     match holder {
         Holder::Stream => "Music stream",
         Holder::Archive => "Sound archive",
+        Holder::Banner => "Title banner sound",
+        Holder::Wave => "Sound",
+        Holder::WaveArchive => "Wave archive",
     }
 }
 

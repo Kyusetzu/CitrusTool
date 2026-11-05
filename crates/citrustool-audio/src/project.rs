@@ -11,6 +11,7 @@ use serde::Deserialize;
 use crate::edit::{self, Edit, Layout, Prepared};
 use crate::wav::{self, Audio};
 use crate::{AudioError, csar, cstm, cwar, cwav};
+use citrustool_texture::cbmd;
 
 /// Where the files as unpacked are kept, relative to the project.
 pub const ORIGINALS: &str = ".citrus/audio/original";
@@ -27,13 +28,25 @@ pub enum Holder {
     Stream,
     /// The sound archive (BCSAR): sound effects in wave archives.
     Archive,
+    /// The title's banner in the ExeFS: one sound, played on the HOME Menu.
+    Banner,
+    /// One sound in a file of its own (BCWAV).
+    Wave,
+    /// A wave archive in a file of its own (BCWAR).
+    WaveArchive,
 }
 
 impl Holder {
     /// What the file is, by its name and first bytes; None for a file without audio.
     pub fn of(name: &str, head: &[u8]) -> Option<Holder> {
         let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".bcstm") && head.starts_with(b"CSTM") {
+        if lower == "banner.bin" && head.starts_with(b"CBMD") {
+            Some(Holder::Banner)
+        } else if lower.ends_with(".bcwav") && head.starts_with(b"CWAV") {
+            Some(Holder::Wave)
+        } else if lower.ends_with(".bcwar") && head.starts_with(b"CWAR") {
+            Some(Holder::WaveArchive)
+        } else if lower.ends_with(".bcstm") && head.starts_with(b"CSTM") {
             Some(Holder::Stream)
         } else if lower.ends_with(".bcsar") && head.starts_with(b"CSAR") {
             Some(Holder::Archive)
@@ -301,6 +314,7 @@ impl AudioProject {
                 &format!("{folder}/romfs"),
                 &mut paths,
             );
+            paths.push(format!("{folder}/exefs/banner.bin"));
             for path in paths {
                 let name = path.rsplit('/').next().unwrap_or(&path);
                 if let Some(holder) = Holder::of(name, &head(&self.root.join(&path))) {
@@ -339,7 +353,7 @@ impl AudioProject {
                 .any(|c| c.is_empty() || c == "." || c == "..")
             || !self.folders.iter().any(|f| {
                 path.strip_prefix(f.as_str())
-                    .is_some_and(|r| r.starts_with("/romfs/"))
+                    .is_some_and(|r| r.starts_with("/romfs/") || r == "/exefs/banner.bin")
             })
         {
             return Err(refuse());
@@ -627,6 +641,34 @@ impl AudioProject {
                     }
                     cstm::write_keeping(&bytes, &pcm, p.looping.map(|(s, _)| s as u32), keep)?
                 }
+                Holder::Banner | Holder::Wave => {
+                    let (item, p) = list
+                        .last()
+                        .map(|e| (&e.0, &e.1))
+                        .expect("one entry at least");
+                    if holder == Holder::Wave {
+                        let version = cwav::read(&bytes)?.version;
+                        cwav::write(version, item.rate, &p.pcm, p.looping)?
+                    } else {
+                        let mut banner = cbmd::read(&bytes).map_err(not_banner)?;
+                        let version = cwav::read(&banner.sound)?.version;
+                        banner.sound = cwav::write(version, item.rate, &p.pcm, p.looping)?;
+                        banner.write().map_err(not_banner)?
+                    }
+                }
+                Holder::WaveArchive => {
+                    let mut waves = Vec::new();
+                    let places = cwar::waves(&bytes)?;
+                    for (item, p) in list.iter().map(|e| (&e.0, &e.1)) {
+                        let (_, i) = item.wave.ok_or_else(|| AudioError::NotAudio(item.key()))?;
+                        let &(at, size) = places
+                            .get(i)
+                            .ok_or_else(|| AudioError::NotAudio(item.key()))?;
+                        let version = cwav::read(&bytes[at..at + size])?.version;
+                        waves.push((i, cwav::write(version, item.rate, &p.pcm, p.looping)?));
+                    }
+                    cwar::replace(&bytes, &waves)?
+                }
                 Holder::Archive => {
                     let archive = csar::read(&bytes)?;
                     let mut per_warc: BTreeMap<usize, Vec<(usize, Vec<u8>)>> = BTreeMap::new();
@@ -712,8 +754,51 @@ fn undo(before: &[(PathBuf, Option<Vec<u8>>)]) {
 }
 
 /// The items of an audio file's bytes.
+/// A wave as one item.
+fn wave_item(path: &str, name: String, wave: Option<(usize, usize)>, w: &cwav::Wave) -> AudioItem {
+    AudioItem {
+        file: path.to_string(),
+        wave,
+        name,
+        rate: w.rate,
+        channels: w.channels,
+        samples: w.samples,
+        looping: w.looping.then_some((w.loop_start, w.samples)),
+        tracks: Vec::new(),
+        track_volumes: Vec::new(),
+        used_by: Vec::new(),
+    }
+}
+
+fn not_banner(e: citrustool_texture::TextureError) -> AudioError {
+    AudioError::Audio(e.to_string())
+}
+
 fn items_of(path: &str, holder: Holder, bytes: &[u8]) -> Result<Vec<AudioItem>, AudioError> {
+    let stem = || {
+        let file = path.rsplit('/').next().unwrap_or(path);
+        file.rsplit_once('.').map_or(file, |(s, _)| s).to_string()
+    };
     match holder {
+        Holder::Banner => {
+            let banner = cbmd::read(bytes).map_err(not_banner)?;
+            let w = cwav::read(&banner.sound)?;
+            Ok(vec![wave_item(path, "banner_sound".into(), None, &w)])
+        }
+        Holder::Wave => Ok(vec![wave_item(path, stem(), None, &cwav::read(bytes)?)]),
+        Holder::WaveArchive => cwar::waves(bytes)?
+            .iter()
+            .enumerate()
+            .map(|(i, &(at, size))| {
+                let w = cwav::read(&bytes[at..at + size])?;
+                Ok(wave_item(
+                    path,
+                    format!("{}/{i:03}", stem()),
+                    Some((0, i)),
+                    &w,
+                ))
+            })
+            .collect(),
         Holder::Stream => {
             let s = cstm::read(bytes)?;
             let stem = path.rsplit('/').next().unwrap_or(path);
@@ -778,6 +863,17 @@ fn items_of(path: &str, holder: Holder, bytes: &[u8]) -> Result<Vec<AudioItem>, 
 fn pcm_of(item: &AudioItem, holder: Holder, bytes: &[u8]) -> Result<Vec<Vec<i16>>, AudioError> {
     match (holder, item.wave) {
         (Holder::Stream, None) => Ok(cstm::decode(bytes)?.1),
+        (Holder::Wave, None) => Ok(cwav::decode(bytes)?.1),
+        (Holder::Banner, None) => {
+            let banner = cbmd::read(bytes).map_err(not_banner)?;
+            Ok(cwav::decode(&banner.sound)?.1)
+        }
+        (Holder::WaveArchive, Some((_, i))) => {
+            let (at, size) = *cwar::waves(bytes)?
+                .get(i)
+                .ok_or_else(|| AudioError::NotAudio(item.key()))?;
+            Ok(cwav::decode(&bytes[at..at + size])?.1)
+        }
         (Holder::Archive, Some((a, i))) => {
             let archive = csar::read(bytes)?;
             let warc = archive
@@ -1158,5 +1254,69 @@ mod track_tests {
         std::fs::write(&target, b"garbage").unwrap();
         assert!(p.restore(file).unwrap());
         assert_eq!(std::fs::read(&target).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_banners_sound_goes_and_comes_back_and_the_pictures_stay() {
+        let pcm = vec![vec![100i16; 4000]];
+        let wave = cwav::write(0x0002_0000, 32000, &pcm, None).unwrap();
+        let part = vec![0x11, 3, 0, 0, 0, 1, 2, 3];
+        let banner = citrustool_texture::testing::cbmd_bytes(&[(0, part.clone())], &wave);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("citrus.toml"),
+            "[[content]]\nfolder = \"0000\"\n",
+        )
+        .unwrap();
+        let path = "0000/exefs/banner.bin";
+        std::fs::create_dir_all(dir.path().join("0000/exefs")).unwrap();
+        std::fs::write(dir.path().join(path), &banner).unwrap();
+        let p = AudioProject::open(dir.path()).unwrap();
+        assert_eq!(p.files()[0].holder, Holder::Banner);
+        let item = p.items(path).unwrap().remove(0);
+        assert_eq!((item.rate, item.samples, item.channels), (32000, 4000, 1));
+        let new = Audio {
+            rate: 32000,
+            channels: vec![vec![0.25; 8000]],
+            looping: None,
+        };
+        p.replace(&item, &new, &Edit::default()).unwrap();
+        let now = p.items(path).unwrap().remove(0);
+        assert_eq!(now.samples, 8000);
+        let bytes = std::fs::read(dir.path().join(path)).unwrap();
+        assert_eq!(cbmd::read(&bytes).unwrap().parts[0].bytes, part);
+        assert!(p.restore(path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), banner);
+    }
+
+    #[test]
+    fn a_file_of_one_wave_or_of_a_wave_archive_is_read_and_written() {
+        let pcm = vec![vec![100i16; 4000]];
+        let wave = cwav::write(0x0002_0000, 32000, &pcm, None).unwrap();
+        let archive = crate::testing::cwar_bytes(&[wave.clone(), wave.clone()]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("citrus.toml"),
+            "[[content]]\nfolder = \"0000\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("0000/romfs")).unwrap();
+        std::fs::write(dir.path().join("0000/romfs/a.bcwav"), &wave).unwrap();
+        std::fs::write(dir.path().join("0000/romfs/b.bcwar"), &archive).unwrap();
+        let p = AudioProject::open(dir.path()).unwrap();
+        assert_eq!(p.files().len(), 2);
+        let new = Audio {
+            rate: 32000,
+            channels: vec![vec![0.25; 8000]],
+            looping: None,
+        };
+        let one = p.items("0000/romfs/a.bcwav").unwrap().remove(0);
+        p.replace(&one, &new, &Edit::default()).unwrap();
+        assert_eq!(p.items("0000/romfs/a.bcwav").unwrap()[0].samples, 8000);
+        let two = p.items("0000/romfs/b.bcwar").unwrap();
+        assert_eq!(two.len(), 2);
+        p.replace(&two[1], &new, &Edit::default()).unwrap();
+        let now = p.items("0000/romfs/b.bcwar").unwrap();
+        assert_eq!((now[0].samples, now[1].samples), (4000, 8000));
     }
 }

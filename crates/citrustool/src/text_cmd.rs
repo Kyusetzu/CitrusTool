@@ -460,3 +460,65 @@ pub fn run_restore(
 ) -> Result<()> {
     print(restore_text(dir, file, part, which)?)
 }
+
+/// The title's names; with `language` and new ones, what changes, written with `apply`.
+pub fn title(
+    dir: &Path,
+    language: Option<&str>,
+    [short, long, publisher]: [Option<String>; 3],
+    apply: bool,
+) -> Result<String> {
+    use citrustool_texture::smdh::{LANGUAGES, Title};
+    let project = crate::front::texture::open(dir)?;
+    let path = project
+        .icon_path()
+        .ok_or_else(|| anyhow::anyhow!("this project has no icon file"))?;
+    let titles = project.titles(&path)?;
+    let Some(language) = language else {
+        let mut out = String::new();
+        for (name, t) in LANGUAGES.iter().zip(&titles) {
+            if *t != Title::default() {
+                out.push_str(&format!(
+                    "{name}: {} | {} | {}\n",
+                    t.short,
+                    t.long.replace('\n', " / "),
+                    t.publisher
+                ));
+            }
+        }
+        return Ok(out);
+    };
+    let index = LANGUAGES
+        .iter()
+        .position(|l| l.eq_ignore_ascii_case(language))
+        .ok_or_else(|| anyhow::anyhow!("{language} is none of: {}", LANGUAGES.join(", ")))?;
+    let mut new = titles[index].clone();
+    new.short = short.unwrap_or(new.short);
+    new.long = long.unwrap_or(new.long);
+    new.publisher = publisher.unwrap_or(new.publisher);
+    if new == titles[index] {
+        return Ok(format!("{language}: nothing changes\n"));
+    }
+    // a name too long is refused here as well, before the question of writing comes up
+    let mut trial = std::fs::read(project.root.join(&path))?;
+    citrustool_texture::smdh::set_title(&mut trial, index, &new)?;
+    if !apply {
+        return Ok(format!(
+            "{language}: would change. Nothing written; --apply writes it\n"
+        ));
+    }
+    project.save_titles(&path, &[(index, new)])?;
+    Ok(format!(
+        "{language}: changed. `citrustool texture restore` brings {path} back\n"
+    ))
+}
+
+pub fn run_title(
+    dir: &Path,
+    language: Option<&str>,
+    names: [Option<String>; 3],
+    apply: bool,
+) -> Result<()> {
+    std::io::stdout().write_all(title(dir, language, names, apply)?.as_bytes())?;
+    Ok(())
+}

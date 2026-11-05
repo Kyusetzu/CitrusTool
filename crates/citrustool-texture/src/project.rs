@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use crate::pica::{self, Format, Rgba};
 use crate::{TextureError, cgfx, clim, darc, lz11};
+use crate::{cbmd, smdh};
 
 /// Where the files as unpacked are kept, relative to the project.
 pub const ORIGINALS: &str = ".citrus/texture/original";
@@ -28,13 +29,21 @@ pub enum Holder {
     PackedDarc,
     /// An LZ11-packed CGFX, as Tomodachi Life keeps its models.
     PackedCgfx,
+    /// The title's icon in the ExeFS: two images, and its names for CitrusTool-Text.
+    Icon,
+    /// The title's banner in the ExeFS: packed CGFX files, one for all and some per language.
+    Banner,
 }
 
 impl Holder {
     /// What the file is, by its name and first bytes; None for a file without textures.
     pub fn of(name: &str, head: &[u8]) -> Option<Holder> {
         let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".bcres") && head.starts_with(b"CGFX") {
+        if lower == "icon.bin" && head.starts_with(b"SMDH") {
+            Some(Holder::Icon)
+        } else if lower == "banner.bin" && head.starts_with(b"CBMD") {
+            Some(Holder::Banner)
+        } else if lower.ends_with(".bcres") && head.starts_with(b"CGFX") {
             Some(Holder::Cgfx)
         } else if lower.ends_with(".arc") && head.starts_with(b"darc") {
             Some(Holder::Darc)
@@ -117,6 +126,9 @@ pub(crate) fn io(path: &Path) -> impl Fn(std::io::Error) -> TextureError + '_ {
     }
 }
 
+/// The files of the ExeFS that hold pictures, besides the RomFS.
+pub const EXEFS_FILES: [&str; 2] = ["icon.bin", "banner.bin"];
+
 pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>, TextureError> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -189,6 +201,7 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
         Holder::PackedCgfx => {
             lz11::decompress_prefix(&head_of(path, 0x100), 0x40).is_ok_and(|head| cgfx_has(&head))
         }
+        Holder::Icon | Holder::Banner => true,
         Holder::Darc | Holder::PackedDarc => read_bounded(path)
             .and_then(|bytes| TextureProject::archive(holder, bytes))
             .and_then(|archive| darc_images(&archive))
@@ -256,6 +269,9 @@ impl TextureProject {
                 &format!("{folder}/romfs"),
                 &mut paths,
             );
+            for file in EXEFS_FILES {
+                paths.push(format!("{folder}/exefs/{file}"));
+            }
             for path in paths {
                 let name = path.rsplit('/').next().unwrap_or(&path);
                 let full = self.root.join(&path);
@@ -295,8 +311,11 @@ impl TextureProject {
                 .split('/')
                 .any(|c| c.is_empty() || c == "." || c == "..")
             || !self.folders.iter().any(|f| {
-                path.strip_prefix(f.as_str())
-                    .is_some_and(|r| r.starts_with("/romfs/"))
+                path.strip_prefix(f.as_str()).is_some_and(|r| {
+                    r.starts_with("/romfs/")
+                        || r.strip_prefix("/exefs/")
+                            .is_some_and(|name| EXEFS_FILES.contains(&name))
+                })
             })
         {
             return Err(refuse());
@@ -337,6 +356,42 @@ impl TextureProject {
     /// The textures of the file at `path`.
     pub fn entries(&self, path: &str) -> Result<Vec<TextureEntry>, TextureError> {
         let (holder, bytes) = self.read(path)?;
+        match holder {
+            Holder::Icon => {
+                return Ok(smdh::read_icons(&bytes)?
+                    .into_iter()
+                    .map(|(name, image)| TextureEntry {
+                        file: path.to_string(),
+                        inner: Some(name.to_string()),
+                        name: name.to_string(),
+                        width: image.width,
+                        height: image.height,
+                        format: Format::Rgb565,
+                        levels: 1,
+                    })
+                    .collect());
+            }
+            Holder::Banner => {
+                let mut out = Vec::new();
+                for part in cbmd::read(&bytes)?.parts {
+                    let unpacked = lz11::decompress(&part.bytes)?;
+                    for t in cgfx::textures(&unpacked)? {
+                        let name = format!("{}/{}", part.label(), t.name);
+                        out.push(TextureEntry {
+                            file: path.to_string(),
+                            inner: Some(name.clone()),
+                            name,
+                            width: t.width,
+                            height: t.height,
+                            format: t.format,
+                            levels: t.levels,
+                        });
+                    }
+                }
+                return Ok(out);
+            }
+            _ => {}
+        }
         let bytes = Self::archive(holder, bytes)?;
         if holder.is_cgfx() {
             return Ok(cgfx::textures(&bytes)?
@@ -374,6 +429,31 @@ impl TextureProject {
     pub fn images(&self, path: &str) -> Result<Vec<(TextureEntry, Rgba)>, TextureError> {
         let (holder, bytes) = self.read(path)?;
         let entries = self.entries(path)?;
+        match holder {
+            Holder::Icon => {
+                return Ok(entries
+                    .into_iter()
+                    .zip(smdh::read_icons(&bytes)?)
+                    .map(|(e, (_, image))| (e, image))
+                    .collect());
+            }
+            Holder::Banner => {
+                let mut images = Vec::new();
+                for part in cbmd::read(&bytes)?.parts {
+                    let unpacked = lz11::decompress(&part.bytes)?;
+                    for t in cgfx::textures(&unpacked)? {
+                        images.push(pica::decode(
+                            t.format,
+                            &unpacked[t.offset..t.offset + t.size],
+                            t.width,
+                            t.height,
+                        )?);
+                    }
+                }
+                return Ok(entries.into_iter().zip(images).collect());
+            }
+            _ => {}
+        }
         let bytes = Self::archive(holder, bytes)?;
         if holder.is_cgfx() {
             let textures = cgfx::textures(&bytes)?;
@@ -406,6 +486,7 @@ impl TextureProject {
         let (holder, bytes) = self.read(path)?;
         let bytes = Self::archive(holder, bytes)?;
         if !holder.is_cgfx() {
+            // pictures of one level; a banner's are read by the name with their part
             let (_, image) = self
                 .images(path)?
                 .into_iter()
@@ -452,6 +533,40 @@ impl TextureProject {
             }
         }
         let out = match holder {
+            Holder::Icon => {
+                let mut out = bytes.clone();
+                for (entry, image) in changes {
+                    smdh::set_icon(&mut out, &entry.name, image)?;
+                }
+                out
+            }
+            Holder::Banner => {
+                let mut banner = cbmd::read(&bytes)?;
+                for part in &mut banner.parts {
+                    let label = part.label();
+                    let mine: Vec<_> = changes
+                        .iter()
+                        .filter_map(|(e, image)| {
+                            let (from, name) = e.name.split_once('/')?;
+                            (from == label).then_some((name, image))
+                        })
+                        .collect();
+                    if mine.is_empty() {
+                        continue;
+                    }
+                    let mut unpacked = lz11::decompress(&part.bytes)?;
+                    let textures = cgfx::textures(&unpacked)?;
+                    for (name, image) in mine {
+                        let t = textures.iter().find(|t| t.name == name).ok_or_else(|| {
+                            TextureError::NotTexture(format!("{path}: {label}/{name}"))
+                        })?;
+                        let data = pica::encode_levels(t.format, image, t.levels)?;
+                        unpacked = cgfx::replace(&unpacked, t, &data)?;
+                    }
+                    part.bytes = lz11::compress(&unpacked);
+                }
+                banner.write()?
+            }
             Holder::Cgfx | Holder::PackedCgfx => {
                 let unpacked = Self::archive(holder, bytes.clone())?;
                 let textures = cgfx::textures(&unpacked)?;
@@ -503,6 +618,48 @@ impl TextureProject {
             write(&backup, &bytes, false)?;
         }
         write(&self.inside(&self.root.join(path), path)?, &out, true)
+    }
+
+    /// The project's icon file, if it has one.
+    pub fn icon_path(&self) -> Option<String> {
+        self.folders
+            .iter()
+            .map(|f| format!("{f}/exefs/icon.bin"))
+            .find(|p| self.holder(p).is_ok_and(|h| h == Holder::Icon))
+    }
+
+    /// The names in the icon file at `path`, per language of `smdh::LANGUAGES`.
+    pub fn titles(&self, path: &str) -> Result<Vec<smdh::Title>, TextureError> {
+        let (holder, bytes) = self.read(path)?;
+        if holder != Holder::Icon {
+            return Err(TextureError::NotTexture(path.to_string()));
+        }
+        smdh::titles(&bytes)
+    }
+
+    /// Writes names to the icon file at `path`, keeping its original. False when nothing changes.
+    pub fn save_titles(
+        &self,
+        path: &str,
+        changes: &[(usize, smdh::Title)],
+    ) -> Result<bool, TextureError> {
+        let (holder, bytes) = self.read(path)?;
+        if holder != Holder::Icon {
+            return Err(TextureError::NotTexture(path.to_string()));
+        }
+        let mut out = bytes.clone();
+        for (language, title) in changes {
+            smdh::set_title(&mut out, *language, title)?;
+        }
+        if out == bytes {
+            return Ok(false);
+        }
+        let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+        if !backup.is_file() {
+            write(&backup, &bytes, false)?;
+        }
+        write(&self.inside(&self.root.join(path), path)?, &out, true)?;
+        Ok(true)
     }
 
     /// Puts the file at `path` back as unpacked; false when it was not changed.
@@ -749,5 +906,62 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("citrus.toml"), vec![b'#'; (2 << 20) + 1]).unwrap();
         assert!(TextureProject::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn the_icon_and_banner_are_texture_files_of_the_exefs() {
+        let packed = lz11::compress(&cgfx_bytes(&[("logo", 16, 8, Format::Rgba8, 1)], &[]));
+        let banner = crate::testing::cbmd_bytes(&[(0, packed.clone()), (2, packed)], &[9; 32]);
+        let dir = project_with(&[
+            ("0000/exefs/icon.bin", crate::testing::smdh_bytes()),
+            ("0000/exefs/banner.bin", banner.clone()),
+            ("0000/exefs/code.bin", vec![0; 16]),
+        ]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let holders: Vec<Holder> = p.files().iter().map(|f| f.holder).collect();
+        assert_eq!(holders, [Holder::Icon, Holder::Banner]);
+        assert!(p.entries("0000/exefs/code.bin").is_err());
+        assert_eq!(p.icon_path().as_deref(), Some("0000/exefs/icon.bin"));
+
+        let icon = "0000/exefs/icon.bin";
+        let (entry, mut image) = p.images(icon).unwrap().remove(1);
+        assert_eq!((entry.name.as_str(), entry.width), ("icon_large", 48));
+        image.pixels[0] = [255, 0, 0, 255];
+        p.replace(icon, &[(entry, image.clone())]).unwrap();
+        assert_eq!(p.images(icon).unwrap()[1].1, image);
+        assert!(p.changed(icon));
+        assert!(p.restore(icon).unwrap());
+
+        let path = "0000/exefs/banner.bin";
+        let images = p.images(path).unwrap();
+        let names: Vec<&str> = images.iter().map(|(e, _)| e.name.as_str()).collect();
+        assert_eq!(names, ["common/logo", "part_2/logo"]);
+        let (entry, mut image) = images[1].clone();
+        image.pixels[0] = [1, 2, 3, 255];
+        p.replace(path, &[(entry, image.clone())]).unwrap();
+        let now = p.images(path).unwrap();
+        assert_eq!(now[1].1, image);
+        assert_ne!(now[0].1, image, "the other part stays");
+        assert_eq!(p.levels(path, "part_2/logo").unwrap()[0], image);
+        assert!(p.restore(path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), banner);
+    }
+
+    #[test]
+    fn names_are_saved_with_an_original_and_restored() {
+        let icon = "0000/exefs/icon.bin";
+        let before = crate::testing::smdh_bytes();
+        let dir = project_with(&[(icon, before.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let t = smdh::Title {
+            short: "A".into(),
+            long: "B".into(),
+            publisher: "C".into(),
+        };
+        assert!(p.save_titles(icon, &[(1, t.clone())]).unwrap());
+        assert_eq!(p.titles(icon).unwrap()[1], t);
+        assert!(!p.save_titles(icon, &[(1, t)]).unwrap(), "the same again");
+        assert!(p.restore(icon).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(icon)).unwrap(), before);
     }
 }

@@ -1,4 +1,5 @@
-//! BCFNT, read for drawing: glyph sheets, widths and the character map. No part of it is written.
+//! BCFNT: glyph sheets, widths and the character map. `FontWidths` reads only the last two, for
+//! measuring text; `Font` adds the sheets, for drawing.
 
 use crate::TextureError;
 use crate::layout::{u8_at, u16_at, u32_at};
@@ -19,10 +20,133 @@ pub struct Widths {
     pub advance: u8,
 }
 
+/// How wide each character of a font is drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontWidths {
+    pub line_feed: u8,
+    fallback: u16,
+    default_widths: Widths,
+    widths: HashMap<u16, Widths>,
+    map: HashMap<u16, u16>,
+}
+
+impl FontWidths {
+    pub fn parse(b: &[u8]) -> Result<FontWidths, TextureError> {
+        if b.get(..4) != Some(b"CFNT".as_slice()) {
+            return Err(bad("no CFNT header"));
+        }
+        if b.get(4..6) != Some([0xFF, 0xFE].as_slice()) {
+            return Err(TextureError::Unsupported("a big-endian BCFNT".into()));
+        }
+        let finf = usize::from(u16_at(b, 6)?);
+        if b.get(finf..finf.saturating_add(4)) != Some(b"FINF".as_slice()) {
+            return Err(bad("no FINF block"));
+        }
+        // the block links point past their 8-byte heads, and a block seen before ends its chain
+        let mut cwdh = u32_at(b, finf + 0x14)? as usize;
+        let mut cmap = u32_at(b, finf + 0x18)? as usize;
+        let mut seen = HashSet::new();
+        let mut widths = HashMap::new();
+        while cwdh != 0 && seen.insert(cwdh) {
+            let (start, end) = (u16_at(b, cwdh)?, u16_at(b, cwdh + 2)?);
+            for g in start..=end {
+                let p = cwdh + 8 + 3 * usize::from(g - start);
+                widths.insert(
+                    g,
+                    Widths {
+                        left: u8_at(b, p)? as i8,
+                        glyph: u8_at(b, p + 1)?,
+                        advance: u8_at(b, p + 2)?,
+                    },
+                );
+            }
+            cwdh = u32_at(b, cwdh + 4)? as usize;
+        }
+        let mut map = HashMap::new();
+        while cmap != 0 && seen.insert(cmap) {
+            let (start, end) = (u16_at(b, cmap)?, u16_at(b, cmap + 2)?);
+            let body = cmap + 0xC;
+            match u16_at(b, cmap + 4)? {
+                0 => {
+                    let first = u16_at(b, body)?;
+                    for c in start..=end {
+                        map.insert(c, first.wrapping_add(c - start));
+                    }
+                }
+                1 => {
+                    for c in start..=end {
+                        let g = u16_at(b, body + 2 * usize::from(c - start))?;
+                        if g != 0xFFFF {
+                            map.insert(c, g);
+                        }
+                    }
+                }
+                2 => {
+                    let n = usize::from(u16_at(b, body)?);
+                    for i in 0..n {
+                        let p = body + 2 + 4 * i;
+                        map.insert(u16_at(b, p)?, u16_at(b, p + 2)?);
+                    }
+                }
+                other => {
+                    return Err(TextureError::format(WHAT, format!("CMAP method {other}")));
+                }
+            }
+            cmap = u32_at(b, cmap + 8)? as usize;
+        }
+        Ok(FontWidths {
+            line_feed: u8_at(b, finf + 9)?,
+            fallback: u16_at(b, finf + 0xA)?,
+            default_widths: Widths {
+                left: u8_at(b, finf + 0xC)? as i8,
+                glyph: u8_at(b, finf + 0xD)?,
+                advance: u8_at(b, finf + 0xE)?,
+            },
+            widths,
+            map,
+        })
+    }
+
+    /// The glyph for a character, or the font's own stand-in.
+    pub fn glyph(&self, unit: u16) -> u16 {
+        self.map.get(&unit).copied().unwrap_or(self.fallback)
+    }
+
+    /// A glyph's widths.
+    pub fn widths(&self, glyph: u16) -> Widths {
+        self.widths
+            .get(&glyph)
+            .copied()
+            .unwrap_or(self.default_widths)
+    }
+
+    /// The advance of `c`, in pixels; a character the font lacks is drawn as its fallback glyph.
+    pub fn advance(&self, c: char) -> u32 {
+        let glyph = u16::try_from(u32::from(c)).map_or(self.fallback, |u| self.glyph(u));
+        u32::from(self.widths(glyph).advance)
+    }
+
+    /// The widest advance of the font.
+    pub fn widest(&self) -> u32 {
+        u32::from(
+            self.widths
+                .values()
+                .map(|w| w.advance)
+                .max()
+                .unwrap_or(self.default_widths.advance),
+        )
+    }
+
+    /// How many characters the font maps.
+    pub fn glyph_count(&self) -> usize {
+        self.map.len()
+    }
+}
+
 /// A font as read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Font {
-    pub line_feed: u8,
+    pub metrics: FontWidths,
     pub height: u8,
     pub ascent: u8,
     pub cell_width: u8,
@@ -30,35 +154,16 @@ pub struct Font {
     pub columns: usize,
     pub rows: usize,
     sheets: Vec<Rgba>,
-    map: HashMap<u16, u16>,
-    widths: HashMap<u16, Widths>,
-    fallback: u16,
-    default_widths: Widths,
 }
 
-/// Reads a BCFNT.
+/// Reads a BCFNT with its sheets.
 pub fn read(b: &[u8]) -> Result<Font, TextureError> {
-    if b.get(..4) != Some(b"CFNT".as_slice()) {
-        return Err(bad("no CFNT header"));
-    }
+    let metrics = FontWidths::parse(b)?;
     let finf = usize::from(u16_at(b, 6)?);
-    if b.get(finf..finf + 4) != Some(b"FINF".as_slice()) {
-        return Err(bad("no FINF block"));
-    }
-    let line_feed = u8_at(b, finf + 9)?;
-    let fallback = u16_at(b, finf + 0xA)?;
-    let default_widths = Widths {
-        left: u8_at(b, finf + 0xC)? as i8,
-        glyph: u8_at(b, finf + 0xD)?,
-        advance: u8_at(b, finf + 0xE)?,
-    };
-    // these point past their blocks' 8-byte heads
     let tglp = (u32_at(b, finf + 0x10)? as usize).saturating_sub(8);
-    let mut cwdh = (u32_at(b, finf + 0x14)? as usize).saturating_sub(8);
-    let mut cmap = (u32_at(b, finf + 0x18)? as usize).saturating_sub(8);
     let height = u8_at(b, finf + 0x1C)?;
     let ascent = u8_at(b, finf + 0x1E)?;
-    if b.get(tglp..tglp + 4) != Some(b"TGLP".as_slice()) {
+    if b.get(tglp..tglp.saturating_add(4)) != Some(b"TGLP".as_slice()) {
         return Err(bad("no TGLP block"));
     }
     let cell_width = u8_at(b, tglp + 8)?;
@@ -87,68 +192,8 @@ pub fn read(b: &[u8]) -> Result<Font, TextureError> {
             .ok_or_else(|| bad("a sheet is outside the file"))?;
         sheets.push(pica::decode(format, bytes, sheet_w, sheet_h)?);
     }
-    let mut widths = HashMap::new();
-    let mut seen = HashSet::new();
-    while cwdh != 0 {
-        if !seen.insert(cwdh) {
-            return Err(bad("a chain of blocks that returns to itself"));
-        }
-        if b.get(cwdh..cwdh + 4) != Some(b"CWDH".as_slice()) {
-            return Err(bad("no CWDH block"));
-        }
-        let (start, end) = (u16_at(b, cwdh + 8)?, u16_at(b, cwdh + 0xA)?);
-        for g in start..=end {
-            let p = cwdh + 0x10 + 3 * usize::from(g - start);
-            widths.insert(
-                g,
-                Widths {
-                    left: u8_at(b, p)? as i8,
-                    glyph: u8_at(b, p + 1)?,
-                    advance: u8_at(b, p + 2)?,
-                },
-            );
-        }
-        cwdh = (u32_at(b, cwdh + 0xC)? as usize).saturating_sub(8);
-    }
-    let mut map = HashMap::new();
-    seen.clear();
-    while cmap != 0 {
-        if !seen.insert(cmap) {
-            return Err(bad("a chain of blocks that returns to itself"));
-        }
-        if b.get(cmap..cmap + 4) != Some(b"CMAP".as_slice()) {
-            return Err(bad("no CMAP block"));
-        }
-        let (start, end) = (u16_at(b, cmap + 8)?, u16_at(b, cmap + 0xA)?);
-        let body = cmap + 0x14;
-        match u16_at(b, cmap + 0xC)? {
-            0 => {
-                let first = u16_at(b, body)?;
-                for c in start..=end {
-                    map.insert(c, first.wrapping_add(c - start));
-                }
-            }
-            1 => {
-                for c in start..=end {
-                    let g = u16_at(b, body + 2 * usize::from(c - start))?;
-                    if g != 0xFFFF {
-                        map.insert(c, g);
-                    }
-                }
-            }
-            2 => {
-                let n = usize::from(u16_at(b, body)?);
-                for i in 0..n {
-                    let p = body + 4 + 4 * i;
-                    map.insert(u16_at(b, p)?, u16_at(b, p + 2)?);
-                }
-            }
-            _ => return Err(bad("an unknown character map")),
-        }
-        cmap = (u32_at(b, cmap + 0x10)? as usize).saturating_sub(8);
-    }
     Ok(Font {
-        line_feed,
+        metrics,
         height,
         ascent,
         cell_width,
@@ -156,24 +201,17 @@ pub fn read(b: &[u8]) -> Result<Font, TextureError> {
         columns,
         rows,
         sheets,
-        map,
-        widths,
-        fallback,
-        default_widths,
     })
 }
 
 impl Font {
     /// The glyph for a character, or the font's own stand-in.
     pub fn glyph(&self, unit: u16) -> u16 {
-        self.map.get(&unit).copied().unwrap_or(self.fallback)
+        self.metrics.glyph(unit)
     }
 
     pub fn widths(&self, glyph: u16) -> Widths {
-        self.widths
-            .get(&glyph)
-            .copied()
-            .unwrap_or(self.default_widths)
+        self.metrics.widths(glyph)
     }
 
     /// The sheet and the top left of a glyph's cell in it.
@@ -199,7 +237,7 @@ mod tests {
     #[test]
     fn a_font_reads_with_its_glyphs() {
         let f = read(&font_bytes(0x41)).unwrap();
-        assert_eq!((f.line_feed, f.height), (10, 7));
+        assert_eq!((f.metrics.line_feed, f.height), (10, 7));
         assert_eq!((f.columns, f.rows), (2, 2));
         assert_eq!(f.glyph(0x42), 1);
         assert_eq!(f.glyph(0x7000), 0, "the stand-in");
@@ -224,18 +262,20 @@ mod tests {
     }
 
     #[test]
-    fn a_chain_of_blocks_that_returns_to_itself_is_refused_at_once() {
-        let mut b = font_bytes(0x41);
-        let cwdh = b.windows(4).position(|w| w == b"CWDH").unwrap();
-        let link = ((cwdh + 8) as u32).to_le_bytes();
-        b[cwdh + 0xC..cwdh + 0x10].copy_from_slice(&link);
-        let why = read(&b).unwrap_err().to_string();
-        assert!(why.contains("returns to itself"), "{why}");
-        let mut b = font_bytes(0x41);
-        let cmap = b.windows(4).position(|w| w == b"CMAP").unwrap();
-        let link = ((cmap + 8) as u32).to_le_bytes();
-        b[cmap + 0x10..cmap + 0x14].copy_from_slice(&link);
-        let why = read(&b).unwrap_err().to_string();
-        assert!(why.contains("returns to itself"), "{why}");
+    fn a_chain_of_blocks_that_returns_to_itself_ends() {
+        for magic in [&b"CWDH"[..], &b"CMAP"[..]] {
+            let mut b = font_bytes(0x41);
+            let at = b.windows(4).position(|w| w == magic).unwrap();
+            let link = if magic == b"CWDH" {
+                at + 0xC
+            } else {
+                at + 0x10
+            };
+            let own = ((at + 8) as u32).to_le_bytes();
+            b[link..link + 4].copy_from_slice(&own);
+            let start = std::time::Instant::now();
+            assert_eq!(read(&b).unwrap().glyph(0x42), 1);
+            assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        }
     }
 }

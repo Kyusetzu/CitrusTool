@@ -197,7 +197,7 @@ pub fn export(
         }
         let kind_wanted = match file.holder {
             Holder::Stream => filter.streams,
-            Holder::Archive => filter.effects,
+            Holder::Archive | Holder::Banner | Holder::Wave | Holder::WaveArchive => filter.effects,
         };
         if !kind_wanted
             || filter

@@ -403,6 +403,10 @@ pub struct GuiState {
     pub texture_panes: Vec<crate::texture::TexturePane>,
     /// CitrusTool-Texture: the layout panes of projects.
     pub layout_panes: Vec<crate::layout::LayoutPane>,
+    /// The Files view shows the icon file's names, not its pictures.
+    pub icon_names: bool,
+    /// The Files view shows the banner's sound, not its model.
+    pub banner_sound: bool,
     /// The Textures card's fields and results.
     pub texture_card: crate::texture::TextureCard,
     /// The running action is a Textures card job.
@@ -506,6 +510,8 @@ impl GuiState {
             close_anyway: false,
             texture_panes: Vec::new(),
             layout_panes: Vec::new(),
+            icon_names: false,
+            banner_sound: false,
             texture_card: Default::default(),
             texture_job: false,
             texture_slot: Default::default(),

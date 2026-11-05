@@ -169,7 +169,10 @@ fn replacing_one_track_keeps_every_other_channel_of_every_stream() {
     for romfs in romfs() {
         let mut files = Vec::new();
         walk(&romfs, &mut files);
-        files.retain(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bcstm")));
+        files.retain(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("bcstm"))
+        });
         for path in files {
             let bytes = std::fs::read(&path).unwrap();
             let (s, pcm) = cstm::decode(&bytes).unwrap();
@@ -187,7 +190,10 @@ fn replacing_one_track_keeps_every_other_channel_of_every_stream() {
             let loop_start = s.looping.then_some(s.loop_start);
             let out = cstm::write_keeping(&bytes, &new, loop_start, &keep).unwrap();
             let (t, back) = cstm::decode(&out).unwrap();
-            assert_eq!((t.samples, t.looping, t.loop_start), (s.samples, s.looping, s.loop_start));
+            assert_eq!(
+                (t.samples, t.looping, t.loop_start),
+                (s.samples, s.looping, s.loop_start)
+            );
             for c in 0..s.channels {
                 if keep[c] {
                     assert_eq!(back[c], pcm[c], "{} channel {c}", path.display());

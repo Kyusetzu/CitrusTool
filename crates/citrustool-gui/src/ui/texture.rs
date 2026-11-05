@@ -227,6 +227,74 @@ fn big_texture(ui: &Ui, pane: &mut TexturePane) -> Option<egui::TextureHandle> {
     open.big.as_ref().map(|(_, t)| t.clone())
 }
 
+/// The icon file in the Files view: its pictures, or its names on the HOME Menu.
+pub(super) fn icon_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
+    let tabs = [(false, "Icon"), (true, "Names")];
+    if let Some(choice) = super::segmented(ui, p, &tabs, Some(state.icon_names)) {
+        state.icon_names = choice;
+    }
+    ui.add_space(4.0);
+    if !state.icon_names {
+        return self::pane(ui, p, state, path);
+    }
+    let Some(pane) = state.texture_pane() else {
+        return false;
+    };
+    let Some(names) = pane.names(path) else {
+        ui.label(RichText::new("These names cannot be read.").color(p.warn));
+        return true;
+    };
+    use citrustool_texture::smdh::LANGUAGES;
+    let mut language = names.language.min(LANGUAGES.len() - 1);
+    egui::ComboBox::new("icon-language", "Language")
+        .selected_text(LANGUAGES[language])
+        .show_ui(ui, |ui| {
+            for (i, name) in LANGUAGES.iter().enumerate() {
+                ui.selectable_value(&mut language, i, *name);
+            }
+        });
+    names.language = language;
+    let title = &mut names.titles[language];
+    for (label, text, lines) in [
+        ("Short name", &mut title.short, 1),
+        ("Long name", &mut title.long, 2),
+        ("Publisher", &mut title.publisher, 1),
+    ] {
+        let name = ui.label(label);
+        ui.add(
+            egui::TextEdit::multiline(text)
+                .desired_rows(lines)
+                .desired_width(f32::INFINITY),
+        )
+        .labelled_by(name.id);
+    }
+    let unsaved = names.titles != names.saved;
+    let status = names.status.clone();
+    let mut save = false;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(unsaved, outlined(p, "Save names"))
+            .on_hover_text("Write them into the icon file; its original is kept")
+            .clicked()
+        {
+            save = true;
+        }
+    });
+    if save {
+        pane.save_names();
+    }
+    match pane.names.as_ref().and(status.as_ref()) {
+        Some(Status::Info(line)) => {
+            ui.label(RichText::new(line).color(p.on_surface_variant));
+        }
+        Some(Status::Error(line)) => {
+            ui.label(RichText::new(line).color(p.warn));
+        }
+        None => {}
+    }
+    true
+}
+
 /// The texture file's basic view in the Files view's right column. Returns false when the pane
 /// cannot open.
 pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
@@ -962,5 +1030,45 @@ mod tests {
         harness.get_by_label("Check").click();
         harness.run();
         harness.get_by_label("0 textures change · 0 refused · 3 unchanged");
+    }
+
+    #[test]
+    fn the_icon_file_shows_its_pictures_and_its_names() {
+        let f = fixture();
+        let project = f.dir.path().join("project");
+        let icon = project.join("0000/exefs/icon.bin");
+        std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        let mut bytes = citrustool_texture::testing::smdh_bytes();
+        let title = citrustool_texture::smdh::Title {
+            short: "Old".into(),
+            ..Default::default()
+        };
+        citrustool_texture::smdh::set_title(&mut bytes, 1, &title).unwrap();
+        std::fs::write(&icon, &bytes).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("icon.bin").click();
+        h.run();
+        h.get_by_label("2 textures · Title icon");
+        h.get_by_label("Names").click();
+        h.run();
+        h.get_by_label("Short name");
+        assert_eq!(
+            h.state().texture_panes[0].names.as_ref().unwrap().language,
+            1
+        );
+        h.state_mut().texture_panes[0]
+            .names
+            .as_mut()
+            .unwrap()
+            .titles[1]
+            .short = "New".into();
+        h.run();
+        assert_eq!(std::fs::read(&icon).unwrap(), bytes, "not before saving");
+        h.get_by_label("Save names").click();
+        h.run();
+        let now = citrustool_texture::smdh::titles(&std::fs::read(&icon).unwrap()).unwrap();
+        assert_eq!(now[1].short, "New");
     }
 }

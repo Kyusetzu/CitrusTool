@@ -6,6 +6,7 @@
 
 pub mod apng;
 pub mod bcfnt;
+pub mod cbmd;
 pub mod cgfx;
 pub mod clim;
 pub mod combine;
@@ -20,6 +21,7 @@ pub mod layout_project;
 pub mod lz11;
 pub mod pica;
 pub mod project;
+pub mod smdh;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 

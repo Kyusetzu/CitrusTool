@@ -6,8 +6,8 @@ use clap::{Parser, Subcommand};
 use citrustool::keys_cmd::ExportFormat;
 use citrustool::{
     audio_cmd, build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, files_cmd, info_cmd,
-    is_cancelled, keys_cmd, layeredfs_cmd, model_cmd, new_cmd, send_cmd, signals, text_cmd,
-    layout_cmd, texture_cmd, verify_cmd,
+    is_cancelled, keys_cmd, layeredfs_cmd, layout_cmd, model_cmd, new_cmd, send_cmd, signals,
+    text_cmd, texture_cmd, verify_cmd,
 };
 
 #[derive(Parser)]
@@ -679,6 +679,23 @@ enum AudioCommand {
 
 #[derive(Subcommand)]
 enum TextCommand {
+    /// The title's names on the HOME Menu: shows them, with --language changes them with --apply
+    Title {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// The language to change, as listed
+        #[arg(long, value_name = "NAME")]
+        language: Option<String>,
+        #[arg(long, requires = "language")]
+        short: Option<String>,
+        #[arg(long, requires = "language")]
+        long: Option<String>,
+        #[arg(long, requires = "language")]
+        publisher: Option<String>,
+        /// Write the change
+        #[arg(long)]
+        apply: bool,
+    },
     /// List the project's text files with their kind, parts and message counts
     List {
         #[arg(value_name = "PROJECT")]
@@ -1131,7 +1148,14 @@ fn run_layout(command: LayoutCommand) -> anyhow::Result<()> {
             anim,
             frame,
             all_frames,
-        } => layout_cmd::run_render(&project, &layout, &output, anim.as_deref(), frame, all_frames),
+        } => layout_cmd::run_render(
+            &project,
+            &layout,
+            &output,
+            anim.as_deref(),
+            frame,
+            all_frames,
+        ),
         LayoutCommand::Edit {
             project,
             layout,
@@ -1213,6 +1237,19 @@ fn run_text(command: TextCommand) -> anyhow::Result<()> {
             text_cmd::run_set(&project, &file, part.as_deref(), &which, &text)
         }
         TextCommand::Check { project, class } => text_cmd::run_check(&project, class.as_deref()),
+        TextCommand::Title {
+            project,
+            language,
+            short,
+            long,
+            publisher,
+            apply,
+        } => text_cmd::run_title(
+            &project,
+            language.as_deref(),
+            [short, long, publisher],
+            apply,
+        ),
         TextCommand::Restore {
             project,
             file,
