@@ -26,6 +26,8 @@ pub enum Holder {
     Darc,
     /// An LZ11-packed DARC.
     PackedDarc,
+    /// An LZ11-packed CGFX, as Tomodachi Life keeps its models.
+    PackedCgfx,
 }
 
 impl Holder {
@@ -38,10 +40,20 @@ impl Holder {
             Some(Holder::Darc)
         } else if (lower.contains("_lz.") || lower.ends_with(".lz")) && head.first() == Some(&0x11)
         {
-            Some(Holder::PackedDarc)
+            // what is inside shows in its first bytes
+            if lz11::decompress_prefix(head, 4).is_ok_and(|b| b.starts_with(b"CGFX")) {
+                Some(Holder::PackedCgfx)
+            } else {
+                Some(Holder::PackedDarc)
+            }
         } else {
             None
         }
+    }
+
+    /// Whether it holds textures by name in a CGFX.
+    pub fn is_cgfx(self) -> bool {
+        matches!(self, Holder::Cgfx | Holder::PackedCgfx)
     }
 }
 
@@ -162,23 +174,21 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
 /// empty, an archive with a BCLIM. (Model-only CGFX files and archives of layouts alone are
 /// left out.)
 fn has_textures(path: &Path, holder: Holder) -> bool {
+    /// A dictionary count that is not 0 in the first bytes of a CGFX.
+    fn cgfx_has(head: &[u8]) -> bool {
+        let data = head
+            .get(6..8)
+            .map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+        head.get(data..data + 4) == Some(b"DATA".as_slice())
+            && head
+                .get(data + 16..data + 20)
+                .is_some_and(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) > 0)
+    }
     match holder {
-        Holder::Cgfx => {
-            use std::io::Read;
-            let mut head = Vec::new();
-            if std::fs::File::open(path)
-                .and_then(|f| f.take(0x40).read_to_end(&mut head))
-                .is_err()
-            {
-                return false;
-            }
-            let data = head
-                .get(6..8)
-                .map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
-            head.get(data..data + 4) == Some(b"DATA".as_slice())
-                && head
-                    .get(data + 16..data + 20)
-                    .is_some_and(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) > 0)
+        Holder::Cgfx => cgfx_has(&head_of(path, 0x40)),
+        // enough packed bytes for the first of the unpacked ones
+        Holder::PackedCgfx => {
+            lz11::decompress_prefix(&head_of(path, 0x100), 0x40).is_ok_and(|head| cgfx_has(&head))
         }
         Holder::Darc | Holder::PackedDarc => read_bounded(path)
             .and_then(|bytes| TextureProject::archive(holder, bytes))
@@ -187,13 +197,17 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
     }
 }
 
-fn head(path: &Path) -> Vec<u8> {
+fn head_of(path: &Path, len: u64) -> Vec<u8> {
     use std::io::Read;
     let mut head = Vec::new();
     if let Ok(f) = std::fs::File::open(path) {
-        let _ = f.take(8).read_to_end(&mut head);
+        let _ = f.take(len).read_to_end(&mut head);
     }
     head
+}
+
+fn head(path: &Path) -> Vec<u8> {
+    head_of(path, 0x40)
 }
 
 /// The BCLIM images of a DARC as (path in the archive, file entry).
@@ -302,7 +316,7 @@ impl TextureProject {
     /// The DARC bytes of a file (unpacked when it is LZ11-packed).
     fn archive(holder: Holder, bytes: Vec<u8>) -> Result<Vec<u8>, TextureError> {
         match holder {
-            Holder::PackedDarc => lz11::decompress(&bytes),
+            Holder::PackedDarc | Holder::PackedCgfx => lz11::decompress(&bytes),
             _ => Ok(bytes),
         }
     }
@@ -310,7 +324,8 @@ impl TextureProject {
     /// The textures of the file at `path`.
     pub fn entries(&self, path: &str) -> Result<Vec<TextureEntry>, TextureError> {
         let (holder, bytes) = self.read(path)?;
-        if holder == Holder::Cgfx {
+        let bytes = Self::archive(holder, bytes)?;
+        if holder.is_cgfx() {
             return Ok(cgfx::textures(&bytes)?
                 .into_iter()
                 .map(|t| TextureEntry {
@@ -324,7 +339,7 @@ impl TextureProject {
                 })
                 .collect());
         }
-        let archive = Self::archive(holder, bytes)?;
+        let archive = bytes;
         darc_images(&archive)?
             .into_iter()
             .map(|f| {
@@ -346,7 +361,8 @@ impl TextureProject {
     pub fn images(&self, path: &str) -> Result<Vec<(TextureEntry, Rgba)>, TextureError> {
         let (holder, bytes) = self.read(path)?;
         let entries = self.entries(path)?;
-        if holder == Holder::Cgfx {
+        let bytes = Self::archive(holder, bytes)?;
+        if holder.is_cgfx() {
             let textures = cgfx::textures(&bytes)?;
             return entries
                 .into_iter()
@@ -362,7 +378,7 @@ impl TextureProject {
                 })
                 .collect();
         }
-        let archive = Self::archive(holder, bytes)?;
+        let archive = bytes;
         let files = darc_images(&archive)?;
         entries
             .into_iter()
@@ -375,7 +391,8 @@ impl TextureProject {
     /// has one).
     pub fn levels(&self, path: &str, name: &str) -> Result<Vec<Rgba>, TextureError> {
         let (holder, bytes) = self.read(path)?;
-        if holder != Holder::Cgfx {
+        let bytes = Self::archive(holder, bytes)?;
+        if !holder.is_cgfx() {
             let (_, image) = self
                 .images(path)?
                 .into_iter()
@@ -422,9 +439,10 @@ impl TextureProject {
             }
         }
         let out = match holder {
-            Holder::Cgfx => {
-                let textures = cgfx::textures(&bytes)?;
-                let mut out = bytes.clone();
+            Holder::Cgfx | Holder::PackedCgfx => {
+                let unpacked = Self::archive(holder, bytes.clone())?;
+                let textures = cgfx::textures(&unpacked)?;
+                let mut out = unpacked;
                 for (entry, image) in changes {
                     let t = textures
                         .iter()
@@ -435,7 +453,11 @@ impl TextureProject {
                     let data = pica::encode_levels(t.format, image, t.levels)?;
                     out = cgfx::replace(&out, t, &data)?;
                 }
-                out
+                if holder == Holder::PackedCgfx {
+                    lz11::compress(&out)
+                } else {
+                    out
+                }
             }
             Holder::Darc | Holder::PackedDarc => {
                 let mut archive = Self::archive(holder, bytes.clone())?;
@@ -480,12 +502,10 @@ impl TextureProject {
     /// Which `.bcres` files use each texture name in their materials (read from every file).
     pub fn references(&self) -> HashMap<String, Vec<String>> {
         let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for file in self
-            .files()
-            .into_iter()
-            .filter(|f| f.holder == Holder::Cgfx)
-        {
-            let Ok(bytes) = read_bounded(&self.root.join(&file.path)) else {
+        for file in self.files().into_iter().filter(|f| f.holder.is_cgfx()) {
+            let Ok(bytes) = read_bounded(&self.root.join(&file.path))
+                .and_then(|bytes| Self::archive(file.holder, bytes))
+            else {
                 continue;
             };
             for name in cgfx::references(&bytes) {
@@ -654,5 +674,37 @@ pub(crate) mod tests {
         let p = TextureProject::open(dir.path()).unwrap();
         let refs = p.references();
         assert_eq!(refs.get("far"), Some(&vec![MODEL.to_string()]));
+    }
+
+    #[test]
+    fn textures_in_a_packed_model_are_found_replaced_and_stay_packed() {
+        let raw = crate::testing::cgfx_bytes(&[("skin", 8, 8, Format::Rgba8, 1)], &[]);
+        let packed = lz11::compress(&raw);
+        let file = "0000/romfs/model/thing_LZ.bin";
+        let dir = crate::testing::project_with(&[(file, packed.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let found = p.files();
+        assert_eq!(found[0].holder, Holder::PackedCgfx);
+        let entries = p.entries(file).unwrap();
+        assert_eq!(entries[0].name, "skin");
+        assert_eq!(p.images(file).unwrap().len(), 1);
+        assert_eq!(p.levels(file, "skin").unwrap().len(), 1);
+        let mut image = Rgba::new(8, 8);
+        image.pixels[0] = [1, 2, 3, 4];
+        p.replace(file, &[(entries[0].clone(), image.clone())])
+            .unwrap();
+        let on_disk = std::fs::read(dir.path().join(file)).unwrap();
+        assert_eq!(on_disk[0], 0x11, "still packed");
+        assert_eq!(p.images(file).unwrap()[0].1.pixels[0], [1, 2, 3, 4]);
+        assert!(p.restore(file).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), packed);
+    }
+
+    #[test]
+    fn a_packed_file_of_something_else_has_no_textures() {
+        let packed = lz11::compress(&vec![7u8; 500]);
+        let dir = crate::testing::project_with(&[("0000/romfs/a/data_LZ.bin", packed)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        assert!(p.files().is_empty());
     }
 }

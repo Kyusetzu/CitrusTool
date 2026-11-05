@@ -101,6 +101,61 @@ pub fn replace(b: &[u8], file: &DarcFile, data: &[u8]) -> Result<Vec<u8>, Textur
     Ok(out)
 }
 
+/// New data starts where the old did, and what follows moves by whole units of this: the largest
+/// alignment a file in an archive has.
+const SHIFT: usize = 0x80;
+
+/// The archive with `file` holding `data` of any size. What follows moves along, and keeps its
+/// alignment; a smaller file leaves zeros behind it.
+pub fn resized(b: &[u8], file: &DarcFile, data: &[u8]) -> Result<Vec<u8>, TextureError> {
+    let bad = |why: &str| TextureError::format(WHAT, why);
+    let table = u32_at(b, 0x10).ok_or_else(|| bad("the header ends early"))? as usize;
+    let count = u32_at(b, table + 8).ok_or_else(|| bad("the table ends early"))? as usize;
+    if count == 0 || count > b.len() / 12 {
+        return Err(bad("a table count that does not fit"));
+    }
+    let end = file
+        .offset
+        .checked_add(file.size)
+        .filter(|e| *e <= b.len())
+        .ok_or_else(|| bad("a file runs past the end"))?;
+    let (grown, shift) = if data.len() > file.size {
+        let more = data.len() - file.size;
+        (true, more.div_ceil(SHIFT) * SHIFT)
+    } else {
+        (false, 0)
+    };
+    let mut out = Vec::with_capacity(b.len() + shift);
+    out.extend_from_slice(&b[..file.offset]);
+    out.extend_from_slice(data);
+    out.resize(file.offset + file.size + shift, 0);
+    out.extend_from_slice(&b[end..]);
+    let mut found = false;
+    for i in 0..count {
+        let at = table + 12 * i;
+        let attr = u32_at(b, at).ok_or_else(|| bad("the table ends early"))?;
+        if attr & 0x0100_0000 != 0 {
+            continue;
+        }
+        let a = u32_at(b, at + 4).ok_or_else(|| bad("the table ends early"))? as usize;
+        let z = u32_at(b, at + 8).ok_or_else(|| bad("the table ends early"))? as usize;
+        if a == file.offset && z == file.size {
+            let size = u32::try_from(data.len()).map_err(|_| bad("a file too large"))?;
+            out[at + 8..at + 12].copy_from_slice(&size.to_le_bytes());
+            found = true;
+        } else if grown && a >= end {
+            let moved = u32::try_from(a + shift).map_err(|_| bad("a file too large"))?;
+            out[at + 4..at + 8].copy_from_slice(&moved.to_le_bytes());
+        }
+    }
+    if !found {
+        return Err(bad("the file is not in the table"));
+    }
+    let total = u32::try_from(out.len()).map_err(|_| bad("an archive too large"))?;
+    out[0xC..0x10].copy_from_slice(&total.to_le_bytes());
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +199,36 @@ mod tests {
         let mut bad = b.clone();
         bad[0x1C + 8..0x1C + 12].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(files(&bad).is_err());
+    }
+
+    #[test]
+    fn a_file_can_grow_and_shrink_and_the_others_stay_whole() {
+        let b = darc_bytes(&[
+            ("msg/a.msbt", vec![1; 10]),
+            ("msg/b.msbt", vec![2; 300]),
+            ("timg/c.bclim", vec![3; 40]),
+        ]);
+        let list = files(&b).unwrap();
+        let grown = resized(&b, &list[0], &[9; 500]).unwrap();
+        let new = files(&grown).unwrap();
+        assert_eq!(new[0].size, 500);
+        assert_eq!(&grown[new[0].offset..new[0].offset + 500], &[9u8; 500][..]);
+        assert_eq!(&grown[new[1].offset..new[1].offset + 300], &[2u8; 300][..]);
+        assert_eq!(&grown[new[2].offset..new[2].offset + 40], &[3u8; 40][..]);
+        assert_eq!(
+            new[2].offset % 0x80,
+            list[2].offset % 0x80,
+            "alignment stays"
+        );
+        assert_eq!(
+            u32_at(&grown, 0xC).unwrap() as usize,
+            grown.len(),
+            "its size"
+        );
+        let less = resized(&b, &list[1], &[8; 5]).unwrap();
+        let new = files(&less).unwrap();
+        assert_eq!(new[1].size, 5);
+        assert_eq!(new[2].offset, list[2].offset);
+        assert_eq!(less.len(), b.len());
     }
 }

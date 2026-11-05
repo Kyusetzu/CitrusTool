@@ -256,3 +256,135 @@ fn colours_come_from_the_project_msbp() {
     let (_dir, without) = self::project();
     assert!(without.colors().is_empty());
 }
+
+mod in_archives {
+    use super::super::*;
+    use crate::testing::{msbt_bytes, project_with};
+    use citrustool_texture::{lz11, testing::darc_bytes};
+
+    const PACKED: &str = "0000/romfs/layout/menu_LZ.bin.en";
+
+    fn archive() -> Vec<u8> {
+        darc_bytes(&[
+            ("message/a.msbt", msbt_bytes(&[("one", "Hello")])),
+            ("message/b.msbt", msbt_bytes(&[("two", "World")])),
+            ("timg/c.bclim", vec![3; 64]),
+        ])
+    }
+
+    fn fixture() -> tempfile::TempDir {
+        project_with(&[
+            (PACKED, lz11::compress(&archive())),
+            ("0000/romfs/layout/plain.arc", archive()),
+            (
+                "0000/romfs/model/nothing_LZ.bin",
+                lz11::compress(&[9u8; 300]),
+            ),
+        ])
+    }
+
+    fn member(name: &str) -> String {
+        format!("{PACKED}::message/{name}.msbt")
+    }
+
+    #[test]
+    fn messages_in_archives_are_listed_and_read() {
+        let dir = fixture();
+        let p = TextProject::open(dir.path(), None).unwrap();
+        let paths: Vec<String> = p.files().into_iter().map(|f| f.path).collect();
+        assert!(paths.contains(&member("a")), "{paths:?}");
+        assert!(
+            paths
+                .iter()
+                .any(|f| f == "0000/romfs/layout/plain.arc::message/b.msbt")
+        );
+        assert_eq!(paths.len(), 4, "the image and the rest stay out: {paths:?}");
+        let file = p.load(&member("b")).unwrap();
+        assert_eq!(file.parts[0].messages[0].plain_text(), "World");
+        assert_eq!(
+            p.find("layout/menu_LZ.bin.en::message/a.msbt").unwrap(),
+            member("a")
+        );
+    }
+
+    #[test]
+    fn a_longer_message_goes_in_and_the_rest_of_the_archive_stays() {
+        let dir = fixture();
+        let p = TextProject::open(dir.path(), None).unwrap();
+        let before = std::fs::read(dir.path().join(PACKED)).unwrap();
+        let path = member("a");
+        let mut file = p.load(&path).unwrap();
+        file.parts[0].messages[0].set_tokens(vec![crate::lms::Token::Text("Long ".repeat(200))]);
+        p.save(&path, &file).unwrap();
+        let raw = std::fs::read(dir.path().join(PACKED)).unwrap();
+        assert_eq!(raw[0], 0x11, "still packed");
+        let again = TextProject::open(dir.path(), None).unwrap();
+        let read = again.load(&path).unwrap();
+        assert!(
+            read.parts[0].messages[0]
+                .plain_text()
+                .starts_with("Long Long")
+        );
+        assert_eq!(
+            again.load(&member("b")).unwrap().parts[0].messages[0].plain_text(),
+            "World"
+        );
+        let unpacked = lz11::decompress(&raw).unwrap();
+        let image = citrustool_texture::darc::files(&unpacked)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.path.ends_with("c.bclim"))
+            .unwrap();
+        assert_eq!(&unpacked[image.offset..image.offset + 64], &[3u8; 64][..]);
+        let entry = |p: &TextProject, name: String| {
+            p.files()
+                .into_iter()
+                .find(|f| f.path == name)
+                .unwrap()
+                .changed
+        };
+        assert!(entry(&again, path.clone()));
+        assert!(
+            !entry(&again, member("b")),
+            "only the one saved counts as changed"
+        );
+        // back again: the whole file, when nothing else is changed
+        assert!(again.restore_file(&path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(PACKED)).unwrap(), before);
+        assert!(!entry(&again, path));
+    }
+
+    #[test]
+    fn restoring_one_message_file_keeps_the_others_changes() {
+        let dir = fixture();
+        let p = TextProject::open(dir.path(), None).unwrap();
+        for name in ["a", "b"] {
+            let mut file = p.load(&member(name)).unwrap();
+            file.parts[0].messages[0].set_tokens(vec![crate::lms::Token::Text("Changed".into())]);
+            p.save(&member(name), &file).unwrap();
+        }
+        assert!(p.restore_file(&member("a")).unwrap());
+        assert_eq!(
+            p.load(&member("a")).unwrap().parts[0].messages[0].plain_text(),
+            "Hello"
+        );
+        assert_eq!(
+            p.load(&member("b")).unwrap().parts[0].messages[0].plain_text(),
+            "Changed"
+        );
+        assert!(p.restore_file(&member("b")).unwrap());
+        assert!(
+            !dir.path().join(ORIGINALS).join(PACKED).exists(),
+            "nothing left to go back to"
+        );
+    }
+
+    #[test]
+    fn a_name_that_leaves_the_archive_or_the_project_is_refused() {
+        let dir = fixture();
+        let p = TextProject::open(dir.path(), None).unwrap();
+        assert!(p.load(&format!("{PACKED}::message/none.msbt")).is_err());
+        assert!(p.load("0000/romfs/../../x.arc::a.msbt").is_err());
+        assert!(p.load("0000/romfs/layout/plain.arc::timg/c.bclim").is_err());
+    }
+}

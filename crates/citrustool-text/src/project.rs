@@ -2,7 +2,9 @@
 //! project (with the original kept under `.citrus/text/original/`).
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use citrustool_texture::{TextureError, darc, lz11};
 use serde::Deserialize;
 
 use crate::TextError;
@@ -16,6 +18,45 @@ pub const EXTENSIONS: [&str; 6] = ["msbt", "umsbt", "msbf", "msbp", "mstl", "bcf
 pub const MAX_TEXT_FILE: u64 = 32 << 20;
 /// Where the originals of saved files are kept, project-relative.
 pub const ORIGINALS: &str = ".citrus/text/original";
+
+/// Between an archive's path and a file inside it: `0000/romfs/a_LZ.bin.en::message/b.msbt`.
+pub const IN_ARCHIVE: &str = "::";
+/// The largest archive read.
+const MAX_ARCHIVE: u64 = 64 << 20;
+
+/// The file and the name inside it of a path.
+fn split_member(path: &str) -> (&str, Option<&str>) {
+    match path.split_once(IN_ARCHIVE) {
+        Some((file, member)) => (file, Some(member)),
+        None => (path, None),
+    }
+}
+
+/// An archive's bytes, unpacked when packed; `None` for anything else.
+fn archive_of(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    if bytes.starts_with(b"darc") {
+        return Some(bytes);
+    }
+    if bytes.first() != Some(&0x11) {
+        return None;
+    }
+    // a look at the start first: a packed model is large, and no archive
+    if !lz11::decompress_prefix(&bytes, 4).is_ok_and(|b| b.starts_with(b"darc")) {
+        return None;
+    }
+    lz11::decompress(&bytes).ok()
+}
+
+/// Whether a file starts as an archive does, packed or not.
+fn looks_like_archive(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(64).read_to_end(&mut head));
+    read.is_ok()
+        && (head.starts_with(b"darc")
+            || (head.first() == Some(&0x11)
+                && lz11::decompress_prefix(&head, 4).is_ok_and(|b| b.starts_with(b"darc"))))
+}
 
 /// One file the text view lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +108,8 @@ pub struct TextProject {
     pub profile: &'static Profile,
     /// The content folders, in manifest order.
     folders: Vec<String>,
+    /// The text files inside archives, found once: (content, archive, inside, size).
+    in_archives: OnceLock<Vec<(String, String, String, u64)>>,
 }
 
 impl TextProject {
@@ -95,6 +138,7 @@ impl TextProject {
             root: root.to_path_buf(),
             profile,
             folders,
+            in_archives: OnceLock::new(),
         })
     }
 
@@ -137,14 +181,66 @@ impl TextProject {
                 });
             }
         }
+        for (folder, archive, member, size) in self.archive_members() {
+            let rel = format!("{archive}{IN_ARCHIVE}{member}");
+            let path = format!("{folder}/romfs/{rel}");
+            out.push(TextEntry {
+                class: self.profile.class_of(&rel).cloned(),
+                changed: self.differs_from_original(&path),
+                path,
+                romfs: rel,
+                size: *size,
+            });
+        }
         out.sort_by(|a, b| a.path.cmp(&b.path));
         out
     }
 
+    /// The text files inside the project's archives.
+    fn archive_members(&self) -> &[(String, String, String, u64)] {
+        self.in_archives.get_or_init(|| {
+            let mut out = Vec::new();
+            for folder in &self.folders {
+                let romfs = self.root.join(folder).join("romfs");
+                let mut found = Vec::new();
+                walk_all(&romfs, "", &mut found);
+                for rel in found {
+                    // a look at the start first: most files are no archives, and models are large
+                    if !looks_like_archive(&romfs.join(&rel)) {
+                        continue;
+                    }
+                    let Ok(bytes) = read_bounded(&romfs.join(&rel), MAX_ARCHIVE) else {
+                        continue;
+                    };
+                    let Some(archive) = archive_of(bytes) else {
+                        continue;
+                    };
+                    for f in darc::files(&archive).unwrap_or_default() {
+                        let ext = f.path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+                        if ext.is_some_and(|e| EXTENSIONS.contains(&e.as_str())) {
+                            out.push((folder.clone(), rel.clone(), f.path, f.size as u64));
+                        }
+                    }
+                }
+            }
+            out
+        })
+    }
+
     fn differs_from_original(&self, path: &str) -> bool {
-        let backup = self.root.join(ORIGINALS).join(path);
+        let (container, member) = split_member(path);
+        let backup = self.root.join(ORIGINALS).join(container);
         if !backup.is_file() {
             return false;
+        }
+        if let Some(member) = member {
+            let inside = |file: &Path| {
+                read_bounded(file, MAX_ARCHIVE)
+                    .ok()
+                    .and_then(archive_of)
+                    .and_then(|a| member_of(&a, member).ok())
+            };
+            return inside(&backup) != inside(&self.root.join(container));
         }
         let file = self.root.join(path);
         match (std::fs::metadata(&backup), std::fs::metadata(&file)) {
@@ -177,8 +273,21 @@ impl TextProject {
 
     fn read(&self, path: &str) -> Result<Vec<u8>, TextError> {
         self.romfs_of(path)?;
-        let full = self.inside(&self.root.join(path), path)?;
-        read_bounded(&full, MAX_TEXT_FILE)
+        self.bytes_at(&self.root, path)
+    }
+
+    /// The bytes of `path` below `base`: the project, or where its originals are kept.
+    fn bytes_at(&self, base: &Path, path: &str) -> Result<Vec<u8>, TextError> {
+        let (container, member) = split_member(path);
+        let full = self.inside(&base.join(container), path)?;
+        match member {
+            None => read_bounded(&full, MAX_TEXT_FILE),
+            Some(member) => {
+                let archive = archive_of(read_bounded(&full, MAX_ARCHIVE)?)
+                    .ok_or_else(|| TextError::NotText(path.to_string()))?;
+                member_of(&archive, member).map_err(|_| TextError::NotText(path.to_string()))
+            }
+        }
     }
 
     /// `full`, refused unless it stays inside the project: no link on the way out of it.
@@ -206,11 +315,12 @@ impl TextProject {
 
     fn original_bytes(&self, path: &str) -> Result<Option<Vec<u8>>, TextError> {
         self.romfs_of(path)?;
-        let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+        let base = self.root.join(ORIGINALS);
+        let backup = self.inside(&base.join(split_member(path).0), path)?;
         if !backup.is_file() {
             return Ok(None);
         }
-        read_bounded(&backup, MAX_TEXT_FILE).map(Some)
+        self.bytes_at(&base, path).map(Some)
     }
 
     /// The colours of the project's first MSBP (empty without one, or when it cannot be read).
@@ -219,7 +329,7 @@ impl TextProject {
             .into_iter()
             .filter(|entry| entry.path.to_ascii_lowercase().ends_with(".msbp"))
             .find_map(|entry| {
-                let bytes = std::fs::read(self.root.join(&entry.path)).ok()?;
+                let bytes = self.bytes_at(&self.root, &entry.path).ok()?;
                 crate::msbp::colors(&bytes).ok()
             })
             .unwrap_or_default()
@@ -290,16 +400,19 @@ impl TextProject {
                 }
             }
         }
-        let current = self.read(path)?;
-        let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+        self.read(path)?;
+        let (container, member) = split_member(path);
+        let target = self.inside(&self.root.join(container), path)?;
+        let current = read_bounded(&target, MAX_ARCHIVE)?;
+        let backup = self.inside(&self.root.join(ORIGINALS).join(container), path)?;
         if !backup.is_file() {
             write(&backup, &current, false)?;
         }
-        write(
-            &self.inside(&self.root.join(path), path)?,
-            &file.to_bytes(),
-            true,
-        )?;
+        let new = match member {
+            None => file.to_bytes(),
+            Some(member) => with_member(&current, member, &file.to_bytes(), path)?,
+        };
+        write(&target, &new, true)?;
         self.report(path, file)
     }
 
@@ -308,8 +421,36 @@ impl TextProject {
         let Some(original) = self.original_bytes(path)? else {
             return Ok(false);
         };
-        write(&self.inside(&self.root.join(path), path)?, &original, true)?;
-        let backup = self.root.join(ORIGINALS).join(path);
+        let (container, member) = split_member(path);
+        let target = self.inside(&self.root.join(container), path)?;
+        let backup = self.root.join(ORIGINALS).join(container);
+        if let Some(member) = member {
+            let current = read_bounded(&target, MAX_ARCHIVE)?;
+            let new = with_member(&current, member, &original, path)?;
+            let then = read_bounded(&backup, MAX_ARCHIVE)?;
+            // others inside may be changed still: then the archive's original stays
+            let (a, b) = (archive_of(new.clone()), archive_of(then.clone()));
+            let same = |a: &Option<Vec<u8>>, b: &Option<Vec<u8>>| match (a, b) {
+                (Some(a), Some(b)) => {
+                    let list = |x: &[u8]| {
+                        darc::files(x).map(|f| {
+                            f.into_iter()
+                                .map(|m| (m.path, x[m.offset..m.offset + m.size].to_vec()))
+                                .collect::<Vec<_>>()
+                        })
+                    };
+                    list(a).ok() == list(b).ok()
+                }
+                _ => false,
+            };
+            if !same(&a, &b) {
+                write(&target, &new, true)?;
+                return Ok(true);
+            }
+            write(&target, &then, true)?;
+        } else {
+            write(&target, &original, true)?;
+        }
         std::fs::remove_file(&backup).map_err(|source| TextError::Io {
             path: backup,
             source,
@@ -368,6 +509,57 @@ impl TextProject {
 }
 
 /// Some(true) for a UMSBT, Some(false) for an MSBT, None otherwise.
+/// The bytes of a file inside an archive.
+fn member_of(archive: &[u8], member: &str) -> Result<Vec<u8>, TextureError> {
+    let f = darc::files(archive)?
+        .into_iter()
+        .find(|f| f.path == member)
+        .ok_or_else(|| TextureError::NotTexture(member.to_string()))?;
+    Ok(archive[f.offset..f.offset + f.size].to_vec())
+}
+
+/// An archive as on disk with one file changed, packed again if it was.
+fn with_member(
+    current: &[u8],
+    member: &str,
+    data: &[u8],
+    path: &str,
+) -> Result<Vec<u8>, TextError> {
+    let refuse = || TextError::NotText(path.to_string());
+    let packed = !current.starts_with(b"darc");
+    let archive = archive_of(current.to_vec()).ok_or_else(refuse)?;
+    let file = darc::files(&archive)
+        .map_err(|_| refuse())?
+        .into_iter()
+        .find(|f| f.path == member)
+        .ok_or_else(refuse)?;
+    let new = darc::resized(&archive, &file, data).map_err(|_| refuse())?;
+    Ok(if packed { lz11::compress(&new) } else { new })
+}
+
+/// Every file below `dir`, by its path from there.
+fn walk_all(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if kind.is_dir() {
+            walk_all(&entry.path(), &rel, out);
+        } else if kind.is_file() {
+            out.push(rel);
+        }
+    }
+}
+
 fn umsbt_or_msbt(path: &str) -> Option<bool> {
     let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
     match ext.as_str() {

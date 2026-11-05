@@ -115,3 +115,24 @@ fn real_msbp_colours() {
     assert_eq!(colors.len(), 7);
     assert!(colors.iter().all(|c| c.name.is_some()), "{colors:?}");
 }
+
+/// Tomodachi Life keeps its text in packed archives: it must be found and read back to the byte.
+#[test]
+fn messages_inside_tomodachi_lifes_archives_read_back_exactly() {
+    let Ok(dir) = std::env::var("CITRUSTOOL_CIA_DIR") else {
+        eprintln!("CITRUSTOOL_CIA_DIR is not set; skipped");
+        return;
+    };
+    let root = std::path::Path::new(&dir).join("Tomodachi Life v2.3.0");
+    let project = citrustool_text::project::TextProject::open(&root, None).unwrap();
+    let (mut read, mut failed) = (0, Vec::new());
+    for entry in project.files().into_iter().filter(|e| e.editable()) {
+        match project.load(&entry.path) {
+            Ok(_) => read += 1,
+            Err(e) => failed.push(format!("{}: {e}", entry.path)),
+        }
+    }
+    eprintln!("{read} text files read inside archives");
+    assert!(read > 4000, "{read}");
+    assert!(failed.is_empty(), "{:#?}", &failed[..failed.len().min(5)]);
+}
