@@ -105,6 +105,8 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     ui.add_space(8.0);
     let mut chosen = None;
     let mut open_expert = false;
+    let mut to_ghidra = false;
+    let elf_allowed = state.elf_allowed;
     let selected = state.files.as_ref().and_then(|v| v.selected.clone());
     ui.columns(2, |columns| {
         {
@@ -203,6 +205,15 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         };
         if !shown {
             details(&mut columns[1], p, &project, node.as_ref());
+            // the game's code; unpacking it here would leave its output in the project
+            if elf_allowed
+                && node
+                    .as_ref()
+                    .is_some_and(|n| n.path.ends_with("/exefs/code.bin"))
+                && columns[1].add(outlined(p, "Code for Ghidra…")).clicked()
+            {
+                to_ghidra = true;
+            }
         }
     });
     if let Some(path) = chosen {
@@ -264,6 +275,9 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     }
     if refresh {
         state.refresh_files();
+    }
+    if to_ghidra {
+        state.choose_action(citrustool::front::actions::QuickAction::Elf);
     }
 }
 
@@ -488,4 +502,29 @@ fn find<'a>(tree: &'a [FileNode], path: &str) -> Option<&'a FileNode> {
             find(&node.children, path)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{fixture, harness, state_at};
+    use citrustool::front::actions::QuickAction;
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn the_games_code_goes_to_ghidra_from_the_files_view() {
+        let f = fixture();
+        let code = f.dir.path().join("project/0000/exefs");
+        std::fs::create_dir_all(&code).unwrap();
+        std::fs::write(code.join("code.bin"), [0u8; 16]).unwrap();
+        let mut state = state_at(&f, "project/");
+        state.elf_allowed = true;
+        let mut h = harness(state);
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.state_mut().files.as_mut().unwrap().selected = Some("0000/exefs/code.bin".into());
+        h.run();
+        h.get_by_label("Code for Ghidra…").click();
+        h.run();
+        assert_eq!(h.state().action, Some(QuickAction::Elf));
+    }
 }
