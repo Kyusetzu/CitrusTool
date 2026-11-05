@@ -494,6 +494,25 @@ pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
             }))
             .collect();
         children.push(node("Layer", vec![Value::I32(0)], layer_children));
+        // each further UV set in a layer of its own, or readers leave it out
+        for i in 1..mesh.channels.len() as i32 {
+            children.push(node(
+                "Layer",
+                vec![Value::I32(i)],
+                vec![
+                    leaf("Version", vec![Value::I32(100)]),
+                    node(
+                        "LayerElement",
+                        Vec::new(),
+                        vec![
+                            leaf("Type", vec![text("LayerElementUV")]),
+                            leaf("TypedIndex", vec![Value::I32(i)]),
+                        ],
+                    ),
+                ],
+            ));
+        }
+
         objects.push(node(
             "Geometry",
             vec![

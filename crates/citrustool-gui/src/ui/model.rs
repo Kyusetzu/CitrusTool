@@ -293,8 +293,13 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     if expert {
         pane.expert = true;
     }
-    let height = ui.available_height().clamp(180.0, 900.0) - 8.0;
-    view(ui, p, pane, threads, height);
+    // one picture at a time: two sizes would each undo the other's
+    if pane.expert {
+        ui.label(RichText::new("Shown in the expert window.").color(p.on_surface_variant));
+    } else {
+        let height = ui.available_height().clamp(180.0, 900.0) - 8.0;
+        view(ui, p, pane, threads, height);
+    }
     true
 }
 
@@ -331,6 +336,10 @@ pub(super) fn windows(ui: &mut Ui, state: &mut GuiState) {
     let ctx = ui.ctx().clone();
     let threads = state.model_threads;
     for pane in state.model_panes.iter_mut().filter(|t| t.expert) {
+        pane.finish_loading();
+        if pane.busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
         let Some(name) = pane
             .open
             .as_ref()
@@ -427,7 +436,7 @@ pub(super) fn expert(
         });
         ui.allocate_ui_with_layout(egui::vec2(right, height), column, |ui| {
             ui.set_width(right);
-            settings(ui, p, pane, &model, height);
+            settings(ui, p, pane, &model, height, threads);
         });
     });
 }
@@ -550,7 +559,14 @@ fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
 }
 
 /// The right side: the tabs and what they hold.
-fn settings(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, height: f32) {
+fn settings(
+    ui: &mut Ui,
+    p: &Palette,
+    pane: &mut ModelPane,
+    model: &Model,
+    height: f32,
+    threads: bool,
+) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -585,7 +601,7 @@ fn settings(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, heigh
         pane.export_model();
     }
     if again {
-        pane.forget();
+        pane.again(threads);
     }
 }
 
@@ -1214,5 +1230,86 @@ mod tests {
                 .next()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_says_so_and_is_not_read_again() {
+        let f = fixture();
+        let path = f.dir.path().join("project").join(FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut broken = cgfx_model();
+        // its meshes' list points nowhere
+        let at = broken.len() - 4;
+        broken.truncate(at);
+        std::fs::write(&path, &broken).unwrap();
+        let mut pane = crate::model::ModelPane::open(&f.dir.path().join("project")).unwrap();
+        pane.choose("0000/romfs/absent.bcres", true);
+        for _ in 0..200 {
+            pane.choose("0000/romfs/absent.bcres", true);
+            if pane.load_error.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(pane.load_error.is_some());
+        pane.choose("0000/romfs/absent.bcres", true);
+        assert!(!pane.busy(), "a failed file is not read again each frame");
+        assert!(pane.load_error.is_some());
+    }
+
+    #[test]
+    fn the_expert_window_alone_draws_the_model_while_it_is_open() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_file(&mut harness);
+        harness.get_by_label("Expert view…").click();
+        harness.run();
+        assert_eq!(harness.query_all_by_label("Model view").count(), 1);
+    }
+
+    #[test]
+    fn reading_again_keeps_the_window_and_the_settings() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_file(&mut harness);
+        harness.get_by_label("Expert view…").click();
+        harness.run();
+        {
+            let open = harness.state_mut().model_panes[0].open.as_mut().unwrap();
+            open.settings.wireframe = true;
+            open.tab = crate::model::Tab::Info;
+            open.camera.yaw = 1.25;
+        }
+        harness.run();
+        harness.get_by_label("Read again").click_accesskit();
+        harness.run();
+        harness.run();
+        let pane = &harness.state().model_panes[0];
+        assert!(pane.expert);
+        let open = pane.open.as_ref().unwrap();
+        assert!(open.settings.wireframe);
+        assert_eq!(open.camera.yaw, 1.25);
+    }
+
+    #[test]
+    fn a_picture_from_before_a_change_of_model_is_dropped() {
+        let painter = crate::model::Painter::default();
+        let model = std::sync::Arc::new(citrustool_model::scene::Model::default());
+        let textures = std::sync::Arc::new(citrustool_model::render::Textures::default());
+        // a picture large enough to still be on its way
+        painter.ask(
+            crate::model::Job {
+                camera: citrustool_model::render::Camera::framing(&model),
+                settings: citrustool_model::render::Settings::default(),
+                size: (2048, 2048),
+                model,
+                textures,
+            },
+            true,
+            None,
+        );
+        painter.restart();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(painter.take().is_none());
     }
 }

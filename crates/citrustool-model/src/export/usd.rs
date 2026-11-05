@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use super::{Output, Prepared, Up};
+use super::{Output, Prepared, Up, unique};
 use crate::ModelError;
 use crate::scene::MapRole;
 
@@ -34,8 +34,10 @@ pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
         "#usda 1.0\n(\n    defaultPrim = \"{root}\"\n    metersPerUnit = 1\n    upAxis = \"{}\"\n)\n\ndef Xform \"{root}\"\n{{",
         if p.up == Up::Y { "Y" } else { "Z" }
     );
-    for m in &p.materials {
-        let name = prim(&m.name);
+    // two names can come out alike once only letters, digits and `_` remain
+    let material_prims = unique(p.materials.iter().map(|m| prim(&m.name)));
+    let mesh_prims = unique(p.meshes.iter().map(|m| prim(&format!("{}_mesh", m.name))));
+    for (m, name) in p.materials.iter().zip(&material_prims) {
         let _ = writeln!(s, "    def Material \"{name}\"\n    {{");
         let _ = writeln!(
             s,
@@ -61,18 +63,14 @@ pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
                 );
             }
         }
-        if m.blend && m.slot(MapRole::Base).is_some() {
+        if (m.blend || m.cutout.is_some()) && m.slot(MapRole::Base).is_some() {
             let _ = writeln!(
                 s,
                 "            float inputs:opacity.connect = </{root}/{name}/Base.outputs:a>"
             );
-        }
-        if let Some(cut) = m.cutout.filter(|_| m.slot(MapRole::Base).is_some()) {
-            let _ = writeln!(
-                s,
-                "            float inputs:opacity.connect = </{root}/{name}/Base.outputs:a>"
-            );
-            let _ = writeln!(s, "            float inputs:opacityThreshold = {cut}");
+            if let Some(cut) = m.cutout.filter(|_| !m.blend) {
+                let _ = writeln!(s, "            float inputs:opacityThreshold = {cut}");
+            }
         }
         if m.slot(MapRole::Normal).is_some() {
             let _ = writeln!(
@@ -134,9 +132,11 @@ pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
         }
         s.push_str("    }\n");
     }
-    for mesh in &p.meshes {
-        let name = prim(&format!("{}_mesh", mesh.name));
-        let _ = writeln!(s, "    def Mesh \"{name}\"\n    {{");
+    for (mesh, name) in p.meshes.iter().zip(&mesh_prims) {
+        let _ = writeln!(
+            s,
+            "    def Mesh \"{name}\" (\n        prepend apiSchemas = [\"MaterialBindingAPI\"]\n    )\n    {{"
+        );
         let counts = vec!["3"; mesh.indices.len() / 3].join(",");
         let _ = writeln!(s, "        int[] faceVertexCounts = [{counts}]");
         let indices: Vec<String> = mesh.indices.iter().map(u32::to_string).collect();
@@ -177,7 +177,8 @@ pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
             );
         }
         let _ = writeln!(s, "        uniform token subdivisionScheme = \"none\"");
-        let material = prim(&p.materials[mesh.material].name);
+        let material = &material_prims[mesh.material];
+
         let _ = writeln!(
             s,
             "        rel material:binding = </{root}/{material}>\n    }}"

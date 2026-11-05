@@ -39,7 +39,10 @@ fn color(c: [f32; 4]) -> String {
 
 fn source(s: &mut String, id: &str, data: &str, count: usize, params: &[&str], kind: &str) {
     let _ = writeln!(s, "<source id=\"{id}\">");
-    let n = count * params.len();
+    // a matrix is one parameter of sixteen numbers
+    let stride = if kind == "matrix" { 16 } else { params.len() };
+    let n = count * stride;
+
     let array = if kind == "Name" {
         "Name_array"
     } else {
@@ -51,8 +54,7 @@ fn source(s: &mut String, id: &str, data: &str, count: usize, params: &[&str], k
     );
     let _ = writeln!(
         s,
-        "<technique_common><accessor source=\"#{id}-array\" count=\"{count}\" stride=\"{}\">",
-        params.len()
+        "<technique_common><accessor source=\"#{id}-array\" count=\"{count}\" stride=\"{stride}\">"
     );
     for p in params {
         let ty = match kind {
@@ -86,14 +88,14 @@ fn slot(s: &mut String, tag: &str, m: &PreparedMaterial, role: MapRole, fallback
 
 pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
     let mut s = String::from(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<COLLADA xmlns=\"http://www.collada.org/2005/11/COLLADASchema\" version=\"1.4.1\">\n<asset><contributor><authoring_tool>CitrusTool</authoring_tool></contributor>",
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<COLLADA xmlns=\"http://www.collada.org/2005/11/COLLADASchema\" version=\"1.4.1\">\n<asset><contributor><authoring_tool>CitrusTool</authoring_tool></contributor><created>2000-01-01T00:00:00Z</created><modified>2000-01-01T00:00:00Z</modified>",
     );
     let _ = writeln!(
         s,
         "<unit name=\"meter\" meter=\"1\"/><up_axis>{}</up_axis></asset>",
         if p.up == Up::Y { "Y_UP" } else { "Z_UP" }
     );
-    s.push_str("<library_images>\n");
+    let mut images = String::new();
     let mut seen: Vec<&str> = Vec::new();
     for slot in p.materials.iter().flat_map(|m| &m.slots) {
         if let Some(file) = &slot.file
@@ -101,13 +103,16 @@ pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
         {
             seen.push(&slot.name);
             let _ = writeln!(
-                s,
+                images,
                 "<image id=\"{0}-image\" name=\"{0}\"><init_from>{file}</init_from></image>",
                 slot.name
             );
         }
     }
-    s.push_str("</library_images>\n<library_effects>\n");
+    if !images.is_empty() {
+        let _ = writeln!(s, "<library_images>\n{images}</library_images>");
+    }
+    s.push_str("<library_effects>\n");
     for m in &p.materials {
         let _ = writeln!(s, "<effect id=\"{}-effect\"><profile_COMMON>", m.name);
         let mut done: Vec<&str> = Vec::new();
@@ -253,7 +258,7 @@ pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
     }
     s.push_str("</library_geometries>\n");
     let names: Vec<&str> = p.bones.iter().map(|b| b.name.as_str()).collect();
-    if !p.bones.is_empty() {
+    if p.meshes.iter().any(|m| !m.joints.is_empty()) {
         s.push_str("<library_controllers>\n");
         for mesh in p.meshes.iter().filter(|m| !m.joints.is_empty()) {
             let id = &mesh.name;

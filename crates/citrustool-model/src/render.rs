@@ -776,6 +776,7 @@ fn combine(mode: Combine, a: f32, b: f32, c: f32) -> f32 {
 /// The six combiner stages of `material` for one fragment.
 fn run_stages(
     stages: &[Stage; 6],
+    buffer_color: [f32; 4],
     primary: [f32; 4],
     fragment: [f32; 4],
     secondary: [f32; 4],
@@ -783,7 +784,7 @@ fn run_stages(
 ) -> [f32; 4] {
     let mut previous = [0.0; 4];
     let mut buffer = [0.0; 4];
-    let mut next_buffer = [0.0; 4];
+    let mut next_buffer = buffer_color;
     for stage in stages {
         let value = |s: Source| match s {
             Source::Primary => primary,
@@ -821,8 +822,13 @@ fn run_stages(
         }
         let alpha =
             |i: usize| input(value(stage.alpha_sources[i]), stage.alpha_operands[i], true)[0];
-        out[3] = (combine(stage.alpha_combine, alpha(0), alpha(1), alpha(2)) * stage.alpha_scale)
-            .clamp(0.0, 1.0);
+        // Dot3 RGBA gives its result to alpha too
+        out[3] = if stage.color_combine == Combine::Dot3Rgba {
+            out[0]
+        } else {
+            (combine(stage.alpha_combine, alpha(0), alpha(1), alpha(2)) * stage.alpha_scale)
+                .clamp(0.0, 1.0)
+        };
         buffer = next_buffer;
         if stage.buffer_color {
             next_buffer[..3].copy_from_slice(&out[..3]);
@@ -997,7 +1003,8 @@ impl Frame<'_> {
         } else {
             [0.0, 1.0, 0.0]
         };
-        if facing < 0.0 {
+        // a back face (positive area on screen: y runs down) is lit from its own side
+        if facing > 0.0 {
             n = scale(n, -1.0);
         }
         let lit = |albedo: [f32; 4]| {
@@ -1041,7 +1048,14 @@ impl Frame<'_> {
                         *v = (f.color[i] * fragment[i]).clamp(0.0, 1.0);
                     }
                 }
-                run_stages(&material.stages, primary, fragment, secondary, &maps)
+                run_stages(
+                    &material.stages,
+                    material.buffer_color,
+                    primary,
+                    fragment,
+                    secondary,
+                    &maps,
+                )
             }
             Shading::Textured | Shading::Unlit => {
                 let bumped = self.bumped(material, f, n, lod);
@@ -1121,6 +1135,18 @@ fn factor_of(factor: Factor, src: [f32; 4], dst: [f32; 4], constant: [f32; 4]) -
     }
 }
 
+/// A blend equation on one channel: the weighted values, or for min and max the plain ones.
+fn blended(equation: u8, source: f32, target: f32, plain_source: f32, plain_target: f32) -> f32 {
+    match equation {
+        1 => source - target,
+        2 => target - source,
+        3 => plain_source.min(plain_target),
+        4 => plain_source.max(plain_target),
+        _ => source + target,
+    }
+    .clamp(0.0, 1.0)
+}
+
 /// A horizontal band of the picture.
 struct Band<'a> {
     top: usize,
@@ -1183,9 +1209,16 @@ fn fill(band: &mut Band, tri: &Tri, frame: &Frame) {
         ),
         AlphaMode::Blend => (true, false, true, AlphaTest::Off),
     };
-    let (src_factor, dst_factor) = match settings.alpha {
-        AlphaMode::Blend => (Factor::SrcAlpha, Factor::OneMinusSrcAlpha),
-        _ => (material.blend.src, material.blend.dst),
+    let plain = crate::scene::Blend {
+        src: Factor::SrcAlpha,
+        dst: Factor::OneMinusSrcAlpha,
+        src_alpha: Factor::One,
+        dst_alpha: Factor::OneMinusSrcAlpha,
+        ..material.blend
+    };
+    let mode = match settings.alpha {
+        AlphaMode::Blend => &plain,
+        _ => &material.blend,
     };
     let inv = 1.0 / area;
     for y in lo_y as usize..=hi_y as usize {
@@ -1247,12 +1280,27 @@ fn fill(band: &mut Band, tri: &Tri, frame: &Frame) {
             }
             let out = if blend {
                 let dst = band.color[at];
-                let sf = factor_of(src_factor, color, dst, material.blend.color);
-                let df = factor_of(dst_factor, color, dst, material.blend.color);
+                let sf = factor_of(mode.src, color, dst, mode.color);
+                let df = factor_of(mode.dst, color, dst, mode.color);
+                let sa = factor_of(mode.src_alpha, color, dst, mode.color)[3];
+                let da = factor_of(mode.dst_alpha, color, dst, mode.color)[3];
                 let mut o = [0.0; 4];
-                for i in 0..4 {
-                    o[i] = (color[i] * sf[i] + dst[i] * df[i]).clamp(0.0, 1.0);
+                for i in 0..3 {
+                    o[i] = blended(
+                        mode.equation,
+                        color[i] * sf[i],
+                        dst[i] * df[i],
+                        color[i],
+                        dst[i],
+                    );
                 }
+                o[3] = blended(
+                    mode.alpha_equation,
+                    color[3] * sa,
+                    dst[3] * da,
+                    color[3],
+                    dst[3],
+                );
                 o
             } else {
                 [color[0], color[1], color[2], 1.0]
@@ -1979,6 +2027,7 @@ mod tests {
         stages[0].alpha_sources = [Source::Constant; 3];
         let out = run_stages(
             &stages,
+            [0.0; 4],
             [0.5, 1.0, 1.0, 1.0],
             [0.0; 4],
             [0.0; 4],
@@ -2043,6 +2092,67 @@ mod tests {
             assert_eq!(Shading::parse(s.key()), Some(s));
         }
         assert_eq!(Viewpoint::parse("TOP"), Some(Viewpoint::Top));
+    }
+
+    #[test]
+    fn blending_follows_its_equation_and_its_alpha_factors() {
+        assert_eq!(blended(0, 0.5, 0.25, 1.0, 1.0), 0.75);
+        assert_eq!(blended(1, 0.5, 0.25, 1.0, 1.0), 0.25);
+        assert_eq!(blended(2, 0.5, 0.25, 1.0, 1.0), 0.0);
+        assert_eq!(blended(3, 0.5, 0.25, 0.75, 0.5), 0.5);
+        assert_eq!(blended(4, 0.5, 0.25, 0.75, 0.5), 0.75);
+    }
+
+    #[test]
+    fn the_buffer_starts_with_its_colour() {
+        let mut stages = [Stage {
+            color_scale: 1.0,
+            alpha_scale: 1.0,
+            color_sources: [Source::PreviousBuffer; 3],
+            alpha_sources: [Source::PreviousBuffer; 3],
+            ..Stage::default()
+        }; 6];
+        // the first stage sees nothing yet; the second what the register said
+        stages[0].color_sources = [Source::Primary; 3];
+        let start = [0.25, 0.5, 0.75, 1.0];
+        let out = run_stages(&stages, start, [1.0; 4], [0.0; 4], [0.0; 4], &[[0.0; 4]; 3]);
+        assert_eq!(out, start);
+    }
+
+    #[test]
+    fn a_front_face_is_lit_by_its_own_normal() {
+        let m = square();
+        let s = Settings {
+            shading: Shading::Normals,
+            ..flat()
+        };
+        let image = render(&m, &Textures::default(), &front(&m), &s, 32, 32);
+        // a normal towards +Z shows blue-dominant
+        let [r, g, b, _] = image.pixels[16 * 32 + 16];
+        assert!(b > 240 && r < 140 && g < 140, "{r} {g} {b}");
+    }
+
+    #[test]
+    fn dot3_rgba_writes_alpha_too() {
+        let mut stages = [Stage {
+            color_scale: 1.0,
+            alpha_scale: 1.0,
+            color_sources: [Source::Previous; 3],
+            alpha_sources: [Source::Previous; 3],
+            ..Stage::default()
+        }; 6];
+        stages[0].color_sources = [Source::Primary, Source::Primary, Source::Primary];
+        stages[0].color_combine = Combine::Dot3Rgba;
+        stages[0].alpha_sources = [Source::Constant; 3];
+        let out = run_stages(
+            &stages,
+            [0.0; 4],
+            [1.0, 0.5, 0.5, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            &[[0.0; 4]; 3],
+        );
+        assert_eq!(out, [1.0, 1.0, 1.0, 1.0]);
     }
 
     #[test]

@@ -156,6 +156,7 @@ fn build(
         );
         let mut extra = String::new();
         let mut extras: Vec<String> = Vec::new();
+        let (mut base, mut normal, mut emission) = (false, false, false);
         for slot in &m.slots {
             let Some(index) = texture_index(slot) else {
                 continue;
@@ -163,19 +164,26 @@ fn build(
             let channel = slot.channel.unwrap_or(0);
             let info = format!("{{\"index\":{index},\"texCoord\":{channel}}}");
             match slot.role {
-                MapRole::Base => {
+                MapRole::Base if !base => {
+                    base = true;
                     let _ = write!(pbr, ",\"baseColorTexture\":{info}");
                 }
-                MapRole::Normal => {
+                MapRole::Normal if !normal => {
+                    normal = true;
                     let _ = write!(extra, ",\"normalTexture\":{info}");
                 }
-                MapRole::Emission => {
+                MapRole::Emission if !emission => {
+                    emission = true;
                     let _ = write!(
                         extra,
                         ",\"emissiveTexture\":{info},\"emissiveFactor\":[1,1,1]"
                     );
                 }
-                role => extras.push(format!("{}:{info}", json_string(role.word()))),
+                // what glTF has no slot for keeps its texture, named by what it is
+                role => extras.push(format!(
+                    "{{\"role\":{},\"index\":{index},\"texCoord\":{channel}}}",
+                    json_string(role.word())
+                )),
             }
         }
         if !m
@@ -201,7 +209,7 @@ fn build(
             extra.push_str(",\"doubleSided\":true");
         }
         if !extras.is_empty() {
-            let _ = write!(extra, ",\"extras\":{{\"maps\":{{{}}}}}", extras.join(","));
+            let _ = write!(extra, ",\"extras\":{{\"maps\":[{}]}}", extras.join(","));
         }
         materials.push(format!(
             "{{\"name\":{},\"pbrMetallicRoughness\":{{{pbr}}}{extra}}}",
@@ -337,9 +345,8 @@ fn build(
         let a = b.accessor(&floats(&inverse), None, 5126, "MAT4", p.bones.len(), "");
         let joints: Vec<String> = (0..p.bones.len()).map(|i| i.to_string()).collect();
         format!(
-            ",\"skins\":[{{\"inverseBindMatrices\":{a},\"joints\":[{}],\"skeleton\":{}}}]",
-            joints.join(","),
-            roots.first().copied().unwrap_or(0)
+            ",\"skins\":[{{\"inverseBindMatrices\":{a},\"joints\":[{}]}}]",
+            joints.join(",")
         )
     };
     for (i, mesh) in p.meshes.iter().enumerate() {

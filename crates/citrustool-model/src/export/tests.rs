@@ -351,6 +351,215 @@ fn hidden_meshes_stay_out_and_an_empty_export_says_so() {
 }
 
 #[test]
+fn euler_angles_hold_straight_up_and_down() {
+    for y in [std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2] {
+        let bone = Bone {
+            scale: [1.0; 3],
+            rotation: [0.5, y, 0.0],
+            ..Bone::default()
+        };
+        let m = crate::cgfx::local_matrix(&bone);
+        let again = crate::cgfx::local_matrix(&Bone {
+            scale: [1.0; 3],
+            rotation: euler(&m),
+            ..Bone::default()
+        });
+        for r in 0..3 {
+            for c in 0..3 {
+                assert!((m[r][c] - again[r][c]).abs() < 1e-3, "{y} {r} {c}");
+            }
+        }
+    }
+}
+
+#[test]
+fn collada_declares_the_bind_poses_as_matrices() {
+    let out = export_as(Format::Dae);
+    let s = String::from_utf8(named(&out, ".dae").bytes.clone()).unwrap();
+    assert!(
+        s.contains("id=\"body-poses-array\" count=\"32\""),
+        "two bones of 16"
+    );
+    assert!(s.contains("count=\"2\" stride=\"16\""));
+    assert!(s.contains("<created>"));
+    assert!(s.contains("<modified>"));
+}
+
+/// Whether a bone's transform is a rotation and a place alone.
+fn rigid(m: &[[f32; 4]; 3]) -> bool {
+    let column = |c: usize| [m[0][c], m[1][c], m[2][c]];
+    let (x, y, z) = (column(0), column(1), column(2));
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = [
+        x[1] * y[2] - x[2] * y[1],
+        x[2] * y[0] - x[0] * y[2],
+        x[0] * y[1] - x[1] * y[0],
+    ];
+    (dot(x, x) - 1.0).abs() < 1e-3
+        && (dot(y, y) - 1.0).abs() < 1e-3
+        && dot(x, y).abs() < 1e-3
+        && (dot(cross, z) - 1.0).abs() < 1e-3
+}
+
+#[test]
+fn scaled_mirrored_and_empty_bones_export_as_rigid_ones() {
+    let (mut m, t) = model();
+    // scaled, mirrored, sheared under a parent of other scales, and scaled to nothing
+    m.bones[0].world = [
+        [2.0, 0.0, 0.0, 1.0],
+        [0.0, 3.0, 0.0, 0.0],
+        [0.0, 0.0, 0.5, 0.0],
+    ];
+    m.bones[1].world = [
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.2, 2.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    m.bones.push(Bone {
+        name: "gone".into(),
+        parent: Some(1),
+        world: [
+            [0.0, 0.0, 0.0, 5.0],
+            [0.0, 0.0, 0.0, 6.0],
+            [0.0, 0.0, 0.0, 7.0],
+        ],
+        ..Bone::default()
+    });
+    let (p, _, _) = prepare(&m, &t, &Options::default(), &[]).unwrap();
+    for b in &p.bones {
+        assert!(rigid(&b.world), "{} {:?}", b.name, b.world);
+        assert!(rigid(&b.local), "{} {:?}", b.name, b.local);
+    }
+    // the places stay
+    assert_eq!(p.bones[2].world[0][3], 5.0);
+    assert_eq!(p.bones[0].world[0][3], 1.0);
+}
+
+#[test]
+fn a_mesh_without_triangles_stays_out() {
+    let (mut m, t) = model();
+    m.meshes.push(Mesh {
+        name: "empty".into(),
+        visible: true,
+        ..Mesh::default()
+    });
+    for format in Format::ALL {
+        let options = Options {
+            format,
+            ..Options::default()
+        };
+        let (p, _, _) = prepare(&m, &t, &options, &[]).unwrap();
+        assert_eq!(p.meshes.len(), 1, "{format:?}");
+    }
+}
+
+#[test]
+fn unique_names_stay_unique_with_a_name_that_looks_numbered() {
+    let names = ["a", "a", "a_2", "A"].map(String::from);
+    let out = unique(names.into_iter());
+    let mut lower: Vec<String> = out.iter().map(|n| n.to_ascii_lowercase()).collect();
+    lower.sort();
+    lower.dedup();
+    assert_eq!(lower.len(), 4, "{out:?}");
+}
+
+#[test]
+fn two_maps_of_one_role_both_stay_in_gltf() {
+    let (mut m, t) = model();
+    let mut detail = m.materials[0].maps[0].clone().unwrap();
+    detail.role = MapRole::Detail;
+    m.materials[0].maps[1] = Some(detail.clone());
+    m.materials[0].maps[2] = Some(detail);
+    let options = Options {
+        format: Format::Gltf,
+        ..Options::default()
+    };
+    let (out, _) = files(&m, &t, &options, &[]).unwrap();
+    let json = String::from_utf8(named(&out, ".gltf").bytes.clone()).unwrap();
+    assert!(
+        !json.contains("\"skeleton\""),
+        "several roots have no one skeleton"
+    );
+    assert!(json.contains("\"maps\":[{\"role\":\"Detail\""), "{json}");
+}
+
+#[test]
+fn zero_normals_become_unit_vectors() {
+    let (mut m, t) = model();
+    m.meshes[0].normals[0] = [0.0; 3];
+    let (p, _, _) = prepare(&m, &t, &Options::default(), &[]).unwrap();
+    let n = p.meshes[0].normals[0];
+    assert!((n[0] * n[0] + n[1] * n[1] + n[2] * n[2] - 1.0).abs() < 1e-5);
+}
+
+#[test]
+fn collada_without_textures_or_skin_leaves_empty_libraries_out() {
+    let (mut m, t) = model();
+    m.bones.clear();
+    m.meshes[0].joints.clear();
+    m.meshes[0].weights.clear();
+    let options = Options {
+        format: Format::Dae,
+        textures: false,
+        ..Options::default()
+    };
+    let (out, _) = files(&m, &t, &options, &[]).unwrap();
+    let s = String::from_utf8(named(&out, ".dae").bytes.clone()).unwrap();
+    assert!(!s.contains("library_images"));
+    assert!(!s.contains("library_controllers"));
+}
+
+#[test]
+fn collada_ids_start_with_a_letter_or_underscore() {
+    let (mut m, t) = model();
+    m.meshes[0].name = "0body".into();
+    m.bones[0].name = "1root".into();
+    m.materials[0].name = "2mat".into();
+    let options = Options {
+        format: Format::Dae,
+        ..Options::default()
+    };
+    let (out, _) = files(&m, &t, &options, &[]).unwrap();
+    let s = String::from_utf8(named(&out, ".dae").bytes.clone()).unwrap();
+    assert!(s.contains("id=\"_0body-mesh\""));
+    assert!(s.contains("id=\"_1root\""));
+    assert!(s.contains("id=\"_2mat-material\""));
+}
+
+#[test]
+fn usd_binds_with_its_api_and_one_opacity() {
+    let (mut m, t) = model();
+    m.materials[0].blend.enabled = true;
+    m.materials[0].alpha_test = crate::scene::AlphaTest::Greater(10);
+    let options = Options {
+        format: Format::Usda,
+        ..Options::default()
+    };
+    let (out, _) = files(&m, &t, &options, &[]).unwrap();
+    let s = String::from_utf8(named(&out, ".usda").bytes.clone()).unwrap();
+    assert_eq!(s.matches("inputs:opacity.connect").count(), 1);
+    assert!(s.contains("prepend apiSchemas = [\"MaterialBindingAPI\"]"));
+}
+
+#[test]
+fn fbx_gives_every_uv_set_a_layer() {
+    let (mut m, t) = model();
+    let mut second = m.materials[0].maps[0].clone().unwrap();
+    second.role = MapRole::Detail;
+    second.matrix = [[1.0, 0.0, 0.5], [0.0, 1.0, 0.0]];
+    m.materials[0].maps[1] = Some(second);
+    let options = Options {
+        format: Format::Fbx,
+        ..Options::default()
+    };
+    let (out, _) = files(&m, &t, &options, &[]).unwrap();
+    let b = &named(&out, ".fbx").bytes;
+    // a Layer record: its name, then a value I (an i32) of 1
+    let wanted = [b"Layer".as_slice(), b"I", &1i32.to_le_bytes()].concat();
+    assert!(b.windows(wanted.len()).any(|w| w == wanted));
+}
+
+#[test]
 fn every_target_has_options_and_a_key() {
     for t in Target::ALL {
         assert_eq!(Target::parse(t.key()), Some(t));

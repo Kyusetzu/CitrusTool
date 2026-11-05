@@ -24,6 +24,9 @@ const MAX_BONES: usize = 4096;
 /// A bone's flag: it does not inherit its parent's scale (Maya's segment scale compensation).
 const SEGMENT_SCALE: u32 = 1 << 5;
 const MAX_VERTICES: usize = 1 << 22;
+/// Indices of one model. The largest real model has far fewer; lists that point at one big part
+/// many times must not unpack to more than this.
+const MAX_INDICES: usize = 1 << 24;
 
 fn bad(why: impl Into<String>) -> ModelError {
     ModelError::format(WHAT, why)
@@ -177,9 +180,14 @@ fn model(r: &Reader, at: usize, name: &str) -> Option<Model> {
     }
     let shapes = r.pointers(at + 0xC4)?;
     let mut meshes = Vec::new();
+    let mut total = 0;
     for (i, m) in r.pointers(at + 0xB4)?.into_iter().enumerate() {
         let shape = *shapes.get(usize::try_from(r.i32(m + 0x18)?).ok()?)?;
         let mut mesh = shape_mesh(r, shape, &bones)?;
+        total += mesh.indices.len();
+        if total > MAX_INDICES {
+            return None;
+        }
         mesh.material = usize::try_from(r.i32(m + 0x1C)?).ok()?;
         if mesh.material >= materials.len() {
             return None;
@@ -210,6 +218,10 @@ fn bones(r: &Reader, skeleton: usize) -> Option<Vec<Bone>> {
     for (name, at) in dict {
         let index = usize::try_from(r.i32(at + 8)?).ok()?;
         *compensates.get_mut(index)? = r.u32(at + 4)? & SEGMENT_SCALE != 0;
+        let parts = [r.vec3(at + 0x20)?, r.vec3(at + 0x2C)?, r.vec3(at + 0x38)?];
+        if parts.iter().flatten().any(|v| !v.is_finite()) {
+            return None;
+        }
         let parent = r.i32(at + 0xC)?;
         *bones.get_mut(index)? = Bone {
             name,
@@ -435,6 +447,9 @@ fn triangles(r: &Reader, face: usize, out: &mut Vec<u32>) -> Option<()> {
         } else {
             raw.iter().map(|&b| u32::from(b)).collect()
         };
+        if out.len().saturating_add(list.len().saturating_mul(3)) > MAX_INDICES {
+            return None;
+        }
         match mode {
             0 => out.extend(list.chunks_exact(3).flatten()),
             1 => {
@@ -485,6 +500,9 @@ fn shape_mesh(r: &Reader, shape: usize, bones: &[Bone]) -> Option<Mesh> {
         let mut indices = Vec::new();
         for face in r.pointers(sub + 0xC)? {
             triangles(r, face, &mut indices)?;
+        }
+        if mesh.indices.len().saturating_add(indices.len()) > MAX_INDICES {
+            return None;
         }
         let mut seen: HashMap<u32, u32> = HashMap::new();
         for index in indices {
@@ -542,6 +560,9 @@ fn shape_mesh(r: &Reader, shape: usize, bones: &[Bone]) -> Option<Mesh> {
                     });
                 }
             }
+            if p.iter().any(|v| !v.is_finite()) {
+                return None;
+            }
             mesh.positions.push(p);
             if let Some(n) = n {
                 mesh.normals.push([n[0], n[1], n[2]]);
@@ -566,10 +587,19 @@ fn shape_mesh(r: &Reader, shape: usize, bones: &[Bone]) -> Option<Mesh> {
                 }
             }
             if skinned {
+                // vertices of a sub-mesh before this one, without bones, hang on the root
+                mesh.joints.resize(mesh.positions.len() - 1, [0; 4]);
+                mesh.weights
+                    .resize(mesh.positions.len() - 1, [1.0, 0.0, 0.0, 0.0]);
                 mesh.joints.push(joints);
                 mesh.weights.push(weights);
             }
         }
+    }
+    if !mesh.joints.is_empty() {
+        mesh.joints.resize(mesh.positions.len(), [0; 4]);
+        mesh.weights
+            .resize(mesh.positions.len(), [1.0, 0.0, 0.0, 0.0]);
     }
     Some(mesh)
 }
@@ -723,12 +753,20 @@ fn material(r: &Reader, at: usize, name: String) -> Option<Material> {
         enabled: matches!(blend_mode, 1 | 2),
         src: Factor::One,
         dst: Factor::Zero,
+        src_alpha: Factor::One,
+        dst_alpha: Factor::Zero,
+        equation: 0,
+        alpha_equation: 0,
         color: blend_color,
     };
     for (reg, value) in registers(&words(r, at + 0x140, 6)?) {
         if reg == 0x101 {
+            blend.equation = (value & 7) as u8;
+            blend.alpha_equation = ((value >> 8) & 7) as u8;
             blend.src = factor(value >> 16);
             blend.dst = factor(value >> 20);
+            blend.src_alpha = factor(value >> 24);
+            blend.dst_alpha = factor(value >> 28);
         }
     }
     let mut out = Material {
@@ -841,6 +879,10 @@ fn material(r: &Reader, at: usize, name: String) -> Option<Material> {
                     };
                 }
                 0xE0 => update = value,
+                0xFD => {
+                    let byte = |shift: u32| ((value >> shift) & 0xFF) as f32 / 255.0;
+                    out.buffer_color = [byte(0), byte(8), byte(16), byte(24)];
+                }
                 _ => {}
             }
         }
@@ -1085,6 +1127,39 @@ mod tests {
         assert_eq!(lut.values.len(), 256);
         assert_eq!(lut.values[0], 1.0);
         assert!((lut.values[128] - 128.0 / 255.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_file_that_unpacks_to_too_much_is_refused() {
+        let bytes = crate::testing::cgfx_aliased(600, 60_000);
+        let started = std::time::Instant::now();
+        assert!(models(&bytes).is_err());
+        assert!(started.elapsed().as_secs() < 20);
+    }
+
+    #[test]
+    fn a_long_name_is_refused() {
+        let mut bytes = b"\x04\0\0\0".to_vec();
+        bytes.extend(vec![b'a'; 8192]);
+        bytes.push(0);
+        assert!(Reader::new(&bytes).name(0).is_none());
+    }
+
+    #[test]
+    fn every_vertex_has_its_bones_when_only_some_sub_meshes_do() {
+        let m = models(&crate::testing::cgfx_half_skinned())
+            .unwrap()
+            .remove(0);
+        let mesh = &m.meshes[0];
+        assert_eq!(mesh.positions.len(), 6);
+        assert_eq!(mesh.joints.len(), 6);
+        assert_eq!(mesh.weights.len(), 6);
+        assert_eq!(mesh.weights[0], [1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_place_that_is_not_a_number_is_refused() {
+        assert!(models(&crate::testing::cgfx_not_finite()).is_err());
     }
 
     #[test]

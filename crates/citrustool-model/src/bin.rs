@@ -67,7 +67,8 @@ impl<'a> Reader<'a> {
 
     pub fn c_string(&self, at: usize) -> Option<String> {
         let rest = self.bytes.get(at..)?;
-        let end = rest.iter().position(|&c| c == 0)?;
+        // no name is this long: many names sharing one long string must not fill the memory
+        let end = rest.iter().take(4096).position(|&c| c == 0)?;
         Some(String::from_utf8_lossy(&rest[..end]).into_owned())
     }
 

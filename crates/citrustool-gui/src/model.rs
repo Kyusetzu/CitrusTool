@@ -19,12 +19,12 @@ use crate::state::{GuiState, Status};
 const PANES: usize = 2;
 
 /// What a picture is drawn from.
-struct Job {
-    model: Arc<Model>,
-    textures: Arc<Textures>,
-    camera: Camera,
-    settings: Settings,
-    size: (usize, usize),
+pub struct Job {
+    pub model: Arc<Model>,
+    pub textures: Arc<Textures>,
+    pub camera: Camera,
+    pub settings: Settings,
+    pub size: (usize, usize),
 }
 
 /// What the drawing thread and the window share.
@@ -33,6 +33,8 @@ struct Drawing {
     next: Option<Job>,
     running: bool,
     done: Option<Image>,
+    /// Counts changes of what is shown: a picture of an earlier one is dropped.
+    generation: u64,
 }
 
 /// Draws pictures: the newest asked for wins, and at most one thread runs.
@@ -42,7 +44,17 @@ pub struct Painter {
 }
 
 impl Painter {
-    fn ask(&self, job: Job, threads: bool, wake: Option<eframe::egui::Context>) {
+    /// Forgets what was asked: from now on only new pictures count.
+    pub fn restart(&self) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.generation += 1;
+            s.next = None;
+            s.done = None;
+        }
+    }
+
+    /// Asks for a picture; the newest asked for wins.
+    pub fn ask(&self, job: Job, threads: bool, wake: Option<eframe::egui::Context>) {
         if !threads {
             let image = render(
                 &job.model,
@@ -68,10 +80,10 @@ impl Painter {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             loop {
-                let job = {
+                let (job, generation) = {
                     let Ok(mut s) = shared.lock() else { return };
                     match s.next.take() {
-                        Some(job) => job,
+                        Some(job) => (job, s.generation),
                         None => {
                             s.running = false;
                             return;
@@ -86,7 +98,9 @@ impl Painter {
                     job.size.0,
                     job.size.1,
                 );
-                if let Ok(mut s) = shared.lock() {
+                if let Ok(mut s) = shared.lock()
+                    && s.generation == generation
+                {
                     s.done = Some(image);
                 }
                 if let Some(ctx) = &wake {
@@ -210,9 +224,26 @@ impl ModelPane {
         self.finish_loading();
         let is_open = self.open.as_ref().is_some_and(|o| o.path == path);
         let is_loading = self.loading.as_ref().is_some_and(|(p, _)| p == path);
-        if is_open || is_loading {
+        // a file that failed stays failed until asked for again: not read anew each frame
+        let failed = self.load_error.as_ref().is_some_and(|(p, _)| p == path);
+        if is_open || is_loading || failed {
             return;
         }
+        self.start_loading(path, threads);
+    }
+
+    /// Reads the open file and its textures from disk again, keeping the view as it is.
+    pub fn again(&mut self, threads: bool) {
+        let Some(path) = self.open.as_ref().map(|o| o.path.clone()) else {
+            return;
+        };
+        if let Ok(mut i) = self.index.lock() {
+            *i = None;
+        }
+        self.start_loading(&path, threads);
+    }
+
+    fn start_loading(&mut self, path: &str, threads: bool) {
         self.load_error = None;
         let slot = Arc::new(Mutex::new(None));
         self.loading = Some((path.to_string(), slot.clone()));
@@ -231,7 +262,8 @@ impl ModelPane {
         self.finish_loading();
     }
 
-    fn finish_loading(&mut self) {
+    /// Takes a file that has finished loading.
+    pub fn finish_loading(&mut self) {
         let Some((path, slot)) = &self.loading else {
             return;
         };
@@ -250,12 +282,24 @@ impl ModelPane {
     }
 
     fn show(&mut self, path: String, loaded: Loaded) {
+        self.painter.restart();
+
         let Some(first) = loaded.models.first().cloned() else {
             self.open = None;
             self.load_error = Some((path, "this file holds no model".into()));
             return;
         };
+        // the same file read again: all stays but what was read
+        if let Some(open) = self.open.as_mut().filter(|o| o.path == path) {
+            open.selected = open.selected.min(loaded.models.len() - 1);
+            open.models = loaded.models;
+            open.textures = loaded.textures;
+            open.asked = None;
+            open.map_picture = None;
+            return;
+        }
         // what was chosen for the last file holds for the next
+
         let (settings, options, target, tab, turntable) = match self.open.take() {
             Some(o) => {
                 let mut settings = o.settings;
@@ -312,7 +356,10 @@ impl ModelPane {
         let Some(model) = open.models.get(i).cloned() else {
             return;
         };
+        self.painter.restart();
         open.selected = i;
+        open.asked = None;
+        open.picture = None;
         open.camera = Camera::framing(&model);
         open.settings.hidden.clear();
         open.map = None;
@@ -409,15 +456,6 @@ impl ModelPane {
             Ok(()) => Status::Info(format!("Saved {}", target.display())),
             Err(why) => Status::Error(format!("Cannot save the picture: {why}")),
         });
-    }
-
-    /// Reads the file again: a texture of it may have changed.
-    pub fn forget(&mut self) {
-        self.open = None;
-        self.load_error = None;
-        if let Ok(mut i) = self.index.lock() {
-            *i = None;
-        }
     }
 }
 

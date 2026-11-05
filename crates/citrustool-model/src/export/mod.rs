@@ -9,7 +9,8 @@ mod obj;
 mod simple;
 mod usd;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
 use std::path::{Path, PathBuf};
 
 use crate::ModelError;
@@ -427,19 +428,58 @@ pub fn safe_name(name: &str) -> String {
 }
 
 /// `names` made unique by a number.
-fn unique(names: impl Iterator<Item = String>) -> Vec<String> {
-    let mut seen: HashMap<String, usize> = HashMap::new();
+pub(crate) fn unique(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut taken: HashSet<String> = HashSet::new();
     names
         .map(|n| {
-            let count = seen.entry(n.to_ascii_lowercase()).or_insert(0);
-            *count += 1;
-            if *count == 1 {
-                n
-            } else {
-                format!("{n}_{count}")
+            let mut name = n.clone();
+            let mut count = 1;
+            while !taken.insert(name.to_ascii_lowercase()) {
+                count += 1;
+                name = format!("{n}_{count}");
             }
+            name
         })
         .collect()
+}
+
+/// A name as a COLLADA id, which may not start with a digit.
+fn identifier(name: String, format: Format) -> String {
+    if format == Format::Dae && !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        format!("_{name}")
+    } else {
+        name
+    }
+}
+
+/// A bone's transform as a rotation and a place alone. The export holds the bind pose, where the
+/// vertices are already in the model's space, so a bone's scale changes nothing, and editors
+/// cannot hold everything a game's can: a mirrored axis, a sheared one, or a bone scaled to nothing.
+fn rigid(m: &[[f32; 4]; 3]) -> [[f32; 4]; 3] {
+    let unit = |v: [f32; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        (l > 1e-6).then(|| [v[0] / l, v[1] / l, v[2] / l])
+    };
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let x = unit([m[0][0], m[1][0], m[2][0]]).unwrap_or([1.0, 0.0, 0.0]);
+    let upright = |v: [f32; 3]| {
+        let d = dot(v, x);
+        unit([v[0] - x[0] * d, v[1] - x[1] * d, v[2] - x[2] * d])
+    };
+    let y = upright([m[0][1], m[1][1], m[2][1]])
+        .or_else(|| upright([0.0, 1.0, 0.0]))
+        .or_else(|| upright([0.0, 0.0, 1.0]))
+        .unwrap_or([0.0, 1.0, 0.0]);
+    let z = [
+        x[1] * y[2] - x[2] * y[1],
+        x[2] * y[0] - x[0] * y[2],
+        x[0] * y[1] - x[1] * y[0],
+    ];
+    [
+        [x[0], y[0], z[0], m[0][3]],
+        [x[1], y[1], z[1], m[1][3]],
+        [x[2], y[2], z[2], m[2][3]],
+    ]
 }
 
 /// The inverse of a rigid or scaled transform.
@@ -503,9 +543,9 @@ pub(crate) fn euler(m: &[[f32; 4]; 3]) -> [f32; 3] {
     if r20.abs() < 0.9999 {
         [r21.atan2(r22), y, r10.atan2(r00)]
     } else {
-        // straight up or down: X and Z turn about the same line
+        // straight up or down: X and Z turn about the same line, by Y's sign
         let (r01, r11) = (m[0][1] / sy, m[1][1] / sy);
-        [(-r01).atan2(r11), y, 0.0]
+        [(r01 * -r20.signum()).atan2(r11), y, 0.0]
     }
 }
 
@@ -630,6 +670,12 @@ pub(crate) fn prepare(
         let mut own: Vec<(usize, [[f32; 3]; 2])> = Vec::new();
         let mut slots = Vec::new();
         for map in m.maps.iter().flatten() {
+            let found = files.files.get(&map.texture);
+            // the file's own stem: two names that come out alike stay apart here too
+            let stem = found
+                .and_then(|f| f.0.rsplit('/').next())
+                .and_then(|f| f.strip_suffix(".png"))
+                .map_or_else(|| safe_name(&map.texture), str::to_string);
             let channel = if map.mapping == Mapping::Uv {
                 let key = (map.uv_set, map.matrix);
                 Some(own.iter().position(|k| *k == key).unwrap_or_else(|| {
@@ -639,12 +685,12 @@ pub(crate) fn prepare(
             } else {
                 None
             };
-            let found = files.files.get(&map.texture);
             slots.push(Slot {
                 role: map.role,
                 file: found.map(|f| f.0.clone()),
                 alpha_file: found.and_then(|f| f.1.clone()),
-                name: safe_name(&map.texture),
+                name: identifier(stem, options.format),
+
                 channel,
                 mapping: map.mapping,
                 wrap_u: map.wrap_u,
@@ -658,7 +704,7 @@ pub(crate) fn prepare(
             _ => None,
         };
         materials.push(PreparedMaterial {
-            name,
+            name: identifier(name, options.format),
             diffuse: m.diffuse,
             ambient: m.ambient,
             specular: m.specular,
@@ -674,6 +720,7 @@ pub(crate) fn prepare(
         .iter()
         .enumerate()
         .filter(|(i, m)| !hidden.contains(i) && (options.hidden_meshes || m.visible))
+        .filter(|(_, m)| !m.indices.is_empty())
         .map(|(_, m)| m)
         .collect();
     let mesh_names = unique(chosen.iter().map(|m| safe_name(&m.name)));
@@ -683,7 +730,7 @@ pub(crate) fn prepare(
     let mut meshes = Vec::new();
     for (mesh, name) in chosen.into_iter().zip(mesh_names) {
         let mut out = PreparedMesh {
-            name,
+            name: identifier(name, options.format),
             material: mesh.material,
             indices: mesh.indices.clone(),
             positions: mesh
@@ -697,14 +744,14 @@ pub(crate) fn prepare(
             out.normals = mesh
                 .normals
                 .iter()
-                .map(|&p| normalized(converted_direction(p, up)))
+                .map(|&p| unit_or(converted_direction(p, up), [0.0, 0.0, 1.0]))
                 .collect();
         }
         if options.tangents && options.normals {
             out.tangents = mesh
                 .tangents
                 .iter()
-                .map(|&p| normalized(converted_direction(p, up)))
+                .map(|&p| unit_or(converted_direction(p, up), [1.0, 0.0, 0.0]))
                 .collect();
         }
         if colors {
@@ -747,9 +794,9 @@ pub(crate) fn prepare(
         let names = unique(model.bones.iter().map(|b| safe_name(&b.name)));
         for (bone, name) in model.bones.iter().zip(names) {
             bones.push(PreparedBone {
-                name,
+                name: identifier(name, options.format),
                 parent: bone.parent,
-                world: converted_matrix(&bone.world, up, s),
+                world: rigid(&converted_matrix(&bone.world, up, s)),
                 local: [[0.0; 4]; 3],
                 inverse: [[0.0; 4]; 3],
             });
@@ -775,7 +822,16 @@ pub(crate) fn prepare(
     ))
 }
 
-fn normalized(a: [f32; 3]) -> [f32; 3] {
+/// A unit vector, or `fallback` for one of no length.
+fn unit_or(a: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if a.iter().map(|v| v * v).sum::<f32>() > 1e-12 {
+        normalized(a)
+    } else {
+        fallback
+    }
+}
+
+pub(crate) fn normalized(a: [f32; 3]) -> [f32; 3] {
     let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
     if l > 1e-9 {
         [a[0] / l, a[1] / l, a[2] / l]

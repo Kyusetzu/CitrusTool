@@ -423,6 +423,79 @@ pub fn cgfx_model() -> Vec<u8> {
     f.b
 }
 
+/// A file whose model lists one shape's big sub-mesh many times over: small on disk, huge unpacked.
+pub fn cgfx_aliased(lists: usize, indices: usize) -> Vec<u8> {
+    let mut f = File::default();
+    f.b.extend_from_slice(b"CGFX\xff\xfe\x14\x00");
+    f.b.resize(0x14, 0);
+    f.b.extend_from_slice(b"DATA");
+    f.b.resize(0x14 + 8 + 128, 0);
+    let raw = floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    let a = [f.attribute(0, 0x1406, 3, 1.0, 0)];
+    let buffer = f.interleaved(12, &raw, &a);
+    let list: Vec<u16> = (0..indices).map(|i| (i % 3) as u16).collect();
+    let sub = f.sub_mesh(&[], 0, 0, &list, true);
+    let subs = vec![sub; lists];
+    let shape = f.shape([0.0, 0.0, 0.0], &subs, &[buffer]);
+    let mesh = f.mesh("big", 0, 0, 1, 0);
+    let material = f.material();
+    let model = f.record(0xE4, 0x4000_0012, b"CMDL", "big");
+    f.list(model + 0xB4, &[mesh]);
+    f.dict(model + 0xBC, &[("m", material)]);
+    f.list(model + 0xC4, &[shape]);
+    f.dict(0x14 + 8, &[("big", model)]);
+    f.b
+}
+
+/// A file whose one shape has a sub-mesh without bones and then one with them.
+pub fn cgfx_half_skinned() -> Vec<u8> {
+    let mut f = File::default();
+    f.b.extend_from_slice(b"CGFX\xff\xfe\x14\x00");
+    f.b.resize(0x14, 0);
+    f.b.extend_from_slice(b"DATA");
+    f.b.resize(0x14 + 8 + 128, 0);
+    let raw = floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]);
+    let a = [f.attribute(0, 0x1406, 3, 1.0, 0)];
+    let buffer = f.interleaved(12, &raw, &a);
+    let plain = f.sub_mesh(&[], 0, 0, &[0, 1, 2], false);
+    let skinned = f.sub_mesh(&[0], 1, 0, &[1, 2, 3], false);
+    let shape = f.shape([0.0, 0.0, 0.0], &[plain, skinned], &[buffer]);
+    let mesh = f.mesh("half", 0, 0, 1, 0);
+    let material = f.material();
+    let root = f.bone("root", 0, -1, [0.0, 0.0, 0.0]);
+    let skeleton = f.record(0x2C, 0x0200_0000, b"SOBJ", "");
+    f.dict(skeleton + 0x18, &[("root", root)]);
+    let model = f.record(0xE4, 0x4000_0092, b"CMDL", "half");
+    f.list(model + 0xB4, &[mesh]);
+    f.dict(model + 0xBC, &[("m", material)]);
+    f.list(model + 0xC4, &[shape]);
+    f.link(model + 0xE0, skeleton);
+    f.dict(0x14 + 8, &[("half", model)]);
+    f.b
+}
+
+/// A file with a mesh at an impossible place.
+pub fn cgfx_not_finite() -> Vec<u8> {
+    let mut f = File::default();
+    f.b.extend_from_slice(b"CGFX\xff\xfe\x14\x00");
+    f.b.resize(0x14, 0);
+    f.b.extend_from_slice(b"DATA");
+    f.b.resize(0x14 + 8 + 128, 0);
+    let raw = floats(&[f32::INFINITY, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    let a = [f.attribute(0, 0x1406, 3, 1.0, 0)];
+    let buffer = f.interleaved(12, &raw, &a);
+    let sub = f.sub_mesh(&[], 0, 0, &[0, 1, 2], false);
+    let shape = f.shape([0.0, 0.0, 0.0], &[sub], &[buffer]);
+    let mesh = f.mesh("far", 0, 0, 1, 0);
+    let material = f.material();
+    let model = f.record(0xE4, 0x4000_0012, b"CMDL", "far");
+    f.list(model + 0xB4, &[mesh]);
+    f.dict(model + 0xBC, &[("m", material)]);
+    f.list(model + 0xC4, &[shape]);
+    f.dict(0x14 + 8, &[("far", model)]);
+    f.b
+}
+
 /// A file with `model`'s texture only, for a project where they live apart.
 pub fn cgfx_textures_only() -> Vec<u8> {
     let mut f = File::default();

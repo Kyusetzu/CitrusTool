@@ -225,6 +225,11 @@ pub struct Blend {
     pub enabled: bool,
     pub src: Factor,
     pub dst: Factor,
+    pub src_alpha: Factor,
+    pub dst_alpha: Factor,
+    /// 0 add, 1 subtract (source − target), 2 reverse subtract, 3 min, 4 max.
+    pub equation: u8,
+    pub alpha_equation: u8,
     pub color: [f32; 4],
 }
 
@@ -273,6 +278,8 @@ pub struct Material {
     /// Up to three maps, by texture unit.
     pub maps: [Option<TextureMap>; 3],
     pub stages: [Stage; 6],
+    /// What the combiner buffer holds before the first stage.
+    pub buffer_color: [f32; 4],
     pub fragment_lighting: bool,
     pub vertex_lighting: bool,
     pub hemisphere_lighting: bool,

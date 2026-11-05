@@ -1,7 +1,7 @@
 //! The models of an unpacked project: which files hold them, reading them, and finding their
 //! textures, which often live in other files (found by name, the nearest file first).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use citrus_core::output::Cancel;
@@ -185,7 +185,7 @@ impl ModelProject {
 
     /// The bytes of the CGFX file at `path`.
     pub fn read(&self, path: &str) -> Result<Vec<u8>, ModelError> {
-        if path.split('/').any(|p| p == "..") {
+        if path.split('/').any(|p| p == "..") || Path::new(path).is_absolute() {
             return Err(ModelError::NotModel(path.to_string()));
         }
         let name = path.rsplit('/').next().unwrap_or(path);
@@ -362,7 +362,7 @@ impl ModelProject {
             .collect();
         let index = self.texture_index();
         let mut report = BatchReport::default();
-        let mut folders: HashMap<String, usize> = HashMap::new();
+        let mut folders: HashSet<String> = HashSet::new();
         for (done, file) in files.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(ModelError::Cancelled);
@@ -385,13 +385,12 @@ impl ModelProject {
                 };
                 // two files may hold models of one name: the later gets a number
                 let name = safe_name(&model.name);
-                let count = folders.entry(name.clone()).or_insert(0);
-                *count += 1;
-                let folder = if *count == 1 {
-                    name
-                } else {
-                    format!("{name}_{count}")
-                };
+                let mut folder = name.clone();
+                let mut count = 1;
+                while !folders.insert(folder.to_ascii_lowercase()) {
+                    count += 1;
+                    folder = format!("{name}_{count}");
+                }
                 match export(model, &textures, options, &[], &out.join(folder)) {
                     Ok(done) => {
                         report.models += 1;
