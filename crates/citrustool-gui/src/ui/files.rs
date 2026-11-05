@@ -470,7 +470,16 @@ struct Rows<'a> {
 impl Rows<'_> {
     /// What the file holds, not how it is packed; `None` where its name and head say all there is.
     fn held(&self, node: &FileNode) -> Option<Category> {
-        if self.models.contains(&node.path) {
+        // what is a kind of its own stays that, whichever tool opens it
+        let own = node.kind.as_ref().map(|k| k.category).filter(|c| {
+            matches!(
+                c,
+                Category::Font | Category::Effect | Category::Shader | Category::System
+            )
+        });
+        if own.is_some() {
+            own
+        } else if self.models.contains(&node.path) {
             Some(Category::Model)
         } else if self.layouts.contains(&node.path) {
             Some(Category::Layout)
@@ -503,9 +512,11 @@ impl Rows<'_> {
         if node.dir {
             node.children.iter().any(|c| self.shows(c))
         } else {
-            // an archive with a layout holds images too
+            // an archive with a layout holds images too, a banner a model and a sound
             self.held(node).or(node.kind.as_ref().map(|k| k.category)) == Some(show)
                 || (show == Category::Texture && self.textures.contains(&node.path))
+                || (show == Category::Model && self.models.contains(&node.path))
+                || (show == Category::Sound && self.audio.contains(&node.path))
         }
     }
 }
@@ -737,5 +748,24 @@ mod tests {
             crate::state::Status::Error(_)
         ));
         assert!(!inside.exists());
+    }
+
+    #[test]
+    fn a_font_keeps_its_kind_and_shows_under_textures_too() {
+        let f = fixture();
+        let font = f.dir.path().join("project/0000/romfs/font/f.bcfnt");
+        std::fs::create_dir_all(font.parent().unwrap()).unwrap();
+        std::fs::write(&font, citrustool_texture::testing::font_bytes(0x41)).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        assert!(h.get_all_by_label("Font").next().is_some());
+        h.state_mut().files.as_mut().unwrap().show =
+            Some(citrustool::front::kinds::Category::Texture);
+        h.run();
+        assert!(h.query_by_label("f.bcfnt").is_some());
+        h.state_mut().files.as_mut().unwrap().show = Some(citrustool::front::kinds::Category::Font);
+        h.run();
+        assert!(h.query_by_label("f.bcfnt").is_some());
     }
 }

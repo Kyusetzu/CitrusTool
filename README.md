@@ -77,8 +77,10 @@ command line previews what it would do until you add `--apply`.
 | CitrusTool-Audio | BCSTM and BCSAR: listen, WAV out, WAV, FLAC, OGG or MP3 in, trim, loop | `citrustool audio` |
 | CitrusTool-Model | CGFX models with skeleton, materials and animations: a 3D view, exports for 15 editors, colours and meshes back in from glTF | `citrustool model` |
 
-Fonts, message flow and the icon and banner have no tool yet. Their files show in
-the list and go along in a build or mod as they are.
+The title's icon, names and banner go through these tools too: names in Text, images in Texture, the
+banner's model in Model and its sound in Audio. So do conversation flows (Text), fonts and particle images
+(Texture), shaders and emitters (Model); code modules (CRO) go to Ghidra as ELF. The games' parameter files have
+no shared format and go along in a build or mod as they are.
 
 ## Repository layout
 

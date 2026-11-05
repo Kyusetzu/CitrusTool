@@ -37,13 +37,21 @@ pub enum Holder {
     Font,
     /// A file of particle effects (PTCL): their images.
     Ptcl,
+    /// One image in a BCLIM of its own.
+    Clim,
+    /// A `.ctpk` with no header: one square image of RGB565 and nothing else, as ACNL has them.
+    RawImage,
 }
 
 impl Holder {
     /// What the file is, by its name and first bytes; None for a file without textures.
     pub fn of(name: &str, head: &[u8]) -> Option<Holder> {
         let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".ptcl") && head.starts_with(b"SPBD") {
+        if lower.ends_with(".bclim") {
+            Some(Holder::Clim)
+        } else if lower.ends_with(".ctpk") && !head.starts_with(b"CTPK") {
+            Some(Holder::RawImage)
+        } else if lower.ends_with(".ptcl") && head.starts_with(b"SPBD") {
             Some(Holder::Ptcl)
         } else if lower.ends_with(".bcfnt") && head.starts_with(b"CFNT") {
             Some(Holder::Font)
@@ -210,6 +218,8 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
             lz11::decompress_prefix(&head_of(path, 0x100), 0x40).is_ok_and(|head| cgfx_has(&head))
         }
         Holder::Icon | Holder::Banner | Holder::Font | Holder::Ptcl => true,
+        Holder::Clim => read_bounded(path).is_ok_and(|b| clim::read(&b).is_ok()),
+        Holder::RawImage => std::fs::metadata(path).is_ok_and(|m| raw_side(m.len()).is_some()),
         Holder::Darc | Holder::PackedDarc => read_bounded(path)
             .and_then(|bytes| TextureProject::archive(holder, bytes))
             .and_then(|archive| darc_images(&archive))
@@ -236,6 +246,21 @@ pub(crate) fn lz11_again(holder: Holder, bytes: Vec<u8>) -> Vec<u8> {
         Holder::PackedDarc | Holder::PackedCgfx => lz11::compress(&bytes),
         _ => bytes,
     }
+}
+
+/// A file's name without its extension.
+fn stem_of(path: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    file.rsplit_once('.').map_or(file, |(s, _)| s).to_string()
+}
+
+/// The side of a square RGB565 image of this many bytes, in whole tiles.
+fn raw_side(len: u64) -> Option<usize> {
+    let side = (1..=1024u64)
+        .step_by(8)
+        .map(|s| s + 7)
+        .find(|s| s * s * 2 == len)?;
+    usize::try_from(side).ok()
 }
 
 fn sheet_name(index: usize) -> String {
@@ -383,6 +408,32 @@ impl TextureProject {
                     })
                     .collect());
             }
+            Holder::Clim => {
+                let c = clim::read(&bytes)?;
+                return Ok(vec![TextureEntry {
+                    file: path.to_string(),
+                    inner: None,
+                    name: stem_of(path),
+                    width: c.width,
+                    height: c.height,
+                    format: c.format,
+                    levels: 1,
+                }]);
+            }
+            Holder::RawImage => {
+                let side = raw_side(bytes.len() as u64).ok_or_else(|| {
+                    TextureError::format("image", "not the size of a square image")
+                })?;
+                return Ok(vec![TextureEntry {
+                    file: path.to_string(),
+                    inner: None,
+                    name: stem_of(path),
+                    width: side,
+                    height: side,
+                    format: Format::Rgb565,
+                    levels: 1,
+                }]);
+            }
             Holder::Ptcl => {
                 return Ok(ptcl::images(&bytes)?
                     .into_iter()
@@ -479,6 +530,19 @@ impl TextureProject {
                     .zip(smdh::read_icons(&bytes)?)
                     .map(|(e, (_, image))| (e, image))
                     .collect());
+            }
+            Holder::Clim => {
+                let image = clim::decode(&bytes)?;
+                return Ok(entries.into_iter().map(|e| (e, image.clone())).collect());
+            }
+            Holder::RawImage => {
+                return entries
+                    .into_iter()
+                    .map(|e| {
+                        let image = pica::decode(e.format, &bytes, e.width, e.height)?;
+                        Ok((e, image))
+                    })
+                    .collect();
             }
             Holder::Ptcl => {
                 return ptcl::images(&bytes)?
@@ -597,6 +661,14 @@ impl TextureProject {
                 }
                 out
             }
+            Holder::Clim => match changes.last() {
+                Some((_, image)) => clim::replace(&bytes, image)?,
+                None => bytes.clone(),
+            },
+            Holder::RawImage => match changes.last() {
+                Some((_, image)) => pica::encode(Format::Rgb565, image)?,
+                None => bytes.clone(),
+            },
             Holder::Ptcl => {
                 let mut out = bytes.clone();
                 let images = ptcl::images(&bytes)?;
@@ -1166,5 +1238,36 @@ pub(crate) mod tests {
         assert_eq!(p.images(path).unwrap().len(), 2);
         assert!(p.restore(path).unwrap());
         assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), before);
+    }
+
+    #[test]
+    fn a_lone_bclim_and_a_raw_image_are_texture_files() {
+        let raw = "0000/romfs/GameIcon/icon_40.ctpk";
+        let lone = "0000/romfs/ui/a.bclim";
+        let dir = project_with(&[
+            (raw, vec![0x55; 40 * 40 * 2]),
+            ("0000/romfs/GameIcon/odd.ctpk", vec![0; 31]),
+            (lone, clim_bytes(8, 8, Format::Rgba8)),
+        ]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let holders: Vec<Holder> = p.files().iter().map(|f| f.holder).collect();
+        assert_eq!(
+            holders,
+            [Holder::RawImage, Holder::Clim],
+            "the odd one has no image"
+        );
+        for path in [raw, lone] {
+            let before = std::fs::read(dir.path().join(path)).unwrap();
+            let (entry, mut image) = p.images(path).unwrap().remove(0);
+            image.pixels[0] = [255, 0, 0, 255];
+            p.replace(path, &[(entry, image.clone())]).unwrap();
+            assert_eq!(p.images(path).unwrap()[0].1, image, "{path}");
+            assert_eq!(
+                std::fs::read(dir.path().join(path)).unwrap().len(),
+                before.len()
+            );
+            assert!(p.restore(path).unwrap());
+            assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), before);
+        }
     }
 }
