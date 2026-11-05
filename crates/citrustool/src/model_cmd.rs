@@ -7,9 +7,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use citrus_core::output::{Cancel, WriteOptions, write_file_atomic};
 use citrustool_model::anim::Animation;
 use citrustool_model::export::{AlphaOut, Format, Options, Target, Up, export, export_with};
+use citrustool_model::light;
 use citrustool_model::pose;
 use citrustool_model::project::{AnimationInfo, ModelProject, romfs_path};
-use citrustool_model::render::{Background, Camera, Settings, Shading, Viewpoint, render};
+use citrustool_model::render::{
+    Background, Camera, Projection, Settings, Shading, Viewpoint, render,
+};
 use citrustool_model::scene::Model;
 
 use crate::front::model::{batch_summary, describe, export_summary, facts};
@@ -82,6 +85,10 @@ pub struct RenderFlags {
     pub sequence: bool,
     /// Instead of one picture: all frames in one animated PNG.
     pub animated: bool,
+    /// Light it with the lights of this file instead of the viewer's.
+    pub light_from: Option<String>,
+    /// Look through this camera of the project.
+    pub camera: Option<String>,
 }
 
 /// The files with models and the models in them.
@@ -124,6 +131,8 @@ fn chosen(project: &ModelProject, file: &str, name: Option<&str>) -> Result<Vec<
     }
     match name {
         None => Ok(models),
+        // a whole file as one model
+        Some("all") if models.len() > 1 => Ok(vec![Model::joined("all", &models)]),
         Some(name) => {
             let known: Vec<String> = models.iter().map(|m| m.name.clone()).collect();
             let found: Vec<Model> = models.into_iter().filter(|m| m.name == name).collect();
@@ -333,8 +342,28 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
         settings.background = background;
     }
     let posed = pose::apply(&model, &playing, flags.frame);
+    if let Some(lights) = &flags.light_from {
+        let found = light::lights(&project.read(lights)?)?;
+        if found.is_empty() {
+            bail!("{lights} holds no light that is on");
+        }
+        let found: Vec<_> = found.into_iter().map(|(_, l)| l).collect();
+        light::apply(&found, &mut settings);
+    }
     let camera = Camera::framing(&posed);
     let camera = flags.view.map_or(camera, |v| camera.from(v));
+    let camera = match &flags.camera {
+        Some(name) => {
+            let cameras = project.animation_index().cameras(file);
+            let found = cameras
+                .iter()
+                .find(|c| &c.name == name)
+                .ok_or_else(|| anyhow!("the project holds no camera {name}"))?;
+            settings.projection = Projection::Perspective(found.fov.to_degrees().clamp(5.0, 120.0));
+            found.camera
+        }
+        None => camera,
+    };
     let draw = |model: &Model| {
         render(
             model,
@@ -500,6 +529,8 @@ mod tests {
             frame: 0.0,
             sequence: false,
             animated: false,
+            light_from: None,
+            camera: None,
         };
         let text = render_model(dir.path(), FILE, &target, &flags).unwrap();
         assert!(text.contains("thing: 3 meshes"));
@@ -529,6 +560,8 @@ mod tests {
             frame,
             sequence,
             animated: false,
+            light_from: None,
+            camera: None,
         }
     }
 
@@ -623,5 +656,31 @@ mod tests {
         asked.animation = None;
         let e = render_model(dir.path(), FILE, &target, &asked).unwrap_err();
         assert!(e.to_string().contains("--animated-png needs"));
+    }
+
+    #[test]
+    fn a_files_lights_and_camera_change_the_picture() {
+        let dir = project(&BTreeMap::from([
+            (FILE, cgfx_model()),
+            (
+                "0000/romfs/a/lit.bcres",
+                citrustool_model::testing::cgfx_lit(),
+            ),
+        ]));
+        let out = tempfile::tempdir().unwrap();
+        let (plain, lit) = (out.path().join("a.png"), out.path().join("b.png"));
+        render_model(dir.path(), FILE, &plain, &flags(None, 0.0, false)).unwrap();
+        let mut asked = flags(None, 0.0, false);
+        asked.light_from = Some("0000/romfs/a/lit.bcres".into());
+        asked.camera = Some("shot".into());
+        render_model(dir.path(), FILE, &lit, &asked).unwrap();
+        assert_ne!(std::fs::read(&plain).unwrap(), std::fs::read(&lit).unwrap());
+        asked.camera = Some("nope".into());
+        let e = render_model(dir.path(), FILE, &lit, &asked).unwrap_err();
+        assert!(e.to_string().contains("no camera nope"));
+        asked.camera = None;
+        asked.light_from = Some(FILE.into());
+        let e = render_model(dir.path(), FILE, &lit, &asked).unwrap_err();
+        assert!(e.to_string().contains("no light"));
     }
 }

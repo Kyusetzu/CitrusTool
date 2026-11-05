@@ -754,3 +754,50 @@ pub fn cgfx_curve(format: u32, linear: bool, repeat: u8, keys: &[TestKey]) -> Ve
     f.dict(0x14 + 8 + 9 * 8, &[("curve", a)]);
     f.b
 }
+
+/// A file with lights of each kind (one switched off) and two cameras (one by rotation).
+pub fn cgfx_lit() -> Vec<u8> {
+    let mut f = File::default();
+    f.b.extend_from_slice(b"CGFX\xff\xfe\x14\x00");
+    f.b.resize(0x14, 0);
+    f.b.extend_from_slice(b"DATA");
+    f.b.resize(0x14 + 8 + 128, 0);
+    let light = |f: &mut File, kind: u32, on: bool| {
+        let at = f.alloc(0x120);
+        f.u32(at, kind);
+        f.b[at + 0xB4] = u8::from(on);
+        at
+    };
+    let sun = light(&mut f, 0x4000_00A2, true);
+    f.floats(sun + 0xD0, &[0.5, 0.25, 0.25, 1.0]);
+    f.floats(sun + 0xE0, &[0.3, 0.3, 0.3, 1.0]);
+    f.floats(sun + 0x10C, &[0.0, -1.0, 0.0]);
+    let off = light(&mut f, 0x4000_00A2, false);
+    let dome = light(&mut f, 0x4000_0122, true);
+    f.floats(dome + 0xB8, &[0.1, 0.1, 0.1, 0.0]);
+    f.floats(dome + 0xC8, &[0.9, 0.9, 0.9, 0.0]);
+    f.floats(dome + 0xD8, &[0.0, 1.0, 0.0]);
+    let fill = light(&mut f, 0x4000_0422, true);
+    f.floats(fill + 0xB8, &[0.2, 0.2, 0.2, 0.0]);
+    f.dict(
+        0x14 + 8 + 6 * 8,
+        &[("sun", sun), ("off", off), ("dome", dome), ("fill", fill)],
+    );
+    let camera = |f: &mut File, kind: u32| {
+        let at = f.alloc(0xD0);
+        f.u32(at, 0x4000_000A);
+        f.floats(at + 0x48, &[0.0, 1.0, 5.0]);
+        f.u32(at + 0xB4, kind);
+        let view = f.alloc(0x20);
+        f.floats(view + 8, &[0.0, 1.0, 0.0]);
+        let projection = f.alloc(0x20);
+        f.floats(projection + 4, &[1.0, 100.0, 1.33, 0.5]);
+        f.link(at + 0xBC, view);
+        f.link(at + 0xC0, projection);
+        at
+    };
+    let shot = camera(&mut f, 1);
+    let turned = camera(&mut f, 2);
+    f.dict(0x14 + 8 + 5 * 8, &[("shot", shot), ("turned", turned)]);
+    f.b
+}

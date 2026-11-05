@@ -12,8 +12,9 @@ use crate::ModelError;
 use crate::anim::{self, Animation, Kind};
 use crate::cgfx;
 use crate::export::{Clip, Options, export, safe_name};
+use crate::light::{self, Light};
 use crate::pose;
-use crate::render::{Texture, Textures};
+use crate::render::{Camera, Texture, Textures};
 use crate::scene::Model;
 
 /// A file larger than this is not a model file of a 3DS game.
@@ -38,6 +39,29 @@ pub struct TextureIndex {
     by_name: HashMap<String, Vec<String>>,
     /// The same for light tables, by "sampler/table".
     tables: HashMap<String, Vec<String>>,
+}
+
+impl TextureIndex {
+    /// The texture of the project whose name is most like this one, and a file that holds it; for a
+    /// name found nowhere. At least half of it must match, from its start.
+    pub fn similar(&self, name: &str) -> Option<(String, String)> {
+        let shared = |other: &str| {
+            name.bytes()
+                .zip(other.bytes())
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        let best = self
+            .by_name
+            .keys()
+            .filter(|k| k.as_str() != name)
+            .max_by_key(|k| (shared(k), std::cmp::Reverse(k.as_str())))?;
+        if shared(best) * 2 < name.len().max(1) {
+            return None;
+        }
+        let file = self.by_name.get(best)?.first()?;
+        Some((best.clone(), file.clone()))
+    }
 }
 
 /// What an animation plays with: ACNL keeps a face's material animation beside its body's, as
@@ -68,9 +92,54 @@ pub struct AnimationInfo {
 #[derive(Debug, Clone, Default)]
 pub struct AnimationIndex {
     list: Vec<AnimationInfo>,
+    /// The files with lights, and with cameras.
+    lights: Vec<LightSet>,
+    cameras: Vec<FileCamera>,
+}
+
+/// A file's lights, which light a scene together.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightSet {
+    pub file: String,
+    pub lights: Vec<Light>,
+}
+
+/// One camera of a file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileCamera {
+    pub file: String,
+    pub name: String,
+    pub camera: Camera,
+    /// Across the height, in radians.
+    pub fov: f32,
+}
+
+fn by_nearness<T>(list: &[T], file: impl Fn(&T) -> &str, near: &str) -> Vec<T>
+where
+    T: Clone,
+{
+    let mut out: Vec<&T> = list.iter().collect();
+    out.sort_by_cached_key(|t| {
+        (
+            file(t) != near,
+            std::cmp::Reverse(shared_folders(file(t), near)),
+            file(t).to_string(),
+        )
+    });
+    out.into_iter().cloned().collect()
 }
 
 impl AnimationIndex {
+    /// The project's sets of lights, those nearest to `file` first.
+    pub fn light_sets(&self, file: &str) -> Vec<LightSet> {
+        by_nearness(&self.lights, |l| &l.file, file)
+    }
+
+    /// The project's cameras, those nearest to `file` first.
+    pub fn cameras(&self, file: &str) -> Vec<FileCamera> {
+        by_nearness(&self.cameras, |c| &c.file, file)
+    }
+
     pub fn len(&self) -> usize {
         self.list.len()
     }
@@ -316,12 +385,35 @@ impl ModelProject {
     /// Which files hold which animations (reads every file that can hold some).
     pub fn animation_index(&self) -> AnimationIndex {
         let mut list: Vec<AnimationInfo> = Vec::new();
+        let (mut lights, mut cameras) = (Vec::new(), Vec::new());
         for path in self.paths() {
             let name = path.rsplit('/').next().unwrap_or(&path);
             if !path_may_hold(&self.root.join(&path), name) {
                 continue;
             }
-            let Ok(animations) = self.read(&path).and_then(|b| anim::animations(&b)) else {
+            let Ok(bytes) = self.read(&path) else {
+                continue;
+            };
+            let found: Vec<Light> = light::lights(&bytes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, l)| l)
+                .collect();
+            if !found.is_empty() {
+                lights.push(LightSet {
+                    file: path.clone(),
+                    lights: found,
+                });
+            }
+            for (name, camera, fov) in light::cameras(&bytes).unwrap_or_default() {
+                cameras.push(FileCamera {
+                    file: path.clone(),
+                    name,
+                    camera,
+                    fov,
+                });
+            }
+            let Ok(animations) = anim::animations(&bytes) else {
                 continue;
             };
             let first = list.len();
@@ -360,7 +452,11 @@ impl ModelProject {
                 }
             }
         }
-        AnimationIndex { list }
+        AnimationIndex {
+            list,
+            lights,
+            cameras,
+        }
     }
 
     /// What plays together under this name in the file at `path`.
@@ -734,5 +830,38 @@ mod tests {
         );
         let list = p.animations("0000/romfs/a/thing.bcres", "wave").unwrap();
         assert_eq!(list.len(), 1);
+    }
+
+    #[test]
+    fn the_index_finds_lights_and_cameras_nearest_first() {
+        let dir = project(&BTreeMap::from([
+            ("0000/romfs/far/lit.bcres", testing::cgfx_lit()),
+            ("0000/romfs/near/lit.bcres", testing::cgfx_lit()),
+        ]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let index = p.animation_index();
+        let sets = index.light_sets("0000/romfs/near/thing.bcres");
+        assert_eq!(sets[0].file, "0000/romfs/near/lit.bcres");
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0].lights.len(), 3);
+        let cameras = index.cameras("0000/romfs/far/thing.bcres");
+        assert_eq!(cameras[0].file, "0000/romfs/far/lit.bcres");
+        assert_eq!(cameras[0].name, "shot");
+    }
+
+    #[test]
+    fn a_missing_texture_finds_its_nearest_name() {
+        let dir = project(&BTreeMap::from([(
+            "0000/romfs/a/t.bcres",
+            cgfx_textures_only(),
+        )]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let index = p.texture_index();
+        let known = index.by_name.keys().next().unwrap().clone();
+        let close = format!("{known}x");
+        let (name, file) = index.similar(&close).unwrap();
+        assert_eq!(name, known);
+        assert_eq!(file, "0000/romfs/a/t.bcres");
+        assert!(index.similar("nothing like it at all").is_none());
     }
 }

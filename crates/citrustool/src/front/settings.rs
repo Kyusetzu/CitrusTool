@@ -42,6 +42,31 @@ impl ModDestination {
     }
 }
 
+/// How the model viewer last looked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelView {
+    /// By the word the viewer shows.
+    pub shading: String,
+    pub grid: bool,
+    pub antialias: usize,
+    pub game_lighting: bool,
+    /// By the key the command line takes.
+    pub target: String,
+}
+
+impl Default for ModelView {
+    fn default() -> ModelView {
+        ModelView {
+            shading: String::new(),
+            grid: true,
+            antialias: 2,
+            game_lighting: true,
+            target: String::new(),
+        }
+    }
+}
+
 /// What the front ends remember. FTP credentials are deliberately not part of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -58,6 +83,8 @@ pub struct Settings {
     pub mod_destination: Option<ModDestination>,
     /// The folder last browsed (the one holding the projects), where the front ends start.
     pub last_folder: Option<PathBuf>,
+    /// How the model viewer last looked.
+    pub model_view: Option<ModelView>,
 }
 
 impl Default for Settings {
@@ -69,6 +96,7 @@ impl Default for Settings {
             azahar_dir: None,
             mod_destination: None,
             last_folder: None,
+            model_view: None,
         }
     }
 }
@@ -191,6 +219,7 @@ mod tests {
             azahar_dir: Some(dir.path().join("az")),
             mod_destination: Some(ModDestination::SdCard),
             last_folder: Some(dir.path().join("games")),
+            model_view: None,
         };
         filled.save(&file).unwrap();
         assert_eq!(Settings::load(&file), filled);

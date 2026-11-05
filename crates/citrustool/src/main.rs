@@ -379,7 +379,7 @@ enum ModelCommand {
         /// The picture to write
         #[arg(short, long)]
         output: PathBuf,
-        /// This model of the file (the first without it)
+        /// This model of the file, or `all` for all as one (the first without it)
         #[arg(long)]
         model: Option<String>,
         /// Width and height, as 1280x720
@@ -419,6 +419,12 @@ enum ModelCommand {
         /// All frames of the animation in one animated PNG
         #[arg(long, conflicts_with = "sequence")]
         animated_png: bool,
+        /// Light it with the lights of this file (project-relative path)
+        #[arg(long)]
+        light_from: Option<String>,
+        /// Look through this camera of the project, by name
+        #[arg(long)]
+        camera: Option<String>,
     },
     /// The animations that can play on a model
     Anims {
@@ -809,6 +815,8 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
             frame,
             sequence,
             animated_png,
+            light_from,
+            camera,
         } => model_cmd::run_render(
             &project,
             &file,
@@ -827,6 +835,8 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
                 frame,
                 sequence,
                 animated: animated_png,
+                light_from,
+                camera,
             },
         ),
     }

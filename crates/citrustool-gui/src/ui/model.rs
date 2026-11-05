@@ -425,6 +425,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         let height = ui.available_height().clamp(180.0, 900.0) - 8.0;
         view(ui, p, pane, threads, height);
     }
+    state.remember_model_view();
     true
 }
 
@@ -641,6 +642,7 @@ fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
     let mut save_animation = None;
     ui.set_max_width(width);
     transport(ui, p, pane);
+    ui.horizontal_wrapped(|ui| cameras_box(ui, pane));
     if let Some(open) = pane.open.as_mut() {
         ui.horizontal_wrapped(|ui| {
             for v in Viewpoint::ALL {
@@ -728,13 +730,14 @@ fn settings(
     ui.visuals_mut().widgets.inactive.bg_fill = p.outline_variant;
     let mut export = false;
     let mut again = false;
+    let mut lights = None;
     egui::ScrollArea::vertical()
         .id_salt(("model-settings", open.tab == Tab::View))
         .max_height(height - 44.0)
         .auto_shrink([false, false])
         .show(ui, |ui| match open.tab {
             Tab::View => view_tab(ui, p, open, model),
-            Tab::Light => light_tab(ui, p, open),
+            Tab::Light => lights = light_tab(ui, p, open),
             Tab::Maps => maps_tab(ui, p, open, model),
             Tab::Export => export |= export_tab(ui, p, open),
             Tab::Info => again = info_tab(ui, p, open, model),
@@ -744,6 +747,9 @@ fn settings(
     }
     if again {
         pane.again(threads);
+    }
+    if let Some(choice) = lights {
+        pane.choose_lights(choice);
     }
 }
 
@@ -905,7 +911,87 @@ fn view_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
     }
 }
 
-fn light_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
+/// The list of lights; what was chosen, `Some(None)` for the viewer's.
+fn lights_box(ui: &mut Ui, open: &OpenModel) -> Option<Option<usize>> {
+    if open.light_sets.is_empty() {
+        return None;
+    }
+    let current = open.file_light.as_ref().map(|(f, _)| f.clone());
+    let short = |f: &str| f.rsplit('/').next().unwrap_or(f).to_string();
+    let mut choice = None;
+    ui.horizontal(|ui| {
+        let label = ui.label("Lights");
+        egui::ComboBox::from_id_salt("model-lights")
+            .selected_text(current.as_deref().map_or("The viewer's".to_string(), short))
+            .width(200.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(current.is_none(), "The viewer's")
+                    .clicked()
+                {
+                    choice = Some(None);
+                }
+                for (i, set) in open.light_sets.iter().enumerate().take(LISTED) {
+                    let on = current.as_deref() == Some(set.file.as_str());
+                    if ui.selectable_label(on, short(&set.file)).clicked() {
+                        choice = Some(Some(i));
+                    }
+                }
+            })
+            .response
+            .labelled_by(label.id);
+    });
+    choice
+}
+
+fn cameras_box(ui: &mut Ui, pane: &mut ModelPane) {
+    let Some(open) = pane.open.as_ref() else {
+        return;
+    };
+    if open.cameras.is_empty() {
+        return;
+    }
+    let mut choice = None;
+    let shown = open
+        .file_camera
+        .and_then(|c| open.cameras.get(c))
+        .map_or("Free", |c| c.name.as_str())
+        .to_string();
+    let label = ui.label("Camera");
+    egui::ComboBox::from_id_salt("model-camera")
+        .selected_text(shown)
+        .width(160.0)
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(open.file_camera.is_none(), "Free")
+                .clicked()
+            {
+                choice = Some(None);
+            }
+            for (i, c) in open.cameras.iter().enumerate().take(LISTED) {
+                let text = format!(
+                    "{}  ·  {}",
+                    c.name,
+                    c.file.rsplit('/').next().unwrap_or(&c.file)
+                );
+                if ui
+                    .selectable_label(open.file_camera == Some(i), text)
+                    .clicked()
+                {
+                    choice = Some(Some(i));
+                }
+            }
+        })
+        .response
+        .labelled_by(label.id);
+    if let Some(choice) = choice {
+        pane.choose_camera(choice);
+    }
+}
+
+fn light_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> Option<Option<usize>> {
+    group(ui, "From a file");
+    let chosen = lights_box(ui, open);
     let s = &mut open.settings;
     group(ui, "Light");
     ui.checkbox(&mut s.game_lighting, "Game lighting")
@@ -931,16 +1017,29 @@ fn light_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
     ui.add_space(6.0);
     ui.add(
         egui::Label::new(
-            RichText::new("The game sets its lights by scene; this light stands in for them.")
+            RichText::new("The game picks its lights by scene in its own code; choose a file's lights to come close, or set this one by hand.")
                 .small()
                 .color(p.on_surface_variant),
         )
         .wrap(),
     );
+    chosen
 }
 
 fn maps_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
     let missing = missing_textures(model, &open.textures);
+    for name in &missing {
+        if let Some((_, other, file)) = open.similar.iter().find(|(n, _, _)| n == name) {
+            ui.label(
+                RichText::new(format!(
+                    "{name} is nowhere in this project. Nearest name: {other}, in {}.",
+                    file.rsplit('/').next().unwrap_or(file)
+                ))
+                .small()
+                .color(p.warn),
+            );
+        }
+    }
     for (i, m) in model.materials.iter().enumerate() {
         group(ui, &m.name);
         ui.label(
@@ -1628,5 +1727,62 @@ mod tests {
                 .windows(4)
                 .any(|w| w == b"acTL")
         );
+    }
+
+    #[test]
+    fn a_files_lights_and_camera_can_be_chosen_and_let_go() {
+        let f = fixture();
+        let dir = f.dir.path().join("project/0000/romfs/Scene");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lit.bcres"), citrustool_model::testing::cgfx_lit()).unwrap();
+        let mut h = animated_harness(&f);
+        let pane = &mut h.state_mut().model_panes[0];
+        let own = pane.open.as_ref().unwrap().settings.clone();
+        assert_eq!(pane.open.as_ref().unwrap().light_sets.len(), 1);
+        pane.choose_lights(Some(0));
+        let open = pane.open.as_ref().unwrap();
+        assert!((open.settings.light_pitch - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        assert!(open.settings.hemisphere.is_some());
+        assert_eq!(
+            open.file_light.as_ref().unwrap().0,
+            "0000/romfs/Scene/lit.bcres"
+        );
+        pane.choose_lights(None);
+        let open = pane.open.as_ref().unwrap();
+        assert_eq!(open.settings, own, "back to the viewer's own");
+        pane.choose_camera(Some(0));
+        let open = pane.open.as_ref().unwrap();
+        assert_eq!(open.camera.target, [0.0, 1.0, 0.0]);
+        assert!(matches!(
+            open.settings.projection,
+            citrustool_model::render::Projection::Perspective(_)
+        ));
+    }
+
+    #[test]
+    fn how_the_viewer_looks_is_remembered() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        {
+            let state = h.state_mut();
+            let open = state.model_panes[0].open.as_mut().unwrap();
+            open.settings.shading = citrustool_model::render::Shading::Clay;
+            open.settings.grid = false;
+            open.target = Some(citrustool_model::export::Target::Maya);
+        }
+        h.run();
+        let view = h.state().settings.model_view.clone().unwrap();
+        assert_eq!(view.shading, citrustool_model::render::Shading::Clay.word());
+        assert!(!view.grid);
+        assert_eq!(view.target, "maya");
+        let mut pane = crate::model::ModelPane::open(&f.dir.path().join("project")).unwrap();
+        pane.view = Some(view);
+        pane.choose(FILE, false);
+        let open = pane.open.as_ref().unwrap();
+        assert_eq!(
+            open.settings.shading,
+            citrustool_model::render::Shading::Clay
+        );
+        assert_eq!(open.target, Some(citrustool_model::export::Target::Maya));
     }
 }

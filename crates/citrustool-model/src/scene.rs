@@ -328,15 +328,12 @@ impl Mesh {
 impl Model {
     /// The lowest and highest point of the visible meshes, or `None` without any point.
     pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> {
-        let mut out: Option<([f32; 3], [f32; 3])> = None;
-        for p in self.meshes.iter().flat_map(|m| &m.positions) {
-            let (lo, hi) = out.get_or_insert((*p, *p));
-            for i in 0..3 {
-                lo[i] = lo[i].min(p[i]);
-                hi[i] = hi[i].max(p[i]);
-            }
-        }
-        out
+        bounds_of(self.meshes.iter())
+    }
+
+    /// The same for the parts the game shows from the start.
+    pub fn bounds_of_visible(&self) -> Option<([f32; 3], [f32; 3])> {
+        bounds_of(self.meshes.iter().filter(|m| m.visible))
     }
 
     /// The keys of the light tables its materials use, once each, in order.
@@ -370,6 +367,44 @@ impl Model {
     }
 }
 
+fn bounds_of<'a>(meshes: impl Iterator<Item = &'a Mesh>) -> Option<([f32; 3], [f32; 3])> {
+    let mut out: Option<([f32; 3], [f32; 3])> = None;
+    for p in meshes.flat_map(|m| &m.positions) {
+        let (lo, hi) = out.get_or_insert((*p, *p));
+        for i in 0..3 {
+            lo[i] = lo[i].min(p[i]);
+            hi[i] = hi[i].max(p[i]);
+        }
+    }
+    out
+}
+
+impl Model {
+    /// Several models as one, to see or export a whole file: each keeps its own parts and bones.
+    pub fn joined(name: &str, models: &[Model]) -> Model {
+        let mut out = Model {
+            name: name.to_string(),
+            ..Model::default()
+        };
+        for model in models {
+            let (materials, bones) = (out.materials.len(), out.bones.len());
+            out.materials.extend(model.materials.iter().cloned());
+            out.bones.extend(model.bones.iter().cloned().map(|mut b| {
+                b.parent = b.parent.map(|p| p + bones);
+                b
+            }));
+            out.meshes.extend(model.meshes.iter().cloned().map(|mut m| {
+                m.material += materials;
+                for j in m.joints.iter_mut().flatten() {
+                    *j = j.saturating_add(bones as u16);
+                }
+                m
+            }));
+        }
+        out
+    }
+}
+
 impl TextureMap {
     /// The matrix for its scale, rotation and translation, by the formula of the tool it came from.
     pub fn computed_matrix(&self) -> [[f32; 3]; 2] {
@@ -388,5 +423,37 @@ impl TextureMap {
             ),
         };
         [[sx * ca, -sx * sa, x], [sy * sa, sy * ca, y]]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joined_models_keep_their_links_inside() {
+        let one = Model {
+            name: "a".into(),
+            materials: vec![Material::default()],
+            bones: vec![
+                Bone::default(),
+                Bone {
+                    parent: Some(0),
+                    ..Bone::default()
+                },
+            ],
+            meshes: vec![Mesh {
+                material: 0,
+                joints: vec![[1, 0, 0, 0]],
+                ..Mesh::default()
+            }],
+        };
+        let both = Model::joined("all", &[one.clone(), one]);
+        assert_eq!(both.name, "all");
+        assert_eq!(both.materials.len(), 2);
+        assert_eq!(both.bones[3].parent, Some(2));
+        assert_eq!(both.meshes[1].material, 1);
+        assert_eq!(both.meshes[1].joints[0][0], 3);
+        assert_eq!(both.meshes[0].joints[0][0], 1);
     }
 }

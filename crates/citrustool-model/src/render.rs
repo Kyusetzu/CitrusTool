@@ -206,6 +206,8 @@ pub struct Settings {
     pub light_yaw: f32,
     pub light_pitch: f32,
     pub light_color: [f32; 3],
+    /// A file's hemisphere light in place of the viewer's sky and ground.
+    pub hemisphere: Option<Hemisphere>,
     pub light_strength: f32,
     pub ambient: f32,
     /// The light comes from the camera.
@@ -246,6 +248,7 @@ impl Default for Settings {
             axes: false,
             bounds: false,
             projection: Projection::Perspective(35.0),
+            hemisphere: None,
             light_yaw: 0.6,
             light_pitch: 0.8,
             light_color: [1.0, 1.0, 1.0],
@@ -280,6 +283,26 @@ pub struct Camera {
     pub yaw: f32,
     pub pitch: f32,
     pub distance: f32,
+}
+
+/// A hemisphere light: one colour from above, another from below.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hemisphere {
+    pub ground: [f32; 3],
+    pub sky: [f32; 3],
+    /// Towards the sky.
+    pub direction: [f32; 3],
+}
+
+impl Hemisphere {
+    fn at(&self, n: V3) -> [f32; 3] {
+        let t = 0.5 + 0.5 * dot(n, self.direction);
+        let mut out = [0.0; 3];
+        for (i, v) in out.iter_mut().enumerate() {
+            *v = self.ground[i] + (self.sky[i] - self.ground[i]) * t;
+        }
+        out
+    }
 }
 
 /// The views of a viewer's "View" menu.
@@ -332,9 +355,27 @@ impl Viewpoint {
 }
 
 impl Camera {
+    /// A camera at `eye` looking at `target`; none when they are in one place.
+    pub fn looking(eye: [f32; 3], target: [f32; 3]) -> Option<Camera> {
+        let d = sub(eye, target);
+        let distance = dot(d, d).sqrt();
+        if distance.is_nan() || distance <= 1e-6 {
+            return None;
+        }
+        Some(Camera {
+            target,
+            yaw: d[0].atan2(d[2]),
+            pitch: (d[1] / distance).clamp(-1.0, 1.0).asin(),
+            distance,
+        })
+    }
+
     /// A camera that shows the whole model from the front and a little above.
     pub fn framing(model: &Model) -> Camera {
-        let (lo, hi) = model.bounds().unwrap_or(([-1.0; 3], [1.0; 3]));
+        let (lo, hi) = model
+            .bounds_of_visible()
+            .or_else(|| model.bounds())
+            .unwrap_or(([-1.0; 3], [1.0; 3]));
         let target = [
             (lo[0] + hi[0]) / 2.0,
             (lo[1] + hi[1]) / 2.0,
@@ -1041,7 +1082,11 @@ impl Frame<'_> {
                     let sky = 0.5 + 0.5 * n[1];
                     let hemisphere = s.ambient * (0.45 + 0.55 * sky);
                     for (i, v) in primary.iter_mut().enumerate().take(3) {
-                        *v = (f.color[i] * material.diffuse[i] * hemisphere).clamp(0.0, 1.0);
+                        let light = s
+                            .hemisphere
+                            .as_ref()
+                            .map_or(hemisphere, |h| h.at(n)[i] * s.ambient);
+                        *v = (f.color[i] * material.diffuse[i] * light).clamp(0.0, 1.0);
                     }
                 } else if material.vertex_lighting {
                     for (i, v) in primary.iter_mut().enumerate().take(3) {
@@ -1875,6 +1920,27 @@ pub fn uv_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_camera_frames_what_shows_not_what_the_game_hides() {
+        let part = |x: f32, visible| Mesh {
+            visible,
+            positions: vec![[x, 0.0, 0.0], [x + 2.0, 0.0, 0.0]],
+            ..Mesh::default()
+        };
+        let model = Model {
+            meshes: vec![part(0.0, true), part(100.0, false)],
+            ..Model::default()
+        };
+        let camera = Camera::framing(&model);
+        assert_eq!(camera.target[0], 1.0);
+        // all hidden: then all counts, or there is nothing to aim at
+        let hidden = Model {
+            meshes: vec![part(4.0, false)],
+            ..Model::default()
+        };
+        assert_eq!(Camera::framing(&hidden).target[0], 5.0);
+    }
     use crate::scene::{Material, Mesh, Model};
 
     /// A square facing +Z, side 2, with a solid material.

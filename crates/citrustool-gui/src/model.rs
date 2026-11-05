@@ -7,13 +7,19 @@ use std::sync::{Arc, Mutex};
 
 use citrus_core::output::{WriteOptions, write_file_atomic};
 use citrustool::front::model::{batch_summary, export_summary};
+use citrustool::front::settings::ModelView;
 use citrustool_model::ModelError;
 use citrustool_model::anim::Animation;
 use citrustool_model::export::{Clip, Options, Target, export, export_with, safe_name};
 use citrustool_model::image::encode_apng;
+use citrustool_model::light;
 use citrustool_model::pose;
-use citrustool_model::project::{AnimationIndex, AnimationInfo, ModelProject, TextureIndex};
-use citrustool_model::render::{Camera, Channel, Image, Settings, Textures, render};
+use citrustool_model::project::{
+    AnimationIndex, AnimationInfo, FileCamera, LightSet, ModelProject, TextureIndex,
+};
+use citrustool_model::render::{
+    Camera, Channel, Image, Projection, Settings, Shading, Textures, render,
+};
 use citrustool_model::scene::Model;
 
 use crate::state::{GuiState, Status};
@@ -136,7 +142,14 @@ pub struct Loaded {
     pub textures: Arc<Textures>,
     /// What can play, per model.
     pub animations: Vec<Vec<AnimationInfo>>,
+    pub light_sets: Vec<LightSet>,
+    pub cameras: Vec<FileCamera>,
+    /// Textures found nowhere, each with the name most like it and a file holding that.
+    pub similar: Vec<(String, String, String)>,
 }
+
+/// The entry that shows a whole file.
+pub const ALL_MODELS: &str = "All models";
 
 /// The game's frames a second.
 const FRAMES_PER_SECOND: f32 = 30.0;
@@ -233,6 +246,13 @@ pub struct OpenModel {
     /// What can play, per model of the file.
     pub animations: Vec<Vec<AnimationInfo>>,
     pub animation_export: AnimationExport,
+    pub light_sets: Vec<LightSet>,
+    /// The file whose lights are in use, and the viewer's own to go back to.
+    pub file_light: Option<(String, Settings)>,
+    pub cameras: Vec<FileCamera>,
+    /// The file's camera in use, by its place in the list.
+    pub file_camera: Option<usize>,
+    pub similar: Vec<(String, String, String)>,
     /// What the last picture was asked with, the chosen animation and its frame among it.
     pub asked: Option<PictureKey>,
     /// The picture on screen.
@@ -256,6 +276,8 @@ pub struct ModelPane {
     /// Whether the expert window is open.
     pub expert: bool,
     pub painter: Painter,
+    /// How the viewer looked last time, for the first file.
+    pub view: Option<ModelView>,
     /// A file being read, and where the thread puts it.
     loading: Option<(String, LoadSlot)>,
     index: Arc<Mutex<Option<Arc<TextureIndex>>>>,
@@ -290,11 +312,29 @@ fn load(
         }
         made
     });
+    let mut similar = Vec::new();
+    for model in &list {
+        for name in model.texture_names() {
+            if !textures.map.contains_key(&name)
+                && !similar.iter().any(|(n, _, _)| n == &name)
+                && let Some((other, file)) = found.similar(&name)
+            {
+                similar.push((name, other, file));
+            }
+        }
+    }
+    let mut list = list;
+    if list.len() > 1 {
+        list.push(Model::joined(ALL_MODELS, &list));
+    }
     let animations = list.iter().map(|m| known.for_model(m, path)).collect();
     Ok(Loaded {
         models: list.into_iter().map(Arc::new).collect(),
         textures: Arc::new(textures),
         animations,
+        light_sets: known.light_sets(path),
+        cameras: known.cameras(path),
+        similar,
     })
 }
 
@@ -307,6 +347,7 @@ impl ModelPane {
             load_error: None,
             expert: false,
             painter: Painter::default(),
+            view: None,
             loading: None,
             index: Arc::default(),
             animation_index: Arc::default(),
@@ -406,12 +447,17 @@ impl ModelPane {
                 .cloned()
                 .unwrap_or_default();
             open.animations = loaded.animations;
+            open.light_sets = loaded.light_sets;
+            open.cameras = loaded.cameras;
+            open.similar = loaded.similar;
             return;
         }
         // what was chosen for the last file holds for the next
 
+        let mut file_light = None;
         let (settings, options, target, tab, turntable, animation_export) = match self.open.take() {
             Some(o) => {
+                file_light = o.file_light;
                 let mut settings = o.settings;
                 settings.hidden.clear();
                 (
@@ -423,14 +469,27 @@ impl ModelPane {
                     o.animation_export,
                 )
             }
-            None => (
-                Settings::default(),
-                Options::default(),
-                Some(Target::Blender),
-                Tab::default(),
-                None,
-                AnimationExport::default(),
-            ),
+            None => {
+                let mut settings = Settings::default();
+                let mut target = Target::Blender;
+                if let Some(view) = &self.view {
+                    settings.grid = view.grid;
+                    settings.antialias = view.antialias.clamp(1, 4);
+                    settings.game_lighting = view.game_lighting;
+                    if let Some(s) = Shading::ALL.into_iter().find(|s| s.word() == view.shading) {
+                        settings.shading = s;
+                    }
+                    target = Target::parse(&view.target).unwrap_or(target);
+                }
+                (
+                    settings,
+                    target.options(),
+                    Some(target),
+                    Tab::default(),
+                    None,
+                    AnimationExport::default(),
+                )
+            }
         };
         let name = self
             .project
@@ -463,6 +522,11 @@ impl ModelPane {
             player: Player::new(loaded.animations.first().cloned().unwrap_or_default()),
             animations: loaded.animations,
             animation_export,
+            light_sets: loaded.light_sets,
+            file_light,
+            cameras: loaded.cameras,
+            file_camera: None,
+            similar: loaded.similar,
             asked: None,
             picture: None,
             map_picture: None,
@@ -488,6 +552,49 @@ impl ModelPane {
         open.player = Player::new(open.animations.get(i).cloned().unwrap_or_default());
         if let Some(folder) = Path::new(&open.folder).parent() {
             open.folder = folder.join(safe_name(&model.name)).display().to_string();
+        }
+    }
+
+    /// Lights the model with this set of the list, `None` for the viewer's own light.
+    pub fn choose_lights(&mut self, choice: Option<usize>) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        match choice.and_then(|c| open.light_sets.get(c).cloned()) {
+            Some(set) => {
+                let own = match open.file_light.take() {
+                    Some((_, own)) => own,
+                    None => open.settings.clone(),
+                };
+                light::apply(&set.lights, &mut open.settings);
+                open.file_light = Some((set.file, own));
+            }
+            None => {
+                if let Some((_, own)) = open.file_light.take() {
+                    let s = &mut open.settings;
+                    s.light_yaw = own.light_yaw;
+                    s.light_pitch = own.light_pitch;
+                    s.light_color = own.light_color;
+                    s.light_strength = own.light_strength;
+                    s.ambient = own.ambient;
+                    s.highlight = own.highlight;
+                    s.headlight = own.headlight;
+                    s.hemisphere = None;
+                }
+            }
+        }
+    }
+
+    /// Looks through this camera of the list, with its field of view.
+    pub fn choose_camera(&mut self, choice: Option<usize>) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        open.file_camera = choice;
+        if let Some(c) = choice.and_then(|c| open.cameras.get(c)) {
+            open.camera = c.camera;
+            open.settings.projection =
+                Projection::Perspective(c.fov.to_degrees().clamp(5.0, 120.0));
         }
     }
 
@@ -767,10 +874,29 @@ impl Default for ModelCard {
 
 impl GuiState {
     /// The model pane of the project in view.
+    /// Keeps how the viewer looks for the next run, when it has changed.
+    pub fn remember_model_view(&mut self) {
+        let Some(open) = self.model_panes.iter().rev().find_map(|p| p.open.as_ref()) else {
+            return;
+        };
+        let view = ModelView {
+            shading: open.settings.shading.word().to_string(),
+            grid: open.settings.grid,
+            antialias: open.settings.antialias,
+            game_lighting: open.settings.game_lighting,
+            target: open.target.unwrap_or(Target::Blender).key().to_string(),
+        };
+        if self.settings.model_view.as_ref() != Some(&view) {
+            self.settings.model_view = Some(view);
+            self.save_settings();
+        }
+    }
+
     pub fn model_pane(&mut self) -> Option<&mut ModelPane> {
         let project = self.text_project()?;
         if !self.model_panes.iter().any(|t| t.project == project) {
-            let pane = ModelPane::open(&project).ok()?;
+            let mut pane = ModelPane::open(&project).ok()?;
+            pane.view = self.settings.model_view.clone();
             while self.model_panes.len() >= PANES {
                 self.model_panes.remove(0);
             }
