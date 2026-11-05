@@ -9,7 +9,7 @@ use crate::bcfnt::FontWidths;
 use crate::lms::TextFile;
 use crate::markup;
 use crate::measure::measure;
-use crate::project::TextProject;
+use crate::project::{TextEntry, TextProject};
 
 /// The header row.
 pub const COLUMNS: [&str; 6] = ["file", "part", "label", "index", "original", "text"];
@@ -149,6 +149,16 @@ pub fn export(
     Ok(report)
 }
 
+/// The project path a CSV's file column names, looked up once: there are many rows to a file.
+fn resolve(files: &[TextEntry], found: &mut HashMap<String, String>, name: &str) -> String {
+    if let Some(path) = found.get(name) {
+        return path.clone();
+    }
+    let path = TextProject::find_in(files, name).unwrap_or_else(|_| name.to_string());
+    found.insert(name.to_string(), path.clone());
+    path
+}
+
 /// Reads the CSV at `csv` and, with `apply`, writes the files whose rows all take.
 pub fn import(project: &TextProject, csv: &Path, apply: bool) -> Result<ImportReport, TextError> {
     let io = |source| TextError::Io {
@@ -183,6 +193,8 @@ pub fn import(project: &TextProject, csv: &Path, apply: bool) -> Result<ImportRe
     let mut seen: HashMap<(String, usize, usize), usize> = HashMap::new();
     let mut fonts: HashMap<String, Option<FontWidths>> = HashMap::new();
     let widest = column.iter().copied().max().unwrap_or(0);
+    let mut found = HashMap::new();
+    let entries = project.files();
     for (line, fields) in records {
         if fields.len() == 1 && fields[0].trim().is_empty() {
             continue;
@@ -197,16 +209,13 @@ pub fn import(project: &TextProject, csv: &Path, apply: bool) -> Result<ImportRe
                 ),
             });
             if let Some(path) = fields.get(column[0]) {
-                let path = project.find(path).unwrap_or_else(|_| path.clone());
-                bad.insert(path);
+                bad.insert(resolve(&entries, &mut found, path));
             }
             continue;
         }
         let field = |k: usize| fields.get(column[k]).map(String::as_str).unwrap_or("");
         // the project-relative path as exported, or the RomFS path
-        let path = project
-            .find(field(0))
-            .unwrap_or_else(|_| field(0).to_string());
+        let path = resolve(&entries, &mut found, field(0));
         let mut fail = |what: String, bad: &mut BTreeSet<String>, loaded: bool| {
             report.errors.push(RowError { line, what });
             if loaded {

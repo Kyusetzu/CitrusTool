@@ -2,7 +2,7 @@
 //! project (with the original kept under `.citrus/text/original/`).
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use citrustool_texture::{TextureError, darc, lz11};
 use serde::Deserialize;
@@ -113,6 +113,18 @@ pub struct TextProject {
     folders: Vec<String>,
     /// The text files inside archives, found once: (content, archive, inside, size).
     in_archives: Arc<OnceLock<Vec<Member>>>,
+    /// The archive last unpacked: going through all files of one is what export, search and import
+    /// do, and unpacking it for each would take minutes. Valid while its size and time stay.
+    last_archive: Arc<Mutex<Option<LastArchive>>>,
+}
+
+/// See [`TextProject::last_archive`].
+#[derive(Debug)]
+struct LastArchive {
+    path: PathBuf,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    bytes: Arc<Vec<u8>>,
 }
 
 impl TextProject {
@@ -142,14 +154,19 @@ impl TextProject {
             profile,
             folders,
             in_archives: Arc::default(),
+            last_archive: Arc::default(),
         })
     }
 
     /// The project-relative path of `name`: a project-relative or RomFS-relative path, or a file
     /// name only one text file has.
     pub fn find(&self, name: &str) -> Result<String, TextError> {
+        Self::find_in(&self.files(), name)
+    }
+
+    /// [`Self::find`] in a list already at hand: it takes a walk through the project to make.
+    pub fn find_in(files: &[TextEntry], name: &str) -> Result<String, TextError> {
         let name = name.trim_start_matches("./");
-        let files = self.files();
         if let Some(entry) = files.iter().find(|f| f.path == name || f.romfs == name) {
             return Ok(entry.path.clone());
         }
@@ -298,6 +315,35 @@ impl TextProject {
         self.bytes_at(&self.root, path)
     }
 
+    /// An archive's unpacked bytes, the same ones again while the file has not changed.
+    fn unpacked(&self, full: &Path, path: &str) -> Result<Arc<Vec<u8>>, TextError> {
+        let stat = std::fs::metadata(full).map_err(|source| TextError::Io {
+            path: full.to_path_buf(),
+            source,
+        })?;
+        let (size, modified) = (stat.len(), stat.modified().ok());
+        if let Ok(last) = self.last_archive.lock()
+            && let Some(last) = last.as_ref()
+            && last.path == full
+            && last.size == size
+            && last.modified == modified
+        {
+            return Ok(last.bytes.clone());
+        }
+        let bytes = archive_of(read_bounded(full, MAX_ARCHIVE)?)
+            .ok_or_else(|| TextError::NotText(path.to_string()))?;
+        let bytes = Arc::new(bytes);
+        if let Ok(mut last) = self.last_archive.lock() {
+            *last = Some(LastArchive {
+                path: full.to_path_buf(),
+                size,
+                modified,
+                bytes: bytes.clone(),
+            });
+        }
+        Ok(bytes)
+    }
+
     /// The bytes of `path` below `base`: the project, or where its originals are kept.
     fn bytes_at(&self, base: &Path, path: &str) -> Result<Vec<u8>, TextError> {
         let (container, member) = split_member(path);
@@ -305,8 +351,7 @@ impl TextProject {
         match member {
             None => read_bounded(&full, MAX_TEXT_FILE),
             Some(member) => {
-                let archive = archive_of(read_bounded(&full, MAX_ARCHIVE)?)
-                    .ok_or_else(|| TextError::NotText(path.to_string()))?;
+                let archive = self.unpacked(&full, path)?;
                 member_of(&archive, member).map_err(|_| TextError::NotText(path.to_string()))
             }
         }
