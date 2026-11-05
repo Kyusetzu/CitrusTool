@@ -373,6 +373,74 @@ impl ModelProject {
         cgfx_bytes(name, bytes).ok_or_else(|| ModelError::NotModel(path.to_string()))
     }
 
+    /// The loose shader files, by path: whatever their names, by their first bytes.
+    pub fn shader_files(&self) -> Vec<String> {
+        use std::io::Read;
+        self.paths()
+            .into_iter()
+            .filter(|p| {
+                let mut head = [0u8; 4];
+                std::fs::File::open(self.root.join(p))
+                    .and_then(|mut f| f.read_exact(&mut head))
+                    .is_ok()
+                    && head == *b"DVLB"
+            })
+            .collect()
+    }
+
+    /// The CGFX files, models in them or not, that hold shaders. This reads each of them.
+    pub fn cgfx_with_shaders(&self) -> Vec<String> {
+        self.paths()
+            .into_iter()
+            .filter(|p| {
+                let name = p.rsplit('/').next().unwrap_or(p);
+                path_may_hold(&self.root.join(p), name)
+                    && self
+                        .read(p)
+                        .is_ok_and(|b| !crate::shader::programs(&b).is_empty())
+            })
+            .collect()
+    }
+
+    /// The bytes a shader's offsets count in: a loose one as it is, a CGFX unpacked.
+    pub fn shader_bytes(&self, path: &str) -> Result<Vec<u8>, ModelError> {
+        let refuse = || ModelError::NotModel(path.to_string());
+        if path.contains('\\')
+            || path.starts_with('/')
+            || path
+                .split('/')
+                .any(|c| c.is_empty() || c == "." || c == "..")
+        {
+            return Err(refuse());
+        }
+        if path.split('/').nth(1) == Some("romfs") {
+            self.inside(&self.root.join(path), path)?;
+            let bytes = read_bounded(&self.root.join(path))?;
+            if bytes.starts_with(b"DVLB") {
+                return Ok(bytes);
+            }
+        }
+        self.read(path)
+    }
+
+    /// Writes what `shader_bytes` gave, changed. False when nothing changes.
+    pub fn save_shader(&self, path: &str, bytes: &[u8]) -> Result<bool, ModelError> {
+        if self.shader_bytes(path)? == bytes {
+            return Ok(false);
+        }
+        if !bytes.starts_with(b"DVLB") {
+            self.save(path, bytes)?;
+            return Ok(true);
+        }
+        let target = self.inside(&self.root.join(path), path)?;
+        let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+        if !backup.is_file() {
+            self.write_file(&backup, &read_bounded(&target)?, false)?;
+        }
+        self.write_file(&target, bytes, true)?;
+        Ok(true)
+    }
+
     /// The project's files with models, by path. Only their first bytes are read, so this stays
     /// quick with thousands of files.
     pub fn files(&self) -> Vec<String> {
@@ -1191,5 +1259,43 @@ mod tests {
         assert!(p.restore(path).unwrap());
         assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), banner);
         assert!(p.read("0000/exefs/code.bin").is_err());
+    }
+
+    #[test]
+    fn a_shader_file_is_read_saved_and_restored() {
+        let path = "0000/romfs/shader/a.shbin";
+        let mut bytes = b"DVLB".to_vec();
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(b"DVLP");
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(0x18u32.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(0x1Cu32.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend((0x22u32 << 26).to_le_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("citrus.toml"),
+            "[[content]]\nfolder = \"0000\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("0000/romfs/shader")).unwrap();
+        std::fs::write(dir.path().join(path), &bytes).unwrap();
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert_eq!(p.shader_files(), [path]);
+        let read = p.shader_bytes(path).unwrap();
+        let program = crate::shader::programs(&read)[0];
+        assert_eq!(program.words, 1);
+        assert!(!p.save_shader(path, &read).unwrap());
+        let mut changed = read.clone();
+        let text = crate::shader::listing(&read, &program).replace("end", "nop");
+        crate::shader::write_listing(&mut changed, &program, &text).unwrap();
+        assert!(p.save_shader(path, &changed).unwrap());
+        assert_eq!(p.shader_bytes(path).unwrap(), changed);
+        assert!(p.restore(path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), bytes);
+        assert!(p.shader_bytes("../a.shbin").is_err());
+        assert!(p.shader_bytes("0000/exefs/a.shbin").is_err());
     }
 }

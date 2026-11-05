@@ -20,6 +20,7 @@ pub fn holder_word(holder: Holder) -> &'static str {
         Holder::Icon => "Title icon",
         Holder::Banner => "Title banner",
         Holder::Font => "Font",
+        Holder::Ptcl => "Particle images",
         Holder::Darc => "Layout images",
         Holder::PackedDarc => "Packed images",
         Holder::PackedCgfx => "Packed model textures",

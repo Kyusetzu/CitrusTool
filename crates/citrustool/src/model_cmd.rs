@@ -630,6 +630,189 @@ pub fn run_render(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> Re
     print(render_model(dir, file, out, flags)?)
 }
 
+fn program_of<'a>(
+    programs: &'a [citrustool_model::shader::Program],
+    file: &str,
+    index: usize,
+) -> Result<&'a citrustool_model::shader::Program> {
+    programs
+        .get(index)
+        .ok_or_else(|| anyhow!("{file} has no program {index}: it has {}", programs.len()))
+}
+
+/// The loose shader files, or a file's programs.
+pub fn shader_lines(dir: &Path, file: Option<&str>) -> Result<String> {
+    use citrustool_model::shader;
+    let project = ModelProject::open(dir)?;
+    let mut out = String::new();
+    match file {
+        Some(file) => {
+            let bytes = project.shader_bytes(file)?;
+            let programs = shader::programs(&bytes);
+            for (i, p) in programs.iter().enumerate() {
+                out.push_str(&format!(
+                    "{i}: {} instructions, {} descriptors, {} entries\n",
+                    p.words, p.descriptor_count, p.entries
+                ));
+            }
+            out.push_str(&format!("{} programs\n", programs.len()));
+        }
+        None => {
+            let mut files = project.shader_files();
+            files.extend(project.cgfx_with_shaders());
+            for f in &files {
+                out.push_str(f);
+                out.push('\n');
+            }
+            out.push_str(&format!("{} shader files\n", files.len()));
+        }
+    }
+    Ok(out)
+}
+
+pub fn run_shader_list(dir: &Path, file: Option<&str>) -> Result<()> {
+    io::stdout().write_all(shader_lines(dir, file)?.as_bytes())?;
+    Ok(())
+}
+
+pub fn run_shader_show(dir: &Path, file: &str, program: usize) -> Result<()> {
+    use citrustool_model::shader;
+    let bytes = ModelProject::open(dir)?.shader_bytes(file)?;
+    let programs = shader::programs(&bytes);
+    let p = program_of(&programs, file, program)?;
+    io::stdout().write_all(shader::listing(&bytes, p).as_bytes())?;
+    Ok(())
+}
+
+pub fn run_shader_import(
+    dir: &Path,
+    file: &str,
+    text: &Path,
+    program: usize,
+    apply: bool,
+) -> Result<()> {
+    use citrustool_model::shader;
+    let project = ModelProject::open(dir)?;
+    let bytes = project.shader_bytes(file)?;
+    let programs = shader::programs(&bytes);
+    let p = program_of(&programs, file, program)?;
+    let listing =
+        std::fs::read_to_string(text).with_context(|| format!("reading {}", text.display()))?;
+    let mut new = bytes.clone();
+    shader::write_listing(&mut new, p, &listing)?;
+    let changed = bytes.iter().zip(&new).filter(|(a, b)| a != b).count();
+    let mut out = io::stdout();
+    if changed == 0 {
+        writeln!(out, "{file}: nothing changes")?;
+    } else if apply {
+        project.save_shader(file, &new)?;
+        writeln!(
+            out,
+            "{file}: {changed} bytes changed. `citrustool model restore` brings it back"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "{file}: {changed} bytes would change. Nothing written; --apply writes it"
+        )?;
+    }
+    Ok(())
+}
+
+pub fn run_emitter_list(dir: &Path, file: &str, emitter: Option<usize>) -> Result<()> {
+    // a CGFX names its particle sets; nothing here reads what they hold
+    if let Ok(bytes) = ModelProject::open(dir)?.read(file) {
+        let names = citrustool_model::cgfx::particle_names(&bytes)?;
+        let mut out = String::new();
+        for name in &names {
+            out.push_str(name);
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "{} particle sets and emitters; only their names are read\n",
+            names.len()
+        ));
+        io::stdout().write_all(out.as_bytes())?;
+        return Ok(());
+    }
+    let project = citrustool_texture::project::TextureProject::open(dir)?;
+    let list = project.emitters(file)?;
+    let mut out = String::new();
+    match emitter {
+        Some(n) => {
+            let (e, words) = list
+                .get(n)
+                .ok_or_else(|| anyhow!("{file} has no emitter {n}"))?;
+            out.push_str(&format!("{}/{}\n", e.set, e.name));
+            for (i, w) in words.iter().enumerate() {
+                out.push_str(&format!("{i:>3} 0x{w:08x} {}\n", f32::from_bits(*w)));
+            }
+            out.push_str("what these mean is not known; words 5 to 9 place the image\n");
+        }
+        None => {
+            for (i, (e, _)) in list.iter().enumerate() {
+                let image = e.image.as_ref().map_or("no image".to_string(), |im| {
+                    format!("{}×{} {}", im.width, im.height, im.format.name())
+                });
+                out.push_str(&format!("{i:>4} {}/{}: {image}\n", e.set, e.name));
+            }
+            out.push_str(&format!("{} emitters\n", list.len()));
+        }
+    }
+    io::stdout().write_all(out.as_bytes())?;
+    Ok(())
+}
+
+fn word_value(text: &str) -> Result<u32> {
+    if let Some(digits) = text.strip_prefix("0x") {
+        return u32::from_str_radix(digits, 16).map_err(|_| anyhow!("{text} is no word"));
+    }
+    if text.contains('.') {
+        let v: f32 = text.parse().map_err(|_| anyhow!("{text} is no number"))?;
+        return Ok(v.to_bits());
+    }
+    text.parse()
+        .map_err(|_| anyhow!("{text}: write 0x… for bits, or a number with a point for a float"))
+}
+
+pub fn run_emitter_set(
+    dir: &Path,
+    file: &str,
+    emitter: usize,
+    word: usize,
+    value: &str,
+    apply: bool,
+) -> Result<()> {
+    let project = citrustool_texture::project::TextureProject::open(dir)?;
+    let value = word_value(value)?;
+    let list = project.emitters(file)?;
+    let (_, words) = list
+        .get(emitter)
+        .ok_or_else(|| anyhow!("{file} has no emitter {emitter}"))?;
+    let now = *words
+        .get(word)
+        .ok_or_else(|| anyhow!("an emitter has {} words", words.len()))?;
+    let mut out = io::stdout();
+    if now == value {
+        writeln!(out, "word {word}: nothing changes")?;
+    } else if apply {
+        project.set_emitter_word(file, emitter, word, value)?;
+        writeln!(
+            out,
+            "word {word}: 0x{now:08x} -> 0x{value:08x}. `citrustool texture restore` brings it back"
+        )?;
+    } else {
+        if citrustool_texture::ptcl::IMAGE_WORDS.contains(&word) {
+            anyhow::bail!("word {word} places the emitter's image");
+        }
+        writeln!(
+            out,
+            "word {word}: 0x{now:08x} -> 0x{value:08x} would change. Nothing written; --apply writes it"
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

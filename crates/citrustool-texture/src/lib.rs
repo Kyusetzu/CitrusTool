@@ -21,6 +21,7 @@ pub mod layout_project;
 pub mod lz11;
 pub mod pica;
 pub mod project;
+pub mod ptcl;
 pub mod smdh;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;

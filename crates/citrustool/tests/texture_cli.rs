@@ -235,3 +235,129 @@ fn a_fonts_characters_list_and_change_with_apply() {
         .success();
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }
+
+#[test]
+fn a_shader_goes_out_as_text_and_back_with_apply() {
+    let p = project();
+    let path = "0000/romfs/shader/a.shbin";
+    let file = p.path().join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut bytes = b"DVLB".to_vec();
+    for v in [1u32, 0] {
+        bytes.extend(v.to_le_bytes());
+    }
+    bytes.extend(b"DVLP");
+    for v in [0u32, 0x18, 1, 0x1C, 0, 0x22 << 26] {
+        bytes.extend(v.to_le_bytes());
+    }
+    std::fs::write(&file, &bytes).unwrap();
+    let run = |args: &[&str]| {
+        let mut c = citrustool();
+        c.args(["model", "shader", args[0]])
+            .arg(p.path())
+            .args(&args[1..]);
+        c
+    };
+    run(&["list"])
+        .assert()
+        .success()
+        .stdout(contains(path))
+        .stdout(contains("1 shader files"));
+    run(&["list", path])
+        .assert()
+        .success()
+        .stdout(contains("0: 1 instructions"));
+    run(&["show", path])
+        .assert()
+        .success()
+        .stdout(contains("0000: end"));
+    let out = tempfile::tempdir().unwrap();
+    let text = out.path().join("a.txt");
+    std::fs::write(&text, "code:\n0000: nop\ndesc:\n").unwrap();
+    let text = text.to_str().unwrap();
+    run(&["import", path, text])
+        .assert()
+        .success()
+        .stdout(contains("would change"));
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    run(&["import", path, text, "--apply"]).assert().success();
+    run(&["show", path])
+        .assert()
+        .success()
+        .stdout(contains("0000: nop"));
+    let long = out.path().join("b.txt");
+    std::fs::write(&long, "code:\n0000: nop\n0001: nop\ndesc:\n").unwrap();
+    run(&["import", path, long.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(contains("keeps its length"));
+    citrustool()
+        .args(["model", "restore"])
+        .arg(p.path())
+        .arg(path)
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+}
+
+#[test]
+fn emitters_list_and_a_word_changes_with_apply() {
+    let p = project();
+    let path = "0000/romfs/Particle/a.ptcl";
+    let file = p.path().join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let bytes = citrustool_texture::testing::ptcl_bytes();
+    std::fs::write(&file, &bytes).unwrap();
+    let run = |args: &[&str]| {
+        let mut c = citrustool();
+        c.args(["model", "emitter", args[0]])
+            .arg(p.path())
+            .arg(path)
+            .args(&args[1..]);
+        c
+    };
+    run(&["list"])
+        .assert()
+        .success()
+        .stdout(contains("smoke/a: 8×8 LA8"))
+        .stdout(contains("3 emitters"));
+    run(&["list", "--emitter", "0"])
+        .assert()
+        .success()
+        .stdout(contains("is not known"));
+    run(&["set", "--emitter", "0", "--word", "14", "--value", "1.5"])
+        .assert()
+        .success()
+        .stdout(contains("would change"));
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    run(&[
+        "set",
+        "--emitter",
+        "0",
+        "--word",
+        "14",
+        "--value",
+        "1.5",
+        "--apply",
+    ])
+    .assert()
+    .success();
+    run(&["list", "--emitter", "0"])
+        .assert()
+        .success()
+        .stdout(contains("14 0x3fc00000 1.5"));
+    run(&["set", "--emitter", "0", "--word", "8", "--value", "0x1"])
+        .assert()
+        .failure()
+        .stderr(contains("places the emitter's image"));
+    run(&["set", "--emitter", "0", "--word", "14", "--value", "nope"])
+        .assert()
+        .failure();
+    citrustool()
+        .args(["texture", "restore"])
+        .arg(p.path())
+        .arg(path)
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+}

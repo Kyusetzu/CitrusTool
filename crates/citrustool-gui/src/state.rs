@@ -403,6 +403,16 @@ pub struct GuiState {
     pub texture_panes: Vec<crate::texture::TexturePane>,
     /// CitrusTool-Texture: the layout panes of projects.
     pub layout_panes: Vec<crate::layout::LayoutPane>,
+    /// The shader being looked at in the Files view.
+    pub shader: Option<crate::model::OpenShader>,
+    /// The Files view shows a model file's shaders, not the model.
+    pub shader_tab: bool,
+    /// How many shaders and particle sets each model file holds, once asked.
+    pub shader_counts: std::collections::HashMap<String, (usize, usize)>,
+    /// A particle file's emitters in the Files view.
+    pub emitters: Option<crate::model::OpenEmitters>,
+    /// The Files view shows a particle file's emitters, not its images.
+    pub emitter_tab: bool,
     /// The Files view shows the icon file's names, not its pictures.
     pub icon_names: bool,
     /// The Files view shows the banner's sound, not its model.
@@ -510,6 +520,11 @@ impl GuiState {
             close_anyway: false,
             texture_panes: Vec::new(),
             layout_panes: Vec::new(),
+            shader: None,
+            shader_tab: false,
+            shader_counts: Default::default(),
+            emitters: None,
+            emitter_tab: false,
             icon_names: false,
             banner_sound: false,
             texture_card: Default::default(),

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use citrustool_texture::pica::Rgba;
 use citrustool_texture::project::TextureProject;
-use citrustool_texture::{bcfnt, cbmd, cgfx, lz11, smdh};
+use citrustool_texture::{bcfnt, cbmd, cgfx, lz11, ptcl, smdh};
 
 const PROJECTS: [&str; 2] = [
     "Animal Crossing - New Leaf - Welcome Amiibo v5.0.0",
@@ -95,4 +95,52 @@ fn fonts_read_write_back_and_take_a_new_character() {
         assert!(bcfnt::read(&added).is_ok(), "{}", file.path);
     }
     assert_eq!(fonts, 5);
+}
+
+#[test]
+fn particle_files_read_and_their_images_cover_their_section() {
+    let Some(dir) = std::env::var_os("CITRUSTOOL_CIA_DIR") else {
+        eprintln!("no CITRUSTOOL_CIA_DIR; skipped");
+        return;
+    };
+    let root = Path::new(&dir).join(PROJECTS[0]);
+    if !root.is_dir() {
+        eprintln!("no {}; skipped", PROJECTS[0]);
+        return;
+    }
+    let project = TextureProject::open(&root).unwrap();
+    let mut files = 0;
+    for file in project.files() {
+        if file.holder != citrustool_texture::project::Holder::Ptcl {
+            continue;
+        }
+        files += 1;
+        let bytes = std::fs::read(root.join(&file.path)).unwrap();
+        let list = ptcl::emitters(&bytes).unwrap();
+        let with_image = list.iter().filter(|e| e.image.is_some()).count();
+        let images = ptcl::images(&bytes).unwrap();
+        let mut same = bytes.clone();
+        for (_, i) in &images {
+            let p = ptcl::picture(&bytes, i).unwrap();
+            if !i.format.lossy() {
+                ptcl::set_picture(&mut same, i, &p).unwrap();
+            }
+        }
+        assert_eq!(same, bytes, "{}", file.path);
+        let start = u32::from_le_bytes(bytes[0x14..0x18].try_into().unwrap()) as usize;
+        let size = u32::from_le_bytes(bytes[0x18..0x1C].try_into().unwrap()) as usize;
+        let covered: usize = images.iter().map(|(_, i)| i.size).sum();
+        let in_range = images
+            .iter()
+            .all(|(_, i)| i.offset >= start && i.offset + i.size <= start + size);
+        eprintln!(
+            "{}: {} emitters, {with_image} with an image, {} images, {covered} of {size} bytes",
+            file.path,
+            list.len(),
+            images.len()
+        );
+        assert!(in_range, "{}", file.path);
+        assert!(with_image > list.len() * 9 / 10, "{}", file.path);
+    }
+    assert_eq!(files, 2);
 }

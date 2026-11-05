@@ -507,7 +507,79 @@ enum FlowCommand {
 }
 
 #[derive(Subcommand)]
+enum ShaderCommand {
+    /// The loose shader files, or with FILE the programs in a file
+    List {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: Option<String>,
+    },
+    /// A program as text, which `import` takes back
+    Show {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// Which program of the file, from 0
+        #[arg(long, default_value_t = 0)]
+        program: usize,
+    },
+    /// Write a program back from its text, of the same length: says what changes, writes with --apply
+    Import {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// The text
+        #[arg(value_name = "TEXT")]
+        text: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        program: usize,
+        /// Write the change
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum EmitterCommand {
+    /// A particle file's emitters; with --emitter that one's words
+    List {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+        #[arg(long, value_name = "N")]
+        emitter: Option<usize>,
+    },
+    /// Set a word of an emitter whose meaning is unknown: says what changes, writes with --apply
+    Set {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+        #[arg(long, value_name = "N")]
+        emitter: usize,
+        #[arg(long, value_name = "N")]
+        word: usize,
+        /// As 0x… for bits, or a number with a point for a float
+        #[arg(long, value_name = "VALUE", allow_negative_numbers = true)]
+        value: String,
+        /// Write the change
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ModelCommand {
+    /// Shaders: loose and inside model files
+    #[command(subcommand)]
+    Shader(ShaderCommand),
+    /// Particle emitters
+    #[command(subcommand)]
+    Emitter(EmitterCommand),
     /// The files with models, and the models in them
     List {
         project: PathBuf,
@@ -1024,6 +1096,38 @@ fn parse_model_background(text: &str) -> Result<citrustool_model::render::Backgr
 
 fn run_model(command: ModelCommand) -> anyhow::Result<()> {
     match command {
+        ModelCommand::Shader(command) => match command {
+            ShaderCommand::List { project, file } => {
+                model_cmd::run_shader_list(&project, file.as_deref())
+            }
+            ShaderCommand::Show {
+                project,
+                file,
+                program,
+            } => model_cmd::run_shader_show(&project, &file, program),
+            ShaderCommand::Import {
+                project,
+                file,
+                text,
+                program,
+                apply,
+            } => model_cmd::run_shader_import(&project, &file, &text, program, apply),
+        },
+        ModelCommand::Emitter(command) => match command {
+            EmitterCommand::List {
+                project,
+                file,
+                emitter,
+            } => model_cmd::run_emitter_list(&project, &file, emitter),
+            EmitterCommand::Set {
+                project,
+                file,
+                emitter,
+                word,
+                value,
+                apply,
+            } => model_cmd::run_emitter_set(&project, &file, emitter, word, &value, apply),
+        },
         ModelCommand::List { project, only } => model_cmd::run_list(&project, only.as_deref()),
         ModelCommand::Info {
             project,

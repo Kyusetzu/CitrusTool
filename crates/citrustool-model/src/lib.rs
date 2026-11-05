@@ -16,6 +16,7 @@ pub mod pose;
 pub mod project;
 pub mod render;
 pub mod scene;
+pub mod shader;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 

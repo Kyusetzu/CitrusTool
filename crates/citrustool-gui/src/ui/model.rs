@@ -333,6 +333,212 @@ fn fit(open: &mut OpenModel) {
     }
 }
 
+/// The shader in the Files view: its text to read and change.
+pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
+    let Some(models) = state.model_pane().map(|m| m.models.clone()) else {
+        return false;
+    };
+    if state.shader.as_ref().is_none_or(|s| s.path != path) {
+        match crate::model::OpenShader::open(&models, path, 0) {
+            Ok(open) => state.shader = Some(open),
+            Err(why) => {
+                ui.label(RichText::new(format!("This shader cannot be read: {why}")).color(p.warn));
+                return true;
+            }
+        }
+    }
+    let Some(open) = state.shader.as_mut() else {
+        return true;
+    };
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(path.rsplit('/').next().unwrap_or(path))
+                .family(FontFamily::Name(MEDIUM.into())),
+        );
+        ui.label(
+            RichText::new(format!("Shader {} of {}", open.program + 1, open.programs))
+                .color(p.on_surface_variant),
+        );
+    });
+    if open.programs > 1 {
+        let mut program = open.program;
+        egui::ComboBox::new(("shader-program", path), "Which shader")
+            .selected_text(format!("{}", program + 1))
+            .show_ui(ui, |ui| {
+                for i in 0..open.programs {
+                    ui.selectable_value(&mut program, i, format!("{}", i + 1));
+                }
+            });
+        if program != open.program
+            && let Ok(new) = crate::model::OpenShader::open(&models, path, program)
+        {
+            *open = new;
+        }
+    }
+    ui.label(
+        RichText::new("It keeps its length. A wrong value can crash the game: only a run shows.")
+            .color(p.on_surface_variant),
+    );
+    let height = (ui.available_height() - 90.0).max(120.0);
+    egui::ScrollArea::vertical()
+        .id_salt(("shader-text", path))
+        .max_height(height)
+        .show(ui, |ui| {
+            let name = ui.label("The program");
+            ui.add(
+                egui::TextEdit::multiline(&mut open.text)
+                    .code_editor()
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(name.id);
+        });
+    let unsaved = open.unsaved();
+    let mut save = false;
+    let mut restore = false;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(unsaved, outlined(p, "Save to project"))
+            .on_hover_text("Assemble it and write it into the file; its original is kept")
+            .clicked()
+        {
+            save = true;
+        }
+        if ui.add(outlined(p, "Restore original")).clicked() {
+            restore = true;
+        }
+    });
+    if save {
+        open.save(&models);
+    }
+    if restore {
+        let status = match models.restore(path) {
+            Ok(_) => Status::Info("Restored as unpacked".into()),
+            Err(err) => Status::Error(format!("Not restored: {err}")),
+        };
+        if let Ok(mut new) = crate::model::OpenShader::open(&models, path, 0) {
+            new.status = Some(status);
+            *open = new;
+        }
+    }
+    match &open.status {
+        Some(Status::Info(line)) => {
+            ui.label(RichText::new(line).color(p.on_surface_variant));
+        }
+        Some(Status::Error(line)) => {
+            ui.label(RichText::new(line).color(p.warn));
+        }
+        None => {}
+    }
+    true
+}
+
+/// A particle file's emitters in the Files view: what they are, and their words.
+pub(super) fn emitters_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
+    let Some(textures) = state.texture_pane().map(|t| t.textures.clone()) else {
+        return false;
+    };
+    if state.emitters.as_ref().is_none_or(|e| e.path != path) {
+        match textures.emitters(path) {
+            Ok(list) => {
+                state.emitters = Some(crate::model::OpenEmitters {
+                    path: path.to_string(),
+                    list,
+                    chosen: 0,
+                    status: None,
+                });
+            }
+            Err(why) => {
+                ui.label(
+                    RichText::new(format!("These emitters cannot be read: {why}")).color(p.warn),
+                );
+                return true;
+            }
+        }
+    }
+    let Some(open) = state.emitters.as_mut() else {
+        return true;
+    };
+    ui.label(
+        RichText::new(format!("{} emitters", open.list.len()))
+            .family(FontFamily::Name(MEDIUM.into())),
+    );
+    let mut chosen = open.chosen;
+    egui::ScrollArea::vertical()
+        .id_salt(("emitter-list", path))
+        .max_height(140.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (i, (e, _)) in open.list.iter().enumerate() {
+                let text = format!("{}/{}", e.set, e.name);
+                if ui.selectable_label(chosen == i, text).clicked() {
+                    chosen = i;
+                }
+            }
+        });
+    open.chosen = chosen;
+    let Some((e, words)) = open.list.get(open.chosen).cloned() else {
+        return true;
+    };
+    if let Some(im) = e.image {
+        ui.label(format!(
+            "Image {}×{} {}",
+            im.width,
+            im.height,
+            im.format.name()
+        ));
+    }
+    ui.label(
+        RichText::new("What the words mean is not known. A wrong value can crash the game.")
+            .color(p.warn),
+    );
+    let mut change = None;
+    egui::ScrollArea::vertical()
+        .id_salt(("emitter-words", path, open.chosen))
+        .max_height((ui.available_height() - 40.0).max(100.0))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (i, w) in words.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let name = ui.label(format!("Word {i}"));
+                    if citrustool_texture::ptcl::IMAGE_WORDS.contains(&i) {
+                        ui.label(format!("0x{w:08x} (places the image)"));
+                        return;
+                    }
+                    let mut bits = *w;
+                    let edit = egui::DragValue::new(&mut bits).hexadecimal(8, false, false);
+                    if ui.add(edit).labelled_by(name.id).changed() {
+                        change = Some((i, bits));
+                    }
+                    ui.label(
+                        RichText::new(format!("{}", f32::from_bits(*w)))
+                            .color(p.on_surface_variant),
+                    );
+                });
+            }
+        });
+    if let Some((word, value)) = change {
+        open.status = Some(
+            match textures.set_emitter_word(path, open.chosen, word, value) {
+                Ok(_) => Status::Info("Saved; Restore original brings the file back".into()),
+                Err(err) => Status::Error(format!("Not saved: {err}")),
+            },
+        );
+        if let Ok(list) = textures.emitters(path) {
+            open.list = list;
+        }
+    }
+    match &open.status {
+        Some(Status::Info(line)) => {
+            ui.label(RichText::new(line).color(p.on_surface_variant));
+        }
+        Some(Status::Error(line)) => {
+            ui.label(RichText::new(line).color(p.warn));
+        }
+        None => {}
+    }
+    true
+}
+
 /// The pane beside a model file; false when the project cannot be read.
 pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
     let threads = state.model_threads;
@@ -2433,5 +2639,77 @@ mod tests {
         h.run();
         assert!(h.query_by_label("packed_LZ.bin").is_some());
         assert!(h.query_by_label("Compressed").is_none());
+    }
+
+    #[test]
+    fn a_shader_file_shows_as_text_and_saves() {
+        let f = super::super::tests::fixture();
+        let path = "0000/romfs/shader/a.shbin";
+        let file = f.dir.path().join("project").join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut bytes = b"DVLB".to_vec();
+        for v in [1u32, 0] {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend(b"DVLP");
+        for v in [0u32, 0x18, 1, 0x1C, 0, 0x22 << 26] {
+            bytes.extend(v.to_le_bytes());
+        }
+        std::fs::write(&file, &bytes).unwrap();
+        let mut h = super::super::tests::harness(super::super::tests::state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("a.shbin").click();
+        h.run();
+        h.get_by_label("Shader 1 of 1");
+        assert!(
+            h.state()
+                .shader
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("0000: end")
+        );
+        h.state_mut().shader.as_mut().unwrap().text = "code:\n0000: frob\ndesc:\n".into();
+        h.run();
+        h.get_by_label("Save to project").click();
+        h.run();
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            bytes,
+            "what does not assemble"
+        );
+        assert!(matches!(
+            h.state().shader.as_ref().unwrap().status,
+            Some(crate::state::Status::Error(_))
+        ));
+        h.state_mut().shader.as_mut().unwrap().text = "code:\n0000: nop\ndesc:\n".into();
+        h.run();
+        h.get_by_label("Save to project").click();
+        h.run();
+        assert_ne!(std::fs::read(&file).unwrap(), bytes);
+        h.get_by_label("Restore original").click();
+        h.run();
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_particle_file_shows_its_images_and_its_emitters() {
+        let f = super::super::tests::fixture();
+        let path = "0000/romfs/Particle/a.ptcl";
+        let file = f.dir.path().join("project").join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, citrustool_texture::testing::ptcl_bytes()).unwrap();
+        let mut h = super::super::tests::harness(super::super::tests::state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("a.ptcl").click();
+        h.run();
+        h.get_by_label("2 textures · Particle images");
+        h.get_by_label("Emitters").click();
+        h.run();
+        h.get_by_label("3 emitters");
+        h.get_by_label("Image 8×8 LA8");
+        assert_eq!(h.state().emitters.as_ref().unwrap().list.len(), 3);
     }
 }

@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::pica::{self, Format, Rgba};
 use crate::{TextureError, cgfx, clim, darc, lz11};
-use crate::{bcfnt, cbmd, smdh};
+use crate::{bcfnt, cbmd, ptcl, smdh};
 
 /// Where the files as unpacked are kept, relative to the project.
 pub const ORIGINALS: &str = ".citrus/texture/original";
@@ -35,13 +35,17 @@ pub enum Holder {
     Banner,
     /// A font (BCFNT): its glyph sheets.
     Font,
+    /// A file of particle effects (PTCL): their images.
+    Ptcl,
 }
 
 impl Holder {
     /// What the file is, by its name and first bytes; None for a file without textures.
     pub fn of(name: &str, head: &[u8]) -> Option<Holder> {
         let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".bcfnt") && head.starts_with(b"CFNT") {
+        if lower.ends_with(".ptcl") && head.starts_with(b"SPBD") {
+            Some(Holder::Ptcl)
+        } else if lower.ends_with(".bcfnt") && head.starts_with(b"CFNT") {
             Some(Holder::Font)
         } else if lower == "icon.bin" && head.starts_with(b"SMDH") {
             Some(Holder::Icon)
@@ -205,7 +209,7 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
         Holder::PackedCgfx => {
             lz11::decompress_prefix(&head_of(path, 0x100), 0x40).is_ok_and(|head| cgfx_has(&head))
         }
-        Holder::Icon | Holder::Banner | Holder::Font => true,
+        Holder::Icon | Holder::Banner | Holder::Font | Holder::Ptcl => true,
         Holder::Darc | Holder::PackedDarc => read_bounded(path)
             .and_then(|bytes| TextureProject::archive(holder, bytes))
             .and_then(|archive| darc_images(&archive))
@@ -379,6 +383,20 @@ impl TextureProject {
                     })
                     .collect());
             }
+            Holder::Ptcl => {
+                return Ok(ptcl::images(&bytes)?
+                    .into_iter()
+                    .map(|(name, i)| TextureEntry {
+                        file: path.to_string(),
+                        inner: Some(name.clone()),
+                        name,
+                        width: i.width,
+                        height: i.height,
+                        format: i.format,
+                        levels: 1,
+                    })
+                    .collect());
+            }
             Holder::Font => {
                 let s = bcfnt::sheets(&bytes)?;
                 return Ok((0..s.count)
@@ -461,6 +479,13 @@ impl TextureProject {
                     .zip(smdh::read_icons(&bytes)?)
                     .map(|(e, (_, image))| (e, image))
                     .collect());
+            }
+            Holder::Ptcl => {
+                return ptcl::images(&bytes)?
+                    .into_iter()
+                    .zip(entries)
+                    .map(|((_, i), e)| Ok((e, ptcl::picture(&bytes, &i)?)))
+                    .collect();
             }
             Holder::Font => {
                 return entries
@@ -569,6 +594,18 @@ impl TextureProject {
                 let mut out = bytes.clone();
                 for (entry, image) in changes {
                     smdh::set_icon(&mut out, &entry.name, image)?;
+                }
+                out
+            }
+            Holder::Ptcl => {
+                let mut out = bytes.clone();
+                let images = ptcl::images(&bytes)?;
+                for (entry, image) in changes {
+                    let (_, place) = images
+                        .iter()
+                        .find(|(name, _)| *name == entry.name)
+                        .ok_or_else(|| TextureError::NotTexture(entry.name.clone()))?;
+                    ptcl::set_picture(&mut out, place, image)?;
                 }
                 out
             }
@@ -760,6 +797,42 @@ impl TextureProject {
     /// Writes what `font_with_widths` or `font_with_character` made.
     pub fn save_font(&self, path: &str, old: &[u8], new: &[u8]) -> Result<bool, TextureError> {
         self.store(path, old, new)
+    }
+
+    /// The emitters of the PTCL at `path`, with their words.
+    pub fn emitters(&self, path: &str) -> Result<Vec<(ptcl::Emitter, Vec<u32>)>, TextureError> {
+        let (holder, bytes) = self.read(path)?;
+        if holder != Holder::Ptcl {
+            return Err(TextureError::NotTexture(path.to_string()));
+        }
+        ptcl::emitters(&bytes)?
+            .into_iter()
+            .map(|e| {
+                let words = ptcl::words(&bytes, &e)?;
+                Ok((e, words))
+            })
+            .collect()
+    }
+
+    /// Writes one word of an emitter of the PTCL at `path`. False when it holds that already.
+    pub fn set_emitter_word(
+        &self,
+        path: &str,
+        emitter: usize,
+        word: usize,
+        value: u32,
+    ) -> Result<bool, TextureError> {
+        let (holder, bytes) = self.read(path)?;
+        if holder != Holder::Ptcl {
+            return Err(TextureError::NotTexture(path.to_string()));
+        }
+        let list = ptcl::emitters(&bytes)?;
+        let e = list
+            .get(emitter)
+            .ok_or_else(|| TextureError::NotTexture(format!("{path}: emitter {emitter}")))?;
+        let mut out = bytes.clone();
+        ptcl::set_word(&mut out, e, word, value)?;
+        self.store(path, &bytes, &out)
     }
 
     /// Puts the file at `path` back as unpacked; false when it was not changed.

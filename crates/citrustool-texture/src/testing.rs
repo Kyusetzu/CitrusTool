@@ -744,3 +744,54 @@ pub fn cbmd_bytes(parts: &[(usize, Vec<u8>)], sound: &[u8]) -> Vec<u8> {
     b.extend_from_slice(sound);
     b
 }
+
+/// A PTCL: one set "smoke" of two emitters sharing an 8×8 LA8 image, one set "fire" with an 8×8 LA4.
+pub fn ptcl_bytes() -> Vec<u8> {
+    let la8 = pica::data_size(Format::La8, 8, 8, 1);
+    let la4 = pica::data_size(Format::La4, 8, 8, 1);
+    let number = |f: Format| {
+        (0..14)
+            .find(|&v| Format::from_pica(v) == Some(f))
+            .unwrap_or(0)
+    };
+    let emitters: [(&str, u32, usize, usize); 3] = [
+        ("a", number(Format::La8), la8, 0),
+        ("b", number(Format::La8), la8, 0),
+        ("c", number(Format::La4), la4, la8),
+    ];
+    let sets = 2;
+    let list = 0x1C + 0x1C * sets;
+    let first = list + 8 * 3;
+    let size = 4 * 125;
+    let images = first + size * 3;
+    let names_at = images + la8 + la4;
+    let name_table = b"smoke\0fire\0a\0b\0c\0";
+    let mut b = vec![0u8; names_at];
+    b[..4].copy_from_slice(b"SPBD");
+    put_u32(&mut b, 4, 11);
+    put_u32(&mut b, 8, sets as u32);
+    put_u32(&mut b, 0x10, names_at as u32);
+    put_u32(&mut b, 0x14, images as u32);
+    put_u32(&mut b, 0x18, (la8 + la4) as u32);
+    for (s, (name, count, from)) in [(0u32, 2u32, 0usize), (6, 1, 2)].iter().enumerate() {
+        let at = 0x1C + 0x1C * s;
+        put_u32(&mut b, at, 0x10000);
+        put_u32(&mut b, at + 8, *name);
+        put_u32(&mut b, at + 0x10, *count);
+        put_u32(&mut b, at + 0x14, (list + 8 * from) as u32);
+    }
+    for (i, (name, format, bytes, from)) in emitters.iter().enumerate() {
+        put_u32(&mut b, list + 8 * i, (first + size * i) as u32);
+        let e = first + size * i;
+        put_u32(&mut b, e + 0xC, 11 + 2 * name.len() as u32 * i as u32);
+        put_u32(&mut b, e + 0x14, 0x0008_0008);
+        put_u32(&mut b, e + 0x18, *format);
+        put_u32(&mut b, e + 0x20, *bytes as u32);
+        put_u32(&mut b, e + 0x24, *from as u32);
+    }
+    for (i, v) in b[images..names_at].iter_mut().enumerate() {
+        *v = i as u8;
+    }
+    b.extend_from_slice(name_table);
+    b
+}

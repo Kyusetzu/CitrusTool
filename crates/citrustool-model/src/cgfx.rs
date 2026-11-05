@@ -122,6 +122,26 @@ fn light_table(r: &Reader, list: usize, index: usize) -> Option<LightTable> {
     })
 }
 
+/// The particle sets and emitters a CGFX names; what they hold is read by no one here.
+pub fn particle_names(bytes: &[u8]) -> Result<Vec<String>, ModelError> {
+    let r = Reader::new(bytes);
+    let data = data_block(&r)?;
+    let mut out = Vec::new();
+    for (name, at) in r.dict(data + 8).unwrap_or_default() {
+        if r.u32(at) == Some(0x4000_0112) {
+            out.push(name);
+        }
+    }
+    // the sixteenth dictionary
+    out.extend(
+        r.dict(data + 8 + 8 * 15)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(n, _)| n),
+    );
+    Ok(out)
+}
+
 /// Whether the dictionary entry is a model with meshes: particle sets (0x40000112) are not.
 fn holds_meshes(r: &Reader, at: usize) -> bool {
     matches!(r.u32(at), Some(SKELETAL | PLAIN))

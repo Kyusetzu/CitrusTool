@@ -322,6 +322,71 @@ pub type PictureKey = (Camera, Settings, (usize, usize), usize, Option<usize>, u
 /// Where a loading thread puts the file it read.
 type LoadSlot = Arc<Mutex<Option<Result<Loaded, String>>>>;
 
+/// A shader in the Files view: its text, changed or not.
+pub struct OpenShader {
+    pub path: String,
+    pub program: usize,
+    pub programs: usize,
+    /// The file's bytes.
+    pub bytes: Vec<u8>,
+    pub saved_text: String,
+    pub text: String,
+    pub status: Option<Status>,
+}
+
+impl OpenShader {
+    pub fn open(models: &ModelProject, path: &str, program: usize) -> Result<OpenShader, String> {
+        use citrustool_model::shader;
+        let bytes = models.shader_bytes(path).map_err(|e| e.to_string())?;
+        let programs = shader::programs(&bytes);
+        let p = programs
+            .get(program)
+            .ok_or("this file holds no such shader")?;
+        let text = shader::listing(&bytes, p);
+        Ok(OpenShader {
+            path: path.to_string(),
+            program,
+            programs: programs.len(),
+            bytes,
+            saved_text: text.clone(),
+            text,
+            status: None,
+        })
+    }
+
+    pub fn unsaved(&self) -> bool {
+        self.text != self.saved_text
+    }
+
+    /// Writes the text to the project; a text that does not assemble changes nothing.
+    pub fn save(&mut self, models: &ModelProject) {
+        use citrustool_model::shader;
+        let programs = shader::programs(&self.bytes);
+        let Some(p) = programs.get(self.program) else {
+            return;
+        };
+        let mut new = self.bytes.clone();
+        let result = shader::write_listing(&mut new, p, &self.text)
+            .and_then(|()| models.save_shader(&self.path, &new));
+        self.status = Some(match result {
+            Ok(_) => {
+                self.bytes = new;
+                self.saved_text = self.text.clone();
+                Status::Info("Saved to the project; Restore original brings the file back".into())
+            }
+            Err(err) => Status::Error(format!("Not saved: {err}")),
+        });
+    }
+}
+
+/// A particle file's emitters in the Files view.
+pub struct OpenEmitters {
+    pub path: String,
+    pub list: Vec<(citrustool_texture::ptcl::Emitter, Vec<u32>)>,
+    pub chosen: usize,
+    pub status: Option<Status>,
+}
+
 /// One project's models.
 pub struct ModelPane {
     pub project: PathBuf,

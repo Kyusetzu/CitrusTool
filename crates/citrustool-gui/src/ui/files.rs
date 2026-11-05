@@ -208,6 +208,33 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             Some(node) if wants_text => {
                 super::text::archive_pane(&mut columns[1], p, state, &node.path, &members)
             }
+            Some(node)
+                if !node.dir
+                    && node
+                        .kind
+                        .as_ref()
+                        .is_some_and(|k| k.category == Category::Shader) =>
+            {
+                super::model::shader_pane(&mut columns[1], p, state, &node.path)
+            }
+            Some(node)
+                if !node.dir
+                    && is_texture(&node.path)
+                    && node.path.to_ascii_lowercase().ends_with(".ptcl") =>
+            {
+                let tabs = [(false, "Images"), (true, "Emitters")];
+                if let Some(choice) =
+                    super::segmented(&mut columns[1], p, &tabs, Some(state.emitter_tab))
+                {
+                    state.emitter_tab = choice;
+                }
+                columns[1].add_space(4.0);
+                if state.emitter_tab {
+                    super::model::emitters_pane(&mut columns[1], p, state, &node.path)
+                } else {
+                    super::texture::pane(&mut columns[1], p, state, &node.path)
+                }
+            }
             Some(node) if !node.dir && node.path.ends_with("/exefs/icon.bin") => {
                 super::texture::icon_pane(&mut columns[1], p, state, &node.path)
             }
@@ -234,7 +261,45 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 super::layout::pane(&mut columns[1], p, state, &node.path, also)
             }
             Some(node) if !node.dir && is_model(&node.path) => {
-                super::model::pane(&mut columns[1], p, state, &node.path)
+                // a few model files hold shaders of their own
+                let (shaders, particles) = match state.shader_counts.get(&node.path) {
+                    Some(&counts) => counts,
+                    None => {
+                        let bytes = state
+                            .model_pane()
+                            .and_then(|m| m.models.read(&node.path).ok())
+                            .unwrap_or_default();
+                        let counts = (
+                            citrustool_model::shader::programs(&bytes).len(),
+                            citrustool_model::cgfx::particle_names(&bytes).map_or(0, |n| n.len()),
+                        );
+                        state.shader_counts.insert(node.path.clone(), counts);
+                        counts
+                    }
+                };
+                if particles > 0 {
+                    columns[1].label(
+                        RichText::new(format!(
+                            "{particles} particle sets and emitters: only their names are read"
+                        ))
+                        .color(p.on_surface_variant)
+                        .small(),
+                    );
+                }
+                if shaders > 0 {
+                    let tabs = [(false, "Model"), (true, "Shader")];
+                    if let Some(choice) =
+                        super::segmented(&mut columns[1], p, &tabs, Some(state.shader_tab))
+                    {
+                        state.shader_tab = choice;
+                    }
+                    columns[1].add_space(4.0);
+                }
+                if shaders > 0 && state.shader_tab {
+                    super::model::shader_pane(&mut columns[1], p, state, &node.path)
+                } else {
+                    super::model::pane(&mut columns[1], p, state, &node.path)
+                }
             }
             Some(node) if !node.dir && is_texture(&node.path) => {
                 super::texture::pane(&mut columns[1], p, state, &node.path)
