@@ -73,11 +73,11 @@ command line previews what it would do until you add `--apply`.
 | Tool | Reads and changes | On the command line |
 |---|---|---|
 | CitrusTool-Text | MSBT and UMSBT, also inside archives: messages, tags, search, CSV out and in | `citrustool text` |
-| CitrusTool-Texture | CGFX and archive images, packed or not: PNG out and in, a look at every mip level | `citrustool texture` |
+| CitrusTool-Texture | CGFX and archive images, packed or not: PNG out and in, a look at every mip level. Layouts: the game's menu screens drawn and played, panes and colours changed in place | `citrustool texture`, `citrustool texture layout` |
 | CitrusTool-Audio | BCSTM and BCSAR: listen, WAV out, WAV, FLAC, OGG or MP3 in, trim, loop | `citrustool audio` |
 | CitrusTool-Model | CGFX models with skeleton, materials and animations: a 3D view, exports for 15 editors, colours and meshes back in from glTF | `citrustool model` |
 
-Layouts (BCLYT), fonts, message flow and the icon and banner have no tool yet. Their files show in
+Fonts, message flow and the icon and banner have no tool yet. Their files show in
 the list and go along in a build or mod as they are.
 
 ## Repository layout

@@ -1,6 +1,7 @@
 //! CitrusTool-Texture: the textures of an unpacked project. It decodes and encodes the 3DS GPU's
 //! (PICA200) texture formats, reads and writes the files that hold them (CGFX `.bcres`, BCLIM,
-//! DARC archives, LZ11), and exports and imports them as a folder of PNG files. Front ends hold
+//! DARC archives, LZ11), and exports and imports them as a folder of PNG files. It also reads,
+//! draws, animates and patches layouts (BCLYT, BCLAN, with BCFNT for their text). Front ends hold
 //! no format logic; they call this crate.
 
 pub mod apng;
