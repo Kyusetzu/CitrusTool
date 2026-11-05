@@ -112,7 +112,6 @@ impl Format {
     pub fn lossy(self) -> bool {
         matches!(self, Format::Etc1 | Format::Etc1A4)
     }
-
 }
 
 /// An RGBA image, top row first.

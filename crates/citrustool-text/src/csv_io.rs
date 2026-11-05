@@ -1,6 +1,7 @@
 //! Export and import of a project's text as CSV (RFC 4180, UTF-8): one row per message and
 //! part, with the columns `file,part,label,index,original,text`.
 
+use citrus_core::output::lies_inside;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -26,13 +27,11 @@ pub const MAX_CSV: u64 = 64 << 20;
 
 /// Refuses a file inside the project: it would end up in a build.
 fn outside_project(project: &TextProject, out: &Path) -> Result<(), TextError> {
-    let root = std::fs::canonicalize(&project.root).map_err(|source| TextError::Io {
+    let inside = lies_inside(&project.root, out).map_err(|source| TextError::Io {
         path: project.root.clone(),
         source,
     })?;
-    let existing = out.ancestors().find(|a| a.exists()).unwrap_or(out);
-    let real = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
-    if real.starts_with(&root) {
+    if inside {
         return Err(TextError::Project(format!(
             "{} is inside the project; export to a folder outside it",
             out.display()

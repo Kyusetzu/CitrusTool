@@ -384,6 +384,12 @@ pub(super) fn archive_pane(
     match open.filter(|m| members.contains(m)) {
         Some(member) => self::pane(ui, p, state, &member),
         None => {
+            // from another archive: no file of this one is open to ask it
+            if let Some(pane) = state.text_pane()
+                && let Some(target) = pane.leave.clone()
+            {
+                leave_block(ui, p, pane, &target);
+            }
             ui.label(RichText::new("Choose a file above.").color(p.on_surface_variant));
             true
         }
@@ -396,11 +402,6 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     let Some(pane) = state.text_pane() else {
         return false;
     };
-    // the text inside archives arrives when its search is through
-    if pane.poll_index() {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(200));
-    }
     let Some(entry) = pane.entry(path).cloned() else {
         return false;
     };
@@ -1581,5 +1582,85 @@ mod preview_tests {
                 .unwrap()
                 .ends_with("::message/b.msbt")
         );
+    }
+
+    /// Two archives of one message file each, the search through them done, the view on Files.
+    fn two_archives(
+        f: &super::super::tests::Fixture,
+    ) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+        use super::super::tests::{harness, state_at};
+        use citrustool_text::testing::msbt_bytes;
+        use citrustool_texture::testing::darc_bytes;
+        use egui_kittest::kittest::Queryable;
+        let folder = f.dir.path().join("project/0000/romfs/layout");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, inside) in [("one_LZ.bin", "first.msbt"), ("two_LZ.bin", "second.msbt")] {
+            let archive = darc_bytes(&[(inside, msbt_bytes(&[("one", "Hello")]))]);
+            std::fs::write(
+                folder.join(name),
+                citrustool_texture::lz11::compress(&archive),
+            )
+            .unwrap();
+        }
+        let mut h = harness(state_at(f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        for _ in 0..500 {
+            h.run();
+            if h.state().texts.iter().any(|t| t.text.index_ready()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+        h
+    }
+
+    #[test]
+    fn found_text_shows_in_the_tree_without_a_click() {
+        use egui_kittest::kittest::Queryable;
+        let f = super::super::tests::fixture();
+        let h = two_archives(&f);
+        assert!(
+            h.query_all_by_label("Text").next().is_some(),
+            "the archives carry the text tag"
+        );
+    }
+
+    #[test]
+    fn the_text_filter_shows_an_archive_that_holds_text() {
+        use egui_kittest::kittest::Queryable;
+        let f = super::super::tests::fixture();
+        let mut h = two_archives(&f);
+        h.state_mut().files.as_mut().unwrap().show = Some(citrustool::front::kinds::Category::Text);
+        h.run();
+        assert!(h.query_by_label("one_LZ.bin").is_some());
+    }
+
+    #[test]
+    fn leaving_edits_in_an_archive_for_another_archive_asks() {
+        use egui_kittest::kittest::Queryable;
+        let f = super::super::tests::fixture();
+        let mut h = two_archives(&f);
+        h.get_by_label("one_LZ.bin").click();
+        h.run();
+        h.get_by_label("first.msbt").click();
+        h.run();
+        {
+            let pane = h.state_mut().text_pane().unwrap();
+            let open = pane.open.as_mut().unwrap();
+            let (part, index) = (open.part, open.index);
+            open.drafts.insert((part, index), "Changed".into());
+        }
+        h.get_by_label("two_LZ.bin").click();
+        h.run();
+        h.get_by_label("second.msbt").click();
+        h.run();
+        assert!(h.query_by_label_contains("has unsaved edits").is_some());
+        h.get_by_label("Discard").click();
+        h.run();
+        let pane = h.state_mut().text_pane().unwrap();
+        assert!(pane.member.as_deref().unwrap().ends_with("::second.msbt"));
+        assert!(pane.open.as_ref().unwrap().path.ends_with("::second.msbt"));
     }
 }

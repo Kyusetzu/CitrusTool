@@ -563,6 +563,21 @@ fn check_dir_target(
     }
 }
 
+/// Whether `out` lies inside the folder `root`, links followed: a file there would end up in a
+/// build. A relative `out` counts from the current folder.
+pub fn lies_inside(root: &Path, out: &Path) -> io::Result<bool> {
+    lies_inside_from(&std::env::current_dir()?, root, out)
+}
+
+fn lies_inside_from(cwd: &Path, root: &Path, out: &Path) -> io::Result<bool> {
+    let root = fs::canonicalize(root)?;
+    // a bare name has no parent that exists, so it counts from where it is written
+    let out = cwd.join(out);
+    let existing = out.ancestors().find(|a| a.exists()).unwrap_or(&out);
+    let real = fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    Ok(real.starts_with(root))
+}
+
 /// A project's `citrus.toml` as text; `None` when it cannot be read or is far larger than any
 /// real one.
 pub fn read_manifest(root: &Path) -> Option<String> {
@@ -577,6 +592,23 @@ pub fn read_manifest(root: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_relative_path_counts_from_the_current_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let romfs = root.join("0000/romfs");
+        std::fs::create_dir_all(&romfs).unwrap();
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let inside = |cwd: &Path, out: &str| lies_inside_from(cwd, &root, Path::new(out)).unwrap();
+        assert!(inside(&romfs, "x.csv"));
+        assert!(inside(&romfs, "new/folder/x.csv"));
+        assert!(inside(&other, "../project/x.csv"));
+        assert!(!inside(&other, "x.csv"));
+        assert!(!inside(&romfs, "../../../other/x.csv"));
+        assert!(inside(&other, root.join("a.png").to_str().unwrap()));
+    }
 
     fn write_text(target: &Path, inputs: &[&Path], force: bool) -> Result<(), OutputError> {
         write_file_atomic(

@@ -50,8 +50,12 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             return;
         }
     }
-    // the text pane opens with the view, so the tree can name text files
-    state.text_pane();
+    // the text pane opens with the view, so the tree can name text files; those inside archives
+    // arrive when their search is through
+    if state.text_pane().is_some_and(|pane| pane.poll_index()) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(200));
+    }
     if let (Some(pane), Some(view)) = (
         state.texts.iter_mut().find(|t| t.project == project),
         state.files.as_mut(),
@@ -278,20 +282,25 @@ struct Rows<'a> {
 }
 
 impl Rows<'_> {
+    /// What the file holds, not how it is packed; `None` where its name and head say all there is.
+    fn held(&self, node: &FileNode) -> Option<Category> {
+        if self.models.contains(&node.path) {
+            Some(Category::Model)
+        } else if self.textures.contains(&node.path) {
+            Some(Category::Texture)
+        } else if self.audio.contains(&node.path) {
+            Some(Category::Sound)
+        } else if super::text::holds_text(self.pane, &node.path) {
+            Some(Category::Text)
+        } else {
+            None
+        }
+    }
+
     /// A text file's class ("Dialogue"), else the file's category ("Model").
     fn word(&self, node: &FileNode) -> Option<String> {
-        // what it holds, not how it is packed
-        if self.models.contains(&node.path) {
-            return Some("Model".to_string());
-        }
-        if self.textures.contains(&node.path) {
-            return Some("Texture".to_string());
-        }
-        if self.audio.contains(&node.path) {
-            return Some("Sound".to_string());
-        }
-        if super::text::holds_text(self.pane, &node.path) {
-            return Some("Text".to_string());
+        if let Some(held) = self.held(node) {
+            return Some(held.label().to_string());
         }
         super::text::tree_word(self.pane, &node.path)
             .or_else(|| node.kind.as_ref().map(|k| k.category.label().to_string()))
@@ -306,7 +315,7 @@ impl Rows<'_> {
         if node.dir {
             node.children.iter().any(|c| self.shows(c))
         } else {
-            node.kind.as_ref().is_some_and(|k| k.category == show)
+            self.held(node).or(node.kind.as_ref().map(|k| k.category)) == Some(show)
         }
     }
 }

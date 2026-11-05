@@ -259,6 +259,7 @@ fn colours_come_from_the_project_msbp() {
 
 mod in_archives {
     use super::super::*;
+    use crate::lms::Token;
     use crate::testing::{msbt_bytes, project_with};
     use citrustool_texture::{lz11, testing::darc_bytes};
 
@@ -386,5 +387,118 @@ mod in_archives {
         assert!(p.load(&format!("{PACKED}::message/none.msbt")).is_err());
         assert!(p.load("0000/romfs/../../x.arc::a.msbt").is_err());
         assert!(p.load("0000/romfs/layout/plain.arc::timg/c.bclim").is_err());
+    }
+
+    #[test]
+    fn a_listing_unpacks_a_changed_archive_once_per_side() {
+        let dir = fixture();
+        let p = TextProject::open(dir.path(), None).unwrap();
+        let mut file = p.load(&member("a")).unwrap();
+        file.parts[0].messages[0].set_tokens(vec![Token::Text("Changed".into())]);
+        p.save(&member("a"), &file).unwrap();
+        // opened anew: nothing is kept unpacked yet
+        let p = TextProject::open(dir.path(), None).unwrap();
+        let files = p.files();
+        assert_eq!(p.unpack_count(), 2, "the original and the file");
+        let changed: Vec<&str> = files
+            .iter()
+            .filter(|f| f.changed)
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(changed, [member("a").as_str()]);
+    }
+
+    #[test]
+    fn going_between_a_file_and_its_original_keeps_both_unpacked() {
+        let dir = fixture();
+        let p = TextProject::open(dir.path(), None).unwrap();
+        let mut file = p.load(&member("a")).unwrap();
+        file.parts[0].messages[0].set_tokens(vec![Token::Text("Changed".into())]);
+        p.save(&member("a"), &file).unwrap();
+        p.load(&member("a")).unwrap();
+        p.original(&member("a")).unwrap();
+        let before = p.unpack_count();
+        for _ in 0..5 {
+            p.load(&member("b")).unwrap();
+            p.original(&member("b")).unwrap();
+        }
+        assert_eq!(p.unpack_count(), before);
+    }
+
+    #[test]
+    fn a_packed_archive_that_would_unpack_too_large_is_refused() {
+        // zeros pack small; what counts is what a reader has to unpack
+        let big = darc_bytes(&[
+            ("message/a.msbt", msbt_bytes(&[("one", "Hello")])),
+            ("pad.bin", vec![0; (64 << 20) - 0x400]),
+        ]);
+        let dir = project_with(&[(PACKED, lz11::compress(&big))]);
+        let p = TextProject::open(dir.path(), None).unwrap();
+        let mut file = p.load(&member("a")).unwrap();
+        let long = "x".repeat(0x2000);
+        file.parts[0].messages[0].set_tokens(vec![Token::Text(long)]);
+        assert!(p.save(&member("a"), &file).is_err());
+        assert_eq!(
+            p.load(&member("a")).unwrap().parts[0].messages[0].plain_text(),
+            "Hello"
+        );
+    }
+
+    #[test]
+    fn a_damaged_archive_goes_back_to_its_original() {
+        let dir = fixture();
+        let p = TextProject::open(dir.path(), None).unwrap();
+        let before = std::fs::read(dir.path().join(PACKED)).unwrap();
+        let mut file = p.load(&member("a")).unwrap();
+        file.parts[0].messages[0].set_tokens(vec![Token::Text("Changed".into())]);
+        p.save(&member("a"), &file).unwrap();
+        std::fs::write(dir.path().join(PACKED), b"garbage").unwrap();
+        assert!(p.restore_file(&member("a")).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(PACKED)).unwrap(), before);
+        assert!(!dir.path().join(ORIGINALS).join(PACKED).exists());
+    }
+
+    #[test]
+    fn a_file_at_an_archives_root_is_found_by_its_name() {
+        let dir = project_with(&[(
+            "0000/romfs/a.arc",
+            darc_bytes(&[("rootonly.msbt", msbt_bytes(&[("one", "Hello")]))]),
+        )]);
+        let p = TextProject::open(dir.path(), None).unwrap();
+        assert_eq!(
+            p.find("rootonly.msbt").unwrap(),
+            "0000/romfs/a.arc::rootonly.msbt"
+        );
+    }
+
+    #[test]
+    fn a_file_named_like_an_archive_path_is_not_listed() {
+        // it could not be told from a file inside an archive
+        let dir = project_with(&[("0000/romfs/x::y.msbt", msbt_bytes(&[("one", "Hello")]))]);
+        let p = TextProject::open(dir.path(), None).unwrap();
+        assert!(p.files().is_empty());
+    }
+
+    #[test]
+    fn colours_come_from_a_loose_file_first_and_do_not_wait_for_archives() {
+        use crate::testing::msbp_bytes;
+        let loose = msbp_bytes(&[("loose", [1, 2, 3, 4])], true);
+        let packed = msbp_bytes(&[("packed", [5, 6, 7, 8])], true);
+        let dir = project_with(&[
+            (
+                "0000/romfs/a.arc",
+                darc_bytes(&[("p.msbp", packed.clone())]),
+            ),
+            ("0000/romfs/z.msbp", loose),
+        ]);
+        let p = TextProject::open(dir.path(), None).unwrap();
+        p.files();
+        assert_eq!(p.colors()[0].name.as_deref(), Some("loose"));
+        let only = project_with(&[("0000/romfs/a.arc", darc_bytes(&[("p.msbp", packed)]))]);
+        let p = TextProject::open(only.path(), None).unwrap();
+        assert!(p.colors().is_empty(), "the search has not run");
+        assert!(!p.index_ready(), "and asking for colours does not run it");
+        p.files();
+        assert_eq!(p.colors()[0].name.as_deref(), Some("packed"));
     }
 }

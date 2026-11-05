@@ -798,7 +798,8 @@ impl GuiState {
             .trim_matches('/')
             .to_string();
         let filter = Filter {
-            prefix: (!only.is_empty()).then(|| format!("0000/romfs/{only}")),
+            prefix: None,
+            romfs: (!only.is_empty()).then_some(only),
             only_changed: self.audio_card.only_changed,
             streams: self.audio_card.streams,
             effects: self.audio_card.effects,

@@ -91,6 +91,7 @@ pub fn export_audio(dir: &Path, out: &Path, choice: &ExportChoice) -> Result<Str
     let both = !choice.streams && !choice.effects;
     let filter = Filter {
         prefix: choice.prefix.map(str::to_string),
+        romfs: None,
         only_changed: choice.changed,
         streams: choice.streams || both,
         effects: choice.effects || both,

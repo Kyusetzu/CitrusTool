@@ -964,6 +964,10 @@ impl ModelPane {
         let Some(open) = self.open.as_mut() else {
             return;
         };
+        if let Err(why) = self.models.check_outside(target) {
+            open.status = Some(Status::Error(format!("Cannot save it: {why}")));
+            return;
+        }
         let Some(model) = open.models.get(open.selected).cloned() else {
             return;
         };
@@ -1138,6 +1142,10 @@ impl ModelPane {
         let Some(model) = open.models.get(open.selected) else {
             return;
         };
+        if let Err(why) = self.models.check_outside(target) {
+            open.status = Some(Status::Error(format!("Cannot save the picture: {why}")));
+            return;
+        }
         let image = render(
             &open.player.posed(model),
             &open.textures,

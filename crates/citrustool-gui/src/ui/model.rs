@@ -1630,6 +1630,23 @@ mod tests {
     }
 
     #[test]
+    fn pictures_do_not_go_into_the_project() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_file(&mut harness);
+        let romfs = f.dir.path().join("project/0000/romfs");
+        let pane = &mut harness.state_mut().model_panes[0];
+        pane.save_frames(&romfs.join("frames"), (8, 8), false);
+        assert!(!romfs.join("frames").exists());
+        pane.save_picture(&romfs.join("a.png"), (8, 8));
+        assert!(!romfs.join("a.png").exists());
+        assert!(matches!(
+            pane.open.as_ref().unwrap().status,
+            Some(crate::state::Status::Error(_))
+        ));
+    }
+
+    #[test]
     fn the_pane_exports_for_the_chosen_editor() {
         let f = fixture();
         let mut harness = files_harness(&f);

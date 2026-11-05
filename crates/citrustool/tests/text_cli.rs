@@ -338,3 +338,17 @@ fn text_check_goes_on_past_a_broken_backup() {
         )))
         .stdout(predicate::str::contains("checked 2 files"));
 }
+
+#[test]
+fn a_bare_output_name_inside_the_project_is_refused() {
+    let dir = project();
+    citrustool(dir.path())
+        .current_dir(dir.path().join("0000/romfs"))
+        .args(["export"])
+        .arg(dir.path())
+        .args(["-o", "x.csv"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("inside the project"));
+    assert!(!dir.path().join("0000/romfs/x.csv").exists());
+}

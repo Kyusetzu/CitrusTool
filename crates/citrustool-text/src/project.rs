@@ -1,6 +1,7 @@
 //! A project's game text: which files hold text, reading them, and saving edits back into the
 //! project (with the original kept under `.citrus/text/original/`).
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -113,12 +114,16 @@ pub struct TextProject {
     folders: Vec<String>,
     /// The text files inside archives, found once: (content, archive, inside, size).
     in_archives: Arc<OnceLock<Vec<Member>>>,
-    /// The archive last unpacked: going through all files of one is what export, search and import
-    /// do, and unpacking it for each would take minutes. Valid while its size and time stay.
-    last_archive: Arc<Mutex<Option<LastArchive>>>,
+    /// The archives last unpacked: going through all files of one is what export, search and import
+    /// do, and unpacking it for each would take minutes. Two, for a file and its original. Valid
+    /// while their size and time stay.
+    last_archives: Arc<Mutex<Vec<LastArchive>>>,
+    /// How often an archive was unpacked.
+    #[cfg(test)]
+    unpacks: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// See [`TextProject::last_archive`].
+/// See [`TextProject::last_archives`].
 #[derive(Debug)]
 struct LastArchive {
     path: PathBuf,
@@ -154,8 +159,15 @@ impl TextProject {
             profile,
             folders,
             in_archives: Arc::default(),
-            last_archive: Arc::default(),
+            last_archives: Arc::default(),
+            #[cfg(test)]
+            unpacks: Arc::default(),
         })
+    }
+
+    #[cfg(test)]
+    fn unpack_count(&self) -> usize {
+        self.unpacks.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The project-relative path of `name`: a project-relative or RomFS-relative path, or a file
@@ -170,9 +182,10 @@ impl TextProject {
         if let Some(entry) = files.iter().find(|f| f.path == name || f.romfs == name) {
             return Ok(entry.path.clone());
         }
-        let mut by_name = files
-            .iter()
-            .filter(|f| f.romfs.rsplit('/').next() == Some(name));
+        let mut by_name = files.iter().filter(|f| {
+            let last = f.romfs.rsplit('/').next();
+            last.and_then(|l| l.rsplit(IN_ARCHIVE).next()) == Some(name)
+        });
         match (by_name.next(), by_name.next()) {
             (Some(entry), None) => Ok(entry.path.clone()),
             (Some(_), Some(_)) => Err(TextError::Project(format!(
@@ -207,12 +220,18 @@ impl TextProject {
                 });
             }
         }
+        let mut changed_in: HashMap<String, HashSet<String>> = HashMap::new();
         for (folder, archive, member, size) in self.in_archives.get().into_iter().flatten() {
             let rel = format!("{archive}{IN_ARCHIVE}{member}");
             let path = format!("{folder}/romfs/{rel}");
+            let container = format!("{folder}/romfs/{archive}");
+            let changed = changed_in
+                .entry(container)
+                .or_insert_with_key(|c| self.changed_inside(c))
+                .contains(member);
             out.push(TextEntry {
                 class: self.profile.class_of(&rel).cloned(),
-                changed: self.differs_from_original(&path),
+                changed,
                 path,
                 romfs: rel,
                 size: *size,
@@ -266,20 +285,27 @@ impl TextProject {
         })
     }
 
-    fn differs_from_original(&self, path: &str) -> bool {
-        let (container, member) = split_member(path);
+    /// The files inside the archive `container` that differ from its original. It takes unpacking
+    /// the archive twice, so a listing asks once per archive.
+    fn changed_inside(&self, container: &str) -> HashSet<String> {
         let backup = self.root.join(ORIGINALS).join(container);
         if !backup.is_file() {
-            return false;
+            return HashSet::new();
         }
-        if let Some(member) = member {
-            let inside = |file: &Path| {
-                read_bounded(file, MAX_ARCHIVE)
-                    .ok()
-                    .and_then(archive_of)
-                    .and_then(|a| member_of(&a, member).ok())
-            };
-            return inside(&backup) != inside(&self.root.join(container));
+        let unpacked = |file: &Path| self.unpacked(file, container).ok();
+        let (then, now) = (unpacked(&backup), unpacked(&self.root.join(container)));
+        let (then, now) = (contents(then.as_deref()), contents(now.as_deref()));
+        then.keys()
+            .chain(now.keys())
+            .filter(|name| then.get(*name) != now.get(*name))
+            .cloned()
+            .collect()
+    }
+
+    fn differs_from_original(&self, path: &str) -> bool {
+        let backup = self.root.join(ORIGINALS).join(path);
+        if !backup.is_file() {
+            return false;
         }
         let file = self.root.join(path);
         match (std::fs::metadata(&backup), std::fs::metadata(&file)) {
@@ -322,19 +348,25 @@ impl TextProject {
             source,
         })?;
         let (size, modified) = (stat.len(), stat.modified().ok());
-        if let Ok(last) = self.last_archive.lock()
-            && let Some(last) = last.as_ref()
-            && last.path == full
-            && last.size == size
-            && last.modified == modified
+        if let Ok(last) = self.last_archives.lock()
+            && let Some(last) = last
+                .iter()
+                .find(|l| l.path == full && l.size == size && l.modified == modified)
         {
             return Ok(last.bytes.clone());
         }
         let bytes = archive_of(read_bounded(full, MAX_ARCHIVE)?)
             .ok_or_else(|| TextError::NotText(path.to_string()))?;
+        #[cfg(test)]
+        self.unpacks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let bytes = Arc::new(bytes);
-        if let Ok(mut last) = self.last_archive.lock() {
-            *last = Some(LastArchive {
+        if let Ok(mut last) = self.last_archives.lock() {
+            last.retain(|l| l.path != full);
+            if last.len() == 2 {
+                last.remove(0);
+            }
+            last.push(LastArchive {
                 path: full.to_path_buf(),
                 size,
                 modified,
@@ -390,9 +422,12 @@ impl TextProject {
         self.bytes_at(&base, path).map(Some)
     }
 
-    /// The colours of the project's first MSBP (empty without one, or when it cannot be read).
+    /// The colours of the project's first MSBP (empty without one, or when it cannot be read): a
+    /// loose one first, one inside an archive only once those have been found.
     pub fn colors(&self) -> Vec<crate::msbp::NamedColor> {
-        self.files()
+        let mut files = self.files_so_far();
+        files.sort_by_key(|entry| entry.path.contains(IN_ARCHIVE));
+        files
             .into_iter()
             .filter(|entry| entry.path.to_ascii_lowercase().ends_with(".msbp"))
             .find_map(|entry| {
@@ -504,9 +539,18 @@ impl TextProject {
         let target = self.inside(&self.root.join(container), path)?;
         let backup = self.root.join(ORIGINALS).join(container);
         if let Some(member) = member {
-            let current = read_bounded(&target, MAX_ARCHIVE)?;
-            let new = with_member(&current, member, &original, path)?;
             let then = read_bounded(&backup, MAX_ARCHIVE)?;
+            // an archive that cannot be read goes back whole, whatever else was changed in it
+            let current = read_bounded(&target, MAX_ARCHIVE).ok();
+            let Some(new) = current.and_then(|c| with_member(&c, member, &original, path).ok())
+            else {
+                write(&target, &then, true)?;
+                std::fs::remove_file(&backup).map_err(|source| TextError::Io {
+                    path: backup,
+                    source,
+                })?;
+                return Ok(true);
+            };
             // others inside may be changed still: then the archive's original stays
             let (a, b) = (archive_of(new.clone()), archive_of(then.clone()));
             let same = |a: &Option<Vec<u8>>, b: &Option<Vec<u8>>| match (a, b) {
@@ -597,6 +641,17 @@ fn member_of(archive: &[u8], member: &str) -> Result<Vec<u8>, TextureError> {
     Ok(archive[f.offset..f.offset + f.size].to_vec())
 }
 
+/// The files inside an archive, by name; nothing for one that cannot be read.
+fn contents(archive: Option<&Vec<u8>>) -> HashMap<String, &[u8]> {
+    archive.map_or_else(HashMap::new, |a| {
+        darc::files(a)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| (f.path, &a[f.offset..f.offset + f.size]))
+            .collect()
+    })
+}
+
 /// An archive as on disk with one file changed, packed again if it was.
 fn with_member(
     current: &[u8],
@@ -613,6 +668,11 @@ fn with_member(
         .find(|f| f.path == member)
         .ok_or_else(refuse)?;
     let new = darc::resized(&archive, &file, data).map_err(|_| refuse())?;
+    if new.len() as u64 > MAX_ARCHIVE {
+        return Err(TextError::Project(format!(
+            "{path}: the archive would be larger than 64 MiB unpacked"
+        )));
+    }
     Ok(if packed { lz11::compress(&new) } else { new })
 }
 
@@ -626,6 +686,9 @@ fn walk_all(dir: &Path, prefix: &str, out: &mut Vec<String>) {
             continue;
         };
         let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains(IN_ARCHIVE) {
+            continue;
+        }
         let rel = if prefix.is_empty() {
             name
         } else {
@@ -696,6 +759,10 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, u64)>) {
             continue;
         };
         let name = entry.file_name().to_string_lossy().into_owned();
+        // its path could not be told from a file inside an archive
+        if name.contains(IN_ARCHIVE) {
+            continue;
+        }
         let rel = if prefix.is_empty() {
             name.clone()
         } else {

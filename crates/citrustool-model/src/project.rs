@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use citrus_core::output::Cancel;
+use citrus_core::output::{Cancel, lies_inside};
 use citrustool_texture::{cgfx as texture_cgfx, lz11, pica};
 use serde::Deserialize;
 
@@ -457,13 +457,11 @@ impl ModelProject {
 
     /// Refuses an export folder inside the project: its files would end up in a build.
     pub fn check_outside(&self, out: &Path) -> Result<(), ModelError> {
-        let root = std::fs::canonicalize(&self.root).map_err(|source| ModelError::Io {
+        let inside = lies_inside(&self.root, out).map_err(|source| ModelError::Io {
             path: self.root.clone(),
             source,
         })?;
-        let existing = out.ancestors().find(|a| a.exists()).unwrap_or(out);
-        let real = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
-        if real.starts_with(&root) {
+        if inside {
             return Err(ModelError::Export(format!(
                 "{} is inside the project; export to a folder outside it",
                 out.display()

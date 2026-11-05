@@ -23,7 +23,7 @@ pub fn packed_name(name: &str) -> bool {
         || lower.ends_with("_lz")
         || lower
             .match_indices("_lz")
-            .any(|(at, _)| lower[at + 3..].starts_with('.'))
+            .any(|(at, _)| lower[at + 3..].starts_with(['.', '_']))
 }
 
 pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, TextureError> {
@@ -241,7 +241,14 @@ mod tests {
 
     #[test]
     fn a_packed_name_is_known_whatever_its_case() {
-        for yes in ["a_LZ.bin", "a_lz.bin", "layout_x_LZ.bin.en", "a.lz", "a_LZ"] {
+        for yes in [
+            "a_LZ.bin",
+            "a_lz.bin",
+            "layout_x_LZ.bin.en",
+            "a.lz",
+            "a_LZ",
+            "a_LZ_01.bin",
+        ] {
             assert!(packed_name(yes), "{yes}");
         }
         for no in ["a.bin", "lzma.bin", "a_lzx.bin", "dazzle.bin"] {

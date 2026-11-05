@@ -14,6 +14,8 @@ pub struct DarcFile {
     pub path: String,
     pub offset: usize,
     pub size: usize,
+    /// Its place in the archive's table.
+    pub entry: usize,
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
@@ -78,6 +80,7 @@ pub fn files(b: &[u8]) -> Result<Vec<DarcFile>, TextureError> {
             path: path.join("/"),
             offset: a,
             size: z,
+            entry: i,
         });
     }
     Ok(out)
@@ -105,8 +108,8 @@ pub fn replace(b: &[u8], file: &DarcFile, data: &[u8]) -> Result<Vec<u8>, Textur
 /// alignment a file in an archive has.
 const SHIFT: usize = 0x80;
 
-/// The archive with `file` holding `data` of any size. What follows moves along, and keeps its
-/// alignment; a smaller file leaves zeros behind it.
+/// The archive with `file` holding `data` of any size. What follows moves along only when the room
+/// up to it is too small, and keeps its alignment; a smaller file leaves zeros behind it.
 pub fn resized(b: &[u8], file: &DarcFile, data: &[u8]) -> Result<Vec<u8>, TextureError> {
     let bad = |why: &str| TextureError::format(WHAT, why);
     let table = u32_at(b, 0x10).ok_or_else(|| bad("the header ends early"))? as usize;
@@ -119,31 +122,42 @@ pub fn resized(b: &[u8], file: &DarcFile, data: &[u8]) -> Result<Vec<u8>, Textur
         .checked_add(file.size)
         .filter(|e| *e <= b.len())
         .ok_or_else(|| bad("a file runs past the end"))?;
-    let (grown, shift) = if data.len() > file.size {
-        let more = data.len() - file.size;
-        (true, more.div_ceil(SHIFT) * SHIFT)
-    } else {
-        (false, 0)
+    let entry = |i: usize| -> Result<(u32, usize, usize), TextureError> {
+        let at = table + 12 * i;
+        let short = || bad("the table ends early");
+        Ok((
+            u32_at(b, at).ok_or_else(short)?,
+            u32_at(b, at + 4).ok_or_else(short)? as usize,
+            u32_at(b, at + 8).ok_or_else(short)? as usize,
+        ))
     };
+    // the padding behind it is its own: what shrank before grows back into that
+    let mut room_end = b.len();
+    for i in (0..count).filter(|i| *i != file.entry) {
+        let (attr, a, _) = entry(i)?;
+        if attr & 0x0100_0000 == 0 && a >= end {
+            room_end = room_end.min(a);
+        }
+    }
+    let room = room_end - file.offset;
+    let shift = data.len().saturating_sub(room).div_ceil(SHIFT) * SHIFT;
     let mut out = Vec::with_capacity(b.len() + shift);
     out.extend_from_slice(&b[..file.offset]);
     out.extend_from_slice(data);
-    out.resize(file.offset + file.size + shift, 0);
-    out.extend_from_slice(&b[end..]);
+    out.resize(room_end + shift, 0);
+    out.extend_from_slice(&b[room_end..]);
     let mut found = false;
     for i in 0..count {
         let at = table + 12 * i;
-        let attr = u32_at(b, at).ok_or_else(|| bad("the table ends early"))?;
+        let (attr, a, _) = entry(i)?;
         if attr & 0x0100_0000 != 0 {
             continue;
         }
-        let a = u32_at(b, at + 4).ok_or_else(|| bad("the table ends early"))? as usize;
-        let z = u32_at(b, at + 8).ok_or_else(|| bad("the table ends early"))? as usize;
-        if a == file.offset && z == file.size {
+        if i == file.entry {
             let size = u32::try_from(data.len()).map_err(|_| bad("a file too large"))?;
             out[at + 8..at + 12].copy_from_slice(&size.to_le_bytes());
             found = true;
-        } else if grown && a >= end {
+        } else if shift > 0 && a >= end {
             let moved = u32::try_from(a + shift).map_err(|_| bad("a file too large"))?;
             out[at + 4..at + 8].copy_from_slice(&moved.to_le_bytes());
         }
@@ -230,5 +244,36 @@ mod tests {
         assert_eq!(new[1].size, 5);
         assert_eq!(new[2].offset, list[2].offset);
         assert_eq!(less.len(), b.len());
+    }
+
+    #[test]
+    fn growing_an_empty_file_leaves_its_empty_neighbour_empty() {
+        let b = darc_bytes(&[
+            ("e1.bin", vec![]),
+            ("e2.bin", vec![]),
+            ("z.bin", vec![7; 16]),
+        ]);
+        let list = files(&b).unwrap();
+        let out = resized(&b, &list[0], &[9; 20]).unwrap();
+        let now = files(&out).unwrap();
+        assert_eq!(now[0].size, 20);
+        assert_eq!(now[1].size, 0);
+        assert_eq!(&out[now[2].offset..now[2].offset + 16], &[7u8; 16]);
+    }
+
+    #[test]
+    fn going_up_and_down_uses_the_room_it_left() {
+        let b = darc_bytes(&[("a.bin", vec![1; 300]), ("z.bin", vec![7; 16])]);
+        let list = files(&b).unwrap();
+        let mut now = resized(&b, &list[0], &[2; 600]).unwrap();
+        let grown = now.len();
+        for size in [300, 600, 300, 600] {
+            let list = files(&now).unwrap();
+            now = resized(&now, &list[0], &vec![2; size]).unwrap();
+        }
+        assert_eq!(now.len(), grown);
+        let list = files(&now).unwrap();
+        assert_eq!(list[0].size, 600);
+        assert_eq!(&now[list[1].offset..list[1].offset + 16], &[7u8; 16]);
     }
 }

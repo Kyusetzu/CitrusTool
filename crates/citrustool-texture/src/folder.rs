@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use citrus_core::output::Cancel;
+use citrus_core::output::{Cancel, lies_inside};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -225,13 +225,11 @@ impl Filter {
 
 /// Refuses an export folder inside the project (its PNGs would end up in a build).
 fn outside_project(project: &TextureProject, out: &Path) -> Result<(), TextureError> {
-    let root = std::fs::canonicalize(&project.root).map_err(|source| TextureError::Io {
+    let inside = lies_inside(&project.root, out).map_err(|source| TextureError::Io {
         path: project.root.clone(),
         source,
     })?;
-    let existing = out.ancestors().find(|a| a.exists()).unwrap_or(out);
-    let real = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
-    if real.starts_with(&root) {
+    if inside {
         return Err(TextureError::Png(format!(
             "{} is inside the project; export to a folder outside it",
             out.display()

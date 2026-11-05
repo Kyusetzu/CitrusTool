@@ -232,6 +232,8 @@ impl TextPane {
         }
         if self.text.index_ready() {
             self.refresh_entries();
+            // the project's colours may be inside an archive
+            self.colors = None;
             return false;
         }
         true

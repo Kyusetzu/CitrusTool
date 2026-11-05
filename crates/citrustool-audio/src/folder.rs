@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use citrus_core::output::Cancel;
+use citrus_core::output::{Cancel, lies_inside};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -23,6 +23,8 @@ pub const MANIFEST: &str = "audio.toml";
 pub struct Filter {
     /// Only files whose project-relative path starts with this.
     pub prefix: Option<String>,
+    /// Only files in this RomFS folder of any content (RomFS-relative, e.g. "Sound/stream").
+    pub romfs: Option<String>,
     /// Only files changed since unpacking.
     pub only_changed: bool,
     pub streams: bool,
@@ -33,6 +35,7 @@ impl Default for Filter {
     fn default() -> Self {
         Filter {
             prefix: None,
+            romfs: None,
             only_changed: false,
             streams: true,
             effects: true,
@@ -138,13 +141,11 @@ fn below(path: &str, prefix: &str) -> bool {
 
 /// Refuses an export folder inside the project (its WAVs would end up in a build).
 fn outside_project(project: &AudioProject, out: &Path) -> Result<(), AudioError> {
-    let root = std::fs::canonicalize(&project.root).map_err(|source| AudioError::Io {
+    let inside = lies_inside(&project.root, out).map_err(|source| AudioError::Io {
         path: project.root.clone(),
         source,
     })?;
-    let existing = out.ancestors().find(|a| a.exists()).unwrap_or(out);
-    let real = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
-    if real.starts_with(&root) {
+    if inside {
         return Err(AudioError::Audio(format!(
             "{} is inside the project; export to a folder outside it",
             out.display()
@@ -203,6 +204,10 @@ pub fn export(
                 .prefix
                 .as_ref()
                 .is_some_and(|p| !below(&file.path, p))
+            || filter
+                .romfs
+                .as_ref()
+                .is_some_and(|r| !below(file.path.split_once("/romfs/").map_or("", |(_, f)| f), r))
             || (filter.only_changed && !file.changed)
         {
             continue;
@@ -515,6 +520,26 @@ mod tests {
     use super::*;
     use crate::project::tests::{ARCHIVE, STREAM, sample};
     use crate::testing::tone;
+
+    #[test]
+    fn a_romfs_folder_is_looked_for_in_every_content() {
+        let dir = sample();
+        let manifest = dir.path().join("citrus.toml");
+        let mut text = std::fs::read_to_string(&manifest).unwrap();
+        text.push_str("\n[[content]]\nfolder = \"0001\"\n");
+        std::fs::write(&manifest, text).unwrap();
+        let music = dir.path().join("0001/romfs/Music");
+        std::fs::create_dir_all(&music).unwrap();
+        std::fs::copy(dir.path().join(STREAM), music.join("x.bcstm")).unwrap();
+        let project = AudioProject::open(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let filter = Filter {
+            romfs: Some("Music".into()),
+            ..Filter::default()
+        };
+        let report = export(&project, &filter, out.path(), &Cancel::default()).unwrap();
+        assert_eq!(report.files, 1);
+    }
 
     fn exported() -> (tempfile::TempDir, tempfile::TempDir, AudioProject) {
         let dir = sample();
