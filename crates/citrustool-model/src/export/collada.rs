@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use super::{Output, Prepared, PreparedMaterial, Up};
+use super::{FRAMES_PER_SECOND, Output, Prepared, PreparedMaterial, Up};
 use crate::ModelError;
 use crate::scene::MapRole;
 
@@ -84,6 +84,49 @@ fn slot(s: &mut String, tag: &str, m: &PreparedMaterial, role: MapRole, fallback
         }
     }
     let _ = writeln!(s, "</{tag}>");
+}
+
+/// COLLADA has no way to tell clips apart in a file: one clip stays in the file, several get a file
+/// each beside the one without.
+pub(super) fn with_clips(p: &Prepared) -> Result<Vec<Output>, ModelError> {
+    if p.clips.len() < 2 {
+        return write(p);
+    }
+    let mut plain = p.clone();
+    plain.clips.clear();
+    let mut out = write(&plain)?;
+    for clip in &p.clips {
+        let mut single = plain.clone();
+        single.clips = vec![clip.clone()];
+        let mut file = write(&single)?;
+        file[0].path = format!("{}_{}.dae", p.name, clip.name);
+        out.append(&mut file);
+    }
+    Ok(out)
+}
+
+/// The moves of the first clip, as one matrix per bone and frame.
+fn animations(s: &mut String, p: &Prepared) {
+    let Some(clip) = p.clips.first() else { return };
+    s.push_str("<library_animations>\n");
+    let times: Vec<String> = (0..clip.frames.len())
+        .map(|f| (f as f32 / FRAMES_PER_SECOND).to_string())
+        .collect();
+    let count = times.len();
+    let times = times.join(" ");
+    for (i, bone) in p.bones.iter().enumerate() {
+        let id = format!("{}-anim", bone.name);
+        let values: Vec<String> = clip.frames.iter().map(|f| matrix(&f[i])).collect();
+        let linear = vec!["LINEAR"; count].join(" ");
+        let _ = writeln!(
+            s,
+            "<animation id=\"{id}\"><source id=\"{id}-in\"><float_array id=\"{id}-in-a\" count=\"{count}\">{times}</float_array><technique_common><accessor source=\"#{id}-in-a\" count=\"{count}\"><param name=\"TIME\" type=\"float\"/></accessor></technique_common></source><source id=\"{id}-out\"><float_array id=\"{id}-out-a\" count=\"{}\">{}</float_array><technique_common><accessor source=\"#{id}-out-a\" count=\"{count}\" stride=\"16\"><param name=\"TRANSFORM\" type=\"float4x4\"/></accessor></technique_common></source><source id=\"{id}-how\"><Name_array id=\"{id}-how-a\" count=\"{count}\">{linear}</Name_array><technique_common><accessor source=\"#{id}-how-a\" count=\"{count}\"><param name=\"INTERPOLATION\" type=\"name\"/></accessor></technique_common></source><sampler id=\"{id}-s\"><input semantic=\"INPUT\" source=\"#{id}-in\"/><input semantic=\"OUTPUT\" source=\"#{id}-out\"/><input semantic=\"INTERPOLATION\" source=\"#{id}-how\"/></sampler><channel source=\"#{id}-s\" target=\"{}/transform\"/></animation>",
+            count * 16,
+            values.join(" "),
+            bone.name
+        );
+    }
+    s.push_str("</library_animations>\n");
 }
 
 pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
@@ -322,6 +365,7 @@ pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
         }
         s.push_str("</library_controllers>\n");
     }
+    animations(&mut s, p);
     s.push_str("<library_visual_scenes><visual_scene id=\"scene\" name=\"scene\">\n");
     fn bone_node(s: &mut String, p: &Prepared, i: usize) {
         let b = &p.bones[i];

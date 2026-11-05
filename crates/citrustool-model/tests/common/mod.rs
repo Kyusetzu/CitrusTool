@@ -342,3 +342,150 @@ pub fn usda_problems(text: &str) -> Vec<String> {
     }
     out
 }
+
+type Matrix = [[f64; 4]; 4];
+
+fn product(a: &Matrix, b: &Matrix) -> Matrix {
+    let mut out = [[0.0; 4]; 4];
+    for (r, row) in out.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
+            *v = (0..4).map(|k| a[r][k] * b[k][c]).sum();
+        }
+    }
+    out
+}
+
+fn compose(t: &[f64], q: &[f64], s: &[f64]) -> Matrix {
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+    [
+        [
+            (1.0 - 2.0 * (y * y + z * z)) * s[0],
+            2.0 * (x * y - z * w) * s[1],
+            2.0 * (x * z + y * w) * s[2],
+            t[0],
+        ],
+        [
+            2.0 * (x * y + z * w) * s[0],
+            (1.0 - 2.0 * (x * x + z * z)) * s[1],
+            2.0 * (y * z - x * w) * s[2],
+            t[1],
+        ],
+        [
+            2.0 * (x * z - y * w) * s[0],
+            2.0 * (y * z + x * w) * s[1],
+            (1.0 - 2.0 * (x * x + y * y)) * s[2],
+            t[2],
+        ],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// What a viewer would show of a glTF file at a frame of its first animation: every primitive's
+/// positions, skinned by reading only the file.
+pub fn gltf_skinned(json: &str, bin: &[u8], frame: usize) -> Vec<Vec<[f64; 3]>> {
+    let root: Value = serde_json::from_str(json).unwrap();
+    let numbers = |v: &Value| -> Vec<f64> {
+        v.as_array().map_or(Vec::new(), |a| {
+            a.iter().map(|x| x.as_f64().unwrap()).collect()
+        })
+    };
+    let nodes = list(&root, "nodes");
+    // each node's parts, then the animation's values for this frame on top
+    let mut parts: Vec<[Vec<f64>; 3]> = nodes
+        .iter()
+        .map(|n| {
+            let or = |key: &str, default: &[f64]| {
+                let v = numbers(&n[key]);
+                if v.is_empty() { default.to_vec() } else { v }
+            };
+            [
+                or("translation", &[0.0; 3]),
+                or("rotation", &[0.0, 0.0, 0.0, 1.0]),
+                or("scale", &[1.0; 3]),
+            ]
+        })
+        .collect();
+    if let Some(animation) = list(&root, "animations").first() {
+        let samplers = list(animation, "samplers");
+        for channel in list(animation, "channels") {
+            let sampler = &samplers[channel["sampler"].as_u64().unwrap() as usize];
+            let output =
+                elements(&root, bin, sampler["output"].as_u64().unwrap() as usize).unwrap();
+            let node = channel["target"]["node"].as_u64().unwrap() as usize;
+            let slot = match channel["target"]["path"].as_str().unwrap() {
+                "translation" => 0,
+                "rotation" => 1,
+                _ => 2,
+            };
+            parts[node][slot].clone_from(&output[frame]);
+        }
+    }
+    let mut parents = vec![None; nodes.len()];
+    for (i, node) in nodes.iter().enumerate() {
+        for child in list(node, "children") {
+            parents[child.as_u64().unwrap() as usize] = Some(i);
+        }
+    }
+    fn world(i: usize, parents: &[Option<usize>], parts: &[[Vec<f64>; 3]]) -> Matrix {
+        let own = compose(&parts[i][0], &parts[i][1], &parts[i][2]);
+        match parents[i] {
+            Some(p) => product(&world(p, parents, parts), &own),
+            None => own,
+        }
+    }
+    let mut out = Vec::new();
+    for node in nodes.iter().filter(|n| n.get("mesh").is_some()) {
+        let mesh = &list(&root, "meshes")[node["mesh"].as_u64().unwrap() as usize];
+        for primitive in list(mesh, "primitives") {
+            let a = &primitive["attributes"];
+            let read = |key: &str| {
+                a[key]
+                    .as_u64()
+                    .map(|i| elements(&root, bin, i as usize).unwrap())
+            };
+            let positions = read("POSITION").unwrap();
+            let (joints, weights) = (read("JOINTS_0"), read("WEIGHTS_0"));
+            let skin = node
+                .get("skin")
+                .map(|s| &list(&root, "skins")[s.as_u64().unwrap() as usize]);
+            let mut done = Vec::new();
+            for (v, p) in positions.iter().enumerate() {
+                let (Some(skin), Some(joints), Some(weights)) = (skin, &joints, &weights) else {
+                    done.push([p[0], p[1], p[2]]);
+                    continue;
+                };
+                let inverse = elements(
+                    &root,
+                    bin,
+                    skin["inverseBindMatrices"].as_u64().unwrap() as usize,
+                )
+                .unwrap();
+                let list_of_joints = list(skin, "joints");
+                let mut total = [0.0; 3];
+                for e in 0..4 {
+                    if weights[v][e] <= 0.0 {
+                        continue;
+                    }
+                    let j = joints[v][e] as usize;
+                    let i = &inverse[j];
+                    // column by column in the file
+                    let back: Matrix = [
+                        [i[0], i[4], i[8], i[12]],
+                        [i[1], i[5], i[9], i[13]],
+                        [i[2], i[6], i[10], i[14]],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ];
+                    let node = list_of_joints[j].as_u64().unwrap() as usize;
+                    let m = product(&world(node, &parents, &parts), &back);
+                    for (r, slot) in total.iter_mut().enumerate() {
+                        *slot += weights[v][e]
+                            * (m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3]);
+                    }
+                }
+                done.push(total);
+            }
+            out.push(done);
+        }
+    }
+    out
+}

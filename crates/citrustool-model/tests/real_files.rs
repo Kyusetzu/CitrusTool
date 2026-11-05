@@ -347,3 +347,58 @@ fn every_animation_of_both_games_reads_and_plays() {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 }
+
+/// A villager's exported animation, played by reading only the file, against the viewer's pose.
+#[test]
+fn an_exported_animation_plays_like_the_viewer() {
+    use citrustool_model::export::{Format, Options, files_with};
+    use citrustool_model::pose;
+    use citrustool_model::project::ModelProject;
+    use citrustool_model::render::Textures;
+    let Ok(dir) = std::env::var("CITRUSTOOL_CIA_DIR") else {
+        eprintln!("CITRUSTOOL_CIA_DIR is not set; skipped");
+        return;
+    };
+    let project = ModelProject::open(
+        &Path::new(&dir).join("Animal Crossing - New Leaf - Welcome Amiibo v5.0.0"),
+    )
+    .unwrap();
+    let file = "0000/romfs/Npc/Normal/Model/ant00.bcres";
+    let model = project.models(file).unwrap().remove(0);
+    let index = project.animation_index();
+    let infos: Vec<_> = index
+        .for_model(&model, file)
+        .into_iter()
+        .filter(|a| a.name == "npc_dance3")
+        .collect();
+    let clips = project.clips(&infos).unwrap();
+    let playing: Vec<_> = clips[0].animations.iter().collect();
+    let options = Options {
+        format: Format::Gltf,
+        textures: false,
+        ..Options::default()
+    };
+    let (out, _) = files_with(&model, &Textures::default(), &options, &[], &clips).unwrap();
+    let json = std::str::from_utf8(&out[0].bytes).unwrap();
+    assert_eq!(
+        common::gltf_problems(json, &out[1].bytes),
+        Vec::<String>::new()
+    );
+    let (lo, hi) = model.bounds().unwrap();
+    let size = (0..3).map(|i| hi[i] - lo[i]).fold(0.0, f32::max);
+    for frame in [0, 30, 60] {
+        let seen = common::gltf_skinned(json, &out[1].bytes, frame);
+        let want = pose::apply(&model, &playing, frame as f32);
+        let meshes: Vec<_> = want.meshes.iter().filter(|m| m.visible).collect();
+        let mut worst = 0.0f64;
+        for (seen, mesh) in seen.iter().zip(&meshes) {
+            for (a, b) in seen.iter().zip(&mesh.positions) {
+                for c in 0..3 {
+                    worst = worst.max((a[c] - f64::from(b[c])).abs());
+                }
+            }
+        }
+        eprintln!("frame {frame}: at most {worst:.4} off, the model being {size:.1} big");
+        assert!(worst < f64::from(size) * 0.002, "frame {frame}: {worst}");
+    }
+}

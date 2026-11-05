@@ -323,6 +323,13 @@ enum ModelCommand {
         /// Every model of the project, each in its own folder
         #[arg(long)]
         all: bool,
+        /// An animation to go with the skeleton (`model anims` shows the names), or `all` for all
+        /// that fit; can be given more than once. glTF, FBX, COLLADA and SMD hold them
+        #[arg(long, conflicts_with = "all")]
+        animation: Vec<String>,
+        /// Hold the model still at this frame of the first --animation, for any format
+        #[arg(long, requires = "animation", conflicts_with = "all")]
+        still: Option<f32>,
         /// With --all: only files under this path
         #[arg(long, requires = "all")]
         only: Option<String>,
@@ -730,6 +737,8 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
             file,
             output,
             all,
+            animation,
+            still,
             only,
             model,
             target,
@@ -759,7 +768,18 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
             };
             match file {
                 Some(file) if !all => {
-                    model_cmd::run_export(&project, &file, model.as_deref(), &output, &flags)
+                    let animation = model_cmd::ExportAnimation {
+                        names: animation,
+                        still,
+                    };
+                    model_cmd::run_export(
+                        &project,
+                        &file,
+                        model.as_deref(),
+                        &output,
+                        &flags,
+                        &animation,
+                    )
                 }
                 _ => model_cmd::run_export_all(&project, only.as_deref(), &output, &flags),
             }

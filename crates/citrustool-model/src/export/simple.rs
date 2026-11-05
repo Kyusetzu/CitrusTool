@@ -71,10 +71,38 @@ pub(super) fn smd(p: &Prepared) -> Result<Vec<Output>, ModelError> {
         }
     }
     s.push_str("end\n");
-    Ok(vec![Output {
+    let clips = p.clips.iter().map(|clip| {
+        // Source keeps each animation in a file of its own, without triangles
+        let mut s = String::from("version 1\nnodes\n");
+        for (i, b) in p.bones.iter().enumerate() {
+            let parent = b.parent.map_or(-1, |x| x as i64);
+            let _ = writeln!(s, "{i} \"{}\" {parent}", b.name);
+        }
+        s.push_str("end\nskeleton\n");
+        for (time, locals) in clip.frames.iter().enumerate() {
+            let _ = writeln!(s, "time {time}");
+            for (i, m) in locals.iter().enumerate() {
+                let r = euler(m);
+                let _ = writeln!(
+                    s,
+                    "{i} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}",
+                    m[0][3], m[1][3], m[2][3], r[0], r[1], r[2]
+                );
+            }
+        }
+        s.push_str("end\n");
+        Output {
+            path: format!("{}_{}.smd", p.name, clip.name),
+            bytes: s.into_bytes(),
+        }
+    });
+    let clips: Vec<Output> = clips.collect();
+    let mut out = vec![Output {
         path: format!("{}.smd", p.name),
         bytes: s.into_bytes(),
-    }])
+    }];
+    out.extend(clips);
+    Ok(out)
 }
 
 /// A binary PLY of all meshes joined.

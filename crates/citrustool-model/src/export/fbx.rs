@@ -1,7 +1,7 @@
 //! FBX 7.4 in its binary form, the one every Autodesk tool, Blender, Unity and Unreal read. A file
 //! is a tree of named records, each with typed values; objects are joined by a list of connections.
 
-use super::{Output, Prepared, Up, euler, scale_of};
+use super::{FRAMES_PER_SECOND, Output, Prepared, Up, euler, scale_of};
 use crate::ModelError;
 use crate::scene::MapRole;
 
@@ -15,6 +15,8 @@ enum Value {
     Str(String),
     Bytes(Vec<u8>),
     I32s(Vec<i32>),
+    I64s(Vec<i64>),
+    F32s(Vec<f32>),
     F64s(Vec<f64>),
 }
 
@@ -72,6 +74,24 @@ fn write_value(out: &mut Vec<u8>, v: &Value) {
         }
         Value::I32s(list) => {
             out.push(b'i');
+            out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&((list.len() * 4) as u32).to_le_bytes());
+            for n in list {
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+        Value::I64s(list) => {
+            out.push(b'l');
+            out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&((list.len() * 8) as u32).to_le_bytes());
+            for n in list {
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+        Value::F32s(list) => {
+            out.push(b'f');
             out.extend_from_slice(&(list.len() as u32).to_le_bytes());
             out.extend_from_slice(&0u32.to_le_bytes());
             out.extend_from_slice(&((list.len() * 4) as u32).to_le_bytes());
@@ -186,6 +206,18 @@ fn matrix16(m: &[[f32; 4]; 3]) -> Vec<f64> {
 
 fn degrees(r: [f32; 3]) -> [f32; 3] {
     [r[0].to_degrees(), r[1].to_degrees(), r[2].to_degrees()]
+}
+
+/// FBX counts time in these, 46186158000 a second.
+const KTIME_PER_FRAME: i64 = 46_186_158_000 / FRAMES_PER_SECOND as i64;
+
+/// The same turn as `angles` nearest to `near`: a curve must not jump a full circle between keys.
+fn nearest_turn(angles: [f32; 3], near: [f32; 3]) -> [f32; 3] {
+    let mut out = angles;
+    for (a, n) in out.iter_mut().zip(near) {
+        *a += ((n - *a) / 360.0).round() * 360.0;
+    }
+    out
 }
 
 /// The ids of what is written, handed out in order.
@@ -375,6 +407,8 @@ pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
                             degrees(euler(&b.local)),
                         ),
                         p_vec("Lcl Scaling", "Lcl Scaling", "A", scale_of(&b.local)),
+                        // a child's matrix is its parent's times its own, as written here
+                        p_int("InheritType", 1),
                     ],
                 ),
                 leaf("Culling", vec![text("CullingOff")]),
@@ -641,6 +675,134 @@ pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
         ));
     }
 
+    // animation: a stack per clip, with a layer, a curve node per moving part, a curve per axis
+    let (mut stacks, mut curve_nodes, mut curves) = (0, 0, 0);
+    for clip in &p.clips {
+        let (stack, layer) = (ids.next(), ids.next());
+        stacks += 1;
+        let stop = (clip.frames.len().saturating_sub(1)) as i64 * KTIME_PER_FRAME;
+        let time = |name: &str| {
+            leaf(
+                "P",
+                vec![
+                    text(name),
+                    text("KTime"),
+                    text("Time"),
+                    text(""),
+                    Value::I64(stop),
+                ],
+            )
+        };
+        objects.push(node(
+            "AnimationStack",
+            vec![
+                Value::I64(stack),
+                object_name(&clip.name, "AnimStack"),
+                text(""),
+            ],
+            vec![node(
+                "Properties70",
+                Vec::new(),
+                vec![time("LocalStop"), time("ReferenceStop")],
+            )],
+        ));
+        objects.push(node(
+            "AnimationLayer",
+            vec![
+                Value::I64(layer),
+                object_name("Layer0", "AnimLayer"),
+                text(""),
+            ],
+            vec![node(
+                "Properties70",
+                Vec::new(),
+                vec![p_num("Weight", 100.0)],
+            )],
+        ));
+        connections.push(oo(layer, stack));
+        let times: Vec<i64> = (0..clip.frames.len() as i64)
+            .map(|f| f * KTIME_PER_FRAME)
+            .collect();
+        for (i, bone) in p.bones.iter().enumerate() {
+            let mut turn = Vec::with_capacity(clip.frames.len());
+            let mut previous = degrees(euler(&bone.local));
+            for frame in &clip.frames {
+                previous = nearest_turn(degrees(euler(&frame[i])), previous);
+                turn.push(previous);
+            }
+            let moved: Vec<[f32; 3]> = clip
+                .frames
+                .iter()
+                .map(|f| [f[i][0][3], f[i][1][3], f[i][2][3]])
+                .collect();
+            let sized: Vec<[f32; 3]> = clip.frames.iter().map(|f| scale_of(&f[i])).collect();
+            let rest = &bone.local;
+            let parts = [
+                (
+                    "Lcl Translation",
+                    "T",
+                    moved,
+                    [rest[0][3], rest[1][3], rest[2][3]],
+                ),
+                ("Lcl Rotation", "R", turn, degrees(euler(rest))),
+                ("Lcl Scaling", "S", sized, scale_of(rest)),
+            ];
+            for (property, short, values, rest) in parts {
+                let still = values
+                    .iter()
+                    .all(|v| v.iter().zip(&rest).all(|(a, b)| (a - b).abs() < 1e-4));
+                if still {
+                    continue;
+                }
+                let curve_node = ids.next();
+                curve_nodes += 1;
+                let first = values[0];
+                objects.push(node(
+                    "AnimationCurveNode",
+                    vec![
+                        Value::I64(curve_node),
+                        object_name(short, "AnimCurveNode"),
+                        text(""),
+                    ],
+                    vec![node(
+                        "Properties70",
+                        Vec::new(),
+                        vec![
+                            p_num("d|X", f64::from(first[0])),
+                            p_num("d|Y", f64::from(first[1])),
+                            p_num("d|Z", f64::from(first[2])),
+                        ],
+                    )],
+                ));
+                connections.push(oo(curve_node, layer));
+                connections.push(op(curve_node, bone_ids[i], property));
+                for (axis, label) in ["d|X", "d|Y", "d|Z"].into_iter().enumerate() {
+                    let curve = ids.next();
+                    curves += 1;
+                    let keys: Vec<f32> = values.iter().map(|v| v[axis]).collect();
+                    objects.push(node(
+                        "AnimationCurve",
+                        vec![Value::I64(curve), object_name("", "AnimCurve"), text("")],
+                        vec![
+                            leaf("Default", vec![Value::F64(f64::from(keys[0]))]),
+                            leaf("KeyVer", vec![Value::I32(4009)]),
+                            leaf("KeyTime", vec![Value::I64s(times.clone())]),
+                            leaf("KeyValueFloat", vec![Value::F32s(keys)]),
+                            // linear, for all keys
+                            leaf("KeyAttrFlags", vec![Value::I32s(vec![4])]),
+                            leaf("KeyAttrDataFloat", vec![Value::F32s(vec![0.0; 4])]),
+                            leaf(
+                                "KeyAttrRefCount",
+                                vec![Value::I32s(vec![times.len() as i32])],
+                            ),
+                        ],
+                    ));
+                    connections.push(op(curve, curve_node, label));
+                }
+            }
+        }
+    }
+
     let definition = |kind: &str, count: i32| {
         node(
             "ObjectType",
@@ -659,7 +821,10 @@ pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
                     + texture_count * 2
                     + deformers
                     + attributes
-                    + poses,
+                    + poses
+                    + stacks * 2
+                    + curve_nodes
+                    + curves,
             )],
         ),
         definition("GlobalSettings", 1),
@@ -679,6 +844,12 @@ pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
     }
     if poses > 0 {
         definitions.push(definition("Pose", poses));
+    }
+    if stacks > 0 {
+        definitions.push(definition("AnimationStack", stacks));
+        definitions.push(definition("AnimationLayer", stacks));
+        definitions.push(definition("AnimationCurveNode", curve_nodes));
+        definitions.push(definition("AnimationCurve", curves));
     }
     let (up_axis, front_axis, coord_sign) = match p.up {
         Up::Y => (1, 2, 1),

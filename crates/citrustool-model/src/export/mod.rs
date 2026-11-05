@@ -14,8 +14,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::ModelError;
-use crate::cgfx::multiply;
+use crate::anim::{Animation, Kind};
+use crate::cgfx::{determinant, multiply, rotate, transform};
 use crate::image::encode_png;
+use crate::pose;
 use crate::render::Textures;
 use crate::scene::{AlphaTest, MapRole, Mapping, Model, Wrap};
 
@@ -91,6 +93,11 @@ impl Format {
     }
 
     /// Whether the format can hold a skeleton and skin weights.
+    /// Whether it can carry a skeleton's animation.
+    pub fn holds_animation(self) -> bool {
+        self.holds_skeleton()
+    }
+
     pub fn holds_skeleton(self) -> bool {
         matches!(
             self,
@@ -405,6 +412,147 @@ pub(crate) struct Prepared {
     pub meshes: Vec<PreparedMesh>,
     pub materials: Vec<PreparedMaterial>,
     pub bones: Vec<PreparedBone>,
+    pub clips: Vec<PreparedClip>,
+}
+
+/// What plays together under a name, to go into an export. Only a skeleton's moves can: the formats
+/// have no common way to animate a material or a mesh's visibility.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Clip {
+    pub name: String,
+    pub frames: f32,
+    pub animations: Vec<Animation>,
+}
+
+/// A clip as the formats get it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PreparedClip {
+    pub name: String,
+    /// For each whole frame, each bone's matrix in its parent.
+    pub frames: Vec<Vec<[[f32; 4]; 3]>>,
+}
+
+/// The game's frames a second.
+pub(crate) const FRAMES_PER_SECOND: f32 = 30.0;
+
+/// A matrix's parts: translation, rotation (X, Y, Z, W) and scale. A shear does not survive.
+pub(crate) fn decompose(m: &[[f32; 4]; 3]) -> ([f32; 3], [f32; 4], [f32; 3]) {
+    let r = rigid(m);
+    let along = |c: usize| (0..3).map(|i| m[i][c] * r[i][c]).sum::<f32>();
+    let (a, b, c) = (r[0], r[1], r[2]);
+    let trace = a[0] + b[1] + c[2];
+    let mut q = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        [
+            (c[1] - b[2]) / s,
+            (a[2] - c[0]) / s,
+            (b[0] - a[1]) / s,
+            s / 4.0,
+        ]
+    } else if a[0] > b[1] && a[0] > c[2] {
+        let s = (1.0 + a[0] - b[1] - c[2]).sqrt() * 2.0;
+        [
+            s / 4.0,
+            (a[1] + b[0]) / s,
+            (a[2] + c[0]) / s,
+            (c[1] - b[2]) / s,
+        ]
+    } else if b[1] > c[2] {
+        let s = (1.0 + b[1] - a[0] - c[2]).sqrt() * 2.0;
+        [
+            (a[1] + b[0]) / s,
+            s / 4.0,
+            (b[2] + c[1]) / s,
+            (a[2] - c[0]) / s,
+        ]
+    } else {
+        let s = (1.0 + c[2] - a[0] - b[1]).sqrt() * 2.0;
+        [
+            (a[2] + c[0]) / s,
+            (b[2] + c[1]) / s,
+            s / 4.0,
+            (b[0] - a[1]) / s,
+        ]
+    };
+    let length = q.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-9);
+    q = q.map(|v| v / length);
+    (
+        [m[0][3], m[1][3], m[2][3]],
+        q,
+        [along(0), along(1), along(2)],
+    )
+}
+
+/// The model with the vertices of collapsed bones where the bone's rigid form puts them.
+fn brought_back(model: &Model) -> Model {
+    let mut out = model.clone();
+    for mesh in &mut out.meshes {
+        for c in std::mem::take(&mut mesh.collapsed) {
+            let v = c.vertex as usize;
+            let bone = mesh
+                .joints
+                .get(v)
+                .and_then(|j| model.bones.get(usize::from(j[0])));
+            let Some(bone) = bone else { continue };
+            let world = rigid(&bone.world);
+            if let Some(p) = mesh.positions.get_mut(v) {
+                *p = transform(&world, c.position);
+            }
+            if let Some(n) = mesh.normals.get_mut(v) {
+                *n = rotate(&world, c.normal);
+            }
+        }
+    }
+    out
+}
+
+/// Each frame of `clip`, with bones that end up where the game has them: a bone here stays rigid in
+/// the bind pose, so its motion is what the game's bone does to the bind pose.
+fn prepare_clip(
+    model: &Model,
+    clip: &Clip,
+    options: &Options,
+    rest: &[PreparedBone],
+) -> Option<PreparedClip> {
+    let playing: Vec<&Animation> = clip
+        .animations
+        .iter()
+        .filter(|a| a.kind == Kind::Skeletal)
+        .collect();
+    if playing.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let (up, s) = (options.up, options.scale);
+    let count = clip.frames.ceil().max(0.0) as usize + 1;
+    let frames = (0..count)
+        .map(|frame| {
+            let bones = pose::bones_at(model, &playing, frame as f32);
+            let worlds: Vec<[[f32; 4]; 3]> = bones
+                .iter()
+                .zip(&model.bones)
+                .zip(rest)
+                .map(|((now, then), rest)| {
+                    let now = converted_matrix(&now.world, up, s);
+                    if determinant(&then.world).abs() < 1e-12 {
+                        return now;
+                    }
+                    let then = converted_matrix(&then.world, up, s);
+                    multiply(&multiply(&now, &invert(&then)), &rest.world)
+                })
+                .collect();
+            rest.iter()
+                .zip(&worlds)
+                .map(|(bone, world)| match bone.parent {
+                    Some(p) => multiply(&invert(&worlds[p]), world),
+                    None => *world,
+                })
+                .collect()
+        })
+        .collect();
+    Some(PreparedClip {
+        name: safe_name(&clip.name),
+        frames,
+    })
 }
 
 /// A name as a file name: nothing that leaves the folder or that a tool stumbles over.
@@ -816,6 +964,7 @@ pub(crate) fn prepare(
             meshes,
             materials,
             bones,
+            clips: Vec::new(),
         },
         files.out,
         missing,
@@ -847,7 +996,28 @@ pub fn files(
     options: &Options,
     hidden: &[usize],
 ) -> Result<(Vec<Output>, Vec<String>), ModelError> {
-    let (prepared, pngs, missing) = prepare(model, textures, options, hidden)?;
+    files_with(model, textures, options, hidden, &[])
+}
+
+/// [`files`], and clips to go with the skeleton where the format can hold them.
+pub fn files_with(
+    model: &Model,
+    textures: &Textures,
+    options: &Options,
+    hidden: &[usize],
+    clips: &[Clip],
+) -> Result<(Vec<Output>, Vec<String>), ModelError> {
+    let animated = options.format.holds_animation() && !clips.is_empty();
+    // a bone scaled to nothing until animated must not take its vertices with it for good
+    let restored = animated.then(|| brought_back(model));
+    let source = restored.as_ref().unwrap_or(model);
+    let (mut prepared, pngs, missing) = prepare(source, textures, options, hidden)?;
+    if options.format.holds_animation() {
+        prepared.clips = clips
+            .iter()
+            .filter_map(|c| prepare_clip(model, c, options, &prepared.bones))
+            .collect();
+    }
     if prepared.meshes.is_empty() {
         return Err(ModelError::Export(format!(
             "{} has no mesh to export",
@@ -858,7 +1028,7 @@ pub fn files(
         Format::Gltf => gltf::text(&prepared, &pngs)?,
         Format::Glb => gltf::binary(&prepared, &pngs)?,
         Format::Fbx => fbx::write(&prepared)?,
-        Format::Dae => collada::write(&prepared)?,
+        Format::Dae => collada::with_clips(&prepared)?,
         Format::Obj => obj::write(&prepared)?,
         Format::Smd => simple::smd(&prepared)?,
         Format::Ply => simple::ply(&prepared)?,
@@ -887,7 +1057,19 @@ pub fn export(
     hidden: &[usize],
     folder: &Path,
 ) -> Result<Report, ModelError> {
-    let (out, missing) = files(model, textures, options, hidden)?;
+    export_with(model, textures, options, hidden, folder, &[])
+}
+
+/// [`export`], and clips to go with the skeleton where the format can hold them.
+pub fn export_with(
+    model: &Model,
+    textures: &Textures,
+    options: &Options,
+    hidden: &[usize],
+    folder: &Path,
+    clips: &[Clip],
+) -> Result<Report, ModelError> {
+    let (out, missing) = files_with(model, textures, options, hidden, clips)?;
     let mut written = Vec::new();
     for file in out {
         let target = folder.join(&file.path);

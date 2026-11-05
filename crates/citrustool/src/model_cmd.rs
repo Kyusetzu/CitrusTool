@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use citrus_core::output::{Cancel, WriteOptions, write_file_atomic};
 use citrustool_model::anim::Animation;
-use citrustool_model::export::{AlphaOut, Format, Options, Target, Up, export};
+use citrustool_model::export::{AlphaOut, Format, Options, Target, Up, export, export_with};
 use citrustool_model::pose;
 use citrustool_model::project::{AnimationInfo, ModelProject, romfs_path};
 use citrustool_model::render::{Background, Camera, Settings, Shading, Viewpoint, render};
@@ -153,12 +153,22 @@ pub fn run_info(dir: &Path, file: &str, name: Option<&str>) -> Result<()> {
 }
 
 /// Exports the models of `file`; several go into a folder each.
+/// Which animations go into an export.
+#[derive(Debug, Clone, Default)]
+pub struct ExportAnimation {
+    /// Names as `model anims` shows them, or `all` for all that fit.
+    pub names: Vec<String>,
+    /// Instead of moving: the model held at this frame of the first one.
+    pub still: Option<f32>,
+}
+
 pub fn export_models(
     dir: &Path,
     file: &str,
     name: Option<&str>,
     out: &Path,
     flags: &ExportFlags,
+    animation: &ExportAnimation,
 ) -> Result<String> {
     let project = ModelProject::open(dir)?;
     let index = project.texture_index();
@@ -173,7 +183,30 @@ pub fn export_models(
         } else {
             out.to_path_buf()
         };
-        let report = export(model, &textures, &options, &[], &folder)?;
+        let mut chosen_ones = Vec::new();
+        if !animation.names.is_empty() {
+            let choices = project.animation_index().for_model(model, file);
+            for wanted in &animation.names {
+                if wanted == "all" {
+                    chosen_ones.extend(choices.iter().cloned());
+                    continue;
+                }
+                let found = choices
+                    .iter()
+                    .find(|c| &c.name == wanted)
+                    .ok_or_else(|| anyhow!("no animation {wanted} fits {}", model.name))?;
+                chosen_ones.push(found.clone());
+            }
+        }
+        let clips = project.clips(&chosen_ones)?;
+        let report = match (animation.still, clips.first()) {
+            (Some(frame), Some(clip)) => {
+                let playing: Vec<&Animation> = clip.animations.iter().collect();
+                let held = pose::apply(model, &playing, frame);
+                export(&held, &textures, &options, &[], &folder)?
+            }
+            _ => export_with(model, &textures, &options, &[], &folder, &clips)?,
+        };
         text.push_str(&export_summary(&report, &folder));
     }
     Ok(text)
@@ -185,8 +218,9 @@ pub fn run_export(
     name: Option<&str>,
     out: &Path,
     flags: &ExportFlags,
+    animation: &ExportAnimation,
 ) -> Result<()> {
-    print(export_models(dir, file, name, out, flags)?)
+    print(export_models(dir, file, name, out, flags, animation)?)
 }
 
 pub fn run_export_all(
@@ -404,7 +438,15 @@ mod tests {
             format: Some(Format::Obj),
             ..ExportFlags::default()
         };
-        let text = export_models(dir.path(), FILE, None, out.path(), &flags).unwrap();
+        let text = export_models(
+            dir.path(),
+            FILE,
+            None,
+            out.path(),
+            &flags,
+            &ExportAnimation::default(),
+        )
+        .unwrap();
         assert!(text.starts_with("Exported 3 files to"));
         assert!(out.path().join("thing.obj").is_file());
         assert!(out.path().join("textures/skin.png").is_file());
@@ -495,5 +537,44 @@ mod tests {
         assert!(e.to_string().contains("no animation nope"));
         let e = render_model(dir.path(), FILE, &folder, &flags(None, 0.0, true)).unwrap_err();
         assert!(e.to_string().contains("--sequence needs"));
+    }
+
+    #[test]
+    fn an_animation_goes_into_the_export_or_holds_it_still() {
+        let dir = animated_fixture();
+        let flags = ExportFlags {
+            target: None,
+            format: Some(Format::Gltf),
+            up: None,
+            scale: None,
+            flip_v: false,
+            no_skeleton: false,
+            no_normals: false,
+            no_colors: false,
+            no_textures: true,
+            alpha: None,
+            hidden: false,
+        };
+        let moving = tempfile::tempdir().unwrap();
+        let animation = ExportAnimation {
+            names: vec!["wave".into()],
+            still: None,
+        };
+        export_models(dir.path(), FILE, None, moving.path(), &flags, &animation).unwrap();
+        let read = |d: &Path| std::fs::read_to_string(d.join("thing.gltf")).unwrap();
+        assert!(read(moving.path()).contains("\"animations\""));
+        let still = tempfile::tempdir().unwrap();
+        let held = ExportAnimation {
+            still: Some(5.0),
+            ..animation.clone()
+        };
+        export_models(dir.path(), FILE, None, still.path(), &flags, &held).unwrap();
+        assert!(!read(still.path()).contains("\"animations\""));
+        let nope = ExportAnimation {
+            names: vec!["nope".into()],
+            still: None,
+        };
+        let e = export_models(dir.path(), FILE, None, still.path(), &flags, &nope).unwrap_err();
+        assert!(e.to_string().contains("no animation nope"));
     }
 }

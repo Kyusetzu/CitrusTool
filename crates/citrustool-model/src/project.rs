@@ -11,7 +11,7 @@ use serde::Deserialize;
 use crate::ModelError;
 use crate::anim::{self, Animation, Kind};
 use crate::cgfx;
-use crate::export::{Options, export, safe_name};
+use crate::export::{Clip, Options, export, safe_name};
 use crate::pose;
 use crate::render::{Texture, Textures};
 use crate::scene::Model;
@@ -370,6 +370,20 @@ impl ModelProject {
             base_name(&a.name) == name && !matches!(a.kind, Kind::Camera | Kind::Light)
         });
         Ok(list)
+    }
+
+    /// What plays under these animations, to go into an export.
+    pub fn clips(&self, infos: &[AnimationInfo]) -> Result<Vec<Clip>, ModelError> {
+        infos
+            .iter()
+            .map(|info| {
+                Ok(Clip {
+                    name: info.name.clone(),
+                    frames: info.frames,
+                    animations: self.animations(&info.file, &info.name)?,
+                })
+            })
+            .collect()
     }
 
     /// The textures `model` in the file at `path` uses: from its own file, else from the nearest

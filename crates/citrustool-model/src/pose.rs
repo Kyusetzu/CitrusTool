@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::anim::{Animation, Kind, Value};
 use crate::cgfx::{determinant, multiply, rotate, transform, world_matrices};
 use crate::export::euler;
-use crate::scene::{Material, Mesh, Model};
+use crate::scene::{Bone, Material, Mesh, Model};
 
 type Matrix = [[f32; 4]; 3];
 
@@ -69,7 +69,7 @@ fn quaternion_matrix([x, y, z, w]: [f32; 4]) -> Matrix {
 /// The model at `frame` of these animations. What they do not name stays as it is.
 pub fn apply(model: &Model, animations: &[&Animation], frame: f32) -> Model {
     let mut out = model.clone();
-    let moved = move_bones(&mut out, animations, frame);
+    let moved = move_bones(&mut out.bones, animations, frame);
     if moved {
         skin(&mut out, model);
     }
@@ -83,9 +83,15 @@ pub fn apply(model: &Model, animations: &[&Animation], frame: f32) -> Model {
     out
 }
 
-fn move_bones(out: &mut Model, animations: &[&Animation], frame: f32) -> bool {
-    let index: HashMap<String, usize> = out
-        .bones
+/// Where the bones are at `frame`, without touching the meshes.
+pub fn bones_at(model: &Model, animations: &[&Animation], frame: f32) -> Vec<Bone> {
+    let mut bones = model.bones.clone();
+    move_bones(&mut bones, animations, frame);
+    bones
+}
+
+fn move_bones(bones: &mut [Bone], animations: &[&Animation], frame: f32) -> bool {
+    let index: HashMap<String, usize> = bones
         .iter()
         .enumerate()
         .map(|(i, b)| (b.name.clone(), i))
@@ -96,7 +102,7 @@ fn move_bones(out: &mut Model, animations: &[&Animation], frame: f32) -> bool {
             let Some(&i) = index.get(&element.name) else {
                 continue;
             };
-            let bone = &mut out.bones[i];
+            let bone = &mut bones[i];
             match &element.value {
                 Value::Transform(t) => {
                     let parts = [
@@ -134,10 +140,10 @@ fn move_bones(out: &mut Model, animations: &[&Animation], frame: f32) -> bool {
     if !moved {
         return false;
     }
-    let Some(worlds) = world_matrices(&out.bones) else {
+    let Some(worlds) = world_matrices(bones) else {
         return false;
     };
-    for (bone, world) in out.bones.iter_mut().zip(worlds) {
+    for (bone, world) in bones.iter_mut().zip(worlds) {
         bone.world = world;
     }
     true
@@ -388,7 +394,7 @@ mod tests {
     use super::*;
     use crate::anim::{Baked, Curve, Element, Interpolation, Key, Transform, animations};
     use crate::cgfx;
-    use crate::scene::{Bone, Collapsed};
+    use crate::scene::Collapsed;
     use crate::testing;
 
     const STILL: Matrix = [

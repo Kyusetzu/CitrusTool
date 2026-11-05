@@ -4,7 +4,7 @@
 
 use std::fmt::Write;
 
-use super::{Output, Prepared, Slot};
+use super::{FRAMES_PER_SECOND, Output, Prepared, Slot, decompose};
 use crate::ModelError;
 use crate::scene::{MapRole, Wrap};
 
@@ -78,6 +78,76 @@ fn wrap_code(w: Wrap) -> u32 {
         Wrap::Mirror => 33648,
         Wrap::ClampToEdge | Wrap::ClampToBorder => 33071,
     }
+}
+
+/// Whether a track says anything: a part that never leaves the node's own value stays out.
+fn moves<const N: usize>(track: &[[f32; N]], rest: [f32; N]) -> bool {
+    track
+        .iter()
+        .any(|v| v.iter().zip(&rest).any(|(a, b)| (a - b).abs() > 1e-5))
+}
+
+/// The clips: all frames of a clip share their times.
+fn animations(p: &Prepared, b: &mut Buffer) -> Vec<String> {
+    p.clips
+        .iter()
+        .map(|clip| {
+            let count = clip.frames.len();
+            let times: Vec<[f32; 1]> = (0..count).map(|f| [f as f32 / FRAMES_PER_SECOND]).collect();
+            let last = times.last().map_or(0.0, |t| t[0]);
+            let input = b.accessor(
+                &floats(&times),
+                None,
+                5126,
+                "SCALAR",
+                count,
+                &format!(",\"min\":[0],\"max\":[{last}]"),
+            );
+            let (mut samplers, mut channels) = (Vec::new(), Vec::new());
+            let mut channel =
+                |b: &mut Buffer, node: usize, path: &str, kind: &str, data: Vec<u8>| {
+                    let output = b.accessor(&data, None, 5126, kind, count, "");
+                    channels.push(format!(
+                        "{{\"sampler\":{},\"target\":{{\"node\":{node},\"path\":\"{path}\"}}}}",
+                        samplers.len()
+                    ));
+                    samplers.push(format!(
+                        "{{\"input\":{input},\"interpolation\":\"LINEAR\",\"output\":{output}}}"
+                    ));
+                };
+            for (i, bone) in p.bones.iter().enumerate() {
+                let (rest_t, rest_q, rest_s) = decompose(&bone.local);
+                let (mut ts, mut qs, mut ss) = (Vec::new(), Vec::new(), Vec::new());
+                let mut previous = rest_q;
+                for frame in &clip.frames {
+                    let (t, mut q, s) = decompose(&frame[i]);
+                    // stay on the near side, or the blend between two frames goes the long way
+                    if q.iter().zip(&previous).map(|(a, b)| a * b).sum::<f32>() < 0.0 {
+                        q = q.map(|v| -v);
+                    }
+                    previous = q;
+                    ts.push(t);
+                    qs.push(q);
+                    ss.push(s);
+                }
+                if moves(&ts, rest_t) {
+                    channel(b, i, "translation", "VEC3", floats(&ts));
+                }
+                if moves(&qs, rest_q) {
+                    channel(b, i, "rotation", "VEC4", floats(&qs));
+                }
+                if moves(&ss, rest_s) {
+                    channel(b, i, "scale", "VEC3", floats(&ss));
+                }
+            }
+            format!(
+                "{{\"name\":{},\"samplers\":[{}],\"channels\":[{}]}}",
+                json_string(&clip.name),
+                samplers.join(","),
+                channels.join(",")
+            )
+        })
+        .collect()
 }
 
 /// The JSON and its binary chunk. `embed` puts PNGs in the buffer; else images point at files.
@@ -307,6 +377,19 @@ fn build(
             format!(",\"children\":[{}]", children.join(","))
         };
         let m = &bone.local;
+        // an animated node cannot have a matrix
+        if !p.clips.is_empty() {
+            let (t, q, s) = decompose(m);
+            nodes.push(format!(
+                "{{\"name\":{},\"translation\":[{},{},{}],\"rotation\":[{},{},{},{}],\"scale\":[{},{},{}]{kids}}}",
+                json_string(&bone.name),
+                t[0], t[1], t[2], q[0], q[1], q[2], q[3], s[0], s[1], s[2]
+            ));
+            if bone.parent.is_none() {
+                roots.push(i);
+            }
+            continue;
+        }
         // glTF matrices are column by column
         nodes.push(format!(
             "{{\"name\":{},\"matrix\":[{},{},{},0,{},{},{},0,{},{},{},0,{},{},{},1]{kids}}}",
@@ -369,6 +452,7 @@ fn build(
             format!(",\"{key}\":[{}]", list.join(","))
         }
     };
+    let animations = animations(p, &mut b);
     while b.bytes.len() % 4 != 0 {
         b.bytes.push(0);
     }
@@ -384,7 +468,7 @@ fn build(
         optional("samplers", &samplers),
         optional("textures", &textures),
         skins,
-        "",
+        optional("animations", &animations),
         b.accessors.join(","),
         b.views.join(","),
         b.bytes.len(),
