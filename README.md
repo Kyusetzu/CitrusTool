@@ -7,12 +7,14 @@ Unpack and rebuild Nintendo 3DS games and apps. CitrusTool reads CIA, CCI (`.3ds
 the project back into something you can install: an unencrypted CIA for the emulator, a CIA with
 its original encryption for a console, or a game card image.
 
-It comes as three programs that share one core:
+It also opens what is inside a title: game text, textures, music and sound, and 3D models, to look
+at, export and change.
+
+It comes as two programs that share one core:
 
 | Program | What it is |
 |---|---|
-| `citrustool-gui` | Desktop window: pick a title, unpack it, build it, set up keys |
-| `citrustool-tui` | The same in a terminal, keyboard only |
+| `citrustool-gui` | Desktop window: pick a title, unpack it, change what is in it, build it |
 | `citrustool` | Command line, for scripts and every detail |
 
 ![The GUI with a game selected and its Unpack card](docs/screenshots/gui-2-unpack-light.png)
@@ -25,7 +27,7 @@ You need Rust 1.95 or newer ([rustup.rs](https://rustup.rs)). From this folder:
 scripts/install.sh
 ```
 
-That installs all three programs to `~/.cargo/bin` and, on Linux, adds CitrusTool to the
+That installs both programs to `~/.cargo/bin` and, on Linux, adds CitrusTool to the
 application menu. `scripts/install.sh gui` installs only the GUI; `scripts/uninstall.sh` removes
 everything again. Details, other systems and building by hand: [docs/install.md](docs/install.md).
 
@@ -33,7 +35,7 @@ everything again. Details, other systems and building by hand: [docs/install.md]
 
 1. **Set up the keys once.** CitrusTool ships no keys; they come from your own console. Run
    `tools/gm9/CitrusToolDump.lua` in GodMode9, copy the folder it writes to your computer,
-   then open **Setup** in the GUI (`s` in the TUI) and press **Use console dump…**. An existing
+   then open **Keys and seeds** in the CitrusTool menu of the GUI and press **Use console dump…**. An existing
    `aes_keys.txt` from Azahar or Citra works too. See [docs/install.md](docs/install.md#keys).
 2. **Unpack.** Open the folder with your titles, select a game or app and press **Unpack**. The
    project folder is named after the title, for example `Tomodachi Life v2.3.0`.
@@ -61,16 +63,35 @@ citrustool send game-modified.cia --fbi 192.168.1.30          # install on the 3
 `citrustool --help` lists every command, including `info`, `verify`, `layeredfs` (Luma3DS
 game patching) and `export-elf`.
 
+## What is inside a title
+
+Double-click a project in the GUI to see its files, each tagged by what it holds. One click shows a
+file, a double-click opens its expert window. `citrustool files <project>` prints the same list.
+Each tool keeps the original of a file it changes, so `restore` always brings it back, and on the
+command line previews what it would do until you add `--apply`.
+
+| Tool | Reads and changes | On the command line |
+|---|---|---|
+| CitrusTool-Text | MSBT and UMSBT, also inside archives: messages, tags, search, CSV out and in | `citrustool text` |
+| CitrusTool-Texture | CGFX and archive images, packed or not: PNG out and in, a look at every mip level | `citrustool texture` |
+| CitrusTool-Audio | BCSTM and BCSAR: listen, WAV out, WAV, FLAC, OGG or MP3 in, trim, loop | `citrustool audio` |
+| CitrusTool-Model | CGFX models with skeleton, materials and animations: a 3D view, exports for 15 editors, colours and meshes back in from glTF | `citrustool model` |
+
+Layouts (BCLYT), fonts, message flow and the icon and banner have no tool yet. Their files show in
+the list and go along in a build or mod as they are.
+
 ## Repository layout
 
 | Path | What it holds |
 |---|---|
 | `crates/citrus-core` | Formats, crypto, reading, extracting and building |
-| `crates/citrustool` | The CLI and the front-end logic the TUI and GUI share |
-| `crates/citrustool-tui`, `crates/citrustool-gui` | The terminal and desktop front ends |
+| `crates/citrustool` | The CLI and the front-end logic it shares with the GUI |
+| `crates/citrustool-gui` | The desktop front end |
+| `crates/citrustool-text`, `-texture`, `-audio`, `-model` | The tools for what is inside a title |
 | `docs/install.md` | Installation and key setup |
+| `docs/*-manual-tests.md` | What only a person, the emulator or a console can check |
 | `docs/research/` | Survey results and other research that shapes the roadmap |
-| `docs/screenshots/` | Current screenshots of the GUI and TUI, light and dark |
+| `docs/screenshots/` | Current screenshots of the GUI, light and dark |
 | `scripts/` | Install and uninstall scripts |
 | `assets/logo/` | The logo: `citrustool.svg` follows the viewer's theme; `-light` (for light themes) and `-dark` are fixed, with 256 px PNGs for the window icon |
 | `packaging/linux/` | Desktop entry for the GUI |

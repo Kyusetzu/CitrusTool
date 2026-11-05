@@ -81,7 +81,7 @@ pub fn for_front_ends(err: &anyhow::Error) -> String {
     let text = format!("{err:#}");
     text.replace(
         "run `citrustool keys derive <dump-dir>` or `citrustool keys import <file>` first",
-        "open Setup to put your console's keys in place",
+        "open Keys and seeds in the CitrusTool menu to put your console's keys in place",
     )
 }
 
@@ -215,7 +215,7 @@ mod tests {
         );
         assert_eq!(
             for_front_ends(&err),
-            "no key file at /k/keys.txt; open Setup to put your console's keys in place"
+            "no key file at /k/keys.txt; open Keys and seeds in the CitrusTool menu to put your console's keys in place"
         );
         let other = anyhow::anyhow!("something else");
         assert_eq!(for_front_ends(&other), "something else");

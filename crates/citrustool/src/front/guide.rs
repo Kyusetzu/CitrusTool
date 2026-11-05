@@ -209,9 +209,9 @@ pub fn destination_target(
     base: &Path,
 ) -> Result<ModTarget, &'static str> {
     match request.destination {
-        ModDestination::Azahar => azahar
-            .map(ModTarget::Azahar)
-            .ok_or("AzaharPlus data folder not found - set it in Setup"),
+        ModDestination::Azahar => azahar.map(ModTarget::Azahar).ok_or(
+            "AzaharPlus data folder not found - set it under Emulator in the CitrusTool menu",
+        ),
         ModDestination::Folder => Ok(ModTarget::Folder(request.output_in(base))),
         ModDestination::SdCard => {
             let card = request.output_in(base);
@@ -224,7 +224,7 @@ pub fn destination_target(
         ModDestination::Ftp => settings
             .ftp_addr()
             .map(ModTarget::Ftp)
-            .ok_or("Set the console address in Setup"),
+            .ok_or("Set the console address under Console in the CitrusTool menu"),
     }
 }
 
@@ -567,7 +567,7 @@ mod tests {
         r.set_destination(ModDestination::Azahar, &[]);
         assert_eq!(
             destination_target(&r, &settings, None, base).unwrap_err(),
-            "AzaharPlus data folder not found - set it in Setup"
+            "AzaharPlus data folder not found - set it under Emulator in the CitrusTool menu"
         );
         assert_eq!(
             destination_target(&r, &settings, Some(base.join("az")), base).unwrap(),
@@ -586,7 +586,7 @@ mod tests {
         r.set_destination(ModDestination::Ftp, &[]);
         assert_eq!(
             destination_target(&r, &settings, None, base).unwrap_err(),
-            "Set the console address in Setup"
+            "Set the console address under Console in the CitrusTool menu"
         );
         let console = Settings {
             console: Some("192.168.1.20".into()),
@@ -626,7 +626,7 @@ mod tests {
         let send = SendRequest::new(&f.dir.path().join("game.cia"), SendChoice::Fbi);
         assert_eq!(
             send.action(&Settings::default()).err(),
-            Some("Set the console address in Setup")
+            Some("Set the console address under Console in the CitrusTool menu")
         );
         assert_eq!(SendChoice::FtpToSd.label(), "Copy to SD card (FTP)");
         assert_eq!(SendChoice::Fbi.label(), "Install with FBI");

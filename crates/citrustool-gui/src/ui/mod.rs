@@ -1046,7 +1046,7 @@ pub(crate) mod tests {
         state.reread_keys();
         state.unpack();
         let text = state.report.as_ref().unwrap().text();
-        assert!(text.contains("open Setup"), "{text}");
+        assert!(text.contains("Keys and seeds"), "{text}");
         assert!(!text.contains("citrustool keys"), "{text}");
     }
 

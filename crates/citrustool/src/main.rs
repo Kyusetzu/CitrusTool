@@ -23,16 +23,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show the structure, crypto and hash status of a CIA file
+    /// Show the structure, crypto and hash status of a title or file: CIA, CCI, NCCH and more
     Info {
-        /// The CIA file to inspect
+        /// The file to inspect
         #[arg(value_name = "FILE")]
         file: PathBuf,
         /// Key file to read instead of the default one in the config directory
         #[arg(long, value_name = "FILE")]
         keys: Option<PathBuf>,
     },
-    /// Unpack a CIA file into a new project folder
+    /// Unpack a title into a new project folder
     Extract {
         /// The file to unpack: a CIA, NCCH or CCI into a project; an ExeFS, RomFS or FIRM into a
         /// plain folder
@@ -198,9 +198,9 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Check the structure, every hash and every signature of a CIA file
+    /// Check the structure, every hash and every signature of a title or project
     Verify {
-        /// The CIA file to check
+        /// The file or project to check
         #[arg(value_name = "FILE")]
         file: PathBuf,
         /// Key file to read instead of the default one in the config directory
@@ -216,7 +216,7 @@ enum Command {
     /// Music and sound effects (CitrusTool-Audio): list, export as WAV, import, replace, restore
     #[command(subcommand)]
     Audio(AudioCommand),
-    /// 3D models (CitrusTool-Model): list, look into, draw as a picture, export for model editors
+    /// 3D models (CitrusTool-Model): list, look into, change, bring meshes back, draw, export for model editors
     #[command(subcommand)]
     Model(ModelCommand),
     /// Work with the key file

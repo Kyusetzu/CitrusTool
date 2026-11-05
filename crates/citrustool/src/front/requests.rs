@@ -378,7 +378,7 @@ impl SendRequest {
     /// The work, with the console from `settings`; an error says what Setup still needs.
     pub fn action(&self, settings: &Settings) -> Result<Action, &'static str> {
         let (Some(console), Some(addr)) = (settings.console_host(), settings.ftp_addr()) else {
-            return Err("Set the console address in Setup");
+            return Err("Set the console address under Console in the CitrusTool menu");
         };
         let how = match self.choice {
             SendChoice::FtpToSd => SendHow::Ftp {
