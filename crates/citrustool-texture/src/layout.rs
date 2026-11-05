@@ -10,6 +10,8 @@ use crate::combine::{Combine, Operand};
 const WHAT: &str = "BCLYT";
 const VERSION: u32 = 0x0202_0000;
 const PANE_SIZE: usize = 0x4C;
+/// The GPU's largest texture is 1024 on a side, and the largest canvas seen 512; this leaves room.
+const MAX_CANVAS: f32 = 4096.0;
 pub(crate) const MATERIAL_HEAD: usize = 0x34;
 
 pub(crate) fn bad(why: impl Into<String>) -> TextureError {
@@ -621,6 +623,10 @@ pub fn read(b: &[u8]) -> Result<Layout, TextureError> {
     if !seen_size {
         return Err(bad("no lyt1 section"));
     }
+    let fits = |v: f32| v > 0.0 && v <= MAX_CANVAS;
+    if !fits(layout.width) || !fits(layout.height) {
+        return Err(bad("a canvas of no sensible size"));
+    }
     Ok(layout)
 }
 
@@ -773,5 +779,21 @@ mod tests {
         let at = b.windows(4).position(|w| w == b"pas1").unwrap();
         b[at..at + 4].copy_from_slice(b"pae1");
         assert!(read(&b).is_err());
+    }
+
+    #[test]
+    fn a_canvas_of_no_sensible_size_is_refused() {
+        for size in [
+            [1e30, 240.0],
+            [70000.0, 70000.0],
+            [f32::NAN, 240.0],
+            [320.0, f32::INFINITY],
+            [-5.0, 240.0],
+            [0.0, 240.0],
+        ] {
+            let root = TestPane::new("root", TestKind::Null, [1.0, 1.0]);
+            let b = layout_bytes(size, &[], &[], &[], &root);
+            assert!(read(&b).is_err(), "{size:?}");
+        }
     }
 }

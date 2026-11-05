@@ -162,6 +162,7 @@ pub fn render_layout(
         draw(&posed, &assets).image
     };
     let first = at(frame.unwrap_or(0.0));
+    let cut_short = draw(&base, &assets).cut_short;
     let (bytes, what) = match (&playing, all_frames) {
         (Some(a), true) => {
             let frames = usize::from(a.frames).max(1);
@@ -191,6 +192,9 @@ pub fn render_layout(
     )
     .with_context(|| format!("writing {}", out.display()))?;
     let mut report = format!("{layout}: {what} drawn to {}\n", out.display());
+    if cut_short {
+        report.push_str("drawn approximately: it takes too much work to draw it all\n");
+    }
     for line in base.approximations(&assets) {
         report.push_str(&format!("drawn approximately: {line}\n"));
     }
@@ -239,6 +243,9 @@ fn parse_color(text: &str) -> Result<[u8; 4]> {
 }
 
 fn edit_of(flags: EditFlags) -> Result<LayoutEdit> {
+    if flags.slot.is_some() && flags.material.is_none() {
+        bail!("--slot goes with --material");
+    }
     let color = flags.color.as_deref().map(parse_color).transpose()?;
     if let Some(material) = flags.material {
         let slot = match flags.slot.as_deref().unwrap_or_default() {

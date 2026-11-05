@@ -44,7 +44,8 @@ pub enum CloseStep {
 /// [`state::CLOSE_WAIT`]).
 pub fn close_step(state: &mut state::GuiState, requested: bool) -> CloseStep {
     state.tick();
-    if state.unsaved_text().is_none() {
+    let layout = state.unsaved_layout();
+    if state.unsaved_text().is_none() && layout.is_none() {
         state.close_anyway = false;
     }
     // unsaved text edits: the first close only says so
@@ -55,6 +56,16 @@ pub fn close_step(state: &mut state::GuiState, requested: bool) -> CloseStep {
         state.close_anyway = true;
         state.status = Some(state::Status::Error(format!(
             "Unsaved text edits in {path}: save them, or close again to discard them"
+        )));
+        return CloseStep::Hold;
+    }
+    if requested
+        && !state.close_anyway
+        && let Some(path) = layout
+    {
+        state.close_anyway = true;
+        state.status = Some(state::Status::Error(format!(
+            "Unsaved layout changes in {path}: save them, or close again to discard them"
         )));
         return CloseStep::Hold;
     }

@@ -118,11 +118,16 @@ pub fn apply(bytes: &[u8], edits: &[LayoutEdit]) -> Result<Vec<u8>, TextureError
         match edit {
             LayoutEdit::Pane(e) => edit_pane(&mut out, &layout, e)?,
             LayoutEdit::Material(e) => {
-                let m = layout
-                    .materials
-                    .iter()
-                    .find(|m| m.name == e.material)
+                let mut named = layout.materials.iter().filter(|m| m.name == e.material);
+                let m = named
+                    .next()
                     .ok_or_else(|| bad(format!("no material named {}", e.material)))?;
+                if named.next().is_some() {
+                    return Err(bad(format!(
+                        "more than one material is named {}",
+                        e.material
+                    )));
+                }
                 if e.slot > 6 {
                     return Err(bad("a material has seven colours"));
                 }
@@ -296,5 +301,27 @@ mod tests {
             color: [0; 4],
         };
         assert!(apply(&b, &[LayoutEdit::Material(slot)]).is_err());
+    }
+
+    #[test]
+    fn a_material_name_that_repeats_is_refused() {
+        let mut root = TestPane::new("root", TestKind::Null, [20.0, 20.0]);
+        root.children.push(TestPane::picture("pic", [4.0, 4.0]));
+        let b = layout_bytes(
+            [20.0, 20.0],
+            &[],
+            &[],
+            &[TestMaterial::plain("same"), TestMaterial::plain("same")],
+            &root,
+        );
+        let e = MaterialEdit {
+            material: "same".into(),
+            slot: 1,
+            color: [0; 4],
+        };
+        let why = apply(&b, &[LayoutEdit::Material(e)])
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("more than one"), "{why}");
     }
 }

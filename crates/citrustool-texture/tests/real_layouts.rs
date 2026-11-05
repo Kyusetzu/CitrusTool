@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use citrustool_texture::layout::{self, PaneKind};
+use citrustool_texture::layout_anim;
 use citrustool_texture::layout_draw::draw;
 use citrustool_texture::layout_patch::{self, LayoutEdit, PaneEdit};
 use citrustool_texture::project::TextureProject;
@@ -46,6 +47,7 @@ fn every_layout_reads_draws_and_patches_back() {
                 let d = draw(&l, &assets);
                 slowest = slowest.max(start.elapsed());
                 assert_eq!(d.image.width, l.width.max(1.0) as usize, "{where_}");
+                assert!(!d.cut_short, "{where_}");
                 // a pane moved and moved back is the original
                 if let Some(p) = l
                     .panes
@@ -94,5 +96,62 @@ fn every_layout_reads_draws_and_patches_back() {
         );
         assert_eq!(layouts, want_layouts, "{name}");
         assert_eq!(anims, want_anims, "{name}");
+    }
+}
+
+/// Damaged real files give errors or pictures, never a panic.
+#[test]
+fn damaged_layouts_and_animations_do_not_panic() {
+    let Some(dir) = std::env::var_os("CITRUSTOOL_CIA_DIR") else {
+        eprintln!("no CITRUSTOOL_CIA_DIR; skipped");
+        return;
+    };
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    for (name, _, _) in PROJECTS {
+        let root = Path::new(&dir).join(name);
+        if !root.is_dir() {
+            continue;
+        }
+        let project = TextureProject::open(&root).unwrap();
+        for file in project.layout_files().into_iter().step_by(6) {
+            let assets = project.layout_assets(&file.path).unwrap();
+            let inner = &file.layouts[0];
+            let bytes = project.layout_bytes(&file.path, inner).unwrap();
+            for _ in 0..40 {
+                let mut hurt = bytes.clone();
+                for _ in 0..1 + next() % 8 {
+                    let at = next() % hurt.len();
+                    hurt[at] = next() as u8;
+                }
+                if next() % 8 == 0 {
+                    hurt.truncate(next() % hurt.len());
+                }
+                if let Ok(l) = layout::read(&hurt) {
+                    let _ = draw(&l, &assets);
+                }
+            }
+            let anims = project.layout_anims(&file.path, inner).unwrap();
+            let Some(e) = anims.first() else { continue };
+            let original = project.layout(&file.path, inner).unwrap();
+            let raw = project.layout_member(&file.path, &e.member).unwrap();
+            for _ in 0..40 {
+                let mut hurt = raw.clone();
+                for _ in 0..1 + next() % 8 {
+                    let at = next() % hurt.len();
+                    hurt[at] = next() as u8;
+                }
+                if let Ok(a) = layout_anim::read(&hurt) {
+                    let mut posed = original.clone();
+                    a.apply(&mut posed, 5.0);
+                    let _ = draw(&posed, &assets);
+                }
+            }
+        }
     }
 }

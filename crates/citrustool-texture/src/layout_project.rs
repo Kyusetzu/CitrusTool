@@ -47,16 +47,10 @@ fn has_end(path: &str, end: &str) -> bool {
     path.to_ascii_lowercase().ends_with(end)
 }
 
-/// The layout an animation of this name belongs to: the longest fitting name.
-fn owner<'a>(anim: &str, layouts: &'a [String]) -> Option<&'a String> {
-    layouts
-        .iter()
-        .filter(|l| {
-            let b = base(l);
-            anim.strip_prefix(b.as_str())
-                .is_some_and(|rest| rest.starts_with('_'))
-        })
-        .max_by_key(|l| base(l).len())
+/// Whether an animation of this name can belong to the layout at `member`.
+fn named_after(anim: &str, member: &str) -> bool {
+    anim.strip_prefix(base(member).as_str())
+        .is_some_and(|rest| rest.starts_with('_'))
 }
 
 /// A BCLIM as the GPU reads it: an image of alpha alone has no colour in it, so black.
@@ -131,11 +125,16 @@ impl TextureProject {
             .ok_or_else(|| TextureError::NotTexture(format!("{path}::{inner}")))
     }
 
-    /// The bytes of a layout.
-    pub fn layout_bytes(&self, path: &str, inner: &str) -> Result<Vec<u8>, TextureError> {
+    /// The bytes of a member of the archive.
+    pub fn layout_member(&self, path: &str, inner: &str) -> Result<Vec<u8>, TextureError> {
         let (_, _, archive) = self.darc_of(path)?;
         let f = Self::member(&archive, path, inner)?;
         Ok(archive[f.offset..f.offset + f.size].to_vec())
+    }
+
+    /// The bytes of a layout.
+    pub fn layout_bytes(&self, path: &str, inner: &str) -> Result<Vec<u8>, TextureError> {
+        self.layout_member(path, inner)
     }
 
     /// A layout as read.
@@ -191,18 +190,26 @@ impl TextureProject {
         let mut others = Vec::new();
         for f in files.iter().filter(|f| has_end(&f.path, ".bclan")) {
             let anim = base(&f.path);
-            match owner(&anim, &layouts) {
-                Some(l) if l == inner => own.push(AnimEntry {
-                    member: f.path.clone(),
-                    name: anim[base(l).len() + 1..].to_string(),
-                    other: false,
-                }),
-                Some(_) => {}
+            // the longest fitting name; layouts of the same name share it
+            let longest = layouts
+                .iter()
+                .filter(|l| named_after(&anim, l))
+                .map(|l| base(l).len())
+                .max();
+            match longest {
                 None => others.push(AnimEntry {
                     member: f.path.clone(),
                     name: anim,
                     other: true,
                 }),
+                Some(n) if named_after(&anim, inner) && base(inner).len() == n => {
+                    own.push(AnimEntry {
+                        member: f.path.clone(),
+                        name: anim[n + 1..].to_string(),
+                        other: false,
+                    });
+                }
+                Some(_) => {}
             }
         }
         own.append(&mut others);
@@ -443,5 +450,20 @@ mod tests {
         let p = TextureProject::open(dir.path()).unwrap();
         let a = p.layout_assets(PLAIN).unwrap();
         assert!(a.images.is_empty() && a.fonts.is_empty());
+    }
+
+    #[test]
+    fn layouts_of_the_same_name_share_their_animations() {
+        let dir = project_with(&[(
+            PLAIN,
+            darc_bytes(&[
+                ("anim/menu_in.bclan", anim_bytes(5, false, &[], &[])),
+                ("a/menu.bclyt", layout(&[])),
+                ("b/menu.bclyt", layout(&[])),
+            ]),
+        )]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        assert_eq!(p.layout_anims(PLAIN, "a/menu.bclyt").unwrap().len(), 1);
+        assert_eq!(p.layout_anims(PLAIN, "b/menu.bclyt").unwrap().len(), 1);
     }
 }

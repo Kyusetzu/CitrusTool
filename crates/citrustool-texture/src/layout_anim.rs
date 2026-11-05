@@ -92,7 +92,16 @@ pub struct LayoutAnim {
     pub contents: Vec<Content>,
 }
 
-fn curve(b: &[u8], at: usize) -> Result<Curve, TextureError> {
+/// Spends from what a file can hold: offsets may point at the same data again and again, and a
+/// small file must not unfold into more than itself.
+fn spend(left: &mut usize, bytes: usize) -> Result<(), TextureError> {
+    *left = left
+        .checked_sub(bytes)
+        .ok_or_else(|| bad("an animation that names the same data again and again"))?;
+    Ok(())
+}
+
+fn curve(b: &[u8], at: usize, left: &mut usize) -> Result<Curve, TextureError> {
     let kind = match u8_at(b, at + 2)? {
         1 => CurveKind::Step,
         2 => CurveKind::Hermite,
@@ -103,6 +112,7 @@ fn curve(b: &[u8], at: usize) -> Result<Curve, TextureError> {
         }
     };
     let count = usize::from(u16_at(b, at + 4)?);
+    spend(left, 12 + 8 * count)?;
     let from = at + u32_at(b, at + 8)? as usize;
     let mut keys = Vec::with_capacity(count.min(b.len() / 8));
     for i in 0..count {
@@ -145,7 +155,8 @@ fn tag_of(magic: &[u8]) -> Option<Tag> {
     })
 }
 
-fn content(b: &[u8], at: usize) -> Result<Content, TextureError> {
+fn content(b: &[u8], at: usize, left: &mut usize) -> Result<Content, TextureError> {
+    spend(left, 0x18)?;
     let count = usize::from(u8_at(b, at + 0x14)?);
     let mut tags = Vec::new();
     for t in 0..count {
@@ -155,10 +166,11 @@ fn content(b: &[u8], at: usize) -> Result<Content, TextureError> {
             .ok_or_else(|| bad("an animation tag is outside the file"))?;
         // a tag this reader does not know stays unplayed
         let Some(which) = tag_of(magic) else { continue };
+        spend(left, 8)?;
         let entries = usize::from(u8_at(b, tag + 4)?);
         let mut curves = Vec::new();
         for e in 0..entries {
-            curves.push(curve(b, tag + u32_at(b, tag + 8 + 4 * e)? as usize)?);
+            curves.push(curve(b, tag + u32_at(b, tag + 8 + 4 * e)? as usize, left)?);
         }
         tags.push((which, curves));
     }
@@ -194,11 +206,13 @@ pub fn read(b: &[u8]) -> Result<LayoutAnim, TextureError> {
                 let p = image_table + u32_at(within, image_table + 4 * i)? as usize;
                 names.push(name_at(within, p, 0x100)?);
             }
+            let mut left = b.len();
             let mut list = Vec::with_capacity(contents);
             for c in 0..contents {
                 list.push(content(
                     within,
                     at + u32_at(within, table + 4 * c)? as usize,
+                    &mut left,
                 )?);
             }
             return Ok(LayoutAnim {
@@ -588,5 +602,31 @@ mod tests {
             let _ = read(&d);
         }
         assert!(read(&b[..0x18]).is_err());
+    }
+
+    #[test]
+    fn contents_that_share_their_keys_cannot_multiply_them() {
+        // one content of many keys, named two hundred times by the table
+        let keys: Vec<(f32, f32, f32)> = (0..60000).map(|i| (i as f32, 0.0, 0.0)).collect();
+        let mut b = anim_bytes(
+            1,
+            false,
+            &[],
+            &[("pic", false, vec![(b"CLPA", vec![(0, 0, 2, keys)])])],
+        );
+        let pai = b.windows(4).position(|w| w == b"pai1").unwrap();
+        let table =
+            pai + u32::from_le_bytes(b[pai + 0x10..pai + 0x14].try_into().unwrap()) as usize;
+        let content = u32::from_le_bytes(b[table..table + 4].try_into().unwrap());
+        // a new table at the end of the file
+        let new_table = (b.len() - pai) as u32;
+        for _ in 0..200 {
+            b.extend(content.to_le_bytes());
+        }
+        let size = (b.len() - pai) as u32;
+        b[pai + 4..pai + 8].copy_from_slice(&size.to_le_bytes());
+        b[pai + 0xE..pai + 0x10].copy_from_slice(&200u16.to_le_bytes());
+        b[pai + 0x10..pai + 0x14].copy_from_slice(&new_table.to_le_bytes());
+        assert!(read(&b).is_err());
     }
 }

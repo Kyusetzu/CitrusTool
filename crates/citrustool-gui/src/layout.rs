@@ -1,6 +1,7 @@
 //! The GUI's state for layouts, part of CitrusTool-Texture: the open archive, the drawn picture,
 //! the animation playing and the changes not saved yet.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -54,6 +55,16 @@ pub struct SaveJob {
     pub result: Receiver<Result<String, String>>,
 }
 
+impl Drop for SaveJob {
+    /// A pane that goes takes its save along; nothing half-made is left, it writes at the end.
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Changes not saved to a layout.
+pub type Draft = (Vec<PaneEdit>, Vec<MaterialEdit>);
+
 /// The archive the pane shows.
 pub struct OpenLayout {
     pub path: String,
@@ -94,7 +105,6 @@ pub struct OpenLayout {
     /// An image to go to in the Images tab.
     pub go_to_image: Option<String>,
     pub status: Option<Status>,
-    pub saving: Option<SaveJob>,
 }
 
 /// One project's layouts.
@@ -106,6 +116,12 @@ pub struct LayoutPane {
     pub load_error: Option<(String, String)>,
     /// The expert window is open, showing the open file.
     pub expert: bool,
+    /// Changes not saved to layouts not shown now, by archive and layout: leaving keeps them.
+    pub drafts: BTreeMap<(String, String), Draft>,
+    /// A "Save animation" under way; it goes on while another file is shown.
+    pub saving: Option<SaveJob>,
+    /// How the last "Save animation" ended.
+    pub saved: Option<Status>,
 }
 
 impl OpenLayout {
@@ -128,18 +144,39 @@ impl OpenLayout {
         !self.pane_edits.is_empty() || !self.material_edits.is_empty()
     }
 
-    fn rebuild(&mut self) {
+    /// The layout with the edits; on failure it stays as it was, and false.
+    fn rebuild(&mut self) -> bool {
         let result = layout_patch::apply(&self.bytes, &self.all_edits())
             .and_then(|bytes| layout::read(&bytes));
-        match result {
-            Ok(base) => self.base = base,
-            Err(err) => self.status = Some(Status::Error(format!("Not applied: {err}"))),
-        }
         self.dirty = true;
+        match result {
+            Ok(base) => {
+                self.base = base;
+                true
+            }
+            Err(err) => {
+                self.status = Some(Status::Error(format!("Not applied: {err}")));
+                false
+            }
+        }
+    }
+
+    /// Takes on `draft`, as far as it still fits the layout.
+    fn adopt(&mut self, draft: Draft) {
+        (self.pane_edits, self.material_edits) = draft;
+        if !self.rebuild() {
+            self.pane_edits.clear();
+            self.material_edits.clear();
+            self.rebuild();
+            self.status = Some(Status::Error(
+                "Changes not saved no longer fit this layout, and were dropped".to_string(),
+            ));
+        }
     }
 
     /// The chosen pane's edit, made when first needed; a value set goes on `change`.
     pub fn edit_pane(&mut self, name: &str, change: impl FnOnce(&mut PaneEdit)) {
+        let before = self.pane_edits.clone();
         let at = match self.pane_edits.iter().position(|e| e.pane == name) {
             Some(at) => at,
             None => {
@@ -151,11 +188,14 @@ impl OpenLayout {
             }
         };
         change(&mut self.pane_edits[at]);
-        self.rebuild();
+        if !self.rebuild() {
+            self.pane_edits = before;
+        }
     }
 
     /// A material's colour: 0 black, 1 white, 2 to 6 the other constants.
     pub fn edit_material(&mut self, name: &str, slot: usize, color: [u8; 4]) {
+        let before = self.material_edits.clone();
         self.material_edits
             .retain(|e| !(e.material == name && e.slot == slot));
         self.material_edits.push(MaterialEdit {
@@ -163,7 +203,9 @@ impl OpenLayout {
             slot,
             color,
         });
-        self.rebuild();
+        if !self.rebuild() {
+            self.material_edits = before;
+        }
     }
 
     /// Drops what is not saved.
@@ -312,18 +354,6 @@ impl OpenLayout {
         }
         self.picture.clone()
     }
-
-    /// Takes a finished "Save animation", if any.
-    pub fn poll_saving(&mut self) {
-        let finished = self.saving.as_ref().and_then(|s| s.result.try_recv().ok());
-        if let Some(result) = finished {
-            self.saving = None;
-            self.status = Some(match result {
-                Ok(line) => Status::Info(line),
-                Err(line) => Status::Error(line),
-            });
-        }
-    }
 }
 
 fn stamp_of(project: &Path, path: &str) -> Option<SystemTime> {
@@ -340,7 +370,33 @@ impl LayoutPane {
             open: None,
             load_error: None,
             expert: false,
+            drafts: BTreeMap::new(),
+            saving: None,
+            saved: None,
         })
+    }
+
+    /// Whether anything is not saved, here or among the drafts.
+    pub fn unsaved_file(&self) -> Option<&str> {
+        self.open
+            .as_ref()
+            .filter(|o| o.unsaved())
+            .map(|o| o.path.as_str())
+            .or(self.drafts.keys().next().map(|(path, _)| path.as_str()))
+    }
+
+    /// Puts what is not saved of the shown layout among the drafts.
+    fn stash(&mut self) {
+        if let Some(open) = self.open.as_mut()
+            && open.unsaved()
+        {
+            let key = (open.path.clone(), open.layouts[open.chosen].clone());
+            let draft = (
+                std::mem::take(&mut open.pane_edits),
+                std::mem::take(&mut open.material_edits),
+            );
+            self.drafts.insert(key, draft);
+        }
     }
 
     /// Shows the archive at `path`, reading it once, and again when it changed on disk.
@@ -354,6 +410,7 @@ impl LayoutPane {
         {
             return;
         }
+        self.stash();
         let kept = self.open.take().filter(|o| o.path == path);
         match self.read(path, stamp, kept) {
             Ok(open) => {
@@ -379,7 +436,7 @@ impl LayoutPane {
     }
 
     fn read(
-        &self,
+        &mut self,
         path: &str,
         stamp: Option<SystemTime>,
         kept: Option<OpenLayout>,
@@ -389,17 +446,55 @@ impl LayoutPane {
         if layouts.is_empty() {
             return Err("it holds no layout".to_string());
         }
+        // drafts of layouts that went cannot be kept
+        let gone = self
+            .drafts
+            .keys()
+            .filter(|(p, l)| p == path && !layouts.contains(l))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in &gone {
+            self.drafts.remove(key);
+        }
         let assets = Arc::new(self.textures.layout_assets(path).map_err(text)?);
-        let inner = &layouts[0];
-        let bytes = self.textures.layout_bytes(path, inner).map_err(text)?;
-        let base = layout::read(&bytes).map_err(text)?;
-        let anims = self.textures.layout_anims(path, inner).map_err(text)?;
+        // the one shown before, else the first that reads: one bad layout does not hide the rest
+        let wanted = kept
+            .as_ref()
+            .and_then(|o| layouts.iter().position(|l| *l == o.layouts[o.chosen]));
+        let order = wanted.into_iter().chain(0..layouts.len());
+        let mut first_error = None;
+        let mut found = None;
+        for i in order {
+            let read = self
+                .textures
+                .layout_bytes(path, &layouts[i])
+                .and_then(|bytes| {
+                    let base = layout::read(&bytes)?;
+                    Ok((bytes, base))
+                });
+            match read {
+                Ok((bytes, base)) => {
+                    found = Some((i, bytes, base));
+                    break;
+                }
+                Err(err) => {
+                    first_error.get_or_insert(format!("{}: {err}", layouts[i]));
+                }
+            }
+        }
+        let Some((chosen, bytes, base)) = found else {
+            return Err(first_error.unwrap_or_default());
+        };
+        let anims = self
+            .textures
+            .layout_anims(path, &layouts[chosen])
+            .map_err(text)?;
         let mut open = OpenLayout {
             path: path.to_string(),
             stamp,
             changed: self.textures.changed(path),
             layouts,
-            chosen: 0,
+            chosen,
             assets,
             bytes,
             pane_edits: Vec::new(),
@@ -426,9 +521,14 @@ impl LayoutPane {
             zoom: 2.0,
             show_images: false,
             go_to_image: None,
-            status: None,
-            saving: None,
+            status: first_error.map(|e| Status::Error(format!("Cannot be read: {e}"))),
         };
+        if !gone.is_empty() {
+            open.status = Some(Status::Error(format!(
+                "A layout with changes not saved has gone from the file: {}",
+                gone[0].1
+            )));
+        }
         // the same file read again keeps what the user chose
         if let Some(old) = kept {
             (
@@ -445,55 +545,61 @@ impl LayoutPane {
                 old.zoom,
             );
             open.show_images = old.show_images;
-            open.status = old.status;
-            open.saving = old.saving;
-            if let Some(chosen) = open
-                .layouts
-                .iter()
-                .position(|l| *l == old.layouts[old.chosen])
-            {
-                self.load_chosen(&mut open, chosen).map_err(text)?;
+            open.filter = old.filter.clone();
+            if open.status.is_none() {
+                open.status = old.status.clone();
+            }
+            if wanted == Some(open.chosen) {
                 open.pane = old.pane.filter(|&i| i < open.base.panes.len());
-                let anim = old.anim.as_ref().map(|(i, _)| *i);
-                if anim.is_some() {
-                    open.choose_anim(&self.textures, anim);
+                let member = old.anim.as_ref().map(|(i, _)| old.anims[*i].member.clone());
+                let at = member.and_then(|m| open.anims.iter().position(|e| e.member == m));
+                if at.is_some() {
+                    open.choose_anim(&self.textures, at);
                     open.frame = old.frame.min(open.frames());
                 }
-                (open.pane_edits, open.material_edits) = (old.pane_edits, old.material_edits);
-                open.rebuild();
             }
         }
+        self.take_draft(&mut open);
         Ok(open)
     }
 
-    fn load_chosen(
-        &self,
-        open: &mut OpenLayout,
-        chosen: usize,
-    ) -> Result<(), citrustool_texture::TextureError> {
-        let inner = &open.layouts[chosen];
-        let bytes = self.textures.layout_bytes(&open.path, inner)?;
-        open.base = layout::read(&bytes)?;
-        open.anims = self.textures.layout_anims(&open.path, inner)?;
-        open.bytes = bytes;
-        open.chosen = chosen;
-        open.pane_edits.clear();
-        open.material_edits.clear();
-        open.anim = None;
-        open.frame = 0.0;
-        open.playing = false;
-        open.pane = None;
-        open.dirty = true;
-        Ok(())
+    fn take_draft(&mut self, open: &mut OpenLayout) {
+        let key = (open.path.clone(), open.layouts[open.chosen].clone());
+        if let Some(draft) = self.drafts.remove(&key) {
+            open.adopt(draft);
+        }
     }
 
-    /// Shows another layout of the archive. What is not saved of the last one goes.
+    /// Shows another layout of the archive. What is not saved of the last one waits for its return.
     pub fn choose_layout(&mut self, chosen: usize) {
+        self.stash();
         let Some(mut open) = self.open.take() else {
             return;
         };
-        if let Err(err) = self.load_chosen(&mut open, chosen) {
-            open.status = Some(Status::Error(format!("This layout cannot be read: {err}")));
+        let inner = open.layouts[chosen].clone();
+        let read = self
+            .textures
+            .layout_bytes(&open.path, &inner)
+            .and_then(|bytes| {
+                let base = layout::read(&bytes)?;
+                let anims = self.textures.layout_anims(&open.path, &inner)?;
+                Ok((bytes, base, anims))
+            });
+        match read {
+            Ok((bytes, base, anims)) => {
+                (open.bytes, open.base, open.anims) = (bytes, base, anims);
+                open.chosen = chosen;
+                open.anim = None;
+                open.frame = 0.0;
+                open.playing = false;
+                open.pane = None;
+                open.dirty = true;
+                open.status = None;
+                self.take_draft(&mut open);
+            }
+            Err(err) => {
+                open.status = Some(Status::Error(format!("This layout cannot be read: {err}")));
+            }
         }
         self.open = Some(open);
     }
@@ -512,35 +618,24 @@ impl LayoutPane {
         };
         let inner = open.layouts[open.chosen].clone();
         let edits = open.all_edits();
-        match self.textures.save_layout(&open.path, &inner, &edits) {
-            Ok(_) => {
-                open.status = Some(Status::Info(
-                    "Saved to the project; Restore original brings the file back".to_string(),
-                ));
+        let status = match self.textures.save_layout(&open.path, &inner, &edits) {
+            Ok(written) => {
                 open.pane_edits.clear();
                 open.material_edits.clear();
-                let chosen = open.chosen;
-                let anim = open.anim.as_ref().map(|(i, _)| *i);
-                let (frame, pane) = (open.frame, open.pane);
-                let status = open.status.take();
-                open.stamp = None;
-                let path = open.path.clone();
-                self.choose(&path);
-                if let Some(open) = self.open.as_mut() {
-                    open.status = status;
-                    if open.chosen != chosen {
-                        self.choose_layout(chosen);
-                    }
-                    if let Some(open) = self.open.as_mut() {
-                        open.pane = pane;
-                        if anim.is_some() && open.anim.is_none() {
-                            open.choose_anim(&self.textures, anim);
-                            open.frame = frame.min(open.frames());
-                        }
-                    }
-                }
+                Status::Info(if written {
+                    "Saved to the project; Restore original brings the file back".to_string()
+                } else {
+                    "Nothing changes: the file already says this".to_string()
+                })
             }
-            Err(err) => open.status = Some(Status::Error(format!("Not saved: {err}"))),
+            Err(err) => {
+                open.status = Some(Status::Error(format!("Not saved: {err}")));
+                return;
+            }
+        };
+        self.read_again();
+        if let Some(open) = self.open.as_mut() {
+            open.status = Some(status);
         }
     }
 
@@ -568,6 +663,7 @@ impl LayoutPane {
             open.pane_edits.clear();
             open.material_edits.clear();
         }
+        self.drafts.retain(|(file, _), _| *file != path);
         self.read_again();
         if let Some(open) = self.open.as_mut() {
             open.status = Some(status);
@@ -605,6 +701,9 @@ impl LayoutPane {
 
     /// Writes the animation as an animated PNG in the background, refused inside the project.
     pub fn save_animation(&mut self, target: &Path) {
+        if self.saving.is_some() {
+            return;
+        }
         let refused = self.outside(target);
         let Some(open) = self.open.as_mut() else {
             return;
@@ -620,12 +719,13 @@ impl LayoutPane {
         let done = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (send, receive) = channel();
-        open.saving = Some(SaveJob {
+        self.saving = Some(SaveJob {
             done: done.clone(),
             total,
             cancel: cancel.clone(),
             result: receive,
         });
+        self.saved = None;
         open.status = None;
         let base = open.base.clone();
         let assets = open.assets.clone();
@@ -654,6 +754,22 @@ impl LayoutPane {
             let _ = send.send(line);
         });
     }
+
+    /// Takes a finished "Save animation", if any.
+    pub fn poll_saving(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(job) = &self.saving else { return };
+        let result = match job.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("Not saved: the drawing failed".to_string()),
+        };
+        self.saving = None;
+        self.saved = Some(match result {
+            Ok(line) => Status::Info(line),
+            Err(line) => Status::Error(line),
+        });
+    }
 }
 
 fn write_out(target: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -675,11 +791,26 @@ impl GuiState {
         let project = self.text_project()?;
         if !self.layout_panes.iter().any(|t| t.project == project) {
             let pane = LayoutPane::open(&project).ok()?;
+            // panes with changes not saved are never dropped
             while self.layout_panes.len() >= PANES {
-                self.layout_panes.remove(0);
+                let Some(old) = self
+                    .layout_panes
+                    .iter()
+                    .position(|t| t.unsaved_file().is_none())
+                else {
+                    break;
+                };
+                self.layout_panes.remove(old);
             }
             self.layout_panes.push(pane);
         }
         self.layout_panes.iter_mut().find(|t| t.project == project)
+    }
+
+    /// A file with layout changes not saved, if any.
+    pub fn unsaved_layout(&self) -> Option<String> {
+        self.layout_panes
+            .iter()
+            .find_map(|t| t.unsaved_file().map(str::to_string))
     }
 }

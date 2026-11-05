@@ -32,7 +32,13 @@ pub(super) fn pane(
     if let Some((_, why)) = pane.load_error.clone().filter(|(f, _)| f == path) {
         ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));
         ui.label(RichText::new(format!("This layout cannot be read: {why}")).color(p.warn));
-        return true;
+        // what else the archive holds still shows
+        return if images {
+            ui.add_space(6.0);
+            super::texture::pane(ui, p, state, path)
+        } else {
+            true
+        };
     }
     let Some(open) = pane.open.as_mut() else {
         return true;
@@ -45,6 +51,7 @@ pub(super) fn pane(
         ui.add_space(4.0);
         if open.show_images {
             let go_to = open.go_to_image.take();
+            status(ui, p, pane);
             let shown = super::texture::pane(ui, p, state, path);
             if let Some(image) = go_to
                 && let Some(open) = state.texture_pane().and_then(|t| t.open.as_mut())
@@ -108,11 +115,8 @@ pub(super) fn pane(
 }
 
 fn status(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
-    let Some(open) = pane.open.as_mut() else {
-        return;
-    };
-    open.poll_saving();
-    if let Some(job) = &open.saving {
+    pane.poll_saving();
+    if let Some(job) = &pane.saving {
         let done = job.done.load(std::sync::atomic::Ordering::Relaxed);
         ui.horizontal(|ui| {
             ui.label(format!("Saving frame {done} of {}…", job.total));
@@ -123,14 +127,19 @@ fn status(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(100));
     }
-    match &open.status {
-        Some(Status::Info(line)) => {
-            ui.label(RichText::new(line).color(p.on_surface_variant));
+    let shown = pane.open.as_ref().and_then(|o| o.status.as_ref());
+    for line in [pane.saved.as_ref(), shown].into_iter().flatten() {
+        match line {
+            Status::Info(line) => {
+                ui.label(RichText::new(line).color(p.on_surface_variant));
+            }
+            Status::Error(line) => {
+                ui.label(RichText::new(line).color(p.warn));
+            }
         }
-        Some(Status::Error(line)) => {
-            ui.label(RichText::new(line).color(p.warn));
-        }
-        None => {}
+    }
+    if pane.open.as_ref().is_some_and(OpenLayout::unsaved) {
+        ui.label(RichText::new("Changes not saved: Expert view, Edit").color(p.warn));
     }
 }
 
@@ -138,7 +147,7 @@ fn save_buttons(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
     let Some(open) = pane.open.as_ref() else {
         return;
     };
-    let (moving, busy) = (open.anim.is_some(), open.saving.is_some());
+    let (moving, busy) = (open.anim.is_some(), pane.saving.is_some());
     let mut picture = None;
     let mut animation = None;
     if ui
@@ -703,6 +712,20 @@ fn edit_fields(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
                 RichText::new(format!("Material {}", m.name))
                     .family(FontFamily::Name(MEDIUM.into())),
             );
+            if open
+                .base
+                .materials
+                .iter()
+                .filter(|x| x.name == m.name)
+                .count()
+                > 1
+            {
+                ui.label(
+                    RichText::new("Another material has this name, so it cannot be changed.")
+                        .color(p.warn),
+                );
+                return;
+            }
             if m.stages.is_empty() {
                 if let Some(c) = color_row(ui, "Black", m.black) {
                     open.edit_material(&m.name, 0, c);
@@ -727,7 +750,10 @@ fn info_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
         ui.label(count(open.base.panes.len(), "pane", "panes"));
         ui.label(count(open.base.materials.len(), "material", "materials"));
         ui.add_space(6.0);
-        let lines = open.base.approximations(&open.assets);
+        let mut lines = open.base.approximations(&open.assets);
+        if open.drawing.as_ref().is_some_and(|d| d.cut_short) {
+            lines.push("It takes too much work to draw it all".to_string());
+        }
         if !lines.is_empty() {
             ui.label(RichText::new("Drawn approximately").family(FontFamily::Name(MEDIUM.into())));
             for line in lines {
@@ -1056,12 +1082,12 @@ mod tests {
         assert!(target.is_file());
         pane(&mut h).choose_anim(Some(0));
         pane(&mut h).save_animation(&inside);
-        assert!(pane(&mut h).open.as_ref().unwrap().saving.is_none());
+        assert!(pane(&mut h).saving.is_none());
         let moving = out.path().join("b.png");
         pane(&mut h).save_animation(&moving);
         for _ in 0..500 {
-            pane(&mut h).open.as_mut().unwrap().poll_saving();
-            if pane(&mut h).open.as_ref().unwrap().saving.is_none() {
+            pane(&mut h).poll_saving();
+            if pane(&mut h).saving.is_none() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1082,19 +1108,218 @@ mod tests {
         let target = out.path().join("a.png");
         pane(&mut h).choose_anim(Some(0));
         pane(&mut h).save_animation(&target);
-        let open = pane(&mut h).open.as_mut().unwrap();
-        open.saving
+        let p = pane(&mut h);
+        p.saving
             .as_ref()
             .unwrap()
             .cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
         for _ in 0..500 {
-            open.poll_saving();
-            if open.saving.is_none() {
+            p.poll_saving();
+            if p.saving.is_none() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(open.saving.is_none());
+        assert!(p.saving.is_none());
+    }
+
+    #[test]
+    fn a_save_goes_on_while_another_file_is_shown() {
+        let f = fixture();
+        let mut h = opened(&f);
+        let out = tempfile::tempdir().unwrap();
+        let target = out.path().join("a.png");
+        pane(&mut h).choose_anim(Some(0));
+        pane(&mut h).save_animation(&target);
+        pane(&mut h).choose(ALONE);
+        assert!(pane(&mut h).saving.is_some());
+        for _ in 0..500 {
+            pane(&mut h).poll_saving();
+            if pane(&mut h).saving.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(target.is_file());
+        assert!(matches!(pane(&mut h).saved, Some(Status::Info(_))));
+    }
+
+    #[test]
+    fn dropping_a_save_stops_it() {
+        let (send, receive) = std::sync::mpsc::channel::<Result<String, String>>();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        drop(crate::layout::SaveJob {
+            done: Default::default(),
+            total: 1,
+            cancel: cancel.clone(),
+            result: receive,
+        });
+        drop(send);
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_save_whose_thread_died_ends_with_a_message() {
+        let f = fixture();
+        let mut h = opened(&f);
+        let (send, receive) = std::sync::mpsc::channel::<Result<String, String>>();
+        drop(send);
+        pane(&mut h).saving = Some(crate::layout::SaveJob {
+            done: Default::default(),
+            total: 1,
+            cancel: Default::default(),
+            result: receive,
+        });
+        pane(&mut h).poll_saving();
+        assert!(pane(&mut h).saving.is_none());
+        assert!(matches!(pane(&mut h).saved, Some(Status::Error(_))));
+    }
+
+    #[test]
+    fn leaving_a_file_or_layout_keeps_what_is_not_saved() {
+        let f = fixture();
+        let mut h = opened(&f);
+        let p = pane(&mut h);
+        p.open
+            .as_mut()
+            .unwrap()
+            .edit_pane("back", |e| e.alpha = Some(7));
+        p.choose_layout(1);
+        assert!(!p.open.as_ref().unwrap().unsaved());
+        assert_eq!(p.unsaved_file(), Some(ARCHIVE));
+        p.choose_layout(0);
+        assert!(p.open.as_ref().unwrap().unsaved());
+        assert_eq!(p.open.as_ref().unwrap().base.panes[1].alpha, 7);
+        p.choose(ALONE);
+        assert_eq!(p.unsaved_file(), Some(ARCHIVE));
+        p.choose(ARCHIVE);
+        assert_eq!(p.open.as_ref().unwrap().base.panes[1].alpha, 7);
+        p.save();
+        assert_eq!(p.unsaved_file(), None);
+        assert_eq!(p.open.as_ref().unwrap().base.panes[1].alpha, 7);
+    }
+
+    #[test]
+    fn closing_with_changes_not_saved_asks_once() {
+        let f = fixture();
+        let mut h = opened(&f);
+        pane(&mut h)
+            .open
+            .as_mut()
+            .unwrap()
+            .edit_pane("back", |e| e.alpha = Some(7));
+        let state = h.state_mut();
+        assert!(matches!(
+            crate::close_step(state, true),
+            crate::CloseStep::Hold
+        ));
+        assert!(matches!(state.status, Some(Status::Error(_))));
+        assert!(matches!(
+            crate::close_step(state, true),
+            crate::CloseStep::Close
+        ));
+    }
+
+    #[test]
+    fn a_pane_with_changes_is_not_dropped_for_another_project() {
+        let f = fixture();
+        let mut h = opened(&f);
+        pane(&mut h)
+            .open
+            .as_mut()
+            .unwrap()
+            .edit_pane("back", |e| e.alpha = Some(7));
+        let state = h.state_mut();
+        let copy = |root: &std::path::Path| crate::layout::LayoutPane::open(root).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("citrus.toml"), "").unwrap();
+        // two others at the limit: the one with changes stays
+        state.layout_panes.push(copy(other.path()));
+        assert_eq!(state.unsaved_layout().as_deref(), Some(ARCHIVE));
+        state.layout_panes.remove(1);
+        assert!(state.layout_pane().is_some());
+        assert_eq!(state.unsaved_layout().as_deref(), Some(ARCHIVE));
+    }
+
+    #[test]
+    fn an_edit_that_cannot_be_written_does_not_stick() {
+        let f = fixture();
+        let mut h = opened(&f);
+        let open = pane(&mut h).open.as_mut().unwrap();
+        open.edit_pane("back", |e| e.x = Some(f32::INFINITY));
+        assert!(!open.unsaved(), "it would block every later change");
+        assert!(matches!(open.status, Some(Status::Error(_))));
+        open.edit_pane("back", |e| e.x = Some(2.0));
+        assert_eq!(open.base.panes[1].translate[0], 2.0);
+    }
+
+    #[test]
+    fn saving_what_the_file_already_says_does_not_claim_a_save() {
+        let f = fixture();
+        let mut h = opened(&f);
+        let p = pane(&mut h);
+        p.open
+            .as_mut()
+            .unwrap()
+            .edit_pane("back", |e| e.alpha = Some(255));
+        p.save();
+        let Some(Status::Info(line)) = &p.open.as_ref().unwrap().status else {
+            panic!("a line");
+        };
+        assert!(line.starts_with("Nothing changes"), "{line}");
+    }
+
+    #[test]
+    fn one_bad_layout_does_not_hide_the_rest() {
+        let f = fixture();
+        with_layouts(&f);
+        let project = f.dir.path().join("project");
+        let bad_first = darc_bytes(&[
+            ("blyt/bad.bclyt", vec![1; 32]),
+            ("blyt/good.bclyt", screen("back")),
+            ("timg/button.bclim", clim_bytes(8, 8, Format::Rgba4)),
+        ]);
+        std::fs::write(project.join(ARCHIVE), bad_first).unwrap();
+        let all_bad = darc_bytes(&[
+            ("blyt/bad.bclyt", vec![1; 32]),
+            ("timg/button.bclim", clim_bytes(8, 8, Format::Rgba4)),
+        ]);
+        std::fs::write(project.join(ALONE), all_bad).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("menu.arc").click();
+        h.run();
+        h.get_by_label("The layout's picture");
+        let open = pane(&mut h).open.as_ref().unwrap();
+        assert_eq!(open.chosen, 1);
+        assert!(matches!(open.status, Some(Status::Error(_))));
+        // none of them reads: the images still show
+        h.get_by_label("plain.arc").click();
+        h.run();
+        h.get_by_label("1 texture · Layout images");
+    }
+
+    #[test]
+    fn a_chosen_animation_stays_by_name_when_the_file_is_read_again() {
+        let f = fixture();
+        let mut h = opened(&f);
+        let p = pane(&mut h);
+        p.choose_anim(Some(0));
+        p.read_again();
+        let open = p.open.as_ref().unwrap();
+        assert_eq!(open.anim.as_ref().map(|(i, _)| *i), Some(0));
+    }
+
+    #[test]
+    fn the_texture_filter_still_lists_archives_with_layouts() {
+        let f = fixture();
+        let mut h = opened(&f);
+        h.state_mut().files.as_mut().unwrap().show =
+            Some(citrustool::front::kinds::Category::Texture);
+        h.run();
+        assert!(h.get_all_by_label("menu.arc").next().is_some());
+        assert!(h.query_by_label("plain.arc").is_none(), "no images in it");
     }
 }

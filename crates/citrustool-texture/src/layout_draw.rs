@@ -25,6 +25,8 @@ pub struct Drawing {
     pub image: Rgba,
     /// For each pixel, the pane last drawn there, as an index + 1; 0 for none.
     pub owners: Vec<u32>,
+    /// It took more work than a picture may take, and what remains was left out.
+    pub cut_short: bool,
 }
 
 impl Drawing {
@@ -37,6 +39,9 @@ impl Drawing {
         (owner > 0).then(|| owner as usize - 1)
     }
 }
+
+/// Pixels a picture may touch: far above any game's layout, and a few seconds at most.
+const BUDGET: u64 = 1 << 28;
 
 type Matrix = [[f32; 4]; 3];
 
@@ -393,10 +398,33 @@ fn each_pixel(
 struct Painter<'a> {
     layout: &'a Layout,
     assets: &'a Assets,
+    budget: u64,
+    cut_short: bool,
     canvas: Canvas,
 }
 
 impl Painter<'_> {
+    /// Takes the pixels a shape reaches from the budget; false when they are not there.
+    fn spend(&mut self, corners: &[[f32; 2]; 4]) -> bool {
+        let reach = |values: [f32; 4], max: usize| {
+            let lo = values
+                .iter()
+                .copied()
+                .fold(f32::INFINITY, f32::min)
+                .max(0.0);
+            let hi = values.iter().copied().fold(0.0, f32::max).min(max as f32);
+            (hi - lo).max(0.0) as u64 + 1
+        };
+        let cost = reach(corners.map(|p| p[0]), self.canvas.width)
+            * reach(corners.map(|p| p[1]), self.canvas.height);
+        if self.cut_short || cost > self.budget {
+            self.cut_short = true;
+            return false;
+        }
+        self.budget -= cost;
+        true
+    }
+
     fn quad(&mut self, index: usize, m: &Matrix, material: usize, alpha: f32, q: &Quad) {
         let Some(mat) = self.layout.materials.get(material) else {
             return;
@@ -405,6 +433,9 @@ impl Painter<'_> {
             return;
         }
         let corners = q.corners.map(|p| to_canvas(self.layout, m, p[0], p[1]));
+        if !self.spend(&corners) {
+            return;
+        }
         let images: Vec<Option<&Rgba>> = mat
             .maps
             .iter()
@@ -647,6 +678,9 @@ impl Painter<'_> {
                 let gh = f32::from(font.cell_height) * scale_y;
                 let corners = [[gx, y], [gx + gw, y], [gx, y - gh], [gx + gw, y - gh]]
                     .map(|p| to_canvas(self.layout, m, p[0], p[1]));
+                if !self.spend(&corners) {
+                    return;
+                }
                 let canvas = &mut self.canvas;
                 let (glyph_w, cell_h) = (f32::from(w.glyph), f32::from(font.cell_height));
                 each_pixel(size, corners, |at, s, t| {
@@ -690,6 +724,11 @@ fn flipped(flip: u8, reach: [f32; 2]) -> [[f32; 2]; 4] {
 
 /// Draws `layout`. Panes under an invisible parent stay away.
 pub fn draw(layout: &Layout, assets: &Assets) -> Drawing {
+    draw_within(layout, assets, BUDGET)
+}
+
+/// Draws `layout` touching at most `budget` pixels.
+pub fn draw_within(layout: &Layout, assets: &Assets, budget: u64) -> Drawing {
     let (width, height) = (
         layout.width.max(1.0) as usize,
         layout.height.max(1.0) as usize,
@@ -697,6 +736,8 @@ pub fn draw(layout: &Layout, assets: &Assets) -> Drawing {
     let mut painter = Painter {
         layout,
         assets,
+        budget,
+        cut_short: false,
         canvas: Canvas {
             width,
             height,
@@ -726,6 +767,7 @@ pub fn draw(layout: &Layout, assets: &Assets) -> Drawing {
             PaneKind::Null | PaneKind::Bounding => {}
         }
     }
+    let cut_short = painter.cut_short;
     let canvas = painter.canvas;
     let mut image = Rgba::new(width, height);
     for (out, p) in image.pixels.iter_mut().zip(&canvas.pixels) {
@@ -742,6 +784,7 @@ pub fn draw(layout: &Layout, assets: &Assets) -> Drawing {
     Drawing {
         image,
         owners: canvas.owners,
+        cut_short,
     }
 }
 
@@ -1156,5 +1199,18 @@ mod tests {
             .unwrap()
             .approximations(&Assets::default());
         assert_eq!(lines.len(), 3, "{lines:?}");
+    }
+
+    #[test]
+    fn drawing_stops_at_its_budget_and_says_so() {
+        let mut r = root();
+        r.children.push(TestPane::picture("a", [20.0, 20.0]));
+        r.children.push(TestPane::picture("b", [20.0, 20.0]));
+        let bytes = layout_bytes([20.0, 20.0], &[], &[], &[TestMaterial::plain("m")], &r);
+        let l = layout::read(&bytes).unwrap();
+        let d = draw_within(&l, &Assets::default(), 500);
+        assert_eq!(d.pane_at(10, 10), Some(1), "the first got through");
+        assert!(d.cut_short);
+        assert!(!draw(&l, &Assets::default()).cut_short);
     }
 }

@@ -254,3 +254,41 @@ fn edit_takes_material_colours_by_their_names() {
         .failure()
         .stderr(contains("no colour"));
 }
+
+#[test]
+fn flags_that_do_not_go_together_are_refused() {
+    let p = project();
+    let before = std::fs::read(p.path().join(ARCHIVE)).unwrap();
+    for args in [
+        vec![
+            "--material",
+            "mat",
+            "--slot",
+            "white",
+            "--color",
+            "11223344",
+            "--x=1",
+            "--apply",
+        ],
+        vec![
+            "--pane", "pic", "--slot", "white", "--color", "11223344", "--apply",
+        ],
+    ] {
+        citrustool(&["edit"])
+            .arg(p.path())
+            .arg(LAYOUT)
+            .args(&args)
+            .assert()
+            .failure();
+    }
+    assert_eq!(std::fs::read(p.path().join(ARCHIVE)).unwrap(), before);
+    let out = tempfile::tempdir().unwrap();
+    citrustool(&["render"])
+        .arg(p.path())
+        .arg(LAYOUT)
+        .arg("-o")
+        .arg(out.path().join("a.png"))
+        .arg("--all-frames")
+        .assert()
+        .failure();
+}

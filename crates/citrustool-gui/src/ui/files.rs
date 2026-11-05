@@ -363,7 +363,9 @@ impl Rows<'_> {
         if node.dir {
             node.children.iter().any(|c| self.shows(c))
         } else {
+            // an archive with a layout holds images too
             self.held(node).or(node.kind.as_ref().map(|k| k.category)) == Some(show)
+                || (show == Category::Texture && self.textures.contains(&node.path))
         }
     }
 }

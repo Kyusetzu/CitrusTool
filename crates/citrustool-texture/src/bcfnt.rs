@@ -3,7 +3,7 @@
 use crate::TextureError;
 use crate::layout::{u8_at, u16_at, u32_at};
 use crate::pica::{self, Format, Rgba};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const WHAT: &str = "BCFNT";
 
@@ -88,11 +88,10 @@ pub fn read(b: &[u8]) -> Result<Font, TextureError> {
         sheets.push(pica::decode(format, bytes, sheet_w, sheet_h)?);
     }
     let mut widths = HashMap::new();
-    let mut hops = 0;
+    let mut seen = HashSet::new();
     while cwdh != 0 {
-        hops += 1;
-        if hops > 4096 {
-            return Err(bad("a chain of width blocks without end"));
+        if !seen.insert(cwdh) {
+            return Err(bad("a chain of blocks that returns to itself"));
         }
         if b.get(cwdh..cwdh + 4) != Some(b"CWDH".as_slice()) {
             return Err(bad("no CWDH block"));
@@ -112,11 +111,10 @@ pub fn read(b: &[u8]) -> Result<Font, TextureError> {
         cwdh = (u32_at(b, cwdh + 0xC)? as usize).saturating_sub(8);
     }
     let mut map = HashMap::new();
-    hops = 0;
+    seen.clear();
     while cmap != 0 {
-        hops += 1;
-        if hops > 4096 {
-            return Err(bad("a chain of character blocks without end"));
+        if !seen.insert(cmap) {
+            return Err(bad("a chain of blocks that returns to itself"));
         }
         if b.get(cmap..cmap + 4) != Some(b"CMAP".as_slice()) {
             return Err(bad("no CMAP block"));
@@ -223,5 +221,21 @@ mod tests {
             let _ = read(&d);
         }
         assert!(read(&b[..0x20]).is_err());
+    }
+
+    #[test]
+    fn a_chain_of_blocks_that_returns_to_itself_is_refused_at_once() {
+        let mut b = font_bytes(0x41);
+        let cwdh = b.windows(4).position(|w| w == b"CWDH").unwrap();
+        let link = ((cwdh + 8) as u32).to_le_bytes();
+        b[cwdh + 0xC..cwdh + 0x10].copy_from_slice(&link);
+        let why = read(&b).unwrap_err().to_string();
+        assert!(why.contains("returns to itself"), "{why}");
+        let mut b = font_bytes(0x41);
+        let cmap = b.windows(4).position(|w| w == b"CMAP").unwrap();
+        let link = ((cmap + 8) as u32).to_le_bytes();
+        b[cmap + 0x10..cmap + 0x14].copy_from_slice(&link);
+        let why = read(&b).unwrap_err().to_string();
+        assert!(why.contains("returns to itself"), "{why}");
     }
 }

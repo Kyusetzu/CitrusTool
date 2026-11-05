@@ -373,7 +373,12 @@ enum LayoutCommand {
         #[arg(long, value_name = "RRGGBBAA")]
         color: Option<String>,
         /// The material whose colour to change
-        #[arg(long, value_name = "NAME", conflicts_with = "pane", requires = "slot")]
+        #[arg(
+            long,
+            value_name = "NAME",
+            conflicts_with_all = ["pane", "x", "y", "turn", "scale_x", "scale_y", "width", "height", "alpha", "visible"],
+            requires = "slot"
+        )]
         material: Option<String>,
         /// Which of its colours: black, white or 2 to 6
         #[arg(long, value_name = "WHICH", requires = "color")]
