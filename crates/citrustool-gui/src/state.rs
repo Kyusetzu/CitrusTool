@@ -279,6 +279,8 @@ pub struct FilesView {
     pub categories: Vec<citrustool::front::kinds::Category>,
     /// The files CitrusTool-Texture edits (project-relative).
     pub texture_files: std::collections::BTreeSet<String>,
+    /// The archives with layouts (project-relative).
+    pub layout_files: std::collections::BTreeSet<String>,
     /// The files CitrusTool-Audio edits (project-relative).
     pub audio_files: std::collections::BTreeSet<String>,
     /// The files with 3D models CitrusTool-Model shows (project-relative).
@@ -399,6 +401,8 @@ pub struct GuiState {
     pub(crate) close_anyway: bool,
     /// CitrusTool-Texture: the texture panes of projects.
     pub texture_panes: Vec<crate::texture::TexturePane>,
+    /// CitrusTool-Texture: the layout panes of projects.
+    pub layout_panes: Vec<crate::layout::LayoutPane>,
     /// The Textures card's fields and results.
     pub texture_card: crate::texture::TextureCard,
     /// The running action is a Textures card job.
@@ -501,6 +505,7 @@ impl GuiState {
             text_slot: Default::default(),
             close_anyway: false,
             texture_panes: Vec::new(),
+            layout_panes: Vec::new(),
             texture_card: Default::default(),
             texture_job: false,
             texture_slot: Default::default(),
@@ -908,8 +913,14 @@ impl GuiState {
                         .unwrap_or_default();
                     let loaded = citrus_core::project::LoadedProject::load(&project, cancel)?;
                     let tree = citrustool::front::files::file_tree(&loaded);
-                    let texture_files = citrustool_texture::project::TextureProject::open(&project)
+                    let textures = citrustool_texture::project::TextureProject::open(&project);
+                    let texture_files = textures
+                        .as_ref()
                         .map(|t| t.files().into_iter().map(|f| f.path).collect())
+                        .unwrap_or_default();
+                    let layout_files = textures
+                        .as_ref()
+                        .map(|t| t.layout_files().into_iter().map(|f| f.path).collect())
                         .unwrap_or_default();
                     let audio_files = citrustool_audio::project::AudioProject::open(&project)
                         .map(|a| a.files().into_iter().map(|f| f.path).collect())
@@ -920,6 +931,7 @@ impl GuiState {
                     FilesView {
                         categories: categories(&tree),
                         texture_files,
+                        layout_files,
                         audio_files,
                         model_files,
                         changes: citrustool::front::files::changes_only(&tree),

@@ -132,6 +132,7 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     let rows = Rows {
                         pane,
                         textures: &view.texture_files,
+                        layouts: &view.layout_files,
                         audio: &view.audio_files,
                         models: &view.model_files,
                         show: view.show,
@@ -152,6 +153,12 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 .files
                 .as_ref()
                 .is_some_and(|v| v.texture_files.contains(path))
+        };
+        let is_layout = |path: &str| {
+            state
+                .files
+                .as_ref()
+                .is_some_and(|v| v.layout_files.contains(path))
         };
         let is_model = |path: &str| {
             state
@@ -175,8 +182,18 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             && let Some(node) = &node
             && let Some(pane) = state.texts.iter_mut().find(|t| t.project == project)
         {
-            if is_texture(&node.path) || is_model(&node.path) {
-                let tabs = [(false, "Images"), (true, "Text")];
+            if is_layout(&node.path) || is_texture(&node.path) || is_model(&node.path) {
+                let tabs = [
+                    (
+                        false,
+                        if is_layout(&node.path) {
+                            "Layout"
+                        } else {
+                            "Images"
+                        },
+                    ),
+                    (true, "Text"),
+                ];
                 if let Some(choice) =
                     super::segmented(&mut columns[1], p, &tabs, Some(pane.archive_text))
                 {
@@ -190,6 +207,10 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         let shown = match &node {
             Some(node) if wants_text => {
                 super::text::archive_pane(&mut columns[1], p, state, &node.path, &members)
+            }
+            Some(node) if !node.dir && is_layout(&node.path) => {
+                let also = is_texture(&node.path);
+                super::layout::pane(&mut columns[1], p, state, &node.path, also)
             }
             Some(node) if !node.dir && is_model(&node.path) => {
                 super::model::pane(&mut columns[1], p, state, &node.path)
@@ -234,6 +255,10 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             .files
             .as_ref()
             .is_some_and(|v| v.model_files.contains(&path));
+        let layout = state
+            .files
+            .as_ref()
+            .is_some_and(|v| v.layout_files.contains(&path));
         if !ask && let Some(view) = state.files.as_mut() {
             view.selected = Some(path.clone());
         }
@@ -242,6 +267,11 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             let threads = state.model_threads;
             if let Some(pane) = state.model_pane() {
                 pane.choose(&path, threads);
+                pane.expert = true;
+            }
+        } else if open_expert && layout && !ask {
+            if let Some(pane) = state.layout_pane() {
+                pane.choose(&path);
                 pane.expert = true;
             }
         } else if open_expert && texture && !ask {
@@ -286,6 +316,8 @@ struct Rows<'a> {
     pane: Option<&'a crate::text::TextPane>,
     /// The files CitrusTool-Texture edits.
     textures: &'a std::collections::BTreeSet<String>,
+    /// The archives with layouts.
+    layouts: &'a std::collections::BTreeSet<String>,
     /// The files CitrusTool-Audio edits.
     audio: &'a std::collections::BTreeSet<String>,
     /// The files with models CitrusTool-Model shows.
@@ -300,6 +332,8 @@ impl Rows<'_> {
     fn held(&self, node: &FileNode) -> Option<Category> {
         if self.models.contains(&node.path) {
             Some(Category::Model)
+        } else if self.layouts.contains(&node.path) {
+            Some(Category::Layout)
         } else if self.textures.contains(&node.path) {
             Some(Category::Texture)
         } else if self.audio.contains(&node.path) {
@@ -368,7 +402,8 @@ fn tree_row(
             *chosen = Some(node.path.clone());
         }
         // a double-click on an editable text or texture file opens its expert window
-        let texture = rows.textures.contains(&node.path);
+        let layout = rows.layouts.contains(&node.path);
+        let texture = rows.textures.contains(&node.path) || layout;
         let audio = rows.audio.contains(&node.path);
         let model = rows.models.contains(&node.path);
         if response.double_clicked()
@@ -400,7 +435,11 @@ fn tree_row(
                         ui.label(RichText::new(word).small().color(p.on_texture_tag));
                     })
                     .response
-                    .on_hover_text("Editable textures: select the file to see them");
+                    .on_hover_text(if layout {
+                        "A layout, a screen of the game's menus: select the file to see it, double-click for all its settings"
+                    } else {
+                        "Editable textures: select the file to see them"
+                    });
             } else if audio {
                 // editable as audio: the audio tag, the tree's third hue
                 egui::Frame::new()

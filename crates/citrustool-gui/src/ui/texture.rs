@@ -168,7 +168,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
 }
 
 /// Paints a checkerboard behind `rect`, so transparent pixels show as such.
-fn checkerboard(ui: &Ui, p: &Palette, rect: egui::Rect) {
+pub(super) fn checkerboard(ui: &Ui, p: &Palette, rect: egui::Rect) {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, p.container_high);
     let size = 8.0;

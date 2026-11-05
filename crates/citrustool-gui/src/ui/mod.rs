@@ -7,6 +7,7 @@ mod audio;
 mod editor;
 mod expert;
 mod files;
+mod layout;
 mod list;
 mod menu;
 mod model;
@@ -175,6 +176,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     menu::sheet(ui, state);
     expert::draw(ui, state);
     texture::windows(ui, state);
+    layout::windows(ui, state);
     audio::windows(ui, state);
     model::windows(ui, state);
 }
