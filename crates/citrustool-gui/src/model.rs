@@ -8,8 +8,11 @@ use std::sync::{Arc, Mutex};
 use citrus_core::output::{WriteOptions, write_file_atomic};
 use citrustool::front::model::{batch_summary, export_summary};
 use citrustool_model::ModelError;
-use citrustool_model::export::{Options, Target, export, safe_name};
-use citrustool_model::project::{ModelProject, TextureIndex};
+use citrustool_model::anim::Animation;
+use citrustool_model::export::{Clip, Options, Target, export, export_with, safe_name};
+use citrustool_model::image::encode_apng;
+use citrustool_model::pose;
+use citrustool_model::project::{AnimationIndex, AnimationInfo, ModelProject, TextureIndex};
 use citrustool_model::render::{Camera, Channel, Image, Settings, Textures, render};
 use citrustool_model::scene::Model;
 
@@ -131,6 +134,80 @@ pub enum Tab {
 pub struct Loaded {
     pub models: Vec<Arc<Model>>,
     pub textures: Arc<Textures>,
+    /// What can play, per model.
+    pub animations: Vec<Vec<AnimationInfo>>,
+}
+
+/// The game's frames a second.
+const FRAMES_PER_SECOND: f32 = 30.0;
+
+/// What goes along with an export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnimationExport {
+    #[default]
+    None,
+    /// The animation chosen, moving.
+    Chosen,
+    /// Every animation that fits, moving.
+    All,
+    /// The model held at the frame shown.
+    Held,
+}
+
+/// The animation playing and how.
+pub struct Player {
+    /// What can play on the model shown.
+    pub choices: Vec<AnimationInfo>,
+    /// Narrows the list.
+    pub filter: String,
+    pub chosen: Option<usize>,
+    pub animations: Arc<Vec<Animation>>,
+    pub frame: f32,
+    pub frames: f32,
+    pub running: bool,
+    pub speed: f32,
+    pub looping: bool,
+}
+
+impl Player {
+    fn new(choices: Vec<AnimationInfo>) -> Player {
+        Player {
+            choices,
+            filter: String::new(),
+            chosen: None,
+            animations: Arc::default(),
+            frame: 0.0,
+            frames: 0.0,
+            running: false,
+            speed: 1.0,
+            looping: true,
+        }
+    }
+
+    /// Moves on by `dt` seconds. At the end it goes round again or stops there.
+    pub fn advance(&mut self, dt: f32) {
+        if !self.running || self.frames <= 0.0 {
+            return;
+        }
+        self.frame += dt * FRAMES_PER_SECOND * self.speed;
+        if self.frame >= self.frames {
+            if self.looping {
+                self.frame %= self.frames;
+            } else {
+                self.frame = self.frames;
+                self.running = false;
+            }
+        }
+    }
+
+    /// The model as this frame has it.
+    fn posed(&self, model: &Arc<Model>) -> Arc<Model> {
+        if self.animations.is_empty() {
+            return model.clone();
+        }
+        let playing: Vec<&Animation> = self.animations.iter().collect();
+        Arc::new(pose::apply(model, &playing, self.frame))
+    }
 }
 
 /// The open file and everything chosen for it.
@@ -152,13 +229,20 @@ pub struct OpenModel {
     pub channel: Channel,
     pub show_textures: bool,
     pub status: Option<Status>,
-    /// What the last picture was asked with.
-    pub asked: Option<(Camera, Settings, (usize, usize), usize)>,
+    pub player: Player,
+    /// What can play, per model of the file.
+    pub animations: Vec<Vec<AnimationInfo>>,
+    pub animation_export: AnimationExport,
+    /// What the last picture was asked with, the chosen animation and its frame among it.
+    pub asked: Option<PictureKey>,
     /// The picture on screen.
     pub picture: Option<eframe::egui::TextureHandle>,
     /// The Maps tab's picture and what it shows.
     pub map_picture: Option<(eframe::egui::TextureHandle, (usize, usize, Channel))>,
 }
+
+/// What decides a picture.
+pub type PictureKey = (Camera, Settings, (usize, usize), usize, Option<usize>, u32);
 
 /// Where a loading thread puts the file it read.
 type LoadSlot = Arc<Mutex<Option<Result<Loaded, String>>>>;
@@ -175,11 +259,15 @@ pub struct ModelPane {
     /// A file being read, and where the thread puts it.
     loading: Option<(String, LoadSlot)>,
     index: Arc<Mutex<Option<Arc<TextureIndex>>>>,
+    animation_index: Arc<Mutex<Option<Arc<AnimationIndex>>>>,
+    /// An animated picture being written, and where its thread puts the outcome.
+    saving: Option<Arc<Mutex<Option<Status>>>>,
 }
 
 fn load(
     models: &ModelProject,
     index: &Mutex<Option<Arc<TextureIndex>>>,
+    animation_index: &Mutex<Option<Arc<AnimationIndex>>>,
     path: &str,
 ) -> Result<Loaded, ModelError> {
     let list = models.models(path)?;
@@ -194,9 +282,19 @@ fn load(
     });
     let refs: Vec<&Model> = list.iter().collect();
     let textures = models.textures(path, &refs, Some(&found))?;
+    let known = animation_index.lock().ok().and_then(|i| i.clone());
+    let known = known.unwrap_or_else(|| {
+        let made = Arc::new(models.animation_index());
+        if let Ok(mut i) = animation_index.lock() {
+            *i = Some(made.clone());
+        }
+        made
+    });
+    let animations = list.iter().map(|m| known.for_model(m, path)).collect();
     Ok(Loaded {
         models: list.into_iter().map(Arc::new).collect(),
         textures: Arc::new(textures),
+        animations,
     })
 }
 
@@ -211,6 +309,8 @@ impl ModelPane {
             painter: Painter::default(),
             loading: None,
             index: Arc::default(),
+            animation_index: Arc::default(),
+            saving: None,
         })
     }
 
@@ -240,6 +340,9 @@ impl ModelPane {
         if let Ok(mut i) = self.index.lock() {
             *i = None;
         }
+        if let Ok(mut i) = self.animation_index.lock() {
+            *i = None;
+        }
         self.start_loading(&path, threads);
     }
 
@@ -248,8 +351,9 @@ impl ModelPane {
         let slot = Arc::new(Mutex::new(None));
         self.loading = Some((path.to_string(), slot.clone()));
         let (models, index, owned) = (self.models.clone(), self.index.clone(), path.to_string());
+        let animation_index = self.animation_index.clone();
         let work = move || {
-            let result = load(&models, &index, &owned).map_err(|e| e.to_string());
+            let result = load(&models, &index, &animation_index, &owned).map_err(|e| e.to_string());
             if let Ok(mut s) = slot.lock() {
                 *s = Some(result);
             }
@@ -296,15 +400,28 @@ impl ModelPane {
             open.textures = loaded.textures;
             open.asked = None;
             open.map_picture = None;
+            open.player.choices = loaded
+                .animations
+                .get(open.selected)
+                .cloned()
+                .unwrap_or_default();
+            open.animations = loaded.animations;
             return;
         }
         // what was chosen for the last file holds for the next
 
-        let (settings, options, target, tab, turntable) = match self.open.take() {
+        let (settings, options, target, tab, turntable, animation_export) = match self.open.take() {
             Some(o) => {
                 let mut settings = o.settings;
                 settings.hidden.clear();
-                (settings, o.options, o.target, o.tab, o.turntable)
+                (
+                    settings,
+                    o.options,
+                    o.target,
+                    o.tab,
+                    o.turntable,
+                    o.animation_export,
+                )
             }
             None => (
                 Settings::default(),
@@ -312,6 +429,7 @@ impl ModelPane {
                 Some(Target::Blender),
                 Tab::default(),
                 None,
+                AnimationExport::default(),
             ),
         };
         let name = self
@@ -342,6 +460,9 @@ impl ModelPane {
             channel: Channel::Rgb,
             show_textures: false,
             status: None,
+            player: Player::new(loaded.animations.first().cloned().unwrap_or_default()),
+            animations: loaded.animations,
+            animation_export,
             asked: None,
             picture: None,
             map_picture: None,
@@ -364,8 +485,142 @@ impl ModelPane {
         open.settings.hidden.clear();
         open.map = None;
         open.map_picture = None;
+        open.player = Player::new(open.animations.get(i).cloned().unwrap_or_default());
         if let Some(folder) = Path::new(&open.folder).parent() {
             open.folder = folder.join(safe_name(&model.name)).display().to_string();
+        }
+    }
+
+    /// Chooses what plays, `None` for the bind pose. It starts at its first frame, paused.
+    pub fn choose_animation(&mut self, choice: Option<usize>) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        open.player.frame = 0.0;
+        open.player.running = false;
+        open.player.chosen = None;
+        open.player.animations = Arc::default();
+        open.player.frames = 0.0;
+        let Some(info) = choice.and_then(|c| open.player.choices.get(c).cloned()) else {
+            return;
+        };
+        let list = match self.models.animations(&info.file, &info.name) {
+            Ok(list) => list,
+            Err(e) => {
+                open.status = Some(Status::Error(format!("Cannot read {}: {e}", info.name)));
+                return;
+            }
+        };
+        // textures it switches to that the model itself never named
+        let playing: Vec<&Animation> = list.iter().collect();
+        let more: Vec<String> = pose::texture_names(&playing)
+            .into_iter()
+            .filter(|n| !open.textures.map.contains_key(n))
+            .collect();
+        if !more.is_empty() {
+            let index = self.index.lock().ok().and_then(|i| i.clone());
+            let refs: Vec<&Model> = open.models.iter().map(Arc::as_ref).collect();
+            if let Ok(found) = self
+                .models
+                .textures_and(&open.path, &refs, &more, index.as_deref())
+            {
+                open.textures = Arc::new(found);
+            }
+        }
+        open.player.chosen = choice;
+        open.player.frames = info.frames.max(1.0);
+        open.player.looping = info.looping;
+        open.player.animations = Arc::new(list);
+    }
+
+    /// Takes the outcome of an animated picture that has been written.
+    pub fn finish_saving(&mut self) {
+        let Some(slot) = &self.saving else { return };
+        let Some(status) = slot.lock().ok().and_then(|mut s| s.take()) else {
+            return;
+        };
+        self.saving = None;
+        if let Some(open) = self.open.as_mut() {
+            open.status = Some(status);
+        }
+    }
+
+    /// Whether an animated picture is being written.
+    pub fn saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    /// Writes the animation, or a turn of the turntable, as an animated PNG, on a thread with
+    /// `threads`. Nothing to move, nothing written.
+    pub fn save_animation(&mut self, target: &Path, size: (usize, usize), threads: bool) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let Some(model) = open.models.get(open.selected).cloned() else {
+            return;
+        };
+        let animations = open.player.animations.clone();
+        let textures = open.textures.clone();
+        let (camera, settings) = (open.camera, open.settings.clone());
+        let turn = open.turntable.filter(|s| s.abs() > 1e-3);
+        let count = if animations.is_empty() {
+            match turn {
+                // a whole turn, however fast it runs
+                Some(speed) => {
+                    (std::f32::consts::TAU / speed.abs() * FRAMES_PER_SECOND).ceil() as usize
+                }
+                None => {
+                    open.status = Some(Status::Error(
+                        "Choose an animation or start the turntable first.".to_string(),
+                    ));
+                    return;
+                }
+            }
+        } else {
+            open.player.frames.ceil().max(1.0) as usize
+        };
+        let target = target.to_path_buf();
+        let slot = Arc::new(Mutex::new(None));
+        self.saving = Some(slot.clone());
+        let work = move || {
+            let playing: Vec<&Animation> = animations.iter().collect();
+            let images: Vec<Image> = (0..count)
+                .map(|f| {
+                    let posed = pose::apply(&model, &playing, f as f32);
+                    let mut camera = camera;
+                    if playing.is_empty() {
+                        camera.yaw += turn.unwrap_or(0.0) * f as f32 / FRAMES_PER_SECOND;
+                    }
+                    render(&posed, &textures, &camera, &settings, size.0, size.1)
+                })
+                .collect();
+            let written = encode_apng(&images, FRAMES_PER_SECOND as u16)
+                .map_err(|e| e.to_string())
+                .and_then(|png| {
+                    write_file_atomic(
+                        &target,
+                        &[],
+                        WriteOptions {
+                            force: true,
+                            private: false,
+                        },
+                        |w| std::io::Write::write_all(w, &png),
+                    )
+                    .map_err(|e| e.to_string())
+                });
+            let status = match written {
+                Ok(()) => Status::Info(format!("Wrote {count} frames to {}", target.display())),
+                Err(why) => Status::Error(format!("Cannot write the picture: {why}")),
+            };
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(status);
+            }
+        };
+        if threads {
+            std::thread::spawn(work);
+        } else {
+            work();
+            self.finish_saving();
         }
     }
 
@@ -388,14 +643,21 @@ impl ModelPane {
         if moving {
             settings.antialias = 1;
         }
-        let key = (open.camera, settings.clone(), size, open.selected);
+        let key = (
+            open.camera,
+            settings.clone(),
+            size,
+            open.selected,
+            open.player.chosen,
+            open.player.frame.to_bits(),
+        );
         if open.asked.as_ref() == Some(&key) {
             return;
         }
         open.asked = Some(key);
         self.painter.ask(
             Job {
-                model,
+                model: open.player.posed(&model),
                 textures: open.textures.clone(),
                 camera: open.camera,
                 settings,
@@ -416,12 +678,36 @@ impl ModelPane {
         };
         let folder = PathBuf::from(open.folder.trim());
         let hidden: Vec<usize> = open.settings.hidden.iter().copied().collect();
-        open.status = Some(
-            match export(&model, &open.textures, &open.options, &hidden, &folder) {
-                Ok(report) => Status::Info(export_summary(&report, &folder).trim().to_string()),
-                Err(e) => Status::Error(format!("Cannot export: {e}")),
-            },
-        );
+        let wanted: Vec<AnimationInfo> = match open.animation_export {
+            AnimationExport::All => open.player.choices.clone(),
+            AnimationExport::Chosen => open
+                .player
+                .chosen
+                .and_then(|c| open.player.choices.get(c).cloned())
+                .into_iter()
+                .collect(),
+            AnimationExport::None | AnimationExport::Held => Vec::new(),
+        };
+        let clips: Result<Vec<Clip>, ModelError> = self.models.clips(&wanted);
+        let result = clips.and_then(|clips| {
+            if open.animation_export == AnimationExport::Held {
+                let held = open.player.posed(&model);
+                export(&held, &open.textures, &open.options, &hidden, &folder)
+            } else {
+                export_with(
+                    &model,
+                    &open.textures,
+                    &open.options,
+                    &hidden,
+                    &folder,
+                    &clips,
+                )
+            }
+        });
+        open.status = Some(match result {
+            Ok(report) => Status::Info(export_summary(&report, &folder).trim().to_string()),
+            Err(e) => Status::Error(format!("Cannot export: {e}")),
+        });
     }
 
     /// Writes a picture as PNG, at twice the view's size.
@@ -433,7 +719,7 @@ impl ModelPane {
             return;
         };
         let image = render(
-            model,
+            &open.player.posed(model),
             &open.textures,
             &open.camera,
             &open.settings,

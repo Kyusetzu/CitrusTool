@@ -10,7 +10,7 @@ use eframe::egui::{
 
 use super::editor::{action_head, card as card_frame, output_row, primary_button};
 use super::{filled, outlined, palette, segmented};
-use crate::model::{ModelPane, OpenModel, Tab};
+use crate::model::{AnimationExport, ModelPane, OpenModel, Tab};
 use crate::state::{GuiState, Status};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::model::{facts, map_line, material_line, missing_textures, stage_line};
@@ -146,12 +146,22 @@ fn view(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool, height: f
         if response.double_clicked() {
             fit(open);
         }
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
         if let Some(speed) = open.turntable {
-            let dt = ui.input(|i| i.stable_dt).min(0.1);
             open.camera.yaw += speed * dt;
             moving = true;
             ui.ctx().request_repaint();
         }
+        if open.player.running {
+            open.player.advance(dt);
+            moving = true;
+            ui.ctx().request_repaint();
+        }
+    }
+    pane.finish_saving();
+    if pane.saving() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
     }
     let wake = threads.then(|| ui.ctx().clone());
     pane.ask_picture(size, moving, threads, wake);
@@ -185,6 +195,120 @@ fn view(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool, height: f
         "Drag to turn · Shift or middle drag to move · wheel to zoom · double-click or F to fit",
     );
     rect.size()
+}
+
+/// The longest list of animations shown at once; the filter finds the rest.
+const LISTED: usize = 200;
+
+/// What plays on the model: the list, then how it runs. A model nothing fits shows nothing.
+fn transport(ui: &mut Ui, p: &Palette, pane: &mut ModelPane) {
+    let Some(open) = pane.open.as_mut() else {
+        return;
+    };
+    if open.player.choices.is_empty() {
+        return;
+    }
+    let mut chosen = None;
+    let path = open.path.clone();
+    let player = &mut open.player;
+    ui.horizontal_wrapped(|ui| {
+        let label = ui.label("Animation");
+        let shown = player
+            .chosen
+            .and_then(|c| player.choices.get(c))
+            .map_or("Bind pose", |c| c.name.as_str())
+            .to_string();
+        egui::ComboBox::from_id_salt("model-animation")
+            .selected_text(shown)
+            .width(220.0)
+            .show_ui(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut player.filter)
+                        .hint_text("Filter")
+                        .desired_width(f32::INFINITY),
+                );
+                if ui
+                    .selectable_label(player.chosen.is_none(), "Bind pose")
+                    .clicked()
+                {
+                    chosen = Some(None);
+                }
+                let filter = player.filter.to_lowercase();
+                let found = player
+                    .choices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.name.to_lowercase().contains(&filter));
+                for (i, c) in found.take(LISTED) {
+                    let from = c.file.rsplit('/').next().unwrap_or(&c.file);
+                    let text = if c.file == path {
+                        c.name.clone()
+                    } else {
+                        format!("{}  ·  {from}", c.name)
+                    };
+                    if ui
+                        .selectable_label(player.chosen == Some(i), text)
+                        .clicked()
+                    {
+                        chosen = Some(Some(i));
+                    }
+                }
+            })
+            .response
+            .labelled_by(label.id);
+        ui.label(
+            RichText::new(count(player.choices.len(), "fits", "fit"))
+                .small()
+                .color(p.on_surface_variant),
+        );
+    });
+    if player.chosen.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(outlined(p, if player.running { "Pause" } else { "Play" }))
+                .clicked()
+            {
+                if !player.running && player.frame >= player.frames {
+                    player.frame = 0.0;
+                }
+                player.running = !player.running;
+            }
+            let whole = player.frame.floor();
+            if ui
+                .add(outlined(p, "<"))
+                .on_hover_text("One frame back")
+                .clicked()
+            {
+                player.running = false;
+                player.frame = (whole - 1.0).max(0.0);
+            }
+            if ui
+                .add(outlined(p, ">"))
+                .on_hover_text("One frame on")
+                .clicked()
+            {
+                player.running = false;
+                player.frame = (whole + 1.0).min(player.frames);
+            }
+            let frames = player.frames;
+            if ui
+                .add(egui::Slider::new(&mut player.frame, 0.0..=frames).text("Frame"))
+                .changed()
+            {
+                player.running = false;
+            }
+            combo(
+                ui,
+                "Speed",
+                &mut player.speed,
+                &[(0.25, "0.25x"), (0.5, "0.5x"), (1.0, "1x"), (2.0, "2x")],
+            );
+            ui.checkbox(&mut player.looping, "Loop");
+        });
+    }
+    if let Some(choice) = chosen {
+        pane.choose_animation(choice);
+    }
 }
 
 fn bytes(pixels: &[[u8; 4]]) -> &[u8] {
@@ -297,6 +421,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     if pane.expert {
         ui.label(RichText::new("Shown in the expert window.").color(p.on_surface_variant));
     } else {
+        transport(ui, p, pane);
         let height = ui.available_height().clamp(180.0, 900.0) - 8.0;
         view(ui, p, pane, threads, height);
     }
@@ -513,8 +638,10 @@ fn parts(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model) {
 fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
     let top = ui.cursor().top();
     let mut save = None;
+    let mut save_animation = None;
+    ui.set_max_width(width);
+    transport(ui, p, pane);
     if let Some(open) = pane.open.as_mut() {
-        ui.set_max_width(width);
         ui.horizontal_wrapped(|ui| {
             for v in Viewpoint::ALL {
                 if ui.add(outlined(p, v.word())).clicked() {
@@ -549,10 +676,25 @@ fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
                     .set_file_name("model.png")
                     .save_file();
             }
+            let movable = !open.player.animations.is_empty() || open.turntable.is_some();
+            if ui
+                .add_enabled(movable, outlined(p, "Save animation…"))
+                .on_hover_text("Write the animation, or a turn of the turntable, as an animated PNG")
+                .on_disabled_hover_text("Choose an animation or start the turntable first")
+                .clicked()
+            {
+                save_animation = rfd::FileDialog::new()
+                    .add_filter("Animated PNG", &["png"])
+                    .set_file_name("model-animation.png")
+                    .save_file();
+            }
         });
     }
     if let Some(target) = save {
         pane.save_picture(&target, (960, 720));
+    }
+    if let Some(target) = save_animation {
+        pane.save_animation(&target, (640, 480), true);
     }
     ui.add_space(4.0);
     ui.cursor().top() - top
@@ -975,6 +1117,32 @@ fn export_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> bool {
     )
     .on_disabled_hover_text("This format holds no vertex colours");
     ui.checkbox(&mut o.hidden_meshes, "The game's hidden meshes");
+    group(ui, "Animation");
+    let moving = o.format.holds_animation() && o.skeleton;
+    let player_has = open.player.chosen.is_some();
+    let mut choices = vec![(AnimationExport::None, "None")];
+    if moving && player_has {
+        choices.push((AnimationExport::Chosen, "The one chosen, moving"));
+    }
+    if moving && !open.player.choices.is_empty() {
+        choices.push((AnimationExport::All, "All that fit, moving"));
+    }
+    if player_has {
+        choices.push((AnimationExport::Held, "Held at this frame"));
+    }
+    if !choices.iter().any(|(c, _)| *c == open.animation_export) {
+        open.animation_export = AnimationExport::None;
+    }
+    combo(ui, "Moves", &mut open.animation_export, &choices);
+    ui.add(
+        egui::Label::new(
+            RichText::new("glTF, FBX, COLLADA and SMD hold a skeleton's moves. A material's and what shows when stay behind; hold a frame to keep them.")
+                .small()
+                .color(p.on_surface_variant),
+        )
+        .wrap(),
+    );
+    let o = &mut open.options;
     group(ui, "Textures");
     ui.add_enabled(
         o.format.holds_textures(),
@@ -1070,7 +1238,7 @@ mod tests {
     use egui_kittest::kittest::Queryable;
 
     use super::super::tests::{Fixture, fixture, harness, state_at};
-    use citrustool_model::testing::cgfx_model;
+    use citrustool_model::testing::{cgfx_animated, cgfx_model};
 
     const FILE: &str = "0000/romfs/Model/thing.bcres";
 
@@ -1311,5 +1479,154 @@ mod tests {
         painter.restart();
         std::thread::sleep(std::time::Duration::from_millis(1500));
         assert!(painter.take().is_none());
+    }
+
+    fn animated_harness(f: &Fixture) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+        let path = f.dir.path().join("project").join(FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, cgfx_animated()).unwrap();
+        let mut h = harness(state_at(f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        open_file(&mut h);
+        h
+    }
+
+    #[test]
+    fn an_animation_plays_and_changes_the_picture() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        assert!(h.query_by_label("Animation").is_some(), "the list is there");
+        let wave = {
+            let pane = &mut h.state_mut().model_panes[0];
+            let open = pane.open.as_ref().unwrap();
+            assert_eq!(open.player.choices.len(), 3);
+            assert!(open.player.chosen.is_none(), "it starts in the bind pose");
+            let wave = open.player.choices.iter().position(|c| c.name == "wave");
+            pane.choose_animation(wave);
+            wave
+        };
+        h.run();
+        let before = {
+            let open = h.state().model_panes[0].open.as_ref().unwrap();
+            assert_eq!(open.player.chosen, wave);
+            assert_eq!(open.player.frames, 10.0);
+            assert!(open.player.looping);
+            open.asked.clone()
+        };
+        h.get_by_label(">").click();
+        h.run();
+        let open = h.state().model_panes[0].open.as_ref().unwrap();
+        assert_eq!(open.player.frame, 1.0);
+        assert_ne!(open.asked, before, "a new picture was asked for");
+    }
+
+    #[test]
+    fn the_player_runs_goes_round_and_stops_at_the_end() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let pane = &mut h.state_mut().model_panes[0];
+        let wave = pane
+            .open
+            .as_ref()
+            .unwrap()
+            .player
+            .choices
+            .iter()
+            .position(|c| c.name == "wave");
+        pane.choose_animation(wave);
+        let player = &mut pane.open.as_mut().unwrap().player;
+        player.running = true;
+        player.advance(0.1);
+        assert!((player.frame - 3.0).abs() < 1e-4, "thirty frames a second");
+        player.speed = 2.0;
+        player.advance(0.1);
+        assert!((player.frame - 9.0).abs() < 1e-4);
+        player.advance(0.1);
+        assert!((player.frame - 5.0).abs() < 1e-4, "round again");
+        player.looping = false;
+        player.advance(1.0);
+        assert_eq!(player.frame, 10.0);
+        assert!(!player.running, "it stays at the end");
+    }
+
+    #[test]
+    fn choosing_the_bind_pose_again_lets_go_of_the_animation() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let pane = &mut h.state_mut().model_panes[0];
+        pane.choose_animation(Some(0));
+        assert!(!pane.open.as_ref().unwrap().player.animations.is_empty());
+        pane.choose_animation(None);
+        let player = &pane.open.as_ref().unwrap().player;
+        assert!(player.animations.is_empty());
+        assert_eq!(player.chosen, None);
+    }
+
+    #[test]
+    fn an_animation_goes_into_the_export_or_holds_it_still() {
+        use crate::model::AnimationExport;
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let folder = f.dir.path().join("out");
+        let pane = &mut h.state_mut().model_panes[0];
+        let wave = pane
+            .open
+            .as_ref()
+            .unwrap()
+            .player
+            .choices
+            .iter()
+            .position(|c| c.name == "wave");
+        pane.choose_animation(wave);
+        {
+            let open = pane.open.as_mut().unwrap();
+            open.folder = folder.display().to_string();
+            open.options.format = citrustool_model::export::Format::Gltf;
+            open.options.textures = false;
+            open.animation_export = AnimationExport::Chosen;
+        }
+        pane.export_model();
+        let text = std::fs::read_to_string(folder.join("thing.gltf")).unwrap();
+        assert!(text.contains("\"animations\""));
+        pane.open.as_mut().unwrap().animation_export = AnimationExport::Held;
+        pane.export_model();
+        let text = std::fs::read_to_string(folder.join("thing.gltf")).unwrap();
+        assert!(!text.contains("\"animations\""));
+    }
+
+    #[test]
+    fn an_animated_picture_is_written_or_the_reason_given() {
+        use crate::state::Status;
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let target = f.dir.path().join("moving.png");
+        let pane = &mut h.state_mut().model_panes[0];
+        pane.save_animation(&target, (16, 12), false);
+        assert!(matches!(
+            pane.open.as_ref().unwrap().status,
+            Some(Status::Error(_))
+        ));
+        assert!(!target.exists());
+        let wave = pane
+            .open
+            .as_ref()
+            .unwrap()
+            .player
+            .choices
+            .iter()
+            .position(|c| c.name == "wave");
+        pane.choose_animation(wave);
+        pane.save_animation(&target, (16, 12), false);
+        assert!(matches!(
+            pane.open.as_ref().unwrap().status,
+            Some(Status::Info(_))
+        ));
+        assert!(
+            std::fs::read(&target)
+                .unwrap()
+                .windows(4)
+                .any(|w| w == b"acTL")
+        );
     }
 }

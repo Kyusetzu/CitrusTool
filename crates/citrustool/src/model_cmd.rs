@@ -80,6 +80,8 @@ pub struct RenderFlags {
     pub frame: f32,
     /// Instead of one picture: every frame of the animation into this folder.
     pub sequence: bool,
+    /// Instead of one picture: all frames in one animated PNG.
+    pub animated: bool,
 }
 
 /// The files with models and the models in them.
@@ -344,6 +346,33 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
         )
         .png()
     };
+    if flags.animated {
+        let (info, _) = animation
+            .as_ref()
+            .ok_or_else(|| anyhow!("--animated-png needs --animation"))?;
+        let frames = info.frames.ceil().max(1.0) as usize;
+        let images: Vec<_> = (0..frames)
+            .map(|frame| {
+                let posed = pose::apply(&model, &playing, frame as f32);
+                render(
+                    &posed,
+                    &textures,
+                    &camera,
+                    &settings,
+                    flags.size.0,
+                    flags.size.1,
+                )
+            })
+            .collect();
+        write_png(out, &citrustool_model::image::encode_apng(&images, 30)?)?;
+        return Ok(format!(
+            "{}: {} of {} drawn to {}\n",
+            model.name,
+            count(frames, "frame", "frames"),
+            info.name,
+            out.display()
+        ));
+    }
     if flags.sequence {
         let (info, _) = animation
             .as_ref()
@@ -470,6 +499,7 @@ mod tests {
             animation: None,
             frame: 0.0,
             sequence: false,
+            animated: false,
         };
         let text = render_model(dir.path(), FILE, &target, &flags).unwrap();
         assert!(text.contains("thing: 3 meshes"));
@@ -498,6 +528,7 @@ mod tests {
             animation: animation.map(str::to_string),
             frame,
             sequence,
+            animated: false,
         }
     }
 
@@ -576,5 +607,21 @@ mod tests {
         };
         let e = export_models(dir.path(), FILE, None, still.path(), &flags, &nope).unwrap_err();
         assert!(e.to_string().contains("no animation nope"));
+    }
+
+    #[test]
+    fn an_animated_png_holds_every_frame() {
+        let dir = animated_fixture();
+        let out = tempfile::tempdir().unwrap();
+        let target = out.path().join("moving.png");
+        let mut asked = flags(Some("shine"), 0.0, false);
+        asked.animated = true;
+        let text = render_model(dir.path(), FILE, &target, &asked).unwrap();
+        assert!(text.contains("4 frames of shine"), "{text}");
+        let bytes = std::fs::read(&target).unwrap();
+        assert!(bytes.windows(4).any(|w| w == b"acTL"));
+        asked.animation = None;
+        let e = render_model(dir.path(), FILE, &target, &asked).unwrap_err();
+        assert!(e.to_string().contains("--animated-png needs"));
     }
 }

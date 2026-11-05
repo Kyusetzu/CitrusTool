@@ -416,6 +416,9 @@ enum ModelCommand {
         /// Every frame of the animation, into the folder given as the output
         #[arg(long)]
         sequence: bool,
+        /// All frames of the animation in one animated PNG
+        #[arg(long, conflicts_with = "sequence")]
+        animated_png: bool,
     },
     /// The animations that can play on a model
     Anims {
@@ -805,6 +808,7 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
             animation,
             frame,
             sequence,
+            animated_png,
         } => model_cmd::run_render(
             &project,
             &file,
@@ -822,6 +826,7 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
                 animation,
                 frame,
                 sequence,
+                animated: animated_png,
             },
         ),
     }
