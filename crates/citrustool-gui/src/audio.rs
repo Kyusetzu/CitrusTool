@@ -701,6 +701,8 @@ pub struct AudioCard {
     pub only_changed: bool,
     pub streams: bool,
     pub effects: bool,
+    /// Only this RomFS folder; all when empty.
+    pub only_folder: String,
     pub folder: String,
     /// The last export: its project and line.
     pub exported: Option<(PathBuf, String)>,
@@ -716,6 +718,7 @@ impl Default for AudioCard {
             only_changed: false,
             streams: true,
             effects: true,
+            only_folder: String::new(),
             folder: String::new(),
             exported: None,
             import: None,
@@ -788,8 +791,14 @@ impl GuiState {
         if output.as_os_str().is_empty() || !(self.audio_card.streams || self.audio_card.effects) {
             return;
         }
+        let only = self
+            .audio_card
+            .only_folder
+            .trim()
+            .trim_matches('/')
+            .to_string();
         let filter = Filter {
-            prefix: None,
+            prefix: (!only.is_empty()).then(|| format!("0000/romfs/{only}")),
             only_changed: self.audio_card.only_changed,
             streams: self.audio_card.streams,
             effects: self.audio_card.effects,

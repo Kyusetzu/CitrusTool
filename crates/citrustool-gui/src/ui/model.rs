@@ -647,6 +647,7 @@ fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
     let top = ui.cursor().top();
     let mut save = None;
     let mut save_animation = None;
+    let mut save_frames = None;
     let saving = pane.saving();
     ui.set_max_width(width);
     transport(ui, p, pane);
@@ -703,6 +704,13 @@ fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
                     .set_file_name("model-animation.png")
                     .save_file();
             }
+            if ui
+                .add_enabled(movable, outlined(p, "Save frames…"))
+                .on_hover_text("Write each frame as a PNG into a folder")
+                .clicked()
+            {
+                save_frames = rfd::FileDialog::new().pick_folder();
+            }
         });
     }
     if let Some(target) = save {
@@ -710,6 +718,9 @@ fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
     }
     if let Some(target) = save_animation {
         pane.save_animation(&target, (640, 480), true);
+    }
+    if let Some(folder) = save_frames {
+        pane.save_frames(&folder, (640, 480), true);
     }
     ui.add_space(4.0);
     ui.cursor().top() - top
@@ -2369,5 +2380,41 @@ mod tests {
         pane.start_import(&glb);
         let after = pane.open.as_ref().unwrap().models[0].meshes[0].positions[1];
         assert!((after[0] - before[0] / 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn frames_go_into_a_folder_one_png_each() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let folder = f.dir.path().join("frames");
+        let pane = &mut h.state_mut().model_panes[0];
+        let shine = pane
+            .open
+            .as_ref()
+            .unwrap()
+            .player
+            .choices
+            .iter()
+            .position(|c| c.name == "shine");
+        pane.choose_animation(shine);
+        pane.save_frames(&folder, (16, 12), false);
+        assert!(folder.join("frame_0003.png").exists());
+        assert!(matches!(
+            pane.open.as_ref().unwrap().status,
+            Some(crate::state::Status::Info(_))
+        ));
+    }
+
+    #[test]
+    fn a_packed_model_says_model_in_the_tree_not_compressed() {
+        let f = fixture();
+        let path = f.dir.path().join("project/0000/romfs/Model/packed_LZ.bin");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, citrustool_texture::lz11::compress(&cgfx_model())).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        assert!(h.query_by_label("packed_LZ.bin").is_some());
+        assert!(h.query_by_label("Compressed").is_none());
     }
 }

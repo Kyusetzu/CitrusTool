@@ -155,6 +155,10 @@ impl OpenFile {
 /// One project's text: its text files and the open one.
 #[derive(Debug, Clone)]
 pub struct TextPane {
+    /// The text file chosen inside an archive in the Files view.
+    pub member: Option<String>,
+    /// Whether an archive with images and text shows its text.
+    pub archive_text: bool,
     /// Whether the list holds the text inside archives yet.
     index_shown: bool,
     pub project: PathBuf,
@@ -203,6 +207,8 @@ impl TextPane {
             saved: None,
             fonts: BTreeMap::new(),
             index_shown: false,
+            member: None,
+            archive_text: false,
         };
         pane.text.index_in_background();
         pane.refresh_entries();
@@ -545,6 +551,7 @@ pub enum TextTask {
     Search,
     Export,
     Import,
+    Check,
 }
 
 /// The Text card's fields and last results.
@@ -560,6 +567,10 @@ pub struct TextCard {
     pub hits: Option<(PathBuf, Vec<Hit>, SearchSummary)>,
     pub export_output: String,
     pub export_replace: bool,
+    /// Only this text file (its project path); all when empty.
+    pub export_file: String,
+    /// The last check of the project's text: its project, the report, whether all could be read.
+    pub checked: Option<(PathBuf, String, bool)>,
     /// The last export's line.
     pub exported: Option<(PathBuf, String)>,
     pub csv: String,
@@ -573,6 +584,7 @@ pub enum TextDone {
     Hits(PathBuf, Vec<Hit>, SearchSummary),
     Exported(PathBuf, String),
     Imported(PathBuf, String, ImportReport, bool),
+    Checked(PathBuf, String, bool),
 }
 
 impl GuiState {
@@ -656,6 +668,13 @@ impl GuiState {
                     }
                 ),
                 TextDone::Exported(_, line) => line.clone(),
+                TextDone::Checked(_, _, unreadable) => {
+                    if *unreadable {
+                        "Checked; some files could not be read".to_string()
+                    } else {
+                        "Checked".to_string()
+                    }
+                }
                 TextDone::Imported(_, _, report, applied) => {
                     if *applied {
                         format!(
@@ -714,6 +733,19 @@ impl GuiState {
         );
     }
 
+    /// Checks the selected project's text in the background: lines too wide, files too large.
+    pub fn text_check(&mut self) {
+        let Some(project) = self.text_project() else {
+            return;
+        };
+        let class = self.text_card.class.clone();
+        self.text_start("check the text".into(), move |_| {
+            let (report, unreadable) =
+                citrustool::text_cmd::check_text(&project, class.as_deref())?;
+            Ok(TextDone::Checked(project, report, unreadable))
+        });
+    }
+
     /// Exports the selected project's text as CSV in the background.
     pub fn text_export(&mut self) {
         let Some(project) = self.text_project() else {
@@ -723,9 +755,10 @@ impl GuiState {
         if output.as_os_str().is_empty() {
             return;
         }
+        let only = self.text_card.export_file.trim().to_string();
         let scope = Scope {
             class: self.text_card.class.clone(),
-            file: None,
+            file: (!only.is_empty()).then_some(only),
         };
         let replace = self.text_card.export_replace;
         self.text_start("export the text".into(), move |_| {
@@ -788,6 +821,9 @@ impl GuiState {
                 self.text_card.hits = Some((project, hits, summary));
             }
             TextDone::Exported(project, line) => self.text_card.exported = Some((project, line)),
+            TextDone::Checked(project, report, unreadable) => {
+                self.text_card.checked = Some((project, report, unreadable));
+            }
             TextDone::Imported(project, csv, report, applied) => {
                 if applied {
                     // the files changed on disk: read them again
@@ -823,6 +859,7 @@ impl GuiState {
         match self.text_card.task {
             TextTask::Search => self.text_search(),
             TextTask::Export => self.text_export(),
+            TextTask::Check => self.text_check(),
             TextTask::Import => self.text_import(false),
         }
     }

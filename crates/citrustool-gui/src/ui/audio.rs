@@ -59,6 +59,14 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                         ui.checkbox(&mut card.effects, "Sound effects");
                     });
                     ui.end_row();
+                    let label = ui.label("Only this RomFS folder");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut card.only_folder)
+                            .hint_text("e.g. sound/stream; empty: every folder")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(label.id);
+                    ui.end_row();
                     ui.label("");
                     ui.checkbox(&mut card.only_changed, "Only files changed since unpacking");
                     ui.end_row();

@@ -948,6 +948,15 @@ impl ModelPane {
     /// Writes the animation, or a turn of the turntable, as an animated PNG, on a thread with
     /// `threads`. Nothing to move, nothing written.
     pub fn save_animation(&mut self, target: &Path, size: (usize, usize), threads: bool) {
+        self.save_moving(target, size, threads, false);
+    }
+
+    /// The same as a folder of PNG files, one a frame.
+    pub fn save_frames(&mut self, folder: &Path, size: (usize, usize), threads: bool) {
+        self.save_moving(folder, size, threads, true);
+    }
+
+    fn save_moving(&mut self, target: &Path, size: (usize, usize), threads: bool, as_files: bool) {
         // its outcome would have nowhere to go
         if self.saving.is_some() {
             return;
@@ -981,7 +990,7 @@ impl ModelPane {
         let work = move || {
             let write = || {
                 let playing: Vec<&Animation> = animations.iter().collect();
-                let png = encode_apng(size, count, FRAMES_PER_SECOND as u16, |f| {
+                let picture = |f: usize| {
                     let posed = pose::apply(&model, &playing, f as f32);
                     let mut camera = camera;
                     if playing.is_empty() {
@@ -989,17 +998,28 @@ impl ModelPane {
                         camera.yaw += way * std::f32::consts::TAU * f as f32 / count as f32;
                     }
                     render(&posed, &textures, &camera, &settings, size.0, size.1)
+                };
+                let options = WriteOptions {
+                    force: true,
+                    private: false,
+                };
+                if as_files {
+                    std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+                    for f in 0..count {
+                        let png = picture(f).png().map_err(|e| e.to_string())?;
+                        let file = target.join(format!("frame_{f:04}.png"));
+                        write_file_atomic(&file, &[], options, |w| {
+                            std::io::Write::write_all(w, &png)
+                        })
+                        .map_err(|e| e.to_string())?;
+                    }
+                    return Ok(());
+                }
+                let png = encode_apng(size, count, FRAMES_PER_SECOND as u16, picture)
+                    .map_err(|e| e.to_string())?;
+                write_file_atomic(&target, &[], options, |w| {
+                    std::io::Write::write_all(w, &png)
                 })
-                .map_err(|e| e.to_string())?;
-                write_file_atomic(
-                    &target,
-                    &[],
-                    WriteOptions {
-                        force: true,
-                        private: false,
-                    },
-                    |w| std::io::Write::write_all(w, &png),
-                )
                 .map_err(|e| e.to_string())
             };
             // a panic must not leave the window waiting for an outcome for good

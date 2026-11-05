@@ -55,6 +55,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             (TextTask::Search, "Search"),
             (TextTask::Export, "Export"),
             (TextTask::Import, "Import"),
+            (TextTask::Check, "Check"),
         ];
         if let Some(task) = segmented(ui, p, &tasks, Some(card.task)) {
             card.task = task;
@@ -84,7 +85,16 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                         ui.label("");
                         ui.checkbox(&mut card.export_replace, "Replace if it exists");
                         ui.end_row();
+                        let label = ui.label("Only this file");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut card.export_file)
+                                .hint_text("its path in the project; empty: every file")
+                                .desired_width(f32::INFINITY),
+                        )
+                        .labelled_by(label.id);
+                        ui.end_row();
                     }
+                    TextTask::Check => {}
                     TextTask::Import => {
                         path_row(
                             ui,
@@ -152,6 +162,10 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         }
         let (label, hint) = match card.task {
             TextTask::Search => ("Search", "Search the text (Ctrl+Enter)"),
+            TextTask::Check => (
+                "Check",
+                "Find lines too wide and files too large (Ctrl+Enter)",
+            ),
             TextTask::Export => ("Export", "Write the CSV (Ctrl+Enter)"),
             TextTask::Import => ("Check", "Show what the import changes (Ctrl+Enter)"),
         };
@@ -160,6 +174,18 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         }
         ui.add_space(10.0);
         match card.task {
+            TextTask::Check => {
+                if let Some((_, report, unreadable)) = card.checked.as_ref() {
+                    if *unreadable {
+                        ui.label(RichText::new("Some files could not be read.").color(p.warn));
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("text-check")
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(report).small()).wrap());
+                        });
+                }
+            }
             TextTask::Search => {
                 if let Some((_, hits, summary)) = card
                     .hits
@@ -286,6 +312,82 @@ pub(super) fn tree_word(pane: Option<&TextPane>, path: &str) -> Option<String> {
 pub(super) fn editable_text(pane: Option<&TextPane>, path: &str) -> bool {
     pane.and_then(|pane| pane.entry(path))
         .is_some_and(citrustool_text::project::TextEntry::editable)
+}
+
+/// The editable text files inside the archive at `path`.
+pub(super) fn members_of(pane: Option<&TextPane>, path: &str) -> Vec<String> {
+    let prefix = format!("{path}{}", citrustool_text::project::IN_ARCHIVE);
+    pane.map_or(Vec::new(), |pane| {
+        pane.entries
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .filter(|(_, e)| e.editable())
+            .map(|(k, _)| k.clone())
+            .collect()
+    })
+}
+
+/// Whether the archive at `path` holds editable text.
+pub(super) fn holds_text(pane: Option<&TextPane>, path: &str) -> bool {
+    !members_of(pane, path).is_empty()
+}
+
+/// The text files of an archive: a list to choose from, and the one chosen.
+pub(super) fn archive_pane(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut GuiState,
+    path: &str,
+    members: &[String],
+) -> bool {
+    let Some(pane) = state.text_pane() else {
+        return false;
+    };
+    ui.label(
+        RichText::new(path.rsplit('/').next().unwrap_or(path))
+            .family(FontFamily::Name(MEDIUM.into())),
+    );
+    ui.label(
+        RichText::new(count(
+            members.len(),
+            "text file inside",
+            "text files inside",
+        ))
+        .color(p.on_surface_variant)
+        .small(),
+    );
+    let current = pane.member.clone().filter(|m| members.contains(m));
+    let mut chosen = None;
+    egui::ScrollArea::vertical()
+        .id_salt("archive-text-files")
+        .max_height(120.0)
+        .show(ui, |ui| {
+            for member in members {
+                let name = member
+                    .split_once(citrustool_text::project::IN_ARCHIVE)
+                    .map_or(member.as_str(), |(_, m)| m);
+                if ui
+                    .selectable_label(current.as_ref() == Some(member), name)
+                    .clicked()
+                {
+                    chosen = Some(member.clone());
+                }
+            }
+        });
+    if let Some(member) = chosen
+        && !pane.ask_before(&member)
+    {
+        pane.member = Some(member);
+    }
+    ui.separator();
+    let open = state.text_pane().and_then(|pane| pane.member.clone());
+    match open.filter(|m| members.contains(m)) {
+        Some(member) => self::pane(ui, p, state, &member),
+        None => {
+            ui.label(RichText::new("Choose a file above.").color(p.on_surface_variant));
+            true
+        }
+    }
 }
 
 /// The selected text file in the Files view's right column. Returns false when `path` is not a
@@ -1433,5 +1535,51 @@ mod preview_tests {
         assert!(job.sections[2].leading_space > 0.0);
         // a colour the project does not have falls back to the text colour
         assert_eq!(formats[3].0, Color32::BLACK);
+    }
+
+    #[test]
+    fn text_in_an_archive_opens_from_the_tree() {
+        use super::super::tests::{fixture, harness, state_at};
+        use citrustool_text::testing::msbt_bytes;
+        use citrustool_texture::{lz11, testing::darc_bytes};
+        use egui_kittest::kittest::Queryable;
+        let f = fixture();
+        let archive = darc_bytes(&[
+            ("message/a.msbt", msbt_bytes(&[("one", "Hello")])),
+            ("message/b.msbt", msbt_bytes(&[("two", "World")])),
+        ]);
+        let path = f
+            .dir
+            .path()
+            .join("project/0000/romfs/layout/menu_LZ.bin.en");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, lz11::compress(&archive)).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        // the search for them runs on a thread
+        for _ in 0..500 {
+            h.run();
+            if h.query_by_label("menu_LZ.bin.en").is_some() {
+                let ready = h.state().texts.iter().any(|t| t.text.index_ready());
+                if ready {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+        h.get_by_label("menu_LZ.bin.en").click();
+        h.run();
+        assert!(h.query_by_label("2 text files inside").is_some());
+        h.get_by_label("message/b.msbt").click();
+        h.run();
+        let pane = h.state().texts.iter().find(|t| t.member.is_some()).unwrap();
+        assert!(
+            pane.member
+                .as_deref()
+                .unwrap()
+                .ends_with("::message/b.msbt")
+        );
     }
 }

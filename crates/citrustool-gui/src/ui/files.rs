@@ -57,7 +57,14 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         state.files.as_mut(),
     ) && let Some(path) = pane.pending_select.take().or_else(|| pane.moved.take())
     {
-        view.selected = Some(path);
+        // a file inside an archive shows under its archive
+        if let Some((archive, _)) = path.split_once(citrustool_text::project::IN_ARCHIVE) {
+            view.selected = Some(archive.to_string());
+            pane.member = Some(path.clone());
+            pane.archive_text = true;
+        } else {
+            view.selected = Some(path);
+        }
     }
     let Some(view) = state.files.as_mut() else {
         return;
@@ -152,7 +159,32 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 .as_ref()
                 .is_some_and(|v| v.audio_files.contains(path))
         };
+        let members = node.as_ref().filter(|n| !n.dir).map_or(Vec::new(), |n| {
+            let pane = state.texts.iter().find(|t| t.project == project);
+            super::text::members_of(pane, &n.path)
+        });
+        // an archive can hold images and text
+        let mut wants_text = false;
+        if !members.is_empty()
+            && let Some(node) = &node
+            && let Some(pane) = state.texts.iter_mut().find(|t| t.project == project)
+        {
+            if is_texture(&node.path) || is_model(&node.path) {
+                let tabs = [(false, "Images"), (true, "Text")];
+                if let Some(choice) =
+                    super::segmented(&mut columns[1], p, &tabs, Some(pane.archive_text))
+                {
+                    pane.archive_text = choice;
+                }
+                wants_text = pane.archive_text;
+            } else {
+                wants_text = true;
+            }
+        }
         let shown = match &node {
+            Some(node) if wants_text => {
+                super::text::archive_pane(&mut columns[1], p, state, &node.path, &members)
+            }
             Some(node) if !node.dir && is_model(&node.path) => {
                 super::model::pane(&mut columns[1], p, state, &node.path)
             }
@@ -248,6 +280,19 @@ struct Rows<'a> {
 impl Rows<'_> {
     /// A text file's class ("Dialogue"), else the file's category ("Model").
     fn word(&self, node: &FileNode) -> Option<String> {
+        // what it holds, not how it is packed
+        if self.models.contains(&node.path) {
+            return Some("Model".to_string());
+        }
+        if self.textures.contains(&node.path) {
+            return Some("Texture".to_string());
+        }
+        if self.audio.contains(&node.path) {
+            return Some("Sound".to_string());
+        }
+        if super::text::holds_text(self.pane, &node.path) {
+            return Some("Text".to_string());
+        }
         super::text::tree_word(self.pane, &node.path)
             .or_else(|| node.kind.as_ref().map(|k| k.category.label().to_string()))
     }
@@ -344,7 +389,9 @@ fn tree_row(
                     })
                     .response
                     .on_hover_text("Editable audio: select the file to listen and replace it");
-            } else if super::text::editable_text(rows.pane, &node.path) {
+            } else if super::text::editable_text(rows.pane, &node.path)
+                || super::text::holds_text(rows.pane, &node.path)
+            {
                 // editable as text: a blue tag, the one coloured mark in the tree
                 egui::Frame::new()
                     .fill(p.text_tag)
@@ -385,6 +432,14 @@ fn details(ui: &mut Ui, p: &Palette, project: &std::path::Path, node: Option<&Fi
     );
     if let Some(kind) = &node.kind {
         ui.label(format!("{} · {}", kind.category.label(), kind.describe()));
+        // the panes above took all a tool can open
+        if !node.dir {
+            ui.label(
+                RichText::new("No tool opens this yet: a build or mod still carries it.")
+                    .color(p.on_surface_variant)
+                    .small(),
+            );
+        }
     }
     let mut facts = Vec::new();
     if let Some(size) = node.size {
