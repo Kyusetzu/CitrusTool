@@ -144,3 +144,75 @@ fn particle_files_read_and_their_images_cover_their_section() {
     }
     assert_eq!(files, 2);
 }
+
+/// Damaged copies of `bytes`, the same ones each run.
+fn damaged(bytes: &[u8], rounds: usize, mut check: impl FnMut(&[u8])) {
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    for _ in 0..rounds {
+        let mut hurt = bytes.to_vec();
+        for _ in 0..1 + next() % 8 {
+            let at = next() % hurt.len();
+            hurt[at] = next() as u8;
+        }
+        if next() % 8 == 0 {
+            hurt.truncate(next() % hurt.len());
+        }
+        check(&hurt);
+    }
+}
+
+#[test]
+fn damaged_icons_banners_fonts_and_particles_do_not_panic() {
+    let Some(dir) = std::env::var_os("CITRUSTOOL_CIA_DIR") else {
+        eprintln!("no CITRUSTOOL_CIA_DIR; skipped");
+        return;
+    };
+    for name in PROJECTS {
+        let root = Path::new(&dir).join(name);
+        if !root.is_dir() {
+            continue;
+        }
+        let icon = std::fs::read(root.join("0000/exefs/icon.bin")).unwrap();
+        damaged(&icon, 100, |d| {
+            let _ = smdh::titles(d);
+            let _ = smdh::read_icons(d);
+        });
+        let banner = std::fs::read(root.join("0000/exefs/banner.bin")).unwrap();
+        damaged(&banner, 100, |d| {
+            if let Ok(b) = cbmd::read(d) {
+                let _ = b.write();
+            }
+        });
+        let project = TextureProject::open(&root).unwrap();
+        for file in project.files() {
+            use citrustool_texture::project::Holder;
+            let bytes = std::fs::read(root.join(&file.path)).unwrap();
+            match file.holder {
+                Holder::Font if bytes.len() < 64 * 1024 => damaged(&bytes, 100, |d| {
+                    let _ = bcfnt::read(d);
+                    let cell = Rgba::new(7, 7);
+                    let w = bcfnt::Widths {
+                        left: 0,
+                        glyph: 1,
+                        advance: 1,
+                    };
+                    let _ = bcfnt::add_character(d, 0xF8FF, &cell, w);
+                }),
+                Holder::Ptcl => damaged(&bytes[..bytes.len().min(1 << 20)], 100, |d| {
+                    if let Ok(images) = ptcl::images(d) {
+                        for (_, i) in images.iter().take(4) {
+                            let _ = ptcl::picture(d, i);
+                        }
+                    }
+                }),
+                _ => {}
+            }
+        }
+    }
+}
