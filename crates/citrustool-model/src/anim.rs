@@ -8,6 +8,8 @@ use crate::cgfx::{bad, data_block};
 
 /// More keys or frames than any real curve: a broken count must not ask for all memory.
 const MAX_KEYS: usize = 1 << 20;
+/// More stretches than a curve would have.
+const MAX_SEGMENTS: usize = 1 << 12;
 /// The DATA block's dictionaries of animations.
 const FIRST_DICT: usize = 9;
 
@@ -79,6 +81,15 @@ pub struct Key {
     pub out_slope: f32,
 }
 
+/// A stretch of a curve, with keys of one way of running. Their frames count from the animation's
+/// start, though the file counts them from the segment's.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Segment {
+    pub start: f32,
+    pub interpolation: Interpolation,
+    pub keys: Vec<Key>,
+}
+
 /// One number over time. A constant is a curve of one key.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Curve {
@@ -86,8 +97,7 @@ pub struct Curve {
     pub end: f32,
     pub before: Repeat,
     pub after: Repeat,
-    pub interpolation: Interpolation,
-    pub keys: Vec<Key>,
+    pub segments: Vec<Segment>,
 }
 
 /// Where a frame falls inside a range, and how many whole rounds lie before it.
@@ -119,9 +129,12 @@ fn wrap(frame: f32, start: f32, end: f32, before: Repeat, after: Repeat) -> (f32
 impl Curve {
     fn constant(value: f32) -> Curve {
         Curve {
-            keys: vec![Key {
-                value,
-                ..Key::default()
+            segments: vec![Segment {
+                keys: vec![Key {
+                    value,
+                    ..Key::default()
+                }],
+                ..Segment::default()
             }],
             ..Curve::default()
         }
@@ -140,6 +153,17 @@ impl Curve {
     }
 
     fn inside(&self, frame: f32) -> f32 {
+        // where two overlap, the later one has it
+        let after = self.segments.partition_point(|s| s.start <= frame);
+        match self.segments.get(after.saturating_sub(1)) {
+            Some(segment) => segment.at(frame),
+            None => 0.0,
+        }
+    }
+}
+
+impl Segment {
+    fn at(&self, frame: f32) -> f32 {
         let keys = &self.keys;
         let Some(last) = keys.last() else { return 0.0 };
         let next = keys.partition_point(|k| k.frame <= frame);
@@ -415,7 +439,21 @@ fn curve(r: &Reader, group: usize) -> Option<Curve> {
             ..Curve::constant(value)
         });
     }
-    let c = r.pointer(group + 20)?;
+    let list = r.u32(group + 16)? as usize;
+    if list > MAX_SEGMENTS {
+        return None;
+    }
+    let segments = (0..list)
+        .map(|i| segment(r, r.pointer(group + 20 + 4 * i)?))
+        .collect::<Option<Vec<Segment>>>()?;
+    Some(Curve { segments, ..shell })
+}
+
+fn segment(r: &Reader, c: usize) -> Option<Segment> {
+    let start = r.f32(c)?;
+    if !start.is_finite() {
+        return None;
+    }
     let format = r.u32(c + 8)?;
     let count = r.u32(c + 12)? as usize;
     if count > MAX_KEYS {
@@ -435,7 +473,7 @@ fn curve(r: &Reader, group: usize) -> Option<Curve> {
     for i in 0..count {
         let k = key(r, first + i * size, code)?;
         let k = Key {
-            frame: k.frame * frame_scale,
+            frame: start + k.frame * frame_scale,
             value: k.value * scale + offset,
             ..k
         };
@@ -445,7 +483,8 @@ fn curve(r: &Reader, group: usize) -> Option<Curve> {
         }
         keys.push(k);
     }
-    Some(Curve {
+    Some(Segment {
+        start,
         interpolation: if code < 6 {
             Interpolation::Hermite
         } else if format & 4 != 0 {
@@ -454,7 +493,6 @@ fn curve(r: &Reader, group: usize) -> Option<Curve> {
             Interpolation::Step
         },
         keys,
-        ..shell
     })
 }
 
@@ -615,21 +653,22 @@ mod tests {
         let keys = [[1.0, 3.0, 0.5, 0.5], [9.0, 5.0, -0.25, -0.25]];
         for format in 0..6 {
             let c = one_curve(format, false, 0, &keys);
-            assert_eq!(c.interpolation, Interpolation::Hermite, "{format}");
-            assert_eq!(c.keys.len(), 2, "{format}");
-            assert_eq!(c.keys[1].frame, 9.0, "{format}");
-            assert_eq!(c.keys[1].value, 5.0, "{format}");
-            assert_eq!(c.keys[1].in_slope, -0.25, "{format}");
-            assert_eq!(c.keys[1].out_slope, -0.25, "{format}");
-            assert_eq!(c.keys[0].out_slope, 0.5, "{format}");
+            let s = &c.segments[0];
+            assert_eq!(s.interpolation, Interpolation::Hermite, "{format}");
+            assert_eq!(s.keys.len(), 2, "{format}");
+            assert_eq!(s.keys[1].frame, 9.0, "{format}");
+            assert_eq!(s.keys[1].value, 5.0, "{format}");
+            assert_eq!(s.keys[1].in_slope, -0.25, "{format}");
+            assert_eq!(s.keys[1].out_slope, -0.25, "{format}");
+            assert_eq!(s.keys[0].out_slope, 0.5, "{format}");
         }
         for format in [6, 7] {
             for (linear, interpolation) in
                 [(true, Interpolation::Linear), (false, Interpolation::Step)]
             {
                 let c = one_curve(format, linear, 0, &keys);
-                assert_eq!(c.interpolation, interpolation);
-                assert_eq!(c.keys[1].value, 5.0, "{format}");
+                assert_eq!(c.segments[0].interpolation, interpolation);
+                assert_eq!(c.segments[0].keys[1].value, 5.0, "{format}");
             }
         }
     }
@@ -639,10 +678,11 @@ mod tests {
         let keys = [[1.0, 3.0, 0.5, -0.5], [9.0, 5.0, 1.5, -1.5]];
         for format in 0..3 {
             let c = one_curve(format, false, 0, &keys);
-            assert_eq!(c.keys[0].in_slope, 0.5, "{format}");
-            assert_eq!(c.keys[0].out_slope, -0.5, "{format}");
-            assert_eq!(c.keys[1].in_slope, 1.5, "{format}");
-            assert_eq!(c.keys[1].out_slope, -1.5, "{format}");
+            let k = &c.segments[0].keys;
+            assert_eq!(k[0].in_slope, 0.5, "{format}");
+            assert_eq!(k[0].out_slope, -0.5, "{format}");
+            assert_eq!(k[1].in_slope, 1.5, "{format}");
+            assert_eq!(k[1].out_slope, -1.5, "{format}");
         }
     }
 
@@ -652,20 +692,64 @@ mod tests {
             end: 10.0,
             before,
             after,
-            interpolation,
-            keys: vec![
-                Key {
-                    frame: 0.0,
-                    value: 1.0,
-                    ..Key::default()
-                },
-                Key {
-                    frame: 10.0,
-                    value: 3.0,
-                    ..Key::default()
-                },
-            ],
+            segments: vec![Segment {
+                start: 0.0,
+                interpolation,
+                keys: vec![
+                    Key {
+                        frame: 0.0,
+                        value: 1.0,
+                        ..Key::default()
+                    },
+                    Key {
+                        frame: 10.0,
+                        value: 3.0,
+                        ..Key::default()
+                    },
+                ],
+            }],
         }
+    }
+
+    #[test]
+    fn a_curve_of_several_segments_runs_through_them_all() {
+        // keys count from their segment's start; each has its own way of running
+        let bytes = testing::cgfx_segments(&[
+            (
+                0.0,
+                6,
+                true,
+                vec![[0.0, 0.0, 0.0, 0.0], [10.0, 10.0, 0.0, 0.0]],
+            ),
+            (
+                10.0,
+                6,
+                false,
+                vec![[0.0, 10.0, 0.0, 0.0], [2.0, 20.0, 0.0, 0.0]],
+            ),
+            (
+                15.0,
+                0,
+                false,
+                vec![[0.0, 30.0, 1.0, 1.0], [10.0, 40.0, 1.0, 1.0]],
+            ),
+        ]);
+        let list = animations(&bytes).unwrap();
+        let Value::Numbers(n) = &list[0].elements[0].value else {
+            panic!("a number");
+        };
+        let c = n[0].as_ref().unwrap();
+        assert_eq!(c.segments.len(), 3);
+        assert_eq!(c.segments[2].keys[1].frame, 25.0);
+        assert!((c.at(5.0) - 5.0).abs() < 1e-5, "straight");
+        assert_eq!(c.at(11.0), 10.0, "steps");
+        assert_eq!(c.at(12.0), 20.0, "steps on");
+        assert_eq!(c.at(14.0), 20.0, "holds to the next");
+        assert!(
+            (c.at(20.0) - 35.0).abs() < 1e-4,
+            "a straight line by its slopes"
+        );
+        assert_eq!(c.at(99.0), 40.0);
     }
 
     #[test]
@@ -683,10 +767,11 @@ mod tests {
     #[test]
     fn hermite_follows_its_slopes() {
         let mut c = line(Interpolation::Hermite, Repeat::None, Repeat::None);
-        c.keys[0].value = 0.0;
-        c.keys[1].value = 10.0;
-        c.keys[0].out_slope = 1.0;
-        c.keys[1].in_slope = 1.0;
+        let k = &mut c.segments[0].keys;
+        k[0].value = 0.0;
+        k[1].value = 10.0;
+        k[0].out_slope = 1.0;
+        k[1].in_slope = 1.0;
         for frame in [1.0, 3.5, 7.0] {
             assert!((c.at(frame) - frame).abs() < 1e-4, "a straight line");
         }
@@ -713,7 +798,8 @@ mod tests {
         let mut c = line(Interpolation::Hermite, Repeat::Repeat, Repeat::Repeat);
         c.end = c.start;
         assert_eq!(c.at(f32::NAN), 1.0);
-        c.keys[1].frame = c.keys[0].frame;
+        let k = &mut c.segments[0].keys;
+        k[1].frame = k[0].frame;
         assert_eq!(c.at(0.0), 3.0);
     }
 

@@ -745,10 +745,8 @@ pub fn cgfx_curve(format: u32, linear: bool, repeat: u8, keys: &[TestKey]) -> Ve
     f.b.extend_from_slice(b"DATA");
     f.b.resize(0x14 + 8 + 128, 0);
     let curve = f.curve(format, linear, repeat, keys);
-    let c = f.element(0b1110, "Value", 0, 1);
-    let _ = c;
+    let c = f.element(0, "Value", 0, 1);
     let e = c - 12;
-    f.u32(e, 0);
     f.link(c, curve);
     let a = f.animation("curve", 100.0, false, &[("Value", e)]);
     f.dict(0x14 + 8 + 9 * 8, &[("curve", a)]);
@@ -799,5 +797,34 @@ pub fn cgfx_lit() -> Vec<u8> {
     let shot = camera(&mut f, 1);
     let turned = camera(&mut f, 2);
     f.dict(0x14 + 8 + 5 * 8, &[("shot", shot), ("turned", turned)]);
+    f.b
+}
+
+/// A file with one animation whose curve runs through segments: where each starts, its key format,
+/// whether it runs straight, and its keys, counted from its start.
+pub fn cgfx_segments(segments: &[(f32, u32, bool, Vec<TestKey>)]) -> Vec<u8> {
+    let mut f = File::default();
+    f.b.extend_from_slice(b"CGFX\xff\xfe\x14\x00");
+    f.b.resize(0x14, 0);
+    f.b.extend_from_slice(b"DATA");
+    f.b.resize(0x14 + 8 + 128, 0);
+    let group = f.alloc(20 + 4 * segments.len());
+    f.u32(group + 12, 4);
+    f.u32(group + 16, segments.len() as u32);
+    for (i, (start, format, linear, keys)) in segments.iter().enumerate() {
+        // a curve of its own has the record wanted, 24 bytes in
+        let c = f.curve(*format, *linear, 0, keys) + 24;
+        f.f32(c, *start);
+        f.link(group + 20 + 4 * i, c);
+    }
+    let last = segments
+        .last()
+        .map_or(0.0, |(s, _, _, k)| s + k.last().map_or(0.0, |k| k[0]));
+    f.f32(group + 4, last);
+    let c = f.element(0, "Value", 0, 1);
+    let e = c - 12;
+    f.link(c, group);
+    let a = f.animation("curve", 100.0, false, &[("Value", e)]);
+    f.dict(0x14 + 8 + 9 * 8, &[("curve", a)]);
     f.b
 }

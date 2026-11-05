@@ -392,7 +392,7 @@ pub fn fit(model: &Model, animation: &Animation) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::anim::{Baked, Curve, Element, Interpolation, Key, Transform, animations};
+    use crate::anim::{Baked, Curve, Element, Interpolation, Key, Segment, Transform, animations};
     use crate::cgfx;
     use crate::scene::Collapsed;
     use crate::testing;
@@ -418,18 +418,21 @@ mod tests {
     fn line(from: f32, to: f32) -> Option<Curve> {
         Some(Curve {
             end: 10.0,
-            interpolation: Interpolation::Linear,
-            keys: vec![
-                Key {
-                    value: from,
-                    ..Key::default()
-                },
-                Key {
-                    frame: 10.0,
-                    value: to,
-                    ..Key::default()
-                },
-            ],
+            segments: vec![Segment {
+                interpolation: Interpolation::Linear,
+                keys: vec![
+                    Key {
+                        value: from,
+                        ..Key::default()
+                    },
+                    Key {
+                        frame: 10.0,
+                        value: to,
+                        ..Key::default()
+                    },
+                ],
+                ..Segment::default()
+            }],
             ..Curve::default()
         })
     }
