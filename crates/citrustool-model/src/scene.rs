@@ -7,6 +7,9 @@ pub struct Model {
     pub meshes: Vec<Mesh>,
     pub materials: Vec<Material>,
     pub bones: Vec<Bone>,
+    /// In a joined model: the first mesh of each model it was made of, so that an animation's
+    /// "mesh 0" means each one's first. Empty otherwise.
+    pub parts: Vec<usize>,
 }
 
 /// One part of a model with one material: triangles in the model's bind pose.
@@ -388,6 +391,7 @@ impl Model {
         };
         for model in models {
             let (materials, bones) = (out.materials.len(), out.bones.len());
+            out.parts.push(out.meshes.len());
             out.materials.extend(model.materials.iter().cloned());
             out.bones.extend(model.bones.iter().cloned().map(|mut b| {
                 b.parent = b.parent.map(|p| p + bones);
@@ -434,6 +438,7 @@ mod tests {
     fn joined_models_keep_their_links_inside() {
         let one = Model {
             name: "a".into(),
+            parts: Vec::new(),
             materials: vec![Material::default()],
             bones: vec![
                 Bone::default(),

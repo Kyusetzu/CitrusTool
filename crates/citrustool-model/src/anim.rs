@@ -2,12 +2,19 @@
 //! each naming what it moves and holding curves, baked frames or flags. What the names mean to a
 //! model is the business of [`crate::pose`].
 
+use std::cell::Cell;
+
 use crate::ModelError;
 use crate::bin::Reader;
 use crate::cgfx::{bad, data_block};
 
 /// More keys or frames than any real curve: a broken count must not ask for all memory.
 const MAX_KEYS: usize = 1 << 20;
+/// What one file may unpack to, in keys, flags, frames and names. A curve is small on disk, but any
+/// number of elements can link to the same one.
+const MAX_UNPACKED: usize = 1 << 24;
+/// Frames of one animation, far beyond any real one. Exports and pictures run through them all.
+const MAX_FRAMES: f32 = 65536.0;
 /// More stretches than a curve would have.
 const MAX_SEGMENTS: usize = 1 << 12;
 /// The DATA block's dictionaries of animations.
@@ -308,10 +315,21 @@ pub struct Animation {
     pub elements: Vec<Element>,
 }
 
+/// What is left of [`MAX_UNPACKED`] while a file is read.
+struct Budget(Cell<usize>);
+
+impl Budget {
+    fn spend(&self, n: usize) -> Option<()> {
+        self.0.set(self.0.get().checked_sub(n)?);
+        Some(())
+    }
+}
+
 /// Every animation of a CGFX file.
 pub fn animations(bytes: &[u8]) -> Result<Vec<Animation>, ModelError> {
     let r = Reader::new(bytes);
     let data = data_block(&r)?;
+    let budget = Budget(Cell::new(MAX_UNPACKED));
     let mut out = Vec::new();
     for (i, kind) in Kind::ALL.into_iter().enumerate() {
         let at = data + 8 + (FIRST_DICT + i) * 8;
@@ -319,7 +337,7 @@ pub fn animations(bytes: &[u8]) -> Result<Vec<Animation>, ModelError> {
             .dict(at)
             .ok_or_else(|| bad("an animations' dictionary cannot be read"))?;
         for (name, at) in dict {
-            out.push(animation(&r, kind, &name, at).ok_or_else(|| {
+            out.push(animation(&r, &budget, kind, &name, at).ok_or_else(|| {
                 bad(format!(
                     "the {} animation {name} cannot be read",
                     kind.word()
@@ -330,17 +348,18 @@ pub fn animations(bytes: &[u8]) -> Result<Vec<Animation>, ModelError> {
     Ok(out)
 }
 
-fn animation(r: &Reader, kind: Kind, name: &str, at: usize) -> Option<Animation> {
+fn animation(r: &Reader, budget: &Budget, kind: Kind, name: &str, at: usize) -> Option<Animation> {
     if r.slice(at, 4)? != b"CANM" {
         return None;
     }
     let frames = r.f32(at + 0x14)?;
-    if !frames.is_finite() || frames < 0.0 {
+    if !frames.is_finite() || !(0.0..=MAX_FRAMES).contains(&frames) {
         return None;
     }
     let mut elements = Vec::new();
     for (_, e) in r.dict(at + 0x18)? {
-        if let Some(element) = element(r, e)? {
+        budget.spend(1)?;
+        if let Some(element) = element(r, budget, e)? {
             elements.push(element);
         }
     }
@@ -354,26 +373,32 @@ fn animation(r: &Reader, kind: Kind, name: &str, at: usize) -> Option<Animation>
 }
 
 /// `None` when broken, `Some(None)` for a kind nothing here uses.
-fn element(r: &Reader, at: usize) -> Option<Option<Element>> {
+fn element(r: &Reader, budget: &Budget, at: usize) -> Option<Option<Element>> {
     let flags = r.u32(at)?;
     let name = r.name(at + 4)?;
     let content = at + 12;
     let value = match r.u32(at + 8)? {
-        0 => Value::Numbers(numbers(r, content, flags, 1)?),
-        2 => Value::Flags(boolean(r, content)?),
-        3 => Value::Numbers(numbers(r, content, flags, 2)?),
-        4 => Value::Numbers(numbers(r, content, flags, 3)?),
-        5 => transform(r, content, flags)?,
-        6 => Value::Numbers(numbers(r, content, flags, 4)?),
-        7 => texture(r, content, flags)?,
-        8 => Value::Baked(baked(r, content, flags)?),
+        0 => Value::Numbers(numbers(r, budget, content, flags, 1)?),
+        2 => Value::Flags(boolean(r, budget, content)?),
+        3 => Value::Numbers(numbers(r, budget, content, flags, 2)?),
+        4 => Value::Numbers(numbers(r, budget, content, flags, 3)?),
+        5 => transform(r, budget, content, flags)?,
+        6 => Value::Numbers(numbers(r, budget, content, flags, 4)?),
+        7 => texture(r, budget, content, flags)?,
+        8 => Value::Baked(baked(r, budget, content, flags)?),
         _ => return Some(None),
     };
     Some(Some(Element { name, value }))
 }
 
 /// A word of an element's content: nothing, a number in place, or a link to a curve.
-fn word(r: &Reader, at: usize, constant: bool, absent: bool) -> Option<Option<Curve>> {
+fn word(
+    r: &Reader,
+    budget: &Budget,
+    at: usize,
+    constant: bool,
+    absent: bool,
+) -> Option<Option<Curve>> {
     if absent {
         return Some(None);
     }
@@ -381,14 +406,21 @@ fn word(r: &Reader, at: usize, constant: bool, absent: bool) -> Option<Option<Cu
         let value = r.f32(at)?;
         return value.is_finite().then(|| Some(Curve::constant(value)));
     }
-    curve(r, r.pointer(at)?).map(Some)
+    curve(r, budget, r.pointer(at)?).map(Some)
 }
 
-fn numbers(r: &Reader, at: usize, flags: u32, n: usize) -> Option<Vec<Option<Curve>>> {
+fn numbers(
+    r: &Reader,
+    budget: &Budget,
+    at: usize,
+    flags: u32,
+    n: usize,
+) -> Option<Vec<Option<Curve>>> {
     (0..n)
         .map(|i| {
             word(
                 r,
+                budget,
                 at + 4 * i,
                 flags >> i & 1 != 0,
                 flags >> (n + i) & 1 != 0,
@@ -397,7 +429,7 @@ fn numbers(r: &Reader, at: usize, flags: u32, n: usize) -> Option<Vec<Option<Cur
         .collect()
 }
 
-fn transform(r: &Reader, at: usize, flags: u32) -> Option<Value> {
+fn transform(r: &Reader, budget: &Budget, at: usize, flags: u32) -> Option<Value> {
     // the seventh word would be a rotation's W, which Euler angles do not have
     let part = |first: usize| -> Option<Axes> {
         let mut out: Axes = Default::default();
@@ -405,6 +437,7 @@ fn transform(r: &Reader, at: usize, flags: u32) -> Option<Value> {
             let w = first + i;
             *slot = word(
                 r,
+                budget,
                 at + 4 * w,
                 flags >> (6 + w) & 1 != 0,
                 flags >> (16 + w) & 1 != 0,
@@ -419,7 +452,7 @@ fn transform(r: &Reader, at: usize, flags: u32) -> Option<Value> {
     })))
 }
 
-fn curve(r: &Reader, group: usize) -> Option<Curve> {
+fn curve(r: &Reader, budget: &Budget, group: usize) -> Option<Curve> {
     let start = r.f32(group)?;
     let end = r.f32(group + 4)?;
     if !start.is_finite() || !end.is_finite() {
@@ -444,12 +477,12 @@ fn curve(r: &Reader, group: usize) -> Option<Curve> {
         return None;
     }
     let segments = (0..list)
-        .map(|i| segment(r, r.pointer(group + 20 + 4 * i)?))
+        .map(|i| segment(r, budget, r.pointer(group + 20 + 4 * i)?))
         .collect::<Option<Vec<Segment>>>()?;
     Some(Curve { segments, ..shell })
 }
 
-fn segment(r: &Reader, c: usize) -> Option<Segment> {
+fn segment(r: &Reader, budget: &Budget, c: usize) -> Option<Segment> {
     let start = r.f32(c)?;
     if !start.is_finite() {
         return None;
@@ -472,6 +505,7 @@ fn segment(r: &Reader, c: usize) -> Option<Segment> {
     if count > MAX_KEYS {
         return None;
     }
+    budget.spend(count)?;
     let code = format >> 5;
     let size = [16, 8, 6, 12, 6, 4, 8, 4].get(code as usize).copied()?;
     let scaled = !matches!(code, 0 | 3 | 6);
@@ -570,7 +604,7 @@ fn key(r: &Reader, at: usize, code: u32) -> Option<Key> {
     })
 }
 
-fn boolean(r: &Reader, at: usize) -> Option<Flags> {
+fn boolean(r: &Reader, budget: &Budget, at: usize) -> Option<Flags> {
     let group = r.pointer(at)?;
     let start = r.f32(group)?;
     let end = r.f32(group + 4)?;
@@ -580,6 +614,7 @@ fn boolean(r: &Reader, at: usize) -> Option<Flags> {
     let bits = r.pointer(group + 12)?;
     // a range of nothing is a constant: its one flag still follows
     let count = ((end - start).max(1.0) as usize).min(MAX_KEYS);
+    budget.spend(count)?;
     r.slice(bits, count.div_ceil(32) * 4)?;
     let values = (0..count)
         .map(|i| Some(r.u32(bits + i / 32 * 4)? >> (i % 32) & 1 != 0))
@@ -593,17 +628,18 @@ fn boolean(r: &Reader, at: usize) -> Option<Flags> {
     })
 }
 
-fn texture(r: &Reader, at: usize, flags: u32) -> Option<Value> {
-    let index = word(r, at, flags & 1 != 0, flags & 2 != 0)?.unwrap_or_default();
-    let names = r
-        .pointers(at + 4)?
+fn texture(r: &Reader, budget: &Budget, at: usize, flags: u32) -> Option<Value> {
+    let index = word(r, budget, at, flags & 1 != 0, flags & 2 != 0)?.unwrap_or_default();
+    let links = r.pointers(at + 4)?;
+    budget.spend(links.len())?;
+    let names = links
         .into_iter()
         .map(|t| r.name(t + 0x18))
         .collect::<Option<Vec<String>>>()?;
     Some(Value::Texture { index, names })
 }
 
-fn frames<const N: usize>(r: &Reader, at: usize) -> Option<Vec<[f32; N]>> {
+fn frames<const N: usize>(r: &Reader, budget: &Budget, at: usize) -> Option<Vec<[f32; N]>> {
     let (start, end) = (r.f32(at)?, r.f32(at + 4)?);
     if !start.is_finite() || !end.is_finite() {
         return None;
@@ -617,6 +653,7 @@ fn frames<const N: usize>(r: &Reader, at: usize) -> Option<Vec<[f32; N]>> {
     if count > MAX_KEYS {
         return None;
     }
+    budget.spend(count)?;
     let stride = N * 4 + 4;
     r.slice(at + 16, count.checked_mul(stride)?)?;
     (0..count)
@@ -633,16 +670,16 @@ fn frames<const N: usize>(r: &Reader, at: usize) -> Option<Vec<[f32; N]>> {
         .collect()
 }
 
-fn baked(r: &Reader, at: usize, flags: u32) -> Option<Baked> {
+fn baked(r: &Reader, budget: &Budget, at: usize, flags: u32) -> Option<Baked> {
     let mut out = Baked::default();
     if flags & (1 << 4) == 0 {
-        out.rotation = frames(r, r.pointer(at)?)?;
+        out.rotation = frames(r, budget, r.pointer(at)?)?;
     }
     if flags & (1 << 3) == 0 {
-        out.translation = frames(r, r.pointer(at + 4)?)?;
+        out.translation = frames(r, budget, r.pointer(at + 4)?)?;
     }
     if flags & (1 << 5) == 0 {
-        out.scale = frames(r, r.pointer(at + 8)?)?;
+        out.scale = frames(r, budget, r.pointer(at + 8)?)?;
     }
     Some(out)
 }
@@ -933,5 +970,29 @@ mod tests {
         for len in 0..good.len() {
             let _ = animations(&good[..len]);
         }
+    }
+
+    #[test]
+    fn one_curve_named_many_times_is_refused_for_what_it_would_unpack_to() {
+        // four megabytes on disk, tens of millions of keys in memory
+        let bytes = testing::cgfx_aliased_animation(1 << 20, 64);
+        assert!(bytes.len() < 1 << 23);
+        assert!(animations(&bytes).is_err());
+        assert_eq!(
+            animations(&testing::cgfx_aliased_animation(4, 3)).unwrap()[0]
+                .elements
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn an_absurd_length_is_refused() {
+        let mut bytes = testing::cgfx_curve(6, true, 0, &[[0.0, 1.0, 0.0, 0.0]]);
+        let at = bytes.windows(4).position(|w| w == b"CANM").unwrap();
+        bytes[at + 0x14..at + 0x18].copy_from_slice(&1e9f32.to_le_bytes());
+        assert!(animations(&bytes).is_err());
+        bytes[at + 0x14..at + 0x18].copy_from_slice(&60000f32.to_le_bytes());
+        assert!(animations(&bytes).is_ok());
     }
 }

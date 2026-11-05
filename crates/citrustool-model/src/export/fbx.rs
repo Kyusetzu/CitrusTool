@@ -1,7 +1,7 @@
 //! FBX 7.4 in its binary form, the one every Autodesk tool, Blender, Unity and Unreal read. A file
 //! is a tree of named records, each with typed values; objects are joined by a list of connections.
 
-use super::{FRAMES_PER_SECOND, Output, Prepared, Up, euler, scale_of};
+use super::{FRAMES_PER_SECOND, Output, Prepared, Up, decompose, euler, rigid, scale_of};
 use crate::ModelError;
 use crate::scene::MapRole;
 
@@ -206,6 +206,11 @@ fn matrix16(m: &[[f32; 4]; 3]) -> Vec<f64> {
 
 fn degrees(r: [f32; 3]) -> [f32; 3] {
     [r[0].to_degrees(), r[1].to_degrees(), r[2].to_degrees()]
+}
+
+/// A matrix's rotation, in degrees, and its scale, which can be negative.
+pub(super) fn rotation_and_scale(m: &[[f32; 4]; 3]) -> ([f32; 3], [f32; 3]) {
+    (degrees(euler(&rigid(m))), decompose(m).2)
 }
 
 /// FBX counts time in these, 46186158000 a second.
@@ -725,9 +730,10 @@ pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
             .collect();
         for (i, bone) in p.bones.iter().enumerate() {
             let mut turn = Vec::with_capacity(clip.frames.len());
-            let mut previous = degrees(euler(&bone.local));
+            let (rest_turn, rest_size) = rotation_and_scale(&bone.local);
+            let mut previous = rest_turn;
             for frame in &clip.frames {
-                previous = nearest_turn(degrees(euler(&frame[i])), previous);
+                previous = nearest_turn(rotation_and_scale(&frame[i]).0, previous);
                 turn.push(previous);
             }
             let moved: Vec<[f32; 3]> = clip
@@ -735,7 +741,11 @@ pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
                 .iter()
                 .map(|f| [f[i][0][3], f[i][1][3], f[i][2][3]])
                 .collect();
-            let sized: Vec<[f32; 3]> = clip.frames.iter().map(|f| scale_of(&f[i])).collect();
+            let sized: Vec<[f32; 3]> = clip
+                .frames
+                .iter()
+                .map(|f| rotation_and_scale(&f[i]).1)
+                .collect();
             let rest = &bone.local;
             let parts = [
                 (
@@ -744,8 +754,8 @@ pub(super) fn write(p: &Prepared) -> Result<Vec<Output>, ModelError> {
                     moved,
                     [rest[0][3], rest[1][3], rest[2][3]],
                 ),
-                ("Lcl Rotation", "R", turn, degrees(euler(rest))),
-                ("Lcl Scaling", "S", sized, scale_of(rest)),
+                ("Lcl Rotation", "R", turn, rest_turn),
+                ("Lcl Scaling", "S", sized, rest_size),
             ];
             for (property, short, values, rest) in parts {
                 let still = values

@@ -92,12 +92,12 @@ impl Format {
             .find(|f| f.extension().eq_ignore_ascii_case(text))
     }
 
-    /// Whether the format can hold a skeleton and skin weights.
     /// Whether it can carry a skeleton's animation.
     pub fn holds_animation(self) -> bool {
         self.holds_skeleton()
     }
 
+    /// Whether the format can hold a skeleton and skin weights.
     pub fn holds_skeleton(self) -> bool {
         matches!(
             self,
@@ -430,6 +430,8 @@ pub(crate) struct PreparedClip {
     pub name: String,
     /// For each whole frame, each bone's matrix in its parent.
     pub frames: Vec<Vec<[[f32; 4]; 3]>>,
+    /// The same in the model, for a format that can only hold rigid bones.
+    pub worlds: Vec<Vec<[[f32; 4]; 3]>>,
 }
 
 /// The game's frames a second.
@@ -506,6 +508,18 @@ fn brought_back(model: &Model) -> Model {
     out
 }
 
+/// Each bone's matrix in its parent.
+pub(crate) fn locals_of(bones: &[PreparedBone], worlds: &[[[f32; 4]; 3]]) -> Vec<[[f32; 4]; 3]> {
+    bones
+        .iter()
+        .zip(worlds)
+        .map(|(bone, world)| match bone.parent {
+            Some(p) => multiply(&invert(&worlds[p]), world),
+            None => *world,
+        })
+        .collect()
+}
+
 /// Each frame of `clip`, with bones that end up where the game has them: a bone here stays rigid in
 /// the bind pose, so its motion is what the game's bone does to the bind pose.
 fn prepare_clip(
@@ -524,10 +538,10 @@ fn prepare_clip(
     }
     let (up, s) = (options.up, options.scale);
     let count = clip.frames.ceil().max(0.0) as usize + 1;
-    let frames = (0..count)
+    let worlds: Vec<Vec<[[f32; 4]; 3]>> = (0..count)
         .map(|frame| {
             let bones = pose::bones_at(model, &playing, frame as f32);
-            let worlds: Vec<[[f32; 4]; 3]> = bones
+            bones
                 .iter()
                 .zip(&model.bones)
                 .zip(rest)
@@ -539,19 +553,17 @@ fn prepare_clip(
                     let then = converted_matrix(&then.world, up, s);
                     multiply(&multiply(&now, &invert(&then)), &rest.world)
                 })
-                .collect();
-            rest.iter()
-                .zip(&worlds)
-                .map(|(bone, world)| match bone.parent {
-                    Some(p) => multiply(&invert(&worlds[p]), world),
-                    None => *world,
-                })
                 .collect()
         })
+        .collect();
+    let frames = worlds
+        .iter()
+        .map(|worlds| locals_of(rest, worlds))
         .collect();
     Some(PreparedClip {
         name: safe_name(&clip.name),
         frames,
+        worlds,
     })
 }
 
@@ -603,7 +615,7 @@ fn identifier(name: String, format: Format) -> String {
 /// A bone's transform as a rotation and a place alone. The export holds the bind pose, where the
 /// vertices are already in the model's space, so a bone's scale changes nothing, and editors
 /// cannot hold everything a game's can: a mirrored axis, a sheared one, or a bone scaled to nothing.
-fn rigid(m: &[[f32; 4]; 3]) -> [[f32; 4]; 3] {
+pub(crate) fn rigid(m: &[[f32; 4]; 3]) -> [[f32; 4]; 3] {
     let unit = |v: [f32; 3]| {
         let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         (l > 1e-6).then(|| [v[0] / l, v[1] / l, v[2] / l])
@@ -1007,16 +1019,21 @@ pub fn files_with(
     hidden: &[usize],
     clips: &[Clip],
 ) -> Result<(Vec<Output>, Vec<String>), ModelError> {
-    let animated = options.format.holds_animation() && !clips.is_empty();
-    // a bone scaled to nothing until animated must not take its vertices with it for good
-    let restored = animated.then(|| brought_back(model));
-    let source = restored.as_ref().unwrap_or(model);
-    let (mut prepared, pngs, missing) = prepare(source, textures, options, hidden)?;
+    let (mut prepared, mut pngs, mut missing) = prepare(model, textures, options, hidden)?;
     if options.format.holds_animation() {
-        prepared.clips = clips
+        let mut ready: Vec<PreparedClip> = clips
             .iter()
             .filter_map(|c| prepare_clip(model, c, options, &prepared.bones))
             .collect();
+        let names = unique(ready.iter().map(|c| c.name.clone()));
+        for (clip, name) in ready.iter_mut().zip(names) {
+            clip.name = name;
+        }
+        // a bone scaled to nothing until animated must not take its vertices with it for good
+        if !ready.is_empty() && model.meshes.iter().any(|m| !m.collapsed.is_empty()) {
+            (prepared, pngs, missing) = prepare(&brought_back(model), textures, options, hidden)?;
+        }
+        prepared.clips = ready;
     }
     if prepared.meshes.is_empty() {
         return Err(ModelError::Export(format!(

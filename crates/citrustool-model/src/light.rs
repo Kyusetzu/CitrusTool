@@ -14,6 +14,7 @@ const AMBIENT_LIGHT: u32 = 0x4000_0422;
 /// A view by a target with an up vector, or with a twist; the third kind has a rotation instead.
 const VIEW_LOOK_AT: u32 = 1;
 const VIEW_AIM: u32 = 0;
+const PERSPECTIVE: u32 = 0;
 
 /// One light as far as the viewer's model of light goes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -92,7 +93,8 @@ pub fn cameras(bytes: &[u8]) -> Result<Vec<(String, Camera, f32)>, ModelError> {
 fn camera(r: &Reader, at: usize) -> Option<Option<(Camera, f32)>> {
     let eye = rgb(r, at + 0x48)?;
     let kind = r.u32(at + 0xB4)?;
-    if kind != VIEW_LOOK_AT && kind != VIEW_AIM {
+    // a flat projection has no field of view to read
+    if (kind != VIEW_LOOK_AT && kind != VIEW_AIM) || r.u32(at + 0xB8)? != PERSPECTIVE {
         return Some(None);
     }
     let target = rgb(r, r.pointer(at + 0xBC)? + 8)?;
@@ -218,7 +220,11 @@ mod tests {
     #[test]
     fn a_files_cameras_come_back_looking_at_their_target() {
         let list = cameras(&testing::cgfx_lit()).unwrap();
-        assert_eq!(list.len(), 1, "the one by rotation stays out");
+        assert_eq!(
+            list.len(),
+            1,
+            "the one by rotation and the flat one stay out"
+        );
         let (name, camera, fov) = &list[0];
         assert_eq!(name, "shot");
         assert_eq!(camera.target, [0.0, 1.0, 0.0]);

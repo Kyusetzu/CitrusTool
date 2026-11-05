@@ -3,7 +3,7 @@
 
 use std::fmt::Write;
 
-use super::{Output, Prepared, euler};
+use super::{Output, Prepared, euler, locals_of, rigid};
 use crate::ModelError;
 
 /// A Valve SMD: bones, their bind pose, and triangles with up to four bones per vertex.
@@ -79,8 +79,11 @@ pub(super) fn smd(p: &Prepared) -> Result<Vec<Output>, ModelError> {
             let _ = writeln!(s, "{i} \"{}\" {parent}", b.name);
         }
         s.push_str("end\nskeleton\n");
-        for (time, locals) in clip.frames.iter().enumerate() {
+        for (time, worlds) in clip.worlds.iter().enumerate() {
             let _ = writeln!(s, "time {time}");
+            // SMD has no scale: rigid bones, in the places the scaled ones have
+            let worlds: Vec<_> = worlds.iter().map(rigid).collect();
+            let locals = locals_of(&p.bones, &worlds);
             for (i, m) in locals.iter().enumerate() {
                 let r = euler(m);
                 let _ = writeln!(

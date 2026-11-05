@@ -91,49 +91,51 @@ pub fn bones_at(model: &Model, animations: &[&Animation], frame: f32) -> Vec<Bon
 }
 
 fn move_bones(bones: &mut [Bone], animations: &[&Animation], frame: f32) -> bool {
-    let index: HashMap<String, usize> = bones
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.name.clone(), i))
-        .collect();
+    // a joined model has each name once per model
+    let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, b) in bones.iter().enumerate() {
+        index.entry(b.name.clone()).or_default().push(i);
+    }
     let mut moved = false;
     for animation in animations.iter().filter(|a| a.kind == Kind::Skeletal) {
         for element in &animation.elements {
-            let Some(&i) = index.get(&element.name) else {
+            let Some(found) = index.get(&element.name) else {
                 continue;
             };
-            let bone = &mut bones[i];
-            match &element.value {
-                Value::Transform(t) => {
-                    let parts = [
-                        (&t.scale, &mut bone.scale),
-                        (&t.rotation, &mut bone.rotation),
-                        (&t.translation, &mut bone.translation),
-                    ];
-                    for (axes, target) in parts {
-                        for (curve, slot) in axes.iter().zip(target.iter_mut()) {
-                            if let Some(curve) = curve {
-                                *slot = curve.at(frame);
-                                moved = true;
+            for &i in found {
+                let bone = &mut bones[i];
+                match &element.value {
+                    Value::Transform(t) => {
+                        let parts = [
+                            (&t.scale, &mut bone.scale),
+                            (&t.rotation, &mut bone.rotation),
+                            (&t.translation, &mut bone.translation),
+                        ];
+                        for (axes, target) in parts {
+                            for (curve, slot) in axes.iter().zip(target.iter_mut()) {
+                                if let Some(curve) = curve {
+                                    *slot = curve.at(frame);
+                                    moved = true;
+                                }
                             }
                         }
                     }
+                    Value::Baked(baked) => {
+                        if let Some(v) = baked.scale_at(frame) {
+                            bone.scale = v;
+                            moved = true;
+                        }
+                        if let Some(q) = baked.rotation_at(frame) {
+                            bone.rotation = euler(&quaternion_matrix(q));
+                            moved = true;
+                        }
+                        if let Some(v) = baked.translation_at(frame) {
+                            bone.translation = v;
+                            moved = true;
+                        }
+                    }
+                    _ => {}
                 }
-                Value::Baked(baked) => {
-                    if let Some(v) = baked.scale_at(frame) {
-                        bone.scale = v;
-                        moved = true;
-                    }
-                    if let Some(q) = baked.rotation_at(frame) {
-                        bone.rotation = euler(&quaternion_matrix(q));
-                        moved = true;
-                    }
-                    if let Some(v) = baked.translation_at(frame) {
-                        bone.translation = v;
-                        moved = true;
-                    }
-                }
-                _ => {}
             }
         }
     }
@@ -200,6 +202,10 @@ fn skin_mesh(mesh: &mut Mesh, skins: &[Matrix], worlds: &[Matrix]) {
         }
         if total <= 0.0 {
             continue;
+        }
+        // weights in the files can fall a little short of one
+        for v in blended.iter_mut().flatten() {
+            *v /= total;
         }
         mesh.positions[v] = transform(&blended, mesh.positions[v]);
         if let Some(n) = mesh.normals.get_mut(v) {
@@ -286,36 +292,35 @@ fn animate_materials(out: &mut Model, animation: &Animation, frame: f32) {
         let Some((name, rest)) = material_path(&element.name) else {
             continue;
         };
-        let Some(material) = out.materials.iter_mut().find(|m| m.name == name) else {
-            continue;
-        };
-        if let Some(colour) = rest.strip_prefix("MaterialColor.") {
-            animate_colour(material, colour, &element.value, frame);
-        } else if let Some((unit, what)) = indexed(rest, "TextureCoordinators") {
-            let Some(map) = material.maps.get_mut(unit).and_then(Option::as_mut) else {
-                continue;
-            };
-            let Value::Numbers(curves) = &element.value else {
-                continue;
-            };
-            let target: &mut [f32] = match what {
-                "Scale" => &mut map.scale,
-                "Translate" => &mut map.translation,
-                "Rotate" => std::slice::from_mut(&mut map.rotation),
-                _ => continue,
-            };
-            for (curve, slot) in curves.iter().zip(target.iter_mut()) {
-                if let Some(curve) = curve {
-                    *slot = curve.at(frame);
+        for material in out.materials.iter_mut().filter(|m| m.name == name) {
+            if let Some(colour) = rest.strip_prefix("MaterialColor.") {
+                animate_colour(material, colour, &element.value, frame);
+            } else if let Some((unit, what)) = indexed(rest, "TextureCoordinators") {
+                let Some(map) = material.maps.get_mut(unit).and_then(Option::as_mut) else {
+                    continue;
+                };
+                let Value::Numbers(curves) = &element.value else {
+                    continue;
+                };
+                let target: &mut [f32] = match what {
+                    "Scale" => &mut map.scale,
+                    "Translate" => &mut map.translation,
+                    "Rotate" => std::slice::from_mut(&mut map.rotation),
+                    _ => continue,
+                };
+                for (curve, slot) in curves.iter().zip(target.iter_mut()) {
+                    if let Some(curve) = curve {
+                        *slot = curve.at(frame);
+                    }
                 }
+                map.matrix = map.computed_matrix();
+            } else if let Some((unit, "Texture")) = indexed(rest, "TextureMappers")
+                && let Value::Texture { index, names } = &element.value
+                && let Some(map) = material.maps.get_mut(unit).and_then(Option::as_mut)
+                && let Some(texture) = names.get(index.at(frame).round().max(0.0) as usize)
+            {
+                map.texture.clone_from(texture);
             }
-            map.matrix = map.computed_matrix();
-        } else if let Some((unit, "Texture")) = indexed(rest, "TextureMappers")
-            && let Value::Texture { index, names } = &element.value
-            && let Some(map) = material.maps.get_mut(unit).and_then(Option::as_mut)
-            && let Some(texture) = names.get(index.at(frame).round().max(0.0) as usize)
-        {
-            map.texture.clone_from(texture);
         }
     }
 }
@@ -328,8 +333,12 @@ fn animate_visibility(out: &mut Model, animation: &Animation, frame: f32) {
         let visible = flags.at(frame);
         let name = &element.name;
         if let Some((i, _)) = indexed(name, "Meshes") {
-            if let Some(mesh) = out.meshes.get_mut(i) {
-                mesh.visible = visible;
+            let first = out.parts.clone();
+            let first = if first.is_empty() { vec![0] } else { first };
+            for start in first {
+                if let Some(mesh) = out.meshes.get_mut(start + i) {
+                    mesh.visible = visible;
+                }
             }
         } else if let Some(node) = name
             .strip_prefix("MeshNodeVisibilities[\"")
@@ -725,5 +734,74 @@ mod tests {
             [4.0, 5.0, 6.0]
         ));
         assert!(inverted(&[[0.0; 4]; 3]).is_none());
+    }
+
+    #[test]
+    fn in_a_joined_model_an_animation_reaches_every_bone_material_and_part_of_its_name() {
+        let (one, _) = model_and_animations();
+        let joined = Model::joined("all", &[one.clone(), one.clone()]);
+        let grow = moving("arm", [line(1.0, 2.0), None, None], Default::default());
+        let posed = apply(&joined, &[&grow], 10.0);
+        let arms: Vec<&Bone> = posed.bones.iter().filter(|b| b.name == "arm").collect();
+        assert_eq!(arms.len(), 2);
+        assert!(arms.iter().all(|b| b.scale[0] == 2.0), "both arms");
+        let colour = Animation {
+            name: "a".into(),
+            kind: Kind::Material,
+            frames: 10.0,
+            looping: false,
+            elements: vec![Element {
+                name: format!(
+                    "Materials[\"{}\"].MaterialColor.Diffuse",
+                    one.materials[0].name
+                ),
+                value: Value::Numbers(vec![line(0.0, 0.25), None, None, None]),
+            }],
+        };
+        let posed = apply(&joined, &[&colour], 10.0);
+        let count = one.materials.len();
+        assert_eq!(posed.materials[0].diffuse[0], 0.25);
+        assert_eq!(posed.materials[count].diffuse[0], 0.25);
+        let hide = Animation {
+            kind: Kind::Visibility,
+            elements: vec![Element {
+                name: "Meshes[0].IsVisible".into(),
+                value: Value::Flags(crate::anim::Flags {
+                    values: vec![false],
+                    ..Default::default()
+                }),
+            }],
+            ..colour.clone()
+        };
+        let posed = apply(&joined, &[&hide], 0.0);
+        assert!(!posed.meshes[0].visible);
+        assert!(
+            !posed.meshes[one.meshes.len()].visible,
+            "the second model's first part"
+        );
+    }
+
+    #[test]
+    fn weights_short_of_one_do_not_shift_a_vertex_at_rest() {
+        let bone = Bone {
+            name: "root".into(),
+            scale: [1.0; 3],
+            world: STILL,
+            inverse: STILL,
+            ..Bone::default()
+        };
+        let model = Model {
+            bones: vec![bone],
+            meshes: vec![Mesh {
+                positions: vec![[0.0, 100.0, 0.0]],
+                joints: vec![[0; 4]],
+                weights: vec![[0.99, 0.0, 0.0, 0.0]],
+                ..Mesh::default()
+            }],
+            ..Model::default()
+        };
+        let still = moving("root", Default::default(), [None, None, line(0.0, 0.0)]);
+        let posed = apply(&model, &[&still], 5.0);
+        assert!(near(posed.meshes[0].positions[0], [0.0, 100.0, 0.0]));
     }
 }

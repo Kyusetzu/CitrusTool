@@ -65,10 +65,14 @@ impl TextureIndex {
 }
 
 /// What an animation plays with: ACNL keeps a face's material animation beside its body's, as
-/// `name_e1`, and starts both.
-fn base_name(name: &str) -> &str {
+/// `name_e1`, and starts both. Without a body of that name in the file it stands alone.
+fn body_of<'a>(name: &'a str, names: &[&str]) -> &'a str {
     match name.rsplit_once("_e") {
-        Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => base,
+        Some((base, n))
+            if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && names.contains(&base) =>
+        {
+            base
+        }
         _ => name,
     }
 }
@@ -417,11 +421,13 @@ impl ModelProject {
                 continue;
             };
             let first = list.len();
+            let names: Vec<String> = animations.iter().map(|a| a.name.clone()).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
             for a in animations {
                 if !matches!(a.kind, Kind::Skeletal | Kind::Material | Kind::Visibility) {
                     continue;
                 }
-                let base = base_name(&a.name);
+                let base = body_of(&a.name, &names);
                 let at = list[first..].iter().position(|i| i.name == base);
                 let info = match at {
                     Some(at) => &mut list[first + at],
@@ -436,7 +442,9 @@ impl ModelProject {
                 };
                 info.frames = info.frames.max(a.frames);
                 info.looping |= a.looping;
-                info.kinds.push(a.kind);
+                if !info.kinds.contains(&a.kind) {
+                    info.kinds.push(a.kind);
+                }
                 for e in &a.elements {
                     match a.kind {
                         Kind::Skeletal => info.bones.push(e.name.clone()),
@@ -462,8 +470,10 @@ impl ModelProject {
     /// What plays together under this name in the file at `path`.
     pub fn animations(&self, path: &str, name: &str) -> Result<Vec<Animation>, ModelError> {
         let mut list = anim::animations(&self.read(path)?)?;
+        let names: Vec<String> = list.iter().map(|a| a.name.clone()).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
         list.retain(|a| {
-            base_name(&a.name) == name && !matches!(a.kind, Kind::Camera | Kind::Light)
+            body_of(&a.name, &names) == name && !matches!(a.kind, Kind::Camera | Kind::Light)
         });
         Ok(list)
     }
@@ -781,11 +791,13 @@ mod tests {
 
     #[test]
     fn a_face_animation_plays_with_its_body() {
-        assert_eq!(base_name("dance_e1"), "dance");
-        assert_eq!(base_name("dance_e12"), "dance");
-        assert_eq!(base_name("dance_end"), "dance_end");
-        assert_eq!(base_name("dance_e"), "dance_e");
-        assert_eq!(base_name("dance"), "dance");
+        let names = ["dance", "dance_end", "dance_e"];
+        assert_eq!(body_of("dance_e1", &names), "dance");
+        assert_eq!(body_of("dance_e12", &names), "dance");
+        assert_eq!(body_of("dance_end", &names), "dance_end");
+        assert_eq!(body_of("dance_e", &names), "dance_e");
+        assert_eq!(body_of("dance", &names), "dance");
+        assert_eq!(body_of("walk_e1", &names), "walk_e1");
     }
 
     #[test]
@@ -863,5 +875,32 @@ mod tests {
         assert_eq!(name, known);
         assert_eq!(file, "0000/romfs/a/t.bcres");
         assert!(index.similar("nothing like it at all").is_none());
+    }
+
+    #[test]
+    fn a_face_animation_joins_only_a_body_that_exists() {
+        let dir = project(&BTreeMap::from([(
+            "0000/romfs/a/n.bcres",
+            testing::cgfx_named(&[
+                (9, "dance"),
+                (10, "dance_e1"),
+                (10, "walk_e1"),
+                (10, "walk_e2"),
+                (9, "turn"),
+                (9, "turn_e1"),
+            ]),
+        )]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let index = p.animation_index();
+        let mut names: Vec<&str> = index.list.iter().map(|a| a.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["dance", "turn", "walk_e1", "walk_e2"]);
+        let dance = index.list.iter().find(|a| a.name == "dance").unwrap();
+        assert_eq!(dance.kinds, [Kind::Skeletal, Kind::Material]);
+        let turn = index.list.iter().find(|a| a.name == "turn").unwrap();
+        assert_eq!(turn.kinds, [Kind::Skeletal], "not named twice");
+        let file = "0000/romfs/a/n.bcres";
+        assert_eq!(p.animations(file, "dance").unwrap().len(), 2);
+        assert_eq!(p.animations(file, "walk_e1").unwrap().len(), 1);
     }
 }

@@ -205,6 +205,7 @@ fn model(r: &Reader, at: usize, name: &str) -> Option<Model> {
         meshes,
         materials,
         bones,
+        parts: Vec::new(),
     })
 }
 
@@ -250,6 +251,7 @@ pub fn world_matrices(bones: &[Bone]) -> Option<Vec<[[f32; 4]; 3]>> {
     let mut worlds = vec![[[0.0; 4]; 3]; count];
     let mut done = vec![false; count];
     for _ in 0..count {
+        let mut progress = false;
         for i in 0..count {
             if done[i] {
                 continue;
@@ -278,6 +280,10 @@ pub fn world_matrices(bones: &[Bone]) -> Option<Vec<[[f32; 4]; 3]>> {
             }
             worlds[i] = parent.map_or(own, |w| multiply(&w, &own));
             done[i] = true;
+            progress = true;
+        }
+        if !progress {
+            break;
         }
     }
     done.iter().all(|&d| d).then_some(worlds)

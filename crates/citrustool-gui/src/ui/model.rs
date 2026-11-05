@@ -640,6 +640,7 @@ fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
     let top = ui.cursor().top();
     let mut save = None;
     let mut save_animation = None;
+    let saving = pane.saving();
     ui.set_max_width(width);
     transport(ui, p, pane);
     ui.horizontal_wrapped(|ui| cameras_box(ui, pane));
@@ -678,11 +679,16 @@ fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
                     .set_file_name("model.png")
                     .save_file();
             }
-            let movable = !open.player.animations.is_empty() || open.turntable.is_some();
+            let movable =
+                (!open.player.animations.is_empty() || open.turntable.is_some()) && !saving;
             if ui
                 .add_enabled(movable, outlined(p, "Save animation…"))
                 .on_hover_text("Write the animation, or a turn of the turntable, as an animated PNG")
-                .on_disabled_hover_text("Choose an animation or start the turntable first")
+                .on_disabled_hover_text(if saving {
+                    "One is being written"
+                } else {
+                    "Choose an animation or start the turntable first"
+                })
                 .clicked()
             {
                 save_animation = rfd::FileDialog::new()
@@ -1235,7 +1241,7 @@ fn export_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> bool {
     combo(ui, "Moves", &mut open.animation_export, &choices);
     ui.add(
         egui::Label::new(
-            RichText::new("glTF, FBX, COLLADA and SMD hold a skeleton's moves. A material's and what shows when stay behind; hold a frame to keep them.")
+            RichText::new("glTF, FBX, COLLADA and SMD hold a skeleton's moves, SMD without its scale. A material's and what shows when stay behind; hold a frame to keep them.")
                 .small()
                 .color(p.on_surface_variant),
         )
@@ -1784,5 +1790,151 @@ mod tests {
             citrustool_model::render::Shading::Clay
         );
         assert_eq!(open.target, Some(citrustool_model::export::Target::Maya));
+    }
+
+    fn with_lights(f: &Fixture) {
+        let dir = f.dir.path().join("project/0000/romfs/Scene");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lit.bcres"), citrustool_model::testing::cgfx_lit()).unwrap();
+    }
+
+    #[test]
+    fn another_set_of_lights_starts_from_the_viewers_own() {
+        use citrustool_model::light::Light;
+        use citrustool_model::project::LightSet;
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let pane = &mut h.state_mut().model_panes[0];
+        let own = pane.open.as_ref().unwrap().settings.clone();
+        {
+            let open = pane.open.as_mut().unwrap();
+            open.light_sets = vec![
+                LightSet {
+                    file: "sun".into(),
+                    lights: vec![Light::Fragment {
+                        direction: [0.0, -1.0, 0.0],
+                        diffuse: [1.0, 0.0, 0.0],
+                        specular: [0.0; 3],
+                    }],
+                },
+                LightSet {
+                    file: "fill".into(),
+                    lights: vec![Light::Ambient([0.25; 3])],
+                },
+            ];
+        }
+        pane.choose_lights(Some(0));
+        pane.choose_lights(Some(1));
+        let s = &pane.open.as_ref().unwrap().settings;
+        assert_eq!(s.light_color, own.light_color, "the sun's colour is gone");
+        assert_eq!(s.light_pitch, own.light_pitch);
+        assert!((s.ambient - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn reading_again_keeps_the_animation_by_name_or_lets_it_go() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let pane = &mut h.state_mut().model_panes[0];
+        let wave = pane
+            .open
+            .as_ref()
+            .unwrap()
+            .player
+            .choices
+            .iter()
+            .position(|c| c.name == "wave");
+        pane.choose_animation(wave);
+        pane.open.as_mut().unwrap().player.frame = 4.0;
+        pane.again(false);
+        let player = &pane.open.as_ref().unwrap().player;
+        assert_eq!(
+            player.chosen.map(|c| player.choices[c].name.as_str()),
+            Some("wave")
+        );
+        assert_eq!(player.frame, 4.0);
+        assert!(!player.animations.is_empty());
+        // the file changes on disk: nothing of the animation may stay
+        std::fs::write(f.dir.path().join("project").join(FILE), cgfx_model()).unwrap();
+        pane.again(false);
+        let player = &pane.open.as_ref().unwrap().player;
+        assert_eq!(player.chosen, None);
+        assert!(player.animations.is_empty());
+        assert_eq!(player.frames, 0.0);
+    }
+
+    #[test]
+    fn a_files_camera_gives_the_view_back_when_let_go() {
+        use citrustool_model::render::Projection;
+        let f = fixture();
+        with_lights(&f);
+        let mut h = animated_harness(&f);
+        let pane = &mut h.state_mut().model_panes[0];
+        pane.open.as_mut().unwrap().settings.projection = Projection::Orthographic;
+        pane.choose_camera(Some(0));
+        assert!(matches!(
+            pane.open.as_ref().unwrap().settings.projection,
+            Projection::Perspective(_)
+        ));
+        pane.choose_camera(None);
+        let open = pane.open.as_ref().unwrap();
+        assert_eq!(open.settings.projection, Projection::Orthographic);
+        assert_eq!(open.file_camera, None);
+        pane.choose_camera(Some(0));
+        pane.select(0);
+        let open = pane.open.as_ref().unwrap();
+        assert_eq!(open.file_camera, None, "the label says what is in use");
+        assert_eq!(open.settings.projection, Projection::Orthographic);
+        pane.choose_camera(Some(0));
+        pane.again(false);
+        assert_eq!(
+            pane.open.as_ref().unwrap().file_camera,
+            Some(0),
+            "still found"
+        );
+    }
+
+    #[test]
+    fn a_slow_turntable_does_not_ask_for_a_flood_of_frames() {
+        assert_eq!(crate::model::turn_frames(0.6), 315);
+        assert_eq!(
+            crate::model::turn_frames(0.002),
+            crate::model::MAX_TURN_FRAMES
+        );
+        assert_eq!(crate::model::turn_frames(-3.0), 63);
+    }
+
+    #[test]
+    fn a_second_animated_picture_waits_for_the_first() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let target = f.dir.path().join("second.png");
+        let pane = &mut h.state_mut().model_panes[0];
+        pane.choose_animation(Some(0));
+        pane.set_saving_for_test();
+        pane.save_animation(&target, (16, 12), false);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn the_viewer_remembered_is_the_one_in_view() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let other = f.dir.path().join("elsewhere");
+        let path = other.join(FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, cgfx_model()).unwrap();
+        std::fs::copy(
+            f.dir.path().join("project/citrus.toml"),
+            other.join("citrus.toml"),
+        )
+        .unwrap();
+        let mut pane = crate::model::ModelPane::open(&other).unwrap();
+        pane.choose(FILE, false);
+        let state = h.state_mut();
+        state.model_panes.push(pane);
+        state.model_panes[0].open.as_mut().unwrap().settings.grid = false;
+        state.remember_model_view();
+        assert!(!state.settings.model_view.as_ref().unwrap().grid);
     }
 }

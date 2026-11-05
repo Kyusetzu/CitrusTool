@@ -148,6 +148,15 @@ pub struct Loaded {
     pub similar: Vec<(String, String, String)>,
 }
 
+/// The most frames a turn of the turntable is written in; a slow one takes bigger steps.
+pub const MAX_TURN_FRAMES: usize = 1800;
+
+/// How many frames a whole turn at this speed takes.
+pub fn turn_frames(speed: f32) -> usize {
+    let frames = (std::f32::consts::TAU / speed.abs() * FRAMES_PER_SECOND).ceil();
+    (frames as usize).clamp(1, MAX_TURN_FRAMES)
+}
+
 /// The entry that shows a whole file.
 pub const ALL_MODELS: &str = "All models";
 
@@ -247,6 +256,8 @@ pub struct OpenModel {
     pub animations: Vec<Vec<AnimationInfo>>,
     pub animation_export: AnimationExport,
     pub light_sets: Vec<LightSet>,
+    /// The view's projection, to go back to from a file's camera.
+    pub own_projection: Option<Projection>,
     /// The file whose lights are in use, and the viewer's own to go back to.
     pub file_light: Option<(String, Settings)>,
     pub cameras: Vec<FileCamera>,
@@ -436,6 +447,17 @@ impl ModelPane {
         };
         // the same file read again: all stays but what was read
         if let Some(open) = self.open.as_mut().filter(|o| o.path == path) {
+            // the lists can have changed: what is in use is found again by name, or let go
+            let player = &open.player;
+            let playing = player
+                .chosen
+                .and_then(|c| player.choices.get(c))
+                .map(|c| (c.file.clone(), c.name.clone()));
+            let (frame, running) = (player.frame, player.running);
+            let looked = open
+                .file_camera
+                .and_then(|c| open.cameras.get(c))
+                .map(|c| (c.file.clone(), c.name.clone()));
             open.selected = open.selected.min(loaded.models.len() - 1);
             open.models = loaded.models;
             open.textures = loaded.textures;
@@ -450,6 +472,29 @@ impl ModelPane {
             open.light_sets = loaded.light_sets;
             open.cameras = loaded.cameras;
             open.similar = loaded.similar;
+            let again = playing.and_then(|(file, name)| {
+                open.player
+                    .choices
+                    .iter()
+                    .position(|c| c.file == file && c.name == name)
+            });
+            let camera = looked.and_then(|(file, name)| {
+                open.cameras
+                    .iter()
+                    .position(|c| c.file == file && c.name == name)
+            });
+            if camera.is_some() {
+                open.file_camera = camera;
+            } else {
+                self.choose_camera(None);
+            }
+            self.choose_animation(again);
+            if let Some(open) = self.open.as_mut()
+                && open.player.chosen.is_some()
+            {
+                open.player.frame = frame.min(open.player.frames);
+                open.player.running = running;
+            }
             return;
         }
         // what was chosen for the last file holds for the next
@@ -460,6 +505,9 @@ impl ModelPane {
                 file_light = o.file_light;
                 let mut settings = o.settings;
                 settings.hidden.clear();
+                if let Some(own) = o.own_projection {
+                    settings.projection = own;
+                }
                 (
                     settings,
                     o.options,
@@ -523,6 +571,7 @@ impl ModelPane {
             animations: loaded.animations,
             animation_export,
             light_sets: loaded.light_sets,
+            own_projection: None,
             file_light,
             cameras: loaded.cameras,
             file_camera: None,
@@ -542,6 +591,10 @@ impl ModelPane {
             return;
         };
         self.painter.restart();
+        if let Some(own) = open.own_projection.take() {
+            open.settings.projection = own;
+        }
+        open.file_camera = None;
         open.selected = i;
         open.asked = None;
         open.picture = None;
@@ -560,28 +613,23 @@ impl ModelPane {
         let Some(open) = self.open.as_mut() else {
             return;
         };
-        match choice.and_then(|c| open.light_sets.get(c).cloned()) {
-            Some(set) => {
-                let own = match open.file_light.take() {
-                    Some((_, own)) => own,
-                    None => open.settings.clone(),
-                };
-                light::apply(&set.lights, &mut open.settings);
-                open.file_light = Some((set.file, own));
-            }
-            None => {
-                if let Some((_, own)) = open.file_light.take() {
-                    let s = &mut open.settings;
-                    s.light_yaw = own.light_yaw;
-                    s.light_pitch = own.light_pitch;
-                    s.light_color = own.light_color;
-                    s.light_strength = own.light_strength;
-                    s.ambient = own.ambient;
-                    s.highlight = own.highlight;
-                    s.headlight = own.headlight;
-                    s.hemisphere = None;
-                }
-            }
+        // each set starts from the viewer's own: what it does not say must not linger from the last
+        let own = open.file_light.take().map(|(_, own)| own);
+        if let Some(own) = &own {
+            let s = &mut open.settings;
+            s.light_yaw = own.light_yaw;
+            s.light_pitch = own.light_pitch;
+            s.light_color = own.light_color;
+            s.light_strength = own.light_strength;
+            s.ambient = own.ambient;
+            s.highlight = own.highlight;
+            s.headlight = own.headlight;
+            s.hemisphere = None;
+        }
+        if let Some(set) = choice.and_then(|c| open.light_sets.get(c).cloned()) {
+            let own = own.unwrap_or_else(|| open.settings.clone());
+            light::apply(&set.lights, &mut open.settings);
+            open.file_light = Some((set.file, own));
         }
     }
 
@@ -590,11 +638,21 @@ impl ModelPane {
         let Some(open) = self.open.as_mut() else {
             return;
         };
-        open.file_camera = choice;
-        if let Some(c) = choice.and_then(|c| open.cameras.get(c)) {
-            open.camera = c.camera;
-            open.settings.projection =
-                Projection::Perspective(c.fov.to_degrees().clamp(5.0, 120.0));
+        match choice.and_then(|c| open.cameras.get(c).map(|found| (c, found))) {
+            Some((c, found)) => {
+                open.file_camera = Some(c);
+                open.camera = found.camera;
+                let own = open.settings.projection;
+                open.own_projection.get_or_insert(own);
+                open.settings.projection =
+                    Projection::Perspective(found.fov.to_degrees().clamp(5.0, 120.0));
+            }
+            None => {
+                open.file_camera = None;
+                if let Some(own) = open.own_projection.take() {
+                    open.settings.projection = own;
+                }
+            }
         }
     }
 
@@ -652,6 +710,11 @@ impl ModelPane {
         }
     }
 
+    #[cfg(test)]
+    pub fn set_saving_for_test(&mut self) {
+        self.saving = Some(Arc::default());
+    }
+
     /// Whether an animated picture is being written.
     pub fn saving(&self) -> bool {
         self.saving.is_some()
@@ -660,6 +723,10 @@ impl ModelPane {
     /// Writes the animation, or a turn of the turntable, as an animated PNG, on a thread with
     /// `threads`. Nothing to move, nothing written.
     pub fn save_animation(&mut self, target: &Path, size: (usize, usize), threads: bool) {
+        // its outcome would have nowhere to go
+        if self.saving.is_some() {
+            return;
+        }
         let Some(open) = self.open.as_mut() else {
             return;
         };
@@ -672,10 +739,7 @@ impl ModelPane {
         let turn = open.turntable.filter(|s| s.abs() > 1e-3);
         let count = if animations.is_empty() {
             match turn {
-                // a whole turn, however fast it runs
-                Some(speed) => {
-                    (std::f32::consts::TAU / speed.abs() * FRAMES_PER_SECOND).ceil() as usize
-                }
+                Some(speed) => turn_frames(speed),
                 None => {
                     open.status = Some(Status::Error(
                         "Choose an animation or start the turntable first.".to_string(),
@@ -690,31 +754,32 @@ impl ModelPane {
         let slot = Arc::new(Mutex::new(None));
         self.saving = Some(slot.clone());
         let work = move || {
-            let playing: Vec<&Animation> = animations.iter().collect();
-            let images: Vec<Image> = (0..count)
-                .map(|f| {
+            let write = || {
+                let playing: Vec<&Animation> = animations.iter().collect();
+                let png = encode_apng(size, count, FRAMES_PER_SECOND as u16, |f| {
                     let posed = pose::apply(&model, &playing, f as f32);
                     let mut camera = camera;
                     if playing.is_empty() {
-                        camera.yaw += turn.unwrap_or(0.0) * f as f32 / FRAMES_PER_SECOND;
+                        let way = turn.unwrap_or(0.0).signum();
+                        camera.yaw += way * std::f32::consts::TAU * f as f32 / count as f32;
                     }
                     render(&posed, &textures, &camera, &settings, size.0, size.1)
                 })
-                .collect();
-            let written = encode_apng(&images, FRAMES_PER_SECOND as u16)
+                .map_err(|e| e.to_string())?;
+                write_file_atomic(
+                    &target,
+                    &[],
+                    WriteOptions {
+                        force: true,
+                        private: false,
+                    },
+                    |w| std::io::Write::write_all(w, &png),
+                )
                 .map_err(|e| e.to_string())
-                .and_then(|png| {
-                    write_file_atomic(
-                        &target,
-                        &[],
-                        WriteOptions {
-                            force: true,
-                            private: false,
-                        },
-                        |w| std::io::Write::write_all(w, &png),
-                    )
-                    .map_err(|e| e.to_string())
-                });
+            };
+            // a panic must not leave the window waiting for an outcome for good
+            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write))
+                .unwrap_or_else(|_| Err("drawing it failed".to_string()));
             let status = match written {
                 Ok(()) => Status::Info(format!("Wrote {count} frames to {}", target.display())),
                 Err(why) => Status::Error(format!("Cannot write the picture: {why}")),
@@ -873,10 +938,15 @@ impl Default for ModelCard {
 }
 
 impl GuiState {
-    /// The model pane of the project in view.
     /// Keeps how the viewer looks for the next run, when it has changed.
     pub fn remember_model_view(&mut self) {
-        let Some(open) = self.model_panes.iter().rev().find_map(|p| p.open.as_ref()) else {
+        let project = self.text_project();
+        let open = self
+            .model_panes
+            .iter()
+            .find(|p| Some(&p.project) == project.as_ref())
+            .and_then(|p| p.open.as_ref());
+        let Some(open) = open else {
             return;
         };
         let view = ModelView {
@@ -892,6 +962,7 @@ impl GuiState {
         }
     }
 
+    /// The model pane of the project in view.
     pub fn model_pane(&mut self) -> Option<&mut ModelPane> {
         let project = self.text_project()?;
         if !self.model_panes.iter().any(|t| t.project == project) {

@@ -9,7 +9,7 @@ use citrustool_model::anim::Animation;
 use citrustool_model::export::{AlphaOut, Format, Options, Target, Up, export, export_with};
 use citrustool_model::light;
 use citrustool_model::pose;
-use citrustool_model::project::{AnimationInfo, ModelProject, romfs_path};
+use citrustool_model::project::{AnimationIndex, AnimationInfo, ModelProject, romfs_path};
 use citrustool_model::render::{
     Background, Camera, Projection, Settings, Shading, Viewpoint, render,
 };
@@ -132,7 +132,9 @@ fn chosen(project: &ModelProject, file: &str, name: Option<&str>) -> Result<Vec<
     match name {
         None => Ok(models),
         // a whole file as one model
-        Some("all") if models.len() > 1 => Ok(vec![Model::joined("all", &models)]),
+        Some("all") if !models.iter().any(|m| m.name == "all") => {
+            Ok(vec![Model::joined("all", &models)])
+        }
         Some(name) => {
             let known: Vec<String> = models.iter().map(|m| m.name.clone()).collect();
             let found: Vec<Model> = models.into_iter().filter(|m| m.name == name).collect();
@@ -163,7 +165,6 @@ pub fn run_info(dir: &Path, file: &str, name: Option<&str>) -> Result<()> {
     print(model_info(dir, file, name)?)
 }
 
-/// Exports the models of `file`; several go into a folder each.
 /// Which animations go into an export.
 #[derive(Debug, Clone, Default)]
 pub struct ExportAnimation {
@@ -173,6 +174,7 @@ pub struct ExportAnimation {
     pub still: Option<f32>,
 }
 
+/// Exports the models of `file`; several go into a folder each.
 pub fn export_models(
     dir: &Path,
     file: &str,
@@ -187,6 +189,12 @@ pub fn export_models(
     let models = chosen(&project, file, name)?;
     let several = models.len() > 1;
     let mut text = String::new();
+    // it reads the whole project, so only when asked, and once
+    let everything = if animation.names.is_empty() {
+        AnimationIndex::default()
+    } else {
+        project.animation_index()
+    };
     for model in &models {
         let textures = project.textures(file, &[model], Some(&index))?;
         let folder = if several {
@@ -196,7 +204,7 @@ pub fn export_models(
         };
         let mut chosen_ones = Vec::new();
         if !animation.names.is_empty() {
-            let choices = project.animation_index().for_model(model, file);
+            let choices = everything.for_model(model, file);
             for wanted in &animation.names {
                 if wanted == "all" {
                     chosen_ones.extend(choices.iter().cloned());
@@ -245,15 +253,15 @@ pub fn run_export_all(
     print(batch_summary(&report, out))
 }
 
-/// Draws a model into a PNG file; returns what it says about it.
 /// The animation a name asks for, among what can play on the model.
 fn chosen_animation(
     project: &ModelProject,
+    index: &AnimationIndex,
     model: &Model,
     file: &str,
     name: &str,
 ) -> Result<(AnimationInfo, Vec<Animation>)> {
-    let choices = project.animation_index().for_model(model, file);
+    let choices = index.for_model(model, file);
     let info = choices
         .iter()
         .find(|c| c.name == name)
@@ -313,6 +321,7 @@ pub fn run_anims(dir: &Path, file: &str, name: Option<&str>) -> Result<()> {
     print(list_animations(dir, file, name)?)
 }
 
+/// Draws a model into a PNG file; returns what it says about it.
 pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> Result<String> {
     let project = ModelProject::open(dir)?;
     let index = project.texture_index();
@@ -320,10 +329,16 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("{file} holds no model"))?;
+    // it reads the whole project, so only when asked, and once
+    let everything = if flags.animation.is_some() || flags.camera.is_some() {
+        project.animation_index()
+    } else {
+        AnimationIndex::default()
+    };
     let animation = flags
         .animation
         .as_deref()
-        .map(|name| chosen_animation(&project, &model, file, name))
+        .map(|name| chosen_animation(&project, &everything, &model, file, name))
         .transpose()?;
     let playing: Vec<&Animation> = animation.iter().flat_map(|(_, list)| list).collect();
     let more = pose::texture_names(&playing);
@@ -354,7 +369,7 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
     let camera = flags.view.map_or(camera, |v| camera.from(v));
     let camera = match &flags.camera {
         Some(name) => {
-            let cameras = project.animation_index().cameras(file);
+            let cameras = everything.cameras(file);
             let found = cameras
                 .iter()
                 .find(|c| &c.name == name)
@@ -380,20 +395,18 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
             .as_ref()
             .ok_or_else(|| anyhow!("--animated-png needs --animation"))?;
         let frames = info.frames.ceil().max(1.0) as usize;
-        let images: Vec<_> = (0..frames)
-            .map(|frame| {
-                let posed = pose::apply(&model, &playing, frame as f32);
-                render(
-                    &posed,
-                    &textures,
-                    &camera,
-                    &settings,
-                    flags.size.0,
-                    flags.size.1,
-                )
-            })
-            .collect();
-        write_png(out, &citrustool_model::image::encode_apng(&images, 30)?)?;
+        let png = citrustool_model::image::encode_apng(flags.size, frames, 30, |frame| {
+            let posed = pose::apply(&model, &playing, frame as f32);
+            render(
+                &posed,
+                &textures,
+                &camera,
+                &settings,
+                flags.size.0,
+                flags.size.1,
+            )
+        })?;
+        write_png(out, &png)?;
         return Ok(format!(
             "{}: {} of {} drawn to {}\n",
             model.name,
@@ -682,5 +695,12 @@ mod tests {
         asked.light_from = Some(FILE.into());
         let e = render_model(dir.path(), FILE, &lit, &asked).unwrap_err();
         assert!(e.to_string().contains("no light"));
+    }
+
+    #[test]
+    fn all_models_works_for_a_file_of_one() {
+        let dir = fixture();
+        let found = list_animations(dir.path(), FILE, Some("all")).unwrap();
+        assert!(found.starts_with("all:"), "{found}");
     }
 }

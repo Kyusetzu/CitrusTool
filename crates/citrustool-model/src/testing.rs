@@ -796,7 +796,12 @@ pub fn cgfx_lit() -> Vec<u8> {
     };
     let shot = camera(&mut f, 1);
     let turned = camera(&mut f, 2);
-    f.dict(0x14 + 8 + 5 * 8, &[("shot", shot), ("turned", turned)]);
+    let flat = camera(&mut f, 1);
+    f.u32(flat + 0xB8, 2);
+    f.dict(
+        0x14 + 8 + 5 * 8,
+        &[("shot", shot), ("turned", turned), ("flat", flat)],
+    );
     f.b
 }
 
@@ -838,5 +843,46 @@ pub fn cgfx_segments(segments: &[(f32, u32, bool, Vec<TestKey>)]) -> Vec<u8> {
     f.link(c, group);
     let a = f.animation("curve", 100.0, false, &[("Value", e)]);
     f.dict(0x14 + 8 + 9 * 8, &[("curve", a)]);
+    f.b
+}
+
+fn empty_file() -> File {
+    let mut f = File::default();
+    f.b.extend_from_slice(b"CGFX\xff\xfe\x14\x00");
+    f.b.resize(0x14, 0);
+    f.b.extend_from_slice(b"DATA");
+    f.b.resize(0x14 + 8 + 128, 0);
+    f
+}
+
+/// A small file that unpacks to a lot: one big curve, one element, named many times over.
+pub fn cgfx_aliased_animation(keys: usize, names: usize) -> Vec<u8> {
+    let mut f = empty_file();
+    let list: Vec<TestKey> = (0..keys)
+        .map(|k| [(k % 4000) as f32, 0.0, 0.0, 0.0])
+        .collect();
+    let curve = f.curve(7, true, 0, &list);
+    let c = f.element(0, "Value", 0, 1);
+    f.link(c, curve);
+    let e = c - 12;
+    let labels: Vec<String> = (0..names).map(|i| format!("v{i}")).collect();
+    let entries: Vec<(&str, usize)> = labels.iter().map(|l| (l.as_str(), e)).collect();
+    let a = f.animation("big", 100.0, false, &entries);
+    f.dict(0x14 + 8 + 9 * 8, &[("big", a)]);
+    f.b
+}
+
+/// A file of empty animations: which dictionary each is in (9 skeleton, 10 material), and its name.
+pub fn cgfx_named(animations: &[(usize, &str)]) -> Vec<u8> {
+    let mut f = empty_file();
+    let mut by_dict: BTreeMap<usize, Vec<(&str, usize)>> = BTreeMap::new();
+    for (dict, name) in animations {
+        let c = f.element(1, "Value", 0, 1);
+        let a = f.animation(name, 10.0, false, &[("Value", c - 12)]);
+        by_dict.entry(*dict).or_default().push((name, a));
+    }
+    for (dict, entries) in by_dict {
+        f.dict(0x14 + 8 + dict * 8, &entries);
+    }
     f.b
 }

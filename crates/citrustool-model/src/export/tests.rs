@@ -3,6 +3,7 @@
 use citrustool_texture::pica::Rgba;
 
 use super::*;
+use crate::anim::{Baked, Element, Value};
 use crate::render::{Texture, Textures};
 use crate::scene::{Bone, Material, Mesh, TextureMap};
 
@@ -39,6 +40,7 @@ fn model() -> (Model, Textures) {
         linear_mip: false,
     };
     let model = Model {
+        parts: Vec::new(),
         name: "cube one".into(),
         materials: vec![Material {
             name: "mat".into(),
@@ -583,4 +585,126 @@ fn an_export_writes_its_files() {
     assert_eq!(report.written.len(), 3);
     assert!(dir.path().join("cube_one.obj").is_file());
     assert!(dir.path().join("textures/skin_a.png").is_file());
+}
+
+fn moving_clip(name: &str, bone: &str, value: Value) -> Clip {
+    Clip {
+        name: name.into(),
+        frames: 1.0,
+        animations: vec![Animation {
+            name: name.into(),
+            kind: Kind::Skeletal,
+            frames: 1.0,
+            looping: false,
+            elements: vec![Element {
+                name: bone.into(),
+                value,
+            }],
+        }],
+    }
+}
+
+fn held_scale(v: f32) -> Value {
+    Value::Baked(Baked {
+        scale: vec![[v; 3]],
+        ..Baked::default()
+    })
+}
+
+#[test]
+fn clips_of_one_name_do_not_overwrite_each_other() {
+    let (m, t) = model();
+    let clips = [
+        moving_clip("wait", "root", held_scale(2.0)),
+        moving_clip("wait", "root", held_scale(3.0)),
+        moving_clip("a b", "root", held_scale(2.0)),
+        moving_clip("a_b", "root", held_scale(3.0)),
+    ];
+    for format in [Format::Dae, Format::Smd] {
+        let options = Options {
+            format,
+            ..Options::default()
+        };
+        let (out, _) = files_with(&m, &t, &options, &[], &clips).unwrap();
+        let mut names: Vec<&str> = out.iter().map(|o| o.path.as_str()).collect();
+        let all = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), all, "{names:?}");
+        assert_eq!(all, 6, "four clips, the model and its texture: {names:?}");
+    }
+}
+
+#[test]
+fn smd_puts_a_child_where_it_goes_though_it_cannot_hold_scale() {
+    let (m, t) = model();
+    let options = Options {
+        format: Format::Smd,
+        ..Options::default()
+    };
+    let clips = [moving_clip("grow", "root", held_scale(2.0))];
+    let (out, _) = files_with(&m, &t, &options, &[], &clips).unwrap();
+    let text = std::str::from_utf8(&named(&out, "_grow.smd").bytes).unwrap();
+    let last = text.rsplit("time 1\n").next().unwrap();
+    let arm: Vec<f32> = last
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .skip(1)
+        .map(|v| v.parse().unwrap())
+        .collect();
+    // two up from a root that doubles it: four from the root, whose own size SMD leaves out
+    assert!((arm[1] - 4.0).abs() < 1e-4, "{arm:?}");
+}
+
+#[test]
+fn a_clip_that_cannot_go_in_leaves_collapsed_vertices_as_the_game_has_them() {
+    let (mut m, t) = model();
+    m.meshes[0].collapsed = vec![crate::scene::Collapsed {
+        vertex: 0,
+        position: [7.0, 7.0, 7.0],
+        normal: [0.0, 1.0, 0.0],
+    }];
+    let mut clip = moving_clip("shine", "root", held_scale(2.0));
+    clip.animations[0].kind = Kind::Material;
+    let options = Options {
+        format: Format::Gltf,
+        ..Options::default()
+    };
+    let with = files_with(&m, &t, &options, &[], &[clip.clone()])
+        .unwrap()
+        .0;
+    let without = files(&m, &t, &options, &[]).unwrap().0;
+    assert_eq!(with[1].bytes, without[1].bytes);
+    let skeleton_off = Options {
+        skeleton: false,
+        ..options
+    };
+    let mut moving = clip;
+    moving.animations[0].kind = Kind::Skeletal;
+    let with = files_with(&m, &t, &skeleton_off, &[], &[moving]).unwrap().0;
+    let without = files(&m, &t, &skeleton_off, &[]).unwrap().0;
+    assert_eq!(with[1].bytes, without[1].bytes);
+}
+
+#[test]
+fn a_negative_scale_comes_back_from_what_fbx_writes() {
+    let m = [
+        [0.0, -1.0, 0.0, 1.0],
+        [-2.0, 0.0, 0.0, 2.0],
+        [0.0, 0.0, 1.0, 3.0],
+    ];
+    let (rotation, scale) = fbx::rotation_and_scale(&m);
+    let back = crate::cgfx::local_matrix(&crate::scene::Bone {
+        scale,
+        rotation: rotation.map(f32::to_radians),
+        translation: [1.0, 2.0, 3.0],
+        ..Default::default()
+    });
+    for r in 0..3 {
+        for c in 0..4 {
+            assert!((back[r][c] - m[r][c]).abs() < 1e-4, "{back:?}");
+        }
+    }
 }

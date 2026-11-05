@@ -1958,6 +1958,7 @@ mod tests {
             s.alpha_sources = [Source::Previous; 3];
         }
         Model {
+            parts: Vec::new(),
             name: "square".into(),
             meshes: vec![Mesh {
                 name: "a".into(),
