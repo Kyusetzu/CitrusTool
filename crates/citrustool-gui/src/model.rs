@@ -255,6 +255,9 @@ pub struct OpenModel {
     pub channel: Channel,
     pub show_textures: bool,
     pub status: Option<Status>,
+    pub import_options: ImportOptions,
+    /// The model as read, while a change not saved is showing in its place.
+    pub pristine: Option<(usize, Arc<Model>)>,
     /// An import being looked at, before it is saved.
     pub pending: Option<PendingImport>,
     /// Changes shown but not yet saved, for the model selected.
@@ -283,6 +286,8 @@ pub struct OpenModel {
 /// An import read and checked, shown in the view, and not yet in the project.
 pub struct PendingImport {
     pub file: PathBuf,
+    /// The file it was made from: saved over anything else, it would undo that.
+    pub source: Vec<u8>,
     pub bytes: Vec<u8>,
     pub report: ImportReport,
     pub summary: String,
@@ -477,6 +482,7 @@ impl ModelPane {
                 .and_then(|c| open.cameras.get(c))
                 .map(|c| (c.file.clone(), c.name.clone()));
             open.selected = open.selected.min(loaded.models.len() - 1);
+            open.pristine = None;
             open.pending = None;
             open.edits = Edits::default();
             open.models = loaded.models;
@@ -587,6 +593,8 @@ impl ModelPane {
             channel: Channel::Rgb,
             show_textures: false,
             status: None,
+            import_options: ImportOptions::default(),
+            pristine: None,
             pending: None,
             edits: Edits::default(),
             player: Player::new(loaded.animations.first().cloned().unwrap_or_default()),
@@ -613,6 +621,12 @@ impl ModelPane {
             return;
         };
         self.painter.restart();
+        // what was only showing goes: what is selected next must be what is in the file
+        if let Some((place, model)) = open.pristine.take()
+            && let Some(slot) = open.models.get_mut(place)
+        {
+            *slot = model;
+        }
         if let Some(own) = open.own_projection.take() {
             open.settings.projection = own;
         }
@@ -638,6 +652,11 @@ impl ModelPane {
             return;
         };
         change(&mut open.edits);
+        if open.pristine.is_none()
+            && let Some(model) = open.models.get(open.selected)
+        {
+            open.pristine = Some((open.selected, model.clone()));
+        }
         if let Some(model) = open.models.get_mut(open.selected) {
             patch::apply_to_model(Arc::make_mut(model), &open.edits);
         }
@@ -658,12 +677,21 @@ impl ModelPane {
             ));
             return;
         }
+        if !open.edits.is_empty() {
+            open.status = Some(Status::Error(
+                "Save or discard the changes first.".to_string(),
+            ));
+            return;
+        }
+        let options = open.import_options;
         let result = gltf_in::read_file(file).and_then(|read| {
-            let bytes = self.models.read(&open.path)?;
-            import(&bytes, &model.name, &read, &ImportOptions::default())
+            let source = self.models.read(&open.path)?;
+            let done = import(&source, &model.name, &read, &options)?;
+            Ok((source, done))
         });
         match result {
-            Ok(done) => {
+            Ok((source, done)) => {
+                open.pristine = Some((open.selected, model.clone()));
                 let summary = import_summary(&done.report);
                 // shown as a saved file would read
                 if let Ok(list) = citrustool_model::cgfx::models(&done.bytes)
@@ -676,6 +704,7 @@ impl ModelPane {
                 open.status = None;
                 open.pending = Some(PendingImport {
                     file: file.to_path_buf(),
+                    source,
                     bytes: done.bytes,
                     report: done.report,
                     summary,
@@ -697,6 +726,12 @@ impl ModelPane {
         if !pending.report.refused.is_empty() && !pending.without_refused {
             open.status = Some(Status::Error(
                 "Some meshes were refused: agree to go without them first.".to_string(),
+            ));
+            return;
+        }
+        if self.models.read(&open.path).ok().as_ref() != Some(&pending.source) {
+            open.status = Some(Status::Error(
+                "The file changed since this was read: import it again.".to_string(),
             ));
             return;
         }
@@ -761,6 +796,10 @@ impl ModelPane {
             return;
         };
         open.status = Some(match self.models.restore(&open.path) {
+            Ok(true) if self.models.texture_changed(&open.path) => Status::Info(format!(
+                "Put back {}. Its textures were changed too: changes after the first model change are gone.",
+                open.path
+            )),
             Ok(true) => Status::Info(format!("Put back {}", open.path)),
             Ok(false) => Status::Info("This file was not changed.".to_string()),
             Err(e) => Status::Error(format!("Cannot put it back: {e}")),

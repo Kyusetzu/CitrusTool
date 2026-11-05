@@ -383,6 +383,8 @@ impl PreparedMaterial {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct PreparedMesh {
+    /// Its place among the model's meshes.
+    pub source: usize,
     pub name: String,
     pub material: usize,
     pub positions: Vec<[f32; 3]>,
@@ -877,21 +879,21 @@ pub(crate) fn prepare(
             slots,
         });
     }
-    let chosen: Vec<&crate::scene::Mesh> = model
+    let chosen: Vec<(usize, &crate::scene::Mesh)> = model
         .meshes
         .iter()
         .enumerate()
         .filter(|(i, m)| !hidden.contains(i) && (options.hidden_meshes || m.visible))
         .filter(|(_, m)| !m.indices.is_empty())
-        .map(|(_, m)| m)
         .collect();
-    let mesh_names = unique(chosen.iter().map(|m| safe_name(&m.name)));
+    let mesh_names = unique(chosen.iter().map(|(_, m)| safe_name(&m.name)));
     let (up, s) = (options.up, options.scale);
     let skeleton = options.skeleton && options.format.holds_skeleton() && !model.bones.is_empty();
     let colors = options.vertex_colors && options.format.holds_vertex_colors();
     let mut meshes = Vec::new();
-    for (mesh, name) in chosen.into_iter().zip(mesh_names) {
+    for ((source, mesh), name) in chosen.into_iter().zip(mesh_names) {
         let mut out = PreparedMesh {
+            source,
             name: identifier(name, options.format),
             material: mesh.material,
             indices: mesh.indices.clone(),

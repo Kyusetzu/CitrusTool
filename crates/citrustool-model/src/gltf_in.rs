@@ -13,6 +13,10 @@ const MAX_VERTICES: usize = 1 << 20;
 const MAX_INDICES: usize = 1 << 24;
 /// How deep nodes may hang.
 const MAX_DEPTH: usize = 64;
+/// Nodes of a file: a node can name the same big mesh as many others do.
+const MAX_NODES: usize = 1 << 16;
+/// Vertices and indices of a whole file, for the same reason.
+const MAX_TOTAL: usize = 1 << 25;
 
 fn refuse(why: impl Into<String>) -> ModelError {
     ModelError::format("glTF", why)
@@ -32,6 +36,8 @@ pub struct GltfMesh {
     pub joints: Vec<[Option<usize>; 4]>,
     pub weights: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
+    /// Which mesh of the model it was exported from, if an editor left that in.
+    pub source: Option<usize>,
 }
 
 /// A file as read.
@@ -118,13 +124,30 @@ fn index(v: &Value) -> Option<usize> {
 /// Reads an accessor's elements as numbers. Integers come back as they are, or as 0 to 1 for a
 /// normalized accessor.
 fn accessor(root: &Value, bin: &[u8], i: usize, n: usize) -> Result<Vec<Vec<f32>>, ModelError> {
+    accessor_of(root, bin, i, n, true)
+}
+
+fn accessor_of(
+    root: &Value,
+    bin: &[u8],
+    i: usize,
+    n: usize,
+    float_allowed: bool,
+) -> Result<Vec<Vec<f32>>, ModelError> {
     let a = list(root, "accessors")
         .get(i)
         .ok_or_else(|| refuse("an accessor is missing"))?;
     if a.get("sparse").is_some() {
         return Err(refuse("sparse accessors are not read"));
     }
+    let kind = ["SCALAR", "VEC2", "VEC3", "VEC4"][n - 1];
+    if a["type"] != kind {
+        return Err(refuse(format!("an accessor is not of the type {kind}")));
+    }
     let code = a["componentType"].as_u64().unwrap_or(0);
+    if code == 5126 && !float_allowed {
+        return Err(refuse("an accessor of indices has the type float"));
+    }
     let size = match code {
         5120 | 5121 => 1,
         5122 | 5123 => 2,
@@ -138,7 +161,14 @@ fn accessor(root: &Value, bin: &[u8], i: usize, n: usize) -> Result<Vec<Vec<f32>
     let view = index(&a["bufferView"])
         .and_then(|v| list(root, "bufferViews").get(v))
         .ok_or_else(|| refuse("an accessor has no buffer view"))?;
+    if index(&view["buffer"]).unwrap_or(0) != 0 {
+        return Err(refuse("only one buffer is read: export as GLB"));
+    }
     let offset = index(&a["byteOffset"]).unwrap_or(0);
+    let length = index(&view["byteLength"]).unwrap_or(0);
+    if offset.checked_add(0).is_none_or(|o| o > length) {
+        return Err(refuse("an accessor leaves its buffer view"));
+    }
     let start = index(&view["byteOffset"])
         .unwrap_or(0)
         .checked_add(offset)
@@ -151,6 +181,9 @@ fn accessor(root: &Value, bin: &[u8], i: usize, n: usize) -> Result<Vec<Vec<f32>
             .and_then(|v| v.checked_add(size * n))
             .ok_or_else(|| refuse("an accessor leaves its buffer"))?,
     };
+    if offset.checked_add(needed).is_none_or(|e| e > length) {
+        return Err(refuse("an accessor leaves its buffer view"));
+    }
     let end = start
         .checked_add(needed)
         .ok_or_else(|| refuse("an accessor leaves its buffer"))?;
@@ -279,6 +312,9 @@ pub fn parse(json: &[u8], bin: &[u8]) -> Result<GltfFile, ModelError> {
         )));
     }
     let nodes = list(&root, "nodes");
+    if nodes.len() > MAX_NODES {
+        return Err(refuse("too many nodes"));
+    }
     let mut parents = vec![None; nodes.len()];
     for (i, node) in nodes.iter().enumerate() {
         for child in list(node, "children") {
@@ -314,6 +350,7 @@ pub fn parse(json: &[u8], bin: &[u8]) -> Result<GltfFile, ModelError> {
             }
         }
     }
+    let mut total = 0usize;
     for (n, node) in nodes.iter().enumerate() {
         let Some(mesh_at) = index(&node["mesh"]) else {
             continue;
@@ -342,6 +379,7 @@ pub fn parse(json: &[u8], bin: &[u8]) -> Result<GltfFile, ModelError> {
         };
         let mut mesh = GltfMesh {
             name,
+            source: index(&node["extras"]["citrustool"]["mesh"]),
             ..GltfMesh::default()
         };
         for primitive in list(source, "primitives") {
@@ -353,6 +391,10 @@ pub fn parse(json: &[u8], bin: &[u8]) -> Result<GltfFile, ModelError> {
                 world.as_ref(),
                 &mut mesh,
             )?;
+        }
+        total += mesh.positions.len() + mesh.indices.len();
+        if total > MAX_TOTAL {
+            return Err(refuse("too many vertices in all"));
         }
         out.meshes.push(mesh);
     }
@@ -428,7 +470,10 @@ fn join_primitive(
             mesh.uvs[set].extend(uv.iter().map(|u| [u[0], u[1]]));
         }
     }
-    let joints = get("JOINTS_0", 4)?.filter(|j| j.len() == count);
+    let joints = index(&a["JOINTS_0"])
+        .map(|i| accessor_of(root, bin, i, 4, false))
+        .transpose()?
+        .filter(|j| j.len() == count);
     let weights = get("WEIGHTS_0", 4)?.filter(|w| w.len() == count);
     if let (Some(table), Some(joints), Some(weights)) = (joints_of, joints, weights) {
         if mesh.joints.len() == start {
@@ -453,7 +498,7 @@ fn join_primitive(
         }
     }
     let list_of: Vec<u32> = match index(&primitive["indices"]) {
-        Some(i) => accessor(root, bin, i, 1)?
+        Some(i) => accessor_of(root, bin, i, 1, false)?
             .iter()
             .map(|v| v[0] as u32)
             .collect(),
@@ -637,5 +682,64 @@ mod tests {
                 let _ = parse(json, bin);
             }
         }
+    }
+
+    #[test]
+    fn accessors_must_be_what_they_are_used_as() {
+        let message = |change: &dyn Fn(&mut Value)| with(change).unwrap_err().to_string();
+        assert!(message(&|r| r["accessors"][0]["type"] = "VEC2".into()).contains("type"));
+        assert!(
+            message(&|r| {
+                let at = r["meshes"][0]["primitives"][0]["indices"].as_u64().unwrap() as usize;
+                r["accessors"][at]["componentType"] = 5126.into();
+            })
+            .contains("type")
+        );
+        assert!(message(&|r| r["bufferViews"][0]["buffer"] = 1.into()).contains("buffer"));
+        assert!(
+            message(&|r| {
+                let at = r["accessors"][0]["bufferView"].as_u64().unwrap() as usize;
+                r["bufferViews"][at]["byteLength"] = 1.into();
+            })
+            .contains("view")
+        );
+    }
+
+    #[test]
+    fn many_nodes_of_one_mesh_do_not_add_up_without_end() {
+        let r = with(|r| {
+            let node = r["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n.get("mesh").is_some())
+                .unwrap()
+                .clone();
+            let nodes = r["nodes"].as_array_mut().unwrap();
+            for _ in 0..70_000 {
+                nodes.push(node.clone());
+            }
+        });
+        assert!(r.unwrap_err().to_string().contains("too many"));
+    }
+
+    #[test]
+    fn a_primitive_without_weights_leaves_the_mesh_short_of_them() {
+        // the import refuses a mesh whose counts differ, so the reader must not pretend
+        let file = with(|r| {
+            let primitive = r["meshes"][0]["primitives"][0].clone();
+            let mut plain = primitive.clone();
+            plain["attributes"]
+                .as_object_mut()
+                .unwrap()
+                .remove("JOINTS_0");
+            r["meshes"][0]["primitives"]
+                .as_array_mut()
+                .unwrap()
+                .push(plain);
+        })
+        .unwrap();
+        let m = &file.meshes[0];
+        assert!(m.joints.len() < m.positions.len());
     }
 }

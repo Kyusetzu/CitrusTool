@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use crate::ModelError;
 use crate::bin::Reader;
 use crate::cgfx::{self, determinant, rotate, transform};
-use crate::export::{invert, safe_name, unique};
+use crate::export::{invert, normalized, safe_name, unique};
 use crate::gltf_in::{GltfFile, GltfMesh};
 use crate::patch::{Patch, checked, model_at};
 use crate::scene::{self, Mapping, Model};
@@ -126,14 +126,22 @@ struct Shape {
     stride: usize,
     attrs: Vec<Attr>,
     subs: Vec<Sub>,
+    /// A bone index that stands for all vertices, in place of an attribute.
+    fixed_bone: Option<usize>,
 }
 
 fn read_shape(r: &Reader, at: usize) -> Option<Shape> {
     let mut stream = None;
+    let mut fixed_bone = None;
     for s in r.pointers(at + 0x38)? {
         match r.u32(s)? {
             INTERLEAVED if stream.is_none() => stream = Some(s),
-            CONSTANT => {}
+            CONSTANT => {
+                if r.u32(s + 4)? == NAME_BONE {
+                    let (_, first) = r.list(s + 0x18, 4)?;
+                    fixed_bone = Some(r.f32(first)? as usize);
+                }
+            }
             _ => return None,
         }
     }
@@ -184,7 +192,60 @@ fn read_shape(r: &Reader, at: usize) -> Option<Shape> {
         stride,
         attrs,
         subs,
+        fixed_bone,
     })
+}
+
+/// The places of a name: the exact one if any, else what it was before an editor's suffix.
+fn find_name(names: &[String], wanted: &str) -> Vec<usize> {
+    let of = |name: &str| -> Vec<usize> {
+        names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| *n == name)
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let exact = of(wanted);
+    if exact.is_empty() {
+        of(without_editor_suffix(wanted))
+    } else {
+        exact
+    }
+}
+
+/// An attribute of a kind nothing here writes: its values would be lost.
+fn unknown_attribute(attrs: &[Attr]) -> Option<u32> {
+    attrs.iter().map(|a| a.name).find(|n| *n > NAME_WEIGHT)
+}
+
+/// Whether all but the given meshes of a model, and all other models, read as they did.
+fn same_except(old: &[u8], new: &[u8], name: &str, touched: &[usize]) -> Result<(), String> {
+    let read = |bytes: &[u8]| cgfx::models(bytes).map_err(|e| e.to_string());
+    let (before, after) = (read(old)?, read(new)?);
+    if before.len() != after.len() {
+        return Err("a model is gone".to_string());
+    }
+    // by their text, so that a NaN in a file counts as the same
+    let same =
+        |a: &dyn std::fmt::Debug, b: &dyn std::fmt::Debug| format!("{a:?}") == format!("{b:?}");
+    for (a, b) in before.iter().zip(&after) {
+        if a.name != name {
+            if !same(a, b) {
+                return Err(format!("the model {} changed", a.name));
+            }
+            continue;
+        }
+        if !same(&a.bones, &b.bones) || !same(&a.materials, &b.materials) {
+            return Err("its bones or materials changed".to_string());
+        }
+        for (i, (m, n)) in a.meshes.iter().zip(&b.meshes).enumerate() {
+            if !touched.contains(&i) && !same(m, n) {
+                return Err(format!("the mesh {} changed", m.name));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn broken() -> ModelError {
@@ -368,6 +429,17 @@ fn take_vertices(
             ];
         }
     }
+    let mapped: Vec<usize> = channels_of(material).iter().map(|(set, _)| *set).collect();
+    for set in 0..3usize {
+        if has(NAME_UV + set as u32) && !mapped.contains(&set) {
+            notes.push(format!(
+                "no map uses UV set {set}, so nothing brings it back: it is zero"
+            ));
+        }
+    }
+    if has(NAME_TANGENT) {
+        notes.push("tangents are worked out anew from UV set 0".to_string());
+    }
     // bones: the strongest the layout holds, in the steps it has
     let skinned = shape.subs.iter().any(|s| !s.palette.is_empty()) && !model.bones.is_empty();
     if !skinned {
@@ -376,14 +448,19 @@ fn take_vertices(
     if mesh.joints.is_empty() {
         return Err("it has no weights: bind it to the skeleton".to_string());
     }
+    if mesh.joints.len() != mesh.positions.len() || mesh.weights.len() != mesh.positions.len() {
+        return Err("only part of it has weights: bind all of it to the skeleton".to_string());
+    }
     let smooth = shape.subs.iter().any(|s| s.smooth);
-    let room = shape
-        .attrs
-        .iter()
-        .find(|a| a.name == NAME_BONE)
-        .map_or(1, |a| a.elements);
+    let elements = |name: u32| {
+        shape
+            .attrs
+            .iter()
+            .find(|a| a.name == name)
+            .map_or(1, |a| a.elements)
+    };
     let room = if smooth && shape.attrs.iter().any(|a| a.name == NAME_WEIGHT) {
-        room
+        elements(NAME_BONE).min(elements(NAME_WEIGHT))
     } else {
         1
     };
@@ -397,7 +474,8 @@ fn take_vertices(
             let Some(j) = mesh.joints[i][e] else { continue };
             let name = &file.bones[j].0;
             let bone = *bone_names
-                .get(without_editor_suffix(name))
+                .get(name.as_str())
+                .or_else(|| bone_names.get(without_editor_suffix(name)))
                 .ok_or_else(|| format!("it uses the bone {name}, which the model does not have"))?;
             match found.iter_mut().find(|(b, _)| *b == bone) {
                 Some((_, share)) => *share += mesh.weights[i][e],
@@ -431,10 +509,13 @@ fn take_vertices(
 /// Which sub-mesh can hold a triangle.
 fn sub_for(subs: &[Sub], vertices: &[Vertex], t: &[u32]) -> Option<usize> {
     subs.iter().position(|s| {
-        t.iter().all(|&i| {
-            let v = &vertices[i as usize];
-            v.bones[..v.count].iter().all(|b| s.palette.contains(b))
-        })
+        // a part without faces could not draw it, and a rigid one holds one bone a vertex
+        !s.descriptors.is_empty()
+            && t.iter().all(|&i| {
+                let v = &vertices[i as usize];
+                (s.smooth || v.count <= 1)
+                    && v.bones[..v.count].iter().all(|b| s.palette.contains(b))
+            })
     })
 }
 
@@ -475,7 +556,11 @@ fn fitting_scale(attr: &Attr, values: impl Iterator<Item = f32>) -> Result<f32, 
 fn put_number(out: &mut [u8], attr: &Attr, scale: f32, e: usize, value: f32) {
     let at = attr.offset + attr.size() * e;
     match attr.range() {
-        None => out[at..at + 4].copy_from_slice(&value.to_le_bytes()),
+        // the reader multiplies every kind by its scale, floats too
+        None => {
+            let stored = if scale != 0.0 { value / scale } else { value };
+            out[at..at + 4].copy_from_slice(&stored.to_le_bytes());
+        }
         Some((lo, hi)) => {
             let stored = if scale != 0.0 { value / scale } else { 0.0 };
             let stored = stored.round().clamp(lo, hi);
@@ -559,7 +644,18 @@ fn encode(
                 let bone = if shape.attrs.iter().any(|a| a.name == NAME_BONE) {
                     v.bones[0]
                 } else {
-                    s.palette[0]
+                    // one bone stands for all of them: a vertex on another cannot be said
+                    let only = *s
+                        .palette
+                        .get(shape.fixed_bone.unwrap_or(0))
+                        .ok_or_else(|| "its bone list is broken".to_string())?;
+                    if v.count > 0 && v.bones[0] != only {
+                        return Err(format!(
+                            "a vertex is on the bone {}, but all of this mesh hang on {}",
+                            model.bones[v.bones[0]].name, model.bones[only].name
+                        ));
+                    }
+                    only
                 };
                 let world = &model.bones[bone].world;
                 if determinant(world).abs() < 1e-12 {
@@ -570,8 +666,9 @@ fn encode(
                 }
                 let back = invert(world);
                 p = transform(&back, p);
-                n = rotate(&back, n);
-                t = rotate(&back, t);
+                // of unit length whatever the bone's scale: the format's scale is made for that
+                n = normalized(rotate(&back, n));
+                t = normalized(rotate(&back, t));
             }
             Ok(([p[0] - offset[0], p[1] - offset[1], p[2] - offset[2]], n, t))
         })
@@ -687,6 +784,15 @@ impl Tail {
                 "the file has no image block to grow".to_string(),
             ));
         }
+        // it must be last: growing it would take in what follows
+        let end = image + r.u32(image + 4).ok_or_else(broken)? as usize;
+        if r.slice(end, r.len().checked_sub(end).ok_or_else(broken)?)
+            .is_none_or(|rest| rest.iter().any(|b| *b != 0))
+        {
+            return Err(ModelError::Export(
+                "something follows the image block, so it cannot grow".to_string(),
+            ));
+        }
         Ok(Tail { image })
     }
 
@@ -709,6 +815,57 @@ fn link(p: &mut Patch, field: usize, target: usize) -> Result<(), ModelError> {
     p.u32(field, (target as i64 - field as i64) as u32)
 }
 
+/// A buffer in use, and the field that links to it.
+#[derive(Clone, Copy)]
+struct Buffer {
+    field: usize,
+    start: usize,
+    end: usize,
+}
+
+/// Every vertex and index buffer of every model of the file.
+fn all_buffers(r: &Reader) -> Option<Vec<Buffer>> {
+    let data = cgfx::data_block(r).ok()?;
+    let mut out = Vec::new();
+    let mut add = |field: usize, list: usize| -> Option<()> {
+        let (len, start) = r.list(list, 1)?;
+        out.push(Buffer {
+            field,
+            start,
+            end: start.checked_add(len)?,
+        });
+        Some(())
+    };
+    for (_, model) in r.dict(data + 8)? {
+        // particle sets have no shapes to speak of
+        let Some(shapes) = r.pointers(model + 0xC4) else {
+            continue;
+        };
+        for shape in shapes {
+            for s in r.pointers(shape + 0x38)? {
+                if r.u32(s)? == INTERLEAVED {
+                    add(s + 0x18, s + 0x14)?;
+                }
+            }
+            for sub in r.pointers(shape + 0x2C)? {
+                for face in r.pointers(sub + 0xC)? {
+                    for d in r.pointers(face)? {
+                        add(d + 0xC, d + 8)?;
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whether something other than `field` reads any of these bytes.
+fn shared(buffers: &[Buffer], field: usize, start: usize, end: usize) -> bool {
+    buffers
+        .iter()
+        .any(|b| b.field != field && b.start < end && start < b.end)
+}
+
 fn no_room() -> ModelError {
     ModelError::Export("it is larger, and the file has no image block to grow".to_string())
 }
@@ -718,14 +875,15 @@ fn write_shape(
     r: &Reader,
     p: &mut Patch,
     tail: Option<&Tail>,
+    buffers: &[Buffer],
     shape: &Shape,
     e: &Encoded,
     positions: &[[f32; 3]],
-) -> Result<Level, ModelError> {
-    let mut appended = 0;
+) -> Result<(Level, usize), ModelError> {
+    let (mut appended, mut freed) = (0, 0);
     // vertices
     let (old, start) = r.list(shape.stream + 0x14, 1).ok_or_else(broken)?;
-    if e.vertices.len() <= old {
+    if e.vertices.len() <= old && !shared(buffers, shape.stream + 0x18, start, start + old) {
         p.bytes
             .get_mut(start..start + e.vertices.len())
             .ok_or_else(broken)?
@@ -734,6 +892,7 @@ fn write_shape(
         let at = tail.ok_or_else(no_room)?.append(p, &e.vertices)?;
         link(p, shape.stream + 0x18, at)?;
         appended += e.vertices.len();
+        freed += old;
     }
     p.u32(shape.stream + 0x14, e.vertices.len() as u32)?;
     // indices: all a sub-mesh's triangles in its first descriptor
@@ -760,7 +919,10 @@ fn write_shape(
                 return Err(broken());
             };
             let (old, start) = r.list(d + 8, 1).ok_or_else(broken)?;
-            if data.len() <= old && (format == INDEX_UBYTE || start % 2 == 0) {
+            if data.len() <= old
+                && (format == INDEX_UBYTE || start % 2 == 0)
+                && !shared(buffers, d + 0xC, start, start + old)
+            {
                 p.bytes
                     .get_mut(start..start + data.len())
                     .ok_or_else(broken)?
@@ -769,6 +931,7 @@ fn write_shape(
                 let at = tail.ok_or_else(no_room)?.append(p, &data)?;
                 link(p, d + 0xC, at)?;
                 appended += data.len();
+                freed += old;
             }
             p.u32(d, format)?;
             // what is written is a list, whatever it was
@@ -799,11 +962,14 @@ fn write_shape(
         p.floats(boxed + 0x10, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])?;
         p.floats(boxed + 0x34, &[hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]])?;
     }
-    Ok(if appended == 0 {
-        Level::InPlace
-    } else {
-        Level::Appended(appended)
-    })
+    Ok((
+        if appended == 0 {
+            Level::InPlace
+        } else {
+            Level::Appended(appended)
+        },
+        freed,
+    ))
 }
 
 /// Brings the file's meshes into the model `name` of a CGFX file. Meshes that cannot go in are in
@@ -832,7 +998,8 @@ pub fn import(
     let flip_v = options.flip_v.or(file.flip_v).unwrap_or(false);
     let shapes = r.pointers(at + 0xC4).ok_or_else(broken)?;
     let meshes = r.pointers(at + 0xB4).ok_or_else(broken)?;
-    let mesh_names = exported_names(model.meshes.iter().map(|m| m.name.as_str()));
+    // as they are: two meshes of one name must be seen as two, and not told apart by a guess
+    let mesh_names: Vec<String> = model.meshes.iter().map(|m| safe_name(&m.name)).collect();
     let bone_names: HashMap<String, usize> =
         exported_names(model.bones.iter().map(|b| b.name.as_str()))
             .into_iter()
@@ -855,30 +1022,51 @@ pub fn import(
         bytes: bytes.to_vec(),
     };
     let tail = Tail::new(&r).ok();
-    // glTF splits a mesh with several materials: its primitives have been joined by node, and
-    // nodes of one name are one mesh too
-    let mut wanted: Vec<GltfMesh> = Vec::new();
+    let buffers = all_buffers(&r).ok_or_else(broken)?;
+    let mut unused = 0;
+    // nodes of one mesh, as an editor can split it by material, come together under their target
+    let mut wanted: Vec<(usize, GltfMesh)> = Vec::new();
     for mesh in &file.meshes {
-        let base = without_editor_suffix(&mesh.name);
-        match wanted.iter_mut().find(|m| m.name == base) {
-            Some(known) => join(known, mesh),
-            None => {
-                let mut own = mesh.clone();
-                own.name = base.to_string();
-                wanted.push(own);
+        // what the export wrote, if the name still goes with it: an export numbers names alike
+        let source = mesh.source.filter(|i| {
+            let plain = without_editor_suffix(&mesh.name);
+            let numbered = plain
+                .rsplit_once('_')
+                .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .map_or(plain, |(base, _)| base);
+            mesh_names
+                .get(*i)
+                .is_some_and(|n| n == plain || n == numbered)
+        });
+        let found = source.map_or_else(|| find_name(&mesh_names, &mesh.name), |i| vec![i]);
+        let place = match found[..] {
+            [place] => place,
+            [] => {
+                report.refused.push((
+                    mesh.name.clone(),
+                    "the model has no mesh of this name".to_string(),
+                ));
+                continue;
             }
+            _ => {
+                report.refused.push((
+                    mesh.name.clone(),
+                    "several meshes of the model have this name".to_string(),
+                ));
+                continue;
+            }
+        };
+        match wanted.iter_mut().find(|(p, _)| *p == place) {
+            Some((_, known)) => join(known, mesh),
+            None => wanted.push((place, mesh.clone())),
         }
     }
     check_skeleton(&model, file, back, &bone_names, &mut report);
     let mut done = vec![false; model.meshes.len()];
-    for mesh in &wanted {
-        let Some(place) = mesh_names.iter().position(|n| *n == mesh.name) else {
-            report.refused.push((
-                mesh.name.clone(),
-                "the model has no mesh of this name".to_string(),
-            ));
-            continue;
-        };
+    let mut touched = Vec::new();
+    let mut expected: Vec<(usize, usize, [f32; 3], [f32; 3])> = Vec::new();
+    for (place, mesh) in &wanted {
+        let place = *place;
         done[place] = true;
         let old = &model.meshes[place];
         let shape_number = r.i32(meshes[place] + 0x18).ok_or_else(broken)?;
@@ -886,6 +1074,7 @@ pub fn import(
         let vertices = (old.positions.len(), mesh.positions.len());
         if mesh.indices.is_empty() {
             p.u8(meshes[place] + 0x24, 0)?;
+            touched.push(place);
             report.done.push(MeshReport {
                 name: mesh.name.clone(),
                 vertices,
@@ -914,6 +1103,13 @@ pub fn import(
             ));
             continue;
         };
+        if let Some(kind) = unknown_attribute(&shape.attrs) {
+            report.refused.push((
+                mesh.name.clone(),
+                format!("it holds an attribute of a kind not written here ({kind})"),
+            ));
+            continue;
+        }
         let offset = r.vec3(shape_at + 0x20).ok_or_else(broken)?;
         let mut notes = Vec::new();
         let material = &model.materials[old.material];
@@ -942,8 +1138,19 @@ pub fn import(
         };
         // a mesh that cannot be written leaves the file as it was
         let snapshot = p.bytes.clone();
-        let level = match write_shape(&r, &mut p, tail.as_ref(), &shape, &encoded, &positions) {
-            Ok(level) => level,
+        let level = match write_shape(
+            &r,
+            &mut p,
+            tail.as_ref(),
+            &buffers,
+            &shape,
+            &encoded,
+            &positions,
+        ) {
+            Ok((level, freed)) => {
+                unused += freed;
+                level
+            }
             Err(e) => {
                 p.bytes = snapshot;
                 report.refused.push((mesh.name.clone(), e.to_string()));
@@ -961,6 +1168,15 @@ pub fn import(
                  game does not read it from the file"
             ));
         }
+        touched.push(place);
+        let (mut lo, mut hi) = (positions[0], positions[0]);
+        for q in &positions {
+            for i in 0..3 {
+                lo[i] = lo[i].min(q[i]);
+                hi[i] = hi[i].max(q[i]);
+            }
+        }
+        expected.push((place, mesh.indices.len(), lo, hi));
         report.done.push(MeshReport {
             name: mesh.name.clone(),
             vertices,
@@ -976,22 +1192,72 @@ pub fn import(
         .filter(|(_, d)| !**d)
         .map(|(m, _)| m.name.clone())
         .collect();
-    // nothing to read back beyond what patching checks, and a mesh must read as it was meant
+    if unused > 0 {
+        report.notes.push(format!(
+            "{unused} bytes of the old buffers stay unused in the file; Restore original, then an \
+             import, leaves them out"
+        ));
+    }
     let out = checked(bytes, p.bytes)?;
+    // what was not asked for is as it was, and what was asked for is where it was meant to go
+    same_except(bytes, &out, name, &touched)
+        .map_err(|why| ModelError::Export(format!("the import would damage the file: {why}")))?;
+    let back = cgfx::models(&out)?
+        .into_iter()
+        .find(|m| m.name == name)
+        .ok_or_else(broken)?;
+    for (place, indices, lo, hi) in expected {
+        let mesh = back.meshes.get(place).ok_or_else(broken)?;
+        let (Some(first), true) = (mesh.positions.first(), mesh.indices.len() == indices) else {
+            return Err(ModelError::Export(format!(
+                "the mesh {} would not read back",
+                mesh.name
+            )));
+        };
+        let (mut l, mut h) = (*first, *first);
+        for q in &mesh.positions {
+            for i in 0..3 {
+                l[i] = l[i].min(q[i]);
+                h[i] = h[i].max(q[i]);
+            }
+        }
+        // a coarse format rounds, a little: a hundredth of the mesh's size and a little more
+        let size = (0..3).map(|i| hi[i] - lo[i]).fold(0.0, f32::max);
+        let room = size * 0.01 + 1e-3;
+        if (0..3).any(|i| (l[i] - lo[i]).abs() > room || (h[i] - hi[i]).abs() > room) {
+            return Err(ModelError::Export(format!(
+                "the mesh {} would not read back where it was meant to go",
+                mesh.name
+            )));
+        }
+    }
     Ok(Imported { bytes: out, report })
 }
 
 fn join(known: &mut GltfMesh, more: &GltfMesh) {
-    let start = known.positions.len() as u32;
-    known.positions.extend_from_slice(&more.positions);
-    known.normals.extend_from_slice(&more.normals);
-    known.colors.extend_from_slice(&more.colors);
-    for (a, b) in known.uvs.iter_mut().zip(&more.uvs) {
-        a.extend_from_slice(b);
+    let start = known.positions.len();
+    let count = more.positions.len();
+    /// Only what covers all of `more` and carries on from all before: anything else would land on
+    /// other vertices. A list left short stays short, and its first vertices keep their values.
+    fn carry<T: Clone>(list: &mut Vec<T>, more: &[T], start: usize, count: usize) {
+        if list.len() == start && more.len() == count {
+            list.extend_from_slice(more);
+        }
     }
-    known.joints.extend_from_slice(&more.joints);
-    known.weights.extend_from_slice(&more.weights);
-    known.indices.extend(more.indices.iter().map(|i| i + start));
+    carry(&mut known.normals, &more.normals, start, count);
+    carry(&mut known.colors, &more.colors, start, count);
+    if known.uvs.len() < more.uvs.len() && start == 0 {
+        known.uvs.resize(more.uvs.len(), Vec::new());
+    }
+    for (a, b) in known.uvs.iter_mut().zip(&more.uvs) {
+        carry(a, b, start, count);
+    }
+    carry(&mut known.joints, &more.joints, start, count);
+    carry(&mut known.weights, &more.weights, start, count);
+    known.positions.extend_from_slice(&more.positions);
+    known
+        .indices
+        .extend(more.indices.iter().map(|i| i + start as u32));
 }
 
 /// Says so if the file's skeleton stands elsewhere than the game's: the game uses its own.
@@ -1006,7 +1272,10 @@ fn check_skeleton(
     let size = (0..3).map(|i| hi[i] - lo[i]).fold(0.0, f32::max).max(1e-3);
     let mut moved = Vec::new();
     for (name, place) in &file.bones {
-        let Some(&bone) = bone_names.get(without_editor_suffix(name)) else {
+        let Some(&bone) = bone_names
+            .get(name.as_str())
+            .or_else(|| bone_names.get(without_editor_suffix(name)))
+        else {
             continue;
         };
         let world = &model.bones[bone].world;

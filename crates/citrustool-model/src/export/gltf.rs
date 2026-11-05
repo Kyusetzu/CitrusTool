@@ -440,8 +440,9 @@ fn build(
         };
         roots.push(nodes.len());
         nodes.push(format!(
-            "{{\"name\":{},\"mesh\":{i}{skin}}}",
-            json_string(&mesh.name)
+            "{{\"name\":{},\"mesh\":{i}{skin},\"extras\":{{\"citrustool\":{{\"mesh\":{}}}}}}}",
+            json_string(&mesh.name),
+            mesh.source
         ));
     }
     let scene_nodes: Vec<String> = roots.iter().map(|r| r.to_string()).collect();

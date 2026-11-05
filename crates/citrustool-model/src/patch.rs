@@ -216,6 +216,12 @@ fn edit_map(r: &Reader, p: &mut Patch, material: usize, e: &MapEdit) -> Result<(
     if e.unit > 2 {
         return Err(refuse(format!("a material has no texture unit {}", e.unit)));
     }
+    if r.pointer(material + 0x274 + 4 * e.unit).is_none() {
+        return Err(refuse(format!(
+            "{} has no map on texture unit {}",
+            e.material, e.unit
+        )));
+    }
     let coord = material + 0x16C + 88 * e.unit;
     let map = TextureMap {
         scale: e.scale,
@@ -507,5 +513,23 @@ mod tests {
         let mut shown = cgfx::models(&bytes).unwrap().remove(0);
         apply_to_model(&mut shown, &edits);
         assert_eq!(shown, saved);
+    }
+
+    #[test]
+    fn a_transform_of_a_unit_without_a_map_is_refused() {
+        let e = Edits {
+            maps: vec![MapEdit {
+                material: "skin_material".into(),
+                unit: 2,
+                scale: [1.0, 1.0],
+                rotation: 0.0,
+                translation: [0.0, 0.0],
+            }],
+            ..Edits::default()
+        };
+        let why = edit(&testing::cgfx_model(), "thing", &e)
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("no map"), "{why}");
     }
 }

@@ -103,8 +103,18 @@ pub fn run_import(dir: &Path, folder_path: &Path, apply: bool) -> Result<()> {
 
 pub fn run_restore(dir: &Path, file: &str) -> Result<()> {
     let project = open(dir)?;
+    let model_changed = dir
+        .join(citrustool_model::project::ORIGINALS)
+        .join(file)
+        .is_file();
     print(if project.restore(file)? {
-        format!("restored {file} as unpacked\n")
+        let note = if model_changed {
+            "Its model was changed too: that tool's original is as it was, and `model restore` \
+             would bring it back.\n"
+        } else {
+            ""
+        };
+        format!("restored {file} as unpacked\n{note}")
     } else {
         format!("{file} is as unpacked already\n")
     })

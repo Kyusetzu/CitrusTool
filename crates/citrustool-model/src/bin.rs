@@ -16,6 +16,14 @@ impl<'a> Reader<'a> {
         self.bytes.get(at..at.checked_add(len)?)
     }
 
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
     pub fn u8(&self, at: usize) -> Option<u8> {
         self.bytes.get(at).copied()
     }

@@ -383,3 +383,263 @@ fn without_a_block_to_grow_a_larger_mesh_is_refused_and_a_smaller_one_fits() {
     assert!(grown.report.refused[0].1.contains("no image block"));
     assert_eq!(grown.bytes, bytes, "left as it was");
 }
+
+/// Points `from`'s vertex data at `to`'s, as a file can.
+fn with_shared_buffer(bytes: &mut [u8], from: usize, to: usize) {
+    let r = Reader::new(bytes);
+    let at = model_at(&r, "thing").unwrap();
+    let shapes = r.pointers(at + 0xC4).unwrap();
+    let stream = |s: usize| {
+        r.pointers(shapes[s] + 0x38)
+            .unwrap()
+            .into_iter()
+            .find(|v| r.u32(*v) == Some(INTERLEAVED))
+            .unwrap()
+    };
+    let (a, b) = (stream(from), stream(to));
+    let (len, start) = r.list(b + 0x14, 1).unwrap();
+    let rel = (start as i64 - (a + 0x18) as i64) as u32;
+    let _ = len;
+    bytes[a + 0x18..a + 0x1C].copy_from_slice(&rel.to_le_bytes());
+}
+
+#[test]
+fn a_buffer_another_mesh_also_reads_is_not_written_over() {
+    let mut bytes = testing::cgfx_model();
+    with_shared_buffer(&mut bytes, 1, 0);
+    let before = cgfx::models(&bytes).unwrap().remove(0);
+    let mut file = exported(&glb());
+    file.meshes.retain(|m| m.name == "arm");
+    for p in &mut file.meshes[0].positions {
+        p[0] += 3.0;
+    }
+    let done = import(&bytes, "thing", &file, &ImportOptions::default()).unwrap();
+    let after = cgfx::models(&done.bytes).unwrap().remove(0);
+    assert_eq!(after.meshes[1].positions, before.meshes[1].positions);
+    assert!(matches!(done.report.done[0].level, Level::Appended(_)));
+    assert!(
+        (after.meshes[0].positions[0][0] - before.meshes[0].positions[0][0] - 3.0).abs() < 1e-3
+    );
+}
+
+#[test]
+fn two_meshes_of_one_name_are_told_apart_by_what_the_export_wrote_or_refused() {
+    let mut model = original();
+    model.meshes[0].name = "sam".into();
+    model.meshes[1].name = "sam".into();
+    model.meshes[0].visible = false;
+    let (out, _) = files(
+        &model,
+        &Textures::default(),
+        &Options {
+            format: Format::Glb,
+            ..Options::default()
+        },
+        &[],
+    )
+    .unwrap();
+    let (json, bin) = glb_of(&out[0].bytes);
+    let read = crate::gltf_in::parse(json, bin).unwrap();
+    let same = read.meshes.iter().find(|m| m.name == "sam").unwrap();
+    assert_eq!(same.source, Some(1), "the shown one");
+    // and it reaches the shown one, not the hidden one of that name
+    let done = import(
+        &bytes_named_same(),
+        "thing",
+        &read,
+        &ImportOptions::default(),
+    )
+    .unwrap();
+    assert!(done.report.refused.is_empty(), "{:?}", done.report.refused);
+    assert!(
+        done.report.untouched.contains(&"sam".to_string()),
+        "{:?}",
+        done.report
+    );
+    // without that, a name that fits two meshes is not guessed at
+    let mut bytes = testing::cgfx_model();
+    let names = bytes.windows(4).position(|w| w == b"arm\0").unwrap();
+    let body = bytes.windows(5).position(|w| w == b"body\0").unwrap();
+    bytes[names..names + 4].copy_from_slice(b"abc\0");
+    bytes[body..body + 5].copy_from_slice(b"abc\0\0");
+    let mut file = exported(&glb());
+    file.meshes.retain(|m| m.name == "arm");
+    file.meshes[0].name = "abc".into();
+    file.meshes[0].source = None;
+    let done = import(&bytes, "thing", &file, &ImportOptions::default());
+    if let Ok(done) = done {
+        assert!(
+            done.report
+                .refused
+                .iter()
+                .any(|(_, why)| why.contains("several")),
+            "{:?}",
+            done.report
+        );
+    }
+}
+
+#[test]
+fn a_mesh_with_weights_on_part_of_it_is_refused_not_a_panic() {
+    let mut file = exported(&glb());
+    let arm = file.meshes.iter_mut().find(|m| m.name == "arm").unwrap();
+    arm.joints.pop();
+    let report = run(&file).report;
+    assert!(
+        report
+            .refused
+            .iter()
+            .any(|(n, why)| n == "arm" && why.contains("weights")),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn joined_meshes_keep_each_attribute_on_its_own_vertices() {
+    let mut first = GltfMesh {
+        positions: vec![[0.0; 3]; 2],
+        ..GltfMesh::default()
+    };
+    let second = GltfMesh {
+        positions: vec![[1.0; 3]; 2],
+        normals: vec![[0.0, 1.0, 0.0]; 2],
+        colors: vec![[1.0; 4]; 2],
+        uvs: vec![vec![[0.5; 2]; 2]],
+        ..GltfMesh::default()
+    };
+    join(&mut first, &second);
+    assert_eq!(first.positions.len(), 4);
+    assert!(first.normals.is_empty() || first.normals.len() == 4);
+    assert!(first.colors.is_empty() || first.colors.len() == 4);
+    let mut third = second.clone();
+    join(
+        &mut third,
+        &GltfMesh {
+            positions: vec![[2.0; 3]; 1],
+            ..GltfMesh::default()
+        },
+    );
+    assert_eq!(
+        third.normals[..2],
+        second.normals[..2],
+        "a prefix stays where it was"
+    );
+}
+
+#[test]
+fn a_float_attribute_with_a_scale_round_trips() {
+    let attr = Attr {
+        at: 0,
+        name: 0,
+        format: FORMAT_FLOAT,
+        elements: 1,
+        scale: 0.5,
+        offset: 0,
+    };
+    let mut out = [0u8; 4];
+    put_number(&mut out, &attr, 0.5, 0, 1.0);
+    assert_eq!(f32::from_le_bytes(out) * 0.5, 1.0);
+}
+
+#[test]
+fn an_exact_name_comes_before_a_stripped_one() {
+    let names = vec!["a".to_string(), "a.1".to_string()];
+    assert_eq!(find_name(&names, "a.1"), vec![1]);
+    assert_eq!(find_name(&names, "a"), vec![0]);
+    assert_eq!(
+        find_name(&names, "a.002"),
+        vec![0],
+        "an editor's copy of the first"
+    );
+    assert!(find_name(&names, "b").is_empty());
+}
+
+#[test]
+fn something_after_the_image_block_keeps_the_file_from_growing() {
+    let mut bytes = testing::cgfx_model();
+    bytes.extend_from_slice(b"XTRA");
+    assert!(Tail::new(&Reader::new(&bytes)).is_err());
+    let mut padded = testing::cgfx_model();
+    padded.extend_from_slice(&[0; 8]);
+    assert!(Tail::new(&Reader::new(&padded)).is_ok());
+}
+
+#[test]
+fn a_vertex_of_two_bones_does_not_land_in_a_rigid_part() {
+    let vertex = Vertex {
+        bones: [1, 2, 0, 0],
+        shares: [0.5, 0.5, 0.0, 0.0],
+        count: 2,
+        ..Vertex::default()
+    };
+    let sub = |palette: Vec<usize>, smooth| Sub {
+        palette,
+        smooth,
+        descriptors: vec![1],
+    };
+    let subs = [sub(vec![1, 2], false), sub(vec![1, 2], true)];
+    assert_eq!(sub_for(&subs, &[vertex], &[0, 0, 0]), Some(1));
+    let empty = [
+        Sub {
+            palette: vec![1, 2],
+            smooth: true,
+            descriptors: Vec::new(),
+        },
+        sub(vec![1, 2], true),
+    ];
+    assert_eq!(
+        sub_for(&empty, &[vertex], &[0, 0, 0]),
+        Some(1),
+        "a part without faces holds nothing"
+    );
+}
+
+#[test]
+fn an_attribute_nothing_here_knows_refuses_the_mesh() {
+    let attr = Attr {
+        at: 0,
+        name: 9,
+        format: FORMAT_FLOAT,
+        elements: 1,
+        scale: 1.0,
+        offset: 0,
+    };
+    assert!(unknown_attribute(&[attr]).is_some());
+    let known = Attr { name: 8, ..attr };
+    assert!(unknown_attribute(&[known]).is_none());
+}
+
+#[test]
+fn what_an_import_changes_is_all_it_changes() {
+    let mut bad = testing::cgfx_model();
+    let good = bad.clone();
+    // a model's other mesh altered behind its back
+    let r = Reader::new(&good);
+    let at = model_at(&r, "thing").unwrap();
+    let shape = r.pointers(at + 0xC4).unwrap()[1];
+    let stream = r
+        .pointers(shape + 0x38)
+        .unwrap()
+        .into_iter()
+        .find(|v| r.u32(*v) == Some(INTERLEAVED))
+        .unwrap();
+    let (_, start) = r.list(stream + 0x14, 1).unwrap();
+    bad[start] ^= 0x40;
+    assert!(same_except(&good, &bad, "thing", &[0]).is_err());
+    assert!(same_except(&good, &bad, "thing", &[1]).is_ok());
+    assert!(same_except(&good, &good, "thing", &[]).is_ok());
+}
+
+/// The synthetic file with its first two meshes under one name, the first of them hidden.
+fn bytes_named_same() -> Vec<u8> {
+    let mut bytes = testing::cgfx_model();
+    let arm = bytes.windows(4).position(|w| w == b"arm\0").unwrap();
+    let body = bytes.windows(5).position(|w| w == b"body\0").unwrap();
+    bytes[arm..arm + 4].copy_from_slice(b"sam\0");
+    bytes[body..body + 5].copy_from_slice(b"sam\0\0");
+    let r = Reader::new(&bytes);
+    let at = model_at(&r, "thing").unwrap();
+    let first = r.pointers(at + 0xB4).unwrap()[0];
+    bytes[first + 0x24] = 0;
+    bytes
+}

@@ -453,6 +453,11 @@ pub fn run_import(
     print(import_model(dir, file, name, gltf, flags)?)
 }
 
+/// What restoring means when both tools have changed a file: each keeps the file as it found it.
+pub const TEXTURE_RESTORE_NOTE: &str = "Its textures were changed too: changes made after the \
+     first model change are gone, and `texture restore` would now bring back the file as texture \
+     import first found it, model changes included.\n";
+
 /// Puts a changed file back.
 pub fn restore_model(dir: &Path, file: &str) -> Result<String> {
     let project = ModelProject::open(dir)?;
@@ -462,10 +467,7 @@ pub fn restore_model(dir: &Path, file: &str) -> Result<String> {
     }
     let mut out = format!("Put {file} back as it was before the first model change.\n");
     if texture {
-        out.push_str(
-            "Its textures were also changed with `texture import`: changes made after the first \
-             model change are gone from it, and that tool still counts it as changed.\n",
-        );
+        out.push_str(TEXTURE_RESTORE_NOTE);
     }
     Ok(out)
 }
@@ -1008,5 +1010,23 @@ mod tests {
             ..ImportFlags::default()
         };
         let _ = import_model(dir.path(), FILE, None, &glb, &skip);
+    }
+
+    #[test]
+    fn restoring_says_what_it_means_for_texture_changes() {
+        let dir = fixture();
+        let edits = Edits {
+            shown: vec![("arm".into(), false)],
+            ..Edits::default()
+        };
+        edit_model(dir.path(), FILE, None, &edits, false).unwrap();
+        let backup = dir
+            .path()
+            .join(citrustool_texture::project::ORIGINALS)
+            .join(FILE);
+        std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        std::fs::write(&backup, b"x").unwrap();
+        let text = restore_model(dir.path(), FILE).unwrap();
+        assert!(text.contains("texture restore"), "{text}");
     }
 }

@@ -414,6 +414,12 @@ impl ModelProject {
         } else {
             lz11::compress(cgfx)
         };
+        // what could not be read again must not be written
+        if out.len() as u64 > MAX_FILE {
+            return Err(ModelError::Export(format!(
+                "{path} would be larger than 64 MiB"
+            )));
+        }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         if !backup.is_file() {
             self.write_file(&backup, &raw, false)?;
@@ -423,7 +429,10 @@ impl ModelProject {
 
     /// Puts the file at `path` back as unpacked; false when it was not changed.
     pub fn restore(&self, path: &str) -> Result<bool, ModelError> {
-        self.read(path)?;
+        // whatever has become of the file: only the way there counts
+        if path.split('/').any(|p| p == "..") || Path::new(path).is_absolute() {
+            return Err(ModelError::NotModel(path.to_string()));
+        }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         if !backup.is_file() {
             return Ok(false);
@@ -1039,5 +1048,24 @@ mod tests {
         let p = ModelProject::open(dir.path()).unwrap();
         assert!(p.save("../outside.bcres", &cgfx_model()).is_err());
         assert!(p.restore("../outside.bcres").is_err());
+    }
+
+    #[test]
+    fn a_file_too_large_is_not_written_and_what_was_saved_can_always_go_back() {
+        let dir = project(&BTreeMap::from([("0000/romfs/a/t.bcres", cgfx_model())]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let file = "0000/romfs/a/t.bcres";
+        let huge = vec![0u8; MAX_FILE as usize + 1];
+        let mut valid = cgfx_model();
+        valid.extend_from_slice(&huge);
+        assert!(p.save(file, &valid).is_err());
+        assert!(!p.is_changed(file));
+        // a file that has somehow become unreadable still goes back
+        let mut changed = cgfx_model();
+        changed[0x30] ^= 1;
+        p.save(file, &changed).unwrap();
+        std::fs::write(dir.path().join(file), b"garbage").unwrap();
+        assert!(p.restore(file).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), cgfx_model());
     }
 }

@@ -840,6 +840,38 @@ fn edit_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) -> Ed
         status_line(ui, p, &open.status);
         return out;
     }
+    // what the file says wins over nothing: these are for a file an editor has emptied of that
+    let o = &mut open.import_options;
+    combo(
+        ui,
+        "Up in the file",
+        &mut o.up_z,
+        &[
+            (None, "As it says, else Y"),
+            (Some(false), "Y up"),
+            (Some(true), "Z up"),
+        ],
+    );
+    let mut scale = o.scale.unwrap_or(1.0);
+    let label = ui.label("Exported at scale");
+    if ui
+        .add(
+            egui::DragValue::new(&mut scale)
+                .speed(0.01)
+                .range(0.001..=1000.0),
+        )
+        .labelled_by(label.id)
+        .changed()
+    {
+        o.scale = Some(scale);
+    }
+    let mut flipped = o.flip_v.unwrap_or(false);
+    if ui
+        .checkbox(&mut flipped, "Exported with V flipped")
+        .changed()
+    {
+        o.flip_v = Some(flipped);
+    }
     if ui
         .add(outlined(p, "Import mesh…"))
         .on_hover_text("A glTF or GLB with this model's mesh and bone names: shown here before anything is saved")
@@ -2253,5 +2285,83 @@ mod tests {
             pane.open.as_ref().unwrap().pending.is_none(),
             "it went through"
         );
+    }
+
+    #[test]
+    fn going_to_another_model_and_back_lets_go_of_what_was_not_saved() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let pane = &mut h.state_mut().model_panes[0];
+        let was = pane.open.as_ref().unwrap().models[0].clone();
+        pane.change(|e| e.shown.push(("arm".into(), false)));
+        assert!(!pane.open.as_ref().unwrap().models[0].meshes[0].visible);
+        pane.select(0);
+        let open = pane.open.as_ref().unwrap();
+        assert!(open.edits.is_empty());
+        assert_eq!(open.models[0], was, "what shows is what is in the file");
+    }
+
+    #[test]
+    fn an_import_over_a_file_that_changed_meanwhile_is_not_saved() {
+        use citrustool_model::export::{Format, Options, files};
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let path = f.dir.path().join("project").join(FILE);
+        let glb = f.dir.path().join("back.glb");
+        let pane = &mut h.state_mut().model_panes[0];
+        let model = pane.open.as_ref().unwrap().models[0].clone();
+        let textures = pane.open.as_ref().unwrap().textures.clone();
+        let options = Options {
+            format: Format::Glb,
+            textures: false,
+            ..Options::default()
+        };
+        let (out, _) = files(&model, &textures, &options, &[]).unwrap();
+        std::fs::write(&glb, &out[0].bytes).unwrap();
+        pane.start_import(&glb);
+        // a texture tool saves in between
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0x30] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        pane.save_import(false);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "not overwritten");
+        let open = pane.open.as_ref().unwrap();
+        assert!(matches!(open.status, Some(crate::state::Status::Error(_))));
+    }
+
+    #[test]
+    fn unsaved_changes_are_not_dropped_by_an_import() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let pane = &mut h.state_mut().model_panes[0];
+        pane.change(|e| e.shown.push(("arm".into(), false)));
+        pane.start_import(&f.dir.path().join("anything.glb"));
+        let open = pane.open.as_ref().unwrap();
+        assert!(!open.edits.is_empty());
+        assert!(matches!(open.status, Some(crate::state::Status::Error(_))));
+    }
+
+    #[test]
+    fn the_import_options_reach_the_import() {
+        use citrustool_model::export::{Format, Options, files};
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let glb = f.dir.path().join("big.glb");
+        let pane = &mut h.state_mut().model_panes[0];
+        let model = pane.open.as_ref().unwrap().models[0].clone();
+        let textures = pane.open.as_ref().unwrap().textures.clone();
+        let options = Options {
+            format: Format::Glb,
+            textures: false,
+            ..Options::default()
+        };
+        let (out, _) = files(&model, &textures, &options, &[]).unwrap();
+        std::fs::write(&glb, &out[0].bytes).unwrap();
+        let open = pane.open.as_mut().unwrap();
+        open.import_options.scale = Some(2.0);
+        let before = open.models[0].meshes[0].positions[1];
+        pane.start_import(&glb);
+        let after = pane.open.as_ref().unwrap().models[0].meshes[0].positions[1];
+        assert!((after[0] - before[0] / 2.0).abs() < 1e-3);
     }
 }
