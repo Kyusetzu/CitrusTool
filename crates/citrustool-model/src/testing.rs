@@ -800,6 +800,9 @@ pub fn cgfx_lit() -> Vec<u8> {
     f.b
 }
 
+/// In [`cgfx_segments`]: a segment of one value, without keys.
+pub const ONE_VALUE: u32 = u32::MAX;
+
 /// A file with one animation whose curve runs through segments: where each starts, its key format,
 /// whether it runs straight, and its keys, counted from its start.
 pub fn cgfx_segments(segments: &[(f32, u32, bool, Vec<TestKey>)]) -> Vec<u8> {
@@ -812,6 +815,15 @@ pub fn cgfx_segments(segments: &[(f32, u32, bool, Vec<TestKey>)]) -> Vec<u8> {
     f.u32(group + 12, 4);
     f.u32(group + 16, segments.len() as u32);
     for (i, (start, format, linear, keys)) in segments.iter().enumerate() {
+        if *format == ONE_VALUE {
+            let c = f.alloc(20);
+            f.f32(c, *start);
+            f.f32(c + 4, *start);
+            f.u32(c + 8, 1);
+            f.f32(c + 12, keys[0][1]);
+            f.link(group + 20 + 4 * i, c);
+            continue;
+        }
         // a curve of its own has the record wanted, 24 bytes in
         let c = f.curve(*format, *linear, 0, keys) + 24;
         f.f32(c, *start);

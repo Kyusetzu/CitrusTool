@@ -455,6 +455,19 @@ fn segment(r: &Reader, c: usize) -> Option<Segment> {
         return None;
     }
     let format = r.u32(c + 8)?;
+    if format & 1 != 0 {
+        // one value, where the count of keys would be
+        let value = r.f32(c + 12)?;
+        return value.is_finite().then(|| Segment {
+            start,
+            keys: vec![Key {
+                frame: start,
+                value,
+                ..Key::default()
+            }],
+            ..Segment::default()
+        });
+    }
     let count = r.u32(c + 12)? as usize;
     if count > MAX_KEYS {
         return None;
@@ -733,13 +746,14 @@ mod tests {
                 false,
                 vec![[0.0, 30.0, 1.0, 1.0], [10.0, 40.0, 1.0, 1.0]],
             ),
+            (30.0, testing::ONE_VALUE, false, vec![[0.0, 50.0, 0.0, 0.0]]),
         ]);
         let list = animations(&bytes).unwrap();
         let Value::Numbers(n) = &list[0].elements[0].value else {
             panic!("a number");
         };
         let c = n[0].as_ref().unwrap();
-        assert_eq!(c.segments.len(), 3);
+        assert_eq!(c.segments.len(), 4);
         assert_eq!(c.segments[2].keys[1].frame, 25.0);
         assert!((c.at(5.0) - 5.0).abs() < 1e-5, "straight");
         assert_eq!(c.at(11.0), 10.0, "steps");
@@ -749,7 +763,8 @@ mod tests {
             (c.at(20.0) - 35.0).abs() < 1e-4,
             "a straight line by its slopes"
         );
-        assert_eq!(c.at(99.0), 40.0);
+        assert_eq!(c.at(28.0), 40.0, "holds to the next");
+        assert_eq!(c.at(99.0), 50.0, "a segment of one value");
     }
 
     #[test]
