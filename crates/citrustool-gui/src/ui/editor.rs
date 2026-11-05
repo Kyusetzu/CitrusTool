@@ -104,6 +104,7 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
                 Some(QuickAction::Text) => super::text::card(ui, &p, state),
                 Some(QuickAction::Textures) => super::texture::card(ui, &p, state),
                 Some(QuickAction::Audio) => super::audio::card(ui, &p, state),
+                Some(QuickAction::Models) => super::model::card(ui, &p, state),
                 Some(action @ (QuickAction::Info | QuickAction::Verify)) => {
                     run_card(ui, &p, state, action)
                 }

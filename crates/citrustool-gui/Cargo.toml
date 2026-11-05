@@ -13,6 +13,7 @@ citrustool.workspace = true
 citrustool-text.workspace = true
 citrustool-texture.workspace = true
 citrustool-audio.workspace = true
+citrustool-model.workspace = true
 cpal = "0.15.3"
 clap.workspace = true
 eframe.workspace = true

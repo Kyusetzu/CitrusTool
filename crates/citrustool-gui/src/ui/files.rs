@@ -120,6 +120,7 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                         pane,
                         textures: &view.texture_files,
                         audio: &view.audio_files,
+                        models: &view.model_files,
                         show: view.show,
                         expert: std::cell::RefCell::new(false),
                     };
@@ -139,6 +140,12 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 .as_ref()
                 .is_some_and(|v| v.texture_files.contains(path))
         };
+        let is_model = |path: &str| {
+            state
+                .files
+                .as_ref()
+                .is_some_and(|v| v.model_files.contains(path))
+        };
         let is_audio = |path: &str| {
             state
                 .files
@@ -146,6 +153,9 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 .is_some_and(|v| v.audio_files.contains(path))
         };
         let shown = match &node {
+            Some(node) if !node.dir && is_model(&node.path) => {
+                super::model::pane(&mut columns[1], p, state, &node.path)
+            }
             Some(node) if !node.dir && is_texture(&node.path) => {
                 super::texture::pane(&mut columns[1], p, state, &node.path)
             }
@@ -173,11 +183,21 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             .files
             .as_ref()
             .is_some_and(|v| v.audio_files.contains(&path));
+        let model = state
+            .files
+            .as_ref()
+            .is_some_and(|v| v.model_files.contains(&path));
         if !ask && let Some(view) = state.files.as_mut() {
             view.selected = Some(path.clone());
         }
         // not while the leave question waits: the window would show the file being left
-        if open_expert && texture && !ask {
+        if open_expert && model && !ask {
+            let threads = state.model_threads;
+            if let Some(pane) = state.model_pane() {
+                pane.choose(&path, threads);
+                pane.expert = true;
+            }
+        } else if open_expert && texture && !ask {
             if let Some(pane) = state.texture_pane() {
                 pane.choose(&path);
                 pane.expert = true;
@@ -218,6 +238,8 @@ struct Rows<'a> {
     textures: &'a std::collections::BTreeSet<String>,
     /// The files CitrusTool-Audio edits.
     audio: &'a std::collections::BTreeSet<String>,
+    /// The files with models CitrusTool-Model shows.
+    models: &'a std::collections::BTreeSet<String>,
     show: Option<Category>,
     /// Set by a double-click on an editable text file.
     expert: std::cell::RefCell<bool>,
@@ -280,13 +302,27 @@ fn tree_row(
         // a double-click on an editable text or texture file opens its expert window
         let texture = rows.textures.contains(&node.path);
         let audio = rows.audio.contains(&node.path);
+        let model = rows.models.contains(&node.path);
         if response.double_clicked()
-            && (texture || audio || super::text::editable_text(rows.pane, &node.path))
+            && (texture || audio || model || super::text::editable_text(rows.pane, &node.path))
         {
             *rows.expert.borrow_mut() = true;
         }
         if let Some(word) = rows.word(node) {
-            if texture {
+            if model {
+                // a model to look at and export: the model tag, the tree's fourth hue
+                egui::Frame::new()
+                    .fill(p.model_tag)
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(6, 1))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(word).small().color(p.on_model_tag));
+                    })
+                    .response
+                    .on_hover_text(
+                        "A 3D model: select the file to see it, double-click for all its settings",
+                    );
+            } else if texture {
                 // editable as textures: the texture tag, the tree's second hue
                 egui::Frame::new()
                     .fill(p.texture_tag)

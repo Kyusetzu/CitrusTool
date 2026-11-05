@@ -9,6 +9,7 @@ mod expert;
 mod files;
 mod list;
 mod menu;
+mod model;
 mod report;
 mod sidebar;
 mod text;
@@ -175,6 +176,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     expert::draw(ui, state);
     texture::windows(ui, state);
     audio::windows(ui, state);
+    model::windows(ui, state);
 }
 
 /// The frame of a modal sheet: container-high with the window's corner, shadow and margin.
@@ -1464,6 +1466,7 @@ pub(crate) mod tests {
                     "Text (W)",
                     "Textures (G)",
                     "Audio (A)",
+                    "Models (D)",
                     "Code for Ghidra (E)",
                     "Info (I)",
                 ][..],

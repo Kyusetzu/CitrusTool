@@ -1,0 +1,1218 @@
+//! The screens of CitrusTool-Model: the Models card, the pane beside a model file in the Files view
+//! (the model turning under the mouse, a quick export), and the expert window with everything a
+//! viewer can set: shading, overlays, projection, light, the maps with their UV layouts, and the
+//! export for each model editor.
+
+use eframe::egui::{
+    self, Color32, FontFamily, RichText, Sense, TextureOptions, Ui, ViewportBuilder, ViewportClass,
+    ViewportId,
+};
+
+use super::editor::{action_head, card as card_frame, output_row, primary_button};
+use super::{filled, outlined, palette, segmented};
+use crate::model::{ModelPane, OpenModel, Tab};
+use crate::state::{GuiState, Status};
+use crate::theme::{MEDIUM, Palette};
+use citrustool::front::model::{facts, map_line, material_line, missing_textures, stage_line};
+use citrustool::front::text::count;
+use citrustool_model::export::{AlphaOut, Format, Target, Up};
+use citrustool_model::render::{
+    AlphaMode, Background, Camera, Channel, Culling, Filter, Projection, Shading, Viewpoint,
+    uv_layout,
+};
+use citrustool_model::scene::{AlphaTest, Combine, Model, Source};
+
+/// The Models card.
+pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+    let idle = state.running().is_none();
+    let browse_dir = state.listing.dir.clone();
+    let project = state.text_project();
+    let files = state
+        .files
+        .as_ref()
+        .filter(|f| Some(&f.project) == project.as_ref())
+        .map(|f| f.model_files.len());
+    let mut run = false;
+    let card = &mut state.model_card;
+    card_frame(ui, p, |ui| {
+        let mut purpose = "Export the project's 3D models with their textures for a model editor, each in its own folder.".to_string();
+        if let Some(n) = files {
+            purpose.push_str(&format!(" {}.", count(n, "file holds", "files hold")));
+            purpose.push_str(" models");
+        }
+        action_head(ui, p, "Models", &purpose);
+        egui::Grid::new("model-fields")
+            .num_columns(2)
+            .spacing([16.0, 10.0])
+            .show(ui, |ui| {
+                let (_, entered) = output_row(ui, p, &mut card.output, &browse_dir, false);
+                run |= entered;
+                let label = ui.label("Only under");
+                ui.add(
+                    egui::TextEdit::singleline(&mut card.only).hint_text("Npc/ - empty for all"),
+                )
+                .labelled_by(label.id);
+                ui.end_row();
+                ui.label("");
+                target_box(ui, "model-card-target", &mut card.target);
+                ui.end_row();
+            });
+        ui.add_space(10.0);
+        run |= primary_button(
+            ui,
+            p,
+            "Export",
+            "Write every model into the folder",
+            idle && !card.output.trim().is_empty(),
+        );
+        if let Some((_, line)) = card
+            .exported
+            .as_ref()
+            .filter(|(p, _)| Some(p) == project.as_ref())
+        {
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(line).color(p.ok)).wrap());
+        }
+    });
+    if run {
+        state.run_model_card();
+    }
+}
+
+fn target_box(ui: &mut Ui, id: &str, target: &mut Target) -> bool {
+    let mut changed = false;
+    egui::ComboBox::new(id, "For")
+        .selected_text(target.word())
+        .show_ui(ui, |ui| {
+            for t in Target::ALL {
+                changed |= ui.selectable_value(target, t, t.word()).changed();
+            }
+        });
+    changed
+}
+
+fn status_line(ui: &mut Ui, p: &Palette, status: &Option<Status>) {
+    if let Some(result) = status {
+        let (line, tone) = match result {
+            Status::Info(line) => (line, p.ok),
+            Status::Error(line) => (line, p.warn),
+        };
+        ui.add(egui::Label::new(RichText::new(line).color(tone)).wrap());
+    }
+}
+
+/// The model turning under the mouse: a left drag turns it, a middle drag or Shift moves it, the
+/// wheel zooms, a double-click or F fits it back into view.
+fn view(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool, height: f32) -> egui::Vec2 {
+    let width = ui.available_width().max(64.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, height.max(64.0)), Sense::click_and_drag());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Model view"));
+    let ppp = ui.ctx().pixels_per_point();
+    let size = (
+        (rect.width() * ppp).round() as usize,
+        (rect.height() * ppp).round() as usize,
+    );
+    let mut moving = false;
+    if let Some(open) = pane.open.as_mut() {
+        let delta = response.drag_delta();
+        if response.dragged() {
+            moving = true;
+            let shift = ui.input(|i| i.modifiers.shift);
+            if response.dragged_by(egui::PointerButton::Middle) || shift {
+                open.camera.pan(
+                    delta.x / rect.height() * 0.65,
+                    delta.y / rect.height() * 0.65,
+                );
+            } else {
+                open.camera.orbit(delta.x * 0.01, delta.y * 0.01);
+            }
+        }
+        if response.hovered() {
+            let (wheel, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            if wheel != 0.0 {
+                open.camera.zoom((-wheel * 0.002).exp());
+                ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+                moving = true;
+            }
+            if pinch != 1.0 {
+                open.camera.zoom(1.0 / pinch);
+                moving = true;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::F)) {
+                fit(open);
+            }
+        }
+        if response.double_clicked() {
+            fit(open);
+        }
+        if let Some(speed) = open.turntable {
+            let dt = ui.input(|i| i.stable_dt).min(0.1);
+            open.camera.yaw += speed * dt;
+            moving = true;
+            ui.ctx().request_repaint();
+        }
+    }
+    let wake = threads.then(|| ui.ctx().clone());
+    pane.ask_picture(size, moving, threads, wake);
+    let finished = pane.painter.take();
+    let Some(open) = pane.open.as_mut() else {
+        return rect.size();
+    };
+    if let Some(image) = finished {
+        let picture = egui::ColorImage::from_rgba_unmultiplied(
+            [image.width, image.height],
+            bytes(&image.pixels),
+        );
+        match open.picture.as_mut() {
+            Some(handle) => handle.set(picture, TextureOptions::LINEAR),
+            None => {
+                open.picture = Some(ui.ctx().load_texture(
+                    "model-view",
+                    picture,
+                    TextureOptions::LINEAR,
+                ));
+            }
+        }
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, egui::CornerRadius::same(8), p.container_lowest);
+    if let Some(handle) = &open.picture {
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        painter.image(handle.id(), rect, uv, Color32::WHITE);
+    }
+    response.on_hover_text(
+        "Drag to turn · Shift or middle drag to move · wheel to zoom · double-click or F to fit",
+    );
+    rect.size()
+}
+
+fn bytes(pixels: &[[u8; 4]]) -> &[u8] {
+    pixels.as_flattened()
+}
+
+fn fit(open: &mut OpenModel) {
+    if let Some(model) = open.models.get(open.selected) {
+        let view = Camera::framing(model);
+        open.camera = Camera {
+            yaw: open.camera.yaw,
+            pitch: open.camera.pitch,
+            ..view
+        };
+    }
+}
+
+/// The pane beside a model file; false when the project cannot be read.
+pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
+    let threads = state.model_threads;
+    let has_textures = state
+        .files
+        .as_ref()
+        .is_some_and(|v| v.texture_files.contains(path));
+    let Some(pane) = state.model_pane() else {
+        return false;
+    };
+    pane.choose(path, threads);
+    let name = path.rsplit('/').next().unwrap_or(path).to_string();
+    ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));
+    if let Some((_, why)) = pane.load_error.clone().filter(|(f, _)| f == path) {
+        ui.label(RichText::new(format!("This model cannot be read: {why}")).color(p.warn));
+        return true;
+    }
+    if pane.busy() || pane.open.as_ref().is_none_or(|o| o.path != path) {
+        ui.label(RichText::new("Loading…").color(p.on_surface_variant));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(60));
+        return true;
+    }
+    if has_textures {
+        let open = pane.open.as_mut();
+        if let Some(open) = open {
+            let choices = [(false, "3D"), (true, "Textures")];
+            if let Some(show) = segmented(ui, p, &choices, Some(open.show_textures)) {
+                open.show_textures = show;
+            }
+            ui.add_space(4.0);
+            if open.show_textures {
+                return super::texture::pane(ui, p, state, path);
+            }
+        }
+    }
+    let Some(open) = pane.open.as_ref() else {
+        return true;
+    };
+    let Some(model) = open.models.get(open.selected).cloned() else {
+        return true;
+    };
+    ui.label(RichText::new(facts(&model)).color(p.on_surface_variant));
+    model_box(ui, pane);
+    ui.add_space(4.0);
+    let Some(open) = pane.open.as_mut() else {
+        return true;
+    };
+    let shadings = [
+        (Shading::Material, "Material"),
+        (Shading::Clay, "Clay"),
+        (Shading::Wireframe, "Wireframe"),
+    ];
+    let mut export = false;
+    let mut expert = false;
+    ui.horizontal_wrapped(|ui| {
+        if let Some(s) = segmented(ui, p, &shadings, Some(open.settings.shading)) {
+            open.settings.shading = s;
+        }
+        expert = ui
+            .add(outlined(p, "Expert view…"))
+            .on_hover_text("Shading, light, maps and UV layouts, every export setting, in its own window (or double-click the file)")
+            .clicked();
+    });
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        let mut target = open.target.unwrap_or(Target::Blender);
+        if target_box(ui, "model-pane-target", &mut target) {
+            open.options = target.options();
+        }
+        open.target = Some(target);
+        if ui
+            .add(filled(p, "Export"))
+            .on_hover_text(format!(
+                "Write it with its textures as {} to {}",
+                open.options.format.word(),
+                open.folder
+            ))
+            .clicked()
+        {
+            export = true;
+        }
+    });
+    status_line(ui, p, &open.status);
+    ui.add_space(4.0);
+    if export {
+        pane.export_model();
+    }
+    if expert {
+        pane.expert = true;
+    }
+    let height = ui.available_height().clamp(180.0, 900.0) - 8.0;
+    view(ui, p, pane, threads, height);
+    true
+}
+
+/// The choice of model, when the file has several.
+fn model_box(ui: &mut Ui, pane: &mut ModelPane) {
+    let Some(open) = pane.open.as_ref() else {
+        return;
+    };
+    if open.models.len() < 2 {
+        return;
+    }
+    let names: Vec<String> = open.models.iter().map(|m| m.name.clone()).collect();
+    let mut selected = open.selected;
+    ui.horizontal(|ui| {
+        egui::ComboBox::new("model-choice", "Model")
+            .selected_text(names.get(selected).cloned().unwrap_or_default())
+            .show_ui(ui, |ui| {
+                for (i, name) in names.iter().enumerate() {
+                    ui.selectable_value(&mut selected, i, name);
+                }
+            });
+    });
+    if selected != open.selected {
+        pane.select(selected);
+    }
+}
+
+/// The expert windows that are open.
+pub(super) fn windows(ui: &mut Ui, state: &mut GuiState) {
+    if !state.model_panes.iter().any(|t| t.expert) {
+        return;
+    }
+    let p = palette(ui);
+    let ctx = ui.ctx().clone();
+    let threads = state.model_threads;
+    for pane in state.model_panes.iter_mut().filter(|t| t.expert) {
+        let Some(name) = pane
+            .open
+            .as_ref()
+            .map(|o| o.path.rsplit('/').next().unwrap_or(&o.path).to_string())
+        else {
+            pane.expert = false;
+            continue;
+        };
+        let id = ViewportId::from_hash_of(("model-expert", &pane.project));
+        let builder = ViewportBuilder::default()
+            .with_title(format!("{name} – CitrusTool Model"))
+            .with_inner_size([1280.0, 800.0]);
+        let close = ctx.show_viewport_immediate(id, builder, |ui, class| {
+            let mut close = false;
+            if class == ViewportClass::EmbeddedWindow {
+                expert(ui, &p, pane, threads, &mut close);
+            } else {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(p.surface).inner_margin(16))
+                    .show(ui, |ui| expert(ui, &p, pane, threads, &mut close));
+                close |= ui.ctx().input(|i| i.viewport().close_requested());
+            }
+            close
+        });
+        if close {
+            pane.expert = false;
+        }
+    }
+}
+
+/// The expert window: what the model is made of, the model, and every setting.
+pub(super) fn expert(
+    ui: &mut Ui,
+    p: &Palette,
+    pane: &mut ModelPane,
+    threads: bool,
+    close: &mut bool,
+) {
+    let Some(open) = pane.open.as_ref() else {
+        return;
+    };
+    let name = open
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&open.path)
+        .to_string();
+    let Some(model) = open.models.get(open.selected).cloned() else {
+        return;
+    };
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(&name)
+                .family(FontFamily::Name(MEDIUM.into()))
+                .size(18.0),
+        );
+        ui.label(RichText::new(facts(&model)).color(p.on_surface_variant));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(outlined(p, "Close")).clicked() {
+                *close = true;
+            }
+        });
+    });
+    ui.add_space(8.0);
+    let height = ui.available_height() - 8.0;
+    let total = ui.available_width();
+    let (left, right) = (250.0f32.min(total * 0.22), 350.0f32.min(total * 0.32));
+    let gap = ui.spacing().item_spacing.x;
+    let middle = (total - left - right - gap * 2.0).max(120.0);
+    ui.horizontal_top(|ui| {
+        let column = egui::Layout::top_down(egui::Align::Min);
+        ui.allocate_ui_with_layout(egui::vec2(left, height), column, |ui| {
+            ui.set_width(left);
+            egui::ScrollArea::vertical()
+                .id_salt("model-parts")
+                .auto_shrink([false, false])
+                .show(ui, |ui| parts(ui, p, pane, &model));
+        });
+        ui.allocate_ui_with_layout(egui::vec2(middle, height), column, |ui| {
+            ui.set_width(middle);
+            ui.vertical(|ui| {
+                let size = toolbar(ui, p, pane, middle);
+                let status_room = if pane.open.as_ref().is_some_and(|o| o.status.is_some()) {
+                    30.0
+                } else {
+                    0.0
+                };
+                let used = view(ui, p, pane, threads, height - size - status_room);
+                if let Some(open) = pane.open.as_ref() {
+                    status_line(ui, p, &open.status);
+                }
+                let _ = used;
+            });
+        });
+        ui.allocate_ui_with_layout(egui::vec2(right, height), column, |ui| {
+            ui.set_width(right);
+            settings(ui, p, pane, &model, height);
+        });
+    });
+}
+
+/// The models, meshes and materials, and which meshes show.
+fn parts(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model) {
+    model_box(ui, pane);
+    let Some(open) = pane.open.as_mut() else {
+        return;
+    };
+    ui.label(RichText::new("Meshes").family(FontFamily::Name(MEDIUM.into())));
+    ui.horizontal(|ui| {
+        if ui
+            .add(outlined(p, "All"))
+            .on_hover_text("Show every mesh")
+            .clicked()
+        {
+            open.settings.hidden.clear();
+        }
+        ui.checkbox(&mut open.settings.show_hidden, "Game's hidden")
+            .on_hover_text("Also the parts the game keeps hidden until it needs them");
+    });
+    for (i, mesh) in model.meshes.iter().enumerate() {
+        let mut shown = !open.settings.hidden.contains(&i);
+        // several meshes often hang on one node: their materials tell them apart
+        let material = model
+            .materials
+            .get(mesh.material)
+            .map_or("", |m| m.name.as_str());
+        let label = format!("{} · {material} ({})", mesh.name, mesh.triangles());
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut shown, label)
+                .on_hover_text(if mesh.visible {
+                    "Show this mesh; meshes hidden here also stay out of the export"
+                } else {
+                    "The game keeps this part hidden until it needs it"
+                })
+                .changed()
+            {
+                if shown {
+                    open.settings.hidden.remove(&i);
+                } else {
+                    open.settings.hidden.insert(i);
+                }
+            }
+            if model.meshes.len() > 1
+                && ui
+                    .add(outlined(p, "Only"))
+                    .on_hover_text("Show only this mesh")
+                    .clicked()
+            {
+                open.settings.hidden = (0..model.meshes.len()).filter(|&m| m != i).collect();
+            }
+        });
+    }
+    ui.add_space(8.0);
+    ui.label(RichText::new("Materials").family(FontFamily::Name(MEDIUM.into())));
+    for (i, m) in model.materials.iter().enumerate() {
+        let selected = open.map.is_some_and(|(mat, _)| mat == i);
+        if ui
+            .selectable_label(selected, &m.name)
+            .on_hover_text(material_line(m))
+            .clicked()
+        {
+            let unit = m.maps.iter().position(Option::is_some).unwrap_or(0);
+            open.map = Some((i, unit));
+            open.tab = Tab::Maps;
+        }
+    }
+}
+
+/// The views, fitting, the turntable and saving a picture; the height it took.
+fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
+    let top = ui.cursor().top();
+    let mut save = None;
+    if let Some(open) = pane.open.as_mut() {
+        ui.set_max_width(width);
+        ui.horizontal_wrapped(|ui| {
+            for v in Viewpoint::ALL {
+                if ui.add(outlined(p, v.word())).clicked() {
+                    open.camera = open.camera.from(v);
+                }
+            }
+            if ui
+                .add(outlined(p, "Fit"))
+                .on_hover_text("Bring the whole model into view (double-click or F)")
+                .clicked()
+            {
+                fit(open);
+            }
+            let mut spinning = open.turntable.is_some();
+            if ui
+                .checkbox(&mut spinning, "Turntable")
+                .on_hover_text("Turn the model by itself")
+                .changed()
+            {
+                open.turntable = spinning.then_some(0.6);
+            }
+            if let Some(speed) = open.turntable.as_mut() {
+                ui.add(egui::Slider::new(speed, -3.0..=3.0).text("Speed"));
+            }
+            if ui
+                .add(outlined(p, "Save picture…"))
+                .on_hover_text("Write what is shown as a PNG, twice as large; with a transparent background when it is set")
+                .clicked()
+            {
+                save = rfd::FileDialog::new()
+                    .add_filter("PNG", &["png"])
+                    .set_file_name("model.png")
+                    .save_file();
+            }
+        });
+    }
+    if let Some(target) = save {
+        pane.save_picture(&target, (960, 720));
+    }
+    ui.add_space(4.0);
+    ui.cursor().top() - top
+}
+
+/// The right side: the tabs and what they hold.
+fn settings(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, height: f32) {
+    let Some(open) = pane.open.as_mut() else {
+        return;
+    };
+    let tabs = [
+        (Tab::View, "View"),
+        (Tab::Light, "Light"),
+        (Tab::Maps, "Maps"),
+        (Tab::Export, "Export"),
+        (Tab::Info, "Info"),
+    ];
+    if let Some(t) = segmented(ui, p, &tabs, Some(open.tab)) {
+        open.tab = t;
+    }
+    ui.add_space(6.0);
+    ui.spacing_mut().slider_width = 150.0;
+    // the sliders' rail shows on this column's background
+    ui.visuals_mut().widgets.inactive.bg_fill = p.outline_variant;
+    let mut export = false;
+    let mut again = false;
+    egui::ScrollArea::vertical()
+        .id_salt(("model-settings", open.tab == Tab::View))
+        .max_height(height - 44.0)
+        .auto_shrink([false, false])
+        .show(ui, |ui| match open.tab {
+            Tab::View => view_tab(ui, p, open, model),
+            Tab::Light => light_tab(ui, p, open),
+            Tab::Maps => maps_tab(ui, p, open, model),
+            Tab::Export => export |= export_tab(ui, p, open),
+            Tab::Info => again = info_tab(ui, p, open, model),
+        });
+    if export {
+        pane.export_model();
+    }
+    if again {
+        pane.forget();
+    }
+}
+
+/// A heading in the settings.
+fn group(ui: &mut Ui, title: &str) {
+    ui.add_space(8.0);
+    ui.label(RichText::new(title).family(FontFamily::Name(MEDIUM.into())));
+}
+
+fn combo<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, choices: &[(T, &str)]) {
+    let shown = choices
+        .iter()
+        .find(|(c, _)| c == value)
+        .map_or("", |(_, w)| w);
+    egui::ComboBox::from_label(label)
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            for (c, w) in choices {
+                ui.selectable_value(value, *c, *w);
+            }
+        });
+}
+
+fn view_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
+    let s = &mut open.settings;
+    let mut shadings: Vec<(Shading, String)> = Shading::ALL
+        .iter()
+        .map(|&v| (v, v.word().to_string()))
+        .collect();
+    let mut units: Vec<(usize, String)> = Vec::new();
+    for m in &model.materials {
+        for (u, map) in m.maps.iter().enumerate() {
+            if map.is_some() && !units.iter().any(|(x, _)| *x == u) {
+                units.push((u, format!("Map {} only", u + 1)));
+            }
+        }
+    }
+    for (u, word) in units {
+        shadings.push((Shading::Map(u as u8), word));
+    }
+    let list: Vec<(Shading, &str)> = shadings.iter().map(|(a, b)| (*a, b.as_str())).collect();
+    group(ui, "Surface");
+    combo(ui, "Shading", &mut s.shading, &list);
+    if matches!(
+        s.shading,
+        Shading::Textured | Shading::Unlit | Shading::Map(_)
+    ) {
+        combo(
+            ui,
+            "Channel",
+            &mut s.channel,
+            &[
+                (Channel::Rgb, "RGB"),
+                (Channel::Red, "Red"),
+                (Channel::Green, "Green"),
+                (Channel::Blue, "Blue"),
+                (Channel::Alpha, "Alpha"),
+            ],
+        );
+    }
+    if matches!(s.shading, Shading::UvChecker | Shading::UvColors) {
+        combo(ui, "UV set", &mut s.uv_set, &[(0, "0"), (1, "1"), (2, "2")]);
+    }
+    combo(
+        ui,
+        "Alpha",
+        &mut s.alpha,
+        &[
+            (AlphaMode::Material, "As the material"),
+            (AlphaMode::Opaque, "Solid"),
+            (AlphaMode::Cutout(0.5), "Cut out"),
+            (AlphaMode::Blend, "Blend"),
+        ],
+    );
+    combo(
+        ui,
+        "Faces",
+        &mut s.culling,
+        &[
+            (Culling::Material, "As the material"),
+            (Culling::TwoSided, "Both sides"),
+            (Culling::Back, "Hide back faces"),
+            (Culling::Front, "Hide front faces"),
+        ],
+    );
+    group(ui, "Over the model");
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut s.wireframe, "Wireframe");
+        ui.checkbox(&mut s.skeleton, "Skeleton");
+        ui.checkbox(&mut s.normals, "Normals");
+        ui.checkbox(&mut s.grid, "Grid");
+        ui.checkbox(&mut s.axes, "Axes");
+        ui.checkbox(&mut s.bounds, "Bounds");
+    });
+    group(ui, "Camera");
+    let mut perspective = matches!(s.projection, Projection::Perspective(_));
+    let choices = [(true, "Perspective"), (false, "Orthographic")];
+    if let Some(v) = segmented(ui, p, &choices, Some(perspective)) {
+        perspective = v;
+        s.projection = if v {
+            Projection::Perspective(35.0)
+        } else {
+            Projection::Orthographic
+        };
+    }
+    if perspective && let Projection::Perspective(fov) = &mut s.projection {
+        ui.add(egui::Slider::new(fov, 5.0..=120.0).text("Field of view"));
+    }
+    group(ui, "Textures");
+    combo(
+        ui,
+        "Filter",
+        &mut s.filter,
+        &[
+            (Filter::Material, "As the material"),
+            (Filter::Nearest, "Nearest (pixels)"),
+            (Filter::Bilinear, "Bilinear"),
+            (Filter::Trilinear, "Trilinear"),
+        ],
+    );
+    ui.add(egui::Slider::new(&mut s.mip_bias, -2.0..=4.0).text("Mip bias"));
+    ui.checkbox(&mut s.apply_uv_transforms, "UV transforms of the material");
+    group(ui, "Picture");
+    ui.add(egui::Slider::new(&mut s.antialias, 1..=4).text("Anti-aliasing"));
+    ui.add(egui::Slider::new(&mut s.exposure, 0.1..=3.0).text("Exposure"));
+    ui.add(egui::Slider::new(&mut s.gamma, 0.5..=2.5).text("Gamma"));
+    let mut solid = match s.background {
+        Background::Solid(c) => c,
+        _ => [0.5, 0.5, 0.5],
+    };
+    combo(
+        ui,
+        "Background",
+        &mut s.background,
+        &[
+            (Background::Gradient, "Gradient"),
+            (Background::Checker, "Checker"),
+            (Background::Transparent, "Transparent"),
+            (Background::Solid(solid), "Solid colour"),
+        ],
+    );
+    if matches!(s.background, Background::Solid(_)) {
+        ui.horizontal(|ui| {
+            ui.label("Colour");
+            if ui.color_edit_button_rgb(&mut solid).changed() {
+                s.background = Background::Solid(solid);
+            }
+        });
+    }
+    ui.add_space(10.0);
+    if ui
+        .add(outlined(p, "Reset"))
+        .on_hover_text("Everything on this tab and Light as it was at the start")
+        .clicked()
+    {
+        let hidden = std::mem::take(&mut s.hidden);
+        *s = Default::default();
+        s.hidden = hidden;
+    }
+}
+
+fn light_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
+    let s = &mut open.settings;
+    group(ui, "Light");
+    ui.checkbox(&mut s.game_lighting, "Game lighting")
+        .on_hover_text("Shape the light through the material's own tables, as the game does");
+    ui.checkbox(&mut s.headlight, "From the camera");
+    if !s.headlight {
+        ui.add(egui::Slider::new(&mut s.light_yaw, -3.2..=3.2).text("Direction"));
+        ui.add(egui::Slider::new(&mut s.light_pitch, -1.57..=1.57).text("Height"));
+    }
+    ui.add(egui::Slider::new(&mut s.light_strength, 0.0..=3.0).text("Strength"));
+    ui.add(egui::Slider::new(&mut s.ambient, 0.0..=2.0).text("Ambient"));
+    ui.horizontal(|ui| {
+        ui.label("Colour");
+        ui.color_edit_button_rgb(&mut s.light_color);
+    });
+    group(ui, "What reacts to it");
+    ui.checkbox(&mut s.specular, "Highlights");
+    if s.specular {
+        ui.add(egui::Slider::new(&mut s.highlight, 0.0..=1.5).text("Highlight strength"));
+    }
+    ui.checkbox(&mut s.normal_maps, "Normal maps");
+    ui.checkbox(&mut s.environment_maps, "Reflections");
+    ui.add_space(6.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new("The game sets its lights by scene; this light stands in for them.")
+                .small()
+                .color(p.on_surface_variant),
+        )
+        .wrap(),
+    );
+}
+
+fn maps_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
+    let missing = missing_textures(model, &open.textures);
+    for (i, m) in model.materials.iter().enumerate() {
+        group(ui, &m.name);
+        ui.label(
+            RichText::new(material_line(m))
+                .small()
+                .color(p.on_surface_variant),
+        );
+        for (u, map) in m.maps.iter().enumerate() {
+            let Some(map) = map else { continue };
+            let selected = open.map == Some((i, u));
+            let found = !missing.contains(&map.texture);
+            let mut text = RichText::new(map_line(map)).small();
+            if !found {
+                text = text.color(p.warn);
+            }
+            let response = ui.selectable_label(selected, text);
+            let response = if found {
+                response.on_hover_text("Show this map with its UV layout")
+            } else {
+                response
+                    .on_hover_text("Found nowhere in the project: the game may fill it at runtime")
+            };
+            if response.clicked() {
+                open.map = Some((i, u));
+                open.map_picture = None;
+            }
+        }
+        let used = m.stages.iter().filter(|s| stage_does_something(s)).count();
+        egui::CollapsingHeader::new(format!("Combiner stages ({used})"))
+            .id_salt(("model-stages", i))
+            .show(ui, |ui| {
+                for (n, s) in m.stages.iter().enumerate() {
+                    if stage_does_something(s) {
+                        ui.label(
+                            RichText::new(stage_line(n, s))
+                                .small()
+                                .family(egui::FontFamily::Monospace),
+                        );
+                    }
+                }
+                ui.label(RichText::new(alpha_word(m.alpha_test)).small());
+                let blend = if m.blend.enabled {
+                    format!("Blend {:?} + {:?}", m.blend.src, m.blend.dst)
+                } else {
+                    "No blending".to_string()
+                };
+                ui.label(RichText::new(blend).small());
+            });
+    }
+    let Some((i, u)) = open.map else { return };
+    let Some(map) = model
+        .materials
+        .get(i)
+        .and_then(|m| m.maps.get(u))
+        .and_then(|m| m.as_ref())
+    else {
+        return;
+    };
+    ui.add_space(10.0);
+    ui.label(RichText::new(&map.texture).family(FontFamily::Name(MEDIUM.into())));
+    let channels = [
+        (Channel::Rgb, "RGB"),
+        (Channel::Red, "R"),
+        (Channel::Green, "G"),
+        (Channel::Blue, "B"),
+        (Channel::Alpha, "A"),
+    ];
+    if let Some(c) = segmented(ui, p, &channels, Some(open.channel)) {
+        open.channel = c;
+    }
+    let key = (i, u, open.channel);
+    if open.map_picture.as_ref().is_none_or(|(_, k)| *k != key) {
+        let image = open
+            .textures
+            .map
+            .get(&map.texture)
+            .and_then(|t| t.levels.first());
+        let layout = uv_layout(model, &map.texture, image, 320, open.channel);
+        let picture = egui::ColorImage::from_rgba_unmultiplied(
+            [layout.width, layout.height],
+            bytes(&layout.pixels),
+        );
+        let handle = ui
+            .ctx()
+            .load_texture("model-map", picture, TextureOptions::NEAREST);
+        open.map_picture = Some((handle, key));
+    }
+    if let Some((handle, _)) = &open.map_picture {
+        let size = handle.size_vec2();
+        ui.add(
+            egui::Image::new((handle.id(), size))
+                .fit_to_exact_size(size)
+                .alt_text("The map with its UV layout"),
+        );
+    }
+    if let Some(t) = open.textures.map.get(&map.texture) {
+        let first = &t.levels[0];
+        ui.label(
+            RichText::new(format!(
+                "{} × {} · {}",
+                first.width,
+                first.height,
+                count(t.levels.len(), "mip level", "mip levels")
+            ))
+            .small()
+            .color(p.on_surface_variant),
+        );
+    }
+}
+
+fn stage_does_something(s: &citrustool_model::scene::Stage) -> bool {
+    !(s.color_combine == Combine::Replace
+        && s.color_sources[0] == Source::Previous
+        && s.alpha_combine == Combine::Replace
+        && s.alpha_sources[0] == Source::Previous
+        && s.color_scale == 1.0
+        && s.alpha_scale == 1.0)
+}
+
+fn alpha_word(test: AlphaTest) -> String {
+    match test {
+        AlphaTest::Off => "No alpha test".into(),
+        AlphaTest::Never => "Alpha test: never".into(),
+        AlphaTest::Always => "Alpha test: always".into(),
+        AlphaTest::Equal(v) => format!("Alpha test: = {v}"),
+        AlphaTest::NotEqual(v) => format!("Alpha test: not {v}"),
+        AlphaTest::Less(v) => format!("Alpha test: < {v}"),
+        AlphaTest::LessEqual(v) => format!("Alpha test: at most {v}"),
+        AlphaTest::Greater(v) => format!("Alpha test: > {v}"),
+        AlphaTest::GreaterEqual(v) => format!("Alpha test: at least {v}"),
+    }
+}
+
+/// The export's settings; whether Export was pressed.
+fn export_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> bool {
+    let mut target = open.target.unwrap_or(Target::Blender);
+    if target_box(ui, "model-expert-target", &mut target) {
+        open.options = target.options();
+    }
+    open.target = Some(target);
+    let o = &mut open.options;
+    group(ui, "File");
+    let formats: Vec<(Format, &str)> = Format::ALL.iter().map(|f| (*f, f.word())).collect();
+    combo(ui, "Format", &mut o.format, &formats);
+    let choices = [(Up::Y, "Y up"), (Up::Z, "Z up")];
+    if o.format == Format::Glb || o.format == Format::Gltf {
+        // glTF is Y up by its definition
+        o.up = Up::Y;
+    }
+    ui.add_enabled_ui(!matches!(o.format, Format::Glb | Format::Gltf), |ui| {
+        if let Some(u) = segmented(ui, p, &choices, Some(o.up)) {
+            o.up = u;
+        }
+    });
+    ui.add(
+        egui::Slider::new(&mut o.scale, 0.001..=1000.0)
+            .logarithmic(true)
+            .text("Scale"),
+    );
+    ui.checkbox(&mut o.flip_v, "Flip V")
+        .on_hover_text("For a tool that shows the textures upside down");
+    group(ui, "What goes in");
+    let skeleton = o.format.holds_skeleton();
+    ui.add_enabled(
+        skeleton,
+        egui::Checkbox::new(&mut o.skeleton, "Skeleton and weights"),
+    )
+    .on_disabled_hover_text("This format holds no skeleton: the model goes in its bind pose");
+    ui.checkbox(&mut o.normals, "Normals");
+    ui.add_enabled(o.normals, egui::Checkbox::new(&mut o.tangents, "Tangents"));
+    ui.add_enabled(
+        o.format.holds_vertex_colors(),
+        egui::Checkbox::new(&mut o.vertex_colors, "Vertex colours"),
+    )
+    .on_disabled_hover_text("This format holds no vertex colours");
+    ui.checkbox(&mut o.hidden_meshes, "The game's hidden meshes");
+    group(ui, "Textures");
+    ui.add_enabled(
+        o.format.holds_textures(),
+        egui::Checkbox::new(&mut o.textures, "With its textures as PNG"),
+    )
+    .on_disabled_hover_text("STL holds the shape alone");
+    combo(
+        ui,
+        "Alpha",
+        &mut o.alpha,
+        &[
+            (AlphaOut::Keep, "In the PNG"),
+            (AlphaOut::Strip, "Solid PNG"),
+            (AlphaOut::Split, "Grey PNG beside it"),
+        ],
+    );
+    ui.add(
+        egui::Label::new(
+            RichText::new("Many game textures use alpha as a mask, not as transparency: an editor may show holes when it stays in the PNG.")
+                .small()
+                .color(p.on_surface_variant),
+        )
+        .wrap(),
+    );
+    ui.add_space(8.0);
+    let label = ui.label("Folder");
+    ui.add(egui::TextEdit::singleline(&mut open.folder).desired_width(f32::INFINITY))
+        .labelled_by(label.id);
+    ui.add_space(8.0);
+    ui.add(filled(p, "Export"))
+        .on_hover_text("Meshes hidden on the left stay out")
+        .clicked()
+}
+
+/// What the model is made of; whether "Read again" was pressed.
+fn info_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) -> bool {
+    group(ui, &model.name);
+    let vertices: usize = model.meshes.iter().map(|m| m.positions.len()).sum();
+    let triangles: usize = model.meshes.iter().map(|m| m.triangles()).sum();
+    let mut lines = vec![
+        count(model.meshes.len(), "mesh", "meshes"),
+        count(vertices, "vertex", "vertices"),
+        count(triangles, "triangle", "triangles"),
+        count(model.bones.len(), "bone", "bones"),
+        count(model.materials.len(), "material", "materials"),
+    ];
+    if let Some((lo, hi)) = model.bounds() {
+        lines.push(format!(
+            "Size {:.2} × {:.2} × {:.2}",
+            hi[0] - lo[0],
+            hi[1] - lo[1],
+            hi[2] - lo[2]
+        ));
+    }
+    let mut pixels = 0usize;
+    for t in open.textures.map.values() {
+        pixels += t.levels.iter().map(|l| l.pixels.len() * 4).sum::<usize>();
+    }
+    lines.push(format!(
+        "{} loaded, {} KiB as RGBA",
+        count(open.textures.map.len(), "texture", "textures"),
+        pixels / 1024
+    ));
+    for line in lines {
+        ui.label(line);
+    }
+    let missing = missing_textures(model, &open.textures);
+    if !missing.is_empty() {
+        group(ui, "Textures found nowhere");
+        for m in missing {
+            ui.label(RichText::new(m).color(p.warn));
+        }
+    }
+    if !model.bones.is_empty() {
+        group(ui, "Bones");
+        for b in &model.bones {
+            let parent = b.parent.and_then(|p| model.bones.get(p));
+            let line = match parent {
+                Some(parent) => format!("{}, on {}", b.name, parent.name),
+                None => b.name.clone(),
+            };
+            ui.label(RichText::new(line).small());
+        }
+    }
+    ui.add_space(8.0);
+    ui.add(outlined(p, "Read again"))
+        .on_hover_text("Read the file and its textures from disk: after editing a texture, say")
+        .clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use egui_kittest::kittest::Queryable;
+
+    use super::super::tests::{Fixture, fixture, harness, state_at};
+    use citrustool_model::testing::cgfx_model;
+
+    const FILE: &str = "0000/romfs/Model/thing.bcres";
+
+    fn with_model(f: &Fixture) {
+        let path = f.dir.path().join("project").join(FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, cgfx_model()).unwrap();
+    }
+
+    fn files_harness(f: &Fixture) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+        with_model(f);
+        let mut harness = harness(state_at(f, "project/"));
+        harness.get_by_label("Files (F)").click();
+        harness.run();
+        harness
+    }
+
+    fn open_file(h: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
+        h.get_by_label("thing.bcres").click();
+        h.run();
+    }
+
+    #[test]
+    fn a_model_file_carries_its_tag_and_shows_the_model() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_file(&mut harness);
+        assert!(harness.query_by_label("Model view").is_some());
+        let state = harness.state();
+        let open = state.model_panes[0].open.as_ref().unwrap();
+        assert_eq!(open.models[0].name, "thing");
+        assert!(open.picture.is_some(), "the picture is on screen");
+    }
+
+    #[test]
+    fn a_drag_turns_the_model() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_file(&mut harness);
+        let before = harness.state().model_panes[0].open.as_ref().unwrap().camera;
+        let rect = harness.get_by_label("Model view").rect();
+        let center = rect.center();
+        harness.drag_at(center);
+        harness.run();
+        harness.hover_at(center + eframe::egui::vec2(40.0, 10.0));
+        harness.run();
+        harness.drop_at(center + eframe::egui::vec2(40.0, 10.0));
+        harness.run();
+        let after = harness.state().model_panes[0].open.as_ref().unwrap().camera;
+        assert!(after.yaw < before.yaw, "{} {}", before.yaw, after.yaw);
+    }
+
+    #[test]
+    fn the_pane_exports_for_the_chosen_editor() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_file(&mut harness);
+        let out = tempfile::tempdir().unwrap();
+        {
+            let pane = &mut harness.state_mut().model_panes[0];
+            pane.open.as_mut().unwrap().folder = out.path().display().to_string();
+        }
+        harness.get_by_label("Export").click();
+        harness.run();
+        assert!(out.path().join("thing.glb").is_file());
+    }
+
+    #[test]
+    fn the_expert_window_sets_view_and_export() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_file(&mut harness);
+        harness.get_by_label("Expert view…").click();
+        harness.run();
+        assert!(harness.state().model_panes[0].expert);
+        // the views
+        harness.get_by_label("Top").click();
+        harness.run();
+        let pitch = harness.state().model_panes[0]
+            .open
+            .as_ref()
+            .unwrap()
+            .camera
+            .pitch;
+        assert!(pitch > 1.5);
+        // a mesh left out stays out of the picture's settings
+        harness.get_by_label("arm · skin_material (1)").click();
+        harness.run();
+        assert!(
+            harness.state().model_panes[0]
+                .open
+                .as_ref()
+                .unwrap()
+                .settings
+                .hidden
+                .contains(&0)
+        );
+        // every tab draws
+        for tab in ["Light", "Maps", "Export", "Info", "View"] {
+            harness.get_all_by_label(tab).last().unwrap().click();
+            harness.run();
+        }
+        // below the test window's fold, where a pointer does not land
+        harness.get_by_label("Skeleton").click_accesskit();
+        harness.run();
+        assert!(
+            harness.state().model_panes[0]
+                .open
+                .as_ref()
+                .unwrap()
+                .settings
+                .skeleton
+        );
+        harness.get_by_label("Close").click();
+        harness.run();
+        assert!(!harness.state().model_panes[0].expert);
+    }
+
+    #[test]
+    fn the_maps_tab_shows_a_map_with_its_layout() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_file(&mut harness);
+        harness.get_by_label("Expert view…").click();
+        harness.run();
+        harness.get_by_label("Maps").click();
+        harness.run();
+        // the left column's name and the heading on the Maps tab share it
+        harness
+            .get_all_by_label("skin_material")
+            .next()
+            .unwrap()
+            .click();
+        harness.run();
+        let open = harness.state_mut();
+        let open = open.model_panes[0].open.as_ref().unwrap();
+        assert_eq!(open.map, Some((0, 0)));
+        assert!(open.map_picture.is_some());
+    }
+
+    #[test]
+    fn the_card_exports_every_model() {
+        let f = fixture();
+        with_model(&f);
+        let out = f.dir.path().join("exported");
+        let mut state = state_at(&f, "project/");
+        state.model_card.output = out.display().to_string();
+        let mut harness = harness(state);
+        harness.get_by_label("Models (D)").click();
+        harness.run();
+        harness.get_all_by_label("Export").last().unwrap().click();
+        harness.run();
+        assert!(out.join("thing/thing.glb").is_file());
+        assert!(
+            harness
+                .query_all_by_label_contains("Exported 1 model (1 file)")
+                .next()
+                .is_some()
+        );
+    }
+}

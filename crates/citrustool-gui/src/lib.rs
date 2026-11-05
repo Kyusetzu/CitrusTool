@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod icon;
+pub mod model;
 pub mod player;
 pub mod state;
 pub mod text;
