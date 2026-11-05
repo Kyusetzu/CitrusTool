@@ -294,6 +294,62 @@ enum TextureCommand {
     /// Layouts: the screens of a game's menus
     #[command(subcommand)]
     Layout(LayoutCommand),
+    /// Fonts: their characters and widths (the sheets go through export and import)
+    #[command(subcommand)]
+    Font(FontCommand),
+}
+
+#[derive(Subcommand)]
+enum FontCommand {
+    /// A font's characters with their widths
+    List {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+    },
+    /// Change a character's widths: shows what changes, writes with --apply
+    Width {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// The character
+        #[arg(long, value_name = "C")]
+        char: char,
+        #[arg(long, allow_negative_numbers = true)]
+        left: Option<i8>,
+        #[arg(long)]
+        glyph: Option<u8>,
+        #[arg(long)]
+        advance: Option<u8>,
+        /// Write the change
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Add a character from a PNG of a cell's size: shows what changes, writes with --apply
+    Add {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// The character
+        #[arg(long, value_name = "C")]
+        char: char,
+        /// Its picture
+        #[arg(long, value_name = "PNG")]
+        png: PathBuf,
+        #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+        left: i8,
+        /// How wide the picture is drawn; the cell's width if left out
+        #[arg(long)]
+        glyph: Option<u8>,
+        #[arg(long)]
+        advance: u8,
+        /// Write the change
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1131,6 +1187,32 @@ fn run_texture(command: TextureCommand) -> anyhow::Result<()> {
         } => texture_cmd::run_import(&project, &folder, apply),
         TextureCommand::Restore { project, file } => texture_cmd::run_restore(&project, &file),
         TextureCommand::Layout(command) => run_layout(command),
+        TextureCommand::Font(command) => run_font(command),
+    }
+}
+
+fn run_font(command: FontCommand) -> anyhow::Result<()> {
+    match command {
+        FontCommand::List { project, file } => texture_cmd::run_font_list(&project, &file),
+        FontCommand::Width {
+            project,
+            file,
+            char,
+            left,
+            glyph,
+            advance,
+            apply,
+        } => texture_cmd::run_font_width(&project, &file, char, (left, glyph, advance), apply),
+        FontCommand::Add {
+            project,
+            file,
+            char,
+            png,
+            left,
+            glyph,
+            advance,
+            apply,
+        } => texture_cmd::run_font_add(&project, &file, char, &png, (left, glyph, advance), apply),
     }
 }
 

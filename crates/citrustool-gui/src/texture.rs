@@ -110,6 +110,12 @@ pub struct TexturePane {
     pub checked: Option<(String, ImportReport)>,
     /// The icon file's names being edited.
     pub names: Option<IconNames>,
+    /// The Files pane's character of a font, as typed.
+    pub font_char: String,
+    /// What it holds now: glyph and widths.
+    pub font_widths: Option<(u16, citrustool_texture::bcfnt::Widths)>,
+    /// The last line about a font.
+    pub font_status: Option<Status>,
 }
 
 /// The icon file's names being edited in the Files view.
@@ -133,6 +139,9 @@ impl TexturePane {
             exported: None,
             checked: None,
             names: None,
+            font_char: String::new(),
+            font_widths: None,
+            font_status: None,
         })
     }
 
@@ -155,6 +164,11 @@ impl TexturePane {
         }
         // the same file read again keeps what the user chose
         let kept = self.open.take().filter(|o| o.path == path);
+        if kept.is_none() {
+            self.font_char.clear();
+            self.font_widths = None;
+            self.font_status = None;
+        }
         match self.textures.images(path) {
             Ok(images) => {
                 self.load_error = None;
@@ -232,6 +246,68 @@ impl TexturePane {
             open.stamp = None;
         }
         self.choose(&path);
+    }
+
+    /// Finds the typed character in the open font; a character it lacks can be added.
+    pub fn font_find(&mut self, path: &str) {
+        let code = self.font_code();
+        self.font_widths = code.and_then(|code| {
+            let list = self.textures.font_characters(path).ok()?;
+            list.into_iter()
+                .find(|e| e.0 == code)
+                .map(|(_, glyph, w)| (glyph, w))
+        });
+    }
+
+    fn font_code(&self) -> Option<u16> {
+        let mut chars = self.font_char.chars();
+        let c = chars.next()?;
+        if chars.next().is_some() {
+            return None;
+        }
+        u16::try_from(u32::from(c)).ok()
+    }
+
+    /// Writes the found character's widths.
+    pub fn font_save_widths(&mut self, path: &str) {
+        let Some((glyph, widths)) = self.font_widths else {
+            return;
+        };
+        let result = self
+            .textures
+            .font_with_widths(path, glyph, widths)
+            .and_then(|(old, new)| self.textures.save_font(path, &old, &new));
+        self.font_status = Some(match result {
+            Ok(_) => Status::Info("Saved; Restore original brings the file back".into()),
+            Err(err) => Status::Error(format!("Not saved: {err}")),
+        });
+        self.choose(path);
+    }
+
+    /// Adds the typed character from a PNG of a cell's size.
+    pub fn font_add(&mut self, path: &str, png: &std::path::Path) {
+        let Some(code) = self.font_code() else {
+            self.font_status = Some(Status::Error("Type one character first".into()));
+            return;
+        };
+        let result = folder::read_png(png).and_then(|cell| {
+            let width = u8::try_from(cell.width).unwrap_or(u8::MAX);
+            let widths = citrustool_texture::bcfnt::Widths {
+                left: 0,
+                glyph: width,
+                advance: width,
+            };
+            let (old, new) = self
+                .textures
+                .font_with_character(path, code, &cell, widths)?;
+            self.textures.save_font(path, &old, &new)
+        });
+        self.font_status = Some(match result {
+            Ok(_) => Status::Info("Added; Restore original brings the file back".into()),
+            Err(err) => Status::Error(format!("Not added: {err}")),
+        });
+        self.font_find(path);
+        self.choose(path);
     }
 
     /// The icon file's names, read when first asked for.

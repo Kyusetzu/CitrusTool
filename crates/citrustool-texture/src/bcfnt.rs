@@ -229,10 +229,247 @@ impl Font {
     }
 }
 
+/// Where a font's sheets lie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sheets {
+    pub format: Format,
+    pub offset: usize,
+    pub size: usize,
+    pub count: usize,
+    pub width: usize,
+    pub height: usize,
+    pub columns: usize,
+    pub rows: usize,
+    pub cell_width: usize,
+    pub cell_height: usize,
+    tglp: usize,
+}
+
+/// The sheets' places, without reading them.
+pub fn sheets(b: &[u8]) -> Result<Sheets, TextureError> {
+    FontWidths::parse(b)?;
+    let finf = usize::from(u16_at(b, 6)?);
+    let tglp = (u32_at(b, finf + 0x10)? as usize).saturating_sub(8);
+    if b.get(tglp..tglp.saturating_add(4)) != Some(b"TGLP".as_slice()) {
+        return Err(bad("no TGLP block"));
+    }
+    let format = Format::from_pica(u32::from(u16_at(b, tglp + 0x12)? & 0x7FFF))
+        .ok_or_else(|| bad("an unknown sheet format"))?;
+    let out = Sheets {
+        format,
+        offset: u32_at(b, tglp + 0x1C)? as usize,
+        size: u32_at(b, tglp + 0xC)? as usize,
+        count: usize::from(u16_at(b, tglp + 0x10)?),
+        width: usize::from(u16_at(b, tglp + 0x18)?),
+        height: usize::from(u16_at(b, tglp + 0x1A)?),
+        columns: usize::from(u16_at(b, tglp + 0x14)?),
+        rows: usize::from(u16_at(b, tglp + 0x16)?),
+        cell_width: usize::from(u8_at(b, tglp + 8)?),
+        cell_height: usize::from(u8_at(b, tglp + 9)?),
+        tglp,
+    };
+    let end = out
+        .size
+        .checked_mul(out.count)
+        .and_then(|n| n.checked_add(out.offset));
+    if end.is_none_or(|e| e > b.len()) || out.columns == 0 || out.rows == 0 {
+        return Err(bad("sheets outside the file"));
+    }
+    Ok(out)
+}
+
+/// One sheet's image.
+pub fn sheet_image(b: &[u8], index: usize) -> Result<Rgba, TextureError> {
+    let s = sheets(b)?;
+    if index >= s.count {
+        return Err(bad("no such sheet"));
+    }
+    let at = s.offset + index * s.size;
+    pica::decode(s.format, &b[at..at + s.size], s.width, s.height)
+}
+
+/// The font with one sheet replaced; it must have the sheet's size.
+pub fn set_sheet(b: &mut [u8], index: usize, image: &Rgba) -> Result<(), TextureError> {
+    let s = sheets(b)?;
+    if index >= s.count {
+        return Err(bad("no such sheet"));
+    }
+    if (image.width, image.height) != (s.width, s.height) {
+        return Err(TextureError::format(
+            WHAT,
+            format!(
+                "a sheet is {}×{}, the picture {}×{}",
+                s.width, s.height, image.width, image.height
+            ),
+        ));
+    }
+    let data = pica::encode(s.format, image)?;
+    let at = s.offset + index * s.size;
+    b[at..at + data.len()].copy_from_slice(&data);
+    Ok(())
+}
+
+/// The characters a font maps, in order: (character, glyph, widths).
+pub fn characters(b: &[u8]) -> Result<Vec<(u16, u16, Widths)>, TextureError> {
+    let m = FontWidths::parse(b)?;
+    let mut out: Vec<_> = m.map.iter().map(|(&c, &g)| (c, g, m.widths(g))).collect();
+    out.sort_unstable_by_key(|e| e.0);
+    Ok(out)
+}
+
+/// The font with a glyph's widths changed, in place. A glyph without an entry is refused.
+pub fn set_widths(b: &mut [u8], glyph: u16, widths: Widths) -> Result<(), TextureError> {
+    let finf = usize::from(u16_at(b, 6)?);
+    let mut cwdh = u32_at(b, finf + 0x14)? as usize;
+    let mut seen = HashSet::new();
+    let mut found = None;
+    // the last block that holds it wins, as when reading
+    while cwdh != 0 && seen.insert(cwdh) {
+        let (start, end) = (u16_at(b, cwdh)?, u16_at(b, cwdh + 2)?);
+        if (start..=end).contains(&glyph) {
+            found = Some(cwdh + 8 + 3 * usize::from(glyph - start));
+        }
+        cwdh = u32_at(b, cwdh + 4)? as usize;
+    }
+    let at = found.ok_or_else(|| bad("this glyph has no widths of its own"))?;
+    b.get_mut(at..at + 3)
+        .ok_or_else(|| bad("the widths are outside the file"))?
+        .copy_from_slice(&[widths.left as u8, widths.glyph, widths.advance]);
+    Ok(())
+}
+
+fn put_u32(b: &mut [u8], at: usize, v: usize) -> Result<(), TextureError> {
+    let v = u32::try_from(v).map_err(|_| bad("a font too large"))?;
+    b.get_mut(at..at + 4)
+        .ok_or_else(|| bad("a link outside the file"))?
+        .copy_from_slice(&v.to_le_bytes());
+    Ok(())
+}
+
+/// The place of the last block's link in a chain starting at `link`.
+fn last_link(b: &[u8], mut link: usize, next_at: usize) -> Result<usize, TextureError> {
+    let mut seen = HashSet::new();
+    loop {
+        let block = u32_at(b, link)? as usize;
+        if block == 0 || !seen.insert(block) {
+            return Ok(link);
+        }
+        link = block + next_at;
+    }
+}
+
+/// Moves what lies behind the sheets on by one sheet, and its links with it.
+fn add_sheet(b: &[u8], s: &Sheets) -> Result<Vec<u8>, TextureError> {
+    let end = s.offset + s.count * s.size;
+    let count = u16::try_from(s.count + 1).map_err(|_| bad("too many sheets"))?;
+    let mut out = Vec::with_capacity(b.len() + s.size);
+    out.extend_from_slice(&b[..end]);
+    out.resize(end + s.size, 0);
+    out.extend_from_slice(&b[end..]);
+    out[s.tglp + 0x10..s.tglp + 0x12].copy_from_slice(&count.to_le_bytes());
+    let finf = usize::from(u16_at(b, 6)?);
+    for (head, next_at) in [(finf + 0x14, 4), (finf + 0x18, 8)] {
+        let mut link = head;
+        let mut seen = HashSet::new();
+        loop {
+            let block = u32_at(&out, link)? as usize;
+            if block == 0 || !seen.insert(block) {
+                break;
+            }
+            if block > end {
+                put_u32(&mut out, link, block + s.size)?;
+                link = block + s.size + next_at;
+            } else {
+                link = block + next_at;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The font with a new character: its picture (a cell's size) in the next free cell, on a new sheet
+/// when there is none, and a block each for its widths and its code at the end of the file.
+pub fn add_character(
+    b: &[u8],
+    code: u16,
+    cell: &Rgba,
+    widths: Widths,
+) -> Result<Vec<u8>, TextureError> {
+    let metrics = FontWidths::parse(b)?;
+    if metrics.map.contains_key(&code) {
+        return Err(bad(
+            "the font has this character: change its picture and widths instead",
+        ));
+    }
+    let mut s = sheets(b)?;
+    if (cell.width, cell.height) != (s.cell_width, s.cell_height) {
+        return Err(TextureError::format(
+            WHAT,
+            format!(
+                "a cell is {}×{}, the picture {}×{}",
+                s.cell_width, s.cell_height, cell.width, cell.height
+            ),
+        ));
+    }
+    let glyphs = metrics.widths.keys().chain(metrics.map.values());
+    let next = glyphs.copied().max().map_or(0, |g| usize::from(g) + 1);
+    let glyph = u16::try_from(next).map_err(|_| bad("too many glyphs"))?;
+    let per_sheet = s.columns * s.rows;
+    let mut out = b.to_vec();
+    while next >= per_sheet * s.count {
+        out = add_sheet(&out, &s)?;
+        s.count += 1;
+    }
+    let (index, place) = (next / per_sheet, next % per_sheet);
+    let (x0, y0) = (
+        (place % s.columns) * (s.cell_width + 1) + 1,
+        (place / s.columns) * (s.cell_height + 1) + 1,
+    );
+    if x0 + s.cell_width > s.width || y0 + s.cell_height > s.height {
+        return Err(bad("the cells do not fit their sheet"));
+    }
+    let mut image = sheet_image(&out, index)?;
+    for y in 0..s.cell_height {
+        for x in 0..s.cell_width {
+            image.pixels[(y0 + y) * s.width + x0 + x] = cell.get(x, y);
+        }
+    }
+    set_sheet(&mut out, index, &image)?;
+    let finf = usize::from(u16_at(&out, 6)?);
+    // the widths
+    out.resize(out.len().next_multiple_of(4), 0);
+    let link = last_link(&out, finf + 0x14, 4)?;
+    let block = out.len();
+    put_u32(&mut out, link, block + 8)?;
+    out.extend_from_slice(b"CWDH");
+    out.extend_from_slice(&20u32.to_le_bytes());
+    out.extend_from_slice(&glyph.to_le_bytes());
+    out.extend_from_slice(&glyph.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&[widths.left as u8, widths.glyph, widths.advance, 0]);
+    // the code
+    let link = last_link(&out, finf + 0x18, 8)?;
+    let block = out.len();
+    put_u32(&mut out, link, block + 8)?;
+    out.extend_from_slice(b"CMAP");
+    out.extend_from_slice(&24u32.to_le_bytes());
+    out.extend_from_slice(&code.to_le_bytes());
+    out.extend_from_slice(&code.to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&glyph.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    let total = out.len();
+    put_u32(&mut out, 0xC, total)?;
+    let blocks = u32_at(&out, 0x10)? as usize + 2;
+    put_u32(&mut out, 0x10, blocks)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::font_bytes;
+    use crate::testing::{font_bytes, font_bytes_of};
 
     #[test]
     fn a_font_reads_with_its_glyphs() {
@@ -276,6 +513,116 @@ mod tests {
             let start = std::time::Instant::now();
             assert_eq!(read(&b).unwrap().glyph(0x42), 1);
             assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn a_sheet_goes_and_comes_back() {
+        let mut b = font_bytes(0x41);
+        let before = sheet_image(&b, 0).unwrap();
+        let mut image = before.clone();
+        image.pixels[3] = [255, 255, 255, 0];
+        set_sheet(&mut b, 0, &image).unwrap();
+        assert_ne!(sheet_image(&b, 0).unwrap(), before);
+        assert!(sheet_image(&b, 1).is_err());
+        assert!(set_sheet(&mut b, 0, &Rgba::new(8, 8)).is_err());
+        assert_eq!(b.len(), font_bytes(0x41).len());
+    }
+
+    #[test]
+    fn widths_change_in_place() {
+        let mut b = font_bytes(0x41);
+        let w = Widths {
+            left: -1,
+            glyph: 5,
+            advance: 6,
+        };
+        set_widths(&mut b, 2, w).unwrap();
+        assert_eq!(FontWidths::parse(&b).unwrap().widths(2), w);
+        assert_eq!(FontWidths::parse(&b).unwrap().advance('C'), 6);
+        assert_eq!(FontWidths::parse(&b).unwrap().advance('A'), 8);
+        assert!(set_widths(&mut b, 9, w).is_err());
+    }
+
+    #[test]
+    fn characters_list_in_order() {
+        let list = characters(&font_bytes(0x41)).unwrap();
+        assert_eq!(list.len(), 4);
+        assert_eq!((list[1].0, list[1].1), (0x42, 1));
+    }
+
+    fn cell() -> Rgba {
+        let mut c = Rgba::new(7, 7);
+        c.pixels.fill([255, 255, 255, 0]);
+        c.pixels[10] = [255, 255, 255, 255];
+        c
+    }
+
+    const NEW: Widths = Widths {
+        left: 1,
+        glyph: 6,
+        advance: 9,
+    };
+
+    #[test]
+    fn a_new_character_goes_to_a_free_cell() {
+        let b = font_bytes_of(0x41, 3);
+        let out = add_character(&b, 0x3042, &cell(), NEW).unwrap();
+        assert_eq!(sheets(&out).unwrap().count, 1, "a cell was free");
+        let f = read(&out).unwrap();
+        assert_eq!(f.glyph(0x3042), 3);
+        assert_eq!(f.widths(3), NEW);
+        let (sheet, x, y) = f.cell(3).unwrap();
+        assert_eq!(sheet.get(x + 3, y + 1)[3], 255);
+        assert_eq!(sheet.get(x, y)[3], 0);
+        // what was there stays
+        assert_eq!(f.glyph(0x41), 0);
+        assert_eq!(f.widths(1).advance, 8);
+        assert_eq!(u32_at(&out, 0xC).unwrap() as usize, out.len());
+        assert_eq!(u32_at(&out, 0x10).unwrap(), 6);
+    }
+
+    #[test]
+    fn a_full_font_gets_a_new_sheet_and_keeps_its_links() {
+        let b = font_bytes(0x41);
+        let out = add_character(&b, 0x3042, &cell(), NEW).unwrap();
+        let s = sheets(&out).unwrap();
+        assert_eq!(s.count, 2);
+        let f = read(&out).unwrap();
+        assert_eq!(f.glyph(0x3042), 4);
+        assert_eq!(f.widths(4), NEW);
+        let (sheet, x, y) = f.cell(4).unwrap();
+        assert_eq!(sheet.get(x + 3, y + 1)[3], 255);
+        assert_eq!(f.glyph(0x44), 3, "the old blocks moved with their links");
+        assert_eq!(f.widths(3).advance, 8);
+        // and again, on what the first made
+        let more = add_character(&out, 0x3044, &cell(), NEW).unwrap();
+        let f = read(&more).unwrap();
+        assert_eq!((f.glyph(0x3042), f.glyph(0x3044)), (4, 5));
+        assert_eq!(f.metrics.glyph_count(), 6);
+    }
+
+    #[test]
+    fn what_cannot_be_added_is_refused() {
+        let b = font_bytes(0x41);
+        assert!(
+            add_character(&b, 0x41, &cell(), NEW).is_err(),
+            "it is there"
+        );
+        assert!(add_character(&b, 0x50, &Rgba::new(8, 8), NEW).is_err());
+    }
+
+    #[test]
+    fn damaged_fonts_do_not_panic_in_any_change() {
+        let b = font_bytes(0x41);
+        for at in 0..b.len() {
+            for flip in [0xFF, 0x80] {
+                let mut d = b.clone();
+                d[at] ^= flip;
+                let _ = sheet_image(&d, 0);
+                let _ = add_character(&d, 0x3042, &cell(), NEW);
+                let _ = set_widths(&mut d, 1, NEW);
+            }
         }
     }
 }

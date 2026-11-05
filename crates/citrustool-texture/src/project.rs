@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::pica::{self, Format, Rgba};
 use crate::{TextureError, cgfx, clim, darc, lz11};
-use crate::{cbmd, smdh};
+use crate::{bcfnt, cbmd, smdh};
 
 /// Where the files as unpacked are kept, relative to the project.
 pub const ORIGINALS: &str = ".citrus/texture/original";
@@ -33,13 +33,17 @@ pub enum Holder {
     Icon,
     /// The title's banner in the ExeFS: packed CGFX files, one for all and some per language.
     Banner,
+    /// A font (BCFNT): its glyph sheets.
+    Font,
 }
 
 impl Holder {
     /// What the file is, by its name and first bytes; None for a file without textures.
     pub fn of(name: &str, head: &[u8]) -> Option<Holder> {
         let lower = name.to_ascii_lowercase();
-        if lower == "icon.bin" && head.starts_with(b"SMDH") {
+        if lower.ends_with(".bcfnt") && head.starts_with(b"CFNT") {
+            Some(Holder::Font)
+        } else if lower == "icon.bin" && head.starts_with(b"SMDH") {
             Some(Holder::Icon)
         } else if lower == "banner.bin" && head.starts_with(b"CBMD") {
             Some(Holder::Banner)
@@ -201,7 +205,7 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
         Holder::PackedCgfx => {
             lz11::decompress_prefix(&head_of(path, 0x100), 0x40).is_ok_and(|head| cgfx_has(&head))
         }
-        Holder::Icon | Holder::Banner => true,
+        Holder::Icon | Holder::Banner | Holder::Font => true,
         Holder::Darc | Holder::PackedDarc => read_bounded(path)
             .and_then(|bytes| TextureProject::archive(holder, bytes))
             .and_then(|archive| darc_images(&archive))
@@ -228,6 +232,10 @@ pub(crate) fn lz11_again(holder: Holder, bytes: Vec<u8>) -> Vec<u8> {
         Holder::PackedDarc | Holder::PackedCgfx => lz11::compress(&bytes),
         _ => bytes,
     }
+}
+
+fn sheet_name(index: usize) -> String {
+    format!("sheet_{index:03}")
 }
 
 /// The BCLIM images of a DARC as (path in the archive, file entry).
@@ -371,6 +379,23 @@ impl TextureProject {
                     })
                     .collect());
             }
+            Holder::Font => {
+                let s = bcfnt::sheets(&bytes)?;
+                return Ok((0..s.count)
+                    .map(|i| {
+                        let name = sheet_name(i);
+                        TextureEntry {
+                            file: path.to_string(),
+                            inner: Some(name.clone()),
+                            name,
+                            width: s.width,
+                            height: s.height,
+                            format: s.format,
+                            levels: 1,
+                        }
+                    })
+                    .collect());
+            }
             Holder::Banner => {
                 let mut out = Vec::new();
                 for part in cbmd::read(&bytes)?.parts {
@@ -436,6 +461,13 @@ impl TextureProject {
                     .zip(smdh::read_icons(&bytes)?)
                     .map(|(e, (_, image))| (e, image))
                     .collect());
+            }
+            Holder::Font => {
+                return entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, e)| Ok((e, bcfnt::sheet_image(&bytes, i)?)))
+                    .collect();
             }
             Holder::Banner => {
                 let mut images = Vec::new();
@@ -537,6 +569,16 @@ impl TextureProject {
                 let mut out = bytes.clone();
                 for (entry, image) in changes {
                     smdh::set_icon(&mut out, &entry.name, image)?;
+                }
+                out
+            }
+            Holder::Font => {
+                let mut out = bytes.clone();
+                for (entry, image) in changes {
+                    let index = (0..bcfnt::sheets(&out)?.count)
+                        .find(|&i| sheet_name(i) == entry.name)
+                        .ok_or_else(|| TextureError::NotTexture(entry.name.clone()))?;
+                    bcfnt::set_sheet(&mut out, index, image)?;
                 }
                 out
             }
@@ -651,15 +693,73 @@ impl TextureProject {
         for (language, title) in changes {
             smdh::set_title(&mut out, *language, title)?;
         }
+        self.store(path, &bytes, &out)
+    }
+
+    /// Writes `out` over `bytes`, keeping the first original. False when they are the same.
+    fn store(&self, path: &str, bytes: &[u8], out: &[u8]) -> Result<bool, TextureError> {
         if out == bytes {
             return Ok(false);
         }
+        if out.len() as u64 > MAX_FILE {
+            return Err(TextureError::format(
+                "texture file",
+                format!("{path} would be larger than 64 MiB"),
+            ));
+        }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         if !backup.is_file() {
-            write(&backup, &bytes, false)?;
+            write(&backup, bytes, false)?;
         }
-        write(&self.inside(&self.root.join(path), path)?, &out, true)?;
+        write(&self.inside(&self.root.join(path), path)?, out, true)?;
         Ok(true)
+    }
+
+    fn font(&self, path: &str) -> Result<Vec<u8>, TextureError> {
+        let (holder, bytes) = self.read(path)?;
+        if holder != Holder::Font {
+            return Err(TextureError::NotTexture(path.to_string()));
+        }
+        Ok(bytes)
+    }
+
+    /// The characters of the font at `path`: (character, glyph, widths).
+    pub fn font_characters(
+        &self,
+        path: &str,
+    ) -> Result<Vec<(u16, u16, bcfnt::Widths)>, TextureError> {
+        bcfnt::characters(&self.font(path)?)
+    }
+
+    /// The font at `path` as it would be with a glyph's widths changed.
+    pub fn font_with_widths(
+        &self,
+        path: &str,
+        glyph: u16,
+        widths: bcfnt::Widths,
+    ) -> Result<(Vec<u8>, Vec<u8>), TextureError> {
+        let bytes = self.font(path)?;
+        let mut out = bytes.clone();
+        bcfnt::set_widths(&mut out, glyph, widths)?;
+        Ok((bytes, out))
+    }
+
+    /// The font at `path` as it would be with a new character.
+    pub fn font_with_character(
+        &self,
+        path: &str,
+        code: u16,
+        cell: &Rgba,
+        widths: bcfnt::Widths,
+    ) -> Result<(Vec<u8>, Vec<u8>), TextureError> {
+        let bytes = self.font(path)?;
+        let out = bcfnt::add_character(&bytes, code, cell, widths)?;
+        Ok((bytes, out))
+    }
+
+    /// Writes what `font_with_widths` or `font_with_character` made.
+    pub fn save_font(&self, path: &str, old: &[u8], new: &[u8]) -> Result<bool, TextureError> {
+        self.store(path, old, new)
     }
 
     /// Puts the file at `path` back as unpacked; false when it was not changed.
@@ -963,5 +1063,35 @@ pub(crate) mod tests {
         assert!(!p.save_titles(icon, &[(1, t)]).unwrap(), "the same again");
         assert!(p.restore(icon).unwrap());
         assert_eq!(std::fs::read(dir.path().join(icon)).unwrap(), before);
+    }
+
+    #[test]
+    fn a_fonts_sheets_are_textures_and_its_characters_can_change() {
+        let path = "0000/romfs/font/f.bcfnt";
+        let before = crate::testing::font_bytes(0x41);
+        let dir = project_with(&[(path, before.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        assert_eq!(p.files()[0].holder, Holder::Font);
+        let (entry, mut image) = p.images(path).unwrap().remove(0);
+        assert_eq!((entry.name.as_str(), entry.width), ("sheet_000", 16));
+        image.pixels[0] = [255, 255, 255, 0];
+        p.replace(path, &[(entry, image.clone())]).unwrap();
+        assert_eq!(p.images(path).unwrap()[0].1, image);
+        let w = bcfnt::Widths {
+            left: 0,
+            glyph: 3,
+            advance: 4,
+        };
+        let (old, new) = p.font_with_widths(path, 1, w).unwrap();
+        assert!(p.save_font(path, &old, &new).unwrap());
+        assert_eq!(p.font_characters(path).unwrap()[1].2, w);
+        let (old, new) = p
+            .font_with_character(path, 0x3042, &Rgba::new(7, 7), w)
+            .unwrap();
+        assert!(p.save_font(path, &old, &new).unwrap());
+        assert_eq!(p.font_characters(path).unwrap().len(), 5);
+        assert_eq!(p.images(path).unwrap().len(), 2);
+        assert!(p.restore(path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), before);
     }
 }

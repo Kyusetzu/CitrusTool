@@ -663,6 +663,11 @@ pub fn anim_bytes(frames: u16, looped: bool, images: &[&str], contents: &[TestCo
 /// A BCFNT of A8 cells of 7×7 in one sheet of 16×16, 2 columns × 2 rows. Characters from `first` go
 /// to glyphs 0 to 3. Each cell is full; the advance is 8.
 pub fn font_bytes(first: u16) -> Vec<u8> {
+    font_bytes_of(first, 4)
+}
+
+/// `font_bytes` with `count` of its four glyphs in use.
+pub fn font_bytes_of(first: u16, count: u16) -> Vec<u8> {
     let mut b = b"CFNT\xff\xfe\x14\x00".to_vec();
     b.extend(0x0300_0000u32.to_le_bytes());
     b.extend(0u32.to_le_bytes());
@@ -672,7 +677,7 @@ pub fn font_bytes(first: u16) -> Vec<u8> {
     let sheet_at = tglp + 0x20;
     let sheet = pica::data_size(Format::A8, 16, 16, 1);
     let cwdh = sheet_at + sheet;
-    let cmap = cwdh + 0x10 + 3 * 4;
+    let cmap = cwdh + 0x10 + (3 * usize::from(count)).next_multiple_of(4);
     b.extend(b"FINF");
     b.extend(0x20u32.to_le_bytes());
     b.extend([1, 10]);
@@ -700,15 +705,16 @@ pub fn font_bytes(first: u16) -> Vec<u8> {
     b.extend(b"CWDH");
     b.extend(0u32.to_le_bytes());
     b.extend(0u16.to_le_bytes());
-    b.extend(3u16.to_le_bytes());
+    b.extend((count - 1).to_le_bytes());
     b.extend(0u32.to_le_bytes());
-    for _ in 0..4 {
+    for _ in 0..count {
         b.extend([0, 7, 8]);
     }
+    b.resize(cmap, 0);
     b.extend(b"CMAP");
     b.extend(0u32.to_le_bytes());
     b.extend(first.to_le_bytes());
-    b.extend((first + 3).to_le_bytes());
+    b.extend((first + count - 1).to_le_bytes());
     b.extend(0u16.to_le_bytes());
     b.extend(0u16.to_le_bytes());
     b.extend(0u32.to_le_bytes());

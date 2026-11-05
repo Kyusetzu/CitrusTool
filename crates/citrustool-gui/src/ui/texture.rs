@@ -13,6 +13,7 @@ use crate::texture::{Channel, TexturePane, TextureTask, view};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::text::count;
 use citrustool::front::texture::holder_word;
+use citrustool_texture::project::Holder;
 
 /// A thumbnail's box.
 const THUMB: f32 = 72.0;
@@ -321,6 +322,14 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         ui.label(RichText::new(facts.join(" · ")).color(p.on_surface_variant));
     });
     ui.add_space(6.0);
+    // above the sheets, of which a font may have a hundred
+    if holder == Some(Holder::Font) {
+        font_section(ui, p, pane, path);
+        ui.add_space(6.0);
+    }
+    let Some(open) = pane.open.as_mut() else {
+        return true;
+    };
     let mut chosen = None;
     egui::ScrollArea::vertical()
         .id_salt(("texture-grid", path))
@@ -404,7 +413,13 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         open.pane_big = Some((key, texture));
     }
     if let Some((_, texture)) = open.pane_big.clone() {
-        let max = egui::vec2(ui.available_width(), 320.0);
+        // a font's characters follow, and have to stay on screen
+        let height = if holder == Some(Holder::Font) {
+            128.0
+        } else {
+            320.0
+        };
+        let max = egui::vec2(ui.available_width(), height);
         picture(ui, p, &texture, max, 8.0);
     }
     let changed = open.changed;
@@ -433,6 +448,73 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     ui.add_space(4.0);
     transfer(ui, p, pane);
     true
+}
+
+/// A font's characters: finding one, its widths, adding one.
+fn font_section(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, path: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new("Characters").family(FontFamily::Name(MEDIUM.into())));
+    ui.horizontal(|ui| {
+        let name = ui.label("Character");
+        let typed = ui
+            .add(egui::TextEdit::singleline(&mut pane.font_char).desired_width(40.0))
+            .labelled_by(name.id);
+        if typed.changed() {
+            pane.font_find(path);
+            pane.font_status = None;
+        }
+    });
+    let mut save = false;
+    let mut add = false;
+    if let Some((glyph, widths)) = pane.font_widths.as_mut() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Glyph {glyph}")).color(p.on_surface_variant));
+            let name = ui.label("Left");
+            ui.add(egui::DragValue::new(&mut widths.left))
+                .labelled_by(name.id);
+            let name = ui.label("Width");
+            ui.add(egui::DragValue::new(&mut widths.glyph))
+                .labelled_by(name.id);
+            let name = ui.label("Advance");
+            ui.add(egui::DragValue::new(&mut widths.advance))
+                .labelled_by(name.id);
+        });
+        if ui
+            .add(outlined(p, "Save widths"))
+            .on_hover_text("Write them into the font; its original is kept")
+            .clicked()
+        {
+            save = true;
+        }
+    } else if !pane.font_char.is_empty()
+        && ui
+            .add(outlined(p, "Add from PNG…"))
+            .on_hover_text(
+                "This font lacks the character: its picture goes in a free cell, or on a new sheet",
+            )
+            .clicked()
+    {
+        add = true;
+    }
+    if save {
+        pane.font_save_widths(path);
+    }
+    if add
+        && let Some(png) = rfd::FileDialog::new()
+            .add_filter("PNG", &["png"])
+            .pick_file()
+    {
+        pane.font_add(path, &png);
+    }
+    match &pane.font_status {
+        Some(Status::Info(line)) => {
+            ui.label(RichText::new(line).color(p.on_surface_variant));
+        }
+        Some(Status::Error(line)) => {
+            ui.label(RichText::new(line).color(p.warn));
+        }
+        None => {}
+    }
 }
 
 /// Export and Import of the open file's own PNG folder, with Apply after a check and the last
@@ -1070,5 +1152,65 @@ mod tests {
         h.run();
         let now = citrustool_texture::smdh::titles(&std::fs::read(&icon).unwrap()).unwrap();
         assert_eq!(now[1].short, "New");
+    }
+
+    #[test]
+    fn a_fonts_pane_finds_a_character_and_saves_its_widths() {
+        let f = fixture();
+        let project = f.dir.path().join("project");
+        let font = project.join("0000/romfs/font/f.bcfnt");
+        std::fs::create_dir_all(font.parent().unwrap()).unwrap();
+        let before = citrustool_texture::testing::font_bytes(0x41);
+        std::fs::write(&font, &before).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("f.bcfnt").click();
+        h.run();
+        h.get_by_label("Characters");
+        {
+            let pane = &mut h.state_mut().texture_panes[0];
+            pane.font_char = "B".into();
+            pane.font_find("0000/romfs/font/f.bcfnt");
+            pane.font_widths.as_mut().unwrap().1.advance = 3;
+        }
+        h.run();
+        assert_eq!(std::fs::read(&font).unwrap(), before, "not before saving");
+        h.get_by_label("Save widths").click();
+        h.run();
+        let bytes = std::fs::read(&font).unwrap();
+        let font = citrustool_texture::bcfnt::FontWidths::parse(&bytes).unwrap();
+        assert_eq!((font.advance('B'), font.advance('A')), (3, 8));
+    }
+
+    #[test]
+    fn a_font_lacking_the_character_offers_to_add_it() {
+        let f = fixture();
+        let project = f.dir.path().join("project");
+        let font = project.join("0000/romfs/font/f.bcfnt");
+        std::fs::create_dir_all(font.parent().unwrap()).unwrap();
+        std::fs::write(&font, citrustool_texture::testing::font_bytes(0x41)).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("f.bcfnt").click();
+        h.run();
+        {
+            let pane = &mut h.state_mut().texture_panes[0];
+            pane.font_char = "Z".into();
+            pane.font_find("0000/romfs/font/f.bcfnt");
+        }
+        h.run();
+        h.get_by_label("Add from PNG…");
+        let png = f.dir.path().join("c.png");
+        citrustool_texture::folder::write_png(&png, &citrustool_texture::pica::Rgba::new(7, 7))
+            .unwrap();
+        let pane = &mut h.state_mut().texture_panes[0];
+        pane.font_add("0000/romfs/font/f.bcfnt", &png);
+        assert!(pane.font_widths.is_some());
+        assert!(matches!(
+            pane.font_status,
+            Some(crate::state::Status::Info(_))
+        ));
     }
 }

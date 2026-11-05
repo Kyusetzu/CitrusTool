@@ -161,3 +161,77 @@ fn a_titles_names_show_and_change_with_apply() {
         .success();
     assert_eq!(std::fs::read(&icon).unwrap(), before);
 }
+
+#[test]
+fn a_fonts_characters_list_and_change_with_apply() {
+    let p = project();
+    let font = "0000/romfs/font/f.bcfnt";
+    let file = p.path().join(font);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let before = citrustool_texture::testing::font_bytes(0x41);
+    std::fs::write(&file, &before).unwrap();
+    let run = |args: &[&str]| {
+        let mut c = citrustool();
+        c.args(["texture", "font", args[0]])
+            .arg(p.path())
+            .arg(font)
+            .args(&args[1..]);
+        c
+    };
+    run(&["list"])
+        .assert()
+        .success()
+        .stdout(contains("U+0041 A"))
+        .stdout(contains("4 characters"));
+    run(&["width", "--char", "A", "--advance", "3"])
+        .assert()
+        .success()
+        .stdout(contains("not written"));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    run(&["width", "--char", "A", "--advance", "3", "--apply"])
+        .assert()
+        .success();
+    run(&["list"])
+        .assert()
+        .success()
+        .stdout(contains("advance 3"));
+    run(&["width", "--char", "Z", "--advance", "3"])
+        .assert()
+        .failure()
+        .stderr(contains("does not have"));
+    let out = tempfile::tempdir().unwrap();
+    let png = out.path().join("c.png");
+    write_png(&png, &citrustool_texture::pica::Rgba::new(7, 7)).unwrap();
+    let png = png.to_str().unwrap();
+    run(&["add", "--char", "あ", "--png", png, "--advance", "9"])
+        .assert()
+        .success()
+        .stdout(contains("not written"));
+    run(&[
+        "add",
+        "--char",
+        "あ",
+        "--png",
+        png,
+        "--advance",
+        "9",
+        "--apply",
+    ])
+    .assert()
+    .success();
+    run(&["list"])
+        .assert()
+        .success()
+        .stdout(contains("5 characters"));
+    run(&["add", "--char", "あ", "--png", png, "--advance", "9"])
+        .assert()
+        .failure()
+        .stderr(contains("has this character"));
+    citrustool()
+        .args(["texture", "restore"])
+        .arg(p.path())
+        .arg(font)
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}

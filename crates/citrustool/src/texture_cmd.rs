@@ -111,3 +111,85 @@ pub fn run_restore(dir: &Path, file: &str) -> Result<()> {
         .then_some("CitrusTool-Model");
     print(restore_line(file, project.restore(file)?, also))
 }
+
+fn unit(c: char) -> Result<u16> {
+    u16::try_from(u32::from(c)).map_err(|_| anyhow::anyhow!("{c} lies beyond what a font can map"))
+}
+
+pub fn run_font_list(dir: &Path, file: &str) -> Result<()> {
+    let list = open(dir)?.font_characters(file)?;
+    let mut out = String::new();
+    for (code, glyph, w) in &list {
+        let shown = char::from_u32(u32::from(*code))
+            .filter(|c| !c.is_control())
+            .map_or("".to_string(), |c| c.to_string());
+        out.push_str(&format!(
+            "U+{code:04X} {shown:<2} glyph {glyph:<5} left {} width {} advance {}\n",
+            w.left, w.glyph, w.advance
+        ));
+    }
+    out.push_str(&format!(
+        "{}\n",
+        count(list.len(), "character", "characters")
+    ));
+    print(out)
+}
+
+fn changed_line(what: String, file: &str, apply: bool) -> String {
+    if apply {
+        format!("{what}. `citrustool texture restore` brings {file} back\n")
+    } else {
+        format!("{what}: not written; --apply writes it\n")
+    }
+}
+
+pub fn run_font_width(
+    dir: &Path,
+    file: &str,
+    c: char,
+    (left, glyph, advance): (Option<i8>, Option<u8>, Option<u8>),
+    apply: bool,
+) -> Result<()> {
+    let project = open(dir)?;
+    let code = unit(c)?;
+    let (_, index, now) = project
+        .font_characters(file)?
+        .into_iter()
+        .find(|e| e.0 == code)
+        .ok_or_else(|| anyhow::anyhow!("{file} does not have {c}"))?;
+    let new = citrustool_texture::bcfnt::Widths {
+        left: left.unwrap_or(now.left),
+        glyph: glyph.unwrap_or(now.glyph),
+        advance: advance.unwrap_or(now.advance),
+    };
+    let (old, out) = project.font_with_widths(file, index, new)?;
+    if old == out {
+        return print(format!("{c}: nothing changes\n"));
+    }
+    if apply {
+        project.save_font(file, &old, &out)?;
+    }
+    print(changed_line(format!("{c}: widths changed"), file, apply))
+}
+
+pub fn run_font_add(
+    dir: &Path,
+    file: &str,
+    c: char,
+    png: &Path,
+    (left, glyph, advance): (i8, Option<u8>, u8),
+    apply: bool,
+) -> Result<()> {
+    let project = open(dir)?;
+    let cell = folder::read_png(png)?;
+    let widths = citrustool_texture::bcfnt::Widths {
+        left,
+        glyph: glyph.unwrap_or(u8::try_from(cell.width).unwrap_or(u8::MAX)),
+        advance,
+    };
+    let (old, out) = project.font_with_character(file, unit(c)?, &cell, widths)?;
+    if apply {
+        project.save_font(file, &old, &out)?;
+    }
+    print(changed_line(format!("{c}: added"), file, apply))
+}
