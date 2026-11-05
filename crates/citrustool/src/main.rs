@@ -400,6 +400,24 @@ enum ModelCommand {
         /// Pixels drawn per pixel shown, across: 1 to 4
         #[arg(long, default_value_t = 2)]
         antialias: usize,
+        /// An animation, by the name `model anims` shows
+        #[arg(long)]
+        animation: Option<String>,
+        /// The frame of the animation to draw
+        #[arg(long, default_value_t = 0.0)]
+        frame: f32,
+        /// Every frame of the animation, into the folder given as the output
+        #[arg(long)]
+        sequence: bool,
+    },
+    /// The animations that can play on a model
+    Anims {
+        project: PathBuf,
+        /// A model file (project-relative path)
+        file: String,
+        /// This model of the file (all without it)
+        #[arg(long)]
+        model: Option<String>,
     },
 }
 
@@ -746,6 +764,11 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
                 _ => model_cmd::run_export_all(&project, only.as_deref(), &output, &flags),
             }
         }
+        ModelCommand::Anims {
+            project,
+            file,
+            model,
+        } => model_cmd::run_anims(&project, &file, model.as_deref()),
         ModelCommand::Render {
             project,
             file,
@@ -759,6 +782,9 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
             no_grid,
             background,
             antialias,
+            animation,
+            frame,
+            sequence,
         } => model_cmd::run_render(
             &project,
             &file,
@@ -773,6 +799,9 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
                 no_grid,
                 background,
                 antialias,
+                animation,
+                frame,
+                sequence,
             },
         ),
     }

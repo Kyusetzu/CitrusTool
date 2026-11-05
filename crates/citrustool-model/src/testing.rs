@@ -328,6 +328,10 @@ fn floats(values: &[f32]) -> Vec<u8> {
 
 /// A CGFX file holding one model "thing" with the meshes the module's comment lists.
 pub fn cgfx_model() -> Vec<u8> {
+    model_file().b
+}
+
+fn model_file() -> File {
     let mut f = File::default();
     f.b.extend_from_slice(b"CGFX\xff\xfe\x14\x00");
     f.b.resize(0x14, 0);
@@ -420,7 +424,7 @@ pub fn cgfx_model() -> Vec<u8> {
     f.dict(data + 8, &[("thing", model), ("sparks", particles)]);
     f.dict(data + 8 + 8, &[("skin", texture)]);
     f.dict(data + 8 + 16, &[("Lut_set", set)]);
-    f.b
+    f
 }
 
 /// A file whose model lists one shape's big sub-mesh many times over: small on disk, huge unpacked.
@@ -522,4 +526,231 @@ pub fn project(files: &BTreeMap<&str, Vec<u8>>) -> tempfile::TempDir {
         std::fs::write(path, bytes).expect("a file");
     }
     dir
+}
+
+/// One key of a curve: frame, value, in slope, out slope.
+pub type TestKey = [f32; 4];
+
+impl File {
+    /// A curve's record: its range, how it repeats, then its keys in one of the eight key formats.
+    /// Formats with a scale store `value = stored * 0.5 + 1`.
+    fn curve(&mut self, format: u32, linear: bool, repeat: u8, keys: &[TestKey]) -> usize {
+        let scaled = !matches!(format, 0 | 3 | 6);
+        let (value, slope8, slope5) = (
+            |v: f32| if scaled { (v - 1.0) / 0.5 } else { v },
+            |s: f32| ((s * 256.0) as i16).to_le_bytes(),
+            |s: f32| ((s * 32.0) as i32) as u32 & 0xFFF,
+        );
+        let mut raw = Vec::new();
+        for &[frame, v, a, b] in keys {
+            let v = value(v);
+            match format {
+                0 => raw.extend(floats(&[frame, v, a, b])),
+                1 => {
+                    raw.extend((frame as u32 | ((v as u32) << 12)).to_le_bytes());
+                    raw.extend(slope8(a));
+                    raw.extend(slope8(b));
+                }
+                2 => {
+                    raw.push(frame as u8);
+                    raw.extend((v as u16).to_le_bytes());
+                    raw.extend(&(slope5(a) | (slope5(b) << 12)).to_le_bytes()[..3]);
+                }
+                3 => raw.extend(floats(&[frame, v, a])),
+                4 => {
+                    raw.extend(((frame * 32.0) as u16).to_le_bytes());
+                    raw.extend((v as u16).to_le_bytes());
+                    raw.extend(slope8(a));
+                }
+                5 => {
+                    raw.push(frame as u8);
+                    raw.extend(&((v as u32 & 0xFFF) | (slope5(a) << 12)).to_le_bytes()[..3]);
+                }
+                6 => raw.extend(floats(&[frame, v])),
+                _ => raw.extend((frame as u32 | ((v as u32) << 12)).to_le_bytes()),
+            }
+        }
+        let head = if scaled { 32 } else { 20 };
+        let group = self.alloc(24 + head + raw.len());
+        let end = keys.last().map_or(0.0, |k| k[0]);
+        self.f32(group + 4, end);
+        self.b[group + 8] = repeat;
+        self.b[group + 9] = repeat;
+        self.u32(group + 12, 4);
+        self.u32(group + 16, 1);
+        self.u32(group + 20, 4);
+        let c = group + 24;
+        self.f32(c + 4, end);
+        self.u32(c + 8, (format << 5) | if linear { 4 } else { 8 });
+        self.u32(c + 12, keys.len() as u32);
+        if scaled {
+            self.floats(c + 20, &[0.5, 1.0, 1.0]);
+        }
+        self.b[c + head..c + head + raw.len()].copy_from_slice(&raw);
+        group
+    }
+
+    /// An element's head: flags, name, kind; its content follows, `words` of four bytes.
+    fn element(&mut self, flags: u32, name: &str, kind: u32, words: usize) -> usize {
+        let text = self.text(name);
+        let e = self.alloc(12 + 4 * words);
+        self.u32(e, flags);
+        self.link(e + 4, text);
+        self.u32(e + 8, kind);
+        e + 12
+    }
+
+    fn animation(
+        &mut self,
+        name: &str,
+        frames: f32,
+        looping: bool,
+        elements: &[(&str, usize)],
+    ) -> usize {
+        let text = self.text(name);
+        let group = self.text("Group");
+        let a = self.alloc(0x28);
+        self.b[a..a + 4].copy_from_slice(b"CANM");
+        self.u32(a + 4, 0x0700_0001);
+        self.link(a + 8, text);
+        self.link(a + 0xC, group);
+        self.u32(a + 0x10, u32::from(looping));
+        self.f32(a + 0x14, frames);
+        self.dict(a + 0x18, elements);
+        a
+    }
+
+    /// A bone turning about Z, with its scale absent but for X, and a constant Y translation.
+    fn transform_element(&mut self, name: &str, keys: &[TestKey]) -> usize {
+        let turn = self.curve(0, false, 0, keys);
+        let absent_scale = (1 << 17) | (1 << 18);
+        let absent_rest = (1 << 19) | (1 << 20) | (1 << 22) | (1 << 23) | (1 << 25);
+        let constant = 1 << 14;
+        let c = self.element(
+            absent_scale | absent_rest | constant | (1 << 6),
+            name,
+            5,
+            10,
+        );
+        self.f32(c, 3.0);
+        self.link(c + 5 * 4, turn);
+        self.f32(c + 8 * 4, 2.0);
+        c - 12
+    }
+
+    fn quat_element(&mut self, name: &str, rotations: &[[f32; 4]], translation: [f32; 3]) -> usize {
+        let c = self.element(1 << 5, name, 8, 3);
+        let rot = self.alloc(16 + 20 * rotations.len());
+        self.f32(rot + 4, rotations.len() as f32);
+        for (i, q) in rotations.iter().enumerate() {
+            self.floats(rot + 16 + 20 * i, q);
+        }
+        let mov = self.alloc(16 + 16);
+        self.f32(mov + 4, 1.0);
+        self.u32(mov + 12, 1);
+        self.floats(mov + 16, &translation);
+        self.link(c, rot);
+        self.link(c + 4, mov);
+        c - 12
+    }
+}
+
+/// [`cgfx_model`] with animations: one for the skeleton (curves on `arm`, baked on `root`), one for
+/// its material, one for its meshes' visibility.
+pub fn cgfx_animated() -> Vec<u8> {
+    let mut f = model_file();
+    let data = 0x14;
+    let arm = f.transform_element("arm", &[[0.0, 0.0, 0.0, 0.0], [10.0, 1.0, 0.0, 0.0]]);
+    let root = f.quat_element(
+        "root",
+        &[[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0]],
+        [0.0, 5.0, 0.0],
+    );
+    let skeletal = f.animation("wave", 10.0, true, &[("arm", arm), ("root", root)]);
+    f.dict(data + 8 + 9 * 8, &[("wave", skeletal)]);
+
+    let name = "Materials[\"skin_material\"].TextureCoordinators[0].Translate";
+    let x = f.curve(6, true, 1, &[[0.0, 0.0, 0.0, 0.0], [4.0, 2.0, 0.0, 0.0]]);
+    let c = f.element(1 << 3, name, 3, 2);
+    f.link(c, x);
+    let translate = c - 12;
+    let name = "Materials[\"skin_material\"].TextureMappers[0].Texture";
+    let step = f.curve(6, false, 0, &[[0.0, 0.0, 0.0, 0.0], [2.0, 1.0, 0.0, 0.0]]);
+    let c = f.element(0, name, 7, 7);
+    f.link(c, step);
+    let (one, two) = (f.text("skin"), f.text("other"));
+    let refs: Vec<usize> = [one, two]
+        .iter()
+        .map(|&text| {
+            let t = f.alloc(0x20);
+            f.link(t + 0x18, text);
+            t
+        })
+        .collect();
+    f.list(c + 4, &refs);
+    let swap = c - 12;
+    // a texture that does not change: its index stands in place of a link
+    let name = "Materials[\"skin_material\"].TextureMappers[1].Texture";
+    let c = f.element(1, name, 7, 3);
+    f.f32(c, 0.0);
+    let held = f.alloc(0x20);
+    let text = f.text("held");
+    f.link(held + 0x18, text);
+    f.list(c + 4, &[held]);
+    let fixed = c - 12;
+    let name = "Materials[\"skin_material\"].MaterialColor.Diffuse";
+    let alpha = f.curve(6, true, 0, &[[0.0, 1.0, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0]]);
+    let c = f.element(0x70, name, 6, 4);
+    f.link(c + 12, alpha);
+    let colour = c - 12;
+    let material = f.animation(
+        "shine",
+        4.0,
+        false,
+        &[
+            ("translate", translate),
+            ("swap", swap),
+            ("fixed", fixed),
+            ("colour", colour),
+        ],
+    );
+    f.dict(data + 8 + 10 * 8, &[("shine", material)]);
+
+    let flags = |f: &mut File, name: &str, end: f32, bits: u32| {
+        let c = f.element(0, name, 2, 1);
+        let g = f.alloc(20);
+        f.link(c, g);
+        f.f32(g + 4, end);
+        f.u32(g + 12, 4);
+        f.u32(g + 16, bits);
+        c - 12
+    };
+    let plain = flags(&mut f, "Meshes[0].IsVisible", 0.0, 0);
+    let named = flags(
+        &mut f,
+        "MeshNodeVisibilities[\"arm\"].IsVisible",
+        4.0,
+        0b0101,
+    );
+    let hide = f.animation("blink", 4.0, true, &[("a", plain), ("b", named)]);
+    f.dict(data + 8 + 11 * 8, &[("blink", hide)]);
+    f.b
+}
+
+/// A file with one skeletal animation whose only bone has a curve in the given key format.
+pub fn cgfx_curve(format: u32, linear: bool, repeat: u8, keys: &[TestKey]) -> Vec<u8> {
+    let mut f = File::default();
+    f.b.extend_from_slice(b"CGFX\xff\xfe\x14\x00");
+    f.b.resize(0x14, 0);
+    f.b.extend_from_slice(b"DATA");
+    f.b.resize(0x14 + 8 + 128, 0);
+    let curve = f.curve(format, linear, repeat, keys);
+    let c = f.element(0b1110, "Value", 0, 1);
+    let _ = c;
+    let e = c - 12;
+    f.u32(e, 0);
+    f.link(c, curve);
+    let a = f.animation("curve", 100.0, false, &[("Value", e)]);
+    f.dict(0x14 + 8 + 9 * 8, &[("curve", a)]);
+    f.b
 }

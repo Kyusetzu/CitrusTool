@@ -9,8 +9,10 @@ use citrustool_texture::{cgfx as texture_cgfx, lz11, pica};
 use serde::Deserialize;
 
 use crate::ModelError;
+use crate::anim::{self, Animation, Kind};
 use crate::cgfx;
 use crate::export::{Options, export, safe_name};
+use crate::pose;
 use crate::render::{Texture, Textures};
 use crate::scene::Model;
 
@@ -36,6 +38,80 @@ pub struct TextureIndex {
     by_name: HashMap<String, Vec<String>>,
     /// The same for light tables, by "sampler/table".
     tables: HashMap<String, Vec<String>>,
+}
+
+/// What an animation plays with: ACNL keeps a face's material animation beside its body's, as
+/// `name_e1`, and starts both.
+fn base_name(name: &str) -> &str {
+    match name.rsplit_once("_e") {
+        Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => name,
+    }
+}
+
+/// One animation of a project, or what plays together under its name: a file's skeleton, material
+/// and visibility animations often share one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AnimationInfo {
+    pub file: String,
+    pub name: String,
+    pub frames: f32,
+    pub looping: bool,
+    pub kinds: Vec<Kind>,
+    /// The bones it moves.
+    bones: Vec<String>,
+    /// The materials it changes.
+    materials: Vec<String>,
+}
+
+/// The project's animations, without their curves.
+#[derive(Debug, Clone, Default)]
+pub struct AnimationIndex {
+    list: Vec<AnimationInfo>,
+}
+
+impl AnimationIndex {
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// What can play on this model of the file at `file`: its file's own first, then other files'
+    /// by how near they lie. From another file an animation must suit the model: most of what it
+    /// names exists here, and a skeleton's moves more than a bone or two of it.
+    pub fn for_model(&self, model: &Model, file: &str) -> Vec<AnimationInfo> {
+        let has_bone = |b: &String| model.bones.iter().any(|x| &x.name == b);
+        let has_material = |m: &String| model.materials.iter().any(|x| &x.name == m);
+        let mut out: Vec<&AnimationInfo> = self
+            .list
+            .iter()
+            .filter(|a| {
+                let bones = a.bones.iter().filter(|b| has_bone(b)).count();
+                let materials = a.materials.iter().filter(|m| has_material(m)).count();
+                if a.file == file {
+                    return bones > 0 || materials > 0 || a.kinds.contains(&Kind::Visibility);
+                }
+                if !a.bones.is_empty() {
+                    return bones * 2 >= a.bones.len()
+                        && bones * 4 >= model.bones.len()
+                        && bones > 0;
+                }
+                materials > 0 && materials * 2 >= a.materials.len()
+            })
+            .collect();
+        out.sort_by_cached_key(|a| {
+            (
+                a.file != file,
+                std::cmp::Reverse(shared_folders(&a.file, file)),
+                a.file.clone(),
+                a.name.clone(),
+            )
+        });
+        out.into_iter().cloned().collect()
+    }
 }
 
 /// One project's models.
@@ -237,6 +313,65 @@ impl ModelProject {
         TextureIndex { by_name, tables }
     }
 
+    /// Which files hold which animations (reads every file that can hold some).
+    pub fn animation_index(&self) -> AnimationIndex {
+        let mut list: Vec<AnimationInfo> = Vec::new();
+        for path in self.paths() {
+            let name = path.rsplit('/').next().unwrap_or(&path);
+            if !path_may_hold(&self.root.join(&path), name) {
+                continue;
+            }
+            let Ok(animations) = self.read(&path).and_then(|b| anim::animations(&b)) else {
+                continue;
+            };
+            let first = list.len();
+            for a in animations {
+                if !matches!(a.kind, Kind::Skeletal | Kind::Material | Kind::Visibility) {
+                    continue;
+                }
+                let base = base_name(&a.name);
+                let at = list[first..].iter().position(|i| i.name == base);
+                let info = match at {
+                    Some(at) => &mut list[first + at],
+                    None => {
+                        list.push(AnimationInfo {
+                            file: path.clone(),
+                            name: base.to_string(),
+                            ..AnimationInfo::default()
+                        });
+                        list.last_mut().expect("just pushed")
+                    }
+                };
+                info.frames = info.frames.max(a.frames);
+                info.looping |= a.looping;
+                info.kinds.push(a.kind);
+                for e in &a.elements {
+                    match a.kind {
+                        Kind::Skeletal => info.bones.push(e.name.clone()),
+                        Kind::Material => {
+                            if let Some((m, _)) = pose::material_path(&e.name)
+                                && !info.materials.iter().any(|x| x == m)
+                            {
+                                info.materials.push(m.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        AnimationIndex { list }
+    }
+
+    /// What plays together under this name in the file at `path`.
+    pub fn animations(&self, path: &str, name: &str) -> Result<Vec<Animation>, ModelError> {
+        let mut list = anim::animations(&self.read(path)?)?;
+        list.retain(|a| {
+            base_name(&a.name) == name && !matches!(a.kind, Kind::Camera | Kind::Light)
+        });
+        Ok(list)
+    }
+
     /// The textures `model` in the file at `path` uses: from its own file, else from the nearest
     /// file that holds the name, in the index. Names found nowhere stay out (a game fills some at
     /// runtime).
@@ -246,7 +381,18 @@ impl ModelProject {
         models: &[&Model],
         index: Option<&TextureIndex>,
     ) -> Result<Textures, ModelError> {
-        let mut names: Vec<String> = Vec::new();
+        self.textures_and(path, models, &[], index)
+    }
+
+    /// [`Self::textures`], and the `more` that animations can switch to.
+    pub fn textures_and(
+        &self,
+        path: &str,
+        models: &[&Model],
+        more: &[String],
+        index: Option<&TextureIndex>,
+    ) -> Result<Textures, ModelError> {
+        let mut names: Vec<String> = more.to_vec();
         for m in models {
             for n in m.texture_names() {
                 if !names.contains(&n) {
@@ -431,7 +577,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::testing::{cgfx_model, cgfx_textures_only, project};
+    use crate::testing::{self, cgfx_model, cgfx_textures_only, project};
 
     #[test]
     fn it_finds_model_files_also_packed() {
@@ -521,5 +667,58 @@ mod tests {
     fn a_folder_without_a_manifest_is_no_project() {
         let dir = tempfile::tempdir().unwrap();
         assert!(ModelProject::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn a_face_animation_plays_with_its_body() {
+        assert_eq!(base_name("dance_e1"), "dance");
+        assert_eq!(base_name("dance_e12"), "dance");
+        assert_eq!(base_name("dance_end"), "dance_end");
+        assert_eq!(base_name("dance_e"), "dance_e");
+        assert_eq!(base_name("dance"), "dance");
+    }
+
+    #[test]
+    fn the_animation_index_knows_what_suits_a_model() {
+        let dir = project(&BTreeMap::from([
+            ("0000/romfs/a/thing.bcres", testing::cgfx_animated()),
+            ("0000/romfs/a/still.bcres", testing::cgfx_model()),
+        ]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let index = p.animation_index();
+        assert_eq!(index.len(), 3);
+        let still = p.models("0000/romfs/a/still.bcres").unwrap().remove(0);
+        let names: Vec<String> = index
+            .for_model(&still, "0000/romfs/a/still.bcres")
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        // another file's skeleton and material fit; "Meshes[0]" would fit anything
+        assert_eq!(names, ["shine", "wave"]);
+        let own: Vec<String> = index
+            .for_model(&still, "0000/romfs/a/thing.bcres")
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(own, ["blink", "shine", "wave"]);
+        let other = Model {
+            bones: (0..40)
+                .map(|i| crate::scene::Bone {
+                    name: if i == 0 {
+                        "root".into()
+                    } else {
+                        format!("b{i}")
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+            ..Model::default()
+        };
+        assert!(
+            index.for_model(&other, "x").is_empty(),
+            "one bone of forty is no fit"
+        );
+        let list = p.animations("0000/romfs/a/thing.bcres", "wave").unwrap();
+        assert_eq!(list.len(), 1);
     }
 }

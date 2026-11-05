@@ -249,3 +249,101 @@ fn render_times() {
         }
     }
 }
+
+/// Every animation of both games reads, and a model at its frames stays a model. Whether the first
+/// frame meets the bind pose shows whether the curves and their rotations are read right.
+#[test]
+fn every_animation_of_both_games_reads_and_plays() {
+    use citrustool_model::anim::{Kind, animations};
+    use citrustool_model::pose;
+    let Ok(dir) = std::env::var("CITRUSTOOL_CIA_DIR") else {
+        eprintln!("CITRUSTOOL_CIA_DIR is not set; skipped");
+        return;
+    };
+    for game in [
+        "Animal Crossing - New Leaf - Welcome Amiibo v5.0.0",
+        "Tomodachi Life v2.3.0",
+    ] {
+        let mut files = Vec::new();
+        walk(&Path::new(&dir).join(game).join("0000/romfs"), &mut files);
+        let mut counts = [0usize; 5];
+        let (mut played, mut unfit, mut near_bind, mut off_bind) = (0, 0, 0, 0);
+        let (mut maps, mut map_off, mut worst) = (0, 0, 0.0f32);
+        let mut failures = Vec::new();
+        for f in &files {
+            let Some(bytes) = cgfx_of(f) else { continue };
+            let Ok(list) = animations(&bytes).inspect_err(|e| {
+                if !e.to_string().contains("older CGFX") {
+                    failures.push(format!("{}: {e}", f.display()));
+                }
+            }) else {
+                continue;
+            };
+            let models = cgfx::models(&bytes).unwrap_or_default();
+            for model in &models {
+                for map in model.materials.iter().flat_map(|m| m.maps.iter().flatten()) {
+                    maps += 1;
+                    let (a, b) = (map.matrix, map.computed_matrix());
+                    let off = (0..2)
+                        .flat_map(|r| (0..3).map(move |c| (r, c)))
+                        .any(|(r, c)| (a[r][c] - b[r][c]).abs() > 1e-3);
+                    if off {
+                        map_off += 1;
+                    }
+                }
+            }
+            for animation in &list {
+                let kind = Kind::ALL.iter().position(|k| *k == animation.kind).unwrap();
+                counts[kind] += 1;
+                if !matches!(
+                    animation.kind,
+                    Kind::Skeletal | Kind::Material | Kind::Visibility
+                ) {
+                    continue;
+                }
+                let Some(model) = models.iter().find(|m| pose::fit(m, animation) >= 0.5) else {
+                    unfit += 1;
+                    continue;
+                };
+                played += 1;
+                for frame in [0.0, animation.frames / 2.0, animation.frames] {
+                    let posed = pose::apply(model, &[animation], frame);
+                    let finite = posed.meshes.iter().all(|m| {
+                        m.positions.iter().flatten().all(|v| v.is_finite())
+                            && m.normals.iter().flatten().all(|v| v.is_finite())
+                    });
+                    assert!(finite, "{}: {} at {frame}", f.display(), animation.name);
+                }
+                if animation.kind == Kind::Skeletal {
+                    let posed = pose::apply(model, &[animation], 0.0);
+                    let (lo, hi) = model.bounds().unwrap_or(([0.0; 3], [1.0; 3]));
+                    let size = (0..3)
+                        .map(|i| hi[i] - lo[i])
+                        .fold(0.0f32, f32::max)
+                        .max(1e-3);
+                    let far = posed
+                        .meshes
+                        .iter()
+                        .zip(&model.meshes)
+                        .flat_map(|(a, b)| a.positions.iter().zip(&b.positions))
+                        .map(|(a, b)| (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0f32, f32::max))
+                        .fold(0.0f32, f32::max)
+                        / size;
+                    if far < 0.25 {
+                        near_bind += 1;
+                    } else {
+                        off_bind += 1;
+                    }
+                    worst = worst.max(far);
+                }
+            }
+        }
+        eprintln!(
+            "{game}: {counts:?} animations (skeleton, material, visibility, camera, light); \
+             {played} played on a model of their file, {unfit} without one; first frame near the \
+             bind pose {near_bind}, away {off_bind}, worst {worst:.2} of the model's size; \
+             {maps} maps, {map_off} whose matrix differs from the formula"
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+}

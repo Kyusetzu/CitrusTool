@@ -30,6 +30,7 @@ fn model() -> (Model, Textures) {
         scale: [2.0, 1.0],
         rotation: 0.0,
         translation: [0.0; 2],
+        transform_style: 0,
         matrix: [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
         wrap_u: Wrap::Mirror,
         wrap_v: Wrap::ClampToEdge,

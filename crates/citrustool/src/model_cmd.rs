@@ -5,8 +5,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use citrus_core::output::{Cancel, WriteOptions, write_file_atomic};
+use citrustool_model::anim::Animation;
 use citrustool_model::export::{AlphaOut, Format, Options, Target, Up, export};
-use citrustool_model::project::{ModelProject, romfs_path};
+use citrustool_model::pose;
+use citrustool_model::project::{AnimationInfo, ModelProject, romfs_path};
 use citrustool_model::render::{Background, Camera, Settings, Shading, Viewpoint, render};
 use citrustool_model::scene::Model;
 
@@ -73,6 +75,11 @@ pub struct RenderFlags {
     pub no_grid: bool,
     pub background: Option<Background>,
     pub antialias: usize,
+    /// An animation of `model anims`, and the frame to draw.
+    pub animation: Option<String>,
+    pub frame: f32,
+    /// Instead of one picture: every frame of the animation into this folder.
+    pub sequence: bool,
 }
 
 /// The files with models and the models in them.
@@ -194,6 +201,73 @@ pub fn run_export_all(
 }
 
 /// Draws a model into a PNG file; returns what it says about it.
+/// The animation a name asks for, among what can play on the model.
+fn chosen_animation(
+    project: &ModelProject,
+    model: &Model,
+    file: &str,
+    name: &str,
+) -> Result<(AnimationInfo, Vec<Animation>)> {
+    let choices = project.animation_index().for_model(model, file);
+    let info = choices
+        .iter()
+        .find(|c| c.name == name)
+        .cloned()
+        .ok_or_else(|| anyhow!("no animation {name} fits {}: see `model anims`", model.name))?;
+    let list = project
+        .animations(&info.file, &info.name)
+        .with_context(|| format!("cannot read {}", info.file))?;
+    Ok((info, list))
+}
+
+fn write_png(out: &Path, png: &[u8]) -> Result<()> {
+    write_file_atomic(
+        out,
+        &[],
+        WriteOptions {
+            force: true,
+            private: false,
+        },
+        |w| w.write_all(png),
+    )?;
+    Ok(())
+}
+
+/// What `model anims` prints.
+pub fn list_animations(dir: &Path, file: &str, name: Option<&str>) -> Result<String> {
+    let project = ModelProject::open(dir)?;
+    let index = project.animation_index();
+    let mut out = String::new();
+    for model in chosen(&project, file, name)? {
+        let choices = index.for_model(&model, file);
+        out.push_str(&format!(
+            "{}: {}\n",
+            model.name,
+            count(choices.len(), "animation", "animations")
+        ));
+        for c in &choices {
+            let kinds: Vec<&str> = c.kinds.iter().map(|k| k.word()).collect();
+            out.push_str(&format!(
+                "  {}: {} frames{}, {}{}\n",
+                c.name,
+                c.frames,
+                if c.looping { ", loops" } else { "" },
+                kinds.join(" + "),
+                if c.file == file {
+                    String::new()
+                } else {
+                    format!(" (in {})", romfs_path(&c.file))
+                }
+            ));
+        }
+    }
+    Ok(out)
+}
+
+pub fn run_anims(dir: &Path, file: &str, name: Option<&str>) -> Result<()> {
+    print(list_animations(dir, file, name)?)
+}
+
 pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> Result<String> {
     let project = ModelProject::open(dir)?;
     let index = project.texture_index();
@@ -201,7 +275,14 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("{file} holds no model"))?;
-    let textures = project.textures(file, &[&model], Some(&index))?;
+    let animation = flags
+        .animation
+        .as_deref()
+        .map(|name| chosen_animation(&project, &model, file, name))
+        .transpose()?;
+    let playing: Vec<&Animation> = animation.iter().flat_map(|(_, list)| list).collect();
+    let more = pose::texture_names(&playing);
+    let textures = project.textures_and(file, &[&model], &more, Some(&index))?;
     let mut settings = Settings {
         antialias: flags.antialias.clamp(1, 4),
         wireframe: flags.wireframe,
@@ -215,26 +296,39 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
     if let Some(background) = flags.background {
         settings.background = background;
     }
-    let camera = Camera::framing(&model);
+    let posed = pose::apply(&model, &playing, flags.frame);
+    let camera = Camera::framing(&posed);
     let camera = flags.view.map_or(camera, |v| camera.from(v));
-    let image = render(
-        &model,
-        &textures,
-        &camera,
-        &settings,
-        flags.size.0,
-        flags.size.1,
-    );
-    let png = image.png()?;
-    write_file_atomic(
-        out,
-        &[],
-        WriteOptions {
-            force: true,
-            private: false,
-        },
-        |w| w.write_all(&png),
-    )?;
+    let draw = |model: &Model| {
+        render(
+            model,
+            &textures,
+            &camera,
+            &settings,
+            flags.size.0,
+            flags.size.1,
+        )
+        .png()
+    };
+    if flags.sequence {
+        let (info, _) = animation
+            .as_ref()
+            .ok_or_else(|| anyhow!("--sequence needs --animation"))?;
+        std::fs::create_dir_all(out).with_context(|| format!("cannot create {}", out.display()))?;
+        let frames = info.frames.ceil().max(1.0) as usize;
+        for frame in 0..frames {
+            let posed = pose::apply(&model, &playing, frame as f32);
+            write_png(&out.join(format!("frame_{frame:04}.png")), &draw(&posed)?)?;
+        }
+        return Ok(format!(
+            "{}: {} of {} drawn to {}\n",
+            model.name,
+            count(frames, "frame", "frames"),
+            info.name,
+            out.display()
+        ));
+    }
+    write_png(out, &draw(&posed)?)?;
     Ok(format!(
         "{}: {}\nDrawn to {}\n",
         model.name,
@@ -331,10 +425,75 @@ mod tests {
             no_grid: true,
             background: Some(Background::Transparent),
             antialias: 1,
+            animation: None,
+            frame: 0.0,
+            sequence: false,
         };
         let text = render_model(dir.path(), FILE, &target, &flags).unwrap();
         assert!(text.contains("thing: 3 meshes"));
         let bytes = std::fs::read(&target).unwrap();
         assert!(bytes.starts_with(b"\x89PNG"));
+    }
+
+    fn animated_fixture() -> tempfile::TempDir {
+        project(&BTreeMap::from([(
+            FILE,
+            citrustool_model::testing::cgfx_animated(),
+        )]))
+    }
+
+    fn flags(animation: Option<&str>, frame: f32, sequence: bool) -> RenderFlags {
+        RenderFlags {
+            model: None,
+            size: (32, 24),
+            shading: None,
+            view: None,
+            wireframe: false,
+            skeleton: false,
+            no_grid: true,
+            background: None,
+            antialias: 1,
+            animation: animation.map(str::to_string),
+            frame,
+            sequence,
+        }
+    }
+
+    #[test]
+    fn anims_lists_what_can_play() {
+        let dir = animated_fixture();
+        let text = list_animations(dir.path(), FILE, None).unwrap();
+        assert!(text.contains("thing: 3 animations"), "{text}");
+        assert!(text.contains("wave: 10 frames, loops, skeleton"), "{text}");
+        assert!(text.contains("shine: 4 frames, material"), "{text}");
+    }
+
+    #[test]
+    fn a_frame_of_an_animation_draws_differently() {
+        let dir = animated_fixture();
+        let out = tempfile::tempdir().unwrap();
+        let (still, moved) = (out.path().join("a.png"), out.path().join("b.png"));
+        render_model(dir.path(), FILE, &still, &flags(None, 0.0, false)).unwrap();
+        render_model(dir.path(), FILE, &moved, &flags(Some("wave"), 9.0, false)).unwrap();
+        assert_ne!(
+            std::fs::read(&still).unwrap(),
+            std::fs::read(&moved).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_sequence_writes_every_frame_and_an_unknown_name_says_so() {
+        let dir = animated_fixture();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("frames");
+        let text =
+            render_model(dir.path(), FILE, &folder, &flags(Some("shine"), 0.0, true)).unwrap();
+        assert!(text.contains("4 frames of shine"), "{text}");
+        assert!(folder.join("frame_0003.png").exists());
+        let e =
+            render_model(dir.path(), FILE, &folder, &flags(Some("nope"), 0.0, false)).unwrap_err();
+        assert!(e.to_string().contains("no animation nope"));
+        let e = render_model(dir.path(), FILE, &folder, &flags(None, 0.0, true)).unwrap_err();
+        assert!(e.to_string().contains("--sequence needs"));
     }
 }

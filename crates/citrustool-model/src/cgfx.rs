@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use crate::ModelError;
 use crate::bin::Reader;
 use crate::scene::{
-    AlphaTest, Blend, Bone, Combine, Cull, Factor, LightTable, MapRole, Mapping, Material, Mesh,
-    Model, Operand, Source, Stage, TextureMap, Wrap,
+    AlphaTest, Blend, Bone, Collapsed, Combine, Cull, Factor, LightTable, MapRole, Mapping,
+    Material, Mesh, Model, Operand, Source, Stage, TextureMap, Wrap,
 };
 
 const WHAT: &str = "CGFX";
@@ -28,12 +28,12 @@ const MAX_VERTICES: usize = 1 << 22;
 /// many times must not unpack to more than this.
 const MAX_INDICES: usize = 1 << 24;
 
-fn bad(why: impl Into<String>) -> ModelError {
+pub(crate) fn bad(why: impl Into<String>) -> ModelError {
     ModelError::format(WHAT, why)
 }
 
 /// Where the model dictionary sits, after the header checks.
-fn data_block(r: &Reader) -> Result<usize, ModelError> {
+pub(crate) fn data_block(r: &Reader) -> Result<usize, ModelError> {
     if r.slice(0, 4) != Some(b"CGFX".as_slice()) {
         return Err(bad("no CGFX header"));
     }
@@ -214,10 +214,8 @@ fn bones(r: &Reader, skeleton: usize) -> Option<Vec<Bone>> {
         return None;
     }
     let mut bones = vec![Bone::default(); dict.len()];
-    let mut compensates = vec![false; dict.len()];
     for (name, at) in dict {
         let index = usize::try_from(r.i32(at + 8)?).ok()?;
-        *compensates.get_mut(index)? = r.u32(at + 4)? & SEGMENT_SCALE != 0;
         let parts = [r.vec3(at + 0x20)?, r.vec3(at + 0x2C)?, r.vec3(at + 0x38)?];
         if parts.iter().flatten().any(|v| !v.is_finite()) {
             return None;
@@ -231,6 +229,7 @@ fn bones(r: &Reader, skeleton: usize) -> Option<Vec<Bone>> {
             translation: r.vec3(at + 0x38)?,
             world: [[0.0; 4]; 3],
             inverse: r.mat3x4(at + 0xA4)?,
+            compensate: r.u32(at + 4)? & SEGMENT_SCALE != 0,
         };
     }
     let count = bones.len();
@@ -238,6 +237,17 @@ fn bones(r: &Reader, skeleton: usize) -> Option<Vec<Bone>> {
     if !bones.iter().all(|b| b.parent.is_none_or(|p| p < count)) {
         return None;
     }
+    let worlds = world_matrices(&bones)?;
+    for (bone, world) in bones.iter_mut().zip(worlds) {
+        bone.world = world;
+    }
+    Some(bones)
+}
+
+/// Each bone's matrix in the model, from its own transform. `None` if the parents form a loop.
+pub fn world_matrices(bones: &[Bone]) -> Option<Vec<[[f32; 4]; 3]>> {
+    let count = bones.len();
+    let mut worlds = vec![[[0.0; 4]; 3]; count];
     let mut done = vec![false; count];
     for _ in 0..count {
         for i in 0..count {
@@ -246,16 +256,16 @@ fn bones(r: &Reader, skeleton: usize) -> Option<Vec<Bone>> {
             }
             let parent = match bones[i].parent {
                 Some(p) if !done[p] => continue,
-                Some(p) => Some(bones[p].world),
+                Some(p) => Some(worlds[p]),
                 None => None,
             };
-            let mut local = local_matrix(&bones[i]);
+            let mut own = local_matrix(&bones[i]);
             // such a bone does not take on its parent's scale, only its parent's place
-            if compensates[i]
+            if bones[i].compensate
                 && let Some(p) = bones[i].parent
             {
                 let s = bones[p].scale;
-                for (row, inverse) in local.iter_mut().zip(s) {
+                for (row, inverse) in own.iter_mut().zip(s) {
                     let inverse = if inverse.abs() > 1e-6 {
                         1.0 / inverse
                     } else {
@@ -266,11 +276,11 @@ fn bones(r: &Reader, skeleton: usize) -> Option<Vec<Bone>> {
                     }
                 }
             }
-            bones[i].world = parent.map_or(local, |w| multiply(&w, &local));
+            worlds[i] = parent.map_or(own, |w| multiply(&w, &own));
             done[i] = true;
         }
     }
-    done.iter().all(|&d| d).then_some(bones)
+    done.iter().all(|&d| d).then_some(worlds)
 }
 
 /// A bone's own transform: scale, then rotation X, Y, Z, then its translation.
@@ -421,6 +431,13 @@ fn attributes<'a>(r: &Reader<'a>, shape: usize) -> Option<(Vec<Attribute<'a>>, u
     Some((out, vertices))
 }
 
+/// How much a matrix scales a volume: nothing, for a bone scaled to nothing.
+pub fn determinant(m: &[[f32; 4]; 3]) -> f32 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
 /// A point through a bone's matrix.
 pub fn transform(m: &[[f32; 4]; 3], p: [f32; 3]) -> [f32; 3] {
     let row = |r: &[f32; 4]| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3];
@@ -549,6 +566,13 @@ fn shape_mesh(r: &Reader, shape: usize, bones: &[Bone]) -> Option<Mesh> {
                 if skinning != 2 {
                     // rigid vertices are stored in their bone's space
                     let world = &bones[usize::from(joints[0])].world;
+                    if determinant(world).abs() < 1e-12 {
+                        mesh.collapsed.push(Collapsed {
+                            vertex: new,
+                            position: p,
+                            normal: n.map_or([0.0; 3], |a| [a[0], a[1], a[2]]),
+                        });
+                    }
                     p = transform(world, p);
                     n = n.map(|a| {
                         let b = rotate(world, [a[0], a[1], a[2]]);
@@ -807,6 +831,7 @@ fn material(r: &Reader, at: usize, name: String) -> Option<Material> {
             texture,
             role: MapRole::Base,
             mapping,
+            transform_style: r.u32(coord + 0xC)?,
             uv_set: usize::try_from(r.i32(coord)?).unwrap_or(0).min(2),
             scale: [r.f32(coord + 0x10)?, r.f32(coord + 0x14)?],
             rotation: r.f32(coord + 0x18)?,
@@ -899,6 +924,7 @@ fn material(r: &Reader, at: usize, name: String) -> Option<Material> {
                     .get(constant_slot(constant))
                     .copied()
                     .unwrap_or([0.0; 4]),
+                constant_source: constant,
                 buffer_color: s < 4 && update & (1 << (8 + s)) != 0,
                 buffer_alpha: s < 4 && update & (1 << (12 + s)) != 0,
                 ..Stage::default()

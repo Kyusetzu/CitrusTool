@@ -3,10 +3,12 @@
 //! software renderer (no GPU needed), and exports them for model editors. Front ends hold no
 //! format logic; they call this crate.
 
+pub mod anim;
 pub mod bin;
 pub mod cgfx;
 pub mod export;
 pub mod image;
+pub mod pose;
 pub mod project;
 pub mod render;
 pub mod scene;

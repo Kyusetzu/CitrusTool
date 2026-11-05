@@ -28,6 +28,17 @@ pub struct Mesh {
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
+    /// Vertices on a bone scaled to nothing, which the bind pose has collapsed: where they are in
+    /// that bone's space, so that an animation can bring them back.
+    pub collapsed: Vec<Collapsed>,
+}
+
+/// See [`Mesh::collapsed`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Collapsed {
+    pub vertex: u32,
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
 }
 
 /// One bone of the skeleton. Parents come before their children.
@@ -42,6 +53,8 @@ pub struct Bone {
     /// From the bone's space to the model's, rows of three by four.
     pub world: [[f32; 4]; 3],
     pub inverse: [[f32; 4]; 3],
+    /// Segment scale compensation: it takes on its parent's place, not its parent's scale.
+    pub compensate: bool,
 }
 
 /// How a texture's edge continues.
@@ -71,8 +84,9 @@ pub enum Mapping {
 }
 
 /// What a texture is used for, as read from the material.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum MapRole {
+    #[default]
     /// The surface's colour.
     Base,
     /// A second or third colour layer on top.
@@ -109,7 +123,7 @@ impl MapRole {
 }
 
 /// One of a material's three texture units.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TextureMap {
     pub texture: String,
     pub role: MapRole,
@@ -119,6 +133,9 @@ pub struct TextureMap {
     pub scale: [f32; 2],
     pub rotation: f32,
     pub translation: [f32; 2],
+    /// The tool that made it, whose formula turns the three above into the matrix: 0 Maya,
+    /// 1 Softimage, 2 3ds Max.
+    pub transform_style: u32,
     /// The transform above as the game's tool computed it: two rows of three (u, v, 1).
     pub matrix: [[f32; 3]; 2],
     pub wrap_u: Wrap,
@@ -178,6 +195,9 @@ pub struct Stage {
     pub color_scale: f32,
     pub alpha_scale: f32,
     pub constant: [f32; 4],
+    /// Which of the material's colours `constant` is: 0–5 its constants, then 6 emission, 7 ambient,
+    /// 8 diffuse, 9 specular 0, 10 specular 1.
+    pub constant_source: usize,
     /// Whether the stage after this one sees this stage in its buffer.
     pub buffer_color: bool,
     pub buffer_alpha: bool,
@@ -347,5 +367,26 @@ impl Model {
             }
         }
         out
+    }
+}
+
+impl TextureMap {
+    /// The matrix for its scale, rotation and translation, by the formula of the tool it came from.
+    pub fn computed_matrix(&self) -> [[f32; 3]; 2] {
+        let [sx, sy] = self.scale;
+        let [tx, ty] = self.translation;
+        let (sa, ca) = self.rotation.sin_cos();
+        let (x, y) = match self.transform_style {
+            1 => (sx * (-ca * tx - sa * ty), sy * (sa * tx - ca * ty)),
+            2 => (
+                sx * ca * (-tx - 0.5) - sx * sa * (ty - 0.5) + 0.5,
+                sy * sa * (-tx - 0.5) + sy * ca * (ty - 0.5) + 0.5,
+            ),
+            _ => (
+                sx * (0.5 * sa - 0.5 * ca + 0.5 - tx),
+                sy * (-0.5 * sa - 0.5 * ca + 0.5 - ty),
+            ),
+        };
+        [[sx * ca, -sx * sa, x], [sy * sa, sy * ca, y]]
     }
 }
