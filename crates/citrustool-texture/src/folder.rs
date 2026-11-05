@@ -124,22 +124,30 @@ pub fn write_png(path: &Path, image: &Rgba) -> Result<(), TextureError> {
             source,
         })?;
     }
-    let file = std::fs::File::create(path).map_err(|source| TextureError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut encoder = png::Encoder::new(
-        std::io::BufWriter::new(file),
-        image.width as u32,
-        image.height as u32,
-    );
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, image.width as u32, image.height as u32);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     let png_error = |e: png::EncodingError| TextureError::Png(format!("{}: {e}", path.display()));
     let mut writer = encoder.write_header().map_err(png_error)?;
     let bytes: Vec<u8> = image.pixels.iter().flatten().copied().collect();
     writer.write_image_data(&bytes).map_err(png_error)?;
-    writer.finish().map_err(png_error)
+    writer.finish().map_err(png_error)?;
+    write_whole(path, &out)
+}
+
+/// Writes a file in one go: a failure leaves what was there.
+fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), TextureError> {
+    citrus_core::output::write_file_atomic(
+        path,
+        &[],
+        citrus_core::output::WriteOptions {
+            force: true,
+            private: false,
+        },
+        |w| w.write_all(bytes),
+    )
+    .map_err(|e| TextureError::Png(format!("{}: {e}", path.display())))
 }
 
 /// Reads a PNG of any colour type and depth as 8-bit RGBA.
@@ -282,10 +290,7 @@ pub fn export(
         }
     }
     let text = toml::to_string(&manifest).map_err(|e| TextureError::Png(e.to_string()))?;
-    std::fs::write(manifest_path(out), text).map_err(|source| TextureError::Io {
-        path: manifest_path(out),
-        source,
-    })?;
+    write_whole(&manifest_path(out), text.as_bytes())?;
     Ok(report)
 }
 
@@ -414,10 +419,15 @@ pub fn import(
 
 fn save_manifest(folder: &Path, manifest: &Manifest) -> Result<(), TextureError> {
     let text = toml::to_string(manifest).map_err(|e| TextureError::Png(e.to_string()))?;
-    std::fs::write(manifest_path(folder), text).map_err(|source| TextureError::Io {
-        path: manifest_path(folder),
-        source,
-    })
+    let target = manifest_path(folder);
+    // a link would write somewhere else entirely
+    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(TextureError::Png(format!(
+            "{} is a link; not written",
+            target.display()
+        )));
+    }
+    write_whole(&target, text.as_bytes())
 }
 
 #[cfg(test)]

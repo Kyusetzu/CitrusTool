@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use citrus_core::output::Cancel;
 use citrustool_texture::folder::{self, Filter};
 
+use crate::front::restore_line;
 use crate::front::text::count;
 use crate::front::texture::{export_summary, holder_word, import_summary, open};
 
@@ -103,19 +104,10 @@ pub fn run_import(dir: &Path, folder_path: &Path, apply: bool) -> Result<()> {
 
 pub fn run_restore(dir: &Path, file: &str) -> Result<()> {
     let project = open(dir)?;
-    let model_changed = dir
+    let also = dir
         .join(citrustool_model::project::ORIGINALS)
         .join(file)
-        .is_file();
-    print(if project.restore(file)? {
-        let note = if model_changed {
-            "Its model was changed too: that tool's original is as it was, and `model restore` \
-             would bring it back.\n"
-        } else {
-            ""
-        };
-        format!("restored {file} as unpacked\n{note}")
-    } else {
-        format!("{file} is as unpacked already\n")
-    })
+        .is_file()
+        .then_some("CitrusTool-Model");
+    print(restore_line(file, project.restore(file)?, also))
 }

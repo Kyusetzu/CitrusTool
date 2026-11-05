@@ -38,8 +38,7 @@ impl Holder {
             Some(Holder::Cgfx)
         } else if lower.ends_with(".arc") && head.starts_with(b"darc") {
             Some(Holder::Darc)
-        } else if (lower.contains("_lz.") || lower.ends_with(".lz")) && head.first() == Some(&0x11)
-        {
+        } else if lz11::packed_name(&lower) && head.first() == Some(&0x11) {
             // what is inside shows in its first bytes
             if lz11::decompress_prefix(head, 4).is_ok_and(|b| b.starts_with(b"CGFX")) {
                 Some(Holder::PackedCgfx)
@@ -231,7 +230,7 @@ impl TextureProject {
                 root.display()
             ))
         };
-        let text = std::fs::read_to_string(root.join("citrus.toml")).map_err(|_| not_project())?;
+        let text = citrus_core::output::read_manifest(root).ok_or_else(not_project)?;
         let manifest: Manifest = toml::from_str(&text).map_err(|_| not_project())?;
         Ok(TextureProject {
             root: root.to_path_buf(),
@@ -256,7 +255,7 @@ impl TextureProject {
                     Holder::of(name, &head(&full)).filter(|&h| has_textures(&full, h))
                 {
                     out.push(TextureFile {
-                        changed: self.root.join(ORIGINALS).join(&path).is_file(),
+                        changed: self.changed(&path),
                         path,
                         holder,
                     });
@@ -268,11 +267,19 @@ impl TextureProject {
 
     /// Whether the file at `path` was changed since unpacking (its original is kept).
     pub fn changed(&self, path: &str) -> bool {
-        self.root.join(ORIGINALS).join(path).is_file()
+        let backup = self.root.join(ORIGINALS).join(path);
+        backup.is_file() && std::fs::read(&backup).ok() != std::fs::read(self.root.join(path)).ok()
     }
 
     /// How the file at `path` holds its textures, if it is one of the project's texture files.
     pub fn holder(&self, path: &str) -> Result<Holder, TextureError> {
+        let full = self.checked_path(path)?;
+        let name = path.rsplit('/').next().unwrap_or(path);
+        Holder::of(name, &head(&full)).ok_or_else(|| TextureError::NotTexture(path.to_string()))
+    }
+
+    /// The file at `path`, if the path is one of the RomFS and stays in the project.
+    fn checked_path(&self, path: &str) -> Result<PathBuf, TextureError> {
         let refuse = || TextureError::NotTexture(path.to_string());
         if path.contains('\\')
             || path.starts_with('/')
@@ -286,9 +293,7 @@ impl TextureProject {
         {
             return Err(refuse());
         }
-        let full = self.inside(&self.root.join(path), path)?;
-        let name = path.rsplit('/').next().unwrap_or(path);
-        Holder::of(name, &head(&full)).ok_or_else(refuse)
+        self.inside(&self.root.join(path), path)
     }
 
     /// `full`, refused unless it stays inside the project: no link on the way out of it.
@@ -479,6 +484,12 @@ impl TextureProject {
                 }
             }
         };
+        if out.len() as u64 > MAX_FILE {
+            return Err(TextureError::format(
+                "texture file",
+                format!("{path} would be larger than 64 MiB"),
+            ));
+        }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         if !backup.is_file() {
             write(&backup, &bytes, false)?;
@@ -488,7 +499,8 @@ impl TextureProject {
 
     /// Puts the file at `path` back as unpacked; false when it was not changed.
     pub fn restore(&self, path: &str) -> Result<bool, TextureError> {
-        self.holder(path)?;
+        // whatever has become of the file: only the way there counts
+        self.checked_path(path)?;
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         if !backup.is_file() {
             return Ok(false);
@@ -706,5 +718,28 @@ pub(crate) mod tests {
         let dir = crate::testing::project_with(&[("0000/romfs/a/data_LZ.bin", packed)]);
         let p = TextureProject::open(dir.path()).unwrap();
         assert!(p.files().is_empty());
+    }
+
+    #[test]
+    fn a_damaged_file_still_goes_back_and_the_same_bytes_are_not_a_change() {
+        let raw = crate::testing::cgfx_bytes(&[("skin", 8, 8, Format::Rgba8, 1)], &[]);
+        let file = "0000/romfs/model/thing.bcres";
+        let dir = crate::testing::project_with(&[(file, raw.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let backup = dir.path().join(ORIGINALS).join(file);
+        std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        std::fs::write(&backup, &raw).unwrap();
+        assert!(!p.changed(file), "the same bytes");
+        std::fs::write(dir.path().join(file), b"garbage").unwrap();
+        assert!(p.changed(file));
+        assert!(p.restore(file).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_giant_manifest_is_not_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("citrus.toml"), vec![b'#'; (2 << 20) + 1]).unwrap();
+        assert!(TextureProject::open(dir.path()).is_err());
     }
 }

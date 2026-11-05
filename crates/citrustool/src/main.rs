@@ -446,9 +446,9 @@ enum ModelCommand {
         /// Hide this mesh; can be given more than once
         #[arg(long)]
         hide: Vec<String>,
-        /// Say what would change and write nothing
+        /// Write the changes; without it, only say what would change
         #[arg(long)]
-        dry_run: bool,
+        apply: bool,
     },
     /// Brings meshes from glTF or GLB back into a model, on its own skeleton
     Import {
@@ -469,9 +469,9 @@ enum ModelCommand {
         /// V was flipped on export, where the file does not say
         #[arg(long)]
         flip_v: bool,
-        /// Say what would happen and write nothing
+        /// Write the changes; without it, only say what would happen
         #[arg(long)]
-        dry_run: bool,
+        apply: bool,
         /// Go on without the meshes that are refused
         #[arg(long)]
         skip_refused: bool,
@@ -857,7 +857,7 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
             uv,
             show,
             hide,
-            dry_run,
+            apply,
         } => {
             let shown = show
                 .into_iter()
@@ -869,7 +869,7 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
                 maps: uv,
                 shown,
             };
-            model_cmd::run_edit(&project, &file, model.as_deref(), &edits, dry_run)
+            model_cmd::run_edit(&project, &file, model.as_deref(), &edits, !apply)
         }
         ModelCommand::Import {
             project,
@@ -879,7 +879,7 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
             up,
             scale,
             flip_v,
-            dry_run,
+            apply,
             skip_refused,
         } => model_cmd::run_import(
             &project,
@@ -890,7 +890,7 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
                 up,
                 scale,
                 flip_v,
-                dry_run,
+                dry_run: !apply,
                 skip_refused,
             },
         ),

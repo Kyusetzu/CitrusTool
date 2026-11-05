@@ -155,6 +155,8 @@ impl OpenFile {
 /// One project's text: its text files and the open one.
 #[derive(Debug, Clone)]
 pub struct TextPane {
+    /// Whether the list holds the text inside archives yet.
+    index_shown: bool,
     pub project: PathBuf,
     pub text: TextProject,
     /// The text files by project-relative path.
@@ -200,18 +202,33 @@ impl TextPane {
             pending_message: None,
             saved: None,
             fonts: BTreeMap::new(),
+            index_shown: false,
         };
+        pane.text.index_in_background();
         pane.refresh_entries();
         Ok(pane)
     }
 
     pub fn refresh_entries(&mut self) {
+        self.index_shown = self.text.index_ready();
         self.entries = self
             .text
-            .files()
+            .files_so_far()
             .into_iter()
             .map(|e| (e.path.clone(), e))
             .collect();
+    }
+
+    /// Adds the text files inside archives once they have been found; whether it is still looking.
+    pub fn poll_index(&mut self) -> bool {
+        if self.index_shown {
+            return false;
+        }
+        if self.text.index_ready() {
+            self.refresh_entries();
+            return false;
+        }
+        true
     }
 
     pub fn entry(&self, path: &str) -> Option<&TextEntry> {

@@ -213,6 +213,12 @@ pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>, AudioError> {
 }
 
 fn write(target: &Path, bytes: &[u8], force: bool) -> Result<(), AudioError> {
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(AudioError::Audio(format!(
+            "{} would be larger than 128 MiB",
+            target.display()
+        )));
+    }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(io(parent))?;
     }
@@ -277,7 +283,7 @@ impl AudioProject {
                 root.display()
             ))
         };
-        let text = std::fs::read_to_string(root.join("citrus.toml")).map_err(|_| not_project())?;
+        let text = citrus_core::output::read_manifest(root).ok_or_else(not_project)?;
         let manifest: Manifest = toml::from_str(&text).map_err(|_| not_project())?;
         Ok(AudioProject {
             root: root.to_path_buf(),
@@ -311,11 +317,20 @@ impl AudioProject {
 
     /// Whether the file at `path` was changed since unpacking (its original is kept).
     pub fn changed(&self, path: &str) -> bool {
-        self.root.join(ORIGINALS).join(path).is_file()
+        let backup = self.root.join(ORIGINALS).join(path);
+        backup.is_file() && std::fs::read(&backup).ok() != std::fs::read(self.root.join(path)).ok()
     }
 
     /// What the file at `path` is, if it is one of the project's audio files.
     pub fn holder(&self, path: &str) -> Result<Holder, AudioError> {
+        let refuse = || AudioError::NotAudio(path.to_string());
+        let full = self.checked_path(path)?;
+        let name = path.rsplit('/').next().unwrap_or(path);
+        Holder::of(name, &head(&full)).ok_or_else(refuse)
+    }
+
+    /// The file at `path`, if the path is one of the RomFS and stays in the project.
+    fn checked_path(&self, path: &str) -> Result<PathBuf, AudioError> {
         let refuse = || AudioError::NotAudio(path.to_string());
         if path.contains('\\')
             || path.starts_with('/')
@@ -329,9 +344,7 @@ impl AudioProject {
         {
             return Err(refuse());
         }
-        let full = self.inside(&self.root.join(path), path)?;
-        let name = path.rsplit('/').next().unwrap_or(path);
-        Holder::of(name, &head(&full)).ok_or_else(refuse)
+        self.inside(&self.root.join(path), path)
     }
 
     /// `full`, refused unless it stays inside the project: no link on the way out of it.
@@ -652,7 +665,8 @@ impl AudioProject {
     /// Puts the file at `path` back as unpacked and forgets its items' imported audio; false
     /// when it was not changed.
     pub fn restore(&self, path: &str) -> Result<bool, AudioError> {
-        self.holder(path)?;
+        // whatever has become of the file: only the way there counts
+        self.checked_path(path)?;
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         let sources = [
             self.root.join(SOURCES).join(format!("{path}.wav")),
@@ -691,7 +705,7 @@ type Write = (AudioItem, Prepared, Vec<bool>);
 fn undo(before: &[(PathBuf, Option<Vec<u8>>)]) {
     for (path, bytes) in before {
         let _ = match bytes {
-            Some(b) => std::fs::write(path, b),
+            Some(b) => write(path, b, true).map_err(|e| std::io::Error::other(e.to_string())),
             None => std::fs::remove_file(path),
         };
     }
@@ -1127,5 +1141,22 @@ mod track_tests {
             .sum::<f64>()
             / kept[2].len() as f64;
         assert!(err < 40.0, "{err}");
+    }
+
+    #[test]
+    fn a_damaged_file_still_goes_back_and_the_same_bytes_are_not_a_change() {
+        let dir = crate::testing::sample_project();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let file = p.files()[0].path.clone();
+        let file = file.as_str();
+        let target = dir.path().join(file);
+        let raw = std::fs::read(&target).unwrap();
+        let backup = dir.path().join(ORIGINALS).join(file);
+        std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        std::fs::write(&backup, &raw).unwrap();
+        assert!(!p.changed(file), "the same bytes");
+        std::fs::write(&target, b"garbage").unwrap();
+        assert!(p.restore(file).unwrap());
+        assert_eq!(std::fs::read(&target).unwrap(), raw);
     }
 }

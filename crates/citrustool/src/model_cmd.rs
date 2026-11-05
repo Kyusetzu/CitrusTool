@@ -19,6 +19,7 @@ use citrustool_model::render::{
 use citrustool_model::scene::Model;
 
 use crate::front::model::{batch_summary, describe, export_summary, facts, import_summary};
+use crate::front::restore_line;
 use crate::front::text::count;
 
 fn print(text: String) -> Result<()> {
@@ -189,6 +190,7 @@ pub fn export_models(
     let project = ModelProject::open(dir)?;
     let index = project.texture_index();
     let options = flags.options();
+    project.check_outside(out)?;
     let models = chosen(&project, file, name)?;
     let several = models.len() > 1;
     let mut text = String::new();
@@ -371,7 +373,9 @@ pub fn edit_model(
         ),
     );
     if dry_run {
-        return Ok(format!("{what}\nWould change {file}; nothing written.\n"));
+        return Ok(format!(
+            "{what}\nWould change {file}; nothing written; --apply writes it.\n"
+        ));
     }
     project.save(file, &new)?;
     Ok(format!(
@@ -429,7 +433,7 @@ pub fn import_model(
     let done = import(&bytes, &name, &read, &options)?;
     let mut text = import_summary(&done.report);
     if flags.dry_run {
-        text.push_str("Nothing written.\n");
+        text.push_str("Nothing written; --apply writes it.\n");
         return Ok(text);
     }
     if !done.report.refused.is_empty() && !flags.skip_refused {
@@ -453,23 +457,13 @@ pub fn run_import(
     print(import_model(dir, file, name, gltf, flags)?)
 }
 
-/// What restoring means when both tools have changed a file: each keeps the file as it found it.
-pub const TEXTURE_RESTORE_NOTE: &str = "Its textures were changed too: changes made after the \
-     first model change are gone, and `texture restore` would now bring back the file as texture \
-     import first found it, model changes included.\n";
-
 /// Puts a changed file back.
 pub fn restore_model(dir: &Path, file: &str) -> Result<String> {
     let project = ModelProject::open(dir)?;
-    let texture = project.texture_changed(file);
-    if !project.restore(file)? {
-        return Ok(format!("{file} was not changed.\n"));
-    }
-    let mut out = format!("Put {file} back as it was before the first model change.\n");
-    if texture {
-        out.push_str(TEXTURE_RESTORE_NOTE);
-    }
-    Ok(out)
+    let also = project
+        .texture_changed(file)
+        .then_some("CitrusTool-Texture");
+    Ok(restore_line(file, project.restore(file)?, also))
 }
 
 pub fn run_restore(dir: &Path, file: &str) -> Result<()> {
@@ -911,12 +905,12 @@ mod tests {
         assert!(text.contains("1 colour"), "{text}");
         assert_ne!(std::fs::read(&path).unwrap(), before);
         let text = restore_model(dir.path(), FILE).unwrap();
-        assert!(text.contains("Put"), "{text}");
+        assert!(text.contains("restored"), "{text}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(
             restore_model(dir.path(), FILE)
                 .unwrap()
-                .contains("was not changed")
+                .contains("as unpacked already")
         );
         let empty = edit_model(dir.path(), FILE, None, &Edits::default(), false);
         assert!(empty.unwrap_err().to_string().contains("nothing to change"));
@@ -983,7 +977,11 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         let text = import_model(dir.path(), FILE, None, &glb, &ImportFlags::default()).unwrap();
         assert!(text.contains("Changed"), "{text}");
-        assert!(restore_model(dir.path(), FILE).unwrap().contains("Put"));
+        assert!(
+            restore_model(dir.path(), FILE)
+                .unwrap()
+                .contains("restored")
+        );
         // a mesh of another name is refused, and so is writing, unless asked
         let bytes = std::fs::read(&glb).unwrap();
         let renamed = String::from_utf8_lossy(&bytes).contains("\"arm\"");
@@ -1027,6 +1025,6 @@ mod tests {
         std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
         std::fs::write(&backup, b"x").unwrap();
         let text = restore_model(dir.path(), FILE).unwrap();
-        assert!(text.contains("texture restore"), "{text}");
+        assert!(text.contains("CitrusTool-Texture"), "{text}");
     }
 }

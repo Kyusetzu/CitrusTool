@@ -15,6 +15,17 @@ pub fn decompress(b: &[u8]) -> Result<Vec<u8>, TextureError> {
 
 /// The first `limit` decompressed bytes (all of them when there are fewer); `b` may be cut off
 /// after the data that makes them.
+/// Whether a file's name says it is packed: `name_LZ.bin`, `name_LZ.bin.en`, `name.lz`. A first
+/// byte of 0x11 alone says little, so both are asked for.
+pub fn packed_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".lz")
+        || lower.ends_with("_lz")
+        || lower
+            .match_indices("_lz")
+            .any(|(at, _)| lower[at + 3..].starts_with('.'))
+}
+
 pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, TextureError> {
     unpack(b, limit)
 }
@@ -226,5 +237,15 @@ mod tests {
         assert!(decompress(b"\x11\x10\x00\x00").is_err());
         // a reference before the first byte
         assert!(decompress(&[0x11, 4, 0, 0, 0x80, 0x20, 0x05]).is_err());
+    }
+
+    #[test]
+    fn a_packed_name_is_known_whatever_its_case() {
+        for yes in ["a_LZ.bin", "a_lz.bin", "layout_x_LZ.bin.en", "a.lz", "a_LZ"] {
+            assert!(packed_name(yes), "{yes}");
+        }
+        for no in ["a.bin", "lzma.bin", "a_lzx.bin", "dazzle.bin"] {
+            assert!(!packed_name(no), "{no}");
+        }
     }
 }

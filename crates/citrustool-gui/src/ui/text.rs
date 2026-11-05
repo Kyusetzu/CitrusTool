@@ -294,6 +294,11 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     let Some(pane) = state.text_pane() else {
         return false;
     };
+    // the text inside archives arrives when its search is through
+    if pane.poll_index() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(200));
+    }
     let Some(entry) = pane.entry(path).cloned() else {
         return false;
     };

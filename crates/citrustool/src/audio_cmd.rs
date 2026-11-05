@@ -14,6 +14,7 @@ use citrustool_audio::project::{Others, Placement, Target};
 use crate::front::audio::{
     export_summary, holder_word, import_summary, open, parse_range, tracks_line,
 };
+use crate::front::restore_line;
 use crate::front::text::count;
 
 fn print(text: String) -> Result<()> {
@@ -186,7 +187,18 @@ pub fn replace_item(
         })?;
     match source {
         Some(path) => {
-            let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
+            let mut bytes = Vec::new();
+            {
+                use std::io::Read;
+                // a long lossless track fits; a mistaken disk image does not
+                const MAX_SOURCE: u64 = 2 << 30;
+                std::fs::File::open(path)
+                    .and_then(|f| f.take(MAX_SOURCE + 1).read_to_end(&mut bytes))
+                    .with_context(|| path.display().to_string())?;
+                if bytes.len() as u64 > MAX_SOURCE {
+                    bail!("{} is larger than 2 GiB", path.display());
+                }
+            }
             let ext = path
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase());
@@ -232,9 +244,9 @@ pub fn run_replace(dir: &Path, item: &str, source: Option<&Path>, flags: &EditFl
 pub fn run_restore(dir: &Path, file: &str) -> Result<()> {
     let project = open(dir)?;
     print(if project.restore(file)? {
-        format!("restored {file} as unpacked\n")
+        restore_line(file, true, None)
     } else {
-        format!("{file} is as unpacked already\n")
+        restore_line(file, false, None)
     })
 }
 

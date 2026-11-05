@@ -116,7 +116,8 @@ fn real_msbp_colours() {
     assert!(colors.iter().all(|c| c.name.is_some()), "{colors:?}");
 }
 
-/// Tomodachi Life keeps its text in packed archives: it must be found and read back to the byte.
+/// Tomodachi Life keeps its text in packed archives: it must be found and read, and each file must
+/// write back to the byte.
 #[test]
 fn messages_inside_tomodachi_lifes_archives_read_back_exactly() {
     let Ok(dir) = std::env::var("CITRUSTOOL_CIA_DIR") else {
@@ -128,7 +129,20 @@ fn messages_inside_tomodachi_lifes_archives_read_back_exactly() {
     let (mut read, mut failed) = (0, Vec::new());
     for entry in project.files().into_iter().filter(|e| e.editable()) {
         match project.load(&entry.path) {
-            Ok(_) => read += 1,
+            Ok(file) => {
+                let (archive, member) = entry.path.split_once("::").expect("inside an archive");
+                let raw = std::fs::read(root.join(archive)).unwrap();
+                let raw = citrustool_texture::lz11::decompress(&raw).unwrap_or(raw);
+                let found = citrustool_texture::darc::files(&raw)
+                    .unwrap()
+                    .into_iter()
+                    .find(|f| f.path == member)
+                    .unwrap();
+                if file.to_bytes() != raw[found.offset..found.offset + found.size] {
+                    failed.push(format!("{}: not the same bytes", entry.path));
+                }
+                read += 1;
+            }
             Err(e) => failed.push(format!("{}: {e}", entry.path)),
         }
     }

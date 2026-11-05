@@ -1,6 +1,20 @@
 //! Front-end logic without a toolkit, used by the GUI: actions on a worker thread,
 //! the folder listing with title detection, and the extract and build requests.
 
+/// What a restore says, the same for all the tools. `also` names another tool that changed the file
+/// too: each keeps the file as it found it, so this is not the file as unpacked any more.
+pub fn restore_line(file: &str, restored: bool, also: Option<&str>) -> String {
+    match (restored, also) {
+        (false, _) => format!("{file} is as unpacked already\n"),
+        (true, None) => format!("restored {file} as unpacked\n"),
+        (true, Some(tool)) => format!(
+            "restored {file} as it was before this tool's first change. {tool} changed it too and \
+             keeps its own original: restoring there would bring back the file as {tool} first \
+             found it, changes made here before then included.\n"
+        ),
+    }
+}
+
 pub mod actions;
 pub mod audio;
 pub mod files;

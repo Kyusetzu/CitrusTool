@@ -30,6 +30,13 @@ use crate::state::{GuiState, Status};
 /// Panes kept open at once.
 const PANES: usize = 2;
 
+/// Runs work that reads what a file holds: a panic there is reported, and must not leave the window
+/// waiting for the result for good.
+fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .map_err(|_| "something in this file could not be handled".to_string())
+}
+
 /// What a picture is drawn from.
 pub struct Job {
     pub model: Arc<Model>,
@@ -45,6 +52,8 @@ struct Drawing {
     next: Option<Job>,
     running: bool,
     done: Option<Image>,
+    /// Drawing the last picture went wrong.
+    failed: bool,
     /// Counts changes of what is shown: a picture of an earlier one is dropped.
     generation: u64,
 }
@@ -102,24 +111,36 @@ impl Painter {
                         }
                     }
                 };
-                let image = render(
-                    &job.model,
-                    &job.textures,
-                    &job.camera,
-                    &job.settings,
-                    job.size.0,
-                    job.size.1,
-                );
+                let image = guarded(|| {
+                    render(
+                        &job.model,
+                        &job.textures,
+                        &job.camera,
+                        &job.settings,
+                        job.size.0,
+                        job.size.1,
+                    )
+                });
                 if let Ok(mut s) = shared.lock()
                     && s.generation == generation
                 {
-                    s.done = Some(image);
+                    match image {
+                        Ok(image) => s.done = Some(image),
+                        Err(_) => s.failed = true,
+                    }
                 }
                 if let Some(ctx) = &wake {
                     ctx.request_repaint();
                 }
             }
         });
+    }
+
+    /// Whether drawing went wrong since the last time this was asked.
+    pub fn take_failed(&self) -> bool {
+        self.shared
+            .lock()
+            .is_ok_and(|mut s| std::mem::take(&mut s.failed))
     }
 
     /// The picture that has just been finished.
@@ -428,7 +449,8 @@ impl ModelPane {
         let (models, index, owned) = (self.models.clone(), self.index.clone(), path.to_string());
         let animation_index = self.animation_index.clone();
         let work = move || {
-            let result = load(&models, &index, &animation_index, &owned).map_err(|e| e.to_string());
+            let result = guarded(|| load(&models, &index, &animation_index, &owned))
+                .and_then(|loaded| loaded.map_err(|e| e.to_string()));
             if let Ok(mut s) = slot.lock() {
                 *s = Some(result);
             }
@@ -795,13 +817,16 @@ impl ModelPane {
         let Some(open) = self.open.as_mut() else {
             return;
         };
+        let also = self
+            .models
+            .texture_changed(&open.path)
+            .then_some("CitrusTool-Texture");
         open.status = Some(match self.models.restore(&open.path) {
-            Ok(true) if self.models.texture_changed(&open.path) => Status::Info(format!(
-                "Put back {}. Its textures were changed too: changes after the first model change are gone.",
-                open.path
-            )),
-            Ok(true) => Status::Info(format!("Put back {}", open.path)),
-            Ok(false) => Status::Info("This file was not changed.".to_string()),
+            Ok(done) => Status::Info(
+                citrustool::front::restore_line(&open.path, done, also)
+                    .trim()
+                    .to_string(),
+            ),
             Err(e) => Status::Error(format!("Cannot put it back: {e}")),
         });
         open.edits = Edits::default();
@@ -1060,7 +1085,10 @@ impl ModelPane {
                 .collect(),
             AnimationExport::None | AnimationExport::Held => Vec::new(),
         };
-        let clips: Result<Vec<Clip>, ModelError> = self.models.clips(&wanted);
+        let clips: Result<Vec<Clip>, ModelError> = self
+            .models
+            .check_outside(&folder)
+            .and_then(|()| self.models.clips(&wanted));
         let result = clips.and_then(|clips| {
             if open.animation_export == AnimationExport::Held {
                 let held = open.player.posed(&model);
@@ -1213,5 +1241,30 @@ impl GuiState {
         if let Some(done) = self.model_slot.lock().ok().and_then(|mut s| s.take()) {
             self.model_card.exported = Some(done);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_in_guarded_work_comes_back_as_an_error() {
+        assert_eq!(guarded(|| 1), Ok(1));
+        let quiet = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let failed: Result<u8, String> = guarded(|| panic!("no"));
+        std::panic::set_hook(quiet);
+        assert!(failed.is_err());
+    }
+
+    #[test]
+    fn the_painter_keeps_going_after_failing() {
+        let painter = Painter::default();
+        if let Ok(mut s) = painter.shared.lock() {
+            s.failed = true;
+        }
+        assert!(painter.take_failed());
+        assert!(!painter.take_failed());
     }
 }

@@ -71,7 +71,10 @@ pub fn replace(b: &[u8], changes: &[(usize, Vec<u8>)]) -> Result<Vec<u8>, AudioE
     }
     let info = crate::cstm::block(b"INFO", 8, &info);
     let file = crate::cstm::block(b"FILE", 0x20, &file);
-    let mut out = b[..0x40].to_vec();
+    let mut out = b
+        .get(..0x40)
+        .ok_or_else(|| AudioError::format("CWAR", "the header ends early"))?
+        .to_vec();
     out[0xC..0x10].copy_from_slice(&((0x40 + info.len() + file.len()) as u32).to_le_bytes());
     for i in 0..usize::from(u16::from_le_bytes([out[0x10], out[0x11]])).min(4) {
         let at = 0x14 + 12 * i;
@@ -110,5 +113,10 @@ mod tests {
         assert_eq!(list[1].0 % 0x20, 0);
         assert!(replace(&archive, &[(5, longer)]).is_err());
         assert!(waves(&archive[..0x50]).is_err());
+    }
+
+    #[test]
+    fn a_file_shorter_than_its_header_gives_an_error_not_a_panic() {
+        assert!(replace(&[0; 8], &[]).is_err());
     }
 }

@@ -169,7 +169,8 @@ fn text_search_prints_hits() {
 #[test]
 fn text_export_import_roundtrip() {
     let dir = project();
-    let csv = dir.path().join("text.csv");
+    let far = tempfile::tempdir().unwrap();
+    let csv = far.path().join("text.csv");
     citrustool(dir.path())
         .arg("export")
         .arg(dir.path())
@@ -293,7 +294,7 @@ fn text_restore_file() {
         .arg("NPC_Test.umsbt")
         .assert()
         .success()
-        .stdout(predicate::str::contains("nothing to restore"));
+        .stdout(predicate::str::contains("is as unpacked already"));
     citrustool(dir.path())
         .arg("set")
         .arg(dir.path())

@@ -563,6 +563,17 @@ fn check_dir_target(
     }
 }
 
+/// A project's `citrus.toml` as text; `None` when it cannot be read or is far larger than any
+/// real one.
+pub fn read_manifest(root: &Path) -> Option<String> {
+    use std::io::Read;
+    const MAX: u64 = 1 << 20;
+    let file = std::fs::File::open(root.join("citrus.toml")).ok()?;
+    let mut text = String::new();
+    file.take(MAX + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= MAX).then_some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

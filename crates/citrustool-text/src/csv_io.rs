@@ -21,6 +21,26 @@ pub struct Scope {
     pub file: Option<String>,
 }
 
+/// The largest CSV read: all the text of a game fits many times over.
+pub const MAX_CSV: u64 = 64 << 20;
+
+/// Refuses a file inside the project: it would end up in a build.
+fn outside_project(project: &TextProject, out: &Path) -> Result<(), TextError> {
+    let root = std::fs::canonicalize(&project.root).map_err(|source| TextError::Io {
+        path: project.root.clone(),
+        source,
+    })?;
+    let existing = out.ancestors().find(|a| a.exists()).unwrap_or(out);
+    let real = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    if real.starts_with(&root) {
+        return Err(TextError::Project(format!(
+            "{} is inside the project; export to a folder outside it",
+            out.display()
+        )));
+    }
+    Ok(())
+}
+
 /// One row an import changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowRef {
@@ -65,6 +85,7 @@ pub fn export(
     out: &Path,
     replace: bool,
 ) -> Result<ExportReport, TextError> {
+    outside_project(project, out)?;
     let mut report = ExportReport::default();
     // a BOM, so spreadsheets read the file as UTF-8
     let mut text = format!("\u{feff}{}", write_record(&COLUMNS));
@@ -130,10 +151,20 @@ pub fn export(
 
 /// Reads the CSV at `csv` and, with `apply`, writes the files whose rows all take.
 pub fn import(project: &TextProject, csv: &Path, apply: bool) -> Result<ImportReport, TextError> {
-    let text = std::fs::read_to_string(csv).map_err(|source| TextError::Io {
+    let io = |source| TextError::Io {
         path: csv.to_path_buf(),
         source,
-    })?;
+    };
+    let mut text = String::new();
+    {
+        use std::io::Read;
+        std::fs::File::open(csv)
+            .and_then(|f| f.take(MAX_CSV + 1).read_to_string(&mut text))
+            .map_err(io)?;
+    }
+    if text.len() as u64 > MAX_CSV {
+        return Err(TextError::format("CSV", "the file is larger than 64 MiB"));
+    }
     let mut records = read_records(&text)?.into_iter();
     let (_, header) = records
         .next()

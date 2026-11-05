@@ -72,7 +72,7 @@ pub fn build_cia_from_project(
         // makerom's version for a CXI: its ExHeader remaster version as the major version
         _ => match &project.manifest.content[0].ncch.exheader {
             Some(blob) => {
-                let exheader = read_all(root, &blob.file, 0x800)?;
+                let exheader = read_exheader(root, &blob.file)?;
                 (u16::from_le_bytes([exheader[0x0E], exheader[0x0F]]) << 10) & 0xFC00
             }
             None => 0,
@@ -171,7 +171,7 @@ pub fn build_cia_from_project(
 
     let first = &project.manifest.content[first];
     let exheader = match &first.ncch.exheader {
-        Some(blob) => Some(read_all(root, &blob.file, 0x800)?),
+        Some(blob) => Some(read_exheader(root, &blob.file)?),
         None => None,
     };
     // A program's save size, low 32 bits, as makerom reads it; none for a CFA.
@@ -430,4 +430,27 @@ pub fn build_cci_from_cia_project(
         identical: false,
         broken_signatures: broken,
     })
+}
+/// A project's ExHeader, whole: fields are read at fixed places.
+fn read_exheader(root: &Path, file: &str) -> Result<Vec<u8>, BuildError> {
+    let exheader = read_all(root, file, 0x800)?;
+    if exheader.len() < 0x800 {
+        return Err(BuildError::Invalid(format!(
+            "{file} is shorter than an ExHeader"
+        )));
+    }
+    Ok(exheader)
+}
+
+#[cfg(test)]
+mod exheader_tests {
+    use super::*;
+
+    #[test]
+    fn a_short_exheader_gives_an_error_not_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("exheader.bin"), [0u8; 16]).unwrap();
+        let e = read_exheader(dir.path(), "exheader.bin").unwrap_err();
+        assert!(e.to_string().contains("shorter"), "{e}");
+    }
 }

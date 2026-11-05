@@ -2,7 +2,7 @@
 //! project (with the original kept under `.citrus/text/original/`).
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use citrustool_texture::{TextureError, darc, lz11};
 use serde::Deserialize;
@@ -101,6 +101,9 @@ struct Content {
     folder: String,
 }
 
+/// A text file inside an archive: content, archive, path inside, size.
+type Member = (String, String, String, u64);
+
 /// An unpacked project seen as game text.
 #[derive(Debug, Clone)]
 pub struct TextProject {
@@ -109,7 +112,7 @@ pub struct TextProject {
     /// The content folders, in manifest order.
     folders: Vec<String>,
     /// The text files inside archives, found once: (content, archive, inside, size).
-    in_archives: OnceLock<Vec<(String, String, String, u64)>>,
+    in_archives: Arc<OnceLock<Vec<Member>>>,
 }
 
 impl TextProject {
@@ -138,7 +141,7 @@ impl TextProject {
             root: root.to_path_buf(),
             profile,
             folders,
-            in_archives: OnceLock::new(),
+            in_archives: Arc::default(),
         })
     }
 
@@ -164,6 +167,12 @@ impl TextProject {
 
     /// The text files of every content's RomFS, sorted by path.
     pub fn files(&self) -> Vec<TextEntry> {
+        self.archive_members();
+        self.files_so_far()
+    }
+
+    /// [`Self::files`] without waiting: those inside archives only once they have been found.
+    pub fn files_so_far(&self) -> Vec<TextEntry> {
         let mut out = Vec::new();
         for folder in &self.folders {
             let romfs = format!("{folder}/romfs");
@@ -181,7 +190,7 @@ impl TextProject {
                 });
             }
         }
-        for (folder, archive, member, size) in self.archive_members() {
+        for (folder, archive, member, size) in self.in_archives.get().into_iter().flatten() {
             let rel = format!("{archive}{IN_ARCHIVE}{member}");
             let path = format!("{folder}/romfs/{rel}");
             out.push(TextEntry {
@@ -196,8 +205,21 @@ impl TextProject {
         out
     }
 
+    /// Starts finding the text files inside archives, which reads every archive of the project.
+    pub fn index_in_background(&self) {
+        let own = self.clone();
+        std::thread::spawn(move || {
+            own.archive_members();
+        });
+    }
+
+    /// Whether those have been found.
+    pub fn index_ready(&self) -> bool {
+        self.in_archives.get().is_some()
+    }
+
     /// The text files inside the project's archives.
-    fn archive_members(&self) -> &[(String, String, String, u64)] {
+    fn archive_members(&self) -> &[Member] {
         self.in_archives.get_or_init(|| {
             let mut out = Vec::new();
             for folder in &self.folders {
@@ -408,10 +430,22 @@ impl TextProject {
         if !backup.is_file() {
             write(&backup, &current, false)?;
         }
+        let bytes = file.to_bytes();
+        // what could not be read again must not be written
+        if bytes.len() as u64 > MAX_TEXT_FILE {
+            return Err(TextError::Project(format!(
+                "{path} would be larger than 32 MiB"
+            )));
+        }
         let new = match member {
-            None => file.to_bytes(),
-            Some(member) => with_member(&current, member, &file.to_bytes(), path)?,
+            None => bytes,
+            Some(member) => with_member(&current, member, &bytes, path)?,
         };
+        if new.len() as u64 > MAX_ARCHIVE {
+            return Err(TextError::Project(format!(
+                "{container} would be larger than 64 MiB"
+            )));
+        }
         write(&target, &new, true)?;
         self.report(path, file)
     }

@@ -201,9 +201,19 @@ impl TexturePane {
         let Some(path) = self.open.as_ref().map(|o| o.path.clone()) else {
             return;
         };
+        let also = self
+            .textures
+            .root
+            .join(citrustool_model::project::ORIGINALS)
+            .join(&path)
+            .is_file()
+            .then_some("CitrusTool-Model");
         self.exported = Some(match self.textures.restore(&path) {
-            Ok(true) => Status::Info(format!("Restored {path} as unpacked")),
-            Ok(false) => Status::Info(format!("{path} is as unpacked already")),
+            Ok(done) => Status::Info(
+                citrustool::front::restore_line(&path, done, also)
+                    .trim()
+                    .to_string(),
+            ),
             Err(err) => Status::Error(format!("Not restored: {err}")),
         });
         if let Some(open) = self.open.as_mut() {

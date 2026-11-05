@@ -43,8 +43,9 @@ fn records_quote_and_unquote() {
 
 #[test]
 fn export_then_import_unchanged_changes_nothing() {
-    let (dir, project) = project();
-    let out = dir.path().join("all.csv");
+    let (_dir, project) = project();
+    let far = tempfile::tempdir().unwrap();
+    let out = far.path().join("all.csv");
     let exported = export(&project, &Scope::default(), &out, false).unwrap();
     assert_eq!(exported.rows, 6);
     assert!(exported.unreadable.is_empty());
@@ -171,11 +172,12 @@ fn import_reports_missing_file_changed_label_duplicate_and_bad_markup() {
 
 #[test]
 fn original_column_comes_from_the_backup() {
-    let (dir, project) = project();
+    let (_dir, project) = project();
     let mut file = project.load(TALK).unwrap();
     file.parts[0].messages[1].set_tokens(vec![Token::Text("Later".into())]);
     project.save(TALK, &file).unwrap();
-    let out = dir.path().join("t.csv");
+    let far = tempfile::tempdir().unwrap();
+    let out = far.path().join("t.csv");
     export(
         &project,
         &Scope {
@@ -209,7 +211,8 @@ fn export_names_the_files_it_could_not_read() {
         [1, 2, 3],
     )
     .unwrap();
-    let out = dir.path().join("all.csv");
+    let far = tempfile::tempdir().unwrap();
+    let out = far.path().join("all.csv");
     let report = export(&project, &Scope::default(), &out, false).unwrap();
     assert_eq!(report.rows, 6);
     assert_eq!(report.unreadable.len(), 1);
@@ -262,8 +265,9 @@ fn import_takes_the_romfs_path_too() {
 
 #[test]
 fn export_starts_with_a_bom_for_spreadsheets() {
-    let (dir, project) = project();
-    let out = dir.path().join("all.csv");
+    let (_dir, project) = project();
+    let far = tempfile::tempdir().unwrap();
+    let out = far.path().join("all.csv");
     export(&project, &Scope::default(), &out, false).unwrap();
     assert!(
         std::fs::read(&out)
@@ -283,8 +287,30 @@ fn a_broken_backup_is_left_out_of_an_export() {
         [1, 2],
     )
     .unwrap();
-    let out = dir.path().join("all.csv");
+    let far = tempfile::tempdir().unwrap();
+    let out = far.path().join("all.csv");
     let report = export(&project, &Scope::default(), &out, false).unwrap();
     assert_eq!(report.rows, 2, "the other file is still exported");
     assert_eq!(report.unreadable.len(), 1);
+}
+
+#[test]
+fn an_export_into_the_project_is_refused() {
+    let dir = crate::testing::project_with(&[(
+        "0000/romfs/Script/a.msbt",
+        crate::testing::msbt_bytes(&[("one", "Hello")]),
+    )]);
+    let p = crate::project::TextProject::open(dir.path(), None).unwrap();
+    let inside = dir.path().join("0000/out.csv");
+    let scope = Scope::default();
+    assert!(export(&p, &scope, &inside, false).is_err());
+}
+
+#[test]
+fn a_giant_csv_is_not_read_whole() {
+    let dir = crate::testing::project_with(&[]);
+    let p = crate::project::TextProject::open(dir.path(), None).unwrap();
+    let csv = dir.path().join("big.csv");
+    std::fs::write(&csv, vec![b'a'; (MAX_CSV + 1) as usize]).unwrap();
+    assert!(import(&p, &csv, false).is_err());
 }

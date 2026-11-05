@@ -201,7 +201,7 @@ pub fn cgfx_bytes(name: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
     if bytes.starts_with(b"CGFX") {
         return Some(bytes);
     }
-    if name.contains("_LZ") && bytes.first() == Some(&0x11) {
+    if lz11::packed_name(name) && bytes.first() == Some(&0x11) {
         let out = lz11::decompress(&bytes).ok()?;
         return out.starts_with(b"CGFX").then_some(out);
     }
@@ -211,7 +211,7 @@ pub fn cgfx_bytes(name: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
 /// Whether a file's name and first bytes say it may hold a CGFX file.
 pub fn may_hold_cgfx(name: &str, head: &[u8]) -> bool {
     head.starts_with(b"CGFX") && name.to_ascii_lowercase().ends_with(".bcres")
-        || (name.contains("_LZ") && head.first() == Some(&0x11))
+        || (lz11::packed_name(name) && head.first() == Some(&0x11))
 }
 
 fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
@@ -311,7 +311,7 @@ impl ModelProject {
                 root.display()
             ))
         };
-        let text = std::fs::read_to_string(root.join("citrus.toml")).map_err(|_| not_project())?;
+        let text = citrus_core::output::read_manifest(root).ok_or_else(not_project)?;
         let manifest: Manifest = toml::from_str(&text).map_err(|_| not_project())?;
         Ok(ModelProject {
             root: root.to_path_buf(),
@@ -337,9 +337,17 @@ impl ModelProject {
 
     /// The bytes of the CGFX file at `path`.
     pub fn read(&self, path: &str) -> Result<Vec<u8>, ModelError> {
-        if path.split('/').any(|p| p == "..") || Path::new(path).is_absolute() {
-            return Err(ModelError::NotModel(path.to_string()));
+        let refuse = || ModelError::NotModel(path.to_string());
+        if path.contains('\\')
+            || path.starts_with('/')
+            || path
+                .split('/')
+                .any(|c| c.is_empty() || c == "." || c == "..")
+            || !path.split('/').nth(1).is_some_and(|c| c == "romfs")
+        {
+            return Err(refuse());
         }
+        self.inside(&self.root.join(path), path)?;
         let name = path.rsplit('/').next().unwrap_or(path);
         let bytes = read_bounded(&self.root.join(path))?;
         cgfx_bytes(name, bytes).ok_or_else(|| ModelError::NotModel(path.to_string()))
@@ -414,8 +422,8 @@ impl ModelProject {
         } else {
             lz11::compress(cgfx)
         };
-        // what could not be read again must not be written
-        if out.len() as u64 > MAX_FILE {
+        // what could not be read again must not be written: packing has a limit of its own
+        if out.len() as u64 > MAX_FILE || cgfx.len() as u64 > MAX_FILE {
             return Err(ModelError::Export(format!(
                 "{path} would be larger than 64 MiB"
             )));
@@ -447,9 +455,27 @@ impl ModelProject {
         Ok(true)
     }
 
+    /// Refuses an export folder inside the project: its files would end up in a build.
+    pub fn check_outside(&self, out: &Path) -> Result<(), ModelError> {
+        let root = std::fs::canonicalize(&self.root).map_err(|source| ModelError::Io {
+            path: self.root.clone(),
+            source,
+        })?;
+        let existing = out.ancestors().find(|a| a.exists()).unwrap_or(out);
+        let real = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+        if real.starts_with(&root) {
+            return Err(ModelError::Export(format!(
+                "{} is inside the project; export to a folder outside it",
+                out.display()
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether the file at `path` has been changed here.
     pub fn is_changed(&self, path: &str) -> bool {
-        self.root.join(ORIGINALS).join(path).is_file()
+        let backup = self.root.join(ORIGINALS).join(path);
+        backup.is_file() && std::fs::read(&backup).ok() != std::fs::read(self.root.join(path)).ok()
     }
 
     /// Whether CitrusTool-Texture has changed the file too: a restore here takes that back with it.
@@ -717,6 +743,7 @@ impl ModelProject {
         cancel: &Cancel,
         mut progress: impl FnMut(usize, usize),
     ) -> Result<BatchReport, ModelError> {
+        self.check_outside(out)?;
         let files: Vec<String> = self
             .files()
             .into_iter()
@@ -1067,5 +1094,38 @@ mod tests {
         std::fs::write(dir.path().join(file), b"garbage").unwrap();
         assert!(p.restore(file).unwrap());
         assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), cgfx_model());
+    }
+
+    #[test]
+    fn only_files_of_the_romfs_can_be_read() {
+        let dir = project(&BTreeMap::from([("0000/romfs/a/t.bcres", cgfx_model())]));
+        std::fs::write(dir.path().join("0000/t.bcres"), cgfx_model()).unwrap();
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert!(p.read("0000/romfs/a/t.bcres").is_ok());
+        assert!(p.read("0000/t.bcres").is_err(), "beside the RomFS");
+        assert!(p.read("0000/romfs/a\\t.bcres").is_err());
+        assert!(p.read("/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn the_same_bytes_as_the_original_are_no_change() {
+        let dir = project(&BTreeMap::from([("0000/romfs/a/t.bcres", cgfx_model())]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let file = "0000/romfs/a/t.bcres";
+        let mut changed = cgfx_model();
+        changed[0x30] ^= 1;
+        p.save(file, &changed).unwrap();
+        assert!(p.is_changed(file));
+        std::fs::write(dir.path().join(file), cgfx_model()).unwrap();
+        assert!(!p.is_changed(file), "a backup alone is no change");
+    }
+
+    #[test]
+    fn an_export_into_the_project_is_refused() {
+        let dir = project(&BTreeMap::from([("0000/romfs/a/t.bcres", cgfx_model())]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert!(p.check_outside(&dir.path().join("0000/romfs/out")).is_err());
+        let other = tempfile::tempdir().unwrap();
+        assert!(p.check_outside(&other.path().join("new/folder")).is_ok());
     }
 }

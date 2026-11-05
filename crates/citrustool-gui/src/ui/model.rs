@@ -170,6 +170,12 @@ fn view(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool, height: f
     let Some(open) = pane.open.as_mut() else {
         return rect.size();
     };
+    if pane.painter.take_failed() {
+        open.status = Some(Status::Error(
+            "This picture could not be drawn: something in the file could not be handled."
+                .to_string(),
+        ));
+    }
     if let Some(image) = finished {
         let picture = egui::ColorImage::from_rgba_unmultiplied(
             [image.width, image.height],

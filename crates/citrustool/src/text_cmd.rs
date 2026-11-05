@@ -12,6 +12,7 @@ use citrustool_text::measure::measure;
 use citrustool_text::project::TextProject;
 use citrustool_text::search::{self, Query};
 
+use crate::front::restore_line;
 use crate::front::text::{class_word, count, fit_problems, fit_summary, open, save_summary};
 
 /// Which message of a file a command works on.
@@ -447,10 +448,7 @@ pub fn restore_text(
                 save_summary(&report)
             ))
         }
-        None if project.restore_file(&path)? => Ok(format!("restored {path} as unpacked\n")),
-        None => Ok(format!(
-            "nothing to restore: {path} was never saved by CitrusTool-Text\n"
-        )),
+        None => Ok(restore_line(&path, project.restore_file(&path)?, None)),
     }
 }
 

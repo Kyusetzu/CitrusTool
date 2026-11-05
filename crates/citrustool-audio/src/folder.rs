@@ -167,7 +167,16 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), AudioError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(io)?;
     }
-    std::fs::write(path, bytes).map_err(io)
+    citrus_core::output::write_file_atomic(
+        path,
+        &[],
+        citrus_core::output::WriteOptions {
+            force: true,
+            private: false,
+        },
+        |w| w.write_all(bytes),
+    )
+    .map_err(|e| AudioError::Audio(format!("{}: {e}", path.display())))
 }
 
 /// Exports the project's audio (as `filter` chooses) to `out` as WAV files and a manifest.
