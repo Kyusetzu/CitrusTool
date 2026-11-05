@@ -1,5 +1,7 @@
 //! Opt-in checks on the real games: set `CITRUSTOOL_CIA_DIR` to the samples folder.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use citrustool_model::cgfx;
@@ -171,6 +173,16 @@ fn every_format_writes_a_sample_of_both_games() {
                                     at = end;
                                 }
                             }
+                            Format::Gltf => {
+                                let json = std::str::from_utf8(&main.bytes).unwrap();
+                                let problems = common::gltf_problems(json, &out[1].bytes);
+                                assert!(problems.is_empty(), "{path}: {problems:?}");
+                            }
+                            Format::Usda => {
+                                let text = std::str::from_utf8(&main.bytes).unwrap();
+                                let problems = common::usda_problems(text);
+                                assert!(problems.is_empty(), "{path}: {problems:?}");
+                            }
                             _ => {}
                         }
                         assert!(out.iter().all(|f| !f.path.contains("..")), "{path}");
@@ -180,5 +192,60 @@ fn every_format_writes_a_sample_of_both_games() {
         }
         eprintln!("{game}: {written} exports");
         assert!(written > 100, "{game}: {written}");
+    }
+}
+
+/// How long the biggest models take to draw. A report, not a limit: the machine decides the numbers.
+#[test]
+fn render_times() {
+    use citrustool_model::project::ModelProject;
+    use citrustool_model::render::{Camera, Settings, render};
+    let Ok(dir) = std::env::var("CITRUSTOOL_CIA_DIR") else {
+        eprintln!("CITRUSTOOL_CIA_DIR is not set; skipped");
+        return;
+    };
+    for game in [
+        "Animal Crossing - New Leaf - Welcome Amiibo v5.0.0",
+        "Tomodachi Life v2.3.0",
+    ] {
+        let project = ModelProject::open(&Path::new(&dir).join(game)).unwrap();
+        let index = project.texture_index();
+        let triangles = |m: &citrustool_model::scene::Model| {
+            m.meshes.iter().map(|m| m.indices.len() / 3).sum::<usize>()
+        };
+        let mut sizes: Vec<(usize, String, String)> = Vec::new();
+        for path in project.files() {
+            for model in project.models(&path).unwrap_or_default() {
+                sizes.push((triangles(&model), path.clone(), model.name.clone()));
+            }
+        }
+        sizes.sort();
+        for (tris, path, name) in sizes.iter().rev().take(3) {
+            {
+                let list = project.models(path).unwrap();
+                let model = list.iter().find(|m| &m.name == name).unwrap();
+                let model = model.clone();
+                let textures = project.textures(path, &[&model], Some(&index)).unwrap();
+                let camera = Camera::framing(&model);
+                for antialias in [1, 2] {
+                    let settings = Settings {
+                        antialias,
+                        ..Settings::default()
+                    };
+                    let mut best = u128::MAX;
+                    for _ in 0..5 {
+                        let start = std::time::Instant::now();
+                        std::hint::black_box(render(
+                            &model, &textures, &camera, &settings, 800, 600,
+                        ));
+                        best = best.min(start.elapsed().as_millis());
+                    }
+                    eprintln!(
+                        "{path} {} {tris} triangles, x{antialias}: {best} ms",
+                        model.name
+                    );
+                }
+            }
+        }
     }
 }
