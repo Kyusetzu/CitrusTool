@@ -13,6 +13,7 @@ use citrustool_model::anim::Animation;
 use citrustool_model::export::{Clip, Options, Target, export, export_with, safe_name};
 use citrustool_model::image::encode_apng;
 use citrustool_model::light;
+use citrustool_model::patch::{self, Edits};
 use citrustool_model::pose;
 use citrustool_model::project::{
     AnimationIndex, AnimationInfo, FileCamera, LightSet, ModelProject, TextureIndex,
@@ -132,6 +133,7 @@ pub enum Tab {
     View,
     Light,
     Maps,
+    Edit,
     Export,
     Info,
 }
@@ -251,6 +253,8 @@ pub struct OpenModel {
     pub channel: Channel,
     pub show_textures: bool,
     pub status: Option<Status>,
+    /// Changes shown but not yet saved, for the model selected.
+    pub edits: Edits,
     pub player: Player,
     /// What can play, per model of the file.
     pub animations: Vec<Vec<AnimationInfo>>,
@@ -459,6 +463,7 @@ impl ModelPane {
                 .and_then(|c| open.cameras.get(c))
                 .map(|c| (c.file.clone(), c.name.clone()));
             open.selected = open.selected.min(loaded.models.len() - 1);
+            open.edits = Edits::default();
             open.models = loaded.models;
             open.textures = loaded.textures;
             open.asked = None;
@@ -567,6 +572,7 @@ impl ModelPane {
             channel: Channel::Rgb,
             show_textures: false,
             status: None,
+            edits: Edits::default(),
             player: Player::new(loaded.animations.first().cloned().unwrap_or_default()),
             animations: loaded.animations,
             animation_export,
@@ -596,6 +602,7 @@ impl ModelPane {
         }
         open.file_camera = None;
         open.selected = i;
+        open.edits = Edits::default();
         open.asked = None;
         open.picture = None;
         open.camera = Camera::framing(&model);
@@ -606,6 +613,68 @@ impl ModelPane {
         if let Some(folder) = Path::new(&open.folder).parent() {
             open.folder = folder.join(safe_name(&model.name)).display().to_string();
         }
+    }
+
+    /// Keeps a change for saving and shows it at once.
+    pub fn change(&mut self, change: impl FnOnce(&mut Edits)) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        change(&mut open.edits);
+        if let Some(model) = open.models.get_mut(open.selected) {
+            patch::apply_to_model(Arc::make_mut(model), &open.edits);
+        }
+        open.map_picture = None;
+    }
+
+    /// Writes the changes shown into the project, then reads the file again.
+    pub fn save_edits(&mut self, threads: bool) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let Some(model) = open.models.get(open.selected) else {
+            return;
+        };
+        if model.name == ALL_MODELS {
+            open.status = Some(Status::Error(
+                "All models is only a view: choose one model to change it.".to_string(),
+            ));
+            return;
+        }
+        let saved = self.models.read(&open.path).and_then(|bytes| {
+            let new = patch::edit(&bytes, &model.name, &open.edits)?;
+            self.models.save(&open.path, &new)
+        });
+        open.status = Some(match &saved {
+            Ok(()) => Status::Info(format!("Saved to {}", open.path)),
+            Err(e) => Status::Error(format!("Cannot save: {e}")),
+        });
+        if saved.is_ok() {
+            open.edits = Edits::default();
+            self.again(threads);
+        }
+    }
+
+    /// Lets go of the changes not saved.
+    pub fn discard_edits(&mut self, threads: bool) {
+        if let Some(open) = self.open.as_mut() {
+            open.edits = Edits::default();
+        }
+        self.again(threads);
+    }
+
+    /// Puts the file back as it was before the first change, then reads it again.
+    pub fn restore_original(&mut self, threads: bool) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        open.status = Some(match self.models.restore(&open.path) {
+            Ok(true) => Status::Info(format!("Put back {}", open.path)),
+            Ok(false) => Status::Info("This file was not changed.".to_string()),
+            Err(e) => Status::Error(format!("Cannot put it back: {e}")),
+        });
+        open.edits = Edits::default();
+        self.again(threads);
     }
 
     /// Lights the model with this set of the list, `None` for the viewer's own light.

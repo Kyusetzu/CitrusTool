@@ -9,6 +9,7 @@ pub mod cgfx;
 pub mod export;
 pub mod image;
 pub mod light;
+pub mod patch;
 pub mod pose;
 pub mod project;
 pub mod render;

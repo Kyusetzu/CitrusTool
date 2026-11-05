@@ -16,6 +16,7 @@ use crate::theme::{MEDIUM, Palette};
 use citrustool::front::model::{facts, map_line, material_line, missing_textures, stage_line};
 use citrustool::front::text::count;
 use citrustool_model::export::{AlphaOut, Format, Target, Up};
+use citrustool_model::patch::{ColorEdit, ColorSlot, Edits, MapEdit};
 use citrustool_model::render::{
     AlphaMode, Background, Camera, Channel, Culling, Filter, Projection, Shading, Viewpoint,
     uv_layout,
@@ -724,6 +725,7 @@ fn settings(
         (Tab::View, "View"),
         (Tab::Light, "Light"),
         (Tab::Maps, "Maps"),
+        (Tab::Edit, "Edit"),
         (Tab::Export, "Export"),
         (Tab::Info, "Info"),
     ];
@@ -737,6 +739,7 @@ fn settings(
     let mut export = false;
     let mut again = false;
     let mut lights = None;
+    let mut edit_action = EditAction::default();
     egui::ScrollArea::vertical()
         .id_salt(("model-settings", open.tab == Tab::View))
         .max_height(height - 44.0)
@@ -745,6 +748,7 @@ fn settings(
             Tab::View => view_tab(ui, p, open, model),
             Tab::Light => lights = light_tab(ui, p, open),
             Tab::Maps => maps_tab(ui, p, open, model),
+            Tab::Edit => edit_action = edit_tab(ui, p, open, model),
             Tab::Export => export |= export_tab(ui, p, open),
             Tab::Info => again = info_tab(ui, p, open, model),
         });
@@ -757,6 +761,147 @@ fn settings(
     if let Some(choice) = lights {
         pane.choose_lights(choice);
     }
+    if !edit_action.edits.is_empty() {
+        pane.change(|edits| merge_edits(edits, edit_action.edits));
+    }
+    if edit_action.save {
+        pane.save_edits(threads);
+    }
+    if edit_action.discard {
+        pane.discard_edits(threads);
+    }
+    if edit_action.restore {
+        pane.restore_original(threads);
+    }
+}
+
+/// What the Edit tab asks for.
+#[derive(Default)]
+struct EditAction {
+    edits: Edits,
+    save: bool,
+    discard: bool,
+    restore: bool,
+}
+
+/// `new` on top of `edits`: one entry stays per thing changed.
+fn merge_edits(edits: &mut Edits, new: Edits) {
+    for e in new.colors {
+        edits
+            .colors
+            .retain(|c| c.material != e.material || c.slot != e.slot);
+        edits.colors.push(e);
+    }
+    for e in new.maps {
+        edits
+            .maps
+            .retain(|m| m.material != e.material || m.unit != e.unit);
+        edits.maps.push(e);
+    }
+    for e in new.shown {
+        edits.shown.retain(|(name, _)| *name != e.0);
+        edits.shown.push(e);
+    }
+}
+
+fn edit_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) -> EditAction {
+    let mut out = EditAction::default();
+    if model.name == crate::model::ALL_MODELS {
+        ui.label("All models is only a view: choose one model to change it.");
+        return out;
+    }
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "Changes show at once and stay out of the project until saved. A material animation overrides them while it plays.",
+            )
+            .small()
+            .color(p.on_surface_variant),
+        )
+        .wrap(),
+    );
+    group(ui, "Meshes shown");
+    let mut names: Vec<&str> = model.meshes.iter().map(|m| m.name.as_str()).collect();
+    names.dedup();
+    for name in names {
+        let mut shown = model.meshes.iter().any(|m| m.name == name && m.visible);
+        if ui.checkbox(&mut shown, name).changed() {
+            out.edits.shown.push((name.to_string(), shown));
+        }
+    }
+    for m in &model.materials {
+        group(ui, &m.name);
+        let slots = [
+            ("Emission", ColorSlot::Emission, m.emission),
+            ("Ambient", ColorSlot::Ambient, m.ambient),
+            ("Diffuse", ColorSlot::Diffuse, m.diffuse),
+            ("Specular", ColorSlot::Specular0, m.specular),
+        ];
+        for (label, slot, mut rgba) in slots {
+            ui.horizontal(|ui| {
+                if ui
+                    .color_edit_button_rgba_unmultiplied(&mut rgba)
+                    .on_hover_text(label)
+                    .changed()
+                {
+                    out.edits.colors.push(ColorEdit {
+                        material: m.name.clone(),
+                        slot,
+                        rgba,
+                    });
+                }
+                ui.label(label);
+            });
+        }
+        for (unit, map) in m.maps.iter().enumerate() {
+            let Some(map) = map else { continue };
+            let (mut scale, mut rotation, mut translation) =
+                (map.scale, map.rotation, map.translation);
+            ui.label(RichText::new(format!("Map {}: {}", unit + 1, map.texture)).small());
+            let mut changed = false;
+            ui.horizontal_wrapped(|ui| {
+                let [scale_u, scale_v] = &mut scale;
+                let [move_u, move_v] = &mut translation;
+                let fields = [
+                    ("Scale U", scale_u),
+                    ("Scale V", scale_v),
+                    ("Turn", &mut rotation),
+                    ("Move U", move_u),
+                    ("Move V", move_v),
+                ];
+                for (word, value) in fields {
+                    let label = ui.label(RichText::new(word).small());
+                    changed |= ui
+                        .add(egui::DragValue::new(value).speed(0.01))
+                        .labelled_by(label.id)
+                        .changed();
+                }
+            });
+            if changed {
+                out.edits.maps.push(MapEdit {
+                    material: m.name.clone(),
+                    unit,
+                    scale,
+                    rotation,
+                    translation,
+                });
+            }
+        }
+    }
+    ui.add_space(8.0);
+    let unsaved = !open.edits.is_empty();
+    ui.horizontal_wrapped(|ui| {
+        out.save = ui
+            .add_enabled(unsaved, filled(p, "Save to project"))
+            .clicked();
+        out.discard = ui.add_enabled(unsaved, outlined(p, "Discard")).clicked();
+        out.restore = ui
+            .add(outlined(p, "Restore original"))
+            .on_hover_text("Puts the file back as it was before its first change here")
+            .clicked();
+    });
+    status_line(ui, p, &open.status);
+    out
 }
 
 /// A heading in the settings.
@@ -1936,5 +2081,59 @@ mod tests {
         state.model_panes[0].open.as_mut().unwrap().settings.grid = false;
         state.remember_model_view();
         assert!(!state.settings.model_view.as_ref().unwrap().grid);
+    }
+
+    #[test]
+    fn a_change_shows_saves_and_restores() {
+        use citrustool_model::patch::{ColorEdit, ColorSlot};
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let path = f.dir.path().join("project").join(FILE);
+        let before = std::fs::read(&path).unwrap();
+        let pane = &mut h.state_mut().model_panes[0];
+        pane.change(|e| {
+            e.colors.push(ColorEdit {
+                material: "skin_material".into(),
+                slot: ColorSlot::Diffuse,
+                rgba: [1.0, 0.0, 0.0, 1.0],
+            })
+        });
+        let open = pane.open.as_ref().unwrap();
+        assert_eq!(open.models[0].materials[0].diffuse[0], 1.0, "shown at once");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "not yet in the project"
+        );
+        pane.discard_edits(false);
+        let open = pane.open.as_ref().unwrap();
+        assert_ne!(open.models[0].materials[0].diffuse[1], 0.0, "let go");
+        pane.change(|e| e.shown.push(("arm".into(), false)));
+        pane.save_edits(false);
+        let open = pane.open.as_ref().unwrap();
+        assert!(open.edits.is_empty());
+        assert!(!open.models[0].meshes[0].visible, "read back from the file");
+        assert_ne!(std::fs::read(&path).unwrap(), before);
+        pane.restore_original(false);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn the_edit_tab_shows_and_a_new_change_replaces_the_old() {
+        use crate::model::Tab;
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        h.state_mut().model_panes[0].expert = true;
+        h.state_mut().model_panes[0].open.as_mut().unwrap().tab = Tab::Edit;
+        h.run();
+        assert!(h.query_by_label("Save to project").is_some());
+        h.get_by_label("arm").click();
+        h.run();
+        let open = h.state().model_panes[0].open.as_ref().unwrap();
+        assert_eq!(open.edits.shown, [("arm".to_string(), false)]);
+        h.get_by_label("arm").click();
+        h.run();
+        let open = h.state().model_panes[0].open.as_ref().unwrap();
+        assert_eq!(open.edits.shown, [("arm".to_string(), true)]);
     }
 }

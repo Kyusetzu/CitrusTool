@@ -8,6 +8,7 @@ use citrus_core::output::{Cancel, WriteOptions, write_file_atomic};
 use citrustool_model::anim::Animation;
 use citrustool_model::export::{AlphaOut, Format, Options, Target, Up, export, export_with};
 use citrustool_model::light;
+use citrustool_model::patch::{self, ColorEdit, ColorSlot, Edits, MapEdit};
 use citrustool_model::pose;
 use citrustool_model::project::{AnimationIndex, AnimationInfo, ModelProject, romfs_path};
 use citrustool_model::render::{
@@ -284,6 +285,127 @@ fn write_png(out: &Path, png: &[u8]) -> Result<()> {
         |w| w.write_all(png),
     )?;
     Ok(())
+}
+
+/// `MATERIAL.SLOT=RRGGBBAA` for `model edit`.
+pub fn parse_color_edit(text: &str) -> Result<ColorEdit, String> {
+    let (target, hex) = text
+        .split_once('=')
+        .ok_or("expected MATERIAL.SLOT=RRGGBBAA")?;
+    let (material, slot) = target
+        .rsplit_once('.')
+        .ok_or("expected MATERIAL.SLOT=RRGGBBAA")?;
+    let slot = ColorSlot::parse(slot).ok_or(format!(
+        "{slot} is no colour: emission, ambient, diffuse, specular0, specular1 or constant0 to 5"
+    ))?;
+    if hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("a colour is eight hex digits, RRGGBBAA".to_string());
+    }
+    let channel = |i: usize| {
+        u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_or(0.0, |v| f32::from(v) / 255.0)
+    };
+    Ok(ColorEdit {
+        material: material.to_string(),
+        slot,
+        rgba: [channel(0), channel(1), channel(2), channel(3)],
+    })
+}
+
+/// `MATERIAL.UNIT=SX,SY,R,TX,TY` for `model edit`.
+pub fn parse_map_edit(text: &str) -> Result<MapEdit, String> {
+    let wrong = "expected MATERIAL.UNIT=SX,SY,R,TX,TY";
+    let (target, values) = text.split_once('=').ok_or(wrong)?;
+    let (material, unit) = target.rsplit_once('.').ok_or(wrong)?;
+    let unit: usize = unit.parse().map_err(|_| wrong)?;
+    let v: Vec<f32> = values
+        .split(',')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .map_err(|_| wrong)?;
+    let [sx, sy, r, tx, ty] = v[..] else {
+        return Err(wrong.to_string());
+    };
+    Ok(MapEdit {
+        material: material.to_string(),
+        unit,
+        scale: [sx, sy],
+        rotation: r,
+        translation: [tx, ty],
+    })
+}
+
+/// Changes a model of `file`; with `dry_run` only says what would change.
+pub fn edit_model(
+    dir: &Path,
+    file: &str,
+    name: Option<&str>,
+    edits: &Edits,
+    dry_run: bool,
+) -> Result<String> {
+    if edits.is_empty() {
+        bail!("nothing to change: give --color, --uv, --show or --hide");
+    }
+    let project = ModelProject::open(dir)?;
+    let models = project
+        .model_names(file)
+        .with_context(|| format!("cannot read {file}"))?;
+    let name = match name {
+        Some(name) => name.to_string(),
+        None => models
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow!("{file} holds no model"))?,
+    };
+    let bytes = project.read(file)?;
+    let new = patch::edit(&bytes, &name, edits)?;
+    let what = format!(
+        "{name}: {}, {}, {}",
+        count(edits.colors.len(), "colour", "colours"),
+        count(edits.maps.len(), "texture transform", "texture transforms"),
+        count(
+            edits.shown.len(),
+            "mesh shown or hidden",
+            "meshes shown or hidden"
+        ),
+    );
+    if dry_run {
+        return Ok(format!("{what}\nWould change {file}; nothing written.\n"));
+    }
+    project.save(file, &new)?;
+    Ok(format!(
+        "{what}\nChanged {file}; `model restore` puts it back.\n"
+    ))
+}
+
+pub fn run_edit(
+    dir: &Path,
+    file: &str,
+    name: Option<&str>,
+    edits: &Edits,
+    dry_run: bool,
+) -> Result<()> {
+    print(edit_model(dir, file, name, edits, dry_run)?)
+}
+
+/// Puts a changed file back.
+pub fn restore_model(dir: &Path, file: &str) -> Result<String> {
+    let project = ModelProject::open(dir)?;
+    let texture = project.texture_changed(file);
+    if !project.restore(file)? {
+        return Ok(format!("{file} was not changed.\n"));
+    }
+    let mut out = format!("Put {file} back as it was before the first model change.\n");
+    if texture {
+        out.push_str(
+            "Its textures were also changed with `texture import`: changes made after the first \
+             model change are gone from it, and that tool still counts it as changed.\n",
+        );
+    }
+    Ok(out)
+}
+
+pub fn run_restore(dir: &Path, file: &str) -> Result<()> {
+    print(restore_model(dir, file)?)
 }
 
 /// What `model anims` prints.
@@ -702,5 +824,55 @@ mod tests {
         let dir = fixture();
         let found = list_animations(dir.path(), FILE, Some("all")).unwrap();
         assert!(found.starts_with("all:"), "{found}");
+    }
+
+    #[test]
+    fn edit_and_restore_change_the_file_and_put_it_back() {
+        let dir = fixture();
+        let path = dir.path().join(FILE);
+        let before = std::fs::read(&path).unwrap();
+        let edits = Edits {
+            colors: vec![parse_color_edit("skin_material.diffuse=FF800040").unwrap()],
+            maps: vec![parse_map_edit("skin_material.0=2,1,0,0.5,0").unwrap()],
+            shown: vec![("arm".into(), false)],
+        };
+        let text = edit_model(dir.path(), FILE, None, &edits, true).unwrap();
+        assert!(text.contains("nothing written"), "{text}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let text = edit_model(dir.path(), FILE, Some("thing"), &edits, false).unwrap();
+        assert!(text.contains("1 colour"), "{text}");
+        assert_ne!(std::fs::read(&path).unwrap(), before);
+        let text = restore_model(dir.path(), FILE).unwrap();
+        assert!(text.contains("Put"), "{text}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(
+            restore_model(dir.path(), FILE)
+                .unwrap()
+                .contains("was not changed")
+        );
+        let empty = edit_model(dir.path(), FILE, None, &Edits::default(), false);
+        assert!(empty.unwrap_err().to_string().contains("nothing to change"));
+    }
+
+    #[test]
+    fn edits_on_the_command_line_parse_or_say_why_not() {
+        let c = parse_color_edit("a.b.constant2=00FF0080").unwrap();
+        assert_eq!(c.material, "a.b");
+        assert_eq!(c.slot, ColorSlot::Constant(2));
+        assert_eq!(c.rgba[1], 1.0);
+        assert!(
+            parse_color_edit("m.nope=00FF0080")
+                .unwrap_err()
+                .contains("no colour")
+        );
+        assert!(
+            parse_color_edit("m.diffuse=00FF")
+                .unwrap_err()
+                .contains("eight hex")
+        );
+        assert!(parse_color_edit("m=00FF0080").is_err());
+        let m = parse_map_edit("m.1=2,3,0.5,0.25,0.75").unwrap();
+        assert_eq!((m.unit, m.scale, m.rotation), (1, [2.0, 3.0], 0.5));
+        assert!(parse_map_edit("m.1=2,3").is_err());
     }
 }

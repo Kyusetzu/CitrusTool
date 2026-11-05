@@ -886,3 +886,36 @@ pub fn cgfx_named(animations: &[(usize, &str)]) -> Vec<u8> {
     }
     f.b
 }
+
+/// A model with one material whose first stage uses a constant colour, and a second stage on another,
+/// each with its command list; the third stage has no commands.
+pub fn cgfx_stage_on_constant(constant: u32) -> Vec<u8> {
+    let mut f = empty_file();
+    let shader = f.alloc(0xF0);
+    for (s, (number, register)) in [(constant, 0xC0u32), (constant + 1, 0xC8)]
+        .iter()
+        .enumerate()
+    {
+        let env = shader + 0x2C + 28 * s;
+        f.u32(env, *number);
+        for (i, v) in [
+            0x0E30_0301,
+            0x804F_0000 | register,
+            0,
+            0x0001_0002,
+            0x1111_1111,
+            0,
+        ]
+        .iter()
+        .enumerate()
+        {
+            f.u32(env + 4 + 4 * i, *v);
+        }
+    }
+    let material = f.record(0x2C0, 0x0800_0000, b"MTOB", "m");
+    f.link(material + 0x288, shader);
+    let model = f.record(0xE4, 0x4000_0012, b"CMDL", "plain");
+    f.dict(model + 0xBC, &[("m", material)]);
+    f.dict(0x14 + 8, &[("plain", model)]);
+    f.b
+}

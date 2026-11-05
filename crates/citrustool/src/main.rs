@@ -426,6 +426,36 @@ enum ModelCommand {
         #[arg(long)]
         camera: Option<String>,
     },
+    /// Changes a model's colours, texture transforms or which meshes show, in the project
+    Edit {
+        project: PathBuf,
+        /// A model file (project-relative path)
+        file: String,
+        /// This model of the file (the first without it)
+        #[arg(long)]
+        model: Option<String>,
+        /// A colour, as MATERIAL.SLOT=RRGGBBAA; can be given more than once
+        #[arg(long, value_parser = model_cmd::parse_color_edit)]
+        color: Vec<citrustool_model::patch::ColorEdit>,
+        /// A texture transform, as MATERIAL.UNIT=SX,SY,R,TX,TY; can be given more than once
+        #[arg(long, value_parser = model_cmd::parse_map_edit)]
+        uv: Vec<citrustool_model::patch::MapEdit>,
+        /// Show this mesh; can be given more than once
+        #[arg(long)]
+        show: Vec<String>,
+        /// Hide this mesh; can be given more than once
+        #[arg(long)]
+        hide: Vec<String>,
+        /// Say what would change and write nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Puts a model file back as it was before the first change here
+    Restore {
+        project: PathBuf,
+        /// A model file (project-relative path)
+        file: String,
+    },
     /// The animations that can play on a model
     Anims {
         project: PathBuf,
@@ -793,6 +823,29 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
                 _ => model_cmd::run_export_all(&project, only.as_deref(), &output, &flags),
             }
         }
+        ModelCommand::Edit {
+            project,
+            file,
+            model,
+            color,
+            uv,
+            show,
+            hide,
+            dry_run,
+        } => {
+            let shown = show
+                .into_iter()
+                .map(|m| (m, true))
+                .chain(hide.into_iter().map(|m| (m, false)))
+                .collect();
+            let edits = citrustool_model::patch::Edits {
+                colors: color,
+                maps: uv,
+                shown,
+            };
+            model_cmd::run_edit(&project, &file, model.as_deref(), &edits, dry_run)
+        }
+        ModelCommand::Restore { project, file } => model_cmd::run_restore(&project, &file),
         ModelCommand::Anims {
             project,
             file,

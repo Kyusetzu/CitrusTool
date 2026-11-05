@@ -33,6 +33,9 @@ struct ManifestContent {
     folder: String,
 }
 
+/// Where the first change of a file keeps its original.
+pub const ORIGINALS: &str = ".citrus/model/original";
+
 /// Where a texture lives: a file, by path from the project's root.
 #[derive(Debug, Clone, Default)]
 pub struct TextureIndex {
@@ -362,6 +365,90 @@ impl ModelProject {
     /// The models of the file at `path`.
     pub fn models(&self, path: &str) -> Result<Vec<Model>, ModelError> {
         cgfx::models(&self.read(path)?)
+    }
+
+    fn inside(&self, full: &Path, path: &str) -> Result<PathBuf, ModelError> {
+        let refuse = || ModelError::NotModel(path.to_string());
+        if std::fs::symlink_metadata(full).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(refuse());
+        }
+        let root = std::fs::canonicalize(&self.root).map_err(|_| refuse())?;
+        let existing = full.ancestors().find(|a| a.exists()).ok_or_else(refuse)?;
+        let real = std::fs::canonicalize(existing).map_err(|_| refuse())?;
+        if real.starts_with(&root) {
+            Ok(full.to_path_buf())
+        } else {
+            Err(refuse())
+        }
+    }
+
+    fn write_file(&self, target: &Path, bytes: &[u8], force: bool) -> Result<(), ModelError> {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| ModelError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        citrus_core::output::write_file_atomic(
+            target,
+            &[],
+            citrus_core::output::WriteOptions {
+                force,
+                private: false,
+            },
+            |w| w.write_all(bytes),
+        )
+        .map_err(|e| ModelError::Export(e.to_string()))
+    }
+
+    /// Writes a changed CGFX file at `path`, packed as the file there is. The first change keeps the
+    /// original. The same bytes change nothing.
+    pub fn save(&self, path: &str, cgfx: &[u8]) -> Result<(), ModelError> {
+        if self.read(path)? == cgfx {
+            return Ok(());
+        }
+        let target = self.inside(&self.root.join(path), path)?;
+        let raw = read_bounded(&target)?;
+        let out = if raw.starts_with(b"CGFX") {
+            cgfx.to_vec()
+        } else {
+            lz11::compress(cgfx)
+        };
+        let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+        if !backup.is_file() {
+            self.write_file(&backup, &raw, false)?;
+        }
+        self.write_file(&target, &out, true)
+    }
+
+    /// Puts the file at `path` back as unpacked; false when it was not changed.
+    pub fn restore(&self, path: &str) -> Result<bool, ModelError> {
+        self.read(path)?;
+        let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+        if !backup.is_file() {
+            return Ok(false);
+        }
+        let original = read_bounded(&backup)?;
+        let target = self.inside(&self.root.join(path), path)?;
+        self.write_file(&target, &original, true)?;
+        std::fs::remove_file(&backup).map_err(|source| ModelError::Io {
+            path: backup.clone(),
+            source,
+        })?;
+        Ok(true)
+    }
+
+    /// Whether the file at `path` has been changed here.
+    pub fn is_changed(&self, path: &str) -> bool {
+        self.root.join(ORIGINALS).join(path).is_file()
+    }
+
+    /// Whether CitrusTool-Texture has changed the file too: a restore here takes that back with it.
+    pub fn texture_changed(&self, path: &str) -> bool {
+        self.root
+            .join(citrustool_texture::project::ORIGINALS)
+            .join(path)
+            .is_file()
     }
 
     /// Which files hold which textures (reads every texture file of the project).
@@ -902,5 +989,55 @@ mod tests {
         let file = "0000/romfs/a/n.bcres";
         assert_eq!(p.animations(file, "dance").unwrap().len(), 2);
         assert_eq!(p.animations(file, "walk_e1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_change_keeps_the_original_and_restores_exactly() {
+        let dir = project(&BTreeMap::from([("0000/romfs/a/t.bcres", cgfx_model())]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let file = "0000/romfs/a/t.bcres";
+        let first = cgfx_model();
+        assert!(!p.restore(file).unwrap(), "nothing to put back");
+        p.save(file, &first).unwrap();
+        assert!(!p.is_changed(file), "the same bytes change nothing");
+        let mut second = first.clone();
+        second[0x30] ^= 1;
+        p.save(file, &second).unwrap();
+        assert!(p.is_changed(file));
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), second);
+        let mut third = second.clone();
+        third[0x31] ^= 1;
+        p.save(file, &third).unwrap();
+        assert!(p.restore(file).unwrap());
+        assert_eq!(
+            std::fs::read(dir.path().join(file)).unwrap(),
+            first,
+            "the first original"
+        );
+        assert!(!p.is_changed(file));
+    }
+
+    #[test]
+    fn a_packed_file_stays_packed() {
+        let packed = lz11::compress(&cgfx_model());
+        let dir = project(&BTreeMap::from([("0000/romfs/a/t_LZ.bin", packed.clone())]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let file = "0000/romfs/a/t_LZ.bin";
+        let mut changed = cgfx_model();
+        changed[0x30] ^= 1;
+        p.save(file, &changed).unwrap();
+        let raw = std::fs::read(dir.path().join(file)).unwrap();
+        assert_eq!(raw[0], 0x11);
+        assert_eq!(p.read(file).unwrap(), changed);
+        assert!(p.restore(file).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), packed);
+    }
+
+    #[test]
+    fn a_path_outside_the_project_is_refused_for_saving() {
+        let dir = project(&BTreeMap::from([("0000/romfs/a/t.bcres", cgfx_model())]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert!(p.save("../outside.bcres", &cgfx_model()).is_err());
+        assert!(p.restore("../outside.bcres").is_err());
     }
 }
