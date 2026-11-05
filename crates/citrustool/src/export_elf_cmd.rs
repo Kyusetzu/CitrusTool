@@ -14,7 +14,7 @@ use citrus_core::reader::{CiaReader, NcchReader};
 
 use crate::keys_cmd::{OptionalKeys, optional_keys};
 
-const ACCEPTED: &str = "a project folder, a CXI or a CIA";
+const ACCEPTED: &str = "a project folder, a CXI, a CIA or a CRO";
 
 pub fn run_export_elf(input: &Path, output: &Path, keys: Option<&Path>, force: bool) -> Result<()> {
     let cancel = Cancel::default();
@@ -22,6 +22,25 @@ pub fn run_export_elf(input: &Path, output: &Path, keys: Option<&Path>, force: b
     let text = export_elf_text(input, output, keys, force, &cancel)?;
     io::stdout().write_all(text.as_bytes())?;
     Ok(())
+}
+
+/// The file's bytes when it is a CRO.
+fn cro_at(path: &Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut magic = [0u8; 4];
+    f.seek(SeekFrom::Start(0x80)).ok()?;
+    f.read_exact(&mut magic).ok()?;
+    if magic != *b"CRO0" {
+        return None;
+    }
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut bytes = Vec::new();
+    // a module is a fraction of the most code a title can have
+    f.take(citrus_core::formats::blz::MAX_CODE as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
 }
 
 /// Exports like [`run_export_elf`] and says what the ELF holds.
@@ -32,6 +51,27 @@ pub(crate) fn export_elf_text(
     force: bool,
     cancel: &Cancel,
 ) -> Result<String> {
+    // a module of the game's code, as it comes out of a project
+    if input.is_file()
+        && let Some(bytes) = cro_at(input)
+    {
+        let elf = citrus_core::formats::cro::elf_of(&bytes)?;
+        citrus_core::output::write_file_atomic(
+            output,
+            &[input],
+            citrus_core::output::WriteOptions {
+                force,
+                private: false,
+            },
+            |w| w.write_all(&elf),
+        )?;
+        return Ok(format!(
+            "exported the module {} to {} ({} bytes)\n",
+            input.display(),
+            output.display(),
+            elf.len()
+        ));
+    }
     let summary = if input.is_dir() {
         let project = LoadedProject::load(input, cancel)?;
         crate::build_cmd::note_ignored(&project);

@@ -152,7 +152,9 @@ fn unknown_input_is_refused() {
     export(&setup, &text, &setup.dir.path().join("x.elf"))
         .assert()
         .failure()
-        .stderr(predicate::str::contains("project folder, a CXI or a CIA"));
+        .stderr(predicate::str::contains(
+            "project folder, a CXI, a CIA or a CRO",
+        ));
 }
 
 #[test]
@@ -166,4 +168,19 @@ fn elf_output_into_the_project_is_refused() {
         .failure()
         .stderr(predicate::str::contains("inside the project"));
     assert!(fs::read(&code).unwrap() == before);
+}
+
+#[test]
+fn a_module_goes_out_as_an_elf() {
+    let setup = setup();
+    let cro = setup.dir.path().join("a.cro");
+    let mut bytes = vec![0u8; 0x138];
+    bytes[0x80..0x84].copy_from_slice(b"CRO0");
+    fs::write(&cro, &bytes).unwrap();
+    let out = setup.dir.path().join("a.elf");
+    export(&setup, &cro, &out)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("exported the module"));
+    assert_eq!(&fs::read(&out).unwrap()[..4], b"\x7fELF");
 }

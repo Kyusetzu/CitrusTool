@@ -106,6 +106,7 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let mut chosen = None;
     let mut open_expert = false;
     let mut to_ghidra = false;
+    let mut module_to = None;
     let elf_allowed = state.elf_allowed;
     let selected = state.files.as_ref().and_then(|v| v.selected.clone());
     ui.columns(2, |columns| {
@@ -321,6 +322,16 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             {
                 to_ghidra = true;
             }
+            // a module goes as it is; nothing about it needs the project built
+            if node.as_ref().is_some_and(|n| is_module(&n.path))
+                && columns[1].add(outlined(p, "Module for Ghidra…")).clicked()
+                && let Some(target) = rfd::FileDialog::new()
+                    .add_filter("ELF", &["elf"])
+                    .set_file_name("module.elf")
+                    .save_file()
+            {
+                module_to = node.as_ref().map(|n| (n.path.clone(), target));
+            }
         }
     });
     if let Some(path) = chosen {
@@ -394,6 +405,49 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     }
     if to_ghidra {
         state.choose_action(citrustool::front::actions::QuickAction::Elf);
+    }
+    if let Some((path, target)) = module_to {
+        state.status = Some(module_export(&project, &path, &target));
+    }
+}
+
+fn is_module(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("/romfs/") && (lower.ends_with(".cro") || lower.ends_with(".crs"))
+}
+
+/// Writes the CRO at `path` as an ELF, outside the project only.
+pub(super) fn module_export(
+    project: &std::path::Path,
+    path: &str,
+    target: &std::path::Path,
+) -> crate::state::Status {
+    use crate::state::Status;
+    let result = (|| -> Result<(), String> {
+        let inside =
+            citrus_core::output::lies_inside(project, target).map_err(|e| e.to_string())?;
+        if inside {
+            return Err(format!(
+                "{} lies inside the project: write it elsewhere",
+                target.display()
+            ));
+        }
+        let bytes = std::fs::read(project.join(path)).map_err(|e| e.to_string())?;
+        let elf = citrus_core::formats::cro::elf_of(&bytes).map_err(|e| e.to_string())?;
+        citrus_core::output::write_file_atomic(
+            target,
+            &[],
+            citrus_core::output::WriteOptions {
+                force: true,
+                private: false,
+            },
+            |w| w.write_all(&elf),
+        )
+        .map_err(|e| e.to_string())
+    })();
+    match result {
+        Ok(()) => Status::Info(format!("Saved {}", target.display())),
+        Err(why) => Status::Error(format!("Not saved: {why}")),
     }
 }
 
@@ -653,5 +707,35 @@ mod tests {
         h.get_by_label("Code for Ghidra…").click();
         h.run();
         assert_eq!(h.state().action, Some(QuickAction::Elf));
+    }
+
+    #[test]
+    fn a_module_goes_to_ghidra_from_the_files_view_and_not_into_the_project() {
+        let f = fixture();
+        let module = "0000/romfs/mod.cro";
+        let project = f.dir.path().join("project");
+        let mut cro = vec![0u8; 0x138];
+        cro[0x80..0x84].copy_from_slice(b"CRO0");
+        std::fs::create_dir_all(project.join("0000/romfs")).unwrap();
+        std::fs::write(project.join(module), &cro).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("mod.cro").click();
+        h.run();
+        h.get_by_label("Module for Ghidra…");
+        let out = tempfile::tempdir().unwrap();
+        let elf = out.path().join("a.elf");
+        assert!(matches!(
+            super::module_export(&project, module, &elf),
+            crate::state::Status::Info(_)
+        ));
+        assert_eq!(&std::fs::read(&elf).unwrap()[..4], b"\x7fELF");
+        let inside = project.join("a.elf");
+        assert!(matches!(
+            super::module_export(&project, module, &inside),
+            crate::state::Status::Error(_)
+        ));
+        assert!(!inside.exists());
     }
 }
