@@ -6,8 +6,8 @@ use clap::{Parser, Subcommand};
 use citrustool::keys_cmd::ExportFormat;
 use citrustool::{
     audio_cmd, build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, files_cmd, info_cmd,
-    is_cancelled, keys_cmd, layeredfs_cmd, new_cmd, send_cmd, signals, text_cmd, texture_cmd,
-    verify_cmd,
+    is_cancelled, keys_cmd, layeredfs_cmd, model_cmd, new_cmd, send_cmd, signals, text_cmd,
+    texture_cmd, verify_cmd,
 };
 
 #[derive(Parser)]
@@ -216,6 +216,9 @@ enum Command {
     /// Music and sound effects (CitrusTool-Audio): list, export as WAV, import, replace, restore
     #[command(subcommand)]
     Audio(AudioCommand),
+    /// 3D models (CitrusTool-Model): list, look into, draw as a picture, export for model editors
+    #[command(subcommand)]
+    Model(ModelCommand),
     /// Work with the key file
     #[command(subcommand)]
     Keys(KeysCommand),
@@ -287,6 +290,116 @@ enum TextureCommand {
         project: PathBuf,
         #[arg(value_name = "FILE")]
         file: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelCommand {
+    /// The files with models, and the models in them
+    List {
+        project: PathBuf,
+        /// Only files under this path (as `model list` shows it)
+        #[arg(long)]
+        only: Option<String>,
+    },
+    /// A model's meshes, bones, materials and maps
+    Info {
+        project: PathBuf,
+        /// A model file (project-relative path)
+        file: String,
+        /// Only this model of the file
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Export models for a model editor: one file, or with --all all of them
+    Export {
+        project: PathBuf,
+        /// A model file (project-relative path)
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        file: Option<String>,
+        /// Where to write; the folder is created
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Every model of the project, each in its own folder
+        #[arg(long)]
+        all: bool,
+        /// With --all: only files under this path
+        #[arg(long, requires = "all")]
+        only: Option<String>,
+        /// Only this model of the file
+        #[arg(long, conflicts_with = "all")]
+        model: Option<String>,
+        /// What the export is for: blender, maya, 3dsmax, cinema4d, houdini, unity, unreal, godot,
+        /// zbrush, sketchup, noesis, source, meshlab, print or usd
+        #[arg(long, value_parser = parse_model_target)]
+        target: Option<citrustool_model::export::Target>,
+        /// The format: glb, gltf, fbx, dae, obj, usda, smd, ply or stl
+        #[arg(long, value_parser = parse_model_format)]
+        format: Option<citrustool_model::export::Format>,
+        /// Which axis points up in the file: y or z
+        #[arg(long, value_parser = parse_model_up)]
+        up: Option<citrustool_model::export::Up>,
+        /// Multiply every position by this
+        #[arg(long)]
+        scale: Option<f32>,
+        /// Let V run the other way
+        #[arg(long)]
+        flip_v: bool,
+        /// Without skeleton and skin weights
+        #[arg(long)]
+        no_skeleton: bool,
+        /// Without normals and tangents
+        #[arg(long)]
+        no_normals: bool,
+        /// Without vertex colours
+        #[arg(long)]
+        no_colors: bool,
+        /// Without texture files
+        #[arg(long)]
+        no_textures: bool,
+        /// Textures' alpha channels: keep, strip or split (a grey PNG beside each)
+        #[arg(long, value_parser = parse_model_alpha)]
+        alpha: Option<citrustool_model::export::AlphaOut>,
+        /// Also the meshes the game keeps hidden until it needs them
+        #[arg(long)]
+        hidden: bool,
+    },
+    /// Draw a model as a PNG picture
+    Render {
+        project: PathBuf,
+        /// A model file (project-relative path)
+        file: String,
+        /// The picture to write
+        #[arg(short, long)]
+        output: PathBuf,
+        /// This model of the file (the first without it)
+        #[arg(long)]
+        model: Option<String>,
+        /// Width and height, as 1280x720
+        #[arg(long, default_value = "1280x720", value_parser = parse_model_size)]
+        size: (usize, usize),
+        /// material, textured, unlit, clay, wireframe, normals, uv-checker, uv-colors,
+        /// vertex-colors, bone-weights, depth, map1, map2 or map3
+        #[arg(long, value_parser = parse_model_shading)]
+        shading: Option<citrustool_model::render::Shading>,
+        /// front, back, left, right, top, bottom or three-quarter
+        #[arg(long, value_parser = parse_model_view)]
+        view: Option<citrustool_model::render::Viewpoint>,
+        /// Lines of the triangles over the picture
+        #[arg(long)]
+        wireframe: bool,
+        /// The bones over the picture
+        #[arg(long)]
+        skeleton: bool,
+        /// Without the grid under the model
+        #[arg(long)]
+        no_grid: bool,
+        /// gradient, checker or transparent
+        #[arg(long, value_parser = parse_model_background)]
+        background: Option<citrustool_model::render::Background>,
+        /// Pixels drawn per pixel shown, across: 1 to 4
+        #[arg(long, default_value_t = 2)]
+        antialias: usize,
     },
 }
 
@@ -533,6 +646,138 @@ fn parse_others(text: &str) -> Result<citrustool_audio::project::Others, String>
     citrustool::front::audio::parse_others(text).ok_or_else(|| "mute or keep".to_string())
 }
 
+fn parse_model_target(text: &str) -> Result<citrustool_model::export::Target, String> {
+    citrustool_model::export::Target::parse(text)
+        .ok_or_else(|| format!("{text} is not a target this knows"))
+}
+
+fn parse_model_format(text: &str) -> Result<citrustool_model::export::Format, String> {
+    citrustool_model::export::Format::parse(text)
+        .ok_or_else(|| format!("{text} is not a format this writes"))
+}
+
+fn parse_model_up(text: &str) -> Result<citrustool_model::export::Up, String> {
+    match text.to_ascii_lowercase().as_str() {
+        "y" => Ok(citrustool_model::export::Up::Y),
+        "z" => Ok(citrustool_model::export::Up::Z),
+        _ => Err("the up axis is y or z".into()),
+    }
+}
+
+fn parse_model_alpha(text: &str) -> Result<citrustool_model::export::AlphaOut, String> {
+    use citrustool_model::export::AlphaOut;
+    match text.to_ascii_lowercase().as_str() {
+        "keep" => Ok(AlphaOut::Keep),
+        "strip" => Ok(AlphaOut::Strip),
+        "split" => Ok(AlphaOut::Split),
+        _ => Err("alpha is keep, strip or split".into()),
+    }
+}
+
+fn parse_model_size(text: &str) -> Result<(usize, usize), String> {
+    citrustool::front::model::parse_size(text)
+        .ok_or_else(|| format!("{text} is not a size like 1280x720"))
+}
+
+fn parse_model_shading(text: &str) -> Result<citrustool_model::render::Shading, String> {
+    citrustool_model::render::Shading::parse(text)
+        .ok_or_else(|| format!("{text} is not a shading this knows"))
+}
+
+fn parse_model_view(text: &str) -> Result<citrustool_model::render::Viewpoint, String> {
+    citrustool_model::render::Viewpoint::parse(text)
+        .ok_or_else(|| format!("{text} is not a view this knows"))
+}
+
+fn parse_model_background(text: &str) -> Result<citrustool_model::render::Background, String> {
+    use citrustool_model::render::Background;
+    match text.to_ascii_lowercase().as_str() {
+        "gradient" => Ok(Background::Gradient),
+        "checker" => Ok(Background::Checker),
+        "transparent" => Ok(Background::Transparent),
+        _ => Err("the background is gradient, checker or transparent".into()),
+    }
+}
+
+fn run_model(command: ModelCommand) -> anyhow::Result<()> {
+    match command {
+        ModelCommand::List { project, only } => model_cmd::run_list(&project, only.as_deref()),
+        ModelCommand::Info {
+            project,
+            file,
+            model,
+        } => model_cmd::run_info(&project, &file, model.as_deref()),
+        ModelCommand::Export {
+            project,
+            file,
+            output,
+            all,
+            only,
+            model,
+            target,
+            format,
+            up,
+            scale,
+            flip_v,
+            no_skeleton,
+            no_normals,
+            no_colors,
+            no_textures,
+            alpha,
+            hidden,
+        } => {
+            let flags = model_cmd::ExportFlags {
+                target,
+                format,
+                up,
+                scale,
+                flip_v,
+                no_skeleton,
+                no_normals,
+                no_colors,
+                no_textures,
+                alpha,
+                hidden,
+            };
+            match file {
+                Some(file) if !all => {
+                    model_cmd::run_export(&project, &file, model.as_deref(), &output, &flags)
+                }
+                _ => model_cmd::run_export_all(&project, only.as_deref(), &output, &flags),
+            }
+        }
+        ModelCommand::Render {
+            project,
+            file,
+            output,
+            model,
+            size,
+            shading,
+            view,
+            wireframe,
+            skeleton,
+            no_grid,
+            background,
+            antialias,
+        } => model_cmd::run_render(
+            &project,
+            &file,
+            &output,
+            &model_cmd::RenderFlags {
+                model,
+                size,
+                shading,
+                view,
+                wireframe,
+                skeleton,
+                no_grid,
+                background,
+                antialias,
+            },
+        ),
+    }
+}
+
 fn run_audio(command: AudioCommand) -> anyhow::Result<()> {
     match command {
         AudioCommand::List { project, file } => audio_cmd::run_list(&project, file.as_deref()),
@@ -757,6 +1002,7 @@ fn main() -> ExitCode {
         Command::Text(command) => run_text(command),
         Command::Texture(command) => run_texture(command),
         Command::Audio(command) => run_audio(command),
+        Command::Model(command) => run_model(command),
         Command::Keys(KeysCommand::Status { keys }) => keys_cmd::run_status(keys.as_deref()),
         Command::Keys(KeysCommand::Import { file, force }) => keys_cmd::run_import(&file, force),
         Command::Keys(KeysCommand::Export {

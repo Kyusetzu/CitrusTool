@@ -12,6 +12,7 @@ pub mod front;
 pub mod info_cmd;
 pub mod keys_cmd;
 pub mod layeredfs_cmd;
+pub mod model_cmd;
 pub mod new_cmd;
 pub mod notes;
 pub mod open_cmd;

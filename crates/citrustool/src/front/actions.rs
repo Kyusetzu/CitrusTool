@@ -22,6 +22,8 @@ pub enum QuickAction {
     Textures,
     /// The music and sound effects of a project (CitrusTool-Audio): export and import a WAV folder.
     Audio,
+    /// The 3D models of a project (CitrusTool-Model): export them for model editors.
+    Models,
     New,
     Decompress,
 }
@@ -41,6 +43,7 @@ impl QuickAction {
             QuickAction::Text => "Text",
             QuickAction::Textures => "Textures",
             QuickAction::Audio => "Audio",
+            QuickAction::Models => "Models",
             QuickAction::New => "New project",
             QuickAction::Decompress => "Decompress",
         }
@@ -60,6 +63,7 @@ impl QuickAction {
             QuickAction::Text => 'W',
             QuickAction::Textures => 'G',
             QuickAction::Audio => 'A',
+            QuickAction::Models => 'D',
             QuickAction::New => 'N',
         }
     }
@@ -81,9 +85,9 @@ pub fn quick_actions(kind: &EntryKind, elf_allowed: bool) -> Vec<QuickAction> {
         EntryKind::Title(kind) if extractable(*kind) => vec![Unpack, Info, Verify],
         EntryKind::Title(_) => vec![Info, Verify],
         EntryKind::Project if elf_allowed => {
-            vec![Build, Mod, Files, Text, Textures, Audio, Elf, Info]
+            vec![Build, Mod, Files, Text, Textures, Audio, Models, Elf, Info]
         }
-        EntryKind::Project => vec![Build, Mod, Files, Text, Textures, Audio, Info],
+        EntryKind::Project => vec![Build, Mod, Files, Text, Textures, Audio, Models, Info],
         EntryKind::Elf => vec![New],
         EntryKind::Code => vec![Decompress],
         _ => Vec::new(),
@@ -149,11 +153,11 @@ mod tests {
         }
         assert_eq!(
             quick_actions(&EntryKind::Project, true),
-            [Build, Mod, Files, Text, Textures, Audio, Elf, Info]
+            [Build, Mod, Files, Text, Textures, Audio, Models, Elf, Info]
         );
         assert_eq!(
             quick_actions(&EntryKind::Project, false),
-            [Build, Mod, Files, Text, Textures, Audio, Info]
+            [Build, Mod, Files, Text, Textures, Audio, Models, Info]
         );
         assert_eq!(actions(EntryKind::Elf), [New]);
         assert_eq!(actions(EntryKind::Code), [Decompress]);
