@@ -1,0 +1,452 @@
+//! A CGFX file built in code, so that tests need no game data: a skeleton of two bones, three
+//! meshes (rigid with an interleaved buffer, smooth with two sub-meshes and a constant colour, and a
+//! plain fan), a material with combiners, a map and a light table, and a texture.
+
+use std::collections::BTreeMap;
+
+/// Bytes with self-relative links.
+#[derive(Default)]
+struct File {
+    b: Vec<u8>,
+}
+
+impl File {
+    fn alloc(&mut self, n: usize) -> usize {
+        while self.b.len() % 4 != 0 {
+            self.b.push(0);
+        }
+        let at = self.b.len();
+        self.b.resize(at + n, 0);
+        at
+    }
+
+    fn u32(&mut self, at: usize, v: u32) {
+        self.b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn f32(&mut self, at: usize, v: f32) {
+        self.u32(at, v.to_bits());
+    }
+
+    fn floats(&mut self, at: usize, v: &[f32]) {
+        for (i, x) in v.iter().enumerate() {
+            self.f32(at + 4 * i, *x);
+        }
+    }
+
+    fn link(&mut self, at: usize, target: usize) {
+        self.u32(at, (target as i64 - at as i64) as u32);
+    }
+
+    fn bytes(&mut self, data: &[u8]) -> usize {
+        let at = self.alloc(data.len());
+        self.b[at..at + data.len()].copy_from_slice(data);
+        at
+    }
+
+    fn text(&mut self, s: &str) -> usize {
+        let at = self.bytes(s.as_bytes());
+        self.b.push(0);
+        at
+    }
+
+    /// A list at `at`: a count, then a link to pointers to `items`.
+    fn list(&mut self, at: usize, items: &[usize]) {
+        let list = self.alloc(4 * items.len());
+        for (i, item) in items.iter().enumerate() {
+            self.link(list + 4 * i, *item);
+        }
+        self.u32(at, items.len() as u32);
+        if !items.is_empty() {
+            self.link(at + 4, list);
+        }
+    }
+
+    /// A dictionary at `at`.
+    fn dict(&mut self, at: usize, entries: &[(&str, usize)]) {
+        let names: Vec<usize> = entries.iter().map(|(n, _)| self.text(n)).collect();
+        let d = self.alloc(0x1C + 16 * entries.len());
+        self.b[d..d + 4].copy_from_slice(b"DICT");
+        self.u32(d + 8, entries.len() as u32);
+        for (i, (_, target)) in entries.iter().enumerate() {
+            let node = d + 0x1C + 16 * i;
+            self.link(node + 8, names[i]);
+            self.link(node + 12, *target);
+        }
+        self.u32(at, entries.len() as u32);
+        if !entries.is_empty() {
+            self.link(at + 4, d);
+        }
+    }
+
+    /// A record with the common header: type, magic, name.
+    fn record(&mut self, size: usize, kind: u32, magic: &[u8; 4], name: &str) -> usize {
+        let text = self.text(name);
+        let at = self.alloc(size);
+        self.u32(at, kind);
+        self.b[at + 4..at + 8].copy_from_slice(magic);
+        self.link(at + 12, text);
+        at
+    }
+
+    fn bone(&mut self, name: &str, index: i32, parent: i32, translation: [f32; 3]) -> usize {
+        let text = self.text(name);
+        let at = self.alloc(0xE0);
+        self.link(at, text);
+        self.u32(at + 8, index as u32);
+        self.u32(at + 0xC, parent as u32);
+        self.floats(at + 0x20, &[1.0, 1.0, 1.0]);
+        self.floats(at + 0x38, &translation);
+        // the inverse of a bone that only moves
+        self.floats(
+            at + 0xA4,
+            &[
+                1.0,
+                0.0,
+                0.0,
+                -translation[0],
+                0.0,
+                1.0,
+                0.0,
+                -translation[1],
+                0.0,
+                0.0,
+                1.0,
+                -translation[2],
+            ],
+        );
+        at
+    }
+
+    /// An attribute of an interleaved buffer.
+    fn attribute(
+        &mut self,
+        name: u32,
+        format: u32,
+        elements: u32,
+        scale: f32,
+        offset: u32,
+    ) -> usize {
+        let at = self.alloc(0x34);
+        self.u32(at, 0x4000_0001);
+        self.u32(at + 4, name);
+        self.u32(at + 0x24, format);
+        self.u32(at + 0x28, elements);
+        self.f32(at + 0x2C, scale);
+        self.u32(at + 0x30, offset);
+        at
+    }
+
+    fn interleaved(&mut self, stride: u32, raw: &[u8], attributes: &[usize]) -> usize {
+        let data = self.bytes(raw);
+        let at = self.alloc(0x30);
+        self.u32(at, 0x4000_0002);
+        self.u32(at + 4, 21);
+        self.u32(at + 8, 2);
+        self.u32(at + 0x14, raw.len() as u32);
+        self.link(at + 0x18, data);
+        self.u32(at + 0x24, stride);
+        self.list(at + 0x28, attributes);
+        at
+    }
+
+    fn fixed(&mut self, name: u32, values: &[f32]) -> usize {
+        let list = self.alloc(4 * values.len());
+        self.floats(list, values);
+        let at = self.alloc(0x20);
+        self.u32(at, 0x8000_0000);
+        self.u32(at + 4, name);
+        self.u32(at + 8, 1);
+        self.u32(at + 0xC, 0x1406);
+        self.u32(at + 0x10, values.len() as u32);
+        self.f32(at + 0x14, 1.0);
+        self.u32(at + 0x18, values.len() as u32);
+        self.link(at + 0x1C, list);
+        at
+    }
+
+    /// A sub-mesh with its bones, skinning and one face of `indices` (16 bits when `wide`).
+    fn sub_mesh(
+        &mut self,
+        palette: &[i32],
+        skinning: u32,
+        mode: u8,
+        indices: &[u16],
+        wide: bool,
+    ) -> usize {
+        let raw: Vec<u8> = if wide {
+            indices.iter().flat_map(|i| i.to_le_bytes()).collect()
+        } else {
+            indices.iter().map(|&i| i as u8).collect()
+        };
+        let data = self.bytes(&raw);
+        let d = self.alloc(44);
+        self.u32(d, if wide { 0x1403 } else { 0x1401 });
+        self.b[d + 4] = mode;
+        self.u32(d + 8, raw.len() as u32);
+        self.link(d + 12, data);
+        let face = self.alloc(24);
+        self.list(face, &[d]);
+        let bones = self.alloc(4 * palette.len());
+        for (i, b) in palette.iter().enumerate() {
+            self.u32(bones + 4 * i, *b as u32);
+        }
+        let at = self.alloc(20);
+        self.u32(at, palette.len() as u32);
+        if !palette.is_empty() {
+            self.link(at + 4, bones);
+        }
+        self.u32(at + 8, skinning);
+        self.list(at + 0xC, &[face]);
+        at
+    }
+
+    fn shape(&mut self, offset: [f32; 3], subs: &[usize], buffers: &[usize]) -> usize {
+        let at = self.record(0x44, 0x1000_0001, b"SOBJ", "");
+        self.floats(at + 0x20, &offset);
+        self.list(at + 0x2C, subs);
+        self.list(at + 0x38, buffers);
+        at
+    }
+
+    fn mesh(&mut self, name: &str, shape: u32, material: u32, visible: u8, priority: u8) -> usize {
+        let text = self.text(name);
+        let at = self.record(0x80, 0x0100_0000, b"SOBJ", "");
+        self.u32(at + 0x18, shape);
+        self.u32(at + 0x1C, material);
+        self.b[at + 0x24] = visible;
+        self.b[at + 0x25] = priority;
+        self.link(at + 0x70, text);
+        at
+    }
+
+    fn material(&mut self) -> usize {
+        // a fragment shader: its light tables, and two stages
+        let sampler = self.text("Lut_set");
+        let table = self.text("glow");
+        let reference = self.alloc(16);
+        self.u32(reference, 0x4000_0000);
+        self.link(reference + 4, sampler);
+        self.link(reference + 8, table);
+        let entry = self.alloc(12);
+        self.u32(entry, 2);
+        self.u32(entry + 4, 1);
+        self.link(entry + 8, reference);
+        let tables = self.alloc(24);
+        self.link(tables + 12, entry);
+        let shader = self.alloc(0xF4);
+        self.u32(shader + 0x10, 2); // distribution 0 on
+        self.u32(shader + 0x1C, 1); // bump on unit 1
+        self.u32(shader + 0x20, 1);
+        self.link(shader + 0x28, tables);
+        for s in 0..6usize {
+            let env = shader + 0x2C + 28 * s;
+            let first = [0xC0u32, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8][s];
+            let (source, combine, scale) = if s == 0 {
+                (0xE3u32 | 3 << 16, 1u32, 1u32)
+            } else {
+                (0x0FFF | 0x0FFF << 16, 0, 0)
+            };
+            self.u32(env, 0); // constant 0
+            self.u32(env + 4, source);
+            self.u32(env + 8, 0x804F_0000 | first);
+            self.u32(env + 12, 0); // operands
+            self.u32(env + 16, combine);
+            self.u32(env + 20, 0xFF00_0000);
+            self.u32(env + 24, scale);
+        }
+        // the alpha test: greater than 0x20
+        self.u32(shader + 0xD4, 1 | 6 << 4 | 0x20 << 8);
+        self.u32(shader + 0xD8, 0x000F_0104);
+        // the map: a reference to the texture, mirrored in U and clamped in V
+        let name = self.text("skin");
+        let texture = self.record(0x20, 0x2000_0004, b"TXOB", "skin");
+        self.link(texture + 0x18, name);
+        let mapper = self.alloc(0x4C);
+        self.u32(mapper, 0x8000_0000);
+        self.link(mapper + 8, texture);
+        self.u32(mapper + 0x10, 2 | 3 << 12); // linear magnification, mirror U, clamp V
+        self.u32(mapper + 0x14, 0x000F_0083);
+        let at = self.record(0x2C0, 0x0800_0000, b"MTOB", "");
+        self.u32(at + 0x18, 1 | 1 << 2); // fragment and hemisphere lighting
+        self.u32(at + 0x20, 1);
+        self.floats(at + 0x44, &[0.5, 0.25, 0.75, 1.0]); // diffuse
+        self.floats(at + 0x74, &[0.0, 1.0, 0.0, 1.0]); // constant 0
+        self.u32(at + 0x108, 3); // never culled
+        self.u32(at + 0x118, 3); // depth test and write
+        self.u32(at + 0x12C, 1); // blending
+        self.u32(at + 0x140, 0xE40100);
+        self.u32(at + 0x144, 0x803F_0100);
+        self.u32(at + 0x148, 6 << 16 | 7 << 20); // source alpha, one minus source alpha
+        // the first coordinate: UV set 0, scaled by two
+        self.floats(at + 0x17C, &[2.0, 1.0]);
+        self.floats(
+            at + 0x194,
+            &[2.0, 0.0, 0.0, 0.25, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0],
+        );
+        self.link(at + 0x274, mapper);
+        self.link(at + 0x288, shader);
+        at
+    }
+
+    fn lut_set(&mut self) -> usize {
+        // a load command: the first value, its header, 255 values, one word of padding
+        let mut words = vec![0xFFFu32, 0x0FF0_01C8 | 0x000F_0000];
+        words.extend((1..256u32).map(|i| i * 4095 / 255));
+        words.push(0);
+        let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let data = self.bytes(&raw);
+        let t = self.alloc(0x14);
+        self.u32(t, 0x8000_0000);
+        self.u32(t + 8, 1);
+        self.u32(t + 0xC, raw.len() as u32);
+        self.link(t + 0x10, data);
+        let at = self.record(0x20, 0x0400_0000, b"LUTS", "Lut_set");
+        self.dict(at + 0x18, &[("glow", t)]);
+        at
+    }
+
+    fn texture(&mut self, width: u32, height: u32) -> usize {
+        let pixels = vec![0x80u8; (width * height * 4) as usize];
+        let data = self.bytes(&pixels);
+        let image = self.alloc(0x14);
+        self.u32(image + 8, pixels.len() as u32);
+        self.link(image + 12, data);
+        let at = self.record(0x40, 0x2000_0011, b"TXOB", "skin");
+        self.u32(at + 0x18, height);
+        self.u32(at + 0x1C, width);
+        self.u32(at + 0x28, 1);
+        self.u32(at + 0x34, 0);
+        self.link(at + 0x38, image);
+        at
+    }
+}
+
+fn floats(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// A CGFX file holding one model "thing" with the meshes the module's comment lists.
+pub fn cgfx_model() -> Vec<u8> {
+    let mut f = File::default();
+    f.b.extend_from_slice(b"CGFX\xff\xfe\x14\x00");
+    f.b.resize(0x14, 0);
+    f.b.extend_from_slice(b"DATA");
+    f.b.resize(0x14 + 8 + 128, 0);
+    let data = 0x14;
+
+    // rigid: positions in the arm bone's space
+    let mut raw = Vec::new();
+    for (p, uv) in [
+        ([0.0, 0.0, 0.0f32], [0.0, 0.0f32]),
+        ([1.0, 0.0, 0.0], [1.0, 0.0]),
+        ([0.0, 1.0, 0.0], [0.0, 1.0]),
+    ] {
+        raw.extend(floats(&p));
+        raw.extend_from_slice(&[0, 0, 100, 0]); // normal, by 0.01, padded
+        raw.extend(floats(&uv));
+        raw.extend_from_slice(&[0, 0, 0, 0]); // bone index, padded
+    }
+    let a = [
+        f.attribute(0, 0x1406, 3, 1.0, 0),
+        f.attribute(1, 0x1400, 3, 0.01, 12),
+        f.attribute(4, 0x1406, 2, 1.0, 16),
+        f.attribute(7, 0x1401, 1, 1.0, 24),
+    ];
+    let buffer = f.interleaved(28, &raw, &a);
+    let sub = f.sub_mesh(&[1], 1, 0, &[0, 1, 2], false);
+    let rigid = f.shape([0.0, 0.0, 0.0], &[sub], &[buffer]);
+
+    // smooth: short positions by 0.5, two sub-meshes that share vertex 0, a constant colour
+    let mut raw = Vec::new();
+    for (p, bones, weights) in [
+        ([0i16, 0, 0], [0u8, 1], [50u8, 50]),
+        ([2, 0, 0], [0, 1], [100, 0]),
+        ([2, 2, 0], [0, 1], [100, 0]),
+        ([0, 2, 0], [0, 1], [0, 100]),
+    ] {
+        for v in p {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        raw.extend_from_slice(&bones);
+        raw.extend_from_slice(&weights);
+    }
+    let a = [
+        f.attribute(0, 0x1402, 3, 0.5, 0),
+        f.attribute(7, 0x1401, 2, 1.0, 6),
+        f.attribute(8, 0x1401, 2, 0.01, 8),
+    ];
+    let buffer = f.interleaved(10, &raw, &a);
+    let color = f.fixed(3, &[0.25, 0.5, 0.75, 1.0]);
+    // a strip: 0 1 2 3 gives (0 1 2) and (2 1 3)
+    let first = f.sub_mesh(&[0, 1], 2, 1, &[0, 1, 2, 3], true);
+    let second = f.sub_mesh(&[1, 0], 2, 0, &[0, 3, 2], true);
+    let smooth = f.shape([0.0, 0.0, 1.0], &[first, second], &[buffer, color]);
+
+    // a fan, no skin: byte positions
+    let raw: Vec<u8> = [[0i8, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]]
+        .iter()
+        .flatten()
+        .map(|&v| v as u8)
+        .collect();
+    let a = [f.attribute(0, 0x1400, 3, 1.0, 0)];
+    let buffer = f.interleaved(3, &raw, &a);
+    let sub = f.sub_mesh(&[], 0, 2, &[0, 1, 2, 3], false);
+    let plain = f.shape([0.0, 0.0, 0.0], &[sub], &[buffer]);
+
+    let meshes = [
+        f.mesh("arm", 0, 0, 1, 2),
+        f.mesh("body", 1, 0, 1, 0),
+        f.mesh("extra", 2, 0, 0, 1),
+    ];
+    let material = f.material();
+
+    let root = f.bone("root", 0, -1, [0.0, 0.0, 0.0]);
+    let arm = f.bone("arm", 1, 0, [0.0, 2.0, 0.0]);
+    let skeleton = f.record(0x2C, 0x0200_0000, b"SOBJ", "");
+    f.dict(skeleton + 0x18, &[("root", root), ("arm", arm)]);
+    f.link(skeleton + 0x20, root);
+
+    let model = f.record(0xE4, 0x4000_0092, b"CMDL", "thing");
+    f.list(model + 0xB4, &meshes);
+    f.dict(model + 0xBC, &[("skin_material", material)]);
+    f.list(model + 0xC4, &[rigid, smooth, plain]);
+    f.link(model + 0xE0, skeleton);
+
+    let particles = f.record(0xE4, 0x4000_0112, b"CMDL", "sparks");
+
+    let set = f.lut_set();
+    let texture = f.texture(8, 8);
+    f.dict(data + 8, &[("thing", model), ("sparks", particles)]);
+    f.dict(data + 8 + 8, &[("skin", texture)]);
+    f.dict(data + 8 + 16, &[("Lut_set", set)]);
+    f.b
+}
+
+/// A file with `model`'s texture only, for a project where they live apart.
+pub fn cgfx_textures_only() -> Vec<u8> {
+    let mut f = File::default();
+    f.b.extend_from_slice(b"CGFX\xff\xfe\x14\x00");
+    f.b.resize(0x14, 0);
+    f.b.extend_from_slice(b"DATA");
+    f.b.resize(0x14 + 8 + 128, 0);
+    let texture = f.texture(8, 8);
+    f.dict(0x14 + 8 + 8, &[("skin", texture)]);
+    f.b
+}
+
+/// A project folder: `files` by their project-relative paths.
+pub fn project(files: &BTreeMap<&str, Vec<u8>>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "[[content]]\nfolder = \"0000\"\n",
+    )
+    .expect("the manifest");
+    for (rel, bytes) in files {
+        let path = dir.path().join(rel);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("a folder");
+        std::fs::write(path, bytes).expect("a file");
+    }
+    dir
+}

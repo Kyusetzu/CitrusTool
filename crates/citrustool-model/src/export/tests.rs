@@ -1,0 +1,376 @@
+//! Each format on a small skinned model with a texture, read back with what is simple to check.
+
+use citrustool_texture::pica::Rgba;
+
+use super::*;
+use crate::render::{Texture, Textures};
+use crate::scene::{Bone, Material, Mesh, TextureMap};
+
+const IDENTITY: [[f32; 4]; 3] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+];
+
+fn model() -> (Model, Textures) {
+    let mut image = Rgba::new(8, 8);
+    image.pixels[0] = [10, 20, 30, 40];
+    let mut textures = Textures::default();
+    textures.map.insert(
+        "skin/a".into(),
+        Texture {
+            levels: vec![image],
+        },
+    );
+    let map = TextureMap {
+        texture: "skin/a".into(),
+        role: MapRole::Base,
+        mapping: Mapping::Uv,
+        uv_set: 0,
+        scale: [2.0, 1.0],
+        rotation: 0.0,
+        translation: [0.0; 2],
+        matrix: [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        wrap_u: Wrap::Mirror,
+        wrap_v: Wrap::ClampToEdge,
+        linear_mag: true,
+        linear_min: true,
+        linear_mip: false,
+    };
+    let model = Model {
+        name: "cube one".into(),
+        materials: vec![Material {
+            name: "mat".into(),
+            diffuse: [0.5, 0.5, 0.5, 1.0],
+            maps: [Some(map), None, None],
+            ..Material::default()
+        }],
+        bones: vec![
+            Bone {
+                name: "root".into(),
+                parent: None,
+                scale: [1.0; 3],
+                world: IDENTITY,
+                ..Bone::default()
+            },
+            Bone {
+                name: "arm".into(),
+                parent: Some(0),
+                scale: [1.0; 3],
+                translation: [0.0, 2.0, 0.0],
+                world: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 2.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
+                ..Bone::default()
+            },
+        ],
+        meshes: vec![Mesh {
+            name: "body".into(),
+            material: 0,
+            visible: true,
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            colors: vec![[1.0, 0.0, 0.0, 1.0]; 3],
+            uvs: [
+                vec![[0.25, 0.25], [0.5, 0.25], [0.25, 1.0]],
+                Vec::new(),
+                Vec::new(),
+            ],
+            joints: vec![[0, 0, 0, 0], [0, 1, 0, 0], [1, 0, 0, 0]],
+            weights: vec![
+                [2.0, 0.0, 0.0, 0.0],
+                [0.5, 0.5, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+            ],
+            indices: vec![0, 1, 2],
+            ..Mesh::default()
+        }],
+    };
+    (model, textures)
+}
+
+fn export_as(format: Format) -> Vec<Output> {
+    let (m, t) = model();
+    let options = Options {
+        format,
+        ..Options::default()
+    };
+    files(&m, &t, &options, &[]).unwrap().0
+}
+
+fn named<'a>(files: &'a [Output], ending: &str) -> &'a Output {
+    files
+        .iter()
+        .find(|f| f.path.ends_with(ending))
+        .unwrap_or_else(|| panic!("no {ending}"))
+}
+
+#[test]
+fn names_cannot_leave_the_folder() {
+    assert_eq!(safe_name("../../evil name"), "_.._evil_name");
+    assert_eq!(safe_name(".."), "unnamed");
+    let out = export_as(Format::Obj);
+    assert!(out.iter().all(|f| !f.path.contains("..")));
+    assert!(out.iter().any(|f| f.path == "textures/skin_a.png"));
+}
+
+#[test]
+fn y_up_stays_and_z_up_turns_points_and_bones_alike() {
+    let (mut m, t) = model();
+    m.bones[1].world[2][3] = 3.0;
+    let options = Options {
+        up: Up::Z,
+        scale: 2.0,
+        ..Options::default()
+    };
+    let (p, _, _) = prepare(&m, &t, &options, &[]).unwrap();
+    // y goes to z, z to -y
+    assert_eq!(p.meshes[0].positions[2], [0.0, 0.0, 2.0]);
+    let w = &p.bones[1].world;
+    assert_eq!([w[0][3], w[1][3], w[2][3]], [0.0, -6.0, 4.0]);
+    // the bone still takes a point on it to the same place as before the turn
+    let i = &p.bones[1].inverse;
+    let at = [w[0][3], w[1][3], w[2][3]];
+    let row = |r: &[f32; 4]| r[0] * at[0] + r[1] * at[1] + r[2] * at[2] + r[3];
+    assert!(row(&i[0]).abs() < 1e-5 && row(&i[1]).abs() < 1e-5 && row(&i[2]).abs() < 1e-5);
+}
+
+#[test]
+fn a_turned_bone_matrix_stays_a_rotation_of_the_right_handedness() {
+    let turned = converted_matrix(
+        &[
+            [0.0, -1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        Up::Z,
+        1.0,
+    );
+    // a turn about Y-up's y axis (z here for points) must take the x axis where a point goes
+    let x = [turned[0][0], turned[1][0], turned[2][0]];
+    let point = converted_direction([0.0, 1.0, 0.0], Up::Z);
+    assert_eq!(x, point);
+    let det = turned[0][0] * (turned[1][1] * turned[2][2] - turned[1][2] * turned[2][1])
+        - turned[0][1] * (turned[1][0] * turned[2][2] - turned[1][2] * turned[2][0])
+        + turned[0][2] * (turned[1][0] * turned[2][1] - turned[1][1] * turned[2][0]);
+    assert!((det - 1.0).abs() < 1e-5, "{det}");
+}
+
+#[test]
+fn inverse_undoes_a_transform() {
+    let m = [
+        [0.0, -2.0, 0.0, 1.0],
+        [2.0, 0.0, 0.0, 2.0],
+        [0.0, 0.0, 2.0, 3.0],
+    ];
+    let back = multiply(&invert(&m), &m);
+    for (r, row) in back.iter().enumerate() {
+        for (c, v) in row.iter().enumerate() {
+            let want = if r == c { 1.0 } else { 0.0 };
+            assert!((v - want).abs() < 1e-5, "{r} {c} {v}");
+        }
+    }
+}
+
+#[test]
+fn euler_angles_give_the_matrix_back() {
+    let bone = Bone {
+        scale: [2.0, 2.0, 2.0],
+        rotation: [0.3, -0.5, 1.1],
+        ..Bone::default()
+    };
+    let m = crate::cgfx::local_matrix(&bone);
+    let r = euler(&m);
+    assert!(
+        (r[0] - 0.3).abs() < 1e-4 && (r[1] + 0.5).abs() < 1e-4 && (r[2] - 1.1).abs() < 1e-4,
+        "{r:?}"
+    );
+    assert!((scale_of(&m)[1] - 2.0).abs() < 1e-5);
+}
+
+#[test]
+fn weights_sum_to_one_and_uv_transforms_are_baked() {
+    let (m, t) = model();
+    let (p, _, _) = prepare(&m, &t, &Options::default(), &[]).unwrap();
+    assert_eq!(p.meshes[0].weights[0], [1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(p.meshes[0].channels[0][0], [0.5, 0.25]);
+}
+
+#[test]
+fn alpha_can_be_kept_stripped_or_split() {
+    let (m, t) = model();
+    let run = |alpha| {
+        let options = Options {
+            alpha,
+            format: Format::Obj,
+            ..Options::default()
+        };
+        files(&m, &t, &options, &[]).unwrap().0
+    };
+    assert_eq!(run(AlphaOut::Keep).len(), 3);
+    assert_eq!(run(AlphaOut::Strip).len(), 3);
+    let split = run(AlphaOut::Split);
+    assert!(split.iter().any(|f| f.path == "textures/skin_a_alpha.png"));
+}
+
+#[test]
+fn obj_points_at_its_material_and_texture() {
+    let out = export_as(Format::Obj);
+    let obj = String::from_utf8(named(&out, ".obj").bytes.clone()).unwrap();
+    let mtl = String::from_utf8(named(&out, ".mtl").bytes.clone()).unwrap();
+    assert!(obj.contains("mtllib cube_one.mtl"));
+    assert!(obj.contains("f 1/1/1 2/2/2 3/3/3"));
+    assert!(obj.contains("vt 0.500000 0.250000"));
+    assert!(mtl.contains("map_Kd"));
+    assert!(mtl.contains("textures/skin_a.png"));
+}
+
+#[test]
+fn ply_and_stl_have_their_sizes() {
+    let stl = named(&export_as(Format::Stl), ".stl").bytes.clone();
+    assert_eq!(stl.len(), 84 + 50);
+    assert_eq!(u32::from_le_bytes(stl[80..84].try_into().unwrap()), 1);
+    let ply = named(&export_as(Format::Ply), ".ply").bytes.clone();
+    assert!(ply.starts_with(b"ply\nformat binary_little_endian"));
+    let header = ply.windows(11).position(|w| w == b"end_header\n").unwrap() + 11;
+    assert_eq!(ply.len() - header, 3 * (32 + 4) + 13);
+}
+
+#[test]
+fn smd_lists_bones_and_links() {
+    let out = export_as(Format::Smd);
+    let s = String::from_utf8(named(&out, ".smd").bytes.clone()).unwrap();
+    assert!(s.starts_with("version 1\nnodes\n0 \"root\" -1\n1 \"arm\" 0\n"));
+    assert!(s.contains(" 2 0 0.500000 1 0.500000"));
+}
+
+/// A chunk of the GLB: its JSON and binary.
+fn glb_parts(bytes: &[u8]) -> (String, Vec<u8>) {
+    assert_eq!(&bytes[..4], b"glTF");
+    assert_eq!(
+        u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize,
+        bytes.len()
+    );
+    let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[16..20], b"JSON");
+    let json = String::from_utf8(bytes[20..20 + json_len].to_vec()).unwrap();
+    let bin_at = 20 + json_len;
+    let bin_len = u32::from_le_bytes(bytes[bin_at..bin_at + 4].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[bin_at + 4..bin_at + 8], b"BIN\0");
+    (json, bytes[bin_at + 8..bin_at + 8 + bin_len].to_vec())
+}
+
+#[test]
+fn glb_holds_skin_textures_and_turned_uvs() {
+    let out = export_as(Format::Glb);
+    assert_eq!(out.len(), 1, "the textures are inside");
+    let (json, bin) = glb_parts(&out[0].bytes);
+    assert!(json.contains("\"skins\""));
+    assert!(json.contains("\"JOINTS_0\""));
+    assert!(json.contains("\"baseColorTexture\""));
+    assert!(json.contains("\"wrapS\":33648"));
+    assert!(json.contains("\"mimeType\":\"image/png\""));
+    assert_eq!(bin.len() % 4, 0);
+    // a PNG inside the buffer
+    assert!(bin.windows(8).any(|w| w == b"\x89PNG\r\n\x1a\n"));
+    // V runs the other way than in the game: 0.25 becomes 0.75
+    let turned = 0.75f32.to_le_bytes();
+    assert!(bin.windows(4).any(|w| w == turned));
+}
+
+#[test]
+fn gltf_points_at_its_files() {
+    let out = export_as(Format::Gltf);
+    let json = String::from_utf8(named(&out, ".gltf").bytes.clone()).unwrap();
+    assert!(json.contains("\"uri\":\"cube_one.bin\""));
+    assert!(json.contains("\"uri\":\"textures/skin_a.png\""));
+    assert!(out.iter().any(|f| f.path == "textures/skin_a.png"));
+}
+
+#[test]
+fn collada_holds_the_skin_and_the_effect() {
+    let out = export_as(Format::Dae);
+    let s = String::from_utf8(named(&out, ".dae").bytes.clone()).unwrap();
+    assert!(s.contains("<up_axis>Y_UP</up_axis>"));
+    assert!(s.contains("<init_from>textures/skin_a.png</init_from>"));
+    assert!(s.contains("<controller id=\"body-skin\">"));
+    assert!(s.contains("<vcount>1 2 1</vcount>"));
+    assert!(s.contains("type=\"JOINT\""));
+}
+
+#[test]
+fn fbx_is_a_well_formed_record_tree() {
+    let out = export_as(Format::Fbx);
+    let b = &named(&out, ".fbx").bytes;
+    assert!(b.starts_with(b"Kaydara FBX Binary  \x00\x1a\x00"));
+    assert_eq!(u32::from_le_bytes(b[23..27].try_into().unwrap()), 7400);
+    // walk the top-level records: every end offset lands on the next record
+    let mut at = 27;
+    let mut names = Vec::new();
+    loop {
+        let end = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        if end == 0 {
+            break;
+        }
+        assert!(end > at && end <= b.len());
+        let name_len = b[at + 12] as usize;
+        names.push(String::from_utf8(b[at + 13..at + 13 + name_len].to_vec()).unwrap());
+        at = end;
+    }
+    assert!(names.iter().any(|n| n == "Objects"));
+    assert!(names.iter().any(|n| n == "Connections"));
+    // the footer's end
+    assert!(b.ends_with(&FOOT_TAIL));
+    let text = String::from_utf8_lossy(b);
+    assert!(text.contains("LimbNode"));
+    assert!(text.contains("Cluster"));
+    assert!(text.contains("textures/skin_a.png"));
+}
+
+const FOOT_TAIL: [u8; 16] = [
+    0xf8, 0x5a, 0x8c, 0x6a, 0xde, 0xf5, 0xd9, 0x7e, 0xec, 0xe9, 0x0c, 0xe3, 0x75, 0x8f, 0x29, 0x0b,
+];
+
+#[test]
+fn usd_binds_a_preview_surface() {
+    let out = export_as(Format::Usda);
+    let s = String::from_utf8(named(&out, ".usda").bytes.clone()).unwrap();
+    assert!(s.starts_with("#usda 1.0"));
+    assert!(s.contains("UsdPreviewSurface"));
+    assert!(s.contains("@./textures/skin_a.png@"));
+    assert!(s.contains("rel material:binding"));
+}
+
+#[test]
+fn hidden_meshes_stay_out_and_an_empty_export_says_so() {
+    let (m, t) = model();
+    let e = files(&m, &t, &Options::default(), &[0]).unwrap_err();
+    assert!(e.to_string().contains("no mesh"));
+}
+
+#[test]
+fn every_target_has_options_and_a_key() {
+    for t in Target::ALL {
+        assert_eq!(Target::parse(t.key()), Some(t));
+        let _ = t.options();
+    }
+    for f in Format::ALL {
+        assert_eq!(Format::parse(f.extension()), Some(f));
+    }
+}
+
+#[test]
+fn an_export_writes_its_files() {
+    let (m, t) = model();
+    let dir = tempfile::tempdir().unwrap();
+    let options = Options {
+        format: Format::Obj,
+        ..Options::default()
+    };
+    let report = export(&m, &t, &options, &[], dir.path()).unwrap();
+    assert_eq!(report.written.len(), 3);
+    assert!(dir.path().join("cube_one.obj").is_file());
+    assert!(dir.path().join("textures/skin_a.png").is_file());
+}

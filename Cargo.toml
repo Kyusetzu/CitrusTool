@@ -34,4 +34,5 @@ citrustool = { path = "crates/citrustool" }
 citrustool-text = { path = "crates/citrustool-text" }
 citrustool-texture = { path = "crates/citrustool-texture" }
 citrustool-audio = { path = "crates/citrustool-audio" }
+citrustool-model = { path = "crates/citrustool-model" }
 png = "0.18"

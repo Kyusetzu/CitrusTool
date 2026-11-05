@@ -1,0 +1,344 @@
+//! The neutral form of a model: what the renderer and the exports work from.
+
+/// One model of a file.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Model {
+    pub name: String,
+    pub meshes: Vec<Mesh>,
+    pub materials: Vec<Material>,
+    pub bones: Vec<Bone>,
+}
+
+/// One part of a model with one material: triangles in the model's bind pose.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Mesh {
+    /// The name of the node it hangs on (what a game shows and hides), else "mesh N".
+    pub name: String,
+    pub material: usize,
+    pub visible: bool,
+    /// Drawn in this order within a layer.
+    pub priority: u8,
+    pub positions: Vec<[f32; 3]>,
+    /// Empty when the mesh has none; so for the others.
+    pub normals: Vec<[f32; 3]>,
+    pub tangents: Vec<[f32; 3]>,
+    pub colors: Vec<[f32; 4]>,
+    pub uvs: [Vec<[f32; 2]>; 3],
+    /// Up to four bones per vertex (indices into [`Model::bones`]) and their weights.
+    pub joints: Vec<[u16; 4]>,
+    pub weights: Vec<[f32; 4]>,
+    pub indices: Vec<u32>,
+}
+
+/// One bone of the skeleton. Parents come before their children.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Bone {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub scale: [f32; 3],
+    /// Radians, applied X, then Y, then Z.
+    pub rotation: [f32; 3],
+    pub translation: [f32; 3],
+    /// From the bone's space to the model's, rows of three by four.
+    pub world: [[f32; 4]; 3],
+    pub inverse: [[f32; 4]; 3],
+}
+
+/// How a texture's edge continues.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Wrap {
+    ClampToEdge,
+    ClampToBorder,
+    #[default]
+    Repeat,
+    Mirror,
+}
+
+/// How a texture coordinate is made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mapping {
+    /// From the mesh's UV set.
+    #[default]
+    Uv,
+    /// A reflection cube from the camera.
+    CubeEnvironment,
+    /// A reflection sphere from the camera.
+    SphereEnvironment,
+    /// Projected from a camera.
+    Projection,
+    Shadow,
+    ShadowBox,
+}
+
+/// What a texture is used for, as read from the material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MapRole {
+    /// The surface's colour.
+    Base,
+    /// A second or third colour layer on top.
+    Detail,
+    /// Normals, from the material's bump setting.
+    Normal,
+    /// Tangent-space tangents, from the material's bump setting.
+    Tangent,
+    /// A reflection (sphere or cube).
+    Environment,
+    /// Projected from a camera.
+    Projection,
+    Shadow,
+    /// Only its alpha is used, as a mask.
+    Mask,
+    /// Added on top: light the surface gives by itself.
+    Emission,
+}
+
+impl MapRole {
+    pub fn word(self) -> &'static str {
+        match self {
+            MapRole::Base => "Base colour",
+            MapRole::Detail => "Detail",
+            MapRole::Normal => "Normal",
+            MapRole::Tangent => "Tangent",
+            MapRole::Environment => "Environment",
+            MapRole::Projection => "Projection",
+            MapRole::Shadow => "Shadow",
+            MapRole::Mask => "Mask",
+            MapRole::Emission => "Emission",
+        }
+    }
+}
+
+/// One of a material's three texture units.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextureMap {
+    pub texture: String,
+    pub role: MapRole,
+    pub mapping: Mapping,
+    /// Which of the mesh's UV sets.
+    pub uv_set: usize,
+    pub scale: [f32; 2],
+    pub rotation: f32,
+    pub translation: [f32; 2],
+    /// The transform above as the game's tool computed it: two rows of three (u, v, 1).
+    pub matrix: [[f32; 3]; 2],
+    pub wrap_u: Wrap,
+    pub wrap_v: Wrap,
+    pub linear_mag: bool,
+    pub linear_min: bool,
+    pub linear_mip: bool,
+}
+
+/// Where a combiner stage takes a value from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Source {
+    /// The vertex colour after vertex lighting.
+    #[default]
+    Primary,
+    FragmentPrimary,
+    FragmentSecondary,
+    Texture(u8),
+    PreviousBuffer,
+    Constant,
+    Previous,
+}
+
+/// How a stage combines its three inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Combine {
+    #[default]
+    Replace,
+    Modulate,
+    Add,
+    AddSigned,
+    Interpolate,
+    Subtract,
+    Dot3Rgb,
+    Dot3Rgba,
+    MultAdd,
+    AddMult,
+}
+
+/// One input's channel choice: the operand of a combiner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Operand {
+    /// 0 colour (or alpha for the alpha path), 1 alpha, 2 red, 3 green, 4 blue.
+    pub channel: u8,
+    pub invert: bool,
+}
+
+/// One of the six fragment stages.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Stage {
+    pub color_sources: [Source; 3],
+    pub alpha_sources: [Source; 3],
+    pub color_operands: [Operand; 3],
+    pub alpha_operands: [Operand; 3],
+    pub color_combine: Combine,
+    pub alpha_combine: Combine,
+    pub color_scale: f32,
+    pub alpha_scale: f32,
+    pub constant: [f32; 4],
+    /// Whether the stage after this one sees this stage in its buffer.
+    pub buffer_color: bool,
+    pub buffer_alpha: bool,
+}
+
+/// A comparison of the alpha test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlphaTest {
+    #[default]
+    Off,
+    Never,
+    Always,
+    Equal(u8),
+    NotEqual(u8),
+    Less(u8),
+    LessEqual(u8),
+    Greater(u8),
+    GreaterEqual(u8),
+}
+
+/// A blend factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Factor {
+    Zero,
+    #[default]
+    One,
+    SrcColor,
+    OneMinusSrcColor,
+    DstColor,
+    OneMinusDstColor,
+    SrcAlpha,
+    OneMinusSrcAlpha,
+    DstAlpha,
+    OneMinusDstAlpha,
+    ConstantColor,
+    OneMinusConstantColor,
+    ConstantAlpha,
+    OneMinusConstantAlpha,
+    SrcAlphaSaturate,
+}
+
+/// How a pixel joins what is behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Blend {
+    pub enabled: bool,
+    pub src: Factor,
+    pub dst: Factor,
+    pub color: [f32; 4],
+}
+
+/// Which faces are not drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Cull {
+    Never,
+    Front,
+    #[default]
+    Back,
+    Always,
+}
+
+/// A lookup table a material's fragment light reads through.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightTable {
+    /// The table's key: "sampler/table", found in the file or elsewhere in the project.
+    pub key: String,
+    /// What indexes it: 0 N·H, 1 V·H, 2 N·V, 3 L·N, 4 L·spot, 5 phi.
+    pub input: u8,
+    pub scale: f32,
+}
+
+/// The fragment light's tables, those the material switches on.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LightTables {
+    pub reflection: [Option<LightTable>; 3],
+    pub distribution0: Option<LightTable>,
+    pub distribution1: Option<LightTable>,
+    pub fresnel: Option<LightTable>,
+    /// Which alpha the fresnel table feeds: 1 primary, 2 secondary, 3 both.
+    pub fresnel_selector: u8,
+    /// No highlight on faces turned away from the light.
+    pub clamp_highlight: bool,
+}
+
+/// A material.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Material {
+    pub name: String,
+    pub emission: [f32; 4],
+    pub ambient: [f32; 4],
+    pub diffuse: [f32; 4],
+    pub specular: [f32; 4],
+    pub specular2: [f32; 4],
+    /// Up to three maps, by texture unit.
+    pub maps: [Option<TextureMap>; 3],
+    pub stages: [Stage; 6],
+    pub fragment_lighting: bool,
+    pub vertex_lighting: bool,
+    pub hemisphere_lighting: bool,
+    pub tables: LightTables,
+    pub alpha_test: AlphaTest,
+    pub blend: Blend,
+    pub depth_test: bool,
+    pub depth_write: bool,
+    pub cull: Cull,
+    /// 0 opaque, 1 translucent, 2 additive, 3 subtractive: which pass draws it.
+    pub layer: u8,
+}
+
+impl Mesh {
+    /// The triangles in this mesh.
+    pub fn triangles(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    /// Whether any vertex hangs on a bone.
+    pub fn skinned(&self) -> bool {
+        !self.joints.is_empty()
+    }
+}
+
+impl Model {
+    /// The lowest and highest point of the visible meshes, or `None` without any point.
+    pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        let mut out: Option<([f32; 3], [f32; 3])> = None;
+        for p in self.meshes.iter().flat_map(|m| &m.positions) {
+            let (lo, hi) = out.get_or_insert((*p, *p));
+            for i in 0..3 {
+                lo[i] = lo[i].min(p[i]);
+                hi[i] = hi[i].max(p[i]);
+            }
+        }
+        out
+    }
+
+    /// The keys of the light tables its materials use, once each, in order.
+    pub fn table_keys(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for m in &self.materials {
+            let t = &m.tables;
+            for table in t
+                .reflection
+                .iter()
+                .chain([&t.distribution0, &t.distribution1, &t.fresnel])
+                .flatten()
+            {
+                if !out.contains(&table.key) {
+                    out.push(table.key.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// The names of the textures its materials use, once each, in order.
+    pub fn texture_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for map in self.materials.iter().flat_map(|m| m.maps.iter().flatten()) {
+            if !out.contains(&map.texture) {
+                out.push(map.texture.clone());
+            }
+        }
+        out
+    }
+}

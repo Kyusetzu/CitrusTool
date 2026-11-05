@@ -1,0 +1,2091 @@
+//! The software renderer: draws a model into an image with no GPU, so the same picture comes out
+//! in the GUI, on the command line and in tests. Triangles are clipped at the near plane and filled
+//! with perspective-correct attributes in bands, one per CPU core, in the game's draw order
+//! (opaque, then translucent layers). "Material" shading runs the material's own six PICA200
+//! combiner stages; the other modes are the usual viewer diagnostics.
+
+use std::collections::{HashMap, HashSet};
+
+use citrustool_texture::pica::Rgba;
+
+use crate::cgfx::Lut;
+
+use crate::scene::{
+    AlphaTest, Combine, Cull, Factor, LightTable, MapRole, Mapping, Material, Mesh, Model, Operand,
+    Source, Stage, TextureMap, Wrap,
+};
+
+/// A texture with its mip levels, largest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Texture {
+    pub levels: Vec<Rgba>,
+}
+
+/// The textures found for a model, by name.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Textures {
+    pub map: HashMap<String, Texture>,
+    /// The light tables found for it, by "sampler/table".
+    pub luts: HashMap<String, Lut>,
+}
+
+/// How surfaces are coloured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Shading {
+    /// As the game: the material's combiner stages, lit by the viewer's light.
+    #[default]
+    Material,
+    /// The base colour map, lit.
+    Textured,
+    /// The base colour map, not lit.
+    Unlit,
+    /// Plain grey clay, lit: the shape alone.
+    Clay,
+    /// Only the wireframe, over the background.
+    Wireframe,
+    /// World normals as colours.
+    Normals,
+    /// A checker through the UV set.
+    UvChecker,
+    /// The UV set as red and green.
+    UvColors,
+    /// The vertex colours.
+    VertexColors,
+    /// Each bone in its own hue, by weight.
+    BoneWeights,
+    /// Near white, far black.
+    Depth,
+    /// One map's own picture (by unit) unlit, through one channel.
+    Map(u8),
+}
+
+impl Shading {
+    /// The modes that need no choice of map.
+    pub const ALL: [Shading; 11] = [
+        Shading::Material,
+        Shading::Textured,
+        Shading::Unlit,
+        Shading::Clay,
+        Shading::Wireframe,
+        Shading::Normals,
+        Shading::UvChecker,
+        Shading::UvColors,
+        Shading::VertexColors,
+        Shading::BoneWeights,
+        Shading::Depth,
+    ];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Shading::Material => "Material",
+            Shading::Textured => "Textured",
+            Shading::Unlit => "Unlit",
+            Shading::Clay => "Clay",
+            Shading::Wireframe => "Wireframe",
+            Shading::Normals => "Normals",
+            Shading::UvChecker => "UV checker",
+            Shading::UvColors => "UV colours",
+            Shading::VertexColors => "Vertex colours",
+            Shading::BoneWeights => "Bone weights",
+            Shading::Depth => "Depth",
+            Shading::Map(0) => "Map 1",
+            Shading::Map(1) => "Map 2",
+            Shading::Map(_) => "Map 3",
+        }
+    }
+
+    /// The name the command line takes.
+    pub fn key(self) -> &'static str {
+        match self {
+            Shading::Material => "material",
+            Shading::Textured => "textured",
+            Shading::Unlit => "unlit",
+            Shading::Clay => "clay",
+            Shading::Wireframe => "wireframe",
+            Shading::Normals => "normals",
+            Shading::UvChecker => "uv-checker",
+            Shading::UvColors => "uv-colors",
+            Shading::VertexColors => "vertex-colors",
+            Shading::BoneWeights => "bone-weights",
+            Shading::Depth => "depth",
+            Shading::Map(0) => "map1",
+            Shading::Map(1) => "map2",
+            Shading::Map(_) => "map3",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Shading> {
+        Shading::ALL
+            .into_iter()
+            .chain([Shading::Map(0), Shading::Map(1), Shading::Map(2)])
+            .find(|s| s.key().eq_ignore_ascii_case(text))
+    }
+}
+
+/// How textures are sampled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Filter {
+    /// What the material asks for.
+    #[default]
+    Material,
+    Nearest,
+    Bilinear,
+    /// Bilinear between two mip levels.
+    Trilinear,
+}
+
+/// What alpha does.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum AlphaMode {
+    /// The material's alpha test and blending.
+    #[default]
+    Material,
+    /// Everything solid (the alpha channel of many game textures is a mask for something else).
+    Opaque,
+    /// Cut out below this level.
+    Cutout(f32),
+    /// Everything blended by alpha.
+    Blend,
+}
+
+/// Which faces to leave out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Culling {
+    #[default]
+    Material,
+    TwoSided,
+    Back,
+    Front,
+}
+
+/// What is behind the model.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Background {
+    Solid([f32; 3]),
+    #[default]
+    Gradient,
+    /// The checker of an image editor; the picture stays opaque.
+    Checker,
+    /// No background: alpha 0 in the image.
+    Transparent,
+}
+
+/// Which channels a picture shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Channel {
+    #[default]
+    Rgb,
+    Red,
+    Green,
+    Blue,
+    Alpha,
+}
+
+/// A way of projecting.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Projection {
+    /// With this vertical field of view, in degrees.
+    Perspective(f32),
+    #[default]
+    Orthographic,
+}
+
+/// Everything that changes how a model is drawn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub shading: Shading,
+    pub channel: Channel,
+    pub wireframe: bool,
+    pub skeleton: bool,
+    pub normals: bool,
+    pub grid: bool,
+    pub axes: bool,
+    pub bounds: bool,
+    pub projection: Projection,
+    /// Radians around the up axis, and above the horizon.
+    pub light_yaw: f32,
+    pub light_pitch: f32,
+    pub light_color: [f32; 3],
+    pub light_strength: f32,
+    pub ambient: f32,
+    /// The light comes from the camera.
+    pub headlight: bool,
+    pub specular: bool,
+    /// How strong highlights are: the game sets this per scene, in its light's own colour.
+    pub highlight: f32,
+    pub normal_maps: bool,
+    pub environment_maps: bool,
+    /// Shape the light through the material's own tables, as the game does.
+    pub game_lighting: bool,
+    pub filter: Filter,
+    pub mip_bias: f32,
+    pub alpha: AlphaMode,
+    pub culling: Culling,
+    pub background: Background,
+    /// Pixels drawn per pixel shown, across: 1 to 4.
+    pub antialias: usize,
+    pub gamma: f32,
+    pub exposure: f32,
+    pub uv_set: usize,
+    /// Meshes not to draw, by index.
+    pub hidden: HashSet<usize>,
+    /// Draw meshes the game keeps hidden until it needs them.
+    pub show_hidden: bool,
+    pub apply_uv_transforms: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            shading: Shading::Material,
+            channel: Channel::Rgb,
+            wireframe: false,
+            skeleton: false,
+            normals: false,
+            grid: true,
+            axes: false,
+            bounds: false,
+            projection: Projection::Perspective(35.0),
+            light_yaw: 0.6,
+            light_pitch: 0.8,
+            light_color: [1.0, 1.0, 1.0],
+            light_strength: 1.0,
+            ambient: 0.6,
+            headlight: false,
+            specular: true,
+            highlight: 0.3,
+            normal_maps: true,
+            environment_maps: true,
+            game_lighting: true,
+            filter: Filter::Material,
+            mip_bias: 0.0,
+            alpha: AlphaMode::Material,
+            culling: Culling::Material,
+            background: Background::Gradient,
+            antialias: 2,
+            gamma: 1.0,
+            exposure: 1.0,
+            uv_set: 0,
+            hidden: HashSet::new(),
+            show_hidden: false,
+            apply_uv_transforms: true,
+        }
+    }
+}
+
+/// An orbiting camera.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Camera {
+    pub target: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+}
+
+/// The views of a viewer's "View" menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Viewpoint {
+    Front,
+    Back,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    ThreeQuarter,
+}
+
+impl Viewpoint {
+    pub const ALL: [Viewpoint; 7] = [
+        Viewpoint::Front,
+        Viewpoint::Back,
+        Viewpoint::Left,
+        Viewpoint::Right,
+        Viewpoint::Top,
+        Viewpoint::Bottom,
+        Viewpoint::ThreeQuarter,
+    ];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Viewpoint::Front => "Front",
+            Viewpoint::Back => "Back",
+            Viewpoint::Left => "Left",
+            Viewpoint::Right => "Right",
+            Viewpoint::Top => "Top",
+            Viewpoint::Bottom => "Bottom",
+            Viewpoint::ThreeQuarter => "3/4",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Viewpoint> {
+        match text.to_ascii_lowercase().as_str() {
+            "front" => Some(Viewpoint::Front),
+            "back" => Some(Viewpoint::Back),
+            "left" => Some(Viewpoint::Left),
+            "right" => Some(Viewpoint::Right),
+            "top" => Some(Viewpoint::Top),
+            "bottom" => Some(Viewpoint::Bottom),
+            "three-quarter" | "3/4" => Some(Viewpoint::ThreeQuarter),
+            _ => None,
+        }
+    }
+}
+
+impl Camera {
+    /// A camera that shows the whole model from the front and a little above.
+    pub fn framing(model: &Model) -> Camera {
+        let (lo, hi) = model.bounds().unwrap_or(([-1.0; 3], [1.0; 3]));
+        let target = [
+            (lo[0] + hi[0]) / 2.0,
+            (lo[1] + hi[1]) / 2.0,
+            (lo[2] + hi[2]) / 2.0,
+        ];
+        let radius = (0..3)
+            .map(|i| (hi[i] - lo[i]).powi(2))
+            .sum::<f32>()
+            .sqrt()
+            .max(1e-3)
+            / 2.0;
+        Camera {
+            target,
+            yaw: 0.5,
+            pitch: 0.3,
+            distance: radius * 3.4,
+        }
+    }
+
+    /// The same camera looking from `view`.
+    pub fn from(self, view: Viewpoint) -> Camera {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let (yaw, pitch) = match view {
+            Viewpoint::Front => (0.0, 0.0),
+            Viewpoint::Back => (PI, 0.0),
+            Viewpoint::Left => (-FRAC_PI_2, 0.0),
+            Viewpoint::Right => (FRAC_PI_2, 0.0),
+            Viewpoint::Top => (0.0, FRAC_PI_2 - 0.001),
+            Viewpoint::Bottom => (0.0, -FRAC_PI_2 + 0.001),
+            Viewpoint::ThreeQuarter => (0.5, 0.3),
+        };
+        Camera { yaw, pitch, ..self }
+    }
+
+    /// Turned by a drag: `dx` and `dy` in radians, never over the top.
+    pub fn orbit(&mut self, dx: f32, dy: f32) {
+        use std::f32::consts::FRAC_PI_2;
+        self.yaw -= dx;
+        self.pitch = (self.pitch + dy).clamp(-FRAC_PI_2 + 0.001, FRAC_PI_2 - 0.001);
+    }
+
+    /// Moved in the picture's plane, by this much of the distance across and up.
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        let forward = norm(sub(self.target, self.eye()));
+        let right = norm(cross(forward, [0.0, 1.0, 0.0]));
+        let up = cross(right, forward);
+        let d = self.distance;
+        self.target = add(self.target, add(scale(right, -dx * d), scale(up, dy * d)));
+    }
+
+    /// Nearer or further, by a factor.
+    pub fn zoom(&mut self, factor: f32) {
+        self.distance = (self.distance * factor).clamp(1e-4, 1e7);
+    }
+
+    /// Where the camera is.
+    pub fn eye(&self) -> [f32; 3] {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        add(self.target, scale([sy * cp, sp, cy * cp], self.distance))
+    }
+}
+
+/// A finished picture: RGBA, 8 bits, top row first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<[u8; 4]>,
+}
+
+type V3 = [f32; 3];
+
+fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scale(a: V3, s: f32) -> V3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot(a: V3, b: V3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn norm(a: V3) -> V3 {
+    let l = dot(a, a).sqrt();
+    if l > 1e-9 { scale(a, 1.0 / l) } else { a }
+}
+
+/// From the model's space to clip space.
+#[derive(Clone, Copy)]
+struct Transform {
+    right: V3,
+    up: V3,
+    forward: V3,
+    eye: V3,
+    /// x and y scale after the view; a perspective divides by depth.
+    sx: f32,
+    sy: f32,
+    perspective: bool,
+    near: f32,
+    far: f32,
+}
+
+impl Transform {
+    fn new(camera: &Camera, settings: &Settings, aspect: f32, radius: f32) -> Transform {
+        let eye = camera.eye();
+        let forward = norm(sub(camera.target, eye));
+        let mut right = cross(forward, [0.0, 1.0, 0.0]);
+        if dot(right, right) < 1e-8 {
+            right = [1.0, 0.0, 0.0];
+        }
+        let right = norm(right);
+        let up = cross(right, forward);
+        let (sy, perspective) = match settings.projection {
+            Projection::Perspective(fov) => {
+                (1.0 / (fov.clamp(1.0, 170.0).to_radians() / 2.0).tan(), true)
+            }
+            Projection::Orthographic => {
+                // the same size at the target as the default perspective
+                (
+                    1.0 / (camera.distance * (35f32.to_radians() / 2.0).tan()),
+                    false,
+                )
+            }
+        };
+        let near = (camera.distance - radius * 1.5).max(camera.distance * 0.01);
+        let far = camera.distance + radius * 6.0;
+        Transform {
+            right,
+            up,
+            forward,
+            eye,
+            sx: sy / aspect,
+            sy,
+            perspective,
+            near,
+            far,
+        }
+    }
+
+    /// Clip coordinates: x, y, depth 0 to 1 times w, and w.
+    fn clip(&self, p: V3) -> [f32; 4] {
+        let d = sub(p, self.eye);
+        let z = dot(d, self.forward);
+        let x = dot(d, self.right) * self.sx;
+        let y = dot(d, self.up) * self.sy;
+        if self.perspective {
+            let q = self.far / (self.far - self.near);
+            [x, y, q * (z - self.near), z]
+        } else {
+            let depth = (z - self.near) / (self.far - self.near);
+            [x, y, depth, 1.0]
+        }
+    }
+}
+
+/// One vertex after the transform.
+#[derive(Clone, Copy)]
+struct Vert {
+    clip: [f32; 4],
+    world: V3,
+    normal: V3,
+    tangent: V3,
+    color: [f32; 4],
+    uv: [[f32; 2]; 3],
+    /// Bone tint for the weights view.
+    bones: V3,
+}
+
+/// A triangle ready to fill: screen positions and what it draws with.
+struct Tri {
+    v: [Vert; 3],
+    /// Screen x, y, depth, 1/w per vertex.
+    s: [[f32; 4]; 3],
+    material: usize,
+    /// The mip level for each unit, from how many texels one pixel covers.
+    lod: [f32; 3],
+}
+
+/// A hue for bone `i`, well apart from its neighbours.
+fn bone_color(i: u16) -> V3 {
+    let h = (f32::from(i) * 0.618_034).fract() * 6.0;
+    let x = 1.0 - (h % 2.0 - 1.0).abs();
+    match h as u32 {
+        0 => [1.0, x, 0.0],
+        1 => [x, 1.0, 0.0],
+        2 => [0.0, 1.0, x],
+        3 => [0.0, x, 1.0],
+        4 => [x, 0.0, 1.0],
+        _ => [1.0, 0.0, x],
+    }
+}
+
+fn prepare(mesh: &Mesh, i: usize, transform: &Transform) -> Vert {
+    let world = mesh.positions[i];
+    let mut bones = [0.0; 3];
+    if let (Some(j), Some(w)) = (mesh.joints.get(i), mesh.weights.get(i)) {
+        for e in 0..4 {
+            bones = add(bones, scale(bone_color(j[e]), w[e]));
+        }
+    }
+    Vert {
+        clip: transform.clip(world),
+        world,
+        normal: mesh.normals.get(i).copied().unwrap_or([0.0; 3]),
+        tangent: mesh.tangents.get(i).copied().unwrap_or([0.0; 3]),
+        color: mesh.colors.get(i).copied().unwrap_or([1.0; 4]),
+        uv: [
+            mesh.uvs[0].get(i).copied().unwrap_or([0.0; 2]),
+            mesh.uvs[1].get(i).copied().unwrap_or([0.0; 2]),
+            mesh.uvs[2].get(i).copied().unwrap_or([0.0; 2]),
+        ],
+        bones,
+    }
+}
+
+fn lerp_vert(a: &Vert, b: &Vert, t: f32) -> Vert {
+    let m = |x: f32, y: f32| x + (y - x) * t;
+    let m3 = |x: V3, y: V3| [m(x[0], y[0]), m(x[1], y[1]), m(x[2], y[2])];
+    let m2 = |x: [f32; 2], y: [f32; 2]| [m(x[0], y[0]), m(x[1], y[1])];
+    let m4 =
+        |x: [f32; 4], y: [f32; 4]| [m(x[0], y[0]), m(x[1], y[1]), m(x[2], y[2]), m(x[3], y[3])];
+    Vert {
+        clip: m4(a.clip, b.clip),
+        world: m3(a.world, b.world),
+        normal: m3(a.normal, b.normal),
+        tangent: m3(a.tangent, b.tangent),
+        color: m4(a.color, b.color),
+        uv: [
+            m2(a.uv[0], b.uv[0]),
+            m2(a.uv[1], b.uv[1]),
+            m2(a.uv[2], b.uv[2]),
+        ],
+        bones: m3(a.bones, b.bones),
+    }
+}
+
+/// The triangle cut at the near plane: nothing, one or two triangles.
+fn clip_near(t: [Vert; 3]) -> Vec<[Vert; 3]> {
+    let mut poly: Vec<Vert> = Vec::with_capacity(4);
+    let eps = 1e-5;
+    for i in 0..3 {
+        let (a, b) = (&t[i], &t[(i + 1) % 3]);
+        let (da, db) = (
+            a.clip[2] - eps * a.clip[3].abs(),
+            b.clip[2] - eps * b.clip[3].abs(),
+        );
+        if da >= 0.0 {
+            poly.push(*a);
+        }
+        if (da >= 0.0) != (db >= 0.0) {
+            poly.push(lerp_vert(a, b, da / (da - db)));
+        }
+    }
+    (1..poly.len().saturating_sub(1))
+        .map(|i| [poly[0], poly[i], poly[i + 1]])
+        .collect()
+}
+
+/// Where a map's coordinate comes from for a vertex-independent view of its transform.
+fn map_uv(map: &TextureMap, uv: [f32; 2], apply: bool) -> [f32; 2] {
+    if !apply {
+        return uv;
+    }
+    let m = &map.matrix;
+    [
+        m[0][0] * uv[0] + m[0][1] * uv[1] + m[0][2],
+        m[1][0] * uv[0] + m[1][1] * uv[1] + m[1][2],
+    ]
+}
+
+/// Where in a texture the coordinate falls: game textures have their first row at v = 1.
+fn wrap_coord(c: f32, wrap: Wrap, size: usize) -> Option<usize> {
+    let s = size as i64;
+    let i = (c * size as f32).floor() as i64;
+    Some(match wrap {
+        Wrap::Repeat => i.rem_euclid(s) as usize,
+        Wrap::Mirror => {
+            let m = i.rem_euclid(2 * s);
+            (if m < s { m } else { 2 * s - 1 - m }) as usize
+        }
+        Wrap::ClampToEdge => i.clamp(0, s - 1) as usize,
+        Wrap::ClampToBorder => {
+            if i < 0 || i >= s {
+                return None;
+            }
+            i as usize
+        }
+    })
+}
+
+fn fetch(image: &Rgba, x: f32, y: f32, wu: Wrap, wv: Wrap) -> [f32; 4] {
+    match (
+        wrap_coord(x, wu, image.width),
+        wrap_coord(y, wv, image.height),
+    ) {
+        (Some(px), Some(py)) => {
+            let p = image.get(px, py);
+            [
+                f32::from(p[0]) / 255.0,
+                f32::from(p[1]) / 255.0,
+                f32::from(p[2]) / 255.0,
+                f32::from(p[3]) / 255.0,
+            ]
+        }
+        _ => [0.0; 4],
+    }
+}
+
+fn bilinear(image: &Rgba, u: f32, v: f32, wu: Wrap, wv: Wrap) -> [f32; 4] {
+    let (w, h) = (image.width as f32, image.height as f32);
+    let (x, y) = (u - 0.5 / w, v - 0.5 / h);
+    let (fx, fy) = ((x * w).rem_euclid(1.0), (y * h).rem_euclid(1.0));
+    let (step_x, step_y) = (1.0 / w, 1.0 / h);
+    let a = fetch(image, x, y, wu, wv);
+    let b = fetch(image, x + step_x, y, wu, wv);
+    let c = fetch(image, x, y + step_y, wu, wv);
+    let d = fetch(image, x + step_x, y + step_y, wu, wv);
+    let mut out = [0.0; 4];
+    for i in 0..4 {
+        let top = a[i] + (b[i] - a[i]) * fx;
+        let bottom = c[i] + (d[i] - c[i]) * fx;
+        out[i] = top + (bottom - top) * fy;
+    }
+    out
+}
+
+fn sample(
+    texture: &Texture,
+    map: &TextureMap,
+    uv: [f32; 2],
+    lod: f32,
+    settings: &Settings,
+) -> [f32; 4] {
+    let (u, v) = (uv[0], 1.0 - uv[1]);
+    let top = texture.levels.len().saturating_sub(1);
+    let lod = (lod + settings.mip_bias).clamp(0.0, top as f32);
+    let level = |l: usize| &texture.levels[l.min(top)];
+    let (nearest, trilinear) = match settings.filter {
+        Filter::Material => (
+            if lod > 0.0 {
+                !map.linear_min
+            } else {
+                !map.linear_mag
+            },
+            map.linear_mip,
+        ),
+        Filter::Nearest => (true, false),
+        Filter::Bilinear => (false, false),
+        Filter::Trilinear => (false, true),
+    };
+    let one = |image: &Rgba| {
+        if nearest {
+            fetch(image, u, v, map.wrap_u, map.wrap_v)
+        } else {
+            bilinear(image, u, v, map.wrap_u, map.wrap_v)
+        }
+    };
+    if trilinear && top > 0 {
+        let low = lod.floor() as usize;
+        let f = lod - low as f32;
+        let (a, b) = (one(level(low)), one(level(low + 1)));
+        let mut out = [0.0; 4];
+        for i in 0..4 {
+            out[i] = a[i] + (b[i] - a[i]) * f;
+        }
+        out
+    } else {
+        one(level(lod.round() as usize))
+    }
+}
+
+/// One fragment's values at one point of a triangle.
+struct Fragment {
+    world: V3,
+    normal: V3,
+    tangent: V3,
+    color: [f32; 4],
+    uv: [[f32; 2]; 3],
+    bones: V3,
+    depth: f32,
+}
+
+/// What every fragment needs from the frame.
+struct Frame<'a> {
+    model: &'a Model,
+    textures: &'a Textures,
+    settings: &'a Settings,
+    eye: V3,
+    /// The direction towards the light.
+    light: V3,
+    right: V3,
+    up: V3,
+}
+
+fn input(color: [f32; 4], op: Operand, is_alpha: bool) -> [f32; 4] {
+    let c = match (op.channel, is_alpha) {
+        (0, false) => color,
+        (0, true) | (1, _) => [color[3]; 4],
+        (2, _) => [color[0]; 4],
+        (3, _) => [color[1]; 4],
+        _ => [color[2]; 4],
+    };
+    if op.invert {
+        [1.0 - c[0], 1.0 - c[1], 1.0 - c[2], 1.0 - c[3]]
+    } else {
+        c
+    }
+}
+
+fn combine(mode: Combine, a: f32, b: f32, c: f32) -> f32 {
+    match mode {
+        Combine::Replace => a,
+        Combine::Modulate => a * b,
+        Combine::Add => a + b,
+        Combine::AddSigned => a + b - 0.5,
+        Combine::Interpolate => a * c + b * (1.0 - c),
+        Combine::Subtract => a - b,
+        Combine::Dot3Rgb | Combine::Dot3Rgba => a,
+        Combine::MultAdd => a * b + c,
+        Combine::AddMult => (a + b).min(1.0) * c,
+    }
+}
+
+/// The six combiner stages of `material` for one fragment.
+fn run_stages(
+    stages: &[Stage; 6],
+    primary: [f32; 4],
+    fragment: [f32; 4],
+    secondary: [f32; 4],
+    textures: &[[f32; 4]; 3],
+) -> [f32; 4] {
+    let mut previous = [0.0; 4];
+    let mut buffer = [0.0; 4];
+    let mut next_buffer = [0.0; 4];
+    for stage in stages {
+        let value = |s: Source| match s {
+            Source::Primary => primary,
+            Source::FragmentPrimary => fragment,
+            Source::FragmentSecondary => secondary,
+            Source::Texture(t) => textures[usize::from(t).min(2)],
+            Source::PreviousBuffer => buffer,
+            Source::Constant => stage.constant,
+            Source::Previous => previous,
+        };
+        let inputs = |i: usize| {
+            input(
+                value(stage.color_sources[i]),
+                stage.color_operands[i],
+                false,
+            )
+        };
+        let (a, b, c) = (inputs(0), inputs(1), inputs(2));
+        let mut out = [0.0; 4];
+        if matches!(stage.color_combine, Combine::Dot3Rgb | Combine::Dot3Rgba) {
+            let d = 4.0
+                * ((a[0] - 0.5) * (b[0] - 0.5)
+                    + (a[1] - 0.5) * (b[1] - 0.5)
+                    + (a[2] - 0.5) * (b[2] - 0.5));
+            out[0] = d;
+            out[1] = d;
+            out[2] = d;
+        } else {
+            for i in 0..3 {
+                out[i] = combine(stage.color_combine, a[i], b[i], c[i]);
+            }
+        }
+        for v in out.iter_mut().take(3) {
+            *v = (*v * stage.color_scale).clamp(0.0, 1.0);
+        }
+        let alpha =
+            |i: usize| input(value(stage.alpha_sources[i]), stage.alpha_operands[i], true)[0];
+        out[3] = (combine(stage.alpha_combine, alpha(0), alpha(1), alpha(2)) * stage.alpha_scale)
+            .clamp(0.0, 1.0);
+        buffer = next_buffer;
+        if stage.buffer_color {
+            next_buffer[..3].copy_from_slice(&out[..3]);
+        }
+        if stage.buffer_alpha {
+            next_buffer[3] = out[3];
+        }
+        previous = out;
+    }
+    previous
+}
+
+fn checker(uv: [f32; 2]) -> [f32; 4] {
+    let cell = |c: f32| (c * 8.0).floor().rem_euclid(2.0) as i32;
+    let on = cell(uv[0]) ^ cell(uv[1]) == 0;
+    // a small colour drift says which way each axis runs
+    let (fu, fv) = (uv[0].rem_euclid(1.0), uv[1].rem_euclid(1.0));
+    let base = if on { 0.85 } else { 0.25 };
+    [
+        base * (0.7 + 0.3 * fu),
+        base * (0.7 + 0.3 * fv),
+        base * 0.8,
+        1.0,
+    ]
+}
+
+fn pick_channel(c: [f32; 4], channel: Channel) -> [f32; 4] {
+    match channel {
+        Channel::Rgb => c,
+        Channel::Red => [c[0], c[0], c[0], 1.0],
+        Channel::Green => [c[1], c[1], c[1], 1.0],
+        Channel::Blue => [c[2], c[2], c[2], 1.0],
+        Channel::Alpha => [c[3], c[3], c[3], 1.0],
+    }
+}
+
+impl Frame<'_> {
+    /// The maps' samples for this fragment.
+    fn maps(&self, material: &Material, f: &Fragment, n: V3, lod: &[f32; 3]) -> [[f32; 4]; 3] {
+        let mut out = [[1.0; 4]; 3];
+        for (unit, slot) in material.maps.iter().enumerate() {
+            let Some(map) = slot else { continue };
+            let Some(texture) = self.textures.map.get(&map.texture) else {
+                continue;
+            };
+            let uv = match map.mapping {
+                Mapping::SphereEnvironment | Mapping::CubeEnvironment
+                    if self.settings.environment_maps =>
+                {
+                    let view = norm(sub(self.eye, f.world));
+                    let reflected = sub(scale(n, 2.0 * dot(n, view)), view);
+                    [
+                        dot(reflected, self.right) * 0.5 + 0.5,
+                        dot(reflected, self.up) * 0.5 + 0.5,
+                    ]
+                }
+                _ => map_uv(map, f.uv[map.uv_set], self.settings.apply_uv_transforms),
+            };
+            out[unit] = sample(texture, map, uv, lod[unit], self.settings);
+        }
+        out
+    }
+
+    /// The normal after the material's normal map, when it has one and the mesh has tangents.
+    fn bumped(&self, material: &Material, f: &Fragment, n: V3, lod: &[f32; 3]) -> V3 {
+        if !self.settings.normal_maps || dot(f.tangent, f.tangent) < 1e-6 {
+            return n;
+        }
+        for (unit, slot) in material.maps.iter().enumerate() {
+            let Some(map) = slot.as_ref().filter(|m| m.role == MapRole::Normal) else {
+                continue;
+            };
+            let Some(texture) = self.textures.map.get(&map.texture) else {
+                continue;
+            };
+            let uv = map_uv(map, f.uv[map.uv_set], self.settings.apply_uv_transforms);
+            let c = sample(texture, map, uv, lod[unit], self.settings);
+            let t = norm(sub(f.tangent, scale(n, dot(f.tangent, n))));
+            let b = cross(n, t);
+            let (x, y) = (c[0] * 2.0 - 1.0, c[1] * 2.0 - 1.0);
+            let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+            return norm(add(add(scale(t, x), scale(b, y)), scale(n, z)));
+        }
+        n
+    }
+
+    /// Light on a surface: (diffuse strength, specular strength).
+    fn light_on(&self, n: V3, world: V3) -> (f32, f32) {
+        let s = self.settings;
+        let view = norm(sub(self.eye, world));
+        let l = if s.headlight { view } else { self.light };
+        let diffuse = dot(n, l).max(0.0) * s.light_strength;
+        let half = norm(add(l, view));
+        let specular = if s.specular && dot(n, l) > 0.0 {
+            dot(n, half).max(0.0).powf(32.0) * s.light_strength
+        } else {
+            0.0
+        };
+        (diffuse, specular)
+    }
+
+    /// One fragment light through the material's tables: the (primary, secondary) colours.
+    fn game_light(&self, material: &Material, n: V3, world: V3) -> ([f32; 4], [f32; 4]) {
+        let s = self.settings;
+        let view = norm(sub(self.eye, world));
+        let l = if s.headlight { view } else { self.light };
+        let half = norm(add(l, view));
+        let nl = dot(n, l);
+        let read = |table: &Option<LightTable>| -> Option<f32> {
+            let table = table.as_ref()?;
+            let lut = self.textures.luts.get(&table.key)?;
+            let cosine = match table.input {
+                0 => dot(n, half),
+                1 => dot(view, half),
+                2 => dot(n, view),
+                3 => nl,
+                _ => 1.0,
+            };
+            Some(lut_value(lut, cosine) * table.scale)
+        };
+        let t = &material.tables;
+        let d0 = read(&t.distribution0);
+        let d1 = read(&t.distribution1);
+        let reflection = [
+            read(&t.reflection[0]),
+            read(&t.reflection[1]),
+            read(&t.reflection[2]),
+        ];
+        let fresnel = read(&t.fresnel);
+        let lit = nl.max(0.0) * s.light_strength;
+        // the material's hemisphere light lands in the vertex colour, so it is not counted twice
+        let ambient = if material.hemisphere_lighting {
+            0.0
+        } else {
+            s.ambient
+        };
+        let highlight = if t.clamp_highlight && nl <= 0.0 {
+            0.0
+        } else {
+            1.0
+        };
+        let mut primary = [0.0, 0.0, 0.0, material.diffuse[3]];
+        let mut secondary = [0.0, 0.0, 0.0, 1.0];
+        for i in 0..3 {
+            primary[i] = (material.emission[i]
+                + material.ambient[i] * ambient
+                + material.diffuse[i] * lit * s.light_color[i])
+                .clamp(0.0, 1.0);
+            let first = material.specular[i] * d0.unwrap_or(1.0);
+            let second = material.specular2[i] * d1.unwrap_or(1.0) * reflection[i].unwrap_or(1.0);
+            let shine = if s.specular { s.highlight } else { 0.0 };
+            secondary[i] =
+                ((first + second) * highlight * shine * s.light_strength * s.light_color[i])
+                    .clamp(0.0, 1.0);
+        }
+        if let Some(f) = fresnel {
+            if t.fresnel_selector & 1 != 0 {
+                primary[3] = f.clamp(0.0, 1.0);
+            }
+            if t.fresnel_selector & 2 != 0 {
+                secondary[3] = f.clamp(0.0, 1.0);
+            }
+        }
+        (primary, secondary)
+    }
+
+    /// The colour of one fragment, before the alpha test and blending.
+    fn shade(&self, material: &Material, f: &Fragment, facing: f32, lod: &[f32; 3]) -> [f32; 4] {
+        let s = self.settings;
+        let mut n = if dot(f.normal, f.normal) > 1e-6 {
+            norm(f.normal)
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        if facing < 0.0 {
+            n = scale(n, -1.0);
+        }
+        let lit = |albedo: [f32; 4]| {
+            let (d, sp) = self.light_on(n, f.world);
+            let mut out = albedo;
+            for i in 0..3 {
+                out[i] = albedo[i] * (s.ambient + d * s.light_color[i]) + sp * 0.15;
+            }
+            out
+        };
+        match s.shading {
+            Shading::Material => {
+                let bumped = self.bumped(material, f, n, lod);
+                let maps = self.maps(material, f, bumped, lod);
+                let (fragment, secondary) = if s.game_lighting {
+                    self.game_light(material, bumped, f.world)
+                } else {
+                    let (d, sp) = self.light_on(bumped, f.world);
+                    let mut fragment = [0.0, 0.0, 0.0, material.diffuse[3]];
+                    let mut secondary = [0.0, 0.0, 0.0, 1.0];
+                    for i in 0..3 {
+                        fragment[i] = (material.emission[i]
+                            + material.ambient[i] * s.ambient
+                            + material.diffuse[i] * d * s.light_color[i])
+                            .clamp(0.0, 1.0);
+                        secondary[i] =
+                            (material.specular[i] * sp * s.light_color[i]).clamp(0.0, 1.0);
+                    }
+                    (fragment, secondary)
+                };
+                let mut primary = f.color;
+                if material.hemisphere_lighting {
+                    // sky above, ground below, with the viewer's ambient as their strength
+                    let sky = 0.5 + 0.5 * n[1];
+                    let hemisphere = s.ambient * (0.45 + 0.55 * sky);
+                    for (i, v) in primary.iter_mut().enumerate().take(3) {
+                        *v = (f.color[i] * material.diffuse[i] * hemisphere).clamp(0.0, 1.0);
+                    }
+                } else if material.vertex_lighting {
+                    for (i, v) in primary.iter_mut().enumerate().take(3) {
+                        *v = (f.color[i] * fragment[i]).clamp(0.0, 1.0);
+                    }
+                }
+                run_stages(&material.stages, primary, fragment, secondary, &maps)
+            }
+            Shading::Textured | Shading::Unlit => {
+                let bumped = self.bumped(material, f, n, lod);
+                let maps = self.maps(material, f, bumped, lod);
+                let base = material
+                    .maps
+                    .iter()
+                    .position(|m| m.as_ref().is_some_and(|m| m.role == MapRole::Base))
+                    .or_else(|| material.maps.iter().position(Option::is_some));
+                let albedo = base.map_or([0.75, 0.75, 0.75, 1.0], |u| maps[u]);
+                let albedo = pick_channel(albedo, s.channel);
+                if s.shading == Shading::Unlit {
+                    albedo
+                } else {
+                    let (d, sp) = self.light_on(bumped, f.world);
+                    let mut out = albedo;
+                    for i in 0..3 {
+                        out[i] = albedo[i] * (s.ambient + d * s.light_color[i]) + sp * 0.15;
+                    }
+                    out
+                }
+            }
+            Shading::Map(unit) => {
+                let unit = usize::from(unit).min(2);
+                let maps = self.maps(material, f, n, lod);
+                pick_channel(maps[unit], s.channel)
+            }
+            Shading::Clay | Shading::Wireframe => lit([0.72, 0.72, 0.74, 1.0]),
+            Shading::Normals => [n[0] * 0.5 + 0.5, n[1] * 0.5 + 0.5, n[2] * 0.5 + 0.5, 1.0],
+            Shading::UvChecker => lit(checker(f.uv[s.uv_set.min(2)])),
+            Shading::UvColors => {
+                let uv = f.uv[s.uv_set.min(2)];
+                [uv[0].rem_euclid(1.0), uv[1].rem_euclid(1.0), 0.0, 1.0]
+            }
+            Shading::VertexColors => f.color,
+            Shading::BoneWeights => [f.bones[0], f.bones[1], f.bones[2], 1.0],
+            Shading::Depth => {
+                let v = (1.0 - f.depth).clamp(0.0, 1.0);
+                [v, v, v, 1.0]
+            }
+        }
+    }
+}
+
+/// A table's value for a cosine: 256 entries, by the size alone or with the sign's half of them.
+fn lut_value(lut: &Lut, cosine: f32) -> f32 {
+    let at = if lut.absolute {
+        (cosine.abs() * 256.0) as usize
+    } else {
+        // two's complement: 0..128 for positive, 128..256 for negative
+        ((cosine.clamp(-1.0, 0.996) * 128.0).floor() as i32).rem_euclid(256) as usize
+    };
+    lut.values.get(at.min(255)).copied().unwrap_or(1.0)
+}
+
+fn factor_of(factor: Factor, src: [f32; 4], dst: [f32; 4], constant: [f32; 4]) -> [f32; 4] {
+    let one = |c: [f32; 4]| [1.0 - c[0], 1.0 - c[1], 1.0 - c[2], 1.0 - c[3]];
+    match factor {
+        Factor::Zero => [0.0; 4],
+        Factor::One => [1.0; 4],
+        Factor::SrcColor => src,
+        Factor::OneMinusSrcColor => one(src),
+        Factor::DstColor => dst,
+        Factor::OneMinusDstColor => one(dst),
+        Factor::SrcAlpha => [src[3]; 4],
+        Factor::OneMinusSrcAlpha => [1.0 - src[3]; 4],
+        Factor::DstAlpha => [dst[3]; 4],
+        Factor::OneMinusDstAlpha => [1.0 - dst[3]; 4],
+        Factor::ConstantColor => constant,
+        Factor::OneMinusConstantColor => one(constant),
+        Factor::ConstantAlpha => [constant[3]; 4],
+        Factor::OneMinusConstantAlpha => [1.0 - constant[3]; 4],
+        Factor::SrcAlphaSaturate => {
+            let f = src[3].min(1.0 - dst[3]);
+            [f, f, f, 1.0]
+        }
+    }
+}
+
+/// A horizontal band of the picture.
+struct Band<'a> {
+    top: usize,
+    width: usize,
+    color: &'a mut [[f32; 4]],
+    depth: &'a mut [f32],
+}
+
+fn alpha_passes(test: AlphaTest, a: f32) -> bool {
+    let a = (a * 255.0).round() as i32;
+    match test {
+        AlphaTest::Off | AlphaTest::Always => true,
+        AlphaTest::Never => false,
+        AlphaTest::Equal(r) => a == i32::from(r),
+        AlphaTest::NotEqual(r) => a != i32::from(r),
+        AlphaTest::Less(r) => a < i32::from(r),
+        AlphaTest::LessEqual(r) => a <= i32::from(r),
+        AlphaTest::Greater(r) => a > i32::from(r),
+        AlphaTest::GreaterEqual(r) => a >= i32::from(r),
+    }
+}
+
+/// Whether the mode looks at transparency at all.
+fn uses_material_blend(shading: Shading) -> bool {
+    matches!(
+        shading,
+        Shading::Material | Shading::Textured | Shading::Unlit
+    )
+}
+
+fn fill(band: &mut Band, tri: &Tri, frame: &Frame) {
+    let [a, b, c] = tri.s;
+    let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    if area == 0.0 {
+        return;
+    }
+    let material = &frame.model.materials[tri.material];
+    let settings = frame.settings;
+    let height = band.color.len() / band.width.max(1);
+    let lo_x = a[0].min(b[0]).min(c[0]).floor().max(0.0) as usize;
+    let hi_x = (a[0].max(b[0]).max(c[0]).ceil() as i64).min(band.width as i64 - 1);
+    let lo_y = (a[1].min(b[1]).min(c[1]).floor() as i64).max(band.top as i64);
+    let hi_y = (a[1].max(b[1]).max(c[1]).ceil() as i64).min((band.top + height) as i64 - 1);
+    if hi_x < 0 || hi_y < lo_y {
+        return;
+    }
+    let (depth_test, depth_write, blend, test) = match settings.alpha {
+        AlphaMode::Material if uses_material_blend(settings.shading) => (
+            material.depth_test,
+            material.depth_write,
+            material.blend.enabled,
+            material.alpha_test,
+        ),
+        AlphaMode::Material | AlphaMode::Opaque => (true, true, false, AlphaTest::Off),
+        AlphaMode::Cutout(level) => (
+            true,
+            true,
+            false,
+            AlphaTest::GreaterEqual((level * 255.0) as u8),
+        ),
+        AlphaMode::Blend => (true, false, true, AlphaTest::Off),
+    };
+    let (src_factor, dst_factor) = match settings.alpha {
+        AlphaMode::Blend => (Factor::SrcAlpha, Factor::OneMinusSrcAlpha),
+        _ => (material.blend.src, material.blend.dst),
+    };
+    let inv = 1.0 / area;
+    for y in lo_y as usize..=hi_y as usize {
+        let py = y as f32 + 0.5;
+        let row = (y - band.top) * band.width;
+        for x in lo_x..=hi_x as usize {
+            let px = x as f32 + 0.5;
+            let w0 = ((b[0] - px) * (c[1] - py) - (b[1] - py) * (c[0] - px)) * inv;
+            let w1 = ((c[0] - px) * (a[1] - py) - (c[1] - py) * (a[0] - px)) * inv;
+            let w2 = 1.0 - w0 - w1;
+            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                continue;
+            }
+            let z = w0 * a[2] + w1 * b[2] + w2 * c[2];
+            if !(0.0..=1.0).contains(&z) {
+                continue;
+            }
+            let at = row + x;
+            if depth_test && z >= band.depth[at] {
+                continue;
+            }
+            let (p0, p1, p2) = (w0 * a[3], w1 * b[3], w2 * c[3]);
+            let inv_sum = 1.0 / (p0 + p1 + p2);
+            let (p0, p1, p2) = (p0 * inv_sum, p1 * inv_sum, p2 * inv_sum);
+            let m3 = |f: fn(&Vert) -> V3| {
+                let (u, v, s) = (f(&tri.v[0]), f(&tri.v[1]), f(&tri.v[2]));
+                [
+                    u[0] * p0 + v[0] * p1 + s[0] * p2,
+                    u[1] * p0 + v[1] * p1 + s[1] * p2,
+                    u[2] * p0 + v[2] * p1 + s[2] * p2,
+                ]
+            };
+            let (ca, cb, cc) = (tri.v[0].color, tri.v[1].color, tri.v[2].color);
+            let mut uv = [[0.0; 2]; 3];
+            for (set, out) in uv.iter_mut().enumerate() {
+                let (u, v, s) = (tri.v[0].uv[set], tri.v[1].uv[set], tri.v[2].uv[set]);
+                *out = [
+                    u[0] * p0 + v[0] * p1 + s[0] * p2,
+                    u[1] * p0 + v[1] * p1 + s[1] * p2,
+                ];
+            }
+            let fragment = Fragment {
+                world: m3(|v| v.world),
+                normal: m3(|v| v.normal),
+                tangent: m3(|v| v.tangent),
+                color: [
+                    ca[0] * p0 + cb[0] * p1 + cc[0] * p2,
+                    ca[1] * p0 + cb[1] * p1 + cc[1] * p2,
+                    ca[2] * p0 + cb[2] * p1 + cc[2] * p2,
+                    ca[3] * p0 + cb[3] * p1 + cc[3] * p2,
+                ],
+                uv,
+                bones: m3(|v| v.bones),
+                depth: z,
+            };
+            let color = frame.shade(material, &fragment, area, &tri.lod);
+            if !alpha_passes(test, color[3]) {
+                continue;
+            }
+            let out = if blend {
+                let dst = band.color[at];
+                let sf = factor_of(src_factor, color, dst, material.blend.color);
+                let df = factor_of(dst_factor, color, dst, material.blend.color);
+                let mut o = [0.0; 4];
+                for i in 0..4 {
+                    o[i] = (color[i] * sf[i] + dst[i] * df[i]).clamp(0.0, 1.0);
+                }
+                o
+            } else {
+                [color[0], color[1], color[2], 1.0]
+            };
+            band.color[at] = out;
+            if depth_write {
+                band.depth[at] = z;
+            }
+        }
+    }
+}
+
+/// How far apart the texels are per pixel, as a mip level, for each unit.
+fn triangle_lod(
+    s: &[[f32; 4]; 3],
+    v: &[Vert; 3],
+    material: &Material,
+    textures: &Textures,
+) -> [f32; 3] {
+    let screen = ((s[1][0] - s[0][0]) * (s[2][1] - s[0][1])
+        - (s[1][1] - s[0][1]) * (s[2][0] - s[0][0]))
+        .abs()
+        .max(1e-3);
+    let mut out = [0.0; 3];
+    for (unit, slot) in material.maps.iter().enumerate() {
+        let Some(map) = slot else { continue };
+        let Some(t) = textures
+            .map
+            .get(&map.texture)
+            .and_then(|t| t.levels.first())
+        else {
+            continue;
+        };
+        let (a, b, c) = (
+            v[0].uv[map.uv_set],
+            v[1].uv[map.uv_set],
+            v[2].uv[map.uv_set],
+        );
+        let area = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs()
+            * (t.width * t.height) as f32;
+        out[unit] = if area > 0.0 {
+            0.5 * (area / screen).log2().max(0.0)
+        } else {
+            0.0
+        };
+    }
+    out
+}
+
+/// The draw order: opaque first, then the translucent layers, each by priority.
+fn draw_order(model: &Model, settings: &Settings) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..model.meshes.len())
+        .filter(|&i| !settings.hidden.contains(&i))
+        .filter(|&i| settings.show_hidden || model.meshes[i].visible)
+        .collect();
+    order.sort_by_key(|&i| {
+        let mesh = &model.meshes[i];
+        let layer = model.materials.get(mesh.material).map_or(0, |m| m.layer);
+        (layer, mesh.priority, i)
+    });
+    order
+}
+
+/// A line over the picture, in model space.
+struct Line {
+    from: V3,
+    to: V3,
+    color: [f32; 4],
+    /// Hidden by what is in front of it.
+    depth: bool,
+    width: usize,
+}
+
+fn overlay_lines(model: &Model, order: &[usize], settings: &Settings) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let (lo, hi) = model.bounds().unwrap_or(([-1.0; 3], [1.0; 3]));
+    let size = (0..3).map(|i| hi[i] - lo[i]).fold(1e-3, f32::max);
+    if settings.grid {
+        let step = 10f32.powf((size / 2.0).log10().floor());
+        let reach = ((size / step).ceil() as i32 + 1).min(40);
+        let center = [
+            ((lo[0] + hi[0]) / 2.0 / step).round() * step,
+            ((lo[2] + hi[2]) / 2.0 / step).round() * step,
+        ];
+        for i in -reach..=reach {
+            let t = i as f32 * step;
+            let far = reach as f32 * step;
+            let color = if i == 0 {
+                [0.5, 0.5, 0.55, 0.55]
+            } else {
+                [0.5, 0.5, 0.55, 0.16]
+            };
+            lines.push(Line {
+                from: [center[0] + t, lo[1], center[1] - far],
+                to: [center[0] + t, lo[1], center[1] + far],
+                color,
+                depth: true,
+                width: 1,
+            });
+            lines.push(Line {
+                from: [center[0] - far, lo[1], center[1] + t],
+                to: [center[0] + far, lo[1], center[1] + t],
+                color,
+                depth: true,
+                width: 1,
+            });
+        }
+    }
+    if settings.axes {
+        let reach = size * 0.75;
+        for (axis, color) in [
+            ([reach, 0.0, 0.0], [0.95, 0.25, 0.25, 1.0]),
+            ([0.0, reach, 0.0], [0.3, 0.85, 0.3, 1.0]),
+            ([0.0, 0.0, reach], [0.3, 0.45, 0.95, 1.0]),
+        ] {
+            lines.push(Line {
+                from: [0.0; 3],
+                to: axis,
+                color,
+                depth: false,
+                width: 2,
+            });
+        }
+    }
+    if settings.bounds {
+        let corner = |i: usize| {
+            [
+                if i & 1 == 0 { lo[0] } else { hi[0] },
+                if i & 2 == 0 { lo[1] } else { hi[1] },
+                if i & 4 == 0 { lo[2] } else { hi[2] },
+            ]
+        };
+        for a in 0..8usize {
+            for bit in [1usize, 2, 4] {
+                if a & bit == 0 {
+                    lines.push(Line {
+                        from: corner(a),
+                        to: corner(a | bit),
+                        color: [0.95, 0.75, 0.2, 1.0],
+                        depth: true,
+                        width: 1,
+                    });
+                }
+            }
+        }
+    }
+    let wire = settings.wireframe || settings.shading == Shading::Wireframe;
+    for &m in order {
+        let mesh = &model.meshes[m];
+        if wire {
+            let color = if settings.shading == Shading::Wireframe {
+                [0.75, 0.82, 0.95, 1.0]
+            } else {
+                [0.05, 0.05, 0.08, 0.75]
+            };
+            for t in mesh.indices.chunks_exact(3) {
+                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                    if a < b || !has_edge(t, b, a) {
+                        lines.push(Line {
+                            from: mesh.positions[a as usize],
+                            to: mesh.positions[b as usize],
+                            color,
+                            depth: settings.shading != Shading::Wireframe,
+                            width: 1,
+                        });
+                    }
+                }
+            }
+        }
+        if settings.normals {
+            for (p, n) in mesh.positions.iter().zip(&mesh.normals) {
+                lines.push(Line {
+                    from: *p,
+                    to: add(*p, scale(norm(*n), size * 0.03)),
+                    color: [0.4, 0.8, 1.0, 1.0],
+                    depth: true,
+                    width: 1,
+                });
+            }
+        }
+    }
+    if settings.skeleton {
+        for bone in &model.bones {
+            let at = [bone.world[0][3], bone.world[1][3], bone.world[2][3]];
+            if let Some(p) = bone.parent.and_then(|p| model.bones.get(p)) {
+                lines.push(Line {
+                    from: [p.world[0][3], p.world[1][3], p.world[2][3]],
+                    to: at,
+                    color: [1.0, 0.72, 0.15, 1.0],
+                    depth: false,
+                    width: 2,
+                });
+            }
+            let dot_size = size * 0.006;
+            for axis in [
+                [dot_size, 0.0, 0.0],
+                [0.0, dot_size, 0.0],
+                [0.0, 0.0, dot_size],
+            ] {
+                lines.push(Line {
+                    from: sub(at, axis),
+                    to: add(at, axis),
+                    color: [1.0, 0.95, 0.5, 1.0],
+                    depth: false,
+                    width: 2,
+                });
+            }
+        }
+    }
+    lines
+}
+
+fn has_edge(t: &[u32], a: u32, b: u32) -> bool {
+    (t[0] == a && t[1] == b) || (t[1] == a && t[2] == b) || (t[2] == a && t[0] == b)
+}
+
+fn draw_line(
+    line: &Line,
+    transform: &Transform,
+    w: usize,
+    h: usize,
+    thick: usize,
+    color: &mut [[f32; 4]],
+    depth: &[f32],
+) {
+    let (mut a, mut b) = (transform.clip(line.from), transform.clip(line.to));
+    let eps = 1e-5;
+    let inside = |p: &[f32; 4]| p[2] - eps * p[3].abs() >= 0.0;
+    if !inside(&a) && !inside(&b) {
+        return;
+    }
+    let cut = |o: [f32; 4], i: [f32; 4]| {
+        let (d0, d1) = (o[2] - eps * o[3].abs(), i[2] - eps * i[3].abs());
+        let t = d0 / (d0 - d1);
+        [
+            o[0] + (i[0] - o[0]) * t,
+            o[1] + (i[1] - o[1]) * t,
+            o[2] + (i[2] - o[2]) * t,
+            o[3] + (i[3] - o[3]) * t,
+        ]
+    };
+    if !inside(&a) {
+        a = cut(a, b);
+    } else if !inside(&b) {
+        b = cut(b, a);
+    }
+    let screen = |p: [f32; 4]| {
+        [
+            (p[0] / p[3] * 0.5 + 0.5) * w as f32,
+            (0.5 - p[1] / p[3] * 0.5) * h as f32,
+            p[2] / p[3],
+        ]
+    };
+    let (sa, sb) = (screen(a), screen(b));
+    let steps = (sb[0] - sa[0]).abs().max((sb[1] - sa[1]).abs()).ceil();
+    if !steps.is_finite() || steps > 20_000.0 {
+        return;
+    }
+    let steps = steps.max(1.0) as usize;
+    let radius = (line.width * thick) as i64;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let (x, y, z) = (
+            sa[0] + (sb[0] - sa[0]) * t,
+            sa[1] + (sb[1] - sa[1]) * t,
+            sa[2] + (sb[2] - sa[2]) * t,
+        );
+        for oy in 0..radius {
+            for ox in 0..radius {
+                let (px, py) = (x as i64 + ox - radius / 2, y as i64 + oy - radius / 2);
+                if px < 0 || py < 0 || px >= w as i64 || py >= h as i64 {
+                    continue;
+                }
+                let at = py as usize * w + px as usize;
+                if line.depth && z > depth[at] + 2e-4 {
+                    continue;
+                }
+                let a = line.color[3];
+                let d = color[at];
+                color[at] = [
+                    d[0] + (line.color[0] - d[0]) * a,
+                    d[1] + (line.color[1] - d[1]) * a,
+                    d[2] + (line.color[2] - d[2]) * a,
+                    d[3].max(a),
+                ];
+            }
+        }
+    }
+}
+
+fn background(settings: &Settings, w: usize, h: usize, shown_scale: usize) -> Vec<[f32; 4]> {
+    let mut out = vec![[0.0; 4]; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            out[y * w + x] = match settings.background {
+                Background::Solid(c) => [c[0], c[1], c[2], 1.0],
+                Background::Gradient => {
+                    let t = y as f32 / h.max(1) as f32;
+                    [0.20 - 0.08 * t, 0.21 - 0.08 * t, 0.24 - 0.08 * t, 1.0]
+                }
+                Background::Checker => {
+                    let cell = 12 * shown_scale;
+                    let v = if (x / cell + y / cell) % 2 == 0 {
+                        0.62
+                    } else {
+                        0.42
+                    };
+                    [v, v, v, 1.0]
+                }
+                Background::Transparent => [0.0; 4],
+            };
+        }
+    }
+    out
+}
+
+/// Draws `model` into a picture of `width`×`height`.
+pub fn render(
+    model: &Model,
+    textures: &Textures,
+    camera: &Camera,
+    settings: &Settings,
+    width: usize,
+    height: usize,
+) -> Image {
+    let (width, height) = (width.clamp(1, 8192), height.clamp(1, 8192));
+    let k = settings.antialias.clamp(1, 4);
+    let (w, h) = (width * k, height * k);
+    let (lo, hi) = model.bounds().unwrap_or(([-1.0; 3], [1.0; 3]));
+    let center = scale(add(lo, hi), 0.5);
+    let radius = dot(sub(hi, lo), sub(hi, lo)).sqrt().max(1e-3) / 2.0
+        + dot(sub(center, camera.target), sub(center, camera.target)).sqrt();
+    let transform = Transform::new(camera, settings, w as f32 / h as f32, radius);
+    let order = draw_order(model, settings);
+    let (sy, cy) = settings.light_yaw.sin_cos();
+    let (sp, cp) = settings.light_pitch.sin_cos();
+    let frame = Frame {
+        model,
+        textures,
+        settings,
+        eye: transform.eye,
+        light: norm([sy * cp, sp, cy * cp]),
+        right: transform.right,
+        up: transform.up,
+    };
+    let mut tris = Vec::new();
+    if settings.shading != Shading::Wireframe {
+        for &m in &order {
+            let mesh = &model.meshes[m];
+            let Some(material) = model.materials.get(mesh.material) else {
+                continue;
+            };
+            let cull = match settings.culling {
+                Culling::Material => material.cull,
+                Culling::TwoSided => Cull::Never,
+                Culling::Back => Cull::Back,
+                Culling::Front => Cull::Front,
+            };
+            if cull == Cull::Always {
+                continue;
+            }
+            for t in mesh.indices.chunks_exact(3) {
+                let verts = [
+                    prepare(mesh, t[0] as usize, &transform),
+                    prepare(mesh, t[1] as usize, &transform),
+                    prepare(mesh, t[2] as usize, &transform),
+                ];
+                for v in clip_near(verts) {
+                    let screen = v.map(|p| {
+                        let inv = 1.0 / p.clip[3];
+                        [
+                            (p.clip[0] * inv * 0.5 + 0.5) * w as f32,
+                            (0.5 - p.clip[1] * inv * 0.5) * h as f32,
+                            p.clip[2] * inv,
+                            inv,
+                        ]
+                    });
+                    let area = (screen[1][0] - screen[0][0]) * (screen[2][1] - screen[0][1])
+                        - (screen[1][1] - screen[0][1]) * (screen[2][0] - screen[0][0]);
+                    // y points down on screen, so a counter-clockwise face has a negative area
+                    let back = area > 0.0;
+                    if (cull == Cull::Back && back) || (cull == Cull::Front && !back) {
+                        continue;
+                    }
+                    let lod = triangle_lod(&screen, &v, material, textures);
+                    tris.push(Tri {
+                        v,
+                        s: screen,
+                        material: mesh.material,
+                        lod,
+                    });
+                }
+            }
+        }
+    }
+    let mut color = background(settings, w, h, k);
+    let mut depth = vec![1.0f32; w * h];
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 16);
+    let band_rows = h.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let (tris, frame) = (&tris, &frame);
+        for (i, (c, d)) in color
+            .chunks_mut(band_rows * w)
+            .zip(depth.chunks_mut(band_rows * w))
+            .enumerate()
+        {
+            scope.spawn(move || {
+                let mut band = Band {
+                    top: i * band_rows,
+                    width: w,
+                    color: c,
+                    depth: d,
+                };
+                for tri in tris {
+                    fill(&mut band, tri, frame);
+                }
+            });
+        }
+    });
+    for line in overlay_lines(model, &order, settings) {
+        draw_line(&line, &transform, w, h, k, &mut color, &depth);
+    }
+    finish(&color, w, width, height, k, settings)
+}
+
+/// Shrinks the drawn picture to its shown size and applies exposure and gamma.
+fn finish(
+    color: &[[f32; 4]],
+    w: usize,
+    width: usize,
+    height: usize,
+    k: usize,
+    settings: &Settings,
+) -> Image {
+    let inverse = 1.0 / settings.gamma.max(0.01);
+    let mut pixels = vec![[0u8; 4]; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = [0.0f32; 4];
+            for sy in 0..k {
+                for sx in 0..k {
+                    let c = color[(y * k + sy) * w + x * k + sx];
+                    // what shows of a covered sample counts, not of an empty one
+                    sum[0] += c[0] * c[3];
+                    sum[1] += c[1] * c[3];
+                    sum[2] += c[2] * c[3];
+                    sum[3] += c[3];
+                }
+            }
+            let a = sum[3] / (k * k) as f32;
+            let to = |v: f32| {
+                let v = if sum[3] > 0.0 { v / sum[3] } else { 0.0 };
+                let v = (v * settings.exposure).clamp(0.0, 1.0);
+                let v = if settings.gamma == 1.0 {
+                    v
+                } else {
+                    v.powf(inverse)
+                };
+                (v * 255.0).round() as u8
+            };
+            pixels[y * width + x] = [
+                to(sum[0]),
+                to(sum[1]),
+                to(sum[2]),
+                (a * 255.0).round() as u8,
+            ];
+        }
+    }
+    Image {
+        width,
+        height,
+        pixels,
+    }
+}
+
+/// A map's picture with the UV layout of `model`'s meshes that use it drawn over it.
+pub fn uv_layout(
+    model: &Model,
+    texture: &str,
+    image: Option<&Rgba>,
+    size: usize,
+    channel: Channel,
+) -> Image {
+    let (width, height) = match image {
+        Some(i) => {
+            let f = (size as f32 / i.width.max(i.height) as f32).max(0.01);
+            (
+                ((i.width as f32 * f) as usize).max(1),
+                ((i.height as f32 * f) as usize).max(1),
+            )
+        }
+        None => (size.max(1), size.max(1)),
+    };
+    let mut pixels = vec![[40, 40, 44, 255]; width * height];
+    if let Some(i) = image {
+        for y in 0..height {
+            for x in 0..width {
+                let p = i.get(x * i.width / width, y * i.height / height);
+                let c = pick_channel(
+                    [
+                        f32::from(p[0]) / 255.0,
+                        f32::from(p[1]) / 255.0,
+                        f32::from(p[2]) / 255.0,
+                        f32::from(p[3]) / 255.0,
+                    ],
+                    channel,
+                );
+                pixels[y * width + x] = [
+                    (c[0] * 255.0) as u8,
+                    (c[1] * 255.0) as u8,
+                    (c[2] * 255.0) as u8,
+                    255,
+                ];
+            }
+        }
+    }
+    for mesh in &model.meshes {
+        let Some(material) = model.materials.get(mesh.material) else {
+            continue;
+        };
+        for map in material
+            .maps
+            .iter()
+            .flatten()
+            .filter(|m| m.texture == texture)
+        {
+            let uvs = &mesh.uvs[map.uv_set];
+            if uvs.is_empty() {
+                continue;
+            }
+            for t in mesh.indices.chunks_exact(3) {
+                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                    let (ua, ub) = (
+                        map_uv(map, uvs[a as usize], true),
+                        map_uv(map, uvs[b as usize], true),
+                    );
+                    let px = |uv: [f32; 2]| {
+                        (
+                            uv[0].rem_euclid(1.0) * width as f32,
+                            (1.0 - uv[1].rem_euclid(1.0)) * height as f32,
+                        )
+                    };
+                    // lines that wrap around the picture are not drawn across it
+                    if (ua[0] - ub[0]).abs() >= 1.0 || (ua[1] - ub[1]).abs() >= 1.0 {
+                        continue;
+                    }
+                    if ua[0].floor() != ub[0].floor() || ua[1].floor() != ub[1].floor() {
+                        continue;
+                    }
+                    let ((x0, y0), (x1, y1)) = (px(ua), px(ub));
+                    let steps = (x1 - x0).abs().max((y1 - y0).abs()).ceil().max(1.0) as usize;
+                    for i in 0..=steps {
+                        let f = i as f32 / steps as f32;
+                        let (x, y) = (x0 + (x1 - x0) * f, y0 + (y1 - y0) * f);
+                        if (x as usize) < width && (y as usize) < height {
+                            pixels[y as usize * width + x as usize] = [255, 214, 90, 255];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Image {
+        width,
+        height,
+        pixels,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::{Material, Mesh, Model};
+
+    /// A square facing +Z, side 2, with a solid material.
+    fn square() -> Model {
+        let mut stage = Stage {
+            color_scale: 1.0,
+            alpha_scale: 1.0,
+            ..Stage::default()
+        };
+        stage.color_sources = [Source::Primary; 3];
+        stage.alpha_sources = [Source::Primary; 3];
+        let mut stages = [stage; 6];
+        for s in stages.iter_mut().skip(1) {
+            s.color_sources = [Source::Previous; 3];
+            s.alpha_sources = [Source::Previous; 3];
+        }
+        Model {
+            name: "square".into(),
+            meshes: vec![Mesh {
+                name: "a".into(),
+                material: 0,
+                visible: true,
+                positions: vec![
+                    [-1.0, -1.0, 0.0],
+                    [1.0, -1.0, 0.0],
+                    [1.0, 1.0, 0.0],
+                    [-1.0, 1.0, 0.0],
+                ],
+                normals: vec![[0.0, 0.0, 1.0]; 4],
+                colors: vec![[1.0, 0.0, 0.0, 1.0]; 4],
+                uvs: [
+                    vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                    Vec::new(),
+                    Vec::new(),
+                ],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                ..Mesh::default()
+            }],
+            materials: vec![Material {
+                name: "m".into(),
+                stages,
+                depth_test: true,
+                depth_write: true,
+                cull: Cull::Back,
+                ..Material::default()
+            }],
+            bones: Vec::new(),
+        }
+    }
+
+    fn flat() -> Settings {
+        Settings {
+            grid: false,
+            antialias: 1,
+            background: Background::Solid([0.0, 0.0, 1.0]),
+            ..Settings::default()
+        }
+    }
+
+    fn front(model: &Model) -> Camera {
+        Camera::framing(model).from(Viewpoint::Front)
+    }
+
+    #[test]
+    fn a_square_fills_the_middle_of_the_picture() {
+        let m = square();
+        let image = render(&m, &Textures::default(), &front(&m), &flat(), 64, 64);
+        assert_eq!(image.pixels[32 * 64 + 32], [255, 0, 0, 255]);
+        assert_eq!(image.pixels[0], [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn back_faces_follow_the_culling_setting() {
+        let m = square();
+        let behind = front(&m).from(Viewpoint::Back);
+        let image = render(&m, &Textures::default(), &behind, &flat(), 64, 64);
+        assert_eq!(image.pixels[32 * 64 + 32], [0, 0, 255, 255]);
+        let two = Settings {
+            culling: Culling::TwoSided,
+            ..flat()
+        };
+        let image = render(&m, &Textures::default(), &behind, &two, 64, 64);
+        assert_eq!(image.pixels[32 * 64 + 32], [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn hidden_meshes_and_the_transparent_background_are_kept_out() {
+        let m = square();
+        let mut s = flat();
+        s.hidden.insert(0);
+        s.background = Background::Transparent;
+        let image = render(&m, &Textures::default(), &front(&m), &s, 8, 8);
+        assert!(image.pixels.iter().all(|p| p[3] == 0));
+    }
+
+    #[test]
+    fn a_map_is_sampled_with_its_first_row_at_v_one() {
+        let mut m = square();
+        let mut image = Rgba::new(8, 8);
+        for x in 0..8 {
+            for y in 0..4 {
+                image.pixels[y * 8 + x] = [0, 255, 0, 255];
+            }
+            for y in 4..8 {
+                image.pixels[y * 8 + x] = [255, 255, 255, 255];
+            }
+        }
+        let mut t = Textures::default();
+        t.map.insert(
+            "t".into(),
+            Texture {
+                levels: vec![image],
+            },
+        );
+        m.materials[0].maps[0] = Some(TextureMap {
+            texture: "t".into(),
+            role: MapRole::Base,
+            mapping: Mapping::Uv,
+            uv_set: 0,
+            scale: [1.0; 2],
+            rotation: 0.0,
+            translation: [0.0; 2],
+            matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            wrap_u: Wrap::Repeat,
+            wrap_v: Wrap::Repeat,
+            linear_mag: false,
+            linear_min: false,
+            linear_mip: false,
+        });
+        m.materials[0].stages[0].color_sources = [Source::Texture(0); 3];
+        let image = render(&m, &t, &front(&m), &flat(), 64, 64);
+        let (top, bottom) = (image.pixels[24 * 64 + 32], image.pixels[40 * 64 + 32]);
+        assert_eq!(top, [0, 255, 0, 255]);
+        assert_eq!(bottom, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn combiners_compute_like_the_gpu() {
+        let mut stages = [Stage {
+            color_scale: 1.0,
+            alpha_scale: 1.0,
+            color_sources: [Source::Previous; 3],
+            alpha_sources: [Source::Previous; 3],
+            ..Stage::default()
+        }; 6];
+        stages[0].color_sources = [Source::Primary, Source::Constant, Source::Previous];
+        stages[0].color_combine = Combine::Modulate;
+        stages[0].color_scale = 2.0;
+        stages[0].constant = [0.5, 0.25, 1.0, 1.0];
+        stages[0].alpha_sources = [Source::Constant; 3];
+        let out = run_stages(
+            &stages,
+            [0.5, 1.0, 1.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            &[[0.0; 4]; 3],
+        );
+        assert_eq!(out, [0.5, 0.5, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn the_blue_channel_view_shows_one_channel() {
+        assert_eq!(
+            pick_channel([0.1, 0.2, 0.3, 0.4], Channel::Blue),
+            [0.3, 0.3, 0.3, 1.0]
+        );
+        assert_eq!(
+            pick_channel([0.1, 0.2, 0.3, 0.4], Channel::Alpha),
+            [0.4, 0.4, 0.4, 1.0]
+        );
+    }
+
+    #[test]
+    fn a_light_table_is_read_by_size_or_with_its_sign() {
+        let values: Vec<f32> = (0..256).map(|i| i as f32).collect();
+        let by_size = Lut {
+            absolute: true,
+            values: values.clone(),
+        };
+        assert_eq!(lut_value(&by_size, 0.5), 128.0);
+        assert_eq!(lut_value(&by_size, -0.5), 128.0);
+        assert_eq!(lut_value(&by_size, 1.0), 255.0);
+        let signed = Lut {
+            absolute: false,
+            values,
+        };
+        assert_eq!(lut_value(&signed, 0.5), 64.0);
+        assert_eq!(lut_value(&signed, -0.5), 192.0);
+        assert_eq!(lut_value(&signed, -1.0), 128.0);
+    }
+
+    #[test]
+    fn the_camera_turns_moves_and_stays_upright() {
+        let mut c = Camera {
+            target: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 10.0,
+        };
+        c.orbit(0.0, 100.0);
+        assert!(c.pitch < std::f32::consts::FRAC_PI_2);
+        let mut c = Camera {
+            target: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 10.0,
+        };
+        c.pan(0.5, 0.0);
+        // the camera looks along -Z; dragging right moves the target left of the picture
+        assert!((c.target[0] - 5.0).abs() < 1e-4 || (c.target[0] + 5.0).abs() < 1e-4);
+        c.zoom(0.5);
+        assert_eq!(c.distance, 5.0);
+        for s in Shading::ALL {
+            assert_eq!(Shading::parse(s.key()), Some(s));
+        }
+        assert_eq!(Viewpoint::parse("TOP"), Some(Viewpoint::Top));
+    }
+
+    #[test]
+    fn highlights_can_be_switched_off() {
+        let mut m = square();
+        m.materials[0].specular = [1.0; 4];
+        m.materials[0].fragment_lighting = true;
+        m.materials[0].stages[0].color_sources = [Source::FragmentSecondary; 3];
+        let on = Settings {
+            highlight: 1.0,
+            ..flat()
+        };
+        let off = Settings {
+            specular: false,
+            ..on.clone()
+        };
+        let c = front(&m);
+        let t = Textures::default();
+        let middle = |s: &Settings| render(&m, &t, &c, s, 32, 32).pixels[16 * 32 + 16];
+        assert!(middle(&on)[0] > 0);
+        assert_eq!(middle(&off)[0], 0);
+    }
+
+    #[test]
+    fn repeats_mirror_and_clamp() {
+        assert_eq!(wrap_coord(1.25, Wrap::Repeat, 4), Some(1));
+        assert_eq!(wrap_coord(-0.25, Wrap::Repeat, 4), Some(3));
+        assert_eq!(wrap_coord(1.25, Wrap::Mirror, 4), Some(2));
+        assert_eq!(wrap_coord(1.25, Wrap::ClampToEdge, 4), Some(3));
+        assert_eq!(wrap_coord(1.25, Wrap::ClampToBorder, 4), None);
+    }
+
+    #[test]
+    fn a_model_without_triangles_draws_only_the_background() {
+        let m = Model::default();
+        let image = render(
+            &m,
+            &Textures::default(),
+            &Camera::framing(&m),
+            &flat(),
+            4,
+            4,
+        );
+        assert!(image.pixels.iter().all(|p| *p == [0, 0, 255, 255]));
+    }
+}

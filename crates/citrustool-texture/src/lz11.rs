@@ -10,6 +10,16 @@ const MAX: usize = 64 << 20;
 
 /// The decompressed bytes.
 pub fn decompress(b: &[u8]) -> Result<Vec<u8>, TextureError> {
+    unpack(b, usize::MAX)
+}
+
+/// The first `limit` decompressed bytes (all of them when there are fewer); `b` may be cut off
+/// after the data that makes them.
+pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, TextureError> {
+    unpack(b, limit)
+}
+
+fn unpack(b: &[u8], limit: usize) -> Result<Vec<u8>, TextureError> {
     let bad = |why: &str| TextureError::format(WHAT, why);
     if b.first() != Some(&0x11) || b.len() < 4 {
         return Err(bad("no LZ11 header"));
@@ -28,6 +38,7 @@ pub fn decompress(b: &[u8]) -> Result<Vec<u8>, TextureError> {
     if size > MAX {
         return Err(bad("larger than 64 MiB"));
     }
+    let size = size.min(limit);
     let byte = |at: usize| b.get(at).copied().ok_or_else(|| bad("the data ends early"));
     let mut out = Vec::with_capacity(size);
     while out.len() < size {
@@ -174,6 +185,18 @@ mod tests {
     fn round_trip(data: &[u8]) {
         let packed = compress(data);
         assert_eq!(decompress(&packed).unwrap(), data, "{} bytes", data.len());
+    }
+
+    #[test]
+    fn a_prefix_stops_early_and_needs_only_its_part() {
+        let data: Vec<u8> = (0..4000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let packed = compress(&data);
+        assert_eq!(decompress_prefix(&packed, 100).unwrap(), data[..100]);
+        assert_eq!(
+            decompress_prefix(&packed[..packed.len() / 2], 100).unwrap(),
+            data[..100]
+        );
+        assert_eq!(decompress_prefix(&packed, 1 << 20).unwrap(), data);
     }
 
     #[test]
