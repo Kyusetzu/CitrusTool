@@ -255,3 +255,464 @@ pub fn project_with(files: &[(&str, Vec<u8>)]) -> tempfile::TempDir {
     }
     dir
 }
+
+/// A material for `layout_bytes`.
+#[derive(Debug, Clone)]
+pub struct TestMaterial {
+    pub name: &'static str,
+    pub black: [u8; 4],
+    pub colors: [[u8; 4]; 6],
+    /// Image index, the two wrap bytes.
+    pub maps: Vec<(u16, u8, u8)>,
+    pub transforms: Vec<[f32; 5]>,
+    /// UV set per coordinate.
+    pub coordinates: Vec<u8>,
+    pub stages: Vec<[u8; 12]>,
+    pub alpha_test: Option<(u8, f32)>,
+    pub blend: Option<[u8; 4]>,
+    pub texture_only: bool,
+}
+
+impl TestMaterial {
+    /// Black to white, without images.
+    pub fn plain(name: &'static str) -> TestMaterial {
+        TestMaterial {
+            name,
+            black: [0; 4],
+            colors: [[255; 4]; 6],
+            maps: Vec::new(),
+            transforms: Vec::new(),
+            coordinates: Vec::new(),
+            stages: Vec::new(),
+            alpha_test: None,
+            blend: None,
+            texture_only: false,
+        }
+    }
+
+    /// One image, clamped, nearest.
+    pub fn with_image(name: &'static str, image: u16) -> TestMaterial {
+        let mut m = TestMaterial::plain(name);
+        m.maps.push((image, 0, 0));
+        m.coordinates.push(0);
+        m
+    }
+}
+
+/// What a test pane is.
+#[derive(Debug, Clone)]
+pub enum TestKind {
+    Null,
+    Bounding,
+    Picture {
+        material: u16,
+        colors: [[u8; 4]; 4],
+    },
+    Text {
+        material: u16,
+        font: u16,
+        string: Vec<u16>,
+        size: [f32; 2],
+    },
+    /// Frames as (material, flip).
+    Window {
+        material: u16,
+        frames: Vec<(u16, u8)>,
+    },
+}
+
+/// A pane for `layout_bytes`, with its children.
+#[derive(Debug, Clone)]
+pub struct TestPane {
+    pub name: &'static str,
+    pub kind: TestKind,
+    /// The flags byte: bit 0 visible, bit 1 alpha from its parent.
+    pub flags: u8,
+    pub origin: u8,
+    pub alpha: u8,
+    pub translate: [f32; 3],
+    pub rotate: [f32; 3],
+    pub scale: [f32; 2],
+    pub size: [f32; 2],
+    pub children: Vec<TestPane>,
+}
+
+impl TestPane {
+    pub fn new(name: &'static str, kind: TestKind, size: [f32; 2]) -> TestPane {
+        TestPane {
+            name,
+            kind,
+            flags: 1,
+            origin: 4,
+            alpha: 255,
+            translate: [0.0; 3],
+            rotate: [0.0; 3],
+            scale: [1.0; 2],
+            size,
+            children: Vec::new(),
+        }
+    }
+
+    /// A white picture of material 0.
+    pub fn picture(name: &'static str, size: [f32; 2]) -> TestPane {
+        TestPane::new(
+            name,
+            TestKind::Picture {
+                material: 0,
+                colors: [[255; 4]; 4],
+            },
+            size,
+        )
+    }
+}
+
+fn section(out: &mut Vec<u8>, count: &mut u32, magic: &[u8; 4], body: &[u8]) {
+    out.extend_from_slice(magic);
+    out.extend(((body.len() + 8) as u32).to_le_bytes());
+    out.extend_from_slice(body);
+    *count += 1;
+}
+
+fn name_table(names: &[&str]) -> Vec<u8> {
+    let mut body = (names.len() as u32).to_le_bytes().to_vec();
+    let mut text = Vec::new();
+    for name in names {
+        body.extend(((4 * names.len() + text.len()) as u32).to_le_bytes());
+        text.extend(name.as_bytes());
+        text.push(0);
+    }
+    body.extend(text);
+    while body.len() % 4 != 0 {
+        body.push(0);
+    }
+    body
+}
+
+fn material_bytes(m: &TestMaterial) -> Vec<u8> {
+    let mut b = vec![0u8; 0x14];
+    b[..m.name.len()].copy_from_slice(m.name.as_bytes());
+    b.extend(m.black);
+    for c in m.colors {
+        b.extend(c);
+    }
+    let flags = m.maps.len() as u32
+        | (m.transforms.len() as u32) << 2
+        | (m.coordinates.len() as u32) << 4
+        | (m.stages.len() as u32) << 6
+        | u32::from(m.alpha_test.is_some()) << 9
+        | u32::from(m.blend.is_some()) << 10
+        | u32::from(m.texture_only) << 11;
+    b.extend(flags.to_le_bytes());
+    for &(image, s, t) in &m.maps {
+        b.extend(image.to_le_bytes());
+        b.extend([s, t]);
+    }
+    for t in &m.transforms {
+        for v in t {
+            b.extend(v.to_le_bytes());
+        }
+    }
+    for &c in &m.coordinates {
+        b.extend([0, c, 0, 0]);
+    }
+    for s in &m.stages {
+        b.extend(s);
+    }
+    if let Some((test, reference)) = m.alpha_test {
+        b.extend([test, 0, 0, 0]);
+        b.extend(reference.to_le_bytes());
+    }
+    if let Some(blend) = m.blend {
+        b.extend(blend);
+    }
+    b
+}
+
+fn surface_bytes(colors: &[[u8; 4]; 4], material: u16) -> Vec<u8> {
+    let mut b = Vec::new();
+    for c in colors {
+        b.extend(c);
+    }
+    b.extend(material.to_le_bytes());
+    b.extend([1, 0]);
+    for v in [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0] {
+        b.extend(v.to_le_bytes());
+    }
+    b
+}
+
+fn pane_sections(out: &mut Vec<u8>, count: &mut u32, p: &TestPane) {
+    let mut body = vec![p.flags, p.origin, p.alpha, 0];
+    let mut name = [0u8; 0x18];
+    name[..p.name.len()].copy_from_slice(p.name.as_bytes());
+    body.extend(name);
+    for v in p
+        .translate
+        .iter()
+        .chain(&p.rotate)
+        .chain(&p.scale)
+        .chain(&p.size)
+    {
+        body.extend(v.to_le_bytes());
+    }
+    let magic: &[u8; 4] = match &p.kind {
+        TestKind::Null => b"pan1",
+        TestKind::Bounding => b"bnd1",
+        TestKind::Picture { material, colors } => {
+            body.extend(surface_bytes(colors, *material));
+            b"pic1"
+        }
+        TestKind::Text {
+            material,
+            font,
+            string,
+            size,
+        } => {
+            let bytes = (string.len() + 1) * 2;
+            body.extend((bytes as u16).to_le_bytes());
+            body.extend((bytes as u16).to_le_bytes());
+            body.extend(material.to_le_bytes());
+            body.extend(font.to_le_bytes());
+            body.extend([4, 0, 0, 0]);
+            body.extend(116u32.to_le_bytes());
+            body.extend([255, 255, 255, 255, 255, 255, 255, 255]);
+            for v in [size[0], size[1], 0.0, 0.0] {
+                body.extend(v.to_le_bytes());
+            }
+            for u in string {
+                body.extend(u.to_le_bytes());
+            }
+            body.extend([0, 0]);
+            while body.len() % 4 != 0 {
+                body.push(0);
+            }
+            b"txt1"
+        }
+        TestKind::Window { material, frames } => {
+            for _ in 0..4 {
+                body.extend(0f32.to_le_bytes());
+            }
+            body.extend([frames.len() as u8, 0, 0, 0]);
+            let content = surface_bytes(&[[255; 4]; 4], *material);
+            // from the section's start: 8 + 0x60 to the end of this head
+            body.extend(0x68u32.to_le_bytes());
+            body.extend(((0x68 + content.len()) as u32).to_le_bytes());
+            let table_at = 0x68 + content.len();
+            body.extend(&content);
+            for i in 0..frames.len() {
+                body.extend(((table_at + 4 * frames.len() + 4 * i) as u32).to_le_bytes());
+            }
+            for (m, flip) in frames {
+                body.extend(m.to_le_bytes());
+                body.extend([*flip, 0]);
+            }
+            b"wnd1"
+        }
+    };
+    section(out, count, magic, &body);
+    if !p.children.is_empty() {
+        section(out, count, b"pas1", &[]);
+        for c in &p.children {
+            pane_sections(out, count, c);
+        }
+        section(out, count, b"pae1", &[]);
+    }
+}
+
+/// A BCLYT of `root` and its children on a canvas of `size`.
+pub fn layout_bytes(
+    size: [f32; 2],
+    images: &[&str],
+    fonts: &[&str],
+    materials: &[TestMaterial],
+    root: &TestPane,
+) -> Vec<u8> {
+    let mut sections = Vec::new();
+    let mut count = 0;
+    let mut lyt = 1u32.to_le_bytes().to_vec();
+    lyt.extend(size[0].to_le_bytes());
+    lyt.extend(size[1].to_le_bytes());
+    section(&mut sections, &mut count, b"lyt1", &lyt);
+    if !images.is_empty() {
+        section(&mut sections, &mut count, b"txl1", &name_table(images));
+    }
+    if !fonts.is_empty() {
+        section(&mut sections, &mut count, b"fnl1", &name_table(fonts));
+    }
+    if !materials.is_empty() {
+        let mut body = (materials.len() as u32).to_le_bytes().to_vec();
+        let parts: Vec<Vec<u8>> = materials.iter().map(material_bytes).collect();
+        let mut at = 12 + 4 * materials.len();
+        for p in &parts {
+            body.extend((at as u32).to_le_bytes());
+            at += p.len();
+        }
+        for p in &parts {
+            body.extend(p);
+        }
+        section(&mut sections, &mut count, b"mat1", &body);
+    }
+    pane_sections(&mut sections, &mut count, root);
+    // something this reader does not know
+    section(&mut sections, &mut count, b"usd1", &[1, 2, 3, 4]);
+    let total = 0x14 + sections.len();
+    let mut b = b"CLYT\xff\xfe\x14\x00".to_vec();
+    b.extend(0x0202_0000u32.to_le_bytes());
+    b.extend((total as u32).to_le_bytes());
+    b.extend(count.to_le_bytes());
+    b.extend(sections);
+    b
+}
+
+/// One curve for `anim_bytes`: map index, target, curve type (1 or 2), keys (frame, value, slope).
+pub type TestCurve = (u8, u8, u8, Vec<(f32, f32, f32)>);
+
+/// What `anim_bytes` animates: name, whether a material, tags of curves.
+pub type TestContent<'a> = (&'a str, bool, Vec<(&'a [u8; 4], Vec<TestCurve>)>);
+
+/// A BCLAN.
+pub fn anim_bytes(frames: u16, looped: bool, images: &[&str], contents: &[TestContent]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend(frames.to_le_bytes());
+    body.extend([u8::from(looped), 0]);
+    body.extend((images.len() as u16).to_le_bytes());
+    body.extend((contents.len() as u16).to_le_bytes());
+    let mut names = Vec::new();
+    let mut text = Vec::new();
+    for name in images {
+        names.extend(((4 * images.len() + text.len()) as u32).to_le_bytes());
+        text.extend(name.as_bytes());
+        text.push(0);
+    }
+    while text.len() % 4 != 0 {
+        text.push(0);
+    }
+    // from the section's start
+    let table = 8 + 12 + names.len() + text.len();
+    body.extend((table as u32).to_le_bytes());
+    body.extend(&names);
+    body.extend(&text);
+    let mut parts = Vec::new();
+    for (name, material, tags) in contents {
+        let mut c = vec![0u8; 0x14];
+        c[..name.len()].copy_from_slice(name.as_bytes());
+        c.extend([tags.len() as u8, u8::from(*material), 0, 0]);
+        let mut tag_parts: Vec<Vec<u8>> = Vec::new();
+        for (magic, curves) in tags {
+            let mut t = magic.to_vec();
+            t.extend([curves.len() as u8, 0, 0, 0]);
+            let mut curve_parts: Vec<Vec<u8>> = Vec::new();
+            for (index, target, kind, keys) in curves {
+                let mut k = vec![*index, *target, *kind, 0];
+                k.extend((keys.len() as u16).to_le_bytes());
+                k.extend([0, 0]);
+                k.extend(12u32.to_le_bytes());
+                for (frame, value, slope) in keys {
+                    k.extend(frame.to_le_bytes());
+                    if *kind == 1 {
+                        k.extend((*value as u16).to_le_bytes());
+                        k.extend([0, 0]);
+                    } else {
+                        k.extend(value.to_le_bytes());
+                        k.extend(slope.to_le_bytes());
+                    }
+                }
+                curve_parts.push(k);
+            }
+            let mut at = 8 + 4 * curve_parts.len();
+            for k in &curve_parts {
+                t.extend((at as u32).to_le_bytes());
+                at += k.len();
+            }
+            for k in &curve_parts {
+                t.extend(k);
+            }
+            tag_parts.push(t);
+        }
+        let mut at = 0x18 + 4 * tag_parts.len();
+        for t in &tag_parts {
+            c.extend((at as u32).to_le_bytes());
+            at += t.len();
+        }
+        for t in &tag_parts {
+            c.extend(t);
+        }
+        parts.push(c);
+    }
+    let mut at = table + 4 * parts.len();
+    for p in &parts {
+        body.extend((at as u32).to_le_bytes());
+        at += p.len();
+    }
+    for p in &parts {
+        body.extend(p);
+    }
+    let mut sections = Vec::new();
+    let mut count = 0;
+    section(&mut sections, &mut count, b"pat1", &[0; 8]);
+    section(&mut sections, &mut count, b"pai1", &body);
+    let total = 0x14 + sections.len();
+    let mut b = b"CLAN\xff\xfe\x14\x00".to_vec();
+    b.extend(0x0202_0000u32.to_le_bytes());
+    b.extend((total as u32).to_le_bytes());
+    b.extend(count.to_le_bytes());
+    b.extend(sections);
+    b
+}
+
+/// A BCFNT of A8 cells of 7×7 in one sheet of 16×16, 2 columns × 2 rows. Characters from `first` go
+/// to glyphs 0 to 3. Each cell is full; the advance is 8.
+pub fn font_bytes(first: u16) -> Vec<u8> {
+    let mut b = b"CFNT\xff\xfe\x14\x00".to_vec();
+    b.extend(0x0300_0000u32.to_le_bytes());
+    b.extend(0u32.to_le_bytes());
+    b.extend(4u32.to_le_bytes());
+    let finf = b.len();
+    let tglp = finf + 0x20;
+    let sheet_at = tglp + 0x20;
+    let sheet = pica::data_size(Format::A8, 16, 16, 1);
+    let cwdh = sheet_at + sheet;
+    let cmap = cwdh + 0x10 + 3 * 4 + 1;
+    b.extend(b"FINF");
+    b.extend(0x20u32.to_le_bytes());
+    b.extend([1, 10]);
+    b.extend(0u16.to_le_bytes());
+    b.extend([0, 7, 8, 1]);
+    b.extend(((tglp + 8) as u32).to_le_bytes());
+    b.extend(((cwdh + 8) as u32).to_le_bytes());
+    b.extend(((cmap + 8) as u32).to_le_bytes());
+    b.extend([7, 7, 6, 0]);
+    b.extend(b"TGLP");
+    b.extend(0u32.to_le_bytes());
+    b.extend([7, 7, 6, 7]);
+    b.extend((sheet as u32).to_le_bytes());
+    b.extend(1u16.to_le_bytes());
+    let a8 = (0..14)
+        .find(|&v| Format::from_pica(v) == Some(Format::A8))
+        .unwrap_or(0) as u16;
+    b.extend(a8.to_le_bytes());
+    b.extend(2u16.to_le_bytes());
+    b.extend(2u16.to_le_bytes());
+    b.extend(16u16.to_le_bytes());
+    b.extend(16u16.to_le_bytes());
+    b.extend((sheet_at as u32).to_le_bytes());
+    b.extend(vec![255u8; sheet]);
+    b.extend(b"CWDH");
+    b.extend(0u32.to_le_bytes());
+    b.extend(0u16.to_le_bytes());
+    b.extend(3u16.to_le_bytes());
+    b.extend(0u32.to_le_bytes());
+    for _ in 0..4 {
+        b.extend([0, 7, 8]);
+    }
+    b.push(0);
+    b.extend(b"CMAP");
+    b.extend(0u32.to_le_bytes());
+    b.extend(first.to_le_bytes());
+    b.extend((first + 3).to_le_bytes());
+    b.extend(0u16.to_le_bytes());
+    b.extend(0u16.to_le_bytes());
+    b.extend(0u32.to_le_bytes());
+    b.extend(0u16.to_le_bytes());
+    b
+}

@@ -15,7 +15,7 @@ use crate::{TextureError, cgfx, clim, darc, lz11};
 pub const ORIGINALS: &str = ".citrus/texture/original";
 
 /// The largest texture file read (the largest ACNL `.bcres` is a few MiB).
-const MAX_FILE: u64 = 64 << 20;
+pub(crate) const MAX_FILE: u64 = 64 << 20;
 
 /// How a file holds its textures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -107,17 +107,17 @@ struct Content {
 #[derive(Debug, Clone)]
 pub struct TextureProject {
     pub root: PathBuf,
-    folders: Vec<String>,
+    pub(crate) folders: Vec<String>,
 }
 
-fn io(path: &Path) -> impl Fn(std::io::Error) -> TextureError + '_ {
+pub(crate) fn io(path: &Path) -> impl Fn(std::io::Error) -> TextureError + '_ {
     move |source| TextureError::Io {
         path: path.to_path_buf(),
         source,
     }
 }
 
-fn read_bounded(path: &Path) -> Result<Vec<u8>, TextureError> {
+pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>, TextureError> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -132,7 +132,7 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, TextureError> {
     Ok(bytes)
 }
 
-fn write(target: &Path, bytes: &[u8], force: bool) -> Result<(), TextureError> {
+pub(crate) fn write(target: &Path, bytes: &[u8], force: bool) -> Result<(), TextureError> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(io(parent))?;
     }
@@ -149,7 +149,7 @@ fn write(target: &Path, bytes: &[u8], force: bool) -> Result<(), TextureError> {
 }
 
 /// The files below `dir` (project-relative paths), without following links.
-fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+pub(crate) fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -205,8 +205,16 @@ fn head_of(path: &Path, len: u64) -> Vec<u8> {
     head
 }
 
-fn head(path: &Path) -> Vec<u8> {
+pub(crate) fn head(path: &Path) -> Vec<u8> {
     head_of(path, 0x40)
+}
+
+/// The bytes for the disk of a file of `holder`: packed again if it was.
+pub(crate) fn lz11_again(holder: Holder, bytes: Vec<u8>) -> Vec<u8> {
+    match holder {
+        Holder::PackedDarc | Holder::PackedCgfx => lz11::compress(&bytes),
+        _ => bytes,
+    }
 }
 
 /// The BCLIM images of a DARC as (path in the archive, file entry).
@@ -279,7 +287,7 @@ impl TextureProject {
     }
 
     /// The file at `path`, if the path is one of the RomFS and stays in the project.
-    fn checked_path(&self, path: &str) -> Result<PathBuf, TextureError> {
+    pub(crate) fn checked_path(&self, path: &str) -> Result<PathBuf, TextureError> {
         let refuse = || TextureError::NotTexture(path.to_string());
         if path.contains('\\')
             || path.starts_with('/')
@@ -297,7 +305,7 @@ impl TextureProject {
     }
 
     /// `full`, refused unless it stays inside the project: no link on the way out of it.
-    fn inside(&self, full: &Path, path: &str) -> Result<PathBuf, TextureError> {
+    pub(crate) fn inside(&self, full: &Path, path: &str) -> Result<PathBuf, TextureError> {
         let refuse = || TextureError::NotTexture(path.to_string());
         if std::fs::symlink_metadata(full).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(refuse());
@@ -312,14 +320,14 @@ impl TextureProject {
         }
     }
 
-    fn read(&self, path: &str) -> Result<(Holder, Vec<u8>), TextureError> {
+    pub(crate) fn read(&self, path: &str) -> Result<(Holder, Vec<u8>), TextureError> {
         let holder = self.holder(path)?;
         let bytes = read_bounded(&self.inside(&self.root.join(path), path)?)?;
         Ok((holder, bytes))
     }
 
     /// The DARC bytes of a file (unpacked when it is LZ11-packed).
-    fn archive(holder: Holder, bytes: Vec<u8>) -> Result<Vec<u8>, TextureError> {
+    pub(crate) fn archive(holder: Holder, bytes: Vec<u8>) -> Result<Vec<u8>, TextureError> {
         match holder {
             Holder::PackedDarc | Holder::PackedCgfx => lz11::decompress(&bytes),
             _ => Ok(bytes),

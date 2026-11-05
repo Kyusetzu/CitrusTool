@@ -162,29 +162,7 @@ pub enum Source {
     Previous,
 }
 
-/// How a stage combines its three inputs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Combine {
-    #[default]
-    Replace,
-    Modulate,
-    Add,
-    AddSigned,
-    Interpolate,
-    Subtract,
-    Dot3Rgb,
-    Dot3Rgba,
-    MultAdd,
-    AddMult,
-}
-
-/// One input's channel choice: the operand of a combiner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Operand {
-    /// 0 colour (or alpha for the alpha path), 1 alpha, 2 red, 3 green, 4 blue.
-    pub channel: u8,
-    pub invert: bool,
-}
+pub use citrustool_texture::combine::{Combine, Operand};
 
 /// One of the six fragment stages.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

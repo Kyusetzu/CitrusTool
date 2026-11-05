@@ -3,11 +3,19 @@
 //! DARC archives, LZ11), and exports and imports them as a folder of PNG files. Front ends hold
 //! no format logic; they call this crate.
 
+pub mod apng;
+pub mod bcfnt;
 pub mod cgfx;
 pub mod clim;
+pub mod combine;
 pub mod darc;
 pub mod etc1;
 pub mod folder;
+pub mod layout;
+pub mod layout_anim;
+pub mod layout_draw;
+pub mod layout_patch;
+pub mod layout_project;
 pub mod lz11;
 pub mod pica;
 pub mod project;

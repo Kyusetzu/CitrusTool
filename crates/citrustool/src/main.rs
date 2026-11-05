@@ -7,7 +7,7 @@ use citrustool::keys_cmd::ExportFormat;
 use citrustool::{
     audio_cmd, build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, files_cmd, info_cmd,
     is_cancelled, keys_cmd, layeredfs_cmd, model_cmd, new_cmd, send_cmd, signals, text_cmd,
-    texture_cmd, verify_cmd,
+    layout_cmd, texture_cmd, verify_cmd,
 };
 
 #[derive(Parser)]
@@ -290,6 +290,97 @@ enum TextureCommand {
         project: PathBuf,
         #[arg(value_name = "FILE")]
         file: String,
+    },
+    /// Layouts: the screens of a game's menus
+    #[command(subcommand)]
+    Layout(LayoutCommand),
+}
+
+#[derive(Subcommand)]
+enum LayoutCommand {
+    /// The archives with layouts, or with ARCHIVE the layouts in it
+    List {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// An archive (project-relative path)
+        #[arg(value_name = "ARCHIVE")]
+        archive: Option<String>,
+    },
+    /// A layout's panes as a tree
+    Panes {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// A layout: archive::path/in/it.bclyt
+        #[arg(value_name = "LAYOUT")]
+        layout: String,
+    },
+    /// A layout's animations
+    Anims {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "LAYOUT")]
+        layout: String,
+    },
+    /// Draw a layout to a PNG, with --all-frames an animated one
+    Render {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "LAYOUT")]
+        layout: String,
+        /// The PNG to write
+        #[arg(short, long, value_name = "FILE")]
+        output: PathBuf,
+        /// An animation, by the name `anims` lists
+        #[arg(long, value_name = "NAME")]
+        anim: Option<String>,
+        /// The animation's frame to draw
+        #[arg(long, value_name = "N", conflicts_with = "all_frames")]
+        frame: Option<f32>,
+        /// All of the animation's frames, as an animated PNG
+        #[arg(long, requires = "anim")]
+        all_frames: bool,
+    },
+    /// Change a pane or a material's colour: shows what changes, writes with --apply
+    Edit {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "LAYOUT")]
+        layout: String,
+        /// The pane to change
+        #[arg(long, value_name = "NAME", required_unless_present = "material")]
+        pane: Option<String>,
+        #[arg(long, allow_negative_numbers = true)]
+        x: Option<f32>,
+        #[arg(long, allow_negative_numbers = true)]
+        y: Option<f32>,
+        /// Around the screen's axis, in degrees
+        #[arg(long, allow_negative_numbers = true)]
+        turn: Option<f32>,
+        #[arg(long, allow_negative_numbers = true)]
+        scale_x: Option<f32>,
+        #[arg(long, allow_negative_numbers = true)]
+        scale_y: Option<f32>,
+        #[arg(long)]
+        width: Option<f32>,
+        #[arg(long)]
+        height: Option<f32>,
+        /// Opacity, 0 to 255
+        #[arg(long)]
+        alpha: Option<u8>,
+        #[arg(long)]
+        visible: Option<bool>,
+        /// The pane's colours at all corners, as RRGGBBAA
+        #[arg(long, value_name = "RRGGBBAA")]
+        color: Option<String>,
+        /// The material whose colour to change
+        #[arg(long, value_name = "NAME", conflicts_with = "pane", requires = "slot")]
+        material: Option<String>,
+        /// Which of its colours: black, white or 2 to 6
+        #[arg(long, value_name = "WHICH", requires = "color")]
+        slot: Option<String>,
+        /// Write the change
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -1017,6 +1108,62 @@ fn run_texture(command: TextureCommand) -> anyhow::Result<()> {
             apply,
         } => texture_cmd::run_import(&project, &folder, apply),
         TextureCommand::Restore { project, file } => texture_cmd::run_restore(&project, &file),
+        TextureCommand::Layout(command) => run_layout(command),
+    }
+}
+
+fn run_layout(command: LayoutCommand) -> anyhow::Result<()> {
+    match command {
+        LayoutCommand::List { project, archive } => {
+            layout_cmd::run_list(&project, archive.as_deref())
+        }
+        LayoutCommand::Panes { project, layout } => layout_cmd::run_panes(&project, &layout),
+        LayoutCommand::Anims { project, layout } => layout_cmd::run_anims(&project, &layout),
+        LayoutCommand::Render {
+            project,
+            layout,
+            output,
+            anim,
+            frame,
+            all_frames,
+        } => layout_cmd::run_render(&project, &layout, &output, anim.as_deref(), frame, all_frames),
+        LayoutCommand::Edit {
+            project,
+            layout,
+            pane,
+            x,
+            y,
+            turn,
+            scale_x,
+            scale_y,
+            width,
+            height,
+            alpha,
+            visible,
+            color,
+            material,
+            slot,
+            apply,
+        } => layout_cmd::run_edit(
+            &project,
+            &layout,
+            layout_cmd::EditFlags {
+                pane,
+                x,
+                y,
+                turn,
+                scale_x,
+                scale_y,
+                width,
+                height,
+                alpha,
+                visible,
+                color,
+                material,
+                slot,
+            },
+            apply,
+        ),
     }
 }
 

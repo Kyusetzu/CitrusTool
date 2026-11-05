@@ -21,6 +21,7 @@ pub mod plain_cmd;
 pub mod send_cmd;
 pub mod signals;
 pub mod text_cmd;
+pub mod layout_cmd;
 pub mod texture_cmd;
 pub mod verify_cmd;
 
