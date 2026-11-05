@@ -104,11 +104,7 @@ pub fn run_import(dir: &Path, folder_path: &Path, apply: bool) -> Result<()> {
 
 pub fn run_restore(dir: &Path, file: &str) -> Result<()> {
     let project = open(dir)?;
-    let also = dir
-        .join(citrustool_model::project::ORIGINALS)
-        .join(file)
-        .is_file()
-        .then_some("CitrusTool-Model");
+    let also = crate::front::other_original(dir, file, "CitrusTool-Texture");
     print(restore_line(file, project.restore(file)?, also))
 }
 

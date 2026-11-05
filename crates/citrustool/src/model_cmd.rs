@@ -460,9 +460,7 @@ pub fn run_import(
 /// Puts a changed file back.
 pub fn restore_model(dir: &Path, file: &str) -> Result<String> {
     let project = ModelProject::open(dir)?;
-    let also = project
-        .texture_changed(file)
-        .then_some("CitrusTool-Texture");
+    let also = crate::front::other_original(dir, file, "CitrusTool-Model");
     Ok(restore_line(file, project.restore(file)?, also))
 }
 

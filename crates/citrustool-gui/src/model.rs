@@ -324,11 +324,10 @@ type LoadSlot = Arc<Mutex<Option<Result<Loaded, String>>>>;
 
 /// A shader in the Files view: its text, changed or not.
 pub struct OpenShader {
+    pub project: PathBuf,
     pub path: String,
     pub program: usize,
     pub programs: usize,
-    /// The file's bytes.
-    pub bytes: Vec<u8>,
     pub saved_text: String,
     pub text: String,
     pub status: Option<Status>,
@@ -344,10 +343,10 @@ impl OpenShader {
             .ok_or("this file holds no such shader")?;
         let text = shader::listing(&bytes, p);
         Ok(OpenShader {
+            project: models.root().to_path_buf(),
             path: path.to_string(),
             program,
             programs: programs.len(),
-            bytes,
             saved_text: text.clone(),
             text,
             status: None,
@@ -358,19 +357,20 @@ impl OpenShader {
         self.text != self.saved_text
     }
 
-    /// Writes the text to the project; a text that does not assemble changes nothing.
+    /// Writes the text to the project, over the file as it is now: another tool may have changed
+    /// the rest of it. A text that does not assemble changes nothing.
     pub fn save(&mut self, models: &ModelProject) {
         use citrustool_model::shader;
-        let programs = shader::programs(&self.bytes);
-        let Some(p) = programs.get(self.program) else {
-            return;
-        };
-        let mut new = self.bytes.clone();
-        let result = shader::write_listing(&mut new, p, &self.text)
-            .and_then(|()| models.save_shader(&self.path, &new));
+        let result = models.shader_bytes(&self.path).and_then(|mut bytes| {
+            let programs = shader::programs(&bytes);
+            let p = *programs
+                .get(self.program)
+                .ok_or_else(|| citrustool_model::ModelError::NotModel(self.path.clone()))?;
+            shader::write_listing(&mut bytes, &p, &self.text)?;
+            models.save_shader(&self.path, &bytes)
+        });
         self.status = Some(match result {
             Ok(_) => {
-                self.bytes = new;
                 self.saved_text = self.text.clone();
                 Status::Info("Saved to the project; Restore original brings the file back".into())
             }
@@ -381,9 +381,13 @@ impl OpenShader {
 
 /// A particle file's emitters in the Files view.
 pub struct OpenEmitters {
+    pub project: PathBuf,
     pub path: String,
+    pub stamp: Option<std::time::SystemTime>,
     pub list: Vec<(citrustool_texture::ptcl::Emitter, Vec<u32>)>,
     pub chosen: usize,
+    /// A word being dragged: written when the drag ends.
+    pub pending: Option<(usize, u32)>,
     pub status: Option<Status>,
 }
 
@@ -882,10 +886,7 @@ impl ModelPane {
         let Some(open) = self.open.as_mut() else {
             return;
         };
-        let also = self
-            .models
-            .texture_changed(&open.path)
-            .then_some("CitrusTool-Texture");
+        let also = citrustool::front::other_original(&self.project, &open.path, "CitrusTool-Model");
         open.status = Some(match self.models.restore(&open.path) {
             Ok(done) => Status::Info(
                 citrustool::front::restore_line(&open.path, done, also)
@@ -1284,6 +1285,15 @@ impl GuiState {
     }
 
     /// The model pane of the project in view.
+    /// A shader with changes not saved, if any.
+    pub fn unsaved_shader(&self) -> Option<String> {
+        self.shader
+            .as_ref()
+            .filter(|s| s.unsaved())
+            .map(|s| s.path.clone())
+            .or_else(|| self.shader_drafts.keys().next().map(|k| k.1.clone()))
+    }
+
     pub fn model_pane(&mut self) -> Option<&mut ModelPane> {
         let project = self.text_project()?;
         if !self.model_panes.iter().any(|t| t.project == project) {

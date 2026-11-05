@@ -361,3 +361,38 @@ fn emitters_list_and_a_word_changes_with_apply() {
         .success();
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
 }
+
+#[test]
+fn restoring_says_when_another_tool_changed_the_file_too() {
+    let p = project();
+    citrustool()
+        .args(["texture", "restore"])
+        .arg(p.path())
+        .arg(LAYOUT)
+        .assert()
+        .success();
+    let path = LAYOUT;
+    // what the other tools leave behind when they first change a file
+    for (tool, originals) in [
+        ("CitrusTool-Audio", citrustool_audio::project::ORIGINALS),
+        ("CitrusTool-Model", citrustool_model::project::ORIGINALS),
+    ] {
+        let kept = p.path().join(originals).join(path);
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, b"x").unwrap();
+        let mine = p
+            .path()
+            .join(citrustool_texture::project::ORIGINALS)
+            .join(path);
+        std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+        std::fs::write(&mine, std::fs::read(p.path().join(path)).unwrap()).unwrap();
+        citrustool()
+            .args(["texture", "restore"])
+            .arg(p.path())
+            .arg(path)
+            .assert()
+            .success()
+            .stdout(contains(tool));
+        std::fs::remove_file(&kept).unwrap();
+    }
+}

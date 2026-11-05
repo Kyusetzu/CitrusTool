@@ -244,11 +244,8 @@ pub fn run_replace(dir: &Path, item: &str, source: Option<&Path>, flags: &EditFl
 
 pub fn run_restore(dir: &Path, file: &str) -> Result<()> {
     let project = open(dir)?;
-    print(if project.restore(file)? {
-        restore_line(file, true, None)
-    } else {
-        restore_line(file, false, None)
-    })
+    let also = crate::front::other_original(dir, file, "CitrusTool-Audio");
+    print(restore_line(file, project.restore(file)?, also))
 }
 
 #[cfg(test)]

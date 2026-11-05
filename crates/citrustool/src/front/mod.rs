@@ -15,6 +15,19 @@ pub fn restore_line(file: &str, restored: bool, also: Option<&str>) -> String {
     }
 }
 
+/// Which other tool changed the file too and keeps an original of its own: a banner goes through
+/// three of them, a model file through two.
+pub fn other_original(root: &std::path::Path, file: &str, own: &str) -> Option<&'static str> {
+    [
+        ("CitrusTool-Texture", citrustool_texture::project::ORIGINALS),
+        ("CitrusTool-Model", citrustool_model::project::ORIGINALS),
+        ("CitrusTool-Audio", citrustool_audio::project::ORIGINALS),
+    ]
+    .into_iter()
+    .find(|(tool, originals)| *tool != own && root.join(originals).join(file).is_file())
+    .map(|(tool, _)| tool)
+}
+
 pub mod actions;
 pub mod audio;
 pub mod files;

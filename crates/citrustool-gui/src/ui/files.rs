@@ -263,7 +263,8 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             }
             Some(node) if !node.dir && is_model(&node.path) => {
                 // a few model files hold shaders of their own
-                let (shaders, particles) = match state.shader_counts.get(&node.path) {
+                let key = (project.clone(), node.path.clone());
+                let (shaders, particles) = match state.shader_counts.get(&key) {
                     Some(&counts) => counts,
                     None => {
                         let bytes = state
@@ -274,7 +275,7 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                             citrustool_model::shader::programs(&bytes).len(),
                             citrustool_model::cgfx::particle_names(&bytes).map_or(0, |n| n.len()),
                         );
-                        state.shader_counts.insert(node.path.clone(), counts);
+                        state.shader_counts.insert(key, counts);
                         counts
                     }
                 };

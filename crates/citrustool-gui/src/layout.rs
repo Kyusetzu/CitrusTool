@@ -644,13 +644,8 @@ impl LayoutPane {
         let Some(path) = self.open.as_ref().map(|o| o.path.clone()) else {
             return;
         };
-        let also = self
-            .textures
-            .root
-            .join(citrustool_model::project::ORIGINALS)
-            .join(&path)
-            .is_file()
-            .then_some("CitrusTool-Model");
+        let also =
+            citrustool::front::other_original(&self.textures.root, &path, "CitrusTool-Texture");
         let status = match self.textures.restore(&path) {
             Ok(done) => Status::Info(
                 citrustool::front::restore_line(&path, done, also)

@@ -338,15 +338,31 @@ pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: 
     let Some(models) = state.model_pane().map(|m| m.models.clone()) else {
         return false;
     };
-    if state.shader.as_ref().is_none_or(|s| s.path != path) {
+    let project = models.root().to_path_buf();
+    if state
+        .shader
+        .as_ref()
+        .is_none_or(|s| s.path != path || s.project != project)
+    {
         match crate::model::OpenShader::open(&models, path, 0) {
-            Ok(open) => state.shader = Some(open),
+            Ok(mut open) => {
+                stash_shader(state);
+                if let Some(text) =
+                    state
+                        .shader_drafts
+                        .remove(&(project.clone(), path.to_string(), 0))
+                {
+                    open.text = text;
+                }
+                state.shader = Some(open);
+            }
             Err(why) => {
                 ui.label(RichText::new(format!("This shader cannot be read: {why}")).color(p.warn));
                 return true;
             }
         }
     }
+    let mut program_choice = None;
     let Some(open) = state.shader.as_mut() else {
         return true;
     };
@@ -369,10 +385,8 @@ pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: 
                     ui.selectable_value(&mut program, i, format!("{}", i + 1));
                 }
             });
-        if program != open.program
-            && let Ok(new) = crate::model::OpenShader::open(&models, path, program)
-        {
-            *open = new;
+        if program != open.program {
+            program_choice = Some(program);
         }
     }
     ui.label(
@@ -415,6 +429,9 @@ pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: 
             Ok(_) => Status::Info("Restored as unpacked".into()),
             Err(err) => Status::Error(format!("Not restored: {err}")),
         };
+        state
+            .shader_drafts
+            .retain(|k, _| k.0 != project || k.1 != path);
         if let Ok(mut new) = crate::model::OpenShader::open(&models, path, 0) {
             new.status = Some(status);
             *open = new;
@@ -429,7 +446,28 @@ pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: 
         }
         None => {}
     }
+    if let Some(program) = program_choice
+        && let Ok(mut new) = crate::model::OpenShader::open(&models, path, program)
+    {
+        stash_shader(state);
+        if let Some(text) = state
+            .shader_drafts
+            .remove(&(project, path.to_string(), program))
+        {
+            new.text = text;
+        }
+        state.shader = Some(new);
+    }
     true
+}
+
+/// Keeps what is not saved of the open shader.
+fn stash_shader(state: &mut GuiState) {
+    if let Some(old) = state.shader.take().filter(|s| s.unsaved()) {
+        state
+            .shader_drafts
+            .insert((old.project, old.path, old.program), old.text);
+    }
 }
 
 /// A particle file's emitters in the Files view: what they are, and their words.
@@ -437,13 +475,29 @@ pub(super) fn emitters_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path
     let Some(textures) = state.texture_pane().map(|t| t.textures.clone()) else {
         return false;
     };
-    if state.emitters.as_ref().is_none_or(|e| e.path != path) {
+    let stamp = std::fs::metadata(textures.root.join(path))
+        .and_then(|m| m.modified())
+        .ok();
+    // read again when another tool or a restore changed the file
+    if state
+        .emitters
+        .as_ref()
+        .is_none_or(|e| e.path != path || e.project != textures.root || e.stamp != stamp)
+    {
         match textures.emitters(path) {
             Ok(list) => {
+                let chosen = state
+                    .emitters
+                    .as_ref()
+                    .filter(|e| e.path == path && e.project == textures.root)
+                    .map_or(0, |e| e.chosen);
                 state.emitters = Some(crate::model::OpenEmitters {
+                    project: textures.root.clone(),
                     path: path.to_string(),
+                    stamp,
                     list,
-                    chosen: 0,
+                    chosen,
+                    pending: None,
                     status: None,
                 });
             }
@@ -492,6 +546,7 @@ pub(super) fn emitters_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path
             .color(p.warn),
     );
     let mut change = None;
+    let mut pending = open.pending;
     egui::ScrollArea::vertical()
         .id_salt(("emitter-words", path, open.chosen))
         .max_height((ui.available_height() - 40.0).max(100.0))
@@ -504,10 +559,20 @@ pub(super) fn emitters_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path
                         ui.label(format!("0x{w:08x} (places the image)"));
                         return;
                     }
-                    let mut bits = *w;
+                    let mut bits = match pending {
+                        Some((word, bits)) if word == i => bits,
+                        _ => *w,
+                    };
                     let edit = egui::DragValue::new(&mut bits).hexadecimal(8, false, false);
-                    if ui.add(edit).labelled_by(name.id).changed() {
-                        change = Some((i, bits));
+                    let response = ui.add(edit).labelled_by(name.id);
+                    if response.changed() {
+                        pending = Some((i, bits));
+                    }
+                    // written when the hand lets go: each step of a drag is no change of its own
+                    if (response.drag_stopped() || response.lost_focus())
+                        && pending.is_some_and(|(word, _)| word == i)
+                    {
+                        change = pending.take();
                     }
                     ui.label(
                         RichText::new(format!("{}", f32::from_bits(*w)))
@@ -516,6 +581,7 @@ pub(super) fn emitters_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path
                 });
             }
         });
+    open.pending = pending;
     if let Some((word, value)) = change {
         open.status = Some(
             match textures.set_emitter_word(path, open.chosen, word, value) {
@@ -526,6 +592,9 @@ pub(super) fn emitters_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path
         if let Ok(list) = textures.emitters(path) {
             open.list = list;
         }
+        open.stamp = std::fs::metadata(textures.root.join(path))
+            .and_then(|m| m.modified())
+            .ok();
     }
     match &open.status {
         Some(Status::Info(line)) => {
@@ -2711,5 +2780,107 @@ mod tests {
         h.get_by_label("3 emitters");
         h.get_by_label("Image 8×8 LA8");
         assert_eq!(h.state().emitters.as_ref().unwrap().list.len(), 3);
+    }
+
+    #[test]
+    fn a_shader_saved_keeps_what_another_tool_changed_since() {
+        let f = super::super::tests::fixture();
+        let path = "0000/romfs/shader/a.shbin";
+        let file = f.dir.path().join("project").join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut bytes = b"DVLB".to_vec();
+        for v in [1u32, 0] {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend(b"DVLP");
+        for v in [0u32, 0x18, 1, 0x1C, 0, 0x22 << 26] {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend([0; 8]);
+        std::fs::write(&file, &bytes).unwrap();
+        let models =
+            citrustool_model::project::ModelProject::open(&f.dir.path().join("project")).unwrap();
+        let mut open = crate::model::OpenShader::open(&models, path, 0).unwrap();
+        // something else in the file changes after it was opened
+        let mut other = bytes.clone();
+        let last = other.len() - 1;
+        other[last] = 9;
+        std::fs::write(&file, &other).unwrap();
+        open.text = open.text.replace("end", "nop");
+        open.save(&models);
+        let now = std::fs::read(&file).unwrap();
+        assert_eq!(now[last], 9, "kept");
+        assert_ne!(now, other);
+    }
+
+    #[test]
+    fn a_shader_left_keeps_its_text_and_closing_says_so() {
+        let f = super::super::tests::fixture();
+        let path = "0000/romfs/shader/a.shbin";
+        let file = f.dir.path().join("project").join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file.with_file_name("b.txt"), b"x").unwrap();
+        let mut bytes = b"DVLB".to_vec();
+        for v in [1u32, 0] {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend(b"DVLP");
+        for v in [0u32, 0x18, 1, 0x1C, 0, 0x22 << 26] {
+            bytes.extend(v.to_le_bytes());
+        }
+        std::fs::write(&file, &bytes).unwrap();
+        std::fs::write(file.with_file_name("c.shbin"), &bytes).unwrap();
+        let mut h = super::super::tests::harness(super::super::tests::state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("a.shbin").click();
+        h.run();
+        h.state_mut().shader.as_mut().unwrap().text = "code:\n0000: nop\ndesc:\n".into();
+        h.run();
+        h.get_by_label("c.shbin").click();
+        h.run();
+        assert_eq!(
+            h.state().shader.as_ref().unwrap().path,
+            "0000/romfs/shader/c.shbin"
+        );
+        assert_eq!(h.state().unsaved_shader().as_deref(), Some(path));
+        assert!(matches!(
+            crate::close_step(h.state_mut(), true),
+            crate::CloseStep::Hold
+        ));
+        h.get_by_label("a.shbin").click();
+        h.run();
+        assert!(h.state().shader.as_ref().unwrap().text.contains("nop"));
+    }
+
+    #[test]
+    fn shaders_and_emitters_of_another_project_are_not_taken_for_this_ones() {
+        let f = super::super::tests::fixture();
+        let path = "0000/romfs/shader/a.shbin";
+        let file = f.dir.path().join("project").join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut bytes = b"DVLB".to_vec();
+        for v in [1u32, 0] {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend(b"DVLP");
+        for v in [0u32, 0x18, 1, 0x1C, 0, 0x22 << 26] {
+            bytes.extend(v.to_le_bytes());
+        }
+        std::fs::write(&file, &bytes).unwrap();
+        let mut h = super::super::tests::harness(super::super::tests::state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("a.shbin").click();
+        h.run();
+        // the state of a same-named file from elsewhere
+        {
+            let open = h.state_mut().shader.as_mut().unwrap();
+            open.project = "/somewhere/else".into();
+            open.saved_text = "from elsewhere".into();
+            open.text = "from elsewhere".into();
+        }
+        h.run();
+        assert!(h.state().shader.as_ref().unwrap().text.contains("end"));
     }
 }

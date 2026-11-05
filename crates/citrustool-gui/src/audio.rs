@@ -536,9 +536,13 @@ impl AudioPane {
         let Some(path) = self.open.as_ref().map(|o| o.path.clone()) else {
             return;
         };
+        let also = citrustool::front::other_original(&self.project, &path, "CitrusTool-Audio");
         self.status = Some(match self.audio.restore(&path) {
-            Ok(true) => Status::Info(format!("Restored {path} as unpacked")),
-            Ok(false) => Status::Info(format!("{path} is as unpacked already")),
+            Ok(done) => Status::Info(
+                citrustool::front::restore_line(&path, done, also)
+                    .trim()
+                    .to_string(),
+            ),
             Err(err) => Status::Error(format!("Not restored: {err}")),
         });
         self.reload();

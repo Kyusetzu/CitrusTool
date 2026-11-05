@@ -304,11 +304,12 @@ pub fn apply(bytes: &[u8], edits: &[FlowEdit]) -> Result<Vec<u8>, TextError> {
                 target,
             } => {
                 let this = node(n)?;
-                if this.kind != Kind::Branch || case >= usize::from(this.b) {
+                let place = usize::from(this.c) + case;
+                if this.kind != Kind::Branch || case >= usize::from(this.b) || place >= p.cases {
                     return Err(bad(format!("node {n} has no case {case}")));
                 }
                 target_ok(&p, target)?;
-                put(&mut out, case_at(&p, usize::from(this.c) + case), target)?;
+                put(&mut out, case_at(&p, place), target)?;
             }
             FlowEdit::Values {
                 node: n,
@@ -583,5 +584,22 @@ mod tests {
             }
         }
         assert!(read(&b[..0x10]).is_err());
+    }
+
+    #[test]
+    fn a_case_outside_the_table_is_refused_even_when_the_branch_says_it_has_it() {
+        let mut b = sample();
+        // the branch claims more cases than the table holds
+        let f = place(&b).unwrap();
+        let at = node_at(&f, 1);
+        b[at + 0xC..at + 0xE].copy_from_slice(&9u16.to_le_bytes());
+        let before = b.clone();
+        let edit = FlowEdit::Case {
+            node: 1,
+            case: 5,
+            target: 0,
+        };
+        assert!(apply(&b, &[edit]).is_err());
+        assert_eq!(b, before);
     }
 }

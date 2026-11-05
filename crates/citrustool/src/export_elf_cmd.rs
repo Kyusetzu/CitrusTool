@@ -55,6 +55,9 @@ pub(crate) fn export_elf_text(
     if input.is_file()
         && let Some(bytes) = cro_at(input)
     {
+        if bytes.len() > citrus_core::formats::blz::MAX_CODE {
+            bail!("{} is larger than any module can be", input.display());
+        }
         let elf = citrus_core::formats::cro::elf_of(&bytes)?;
         citrus_core::output::write_file_atomic(
             output,

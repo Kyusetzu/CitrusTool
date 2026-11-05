@@ -60,13 +60,15 @@ pub fn emitters(b: &[u8]) -> Result<Vec<Emitter>, TextureError> {
         return Err(bad("sections outside the file"));
     }
     let mut out = Vec::new();
+    // an emitter is hundreds of bytes: a table naming the same ones over cannot make more of them
+    let most = b.len() / 0x100;
     for s in 0..sets {
         let at = 0x1C + SET * s;
         let set = name_at(b, names, u32_at(b, at + 8)? as usize);
         let count = u32_at(b, at + 0x10)? as usize;
         let list = u32_at(b, at + 0x14)? as usize;
-        if count > b.len() / 8 {
-            return Err(bad("an emitter count that does not fit"));
+        if count > most.saturating_sub(out.len()) {
+            return Err(bad("more emitters than the file can hold"));
         }
         for i in 0..count {
             let e = u32_at(b, list.saturating_add(8 * i))? as usize;
@@ -242,5 +244,18 @@ mod tests {
             }
         }
         assert!(emitters(b"SPBD").is_err());
+    }
+
+    #[test]
+    fn a_small_file_cannot_unfold_into_many_emitters() {
+        let mut b = vec![0u8; 1 << 16];
+        b[..4].copy_from_slice(b"SPBD");
+        let sets = (b.len() - 0x1C) / SET;
+        b[8..12].copy_from_slice(&(sets as u32).to_le_bytes());
+        for s in 0..sets {
+            let at = 0x1C + SET * s + 0x10;
+            b[at..at + 4].copy_from_slice(&0x100u32.to_le_bytes());
+        }
+        assert!(emitters(&b).is_err());
     }
 }

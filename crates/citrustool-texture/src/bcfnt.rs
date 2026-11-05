@@ -7,6 +7,7 @@ use crate::pica::{self, Format, Rgba};
 use std::collections::{HashMap, HashSet};
 
 const WHAT: &str = "BCFNT";
+const MAX_MAP_BLOCKS: usize = 256;
 
 fn bad(why: &str) -> TextureError {
     TextureError::format(WHAT, why)
@@ -63,7 +64,10 @@ impl FontWidths {
             cwdh = u32_at(b, cwdh + 4)? as usize;
         }
         let mut map = HashMap::new();
-        while cmap != 0 && seen.insert(cmap) {
+        // far above any font's chains; each block can ask for a whole range
+        let mut blocks = 0;
+        while cmap != 0 && seen.insert(cmap) && blocks < MAX_MAP_BLOCKS {
+            blocks += 1;
             let (start, end) = (u16_at(b, cmap)?, u16_at(b, cmap + 2)?);
             let body = cmap + 0xC;
             match u16_at(b, cmap + 4)? {
@@ -304,6 +308,9 @@ pub fn set_sheet(b: &mut [u8], index: usize, image: &Rgba) -> Result<(), Texture
         ));
     }
     let data = pica::encode(s.format, image)?;
+    if data.len() != s.size {
+        return Err(bad("a sheet's bytes do not fit its stated size"));
+    }
     let at = s.offset + index * s.size;
     b[at..at + data.len()].copy_from_slice(&data);
     Ok(())
@@ -416,7 +423,10 @@ pub fn add_character(
     let glyph = u16::try_from(next).map_err(|_| bad("too many glyphs"))?;
     let per_sheet = s.columns * s.rows;
     let mut out = b.to_vec();
-    while next >= per_sheet * s.count {
+    if next > per_sheet * s.count {
+        return Err(bad("glyphs numbered beyond the sheets there are"));
+    }
+    if next == per_sheet * s.count {
         out = add_sheet(&out, &s)?;
         s.count += 1;
     }
@@ -624,5 +634,26 @@ mod tests {
                 let _ = set_widths(&mut d, 1, NEW);
             }
         }
+    }
+
+    #[test]
+    fn a_sheet_smaller_than_its_size_says_is_refused() {
+        let mut b = font_bytes(0x41);
+        let s = sheets(&b).unwrap();
+        b[s.tglp + 0xC..s.tglp + 0x10].copy_from_slice(&16u32.to_le_bytes());
+        let image = Rgba::new(s.width, s.height);
+        assert!(set_sheet(&mut b, 0, &image).is_err());
+    }
+
+    #[test]
+    fn a_character_that_would_need_many_sheets_is_refused() {
+        let mut b = font_bytes(0x41);
+        let cwdh = b.windows(4).position(|w| w == b"CWDH").unwrap();
+        // a glyph far beyond the sheets there are
+        b[cwdh + 8..cwdh + 10].copy_from_slice(&60000u16.to_le_bytes());
+        b[cwdh + 10..cwdh + 12].copy_from_slice(&60003u16.to_le_bytes());
+        let start = std::time::Instant::now();
+        assert!(add_character(&b, 0x3042, &cell(), NEW).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 }

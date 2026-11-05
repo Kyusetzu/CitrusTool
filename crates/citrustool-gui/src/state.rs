@@ -407,8 +407,10 @@ pub struct GuiState {
     pub shader: Option<crate::model::OpenShader>,
     /// The Files view shows a model file's shaders, not the model.
     pub shader_tab: bool,
+    /// Shader texts not saved, by project, file and program: leaving keeps them.
+    pub shader_drafts: std::collections::BTreeMap<(PathBuf, String, usize), String>,
     /// How many shaders and particle sets each model file holds, once asked.
-    pub shader_counts: std::collections::HashMap<String, (usize, usize)>,
+    pub shader_counts: std::collections::HashMap<(PathBuf, String), (usize, usize)>,
     /// A particle file's emitters in the Files view.
     pub emitters: Option<crate::model::OpenEmitters>,
     /// The Files view shows a particle file's emitters, not its images.
@@ -522,6 +524,7 @@ impl GuiState {
             layout_panes: Vec::new(),
             shader: None,
             shader_tab: false,
+            shader_drafts: Default::default(),
             shader_counts: Default::default(),
             emitters: None,
             emitter_tab: false,

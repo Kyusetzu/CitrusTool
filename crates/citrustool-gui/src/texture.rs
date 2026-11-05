@@ -227,13 +227,9 @@ impl TexturePane {
         let Some(path) = self.open.as_ref().map(|o| o.path.clone()) else {
             return;
         };
-        let also = self
-            .textures
-            .root
-            .join(citrustool_model::project::ORIGINALS)
-            .join(&path)
-            .is_file()
-            .then_some("CitrusTool-Model");
+        let also =
+            citrustool::front::other_original(&self.textures.root, &path, "CitrusTool-Texture");
+        self.names = None;
         self.exported = Some(match self.textures.restore(&path) {
             Ok(done) => Status::Info(
                 citrustool::front::restore_line(&path, done, also)
@@ -483,13 +479,31 @@ pub enum TextureDone {
 }
 
 impl GuiState {
+    /// An icon file with names not saved, if any.
+    pub fn unsaved_names(&self) -> Option<String> {
+        self.texture_panes.iter().find_map(|t| {
+            t.names
+                .as_ref()
+                .filter(|n| n.titles != n.saved)
+                .map(|n| n.path.clone())
+        })
+    }
+
     /// The selected project's texture pane, opened when first needed.
     pub fn texture_pane(&mut self) -> Option<&mut TexturePane> {
         let project = self.text_project()?;
         if !self.texture_panes.iter().any(|t| t.project == project) {
             let pane = TexturePane::open(&project).ok()?;
+            // names not saved are never dropped
             while self.texture_panes.len() >= PANES {
-                self.texture_panes.remove(0);
+                let Some(old) = self
+                    .texture_panes
+                    .iter()
+                    .position(|t| t.names.as_ref().is_none_or(|n| n.titles == n.saved))
+                else {
+                    break;
+                };
+                self.texture_panes.remove(old);
             }
             self.texture_panes.push(pane);
         }
