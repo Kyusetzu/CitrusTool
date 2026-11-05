@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use citrus_core::output::{WriteOptions, write_file_atomic};
-use citrustool::front::model::{batch_summary, export_summary};
+use citrustool::front::model::{batch_summary, export_summary, import_summary};
 use citrustool::front::settings::ModelView;
 use citrustool_model::ModelError;
 use citrustool_model::anim::Animation;
 use citrustool_model::export::{Clip, Options, Target, export, export_with, safe_name};
+use citrustool_model::gltf_in;
 use citrustool_model::image::encode_apng;
+use citrustool_model::import::{ImportOptions, ImportReport, import};
 use citrustool_model::light;
 use citrustool_model::patch::{self, Edits};
 use citrustool_model::pose;
@@ -253,6 +255,8 @@ pub struct OpenModel {
     pub channel: Channel,
     pub show_textures: bool,
     pub status: Option<Status>,
+    /// An import being looked at, before it is saved.
+    pub pending: Option<PendingImport>,
     /// Changes shown but not yet saved, for the model selected.
     pub edits: Edits,
     pub player: Player,
@@ -274,6 +278,16 @@ pub struct OpenModel {
     pub picture: Option<eframe::egui::TextureHandle>,
     /// The Maps tab's picture and what it shows.
     pub map_picture: Option<(eframe::egui::TextureHandle, (usize, usize, Channel))>,
+}
+
+/// An import read and checked, shown in the view, and not yet in the project.
+pub struct PendingImport {
+    pub file: PathBuf,
+    pub bytes: Vec<u8>,
+    pub report: ImportReport,
+    pub summary: String,
+    /// The person agrees to go without the meshes that were refused.
+    pub without_refused: bool,
 }
 
 /// What decides a picture.
@@ -463,6 +477,7 @@ impl ModelPane {
                 .and_then(|c| open.cameras.get(c))
                 .map(|c| (c.file.clone(), c.name.clone()));
             open.selected = open.selected.min(loaded.models.len() - 1);
+            open.pending = None;
             open.edits = Edits::default();
             open.models = loaded.models;
             open.textures = loaded.textures;
@@ -572,6 +587,7 @@ impl ModelPane {
             channel: Channel::Rgb,
             show_textures: false,
             status: None,
+            pending: None,
             edits: Edits::default(),
             player: Player::new(loaded.animations.first().cloned().unwrap_or_default()),
             animations: loaded.animations,
@@ -602,6 +618,7 @@ impl ModelPane {
         }
         open.file_camera = None;
         open.selected = i;
+        open.pending = None;
         open.edits = Edits::default();
         open.asked = None;
         open.picture = None;
@@ -625,6 +642,81 @@ impl ModelPane {
             patch::apply_to_model(Arc::make_mut(model), &open.edits);
         }
         open.map_picture = None;
+    }
+
+    /// Reads a glTF and shows what importing it would do, writing nothing.
+    pub fn start_import(&mut self, file: &Path) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let Some(model) = open.models.get(open.selected).cloned() else {
+            return;
+        };
+        if model.name == ALL_MODELS {
+            open.status = Some(Status::Error(
+                "All models is only a view: choose one model to import into.".to_string(),
+            ));
+            return;
+        }
+        let result = gltf_in::read_file(file).and_then(|read| {
+            let bytes = self.models.read(&open.path)?;
+            import(&bytes, &model.name, &read, &ImportOptions::default())
+        });
+        match result {
+            Ok(done) => {
+                let summary = import_summary(&done.report);
+                // shown as a saved file would read
+                if let Ok(list) = citrustool_model::cgfx::models(&done.bytes)
+                    && let Some(new) = list.into_iter().find(|m| m.name == model.name)
+                    && let Some(slot) = open.models.get_mut(open.selected)
+                {
+                    *slot = Arc::new(new);
+                }
+                open.edits = Edits::default();
+                open.status = None;
+                open.pending = Some(PendingImport {
+                    file: file.to_path_buf(),
+                    bytes: done.bytes,
+                    report: done.report,
+                    summary,
+                    without_refused: false,
+                });
+            }
+            Err(e) => open.status = Some(Status::Error(format!("Cannot import: {e}"))),
+        }
+    }
+
+    /// Writes the import being looked at into the project, then reads the file again.
+    pub fn save_import(&mut self, threads: bool) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let Some(pending) = open.pending.as_ref() else {
+            return;
+        };
+        if !pending.report.refused.is_empty() && !pending.without_refused {
+            open.status = Some(Status::Error(
+                "Some meshes were refused: agree to go without them first.".to_string(),
+            ));
+            return;
+        }
+        let saved = self.models.save(&open.path, &pending.bytes);
+        open.status = Some(match &saved {
+            Ok(()) => Status::Info(format!("Saved to {}", open.path)),
+            Err(e) => Status::Error(format!("Cannot save: {e}")),
+        });
+        if saved.is_ok() {
+            open.pending = None;
+            self.again(threads);
+        }
+    }
+
+    /// Lets go of the import being looked at.
+    pub fn drop_import(&mut self, threads: bool) {
+        if let Some(open) = self.open.as_mut() {
+            open.pending = None;
+        }
+        self.again(threads);
     }
 
     /// Writes the changes shown into the project, then reads the file again.

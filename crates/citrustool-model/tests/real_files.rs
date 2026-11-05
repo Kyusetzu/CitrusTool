@@ -402,3 +402,100 @@ fn an_exported_animation_plays_like_the_viewer() {
         assert!(worst < f64::from(size) * 0.002, "frame {frame}: {worst}");
     }
 }
+
+/// A sample of both games, exported and brought back unchanged: nothing refused without a reason
+/// the report gives, every vertex back at its place, and everything else in the file still readable.
+#[test]
+fn a_sample_of_both_games_comes_back_from_an_export() {
+    use citrustool_model::export::{Format, Options, files};
+    use citrustool_model::gltf_in;
+    use citrustool_model::import::{ImportOptions, Level, import};
+    use citrustool_model::project::ModelProject;
+    use citrustool_model::render::Textures;
+    let Ok(dir) = std::env::var("CITRUSTOOL_CIA_DIR") else {
+        eprintln!("CITRUSTOOL_CIA_DIR is not set; skipped");
+        return;
+    };
+    for game in [
+        "Animal Crossing - New Leaf - Welcome Amiibo v5.0.0",
+        "Tomodachi Life v2.3.0",
+    ] {
+        let project = ModelProject::open(&Path::new(&dir).join(game)).unwrap();
+        let list = project.files();
+        let options = Options {
+            format: Format::Glb,
+            textures: false,
+            hidden_meshes: true,
+            ..Options::default()
+        };
+        let (mut in_place, mut appended, mut grown) = (0, 0, 0usize);
+        let mut refused = std::collections::BTreeMap::<String, usize>::new();
+        let mut worst = 0.0f32;
+        let mut failures = Vec::new();
+        for path in list.iter().step_by(list.len() / 150 + 1) {
+            let bytes = project.read(path).unwrap();
+            for model in project.models(path).unwrap() {
+                let Ok((out, _)) = files(&model, &Textures::default(), &options, &[]) else {
+                    continue;
+                };
+                let glb = &out[0].bytes;
+                let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+                let file =
+                    gltf_in::parse(&glb[20..20 + json_len], &glb[20 + json_len + 8..]).unwrap();
+                let done = match import(&bytes, &model.name, &file, &ImportOptions::default()) {
+                    Ok(done) => done,
+                    Err(e) => {
+                        failures.push(format!("{path} {}: {e}", model.name));
+                        continue;
+                    }
+                };
+                for (_, why) in &done.report.refused {
+                    let kind: String = why.chars().take(40).collect();
+                    *refused.entry(kind).or_default() += 1;
+                }
+                for m in &done.report.done {
+                    match m.level {
+                        Level::InPlace | Level::Hidden => in_place += 1,
+                        Level::Appended(n) => {
+                            appended += 1;
+                            grown += n;
+                        }
+                    }
+                }
+                let back = citrustool_model::cgfx::models(&done.bytes).unwrap();
+                let new = back.iter().find(|m| m.name == model.name).unwrap();
+                let was_refused = |name: &str| {
+                    done.report
+                        .refused
+                        .iter()
+                        .any(|(n, _)| citrustool_model::export::safe_name(name) == *n)
+                };
+                for (a, b) in new.meshes.iter().zip(&model.meshes) {
+                    if was_refused(&b.name) || b.indices.is_empty() {
+                        continue;
+                    }
+                    if a.indices.len() != b.indices.len() {
+                        failures.push(format!("{path} {}: triangles of {}", model.name, b.name));
+                        continue;
+                    }
+                    let (lo, hi) = model.bounds().unwrap();
+                    let size = (0..3).map(|i| hi[i] - lo[i]).fold(0.0, f32::max).max(1e-3);
+                    for p in a.positions.iter().step_by(a.positions.len() / 200 + 1) {
+                        let nearest = b
+                            .positions
+                            .iter()
+                            .map(|q| (0..3).map(|i| (p[i] - q[i]).abs()).fold(0.0, f32::max))
+                            .fold(f32::MAX, f32::min);
+                        worst = worst.max(nearest / size);
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "{game}: {in_place} meshes in place, {appended} grew by {grown} bytes in all; \
+             worst vertex {worst:.5} of a model's size; refused {refused:?}"
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert!(worst < 0.01, "{worst}");
+    }
+}

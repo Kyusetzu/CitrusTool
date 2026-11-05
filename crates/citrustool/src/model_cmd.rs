@@ -7,6 +7,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use citrus_core::output::{Cancel, WriteOptions, write_file_atomic};
 use citrustool_model::anim::Animation;
 use citrustool_model::export::{AlphaOut, Format, Options, Target, Up, export, export_with};
+use citrustool_model::gltf_in;
+use citrustool_model::import::{ImportOptions, import};
 use citrustool_model::light;
 use citrustool_model::patch::{self, ColorEdit, ColorSlot, Edits, MapEdit};
 use citrustool_model::pose;
@@ -16,7 +18,7 @@ use citrustool_model::render::{
 };
 use citrustool_model::scene::Model;
 
-use crate::front::model::{batch_summary, describe, export_summary, facts};
+use crate::front::model::{batch_summary, describe, export_summary, facts, import_summary};
 use crate::front::text::count;
 
 fn print(text: String) -> Result<()> {
@@ -385,6 +387,70 @@ pub fn run_edit(
     dry_run: bool,
 ) -> Result<()> {
     print(edit_model(dir, file, name, edits, dry_run)?)
+}
+
+/// How `model import` was asked.
+#[derive(Debug, Clone, Default)]
+pub struct ImportFlags {
+    pub up: Option<Up>,
+    pub scale: Option<f32>,
+    pub flip_v: bool,
+    pub dry_run: bool,
+    /// Go on without the meshes that are refused.
+    pub skip_refused: bool,
+}
+
+/// Brings a glTF's meshes into a model of `file`.
+pub fn import_model(
+    dir: &Path,
+    file: &str,
+    name: Option<&str>,
+    gltf: &Path,
+    flags: &ImportFlags,
+) -> Result<String> {
+    let project = ModelProject::open(dir)?;
+    let name = match name {
+        Some(name) => name.to_string(),
+        None => project
+            .model_names(file)
+            .with_context(|| format!("cannot read {file}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("{file} holds no model"))?,
+    };
+    let read =
+        gltf_in::read_file(gltf).with_context(|| format!("cannot read {}", gltf.display()))?;
+    let bytes = project.read(file)?;
+    let options = ImportOptions {
+        up_z: flags.up.map(|u| u == Up::Z),
+        scale: flags.scale,
+        flip_v: flags.flip_v.then_some(true),
+    };
+    let done = import(&bytes, &name, &read, &options)?;
+    let mut text = import_summary(&done.report);
+    if flags.dry_run {
+        text.push_str("Nothing written.\n");
+        return Ok(text);
+    }
+    if !done.report.refused.is_empty() && !flags.skip_refused {
+        bail!("{text}Nothing written: --skip-refused goes on without those meshes");
+    }
+    if done.report.done.is_empty() {
+        bail!("{text}Nothing to write");
+    }
+    project.save(file, &done.bytes)?;
+    text.push_str(&format!("Changed {file}; `model restore` puts it back.\n"));
+    Ok(text)
+}
+
+pub fn run_import(
+    dir: &Path,
+    file: &str,
+    name: Option<&str>,
+    gltf: &Path,
+    flags: &ImportFlags,
+) -> Result<()> {
+    print(import_model(dir, file, name, gltf, flags)?)
 }
 
 /// Puts a changed file back.
@@ -874,5 +940,73 @@ mod tests {
         let m = parse_map_edit("m.1=2,3,0.5,0.25,0.75").unwrap();
         assert_eq!((m.unit, m.scale, m.rotation), (1, [2.0, 3.0], 0.5));
         assert!(parse_map_edit("m.1=2,3").is_err());
+    }
+
+    #[test]
+    fn import_changes_the_file_only_when_all_goes_in_or_asked_to() {
+        let dir = fixture();
+        let path = dir.path().join(FILE);
+        let before = std::fs::read(&path).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let flags = ExportFlags {
+            target: None,
+            format: Some(Format::Glb),
+            up: None,
+            scale: None,
+            flip_v: false,
+            no_skeleton: false,
+            no_normals: false,
+            no_colors: false,
+            no_textures: true,
+            alpha: None,
+            hidden: false,
+        };
+        export_models(
+            dir.path(),
+            FILE,
+            None,
+            out.path(),
+            &flags,
+            &ExportAnimation::default(),
+        )
+        .unwrap();
+        let glb = out.path().join("thing.glb");
+        let dry = ImportFlags {
+            dry_run: true,
+            ..ImportFlags::default()
+        };
+        let text = import_model(dir.path(), FILE, None, &glb, &dry).unwrap();
+        assert!(text.contains("arm: 3 to 3 vertices"), "{text}");
+        assert!(text.contains("Nothing written"), "{text}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let text = import_model(dir.path(), FILE, None, &glb, &ImportFlags::default()).unwrap();
+        assert!(text.contains("Changed"), "{text}");
+        assert!(restore_model(dir.path(), FILE).unwrap().contains("Put"));
+        // a mesh of another name is refused, and so is writing, unless asked
+        let bytes = std::fs::read(&glb).unwrap();
+        let renamed = String::from_utf8_lossy(&bytes).contains("\"arm\"");
+        assert!(renamed);
+        let other: Vec<u8> = bytes
+            .windows(5)
+            .position(|w| w == b"\"arm\"")
+            .map(|_| {
+                let mut b = bytes.clone();
+                let mut at = 0;
+                while let Some(found) = b[at..].windows(5).position(|w| w == b"\"arm\"") {
+                    b[at + found + 1..at + found + 4].copy_from_slice(b"xyz");
+                    at += found + 5;
+                }
+                b
+            })
+            .unwrap();
+        std::fs::write(&glb, &other).unwrap();
+        let e = import_model(dir.path(), FILE, None, &glb, &ImportFlags::default()).unwrap_err();
+        assert!(e.to_string().contains("refused"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let skip = ImportFlags {
+            skip_refused: true,
+            ..ImportFlags::default()
+        };
+        let _ = import_model(dir.path(), FILE, None, &glb, &skip);
     }
 }

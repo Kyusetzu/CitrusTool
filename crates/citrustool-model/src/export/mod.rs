@@ -413,6 +413,8 @@ pub(crate) struct Prepared {
     pub materials: Vec<PreparedMaterial>,
     pub bones: Vec<PreparedBone>,
     pub clips: Vec<PreparedClip>,
+    pub scale: f32,
+    pub flip_v: bool,
 }
 
 /// What plays together under a name, to go into an export. Only a skeleton's moves can: the formats
@@ -977,6 +979,8 @@ pub(crate) fn prepare(
             materials,
             bones,
             clips: Vec::new(),
+            scale: options.scale,
+            flip_v: options.flip_v,
         },
         files.out,
         missing,

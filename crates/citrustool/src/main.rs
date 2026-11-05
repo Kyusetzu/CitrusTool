@@ -450,6 +450,32 @@ enum ModelCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Brings meshes from glTF or GLB back into a model, on its own skeleton
+    Import {
+        project: PathBuf,
+        /// A model file (project-relative path)
+        file: String,
+        /// The .glb or .gltf
+        gltf: PathBuf,
+        /// This model of the file (the first without it)
+        #[arg(long)]
+        model: Option<String>,
+        /// y or z, where the file does not say
+        #[arg(long, value_parser = parse_model_up)]
+        up: Option<citrustool_model::export::Up>,
+        /// The scale it was exported with, where the file does not say
+        #[arg(long)]
+        scale: Option<f32>,
+        /// V was flipped on export, where the file does not say
+        #[arg(long)]
+        flip_v: bool,
+        /// Say what would happen and write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Go on without the meshes that are refused
+        #[arg(long)]
+        skip_refused: bool,
+    },
     /// Puts a model file back as it was before the first change here
     Restore {
         project: PathBuf,
@@ -845,6 +871,29 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
             };
             model_cmd::run_edit(&project, &file, model.as_deref(), &edits, dry_run)
         }
+        ModelCommand::Import {
+            project,
+            file,
+            gltf,
+            model,
+            up,
+            scale,
+            flip_v,
+            dry_run,
+            skip_refused,
+        } => model_cmd::run_import(
+            &project,
+            &file,
+            model.as_deref(),
+            &gltf,
+            &model_cmd::ImportFlags {
+                up,
+                scale,
+                flip_v,
+                dry_run,
+                skip_refused,
+            },
+        ),
         ModelCommand::Restore { project, file } => model_cmd::run_restore(&project, &file),
         ModelCommand::Anims {
             project,

@@ -4,7 +4,7 @@
 
 use std::fmt::Write;
 
-use super::{FRAMES_PER_SECOND, Output, Prepared, Slot, decompose};
+use super::{FRAMES_PER_SECOND, Output, Prepared, Slot, Up, decompose};
 use crate::ModelError;
 use crate::scene::{MapRole, Wrap};
 
@@ -458,7 +458,10 @@ fn build(
     }
     let uri = bin_uri.map_or(String::new(), |u| format!(",\"uri\":{}", json_string(u)));
     let json = format!(
-        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"CitrusTool\"}},\"scene\":0,\"scenes\":[{{\"name\":{},\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{}],\"materials\":[{}]{}{}{}{}{},\"accessors\":[{}],\"bufferViews\":[{}],\"buffers\":[{{\"byteLength\":{}{uri}}}]}}",
+        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"CitrusTool\",\"extras\":{{\"citrustool\":{{\"up\":\"{}\",\"scale\":{},\"flip_v\":{}}}}}}},\"scene\":0,\"scenes\":[{{\"name\":{},\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{}],\"materials\":[{}]{}{}{}{}{},\"accessors\":[{}],\"bufferViews\":[{}],\"buffers\":[{{\"byteLength\":{}{uri}}}]}}",
+        if p.up == Up::Y { "y" } else { "z" },
+        p.scale,
+        p.flip_v,
         json_string(&p.name),
         scene_nodes.join(","),
         nodes.join(","),

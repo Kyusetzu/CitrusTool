@@ -773,6 +773,15 @@ fn settings(
     if edit_action.restore {
         pane.restore_original(threads);
     }
+    if let Some(file) = edit_action.import {
+        pane.start_import(&file);
+    }
+    if edit_action.save_import {
+        pane.save_import(threads);
+    }
+    if edit_action.drop_import {
+        pane.drop_import(threads);
+    }
 }
 
 /// What the Edit tab asks for.
@@ -782,6 +791,9 @@ struct EditAction {
     save: bool,
     discard: bool,
     restore: bool,
+    import: Option<std::path::PathBuf>,
+    save_import: bool,
+    drop_import: bool,
 }
 
 /// `new` on top of `edits`: one entry stays per thing changed.
@@ -809,6 +821,33 @@ fn edit_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) -> Ed
     if model.name == crate::model::ALL_MODELS {
         ui.label("All models is only a view: choose one model to change it.");
         return out;
+    }
+    group(ui, "Mesh from an editor");
+    if let Some(pending) = open.pending.as_mut() {
+        ui.add(egui::Label::new(RichText::new(&pending.summary).small()).wrap());
+        if !pending.report.refused.is_empty() {
+            ui.checkbox(
+                &mut pending.without_refused,
+                "Go on without the refused meshes",
+            );
+        }
+        let can = !pending.report.done.is_empty()
+            && (pending.report.refused.is_empty() || pending.without_refused);
+        ui.horizontal_wrapped(|ui| {
+            out.save_import = ui.add_enabled(can, filled(p, "Save to project")).clicked();
+            out.drop_import = ui.add(outlined(p, "Let go")).clicked();
+        });
+        status_line(ui, p, &open.status);
+        return out;
+    }
+    if ui
+        .add(outlined(p, "Import mesh…"))
+        .on_hover_text("A glTF or GLB with this model's mesh and bone names: shown here before anything is saved")
+        .clicked()
+    {
+        out.import = rfd::FileDialog::new()
+            .add_filter("glTF", &["glb", "gltf"])
+            .pick_file();
     }
     ui.add(
         egui::Label::new(
@@ -2135,5 +2174,84 @@ mod tests {
         h.run();
         let open = h.state().model_panes[0].open.as_ref().unwrap();
         assert_eq!(open.edits.shown, [("arm".to_string(), true)]);
+    }
+
+    #[test]
+    fn an_import_shows_first_and_saves_when_asked() {
+        use citrustool_model::export::{Format, Options, files};
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let path = f.dir.path().join("project").join(FILE);
+        let before = std::fs::read(&path).unwrap();
+        let glb = f.dir.path().join("back.glb");
+        let pane = &mut h.state_mut().model_panes[0];
+        let model = pane.open.as_ref().unwrap().models[0].clone();
+        let options = Options {
+            format: Format::Glb,
+            textures: false,
+            scale: 2.0,
+            ..Options::default()
+        };
+        let textures = pane.open.as_ref().unwrap().textures.clone();
+        let (out, _) = files(&model, &textures, &options, &[]).unwrap();
+        std::fs::write(&glb, &out[0].bytes).unwrap();
+        pane.start_import(&glb);
+        let open = pane.open.as_ref().unwrap();
+        let pending = open.pending.as_ref().unwrap();
+        assert!(pending.summary.contains("arm"), "{}", pending.summary);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "not yet in the project"
+        );
+        pane.drop_import(false);
+        assert!(pane.open.as_ref().unwrap().pending.is_none());
+        pane.start_import(&glb);
+        pane.save_import(false);
+        assert!(pane.open.as_ref().unwrap().pending.is_none());
+        assert!(pane.models.is_changed(FILE));
+        pane.restore_original(false);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn an_import_with_refused_meshes_waits_for_a_yes() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        let path = f.dir.path().join("project").join(FILE);
+        let before = std::fs::read(&path).unwrap();
+        let pane = &mut h.state_mut().model_panes[0];
+        let model = pane.open.as_ref().unwrap().models[0].clone();
+        let options = citrustool_model::export::Options {
+            format: citrustool_model::export::Format::Gltf,
+            textures: false,
+            ..citrustool_model::export::Options::default()
+        };
+        let textures = pane.open.as_ref().unwrap().textures.clone();
+        let (out, _) = citrustool_model::export::files(&model, &textures, &options, &[]).unwrap();
+        let dir = f.dir.path().join("gltf");
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = String::from_utf8(out[0].bytes.clone())
+            .unwrap()
+            .replace("\"arm\"", "\"ghost\"");
+        std::fs::write(dir.join("t.gltf"), text).unwrap();
+        std::fs::write(dir.join(&out[1].path), &out[1].bytes).unwrap();
+        pane.start_import(&dir.join("t.gltf"));
+        let open = pane.open.as_ref().unwrap();
+        assert!(!open.pending.as_ref().unwrap().report.refused.is_empty());
+        pane.save_import(false);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "no yes yet");
+        pane.open
+            .as_mut()
+            .unwrap()
+            .pending
+            .as_mut()
+            .unwrap()
+            .without_refused = true;
+        pane.save_import(false);
+        assert!(
+            pane.open.as_ref().unwrap().pending.is_none(),
+            "it went through"
+        );
     }
 }

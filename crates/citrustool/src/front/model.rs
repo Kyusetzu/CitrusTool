@@ -5,6 +5,7 @@ use std::fmt::Write;
 use std::path::Path;
 
 use citrustool_model::export::Report;
+use citrustool_model::import::{ImportReport, Level};
 use citrustool_model::project::BatchReport;
 use citrustool_model::render::Textures;
 use citrustool_model::scene::{
@@ -246,6 +247,38 @@ pub fn parse_size(text: &str) -> Option<(usize, usize)> {
     let (w, h) = text.split_once(['x', 'X', '×'])?;
     let (w, h): (usize, usize) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
     ((1..=8192).contains(&w) && (1..=8192).contains(&h)).then_some((w, h))
+}
+
+/// What an import did, for a person. Shared by the app and the command line.
+pub fn import_summary(report: &ImportReport) -> String {
+    let mut out = String::new();
+    for m in &report.done {
+        let how = match m.level {
+            Level::InPlace => "fits in place".to_string(),
+            Level::Appended(n) => format!("the file grows by {n} bytes"),
+            Level::Hidden => "no triangles left: it is hidden".to_string(),
+        };
+        out.push_str(&format!(
+            "{}: {} to {} vertices, {} to {} triangles; {how}\n",
+            m.name, m.vertices.0, m.vertices.1, m.triangles.0, m.triangles.1
+        ));
+        for note in &m.notes {
+            out.push_str(&format!("  {note}\n"));
+        }
+    }
+    for (name, why) in &report.refused {
+        out.push_str(&format!("{name}: refused, {why}\n"));
+    }
+    if !report.untouched.is_empty() {
+        out.push_str(&format!(
+            "Not in the file, and staying as they are: {}\n",
+            report.untouched.join(", ")
+        ));
+    }
+    for note in &report.notes {
+        out.push_str(&format!("{note}\n"));
+    }
+    out
 }
 
 #[cfg(test)]

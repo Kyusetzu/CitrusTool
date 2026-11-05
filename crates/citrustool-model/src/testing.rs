@@ -11,6 +11,18 @@ struct File {
 }
 
 impl File {
+    /// The blocks' and the file's sizes, with an empty image block to end on.
+    fn finished(mut self) -> Vec<u8> {
+        while self.b.len() % 16 != 0 {
+            self.b.push(0);
+        }
+        self.u32(0x14 + 4, (self.b.len() - 0x14) as u32);
+        self.b.extend_from_slice(b"IMAG");
+        self.b.extend_from_slice(&8u32.to_le_bytes());
+        self.u32(0xC, self.b.len() as u32);
+        self.b
+    }
+
     fn alloc(&mut self, n: usize) -> usize {
         while self.b.len() % 4 != 0 {
             self.b.push(0);
@@ -328,7 +340,7 @@ fn floats(values: &[f32]) -> Vec<u8> {
 
 /// A CGFX file holding one model "thing" with the meshes the module's comment lists.
 pub fn cgfx_model() -> Vec<u8> {
-    model_file().b
+    model_file().finished()
 }
 
 fn model_file() -> File {
@@ -734,7 +746,7 @@ pub fn cgfx_animated() -> Vec<u8> {
     );
     let hide = f.animation("blink", 4.0, true, &[("a", plain), ("b", named)]);
     f.dict(data + 8 + 11 * 8, &[("blink", hide)]);
-    f.b
+    f.finished()
 }
 
 /// A file with one skeletal animation whose only bone has a curve in the given key format.
