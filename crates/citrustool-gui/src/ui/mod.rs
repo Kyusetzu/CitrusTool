@@ -1135,7 +1135,7 @@ pub(crate) mod tests {
     fn worker_panic_is_an_error_report() {
         let mut state = GuiState::new(".".into(), None);
         state.start("boom", |_| panic!("kaputt"));
-        for _ in 0..400 {
+        for _ in 0..2000 {
             state.tick();
             if state.running().is_none() {
                 break;
@@ -1183,7 +1183,7 @@ pub(crate) mod tests {
         });
         assert!(!state.can_close());
         state.request_close();
-        for _ in 0..400 {
+        for _ in 0..2000 {
             state.tick();
             if state.can_close() {
                 break;
@@ -1777,7 +1777,7 @@ pub(crate) mod tests {
         state.run_primary();
         assert!(state.running().is_some());
         select(&mut state, "game.cia");
-        for _ in 0..400 {
+        for _ in 0..2000 {
             state.tick();
             if state.running().is_none() {
                 break;

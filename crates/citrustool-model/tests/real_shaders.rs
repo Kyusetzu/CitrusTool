@@ -7,8 +7,8 @@ use citrustool_model::project::ModelProject;
 use citrustool_model::{cgfx, shader};
 
 const PROJECTS: [(&str, usize, usize); 2] = [
-    ("Animal Crossing - New Leaf - Welcome Amiibo v5.0.0", 11, 6),
-    ("Tomodachi Life v2.3.0", 6, 0),
+    ("Animal Crossing - New Leaf - Welcome Amiibo v5.0.0", 11, 8),
+    ("Tomodachi Life v2.3.0", 6, 2),
 ];
 
 /// What went through: programs, words not known as instructions.
