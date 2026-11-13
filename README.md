@@ -79,8 +79,10 @@ command line previews what it would do until you add `--apply`.
 
 The title's icon, names and banner go through these tools too: names in Text, images in Texture, the
 banner's model in Model and its sound in Audio. So do conversation flows (Text), fonts and particle images
-(Texture), shaders and emitters (Model); code modules (CRO) go to Ghidra as ELF. The games' parameter files have
-no shared format and go along in a build or mod as they are.
+(Texture), shaders and emitters (Model); code modules (CRO) go to Ghidra as ELF. Plain text files, packed XML and
+speech rule sets open in Text (Shift_JIS kept), Animal Crossing's patterns in Texture with the game's own colours.
+Everything else, such as the games' parameter files, opens in the hex editor (`citrustool hex`), with the same
+original and restore.
 
 ## Repository layout
 
