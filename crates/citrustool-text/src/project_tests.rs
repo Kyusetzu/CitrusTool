@@ -607,3 +607,27 @@ fn plain_files_are_found_read_saved_and_restored() {
     assert!(p.plain(packed_path).unwrap().0.contains("<b/>"));
     assert!(matches!(p.load(txt), Err(TextError::NotText(_))));
 }
+
+#[test]
+fn a_rule_set_inside_a_packed_archive_is_plain_text() {
+    let archive =
+        citrustool_texture::testing::darc_bytes(&[("rules.rst", b"[header]\nx=1\n".to_vec())]);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "[[content]]\nfolder = \"0000\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("0000/romfs/tts")).unwrap();
+    let file = "0000/romfs/tts/ruleset_LZ.bin";
+    let packed = citrustool_texture::lz11::compress(&archive);
+    std::fs::write(dir.path().join(file), &packed).unwrap();
+    let p = TextProject::open(dir.path(), None).unwrap();
+    let member = format!("{file}::rules.rst");
+    assert_eq!(p.plain_files(), [member.as_str()]);
+    let (text, ..) = p.plain(&member).unwrap();
+    assert!(p.save_plain(&member, &text.replace("x=1", "x=2")).unwrap());
+    assert!(p.plain(&member).unwrap().0.contains("x=2"));
+    assert!(p.restore_file(&member).unwrap());
+    assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), packed);
+}

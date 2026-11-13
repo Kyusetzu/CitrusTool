@@ -14,7 +14,7 @@ use crate::lms::TextFile;
 use crate::profile::{FileClass, Profile};
 
 /// The extensions of the files the text view lists.
-pub const EXTENSIONS: [&str; 6] = ["msbt", "umsbt", "msbf", "msbp", "mstl", "bcfnt"];
+pub const EXTENSIONS: [&str; 7] = ["msbt", "umsbt", "msbf", "msbp", "mstl", "bcfnt", "rst"];
 /// The largest text file read.
 pub const MAX_TEXT_FILE: u64 = 32 << 20;
 /// Where the originals of saved files are kept, project-relative.
@@ -561,6 +561,13 @@ impl TextProject {
                 }
             }
         }
+        // the rule sets of a speech engine, inside archives
+        out.extend(
+            self.files()
+                .into_iter()
+                .map(|e| e.path)
+                .filter(|p| p.contains(IN_ARCHIVE) && p.to_ascii_lowercase().ends_with(".rst")),
+        );
         out.sort();
         out
     }
@@ -578,7 +585,10 @@ impl TextProject {
     /// The text of a plain file, its encoding, and whether it is packed.
     pub fn plain(&self, path: &str) -> Result<(String, crate::plain::Encoding, bool), TextError> {
         let raw = self.read(path)?;
-        let packed = raw.first() == Some(&0x11) && path.to_ascii_lowercase().ends_with("_lz.bin");
+        // a member of an archive comes unpacked already
+        let packed = raw.first() == Some(&0x11)
+            && !path.contains(IN_ARCHIVE)
+            && path.to_ascii_lowercase().ends_with("_lz.bin");
         let bytes = if packed {
             citrustool_texture::lz11::decompress(&raw)
                 .map_err(|e| TextError::format("LZ11", e.to_string()))?
@@ -771,7 +781,9 @@ fn with_member(
 /// Whether a path names a plain text file: `.txt`, or a packed file that holds XML.
 fn is_plain_name(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.ends_with(".txt") || (lower.ends_with("_lz.bin") && !lower.contains("::"))
+    lower.ends_with(".txt")
+        || lower.ends_with(".rst")
+        || (lower.ends_with("_lz.bin") && !lower.contains("::"))
 }
 
 /// Every file below `dir`, by its path from there.

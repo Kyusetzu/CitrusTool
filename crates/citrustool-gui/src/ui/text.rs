@@ -325,7 +325,7 @@ pub(super) fn members_of(pane: Option<&TextPane>, path: &str) -> Vec<String> {
         pane.entries
             .range(prefix.clone()..)
             .take_while(|(k, _)| k.starts_with(&prefix))
-            .filter(|(k, e)| e.editable() || is_flow(k))
+            .filter(|(k, e)| e.editable() || is_flow(k) || k.to_ascii_lowercase().ends_with(".rst"))
             .map(|(k, _)| k.clone())
             .collect()
     })
@@ -416,6 +416,10 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     if is_flow(path) {
         super::flow::pane(ui, p, pane, path);
+        return true;
+    }
+    if path.to_ascii_lowercase().ends_with(".rst") {
+        super::flow::plain_pane(ui, p, pane, path);
         return true;
     }
     if !entry.editable() {
