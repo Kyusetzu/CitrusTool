@@ -430,3 +430,77 @@ fn a_flow_shows_changes_with_apply_and_grows() {
         .success();
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }
+
+#[test]
+fn a_plain_file_shows_and_changes_with_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "[[content]]\nfolder = \"0000\"\n",
+    )
+    .unwrap();
+    let file = "0000/romfs/face/a.txt";
+    std::fs::create_dir_all(dir.path().join("0000/romfs/face")).unwrap();
+    std::fs::write(dir.path().join(file), b"// x\r\nA=1\r\n").unwrap();
+    let run = |args: &[&str]| {
+        let mut c = assert_cmd::Command::cargo_bin("citrustool").unwrap();
+        c.args(["text", "plain", args[0]])
+            .arg(dir.path())
+            .args(&args[1..]);
+        c
+    };
+    run(&["list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(file));
+    run(&["show", file])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("A=1"));
+    let new = dir.path().join("new.txt");
+    std::fs::write(&new, "// x\r\nA=2\r\n").unwrap();
+    let new = new.to_str().unwrap();
+    run(&["set", file, new])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("would change (UTF-8)"));
+    run(&["set", file, new, "--apply"]).assert().success();
+    run(&["show", file])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("A=2"));
+}
+
+#[test]
+fn hex_shows_writes_with_apply_and_restores() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = "0000/romfs/Param/a.bin";
+    std::fs::create_dir_all(dir.path().join("0000/romfs/Param")).unwrap();
+    std::fs::write(dir.path().join(file), b"ABCDEFGH").unwrap();
+    let run = |args: &[&str]| {
+        let mut c = assert_cmd::Command::cargo_bin("citrustool").unwrap();
+        c.args(["hex", args[0]]).arg(dir.path()).args(&args[1..]);
+        c
+    };
+    run(&["show", file])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("00000000  41 42 43"));
+    run(&["set", file, "--offset", "0x2", "--bytes", "7a 7a"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("would change"));
+    assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), b"ABCDEFGH");
+    run(&[
+        "set", file, "--offset", "0x2", "--bytes", "7a 7a", "--apply",
+    ])
+    .assert()
+    .success();
+    assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), b"ABzzEFGH");
+    run(&["set", file, "--offset", "7", "--bytes", "00 00"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("past the end"));
+    run(&["restore", file]).assert().success();
+    assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), b"ABCDEFGH");
+}

@@ -118,6 +118,21 @@ pub fn list_models(dir: &Path, only: Option<&str>) -> Result<String> {
         count(models, "model", "models"),
         count(files, "file", "files")
     ));
+    // what models use from files of their own
+    let support: Vec<String> = project
+        .support_files()
+        .into_iter()
+        .filter(|f| only.is_none_or(|p| romfs_path(f).starts_with(p) || f.starts_with(p)))
+        .collect();
+    if !support.is_empty() {
+        out.push_str("\nwithout a model, for models to use:\n");
+        for f in &support {
+            let what = project
+                .support(f)
+                .map_or_else(|e| e.to_string(), |s| s.summary());
+            out.push_str(&format!("{f}: {what}\n"));
+        }
+    }
     Ok(out)
 }
 

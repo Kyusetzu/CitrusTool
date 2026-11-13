@@ -11,6 +11,7 @@ description = "CitrusTool-Text: game text (MSBT, UMSBT) for CitrusTool"
 test-support = []
 
 [dependencies]
+encoding_rs.workspace = true
 citrus-core.workspace = true
 citrustool-texture.workspace = true
 serde.workspace = true

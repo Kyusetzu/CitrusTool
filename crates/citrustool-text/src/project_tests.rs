@@ -551,3 +551,59 @@ fn a_flow_is_read_saved_and_restored_loose_and_in_an_archive() {
         assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), before);
     }
 }
+
+#[test]
+fn plain_files_are_found_read_saved_and_restored() {
+    let sjis = encoding_rs::SHIFT_JIS
+        .encode("// \u{76ee}\r\nA=1\r\n")
+        .0
+        .into_owned();
+    let xml = b"<?xml version=\"1.0\"?><a/>".to_vec();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "[[content]]\nfolder = \"0000\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("0000/romfs/face")).unwrap();
+    std::fs::write(dir.path().join("0000/romfs/face/E00_m.txt"), &sjis).unwrap();
+    std::fs::write(
+        dir.path().join("0000/romfs/face/header_LZ.bin"),
+        citrustool_texture::lz11::compress(&xml),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("0000/romfs/face/other_LZ.bin"),
+        citrustool_texture::lz11::compress(b"CGFX...."),
+    )
+    .unwrap();
+    let p = TextProject::open(dir.path(), None).unwrap();
+    assert_eq!(
+        p.plain_files(),
+        ["0000/romfs/face/E00_m.txt", "0000/romfs/face/header_LZ.bin"]
+    );
+    let txt = "0000/romfs/face/E00_m.txt";
+    let (text, encoding, packed) = p.plain(txt).unwrap();
+    assert_eq!(
+        (encoding, packed),
+        (crate::plain::Encoding::ShiftJis, false)
+    );
+    assert!(text.contains("\r\n"), "line ends stay");
+    assert!(!p.save_plain(txt, &text).unwrap());
+    assert!(p.save_plain(txt, &text.replace("A=1", "A=2")).unwrap());
+    assert!(p.plain(txt).unwrap().0.contains("A=2"));
+    assert!(p.save_plain(txt, "\u{1F600}").is_err());
+    assert!(p.restore_file(txt).unwrap());
+    assert_eq!(std::fs::read(dir.path().join(txt)).unwrap(), sjis);
+    let packed_path = "0000/romfs/face/header_LZ.bin";
+    let (text, _, packed) = p.plain(packed_path).unwrap();
+    assert!(packed);
+    assert!(
+        p.save_plain(packed_path, &text.replace("<a/>", "<b/>"))
+            .unwrap()
+    );
+    let raw = std::fs::read(dir.path().join(packed_path)).unwrap();
+    assert_eq!(raw[0], 0x11, "packed again");
+    assert!(p.plain(packed_path).unwrap().0.contains("<b/>"));
+    assert!(matches!(p.load(txt), Err(TextError::NotText(_))));
+}

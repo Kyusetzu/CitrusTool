@@ -869,6 +869,7 @@ dependencies = [
  "citrus-core",
  "citrustool-text",
  "citrustool-texture",
+ "encoding_rs",
  "serde",
  "tempfile",
  "thiserror 2.0.21",

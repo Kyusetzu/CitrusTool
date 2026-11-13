@@ -285,6 +285,10 @@ pub struct FilesView {
     pub audio_files: std::collections::BTreeSet<String>,
     /// The files with 3D models CitrusTool-Model shows (project-relative).
     pub model_files: std::collections::BTreeSet<String>,
+    /// The CGFX files without a model, which hold what models use (project-relative).
+    pub support_files: std::collections::BTreeSet<String>,
+    /// The plain text files (project-relative).
+    pub plain_files: std::collections::BTreeSet<String>,
     /// The selected file's project-relative path.
     pub selected: Option<String>,
 }
@@ -403,6 +407,8 @@ pub struct GuiState {
     pub texture_panes: Vec<crate::texture::TexturePane>,
     /// CitrusTool-Texture: the layout panes of projects.
     pub layout_panes: Vec<crate::layout::LayoutPane>,
+    /// A file open in the hex editor.
+    pub hex: Option<crate::ui::OpenHex>,
     /// The shader being looked at in the Files view.
     pub shader: Option<crate::model::OpenShader>,
     /// The Files view shows a model file's shaders, not the model.
@@ -522,6 +528,7 @@ impl GuiState {
             close_anyway: false,
             texture_panes: Vec::new(),
             layout_panes: Vec::new(),
+            hex: None,
             shader: None,
             shader_tab: false,
             shader_drafts: Default::default(),
@@ -949,8 +956,14 @@ impl GuiState {
                     let audio_files = citrustool_audio::project::AudioProject::open(&project)
                         .map(|a| a.files().into_iter().map(|f| f.path).collect())
                         .unwrap_or_default();
-                    let model_files = citrustool_model::project::ModelProject::open(&project)
+                    let models = citrustool_model::project::ModelProject::open(&project);
+                    let model_files = models
+                        .as_ref()
                         .map(|m| m.files().into_iter().collect())
+                        .unwrap_or_default();
+                    let support_files = models
+                        .as_ref()
+                        .map(|m| m.support_files().into_iter().collect())
                         .unwrap_or_default();
                     FilesView {
                         categories: categories(&tree),
@@ -958,6 +971,10 @@ impl GuiState {
                         layout_files,
                         audio_files,
                         model_files,
+                        support_files,
+                        plain_files: citrustool_text::project::TextProject::open(&project, None)
+                            .map(|t| t.plain_files().into_iter().collect())
+                            .unwrap_or_default(),
                         changes: citrustool::front::files::changes_only(&tree),
                         changed: citrustool::front::files::changed_count(&tree),
                         project,

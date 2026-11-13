@@ -7,6 +7,8 @@ mod audio;
 mod editor;
 mod expert;
 mod files;
+mod hex;
+pub use hex::OpenHex;
 mod flow;
 mod layout;
 mod list;
@@ -1603,8 +1605,8 @@ pub(crate) mod tests {
         );
         harness.get_by_label("a.txt").click();
         harness.run();
-        harness.get_by_label("0000/romfs/a.txt");
-        harness.get_by_label("Show in folder");
+        // a text file of its own opens in CitrusTool-Text
+        assert!(harness.query_by_label_contains("Plain text · ").is_some());
     }
 
     #[test]

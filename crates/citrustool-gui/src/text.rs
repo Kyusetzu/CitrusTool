@@ -192,7 +192,20 @@ impl OpenFlow {
     }
 }
 
+/// A plain text file being looked at or changed.
+pub struct OpenPlain {
+    pub path: String,
+    pub text: String,
+    pub saved: String,
+    pub encoding: citrustool_text::plain::Encoding,
+    pub status: Option<crate::state::Status>,
+}
+
 pub struct TextPane {
+    /// The plain text file open in the Files view.
+    pub plain: Option<OpenPlain>,
+    /// Plain texts not saved, by path: leaving keeps them.
+    pub plain_drafts: std::collections::BTreeMap<String, String>,
     /// The flow open in the Files view.
     pub flow: Option<OpenFlow>,
     /// Changed flows not shown now, by path: leaving keeps them.
@@ -242,6 +255,8 @@ impl TextPane {
             expert: false,
             flow: None,
             flow_drafts: Default::default(),
+            plain: None,
+            plain_drafts: Default::default(),
             colors: None,
             file_tags: None,
             size_check: None,
@@ -302,13 +317,75 @@ impl TextPane {
         self.open.as_ref().map_or(0, OpenFile::unsaved)
     }
 
-    /// A flow with changes not saved, if any.
+    /// A flow or plain text with changes not saved, if any.
     pub fn unsaved_flow(&self) -> Option<&str> {
         self.flow
             .as_ref()
             .filter(|f| f.unsaved())
             .map(|f| f.path.as_str())
             .or(self.flow_drafts.keys().next().map(String::as_str))
+            .or(self
+                .plain
+                .as_ref()
+                .filter(|p| p.text != p.saved)
+                .map(|p| p.path.as_str()))
+            .or(self.plain_drafts.keys().next().map(String::as_str))
+    }
+
+    /// Opens the plain file at `path`, with what was not saved of it.
+    pub fn choose_plain(&mut self, path: &str) -> Result<(), String> {
+        if self.plain.as_ref().is_some_and(|p| p.path == path) {
+            return Ok(());
+        }
+        if let Some(old) = self.plain.take().filter(|p| p.text != p.saved) {
+            self.plain_drafts.insert(old.path, old.text);
+        }
+        let (saved, encoding, _) = self.text.plain(path).map_err(|e| e.to_string())?;
+        let text = self
+            .plain_drafts
+            .remove(path)
+            .unwrap_or_else(|| saved.clone());
+        self.plain = Some(OpenPlain {
+            path: path.to_string(),
+            text,
+            saved,
+            encoding,
+            status: None,
+        });
+        Ok(())
+    }
+
+    /// Writes the open plain file.
+    pub fn save_plain(&mut self) {
+        let Some(open) = self.plain.as_mut() else {
+            return;
+        };
+        open.status = Some(match self.text.save_plain(&open.path, &open.text) {
+            Ok(_) => {
+                open.saved = open.text.clone();
+                crate::state::Status::Info(
+                    "Saved to the project; Restore original brings the file back".into(),
+                )
+            }
+            Err(err) => crate::state::Status::Error(format!("Not saved: {err}")),
+        });
+    }
+
+    /// Puts the open plain file back as unpacked.
+    pub fn restore_plain(&mut self) {
+        let Some(path) = self.plain.as_ref().map(|p| p.path.clone()) else {
+            return;
+        };
+        let result = self.text.restore_file(&path);
+        self.plain = None;
+        self.plain_drafts.remove(&path);
+        let _ = self.choose_plain(&path);
+        if let Some(open) = self.plain.as_mut() {
+            open.status = Some(match result {
+                Ok(_) => crate::state::Status::Info("Restored as unpacked".into()),
+                Err(err) => crate::state::Status::Error(format!("Not restored: {err}")),
+            });
+        }
     }
 
     /// Opens the flow at `path`, with what was not saved of it; false when it cannot be read.

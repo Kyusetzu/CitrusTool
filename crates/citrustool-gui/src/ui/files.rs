@@ -236,6 +236,31 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     super::texture::pane(&mut columns[1], p, state, &node.path)
                 }
             }
+            Some(node)
+                if !node.dir
+                    && state
+                        .files
+                        .as_ref()
+                        .is_some_and(|v| v.support_files.contains(&node.path))
+                    && !is_texture(&node.path) =>
+            {
+                super::model::support_pane(&mut columns[1], p, state, &node.path)
+            }
+            Some(node)
+                if !node.dir
+                    && state
+                        .files
+                        .as_ref()
+                        .is_some_and(|v| v.plain_files.contains(&node.path)) =>
+            {
+                match state.text_pane() {
+                    Some(pane) => {
+                        super::flow::plain_pane(&mut columns[1], p, pane, &node.path);
+                        true
+                    }
+                    None => false,
+                }
+            }
             Some(node) if !node.dir && node.path.ends_with("/exefs/icon.bin") => {
                 super::texture::icon_pane(&mut columns[1], p, state, &node.path)
             }
@@ -314,6 +339,13 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         };
         if !shown {
             details(&mut columns[1], p, &project, node.as_ref());
+            // what no tool reads, byte by byte
+            if let Some(node) = node
+                .as_ref()
+                .filter(|n| !n.dir && n.path.contains("/romfs/"))
+            {
+                super::hex::pane(&mut columns[1], p, state, &project, &node.path);
+            }
             // the game's code; unpacking it here would leave its output in the project
             if elf_allowed
                 && node

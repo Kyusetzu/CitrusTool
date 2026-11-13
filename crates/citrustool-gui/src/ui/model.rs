@@ -333,6 +333,65 @@ fn fit(open: &mut OpenModel) {
     }
 }
 
+/// A CGFX file without a model: what it holds for the models that use it.
+pub(super) fn support_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
+    let Some(models) = state.model_pane().map(|m| m.models.clone()) else {
+        return false;
+    };
+    let support = match models.support(path) {
+        Ok(s) => s,
+        Err(why) => {
+            ui.label(RichText::new(format!("This file cannot be read: {why}")).color(p.warn));
+            return true;
+        }
+    };
+    if support.shaders > 0 {
+        let tabs = [(false, "Contents"), (true, "Shader")];
+        if let Some(choice) = segmented(ui, p, &tabs, Some(state.shader_tab)) {
+            state.shader_tab = choice;
+        }
+        ui.add_space(4.0);
+        if state.shader_tab {
+            return shader_pane(ui, p, state, path);
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(path.rsplit('/').next().unwrap_or(path))
+                .family(FontFamily::Name(MEDIUM.into())),
+        );
+        ui.label(RichText::new(support.summary()).color(p.on_surface_variant));
+    });
+    ui.label(
+        RichText::new(
+            "No model of its own: the models that use these show them in their views, and export \
+             them with their animations.",
+        )
+        .color(p.on_surface_variant),
+    );
+    egui::ScrollArea::vertical()
+        .id_salt(("support", path))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (title, names) in [
+                ("Animations", &support.animations),
+                ("Light tables", &support.light_tables),
+                ("Lights", &support.lights),
+                ("Cameras", &support.cameras),
+            ] {
+                if names.is_empty() {
+                    continue;
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new(title).family(FontFamily::Name(MEDIUM.into())));
+                for name in names {
+                    ui.label(name);
+                }
+            }
+        });
+    true
+}
+
 /// The shader in the Files view: its text to read and change.
 pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
     let Some(models) = state.model_pane().map(|m| m.models.clone()) else {

@@ -1,0 +1,202 @@
+//! The hex editor: any file of a project's RomFS, byte by byte, for what no sub-tool understands.
+//! It keeps the length; the first change keeps the file as unpacked, as the sub-tools do.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, anyhow, bail};
+use citrus_core::output::{WriteOptions, write_file_atomic};
+
+/// Where the hex editor keeps the files it first changed.
+pub const ORIGINALS: &str = ".citrus/hex/original";
+/// The largest file it opens.
+const MAX: u64 = 64 << 20;
+
+/// The file at `path` (project-relative), if it is one of the RomFS and stays in the project.
+fn checked(root: &Path, path: &str) -> Result<PathBuf> {
+    let refuse = || anyhow!("{path} is no file of the project's RomFS");
+    if path.contains('\\')
+        || path.starts_with('/')
+        || path
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+        || path.split('/').nth(1) != Some("romfs")
+    {
+        return Err(refuse());
+    }
+    let full = root.join(path);
+    let meta = std::fs::symlink_metadata(&full).map_err(|_| refuse())?;
+    if !meta.is_file() {
+        return Err(refuse());
+    }
+    let real = std::fs::canonicalize(&full).map_err(|_| refuse())?;
+    let base = std::fs::canonicalize(root).map_err(|_| refuse())?;
+    if !real.starts_with(base) {
+        return Err(refuse());
+    }
+    if meta.len() > MAX {
+        bail!("{path} is larger than 64 MiB");
+    }
+    Ok(full)
+}
+
+/// The bytes of the file at `path`.
+pub fn read(root: &Path, path: &str) -> Result<Vec<u8>> {
+    Ok(std::fs::read(checked(root, path)?)?)
+}
+
+/// Lines of 16 bytes from `offset`, at most `length`: offset, hex, characters.
+pub fn dump(bytes: &[u8], offset: usize, length: usize) -> String {
+    let end = offset.saturating_add(length).min(bytes.len());
+    let mut out = String::new();
+    let mut at = offset.min(end);
+    while at < end {
+        let row = &bytes[at..(at + 16).min(end)];
+        let hex: Vec<String> = row.iter().map(|b| format!("{b:02x}")).collect();
+        let text: String = row
+            .iter()
+            .map(|&b| {
+                if (0x20..0x7F).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        out.push_str(&format!("{at:08x}  {:<47}  {text}\n", hex.join(" ")));
+        at += 16;
+    }
+    out
+}
+
+/// Bytes as typed: hex pairs, with or without spaces.
+pub fn parse_bytes(text: &str) -> Result<Vec<u8>> {
+    let digits: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if digits.is_empty() || digits.len() % 2 != 0 {
+        bail!("write bytes as pairs of hex digits, such as 0a ff");
+    }
+    (0..digits.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&digits[i..i + 2], 16)
+                .map_err(|_| anyhow!("{} is no byte", &digits[i..i + 2]))
+        })
+        .collect()
+}
+
+/// The file's bytes with `new` written at `offset`; the length stays.
+pub fn patched(bytes: &[u8], offset: usize, new: &[u8]) -> Result<Vec<u8>> {
+    let end = offset
+        .checked_add(new.len())
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| {
+            anyhow!(
+                "the bytes reach past the end of the file ({} bytes)",
+                bytes.len()
+            )
+        })?;
+    let mut out = bytes.to_vec();
+    out[offset..end].copy_from_slice(new);
+    Ok(out)
+}
+
+fn write(target: &Path, bytes: &[u8], force: bool) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_file_atomic(
+        target,
+        &[],
+        WriteOptions {
+            force,
+            private: false,
+        },
+        |w| w.write_all(bytes),
+    )?;
+    Ok(())
+}
+
+/// Writes `new` at `offset` of the file at `path`, keeping its first original. False when the file
+/// holds these bytes already.
+pub fn save(root: &Path, path: &str, offset: usize, new: &[u8]) -> Result<bool> {
+    let full = checked(root, path)?;
+    let bytes = std::fs::read(&full)?;
+    let out = patched(&bytes, offset, new)?;
+    if out == bytes {
+        return Ok(false);
+    }
+    let backup = root.join(ORIGINALS).join(path);
+    if !backup.is_file() {
+        write(&backup, &bytes, false)?;
+    }
+    write(&full, &out, true)?;
+    Ok(true)
+}
+
+/// Puts the file back as it was before the hex editor's first change; false when it has none.
+pub fn restore(root: &Path, path: &str) -> Result<bool> {
+    let full = checked(root, path)?;
+    let backup = root.join(ORIGINALS).join(path);
+    if !backup.is_file() {
+        return Ok(false);
+    }
+    write(&full, &std::fs::read(&backup)?, true)?;
+    std::fs::remove_file(&backup)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("0000/romfs/Param")).unwrap();
+        std::fs::write(dir.path().join("0000/romfs/Param/a.bin"), [0u8, 1, 2, 3, 4]).unwrap();
+        std::fs::create_dir_all(dir.path().join("0000/exefs")).unwrap();
+        std::fs::write(dir.path().join("0000/exefs/code.bin"), [0u8; 4]).unwrap();
+        dir
+    }
+
+    const FILE: &str = "0000/romfs/Param/a.bin";
+
+    #[test]
+    fn bytes_are_written_in_place_and_restored() {
+        let dir = project();
+        assert!(save(dir.path(), FILE, 1, &[9, 9]).unwrap());
+        assert_eq!(read(dir.path(), FILE).unwrap(), [0, 9, 9, 3, 4]);
+        assert!(
+            !save(dir.path(), FILE, 1, &[9, 9]).unwrap(),
+            "the same again"
+        );
+        assert!(save(dir.path(), FILE, 0, &[7]).unwrap());
+        assert!(restore(dir.path(), FILE).unwrap());
+        assert_eq!(
+            read(dir.path(), FILE).unwrap(),
+            [0, 1, 2, 3, 4],
+            "the first original"
+        );
+        assert!(!restore(dir.path(), FILE).unwrap());
+    }
+
+    #[test]
+    fn what_reaches_past_the_end_or_out_of_the_romfs_is_refused() {
+        let dir = project();
+        assert!(save(dir.path(), FILE, 4, &[1, 2]).is_err());
+        assert!(save(dir.path(), FILE, usize::MAX, &[1]).is_err());
+        assert!(read(dir.path(), "0000/exefs/code.bin").is_err());
+        assert!(read(dir.path(), "0000/romfs/../exefs/code.bin").is_err());
+        assert!(read(dir.path(), "0000/romfs/Param").is_err(), "a folder");
+        assert_eq!(read(dir.path(), FILE).unwrap(), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn bytes_parse_and_dump() {
+        assert_eq!(parse_bytes("0a ff 10").unwrap(), [0x0A, 0xFF, 0x10]);
+        assert!(parse_bytes("0").is_err());
+        assert!(parse_bytes("zz").is_err());
+        let d = dump(b"ABC\x00", 0, 100);
+        assert!(d.starts_with("00000000  41 42 43 00"), "{d}");
+        assert!(d.trim_end().ends_with("ABC."), "{d}");
+        assert_eq!(dump(b"AB", 10, 4), "");
+    }
+}

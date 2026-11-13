@@ -672,3 +672,43 @@ pub fn run_flow_add(dir: &Path, file: &str, new: NewNode, apply: bool) -> Result
         apply,
     )
 }
+
+pub fn run_plain_list(dir: &Path) -> Result<()> {
+    let files = open(dir)?.plain_files();
+    let mut out = String::new();
+    for f in &files {
+        out.push_str(f);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "{}\n",
+        count(files.len(), "plain text file", "plain text files")
+    ));
+    print(out)
+}
+
+pub fn run_plain_show(dir: &Path, file: &str) -> Result<()> {
+    let (text, ..) = open(dir)?.plain(file)?;
+    print(text)
+}
+
+pub fn run_plain_set(dir: &Path, file: &str, text: &Path, apply: bool) -> Result<()> {
+    let project = open(dir)?;
+    let new = std::fs::read_to_string(text).map_err(|e| anyhow!("{}: {e}", text.display()))?;
+    let (now, encoding, _) = project.plain(file)?;
+    if now == new {
+        return print(format!("{file}: nothing changes\n"));
+    }
+    // what the encoding cannot hold is refused before writing comes up
+    citrustool_text::plain::encode(&new, encoding)?;
+    if !apply {
+        return print(format!(
+            "{file}: would change ({}). Nothing written; --apply writes it\n",
+            encoding.name()
+        ));
+    }
+    project.save_plain(file, &new)?;
+    print(format!(
+        "{file}: changed. `citrustool text restore` brings it back\n"
+    ))
+}

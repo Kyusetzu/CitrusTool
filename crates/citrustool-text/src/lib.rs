@@ -10,6 +10,7 @@ pub mod lms;
 pub mod markup;
 pub mod measure;
 pub mod msbp;
+pub mod plain;
 pub mod profile;
 pub mod project;
 pub mod search;

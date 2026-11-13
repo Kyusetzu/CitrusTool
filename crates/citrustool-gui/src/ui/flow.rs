@@ -115,6 +115,69 @@ fn details(ui: &mut Ui, p: &Palette, open: &mut OpenFlow) {
     }
 }
 
+/// A plain text file in the Files view.
+pub(super) fn plain_pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if let Err(why) = pane.choose_plain(path) {
+        ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
+        ui.label(RichText::new(format!("This text cannot be read: {why}")).color(p.warn));
+        return;
+    }
+    let Some(open) = pane.plain.as_mut() else {
+        return;
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
+        ui.label(
+            RichText::new(format!("Plain text · {}", open.encoding.name()))
+                .color(p.on_surface_variant),
+        );
+    });
+    let height = (ui.available_height() - 70.0).max(120.0);
+    egui::ScrollArea::vertical()
+        .id_salt(("plain-text", path))
+        .max_height(height)
+        .show(ui, |ui| {
+            let label = ui.label("The text");
+            ui.add(
+                egui::TextEdit::multiline(&mut open.text)
+                    .code_editor()
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(label.id);
+        });
+    let unsaved = open.text != open.saved;
+    let mut save = false;
+    let mut restore = false;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(unsaved, outlined(p, "Save to project"))
+            .on_hover_text("Write it in the file's own encoding; its original is kept")
+            .clicked()
+        {
+            save = true;
+        }
+        if ui.add(outlined(p, "Restore original")).clicked() {
+            restore = true;
+        }
+    });
+    match &open.status {
+        Some(Status::Info(line)) => {
+            ui.label(RichText::new(line).color(p.on_surface_variant));
+        }
+        Some(Status::Error(line)) => {
+            ui.label(RichText::new(line).color(p.warn));
+        }
+        None => {}
+    }
+    if save {
+        pane.save_plain();
+    }
+    if restore {
+        pane.restore_plain();
+    }
+}
+
 /// The flow at `path` in the Files view.
 pub(super) fn pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -319,5 +382,28 @@ mod tests {
             crate::close_step(state, true),
             crate::CloseStep::Hold
         ));
+    }
+
+    #[test]
+    fn a_plain_file_shows_saves_and_restores() {
+        let f = fixture();
+        let file = f.dir.path().join("project/0000/romfs/face/face_a.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"// x\r\nA=1\r\n").unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("face_a.txt").click();
+        h.run();
+        h.get_by_label("Plain text · UTF-8");
+        h.state_mut().texts[0].plain.as_mut().unwrap().text = "// x\r\nA=2\r\n".into();
+        h.run();
+        assert_eq!(std::fs::read(&file).unwrap(), b"// x\r\nA=1\r\n");
+        h.get_by_label("Save to project").click();
+        h.run();
+        assert_eq!(std::fs::read(&file).unwrap(), b"// x\r\nA=2\r\n");
+        h.get_by_label("Restore original").click();
+        h.run();
+        assert_eq!(std::fs::read(&file).unwrap(), b"// x\r\nA=1\r\n");
     }
 }

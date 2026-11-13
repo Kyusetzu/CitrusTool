@@ -41,6 +41,10 @@ pub enum Holder {
     Clim,
     /// A `.ctpk` with no header: one square image of RGB565 and nothing else, as ACNL has them.
     RawImage,
+    /// An LZ11-packed SMDH, as Tomodachi Life keeps its save data's icon.
+    PackedIcon,
+    /// An LZ11-packed square RGB565 image, as Tomodachi Life keeps a few icons.
+    PackedRawImage,
 }
 
 impl Holder {
@@ -64,8 +68,19 @@ impl Holder {
         } else if lower.ends_with(".arc") && head.starts_with(b"darc") {
             Some(Holder::Darc)
         } else if lz11::packed_name(&lower) && head.first() == Some(&0x11) {
-            // what is inside shows in its first bytes
-            if lz11::decompress_prefix(head, 4).is_ok_and(|b| b.starts_with(b"CGFX")) {
+            // what is inside shows in its first bytes, and its size in the head
+            let inner = lz11::decompress_prefix(head, 4).unwrap_or_default();
+            let size = head
+                .get(1..4)
+                .map_or(0, |s| u64::from(u32::from_le_bytes([s[0], s[1], s[2], 0])));
+            if inner.starts_with(b"SMDH") {
+                Some(Holder::PackedIcon)
+            } else if !inner.starts_with(b"CGFX")
+                && !inner.starts_with(b"darc")
+                && raw_side(size).is_some()
+            {
+                Some(Holder::PackedRawImage)
+            } else if inner.starts_with(b"CGFX") {
                 Some(Holder::PackedCgfx)
             } else {
                 Some(Holder::PackedDarc)
@@ -220,6 +235,8 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
         Holder::Icon | Holder::Banner | Holder::Font | Holder::Ptcl => true,
         Holder::Clim => read_bounded(path).is_ok_and(|b| clim::read(&b).is_ok()),
         Holder::RawImage => std::fs::metadata(path).is_ok_and(|m| raw_side(m.len()).is_some()),
+        // the head said so already
+        Holder::PackedIcon | Holder::PackedRawImage => true,
         Holder::Darc | Holder::PackedDarc => read_bounded(path)
             .and_then(|bytes| TextureProject::archive(holder, bytes))
             .and_then(|archive| darc_images(&archive))
@@ -243,7 +260,9 @@ pub(crate) fn head(path: &Path) -> Vec<u8> {
 /// The bytes for the disk of a file of `holder`: packed again if it was.
 pub(crate) fn lz11_again(holder: Holder, bytes: Vec<u8>) -> Vec<u8> {
     match holder {
-        Holder::PackedDarc | Holder::PackedCgfx => lz11::compress(&bytes),
+        Holder::PackedDarc | Holder::PackedCgfx | Holder::PackedIcon | Holder::PackedRawImage => {
+            lz11::compress(&bytes)
+        }
         _ => bytes,
     }
 }
@@ -385,14 +404,27 @@ impl TextureProject {
     /// The DARC bytes of a file (unpacked when it is LZ11-packed).
     pub(crate) fn archive(holder: Holder, bytes: Vec<u8>) -> Result<Vec<u8>, TextureError> {
         match holder {
-            Holder::PackedDarc | Holder::PackedCgfx => lz11::decompress(&bytes),
+            Holder::PackedDarc
+            | Holder::PackedCgfx
+            | Holder::PackedIcon
+            | Holder::PackedRawImage => lz11::decompress(&bytes),
             _ => Ok(bytes),
         }
+    }
+
+    /// A packed icon or image as what it holds.
+    fn unpacked(holder: Holder, bytes: Vec<u8>) -> Result<(Holder, Vec<u8>), TextureError> {
+        Ok(match holder {
+            Holder::PackedIcon => (Holder::Icon, lz11::decompress(&bytes)?),
+            Holder::PackedRawImage => (Holder::RawImage, lz11::decompress(&bytes)?),
+            _ => (holder, bytes),
+        })
     }
 
     /// The textures of the file at `path`.
     pub fn entries(&self, path: &str) -> Result<Vec<TextureEntry>, TextureError> {
         let (holder, bytes) = self.read(path)?;
+        let (holder, bytes) = Self::unpacked(holder, bytes)?;
         match holder {
             Holder::Icon => {
                 return Ok(smdh::read_icons(&bytes)?
@@ -522,6 +554,7 @@ impl TextureProject {
     /// The images of the file at `path`, level 0, in [`TextureProject::entries`]' order.
     pub fn images(&self, path: &str) -> Result<Vec<(TextureEntry, Rgba)>, TextureError> {
         let (holder, bytes) = self.read(path)?;
+        let (holder, bytes) = Self::unpacked(holder, bytes)?;
         let entries = self.entries(path)?;
         match holder {
             Holder::Icon => {
@@ -653,9 +686,15 @@ impl TextureProject {
                 ));
             }
         }
+        let packed = holder;
+        let (holder, plain) = Self::unpacked(holder, bytes.clone())?;
         let out = match holder {
+            // unpacked above
+            Holder::PackedIcon | Holder::PackedRawImage => {
+                return Err(TextureError::NotTexture(path.to_string()));
+            }
             Holder::Icon => {
-                let mut out = bytes.clone();
+                let mut out = plain.clone();
                 for (entry, image) in changes {
                     smdh::set_icon(&mut out, &entry.name, image)?;
                 }
@@ -667,7 +706,7 @@ impl TextureProject {
             },
             Holder::RawImage => match changes.last() {
                 Some((_, image)) => pica::encode(Format::Rgb565, image)?,
-                None => bytes.clone(),
+                None => plain.clone(),
             },
             Holder::Ptcl => {
                 let mut out = bytes.clone();
@@ -758,6 +797,10 @@ impl TextureProject {
                 }
             }
         };
+        let out = match packed {
+            Holder::PackedIcon | Holder::PackedRawImage => lz11::compress(&out),
+            _ => out,
+        };
         if out.len() as u64 > MAX_FILE {
             return Err(TextureError::format(
                 "texture file",
@@ -782,6 +825,7 @@ impl TextureProject {
     /// The names in the icon file at `path`, per language of `smdh::LANGUAGES`.
     pub fn titles(&self, path: &str) -> Result<Vec<smdh::Title>, TextureError> {
         let (holder, bytes) = self.read(path)?;
+        let (holder, bytes) = Self::unpacked(holder, bytes)?;
         if holder != Holder::Icon {
             return Err(TextureError::NotTexture(path.to_string()));
         }
@@ -794,14 +838,16 @@ impl TextureProject {
         path: &str,
         changes: &[(usize, smdh::Title)],
     ) -> Result<bool, TextureError> {
-        let (holder, bytes) = self.read(path)?;
+        let (packed, bytes) = self.read(path)?;
+        let (holder, plain) = Self::unpacked(packed, bytes.clone())?;
         if holder != Holder::Icon {
             return Err(TextureError::NotTexture(path.to_string()));
         }
-        let mut out = bytes.clone();
+        let mut out = plain;
         for (language, title) in changes {
             smdh::set_title(&mut out, *language, title)?;
         }
+        let out = lz11_again(packed, out);
         self.store(path, &bytes, &out)
     }
 
@@ -1269,5 +1315,41 @@ pub(crate) mod tests {
             assert!(p.restore(path).unwrap());
             assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn a_packed_icon_and_a_packed_raw_image_are_texture_files() {
+        let icon = "0000/romfs/icon/icon_extSave_LZ.bin";
+        let raw = "0000/romfs/texture/texture_box_LZ.bin";
+        let mut smdh = crate::testing::smdh_bytes();
+        smdh[0x2040] = 7;
+        let dir = project_with(&[
+            (icon, lz11::compress(&smdh)),
+            (raw, lz11::compress(&[0x55; 48 * 48 * 2])),
+            ("0000/romfs/other_LZ.bin", lz11::compress(&[1; 100])),
+        ]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let holders: Vec<Holder> = p.files().iter().map(|f| f.holder).collect();
+        assert_eq!(holders, [Holder::PackedIcon, Holder::PackedRawImage]);
+        for path in [icon, raw] {
+            let before = std::fs::read(dir.path().join(path)).unwrap();
+            let (entry, mut image) = p.images(path).unwrap().pop().unwrap();
+            image.pixels[0] = [255, 0, 0, 255];
+            p.replace(path, &[(entry, image.clone())]).unwrap();
+            assert_eq!(p.images(path).unwrap().pop().unwrap().1, image, "{path}");
+            assert_eq!(
+                std::fs::read(dir.path().join(path)).unwrap()[0],
+                0x11,
+                "packed again"
+            );
+            assert!(p.restore(path).unwrap());
+            assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), before);
+        }
+        let t = smdh::Title {
+            short: "A".into(),
+            ..smdh::Title::default()
+        };
+        assert!(p.save_titles(icon, &[(1, t.clone())]).unwrap());
+        assert_eq!(p.titles(icon).unwrap()[1], t);
     }
 }

@@ -330,7 +330,7 @@ impl TextProject {
             .iter()
             .find_map(|folder| path.strip_prefix(folder.as_str())?.strip_prefix("/romfs/"))
             .ok_or_else(refuse)?;
-        let flow = rel.to_ascii_lowercase().ends_with(".msbf");
+        let flow = rel.to_ascii_lowercase().ends_with(".msbf") || is_plain_name(rel);
         if !flow
             && (!self.profile.class_of(rel).is_some_and(|c| c.editable)
                 || umsbt_or_msbt(rel).is_none())
@@ -412,8 +412,8 @@ impl TextProject {
 
     /// The messages of the text file at `path` (project-relative).
     pub fn load(&self, path: &str) -> Result<TextFile, TextError> {
-        // a flow has its own way in
-        if path.to_ascii_lowercase().ends_with(".msbf") {
+        // a flow and a plain file have their own ways in
+        if path.to_ascii_lowercase().ends_with(".msbf") || is_plain_name(path) {
             return Err(TextError::NotText(path.to_string()));
         }
         let bytes = self.read(path)?;
@@ -541,6 +541,68 @@ impl TextProject {
             )));
         }
         write(&target, &new, true)
+    }
+
+    /// The plain text files: loose `.txt`, and packed XML. This looks into each packed file's head.
+    pub fn plain_files(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for folder in &self.folders {
+            let mut paths = Vec::new();
+            walk_all(
+                &self.root.join(folder).join("romfs"),
+                &format!("{folder}/romfs"),
+                &mut paths,
+            );
+            for path in paths {
+                let lower = path.to_ascii_lowercase();
+                if lower.ends_with(".txt") || (lower.ends_with("_lz.bin") && self.packed_xml(&path))
+                {
+                    out.push(path);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn packed_xml(&self, path: &str) -> bool {
+        use std::io::Read;
+        let mut head = Vec::new();
+        std::fs::File::open(self.root.join(path))
+            .and_then(|f| f.take(64).read_to_end(&mut head))
+            .is_ok()
+            && head.first() == Some(&0x11)
+            && citrustool_texture::lz11::decompress_prefix(&head, 5).is_ok_and(|b| b == b"<?xml")
+    }
+
+    /// The text of a plain file, its encoding, and whether it is packed.
+    pub fn plain(&self, path: &str) -> Result<(String, crate::plain::Encoding, bool), TextError> {
+        let raw = self.read(path)?;
+        let packed = raw.first() == Some(&0x11) && path.to_ascii_lowercase().ends_with("_lz.bin");
+        let bytes = if packed {
+            citrustool_texture::lz11::decompress(&raw)
+                .map_err(|e| TextError::format("LZ11", e.to_string()))?
+        } else {
+            raw
+        };
+        let (text, encoding) = crate::plain::decode(&bytes)?;
+        Ok((text, encoding, packed))
+    }
+
+    /// Writes a plain file's text, in its encoding, packed again if it was. False when nothing changes.
+    pub fn save_plain(&self, path: &str, text: &str) -> Result<bool, TextError> {
+        let (now, encoding, packed) = self.plain(path)?;
+        if now == text {
+            return Ok(false);
+        }
+        let bytes = crate::plain::encode(text, encoding)?;
+        let bytes = if packed {
+            citrustool_texture::lz11::compress(&bytes)
+        } else {
+            bytes
+        };
+        self.write_file(path, &bytes)?;
+        Ok(true)
     }
 
     /// The bytes of the flow at `path`, and what they say.
@@ -704,6 +766,12 @@ fn with_member(
         )));
     }
     Ok(if packed { lz11::compress(&new) } else { new })
+}
+
+/// Whether a path names a plain text file: `.txt`, or a packed file that holds XML.
+fn is_plain_name(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".txt") || (lower.ends_with("_lz.bin") && !lower.contains("::"))
 }
 
 /// Every file below `dir`, by its path from there.

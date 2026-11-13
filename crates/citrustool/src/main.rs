@@ -5,9 +5,9 @@ use clap::{Parser, Subcommand};
 
 use citrustool::keys_cmd::ExportFormat;
 use citrustool::{
-    audio_cmd, build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, files_cmd, info_cmd,
-    is_cancelled, keys_cmd, layeredfs_cmd, layout_cmd, model_cmd, new_cmd, send_cmd, signals,
-    text_cmd, texture_cmd, verify_cmd,
+    audio_cmd, build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, files_cmd, hex_cmd,
+    info_cmd, is_cancelled, keys_cmd, layeredfs_cmd, layout_cmd, model_cmd, new_cmd, send_cmd,
+    signals, text_cmd, texture_cmd, verify_cmd,
 };
 
 #[derive(Parser)]
@@ -210,6 +210,9 @@ enum Command {
     /// Game text (CitrusTool-Text): list, show, search, edit, export and import messages
     #[command(subcommand)]
     Text(TextCommand),
+    /// Any file of the RomFS, byte by byte: what no sub-tool understands
+    #[command(subcommand)]
+    Hex(HexCommand),
     /// Game textures (CitrusTool-Texture): list, export as PNG, import changed PNGs, restore
     #[command(subcommand)]
     Texture(TextureCommand),
@@ -440,6 +443,72 @@ enum LayoutCommand {
         #[arg(long, value_name = "WHICH", requires = "color")]
         slot: Option<String>,
         /// Write the change
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HexCommand {
+    /// A file's bytes as lines of 16
+    Show {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// Where to start, as a number or 0x…
+        #[arg(long, default_value = "0")]
+        offset: String,
+        /// How many bytes
+        #[arg(long, default_value = "256")]
+        length: String,
+    },
+    /// Write bytes at an offset, the length staying: says what changes, writes with --apply
+    Set {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+        #[arg(long)]
+        offset: String,
+        /// Pairs of hex digits, such as "0a ff"
+        #[arg(long)]
+        bytes: String,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Put a file back as it was before the hex editor's first change
+    Restore {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PlainCommand {
+    /// The plain text files
+    List {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+    },
+    /// A file's text
+    Show {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+    },
+    /// Put a text in, in the file's own encoding: says what changes, writes with --apply
+    Set {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// The text, as UTF-8
+        #[arg(value_name = "TEXT")]
+        text: PathBuf,
         #[arg(long)]
         apply: bool,
     },
@@ -871,6 +940,9 @@ enum TextCommand {
     /// Conversation flows (MSBF): their nodes and where they go
     #[command(subcommand)]
     Flow(FlowCommand),
+    /// Plain text files: loose `.txt` and packed XML
+    #[command(subcommand)]
+    Plain(PlainCommand),
     /// The title's names on the HOME Menu: shows them, with --language changes them with --apply
     Title {
         #[arg(value_name = "PROJECT")]
@@ -1384,6 +1456,36 @@ fn run_font(command: FontCommand) -> anyhow::Result<()> {
     }
 }
 
+fn command_of(command: HexCommand) -> hex_cmd::Hex {
+    match command {
+        HexCommand::Show {
+            project,
+            file,
+            offset,
+            length,
+        } => hex_cmd::Hex::Show {
+            project,
+            file,
+            offset,
+            length,
+        },
+        HexCommand::Set {
+            project,
+            file,
+            offset,
+            bytes,
+            apply,
+        } => hex_cmd::Hex::Set {
+            project,
+            file,
+            offset,
+            bytes,
+            apply,
+        },
+        HexCommand::Restore { project, file } => hex_cmd::Hex::Restore { project, file },
+    }
+}
+
 fn run_layout(command: LayoutCommand) -> anyhow::Result<()> {
     match command {
         LayoutCommand::List { project, archive } => {
@@ -1487,6 +1589,16 @@ fn run_text(command: TextCommand) -> anyhow::Result<()> {
             text_cmd::run_set(&project, &file, part.as_deref(), &which, &text)
         }
         TextCommand::Check { project, class } => text_cmd::run_check(&project, class.as_deref()),
+        TextCommand::Plain(command) => match command {
+            PlainCommand::List { project } => text_cmd::run_plain_list(&project),
+            PlainCommand::Show { project, file } => text_cmd::run_plain_show(&project, &file),
+            PlainCommand::Set {
+                project,
+                file,
+                text,
+                apply,
+            } => text_cmd::run_plain_set(&project, &file, &text, apply),
+        },
         TextCommand::Flow(command) => match command {
             FlowCommand::Show { project, file } => text_cmd::run_flow_show(&project, &file),
             FlowCommand::Edit {
@@ -1640,6 +1752,7 @@ fn main() -> ExitCode {
             },
         ),
         Command::Text(command) => run_text(command),
+        Command::Hex(command) => hex_cmd::run(command_of(command)),
         Command::Texture(command) => run_texture(command),
         Command::Audio(command) => run_audio(command),
         Command::Model(command) => run_model(command),

@@ -225,8 +225,9 @@ fn is_banner(name: &str, head: &[u8]) -> bool {
 
 /// Whether a file's name and first bytes say it may hold a CGFX file.
 pub fn may_hold_cgfx(name: &str, head: &[u8]) -> bool {
+    // `.bcres`, and `.bcsdr` and others that hold the same format
     is_banner(name, head)
-        || head.starts_with(b"CGFX") && name.to_ascii_lowercase().ends_with(".bcres")
+        || head.starts_with(b"CGFX")
         || (lz11::packed_name(name) && head.first() == Some(&0x11))
 }
 
@@ -371,6 +372,49 @@ impl ModelProject {
         let name = path.rsplit('/').next().unwrap_or(path);
         let bytes = read_bounded(&self.root.join(path))?;
         cgfx_bytes(name, bytes).ok_or_else(|| ModelError::NotModel(path.to_string()))
+    }
+
+    /// The CGFX files that hold no model, only what models use: animations, light tables, lights,
+    /// cameras, shaders. This reads each file that may hold one.
+    pub fn support_files(&self) -> Vec<String> {
+        self.paths()
+            .into_iter()
+            .filter(|p| {
+                let name = p.rsplit('/').next().unwrap_or(p);
+                path_may_hold(&self.root.join(p), name)
+                    && self
+                        .read(p)
+                        .is_ok_and(|b| cgfx::model_names(&b).is_ok_and(|n| n.is_empty()))
+            })
+            .collect()
+    }
+
+    /// What a CGFX file holds for models besides models, by name.
+    pub fn support(&self, path: &str) -> Result<Support, ModelError> {
+        let bytes = self.read(path)?;
+        Ok(Support {
+            animations: crate::anim::animations(&bytes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| a.name)
+                .collect(),
+            light_tables: cgfx::luts(&bytes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect(),
+            lights: crate::light::lights(&bytes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect(),
+            cameras: crate::light::cameras(&bytes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(n, ..)| n)
+                .collect(),
+            shaders: crate::shader::programs(&bytes).len(),
+        })
     }
 
     /// The loose shader files, by path: whatever their names, by their first bytes.
@@ -818,6 +862,38 @@ fn head_of(path: &Path, name: &str) -> Option<Vec<u8>> {
     }
     let out = lz11::decompress_prefix(&bytes, 4096).ok()?;
     out.starts_with(b"CGFX").then_some(out)
+}
+
+/// What a CGFX file holds for models besides models.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Support {
+    pub animations: Vec<String>,
+    pub light_tables: Vec<String>,
+    pub lights: Vec<String>,
+    pub cameras: Vec<String>,
+    pub shaders: usize,
+}
+
+impl Support {
+    /// "3 animations, 2 light tables" and so on; "nothing read" when empty.
+    pub fn summary(&self) -> String {
+        let parts: Vec<String> = [
+            (self.animations.len(), "animation", "animations"),
+            (self.light_tables.len(), "light table", "light tables"),
+            (self.lights.len(), "light", "lights"),
+            (self.cameras.len(), "camera", "cameras"),
+            (self.shaders, "shader", "shaders"),
+        ]
+        .into_iter()
+        .filter(|(n, ..)| *n > 0)
+        .map(|(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
+        .collect();
+        if parts.is_empty() {
+            "nothing read".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
 }
 
 /// What a stapled export did.
@@ -1297,5 +1373,35 @@ mod tests {
         assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), bytes);
         assert!(p.shader_bytes("../a.shbin").is_err());
         assert!(p.shader_bytes("0000/exefs/a.shbin").is_err());
+    }
+
+    #[test]
+    fn a_cgfx_of_no_model_is_a_support_file_whatever_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("citrus.toml"),
+            "[[content]]\nfolder = \"0000\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("0000/romfs/shaders")).unwrap();
+        // a CGFX with an empty data block: no model, nothing else either
+        let mut bare = b"CGFX\xff\xfe\x14\x00".to_vec();
+        bare.extend(0x0500_0000u32.to_le_bytes());
+        bare.extend(0u32.to_le_bytes());
+        bare.extend(1u32.to_le_bytes());
+        bare.extend(b"DATA");
+        bare.extend(0x88u32.to_le_bytes());
+        bare.resize(0x14 + 0x88, 0);
+        let len = bare.len() as u32;
+        bare[0xC..0x10].copy_from_slice(&len.to_le_bytes());
+        std::fs::write(dir.path().join("0000/romfs/shaders/a.bcsdr"), &bare).unwrap();
+        std::fs::write(dir.path().join("0000/romfs/shaders/m.bcres"), cgfx_model()).unwrap();
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert_eq!(p.support_files(), ["0000/romfs/shaders/a.bcsdr"]);
+        assert_eq!(
+            p.support("0000/romfs/shaders/a.bcsdr").unwrap().summary(),
+            "nothing read"
+        );
+        assert_eq!(p.files(), ["0000/romfs/shaders/m.bcres"]);
     }
 }

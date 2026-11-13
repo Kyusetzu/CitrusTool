@@ -22,6 +22,8 @@ pub fn other_original(root: &std::path::Path, file: &str, own: &str) -> Option<&
         ("CitrusTool-Texture", citrustool_texture::project::ORIGINALS),
         ("CitrusTool-Model", citrustool_model::project::ORIGINALS),
         ("CitrusTool-Audio", citrustool_audio::project::ORIGINALS),
+        ("CitrusTool-Text", citrustool_text::project::ORIGINALS),
+        ("the hex editor", hex::ORIGINALS),
     ]
     .into_iter()
     .find(|(tool, originals)| *tool != own && root.join(originals).join(file).is_file())
@@ -32,6 +34,7 @@ pub mod actions;
 pub mod audio;
 pub mod files;
 pub mod guide;
+pub mod hex;
 pub mod jobs;
 pub mod kinds;
 pub mod listing;
