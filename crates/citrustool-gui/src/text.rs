@@ -206,6 +206,8 @@ pub struct TextPane {
     pub plain: Option<OpenPlain>,
     /// Plain texts not saved, by path: leaving keeps them.
     pub plain_drafts: std::collections::BTreeMap<String, String>,
+    /// A plain file that could not be read, and why: read again only when another was chosen.
+    pub plain_error: Option<(String, String)>,
     /// The flow open in the Files view.
     pub flow: Option<OpenFlow>,
     /// Changed flows not shown now, by path: leaving keeps them.
@@ -257,6 +259,7 @@ impl TextPane {
             flow_drafts: Default::default(),
             plain: None,
             plain_drafts: Default::default(),
+            plain_error: None,
             colors: None,
             file_tags: None,
             size_check: None,
@@ -337,10 +340,20 @@ impl TextPane {
         if self.plain.as_ref().is_some_and(|p| p.path == path) {
             return Ok(());
         }
+        if let Some((_, why)) = self.plain_error.as_ref().filter(|(p, _)| p == path) {
+            return Err(why.clone());
+        }
         if let Some(old) = self.plain.take().filter(|p| p.text != p.saved) {
             self.plain_drafts.insert(old.path, old.text);
         }
-        let (saved, encoding, _) = self.text.plain(path).map_err(|e| e.to_string())?;
+        let (saved, encoding, _) = match self.text.plain(path) {
+            Ok(read) => read,
+            Err(e) => {
+                self.plain_error = Some((path.to_string(), e.to_string()));
+                return Err(e.to_string());
+            }
+        };
+        self.plain_error = None;
         let text = self
             .plain_drafts
             .remove(path)

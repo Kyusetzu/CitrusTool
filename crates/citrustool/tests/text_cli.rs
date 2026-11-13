@@ -474,6 +474,11 @@ fn a_plain_file_shows_and_changes_with_apply() {
 #[test]
 fn hex_shows_writes_with_apply_and_restores() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "[[content]]\nfolder = \"0000\"\n",
+    )
+    .unwrap();
     let file = "0000/romfs/Param/a.bin";
     std::fs::create_dir_all(dir.path().join("0000/romfs/Param")).unwrap();
     std::fs::write(dir.path().join(file), b"ABCDEFGH").unwrap();

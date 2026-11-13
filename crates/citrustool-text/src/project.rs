@@ -584,6 +584,19 @@ impl TextProject {
 
     /// The text of a plain file, its encoding, and whether it is packed.
     pub fn plain(&self, path: &str) -> Result<(String, crate::plain::Encoding, bool), TextError> {
+        let (text, encoding, packed, _) = self.plain_raw(path)?;
+        Ok((text, encoding, packed))
+    }
+
+    /// `plain` and the unpacked bytes. Only a `.txt`, a `.rst` or a packed file of XML is plain text.
+    fn plain_raw(
+        &self,
+        path: &str,
+    ) -> Result<(String, crate::plain::Encoding, bool, Vec<u8>), TextError> {
+        let lower = path.to_ascii_lowercase();
+        if !(lower.ends_with(".txt") || lower.ends_with(".rst") || self.packed_xml(path)) {
+            return Err(TextError::NotText(path.to_string()));
+        }
         let raw = self.read(path)?;
         // a member of an archive comes unpacked already
         let packed = raw.first() == Some(&0x11)
@@ -595,17 +608,43 @@ impl TextProject {
         } else {
             raw
         };
-        let (text, encoding) = crate::plain::decode(&bytes)?;
-        Ok((text, encoding, packed))
+        let (text, mut encoding) = crate::plain::decode(&bytes)?;
+        // ASCII reads as UTF-8 whatever it was meant as: the folder's other text files say
+        if bytes.is_ascii() && lower.ends_with(".txt") && self.folder_is_shift_jis(path) {
+            encoding = crate::plain::Encoding::ShiftJis;
+        }
+        Ok((text, encoding, packed, bytes))
+    }
+
+    /// Whether another `.txt` beside the file is Shift_JIS.
+    fn folder_is_shift_jis(&self, path: &str) -> bool {
+        let Some((folder, _)) = path.rsplit_once('/') else {
+            return false;
+        };
+        let Ok(entries) = std::fs::read_dir(self.root.join(folder)) else {
+            return false;
+        };
+        entries.flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".txt")
+                && std::fs::read(e.path()).is_ok_and(|b| {
+                    matches!(
+                        crate::plain::decode(&b),
+                        Ok((_, crate::plain::Encoding::ShiftJis))
+                    )
+                })
+        })
     }
 
     /// Writes a plain file's text, in its encoding, packed again if it was. False when nothing changes.
     pub fn save_plain(&self, path: &str, text: &str) -> Result<bool, TextError> {
-        let (now, encoding, packed) = self.plain(path)?;
+        let (now, encoding, packed, old) = self.plain_raw(path)?;
         if now == text {
             return Ok(false);
         }
-        let bytes = crate::plain::encode(text, encoding)?;
+        let bytes = crate::plain::encode_keeping(text, encoding, &now, &old)?;
         let bytes = if packed {
             citrustool_texture::lz11::compress(&bytes)
         } else {

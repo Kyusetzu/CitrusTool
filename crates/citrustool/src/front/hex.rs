@@ -23,6 +23,12 @@ fn checked(root: &Path, path: &str) -> Result<PathBuf> {
     {
         return Err(refuse());
     }
+    // the first part must be one of the project's contents
+    let content = path.split('/').next().unwrap_or_default();
+    let manifest = citrus_core::output::read_manifest(root).unwrap_or_default();
+    if !manifest.contains(&format!("folder = \"{content}\"")) {
+        return Err(refuse());
+    }
     let full = root.join(path);
     let meta = std::fs::symlink_metadata(&full).map_err(|_| refuse())?;
     if !meta.is_file() {
@@ -71,7 +77,7 @@ pub fn dump(bytes: &[u8], offset: usize, length: usize) -> String {
 /// Bytes as typed: hex pairs, with or without spaces.
 pub fn parse_bytes(text: &str) -> Result<Vec<u8>> {
     let digits: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    if digits.is_empty() || digits.len() % 2 != 0 {
+    if !digits.is_ascii() || digits.is_empty() || digits.len() % 2 != 0 {
         bail!("write bytes as pairs of hex digits, such as 0a ff");
     }
     (0..digits.len())
@@ -150,6 +156,13 @@ mod tests {
 
     fn project() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("citrus.toml"),
+            "[[content]]\nfolder = \"0000\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("other/romfs")).unwrap();
+        std::fs::write(dir.path().join("other/romfs/x.bin"), [1u8]).unwrap();
         std::fs::create_dir_all(dir.path().join("0000/romfs/Param")).unwrap();
         std::fs::write(dir.path().join("0000/romfs/Param/a.bin"), [0u8, 1, 2, 3, 4]).unwrap();
         std::fs::create_dir_all(dir.path().join("0000/exefs")).unwrap();
@@ -186,6 +199,10 @@ mod tests {
         assert!(read(dir.path(), "0000/exefs/code.bin").is_err());
         assert!(read(dir.path(), "0000/romfs/../exefs/code.bin").is_err());
         assert!(read(dir.path(), "0000/romfs/Param").is_err(), "a folder");
+        assert!(
+            read(dir.path(), "other/romfs/x.bin").is_err(),
+            "no content of the project"
+        );
         assert_eq!(read(dir.path(), FILE).unwrap(), [0, 1, 2, 3, 4]);
     }
 
@@ -198,5 +215,10 @@ mod tests {
         assert!(d.starts_with("00000000  41 42 43 00"), "{d}");
         assert!(d.trim_end().ends_with("ABC."), "{d}");
         assert_eq!(dump(b"AB", 10, 4), "");
+    }
+
+    #[test]
+    fn bytes_that_are_not_ascii_are_refused_not_a_panic() {
+        assert!(parse_bytes("a\u{e9}0").is_err());
     }
 }

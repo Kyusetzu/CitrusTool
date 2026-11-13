@@ -254,10 +254,7 @@ pub(super) fn files(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                         .is_some_and(|v| v.plain_files.contains(&node.path)) =>
             {
                 match state.text_pane() {
-                    Some(pane) => {
-                        super::flow::plain_pane(&mut columns[1], p, pane, &node.path);
-                        true
-                    }
+                    Some(pane) => super::flow::plain_pane(&mut columns[1], p, pane, &node.path),
                     None => false,
                 }
             }

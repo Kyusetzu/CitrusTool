@@ -115,16 +115,16 @@ fn details(ui: &mut Ui, p: &Palette, open: &mut OpenFlow) {
     }
 }
 
-/// A plain text file in the Files view.
-pub(super) fn plain_pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) {
+/// A plain text file in the Files view; false when it does not read as text (then its bytes show).
+pub(super) fn plain_pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     if let Err(why) = pane.choose_plain(path) {
         ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
         ui.label(RichText::new(format!("This text cannot be read: {why}")).color(p.warn));
-        return;
+        return false;
     }
     let Some(open) = pane.plain.as_mut() else {
-        return;
+        return false;
     };
     ui.horizontal(|ui| {
         ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
@@ -176,6 +176,7 @@ pub(super) fn plain_pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &s
     if restore {
         pane.restore_plain();
     }
+    true
 }
 
 /// The flow at `path` in the Files view.

@@ -54,6 +54,31 @@ pub fn encode(text: &str, encoding: Encoding) -> Result<Vec<u8>, TextError> {
     }
 }
 
+/// The bytes of `text`, the lines that did not change keeping the bytes they had: two codes can stand
+/// for one character in Shift_JIS, and a line untouched must not move to the other.
+pub fn encode_keeping(
+    text: &str,
+    encoding: Encoding,
+    old_text: &str,
+    old_bytes: &[u8],
+) -> Result<Vec<u8>, TextError> {
+    let old_lines: Vec<&str> = old_text.split('\n').collect();
+    let old_raw: Vec<&[u8]> = old_bytes.split(|&b| b == b'\n').collect();
+    let mut out = Vec::with_capacity(old_bytes.len());
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push(b'\n');
+        }
+        match (old_lines.get(i), old_raw.get(i)) {
+            (Some(old), Some(raw)) if *old == line && old_lines.len() == old_raw.len() => {
+                out.extend_from_slice(raw);
+            }
+            _ => out.extend(encode(line, encoding)?),
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

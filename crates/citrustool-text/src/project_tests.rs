@@ -631,3 +631,62 @@ fn a_rule_set_inside_a_packed_archive_is_plain_text() {
     assert!(p.restore_file(&member).unwrap());
     assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), packed);
 }
+
+#[test]
+fn a_plain_file_of_ascii_takes_its_folders_encoding_and_keeps_untouched_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "[[content]]\nfolder = \"0000\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("0000/romfs/face")).unwrap();
+    // a sibling in Shift_JIS; NEC's circled one (0x8740) beside it
+    let mut sjis = encoding_rs::SHIFT_JIS
+        .encode("// \u{76ee}\r\n")
+        .0
+        .into_owned();
+    sjis.extend_from_slice(&[0x87, 0x40, b'\r', b'\n', b'A', b'=', b'1', b'\r', b'\n']);
+    std::fs::write(dir.path().join("0000/romfs/face/b.txt"), &sjis).unwrap();
+    std::fs::write(dir.path().join("0000/romfs/face/a.txt"), b"// a\r\nA=1\r\n").unwrap();
+    let p = TextProject::open(dir.path(), None).unwrap();
+    let (_, encoding, _) = p.plain("0000/romfs/face/a.txt").unwrap();
+    assert_eq!(
+        encoding,
+        crate::plain::Encoding::ShiftJis,
+        "as the folder's others"
+    );
+    p.save_plain("0000/romfs/face/a.txt", "// \u{76ee}\r\nA=1\r\n")
+        .unwrap();
+    let raw = std::fs::read(dir.path().join("0000/romfs/face/a.txt")).unwrap();
+    assert!(std::str::from_utf8(&raw).is_err(), "written in Shift_JIS");
+    let (text, ..) = p.plain("0000/romfs/face/b.txt").unwrap();
+    p.save_plain("0000/romfs/face/b.txt", &text.replace("A=1", "A=2"))
+        .unwrap();
+    let raw = std::fs::read(dir.path().join("0000/romfs/face/b.txt")).unwrap();
+    assert_eq!(
+        raw[..sjis.len() - 3],
+        sjis[..sjis.len() - 3],
+        "untouched lines keep their bytes"
+    );
+}
+
+#[test]
+fn a_packed_file_that_is_no_text_is_not_written_as_text() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "[[content]]\nfolder = \"0000\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("0000/romfs/param")).unwrap();
+    let file = "0000/romfs/param/table_LZ.bin";
+    std::fs::write(
+        dir.path().join(file),
+        citrustool_texture::lz11::compress(b"ABCD1234"),
+    )
+    .unwrap();
+    let p = TextProject::open(dir.path(), None).unwrap();
+    assert!(p.plain(file).is_err());
+    assert!(p.save_plain(file, "x").is_err());
+}

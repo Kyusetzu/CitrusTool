@@ -61,7 +61,8 @@ pub fn decode(b: &[u8], table: &[[u8; 4]; 256]) -> Result<Rgba, TextureError> {
     Ok(image)
 }
 
-/// The pattern with a new picture: each pixel takes the nearest of its 15 colours, which stay.
+/// The pattern with a new picture: each pixel takes the nearest of its 15 colours, which stay; a
+/// clear pixel takes 15, which is clear.
 pub fn encode(b: &[u8], table: &[[u8; 4]; 256], image: &Rgba) -> Result<Vec<u8>, TextureError> {
     check(b)?;
     if (image.width, image.height) != (WIDTH, HEIGHT) {
@@ -92,6 +93,9 @@ pub fn encode(b: &[u8], table: &[[u8; 4]; 256], image: &Rgba) -> Result<Vec<u8>,
         let index = if image.pixels[i] == before.pixels[i] {
             let byte = b[i / 2];
             if i % 2 == 0 { byte & 0xF } else { byte >> 4 }
+        } else if image.pixels[i][3] < 128 {
+            // clear, as 15 is
+            15
         } else {
             nearest(image.pixels[i])
         };
@@ -155,5 +159,20 @@ mod tests {
         assert!(encode(&b, &t, &Rgba::new(32, 32)).is_err());
         assert!(decode(&b[..100], &t).is_err());
         assert!(picker(&[0; 10]).is_err());
+    }
+
+    #[test]
+    fn a_clear_pixel_stays_clear() {
+        let mut b = pattern();
+        b[0] = 0x2F;
+        let t = table();
+        let mut image = decode(&b, &t).unwrap();
+        assert_eq!(image.get(0, 0)[3], 0);
+        // an editor that writes white into clear pixels, and a pixel erased
+        image.pixels[0] = [255, 255, 255, 0];
+        image.pixels[2] = [0, 0, 0, 0];
+        let out = encode(&b, &t, &image).unwrap();
+        assert_eq!(out[0] & 0xF, 0xF);
+        assert_eq!(out[1] & 0xF, 0xF);
     }
 }

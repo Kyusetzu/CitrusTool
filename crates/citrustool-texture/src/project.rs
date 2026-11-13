@@ -82,6 +82,8 @@ impl Holder {
             } else if !inner.starts_with(b"CGFX")
                 && !inner.starts_with(b"darc")
                 && raw_side(size).is_some()
+                // tables can have an image's size: the name has to say image too
+                && (lower.contains("texture") || lower.contains("icon"))
             {
                 Some(Holder::PackedRawImage)
             } else if inner.starts_with(b"CGFX") {
@@ -240,7 +242,11 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
         Holder::Clim => read_bounded(path).is_ok_and(|b| clim::read(&b).is_ok()),
         Holder::RawImage => std::fs::metadata(path).is_ok_and(|m| raw_side(m.len()).is_some()),
         // the head said so already
-        Holder::PackedIcon | Holder::PackedRawImage => true,
+        Holder::PackedIcon => true,
+        // the whole stream has to give the size the head promises
+        Holder::PackedRawImage => read_bounded(path)
+            .and_then(|b| lz11::decompress(&b))
+            .is_ok_and(|d| raw_side(d.len() as u64).is_some()),
         Holder::Pattern => std::fs::metadata(path).is_ok_and(|m| m.len() == pattern::LEN as u64),
         Holder::Darc | Holder::PackedDarc => read_bounded(path)
             .and_then(|bytes| TextureProject::archive(holder, bytes))
@@ -876,9 +882,14 @@ impl TextureProject {
         if holder != Holder::Icon {
             return Err(TextureError::NotTexture(path.to_string()));
         }
+        let plain_before = plain.clone();
         let mut out = plain;
         for (language, title) in changes {
             smdh::set_title(&mut out, *language, title)?;
+        }
+        // packing again may give other bytes for the same names
+        if out == plain_before {
+            return Ok(false);
         }
         let out = lz11_again(packed, out);
         self.store(path, &bytes, &out)
@@ -1410,5 +1421,31 @@ pub(crate) mod tests {
         assert_eq!(p.images(path).unwrap()[0].1.get(0, 0), [255, 0, 0, 255]);
         assert!(p.restore(path).unwrap());
         assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), b);
+    }
+
+    #[test]
+    fn a_packed_table_of_an_image_s_size_is_no_image() {
+        let dir = project_with(&[
+            // named as data, of a 32 × 32 image's size
+            ("0000/romfs/param/table_LZ.bin", lz11::compress(&[7; 2048])),
+            // named as an image, but its stream holds less than its head says
+            ("0000/romfs/texture/texture_short_LZ.bin", {
+                let mut b = lz11::compress(&[7; 100]);
+                b[1..4].copy_from_slice(&2048u32.to_le_bytes()[..3]);
+                b
+            }),
+        ]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        assert!(p.files().is_empty(), "{:?}", p.files());
+    }
+
+    #[test]
+    fn saving_a_packed_icon_s_names_unchanged_writes_nothing() {
+        let icon = "0000/romfs/icon/icon_extSave_LZ.bin";
+        let dir = project_with(&[(icon, lz11::compress(&crate::testing::smdh_bytes()))]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let now = p.titles(icon).unwrap();
+        assert!(!p.save_titles(icon, &[(1, now[1].clone())]).unwrap());
+        assert!(!p.changed(icon));
     }
 }
