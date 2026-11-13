@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::pica::{self, Format, Rgba};
 use crate::{TextureError, cgfx, clim, darc, lz11};
-use crate::{bcfnt, cbmd, ptcl, smdh};
+use crate::{bcfnt, cbmd, pattern, ptcl, smdh};
 
 /// Where the files as unpacked are kept, relative to the project.
 pub const ORIGINALS: &str = ".citrus/texture/original";
@@ -45,13 +45,17 @@ pub enum Holder {
     PackedIcon,
     /// An LZ11-packed square RGB565 image, as Tomodachi Life keeps a few icons.
     PackedRawImage,
+    /// One of ACNL's patterns: 32 × 128 colours from the game's table.
+    Pattern,
 }
 
 impl Holder {
     /// What the file is, by its name and first bytes; None for a file without textures.
     pub fn of(name: &str, head: &[u8]) -> Option<Holder> {
         let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".bclim") {
+        if lower.starts_with("myd_") && lower.ends_with(".bin") {
+            Some(Holder::Pattern)
+        } else if lower.ends_with(".bclim") {
             Some(Holder::Clim)
         } else if lower.ends_with(".ctpk") && !head.starts_with(b"CTPK") {
             Some(Holder::RawImage)
@@ -237,6 +241,7 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
         Holder::RawImage => std::fs::metadata(path).is_ok_and(|m| raw_side(m.len()).is_some()),
         // the head said so already
         Holder::PackedIcon | Holder::PackedRawImage => true,
+        Holder::Pattern => std::fs::metadata(path).is_ok_and(|m| m.len() == pattern::LEN as u64),
         Holder::Darc | Holder::PackedDarc => read_bounded(path)
             .and_then(|bytes| TextureProject::archive(holder, bytes))
             .and_then(|archive| darc_images(&archive))
@@ -440,6 +445,17 @@ impl TextureProject {
                     })
                     .collect());
             }
+            Holder::Pattern => {
+                return Ok(vec![TextureEntry {
+                    file: path.to_string(),
+                    inner: None,
+                    name: stem_of(path),
+                    width: 32,
+                    height: 128,
+                    format: Format::L4,
+                    levels: 1,
+                }]);
+            }
             Holder::Clim => {
                 let c = clim::read(&bytes)?;
                 return Ok(vec![TextureEntry {
@@ -563,6 +579,10 @@ impl TextureProject {
                     .zip(smdh::read_icons(&bytes)?)
                     .map(|(e, (_, image))| (e, image))
                     .collect());
+            }
+            Holder::Pattern => {
+                let image = pattern::decode(&bytes, &self.picker(path)?)?;
+                return Ok(entries.into_iter().map(|e| (e, image.clone())).collect());
             }
             Holder::Clim => {
                 let image = clim::decode(&bytes)?;
@@ -700,6 +720,10 @@ impl TextureProject {
                 }
                 out
             }
+            Holder::Pattern => match changes.last() {
+                Some((_, image)) => pattern::encode(&plain, &self.picker(path)?, image)?,
+                None => plain.clone(),
+            },
             Holder::Clim => match changes.last() {
                 Some((_, image)) => clim::replace(&bytes, image)?,
                 None => bytes.clone(),
@@ -812,6 +836,15 @@ impl TextureProject {
             write(&backup, &bytes, false)?;
         }
         write(&self.inside(&self.root.join(path), path)?, &out, true)
+    }
+
+    /// The colour table of the content that holds the pattern at `path`.
+    fn picker(&self, path: &str) -> Result<[[u8; 4]; 256], TextureError> {
+        let content = path.split_once("/romfs/").map_or(path, |(c, _)| c);
+        let table = format!("{content}/romfs/{}", pattern::PICKER);
+        pattern::picker(&read_bounded(
+            &self.inside(&self.root.join(&table), &table)?,
+        )?)
     }
 
     /// The project's icon file, if it has one.
@@ -1351,5 +1384,31 @@ pub(crate) mod tests {
         };
         assert!(p.save_titles(icon, &[(1, t.clone())]).unwrap());
         assert_eq!(p.titles(icon).unwrap()[1], t);
+    }
+
+    #[test]
+    fn a_pattern_is_a_texture_file_through_the_games_colours() {
+        let mut table = vec![0u8; 512];
+        table[2..4].copy_from_slice(&0xF000u16.to_le_bytes());
+        let mut b = vec![0u8; pattern::LEN];
+        // colour 0 is table entry 0, colour 1 entry 1
+        b[2049] = 1;
+        let path = "0000/romfs/MyDesign/tex/myD_00.bin";
+        let dir = project_with(&[
+            (path, b.clone()),
+            ("0000/romfs/MyDesign/plt/picker.bin", table),
+            ("0000/romfs/MyDesign/tex/myD_99.bin", vec![0; 10]),
+        ]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let holders: Vec<Holder> = p.files().iter().map(|f| f.holder).collect();
+        assert_eq!(holders, [Holder::Pattern], "the odd size is no pattern");
+        let (entry, mut image) = p.images(path).unwrap().remove(0);
+        assert_eq!((entry.width, entry.height), (32, 128));
+        assert_eq!(image.get(0, 0), [0, 0, 0, 255]);
+        image.pixels[0] = [255, 0, 0, 255];
+        p.replace(path, &[(entry, image)]).unwrap();
+        assert_eq!(p.images(path).unwrap()[0].1.get(0, 0), [255, 0, 0, 255]);
+        assert!(p.restore(path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), b);
     }
 }

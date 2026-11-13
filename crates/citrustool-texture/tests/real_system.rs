@@ -216,3 +216,36 @@ fn damaged_icons_banners_fonts_and_particles_do_not_panic() {
         }
     }
 }
+
+#[test]
+fn patterns_are_listed_and_go_back_unchanged() {
+    let Some(dir) = std::env::var_os("CITRUSTOOL_CIA_DIR") else {
+        eprintln!("no CITRUSTOOL_CIA_DIR; skipped");
+        return;
+    };
+    let root = Path::new(&dir).join(PROJECTS[0]);
+    if !root.is_dir() {
+        return;
+    }
+    let project = TextureProject::open(&root).unwrap();
+    let patterns: Vec<String> = project
+        .files()
+        .into_iter()
+        .filter(|f| f.holder == citrustool_texture::project::Holder::Pattern)
+        .map(|f| f.path)
+        .collect();
+    assert_eq!(patterns.len(), 22, "{patterns:?}");
+    let table = citrustool_texture::pattern::picker(
+        &std::fs::read(root.join("0000/romfs/MyDesign/plt/picker.bin")).unwrap(),
+    )
+    .unwrap();
+    for path in patterns {
+        let bytes = std::fs::read(root.join(&path)).unwrap();
+        let image = citrustool_texture::pattern::decode(&bytes, &table).unwrap();
+        assert_eq!(
+            citrustool_texture::pattern::encode(&bytes, &table, &image).unwrap(),
+            bytes,
+            "{path}"
+        );
+    }
+}

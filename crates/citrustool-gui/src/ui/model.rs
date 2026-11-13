@@ -2942,4 +2942,27 @@ mod tests {
         h.run();
         assert!(h.state().shader.as_ref().unwrap().text.contains("end"));
     }
+
+    #[test]
+    fn a_file_of_no_model_shows_what_it_holds_for_models() {
+        let f = super::super::tests::fixture();
+        let file = f.dir.path().join("project/0000/romfs/shaders/a.bcsdr");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut bare = b"CGFX\xff\xfe\x14\x00".to_vec();
+        bare.extend(0x0500_0000u32.to_le_bytes());
+        bare.extend(0u32.to_le_bytes());
+        bare.extend(1u32.to_le_bytes());
+        bare.extend(b"DATA");
+        bare.extend(0x88u32.to_le_bytes());
+        bare.resize(0x14 + 0x88, 0);
+        let len = bare.len() as u32;
+        bare[0xC..0x10].copy_from_slice(&len.to_le_bytes());
+        std::fs::write(&file, &bare).unwrap();
+        let mut h = super::super::tests::harness(super::super::tests::state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("a.bcsdr").click();
+        h.run();
+        h.get_by_label("nothing read");
+    }
 }

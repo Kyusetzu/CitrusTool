@@ -19,6 +19,7 @@ pub mod layout_draw;
 pub mod layout_patch;
 pub mod layout_project;
 pub mod lz11;
+pub mod pattern;
 pub mod pica;
 pub mod project;
 pub mod ptcl;
