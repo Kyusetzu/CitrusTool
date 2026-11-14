@@ -976,6 +976,26 @@ mod tests {
     }
 
     #[test]
+    fn a_banners_sound_stops_when_its_tool_leaves_the_screen() {
+        let f = fixture();
+        let mut h = every_kind_view(&f);
+        select(&mut h, BANNER);
+        middle(&mut h, "Sound");
+        let pcm = std::sync::Arc::new(vec![vec![0i16; 100_000]]);
+        h.state_mut()
+            .player
+            .play("banner".into(), pcm, 22_050, None);
+        h.run();
+        // Simple and Expert of the same tool keep playing
+        switch(&mut h, true);
+        switch(&mut h, false);
+        assert!(h.state().player.playing().is_some());
+        // the Banner sub-tab shows the model: nothing on screen could stop the sound
+        middle(&mut h, "Banner");
+        assert!(h.state().player.playing().is_none());
+    }
+
+    #[test]
     fn flipping_the_shader_sub_tab_keeps_the_mode() {
         let f = fixture();
         let mut h = every_kind_view(&f);

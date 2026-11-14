@@ -605,8 +605,13 @@ pub struct GuiState {
     pub(crate) audio_slot: std::sync::Arc<std::sync::Mutex<Option<crate::audio::AudioDone>>>,
     /// Plays audio (silent until the app sets the system's output).
     pub player: crate::player::Player,
-    /// The file view's project and open file of the last frame: playing stops when they change.
-    pub(crate) heard_in: Option<(PathBuf, Option<String>)>,
+    /// The file view's project, open file and the tool showing it, of the last frame: playing
+    /// stops when they change.
+    pub(crate) heard_in: Option<(
+        PathBuf,
+        Option<String>,
+        Option<citrustool::front::path::View>,
+    )>,
 }
 
 /// A jump in the report view.
@@ -1240,13 +1245,14 @@ impl GuiState {
         }
     }
 
-    /// Stops playing when the open file changes or the file view closes: no control would be
-    /// left on screen to stop it.
-    pub(crate) fn stop_sound_on_leave(&mut self) {
+    /// Stops playing when the open file or the tool showing it (`shown`) changes, or the file
+    /// view closes: no control would be left on screen to stop it. Simple and Expert of one
+    /// tool keep playing.
+    pub(crate) fn stop_sound_on_leave(&mut self, shown: Option<citrustool::front::path::View>) {
         let now = self
             .open
             .as_ref()
-            .map(|o| (o.project.clone(), o.path.clone()));
+            .map(|o| (o.project.clone(), o.path.clone(), shown));
         if now != self.heard_in {
             self.player.stop();
             self.heard_in = now;

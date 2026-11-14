@@ -156,7 +156,13 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     input(ui, state);
     state.sync_form();
     state.sync_open();
-    state.stop_sound_on_leave();
+    let shown = state.open.as_ref().and_then(|o| {
+        let path = o.path.as_deref()?;
+        // the tool a sub-tab shows (a banner's Sound is Audio), else the file's view
+        let (view, tool) = single::mode_at(state, &o.project, path);
+        Some(tool.unwrap_or(view))
+    });
+    state.stop_sound_on_leave(shown);
     // what the text pane did, whether the explorer or its rail shows
     if let Some(project) = state.open.as_ref().map(|o| o.project.clone())
         && state.files_here().is_some()
