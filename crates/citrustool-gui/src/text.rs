@@ -258,6 +258,11 @@ pub struct TextPane {
     violations: Option<(u64, Vec<citrustool_text::checks::Violation>)>,
     /// What the expert view shows: its tab and the Editor tab's switches.
     pub view: ExpertView,
+    /// The messages of the open part using a tag, for (tag, part, edits).
+    tag_index: Option<(u64, Vec<usize>)>,
+    /// How often [`TextPane::tag_messages`] went through the part (tests check the cache).
+    #[cfg(test)]
+    pub tag_scans: usize,
 }
 
 /// The expert view's tabs, in the order Ctrl Tab goes through them.
@@ -404,6 +409,9 @@ impl TextPane {
             catalogue: None,
             violations: None,
             view: ExpertView::default(),
+            tag_index: None,
+            #[cfg(test)]
+            tag_scans: 0,
         };
         pane.text.index_in_background();
         pane.refresh_entries();
@@ -836,6 +844,38 @@ impl TextPane {
         self.violations.as_ref().map_or(&[], |(_, v)| v.as_slice())
     }
 
+    /// The messages of the open part that use the tag `name`; looked for again only when the
+    /// tag, the part or the edits change.
+    pub fn tag_messages(&mut self, name: &str) -> &[usize] {
+        use std::hash::{Hash, Hasher};
+        let Some(open) = self.open.as_ref() else {
+            return &[];
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (name, open.part, edits_key(open)).hash(&mut hasher);
+        let key = hasher.finish();
+        if self.tag_index.as_ref().is_none_or(|(k, _)| *k != key) {
+            #[cfg(test)]
+            {
+                self.tag_scans += 1;
+            }
+            let count = open
+                .file
+                .parts
+                .get(open.part)
+                .map_or(0, |p| p.messages.len());
+            let found = (0..count)
+                .filter(|&i| {
+                    markup::tags(&open.markup(&self.text, open.part, i))
+                        .iter()
+                        .any(|t| tag_name(t) == name)
+                })
+                .collect();
+            self.tag_index = Some((key, found));
+        }
+        self.tag_index.as_ref().map_or(&[], |(_, v)| v.as_slice())
+    }
+
     /// The messages (part, index) find and replace go through in `scope`.
     fn scope_messages(&self, scope: FindScope) -> Vec<(usize, usize)> {
         let Some(open) = self.open.as_ref() else {
@@ -859,17 +899,20 @@ impl TextPane {
         use std::hash::{Hash, Hasher};
         let find = self.view.find.as_ref()?;
         let open = self.open.as_ref()?;
+        // the query and what the scope holds: its messages and their edits
+        let scope = self.scope_messages(find.scope);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (
             &find.replace.pattern,
             find.replace.regex,
             find.replace.case,
-            find.scope,
-            open.part,
-            open.index,
-            edits_key(open),
+            &open.path,
+            &scope,
         )
             .hash(&mut hasher);
+        for at in &scope {
+            open.drafts.get(at).hash(&mut hasher);
+        }
         let key = hasher.finish();
         if find.counted.as_ref().is_none_or(|(k, _)| *k != key) {
             let counted = if find.replace.pattern.is_empty() {
@@ -877,7 +920,7 @@ impl TextPane {
             } else {
                 let mut total = (0, 0);
                 let mut failed = None;
-                for (part, index) in self.scope_messages(find.scope) {
+                for (part, index) in scope {
                     match citrustool_text::search::replace_in(
                         &open.markup(&self.text, part, index),
                         &find.replace,
