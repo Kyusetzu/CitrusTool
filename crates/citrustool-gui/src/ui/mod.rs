@@ -632,6 +632,29 @@ pub(crate) mod tests {
             .unwrap();
     }
 
+    /// A clean 1440 x 900 dark screenshot (no probe popup) into `$CITRUSTOOL_PNG_DIR`.
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_clean_dark_screenshot() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let f = fixture();
+        let state = state_at(&f, "game.cia");
+        let mut h = Harness::builder()
+            .with_size(eframe::egui::vec2(1440.0, 900.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
+            })
+            .build_ui_state(|ui, state: &mut GuiState| draw(ui, state), state);
+        h.run();
+        h.render()
+            .unwrap()
+            .save(dir.join("stage1-dark-clean.png"))
+            .unwrap();
+    }
+
     #[test]
     fn dark_theme_paints_the_ground() {
         let f = fixture();
@@ -1119,6 +1142,39 @@ pub(crate) mod tests {
             .expect("the cursor is set");
         assert!(range.primary.index.0 <= full.chars().count());
         assert!(range.secondary.index.0 <= full.chars().count());
+    }
+
+    #[test]
+    fn enter_in_the_path_editor_opens_the_typed_folder() {
+        let f = fixture();
+        let other = f.dir.path().join("second");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("note.txt"), b"x").unwrap();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Folder path").focus();
+        harness.run();
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        harness.key_press_modifiers(ctrl, egui::Key::A);
+        harness.run();
+        harness
+            .get_by_label("Folder path")
+            .type_text(&other.display().to_string());
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert_eq!(harness.state().listing.dir, other);
+        assert!(
+            harness
+                .state()
+                .listing
+                .entries
+                .iter()
+                .any(|e| e.name == "note.txt")
+        );
     }
 
     #[test]
