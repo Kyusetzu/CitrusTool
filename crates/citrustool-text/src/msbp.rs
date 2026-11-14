@@ -233,13 +233,15 @@ fn ends_early() -> String {
     "the section ends early".to_string()
 }
 
-/// The zero-terminated name at `at` and the offset just past its terminator.
-fn cstr(data: &[u8], at: usize) -> Read<(String, usize)> {
+/// The zero-terminated name at `at`, charged to `budget` (offsets may share one name), and the
+/// offset just past its terminator.
+fn cstr(data: &[u8], at: usize, budget: &mut Budget) -> Read<(String, usize)> {
     let rest = data.get(at..).ok_or_else(ends_early)?;
     let len = rest
         .iter()
         .position(|&b| b == 0)
         .ok_or_else(|| "a name has no terminator".to_string())?;
+    budget.take(std::mem::size_of::<String>() + len)?;
     Ok((
         String::from_utf8_lossy(&rest[..len]).into_owned(),
         at + len + 1,
@@ -286,10 +288,10 @@ fn indices(data: &[u8], at: usize, n: usize, limit: usize, of: &str) -> Read<(Ve
     Ok((list, end))
 }
 
-fn names_table(data: &[u8]) -> Read<Vec<String>> {
+fn names_table(data: &[u8], budget: &mut Budget) -> Read<Vec<String>> {
     offsets(data, true)?
         .into_iter()
-        .map(|at| cstr(data, at).map(|(name, _)| name))
+        .map(|at| cstr(data, at, budget).map(|(name, _)| name))
         .collect()
 }
 
@@ -300,7 +302,7 @@ fn params_table(tgp: &[u8], items: &[String], budget: &mut Budget) -> Read<Vec<P
             let id = *tgp.get(at).ok_or_else(ends_early)?;
             let kind = ParamKind::from_id(id);
             if kind != ParamKind::List {
-                let (name, _) = cstr(tgp, at + 1)?;
+                let (name, _) = cstr(tgp, at + 1, budget)?;
                 return Ok(ParamInfo {
                     name,
                     kind,
@@ -309,7 +311,7 @@ fn params_table(tgp: &[u8], items: &[String], budget: &mut Budget) -> Read<Vec<P
             }
             let n = usize::from(u16_at(tgp, at + 2).ok_or_else(ends_early)?);
             let (list, after) = indices(tgp, at + 4, n, items.len(), "list item")?;
-            let (name, _) = cstr(tgp, after)?;
+            let (name, _) = cstr(tgp, after, budget)?;
             let cost = list
                 .iter()
                 .fold(0, |sum: usize, &i| sum.saturating_add(cost_of(&items[i])));
@@ -326,13 +328,13 @@ fn params_table(tgp: &[u8], items: &[String], budget: &mut Budget) -> Read<Vec<P
 /// A tag: its parameter indices and name.
 type RawTag = (Vec<usize>, String);
 
-fn tags_table(tag: &[u8], params: usize) -> Read<Vec<RawTag>> {
+fn tags_table(tag: &[u8], params: usize, budget: &mut Budget) -> Read<Vec<RawTag>> {
     offsets(tag, true)?
         .into_iter()
         .map(|at| {
             let n = usize::from(u16_at(tag, at).ok_or_else(ends_early)?);
             let (list, after) = indices(tag, at + 2, n, params, "parameter")?;
-            let (name, _) = cstr(tag, after)?;
+            let (name, _) = cstr(tag, after, budget)?;
             Ok((list, name))
         })
         .collect()
@@ -340,8 +342,13 @@ fn tags_table(tag: &[u8], params: usize) -> Read<Vec<RawTag>> {
 
 /// The groups of TGG2: (index, tag indices, name). From version 4 on, an entry starts with its
 /// group index; before, a group's index is its position. Each entry must end where the next one
-/// (or the section) begins, give or take fewer than 4 bytes of padding.
-fn groups_table(tgg: &[u8], tags: usize, version: u8) -> Read<Vec<(u16, Vec<usize>, String)>> {
+/// (or the section) begins, give or take fewer than 4 bytes of padding, so offsets ascend.
+fn groups_table(
+    tgg: &[u8],
+    tags: usize,
+    version: u8,
+    budget: &mut Budget,
+) -> Read<Vec<(u16, Vec<usize>, String)>> {
     let offs = offsets(tgg, true)?;
     let mut out = Vec::with_capacity(offs.len());
     for (i, &start) in offs.iter().enumerate() {
@@ -352,9 +359,9 @@ fn groups_table(tgg: &[u8], tags: usize, version: u8) -> Read<Vec<(u16, Vec<usiz
         };
         let n = usize::from(u16_at(tgg, at).ok_or_else(ends_early)?);
         let (list, after) = indices(tgg, at + 2, n, tags, "tag")?;
-        let (name, end) = cstr(tgg, after)?;
+        let (name, end) = cstr(tgg, after, budget)?;
         let next = offs.get(i + 1).copied().unwrap_or(tgg.len());
-        if next > start && !(end <= next && next - end < 4) {
+        if !(end <= next && next - end < 4) {
             return Err(format!(
                 "group {i} does not fit the version {version} layout"
             ));
@@ -383,7 +390,7 @@ fn read_groups(all: &[(SectionInfo, &[u8])], version: u8, budget: &mut Budget) -
         return Ok(Vec::new());
     };
     let items = find(all, b"TGL2")
-        .map(names_table)
+        .map(|d| names_table(d, budget))
         .transpose()
         .map_err(|why| (*b"TGL2", why))?
         .unwrap_or_default();
@@ -393,11 +400,11 @@ fn read_groups(all: &[(SectionInfo, &[u8])], version: u8, budget: &mut Budget) -
         .map_err(|why| (*b"TGP2", why))?
         .unwrap_or_default();
     let tags = find(all, b"TAG2")
-        .map(|d| tags_table(d, params.len()))
+        .map(|d| tags_table(d, params.len(), budget))
         .transpose()
         .map_err(|why| (*b"TAG2", why))?
         .unwrap_or_default();
-    let groups = groups_table(tgg, tags.len(), version).map_err(|why| (*b"TGG2", why))?;
+    let groups = groups_table(tgg, tags.len(), version, budget).map_err(|why| (*b"TGG2", why))?;
     // what the copies take, before anything is copied
     let param_cost: Vec<usize> = params
         .iter()
@@ -439,7 +446,7 @@ fn read_groups(all: &[(SectionInfo, &[u8])], version: u8, budget: &mut Budget) -
         .collect())
 }
 
-fn read_lists(ali: &[u8]) -> Read<Vec<Vec<String>>> {
+fn read_lists(ali: &[u8], budget: &mut Budget) -> Read<Vec<Vec<String>>> {
     let lists = offsets(ali, false)?;
     lists
         .into_iter()
@@ -447,7 +454,7 @@ fn read_lists(ali: &[u8]) -> Read<Vec<Vec<String>>> {
             let list = &ali[base..];
             offsets(list, false)?
                 .into_iter()
-                .map(|at| cstr(list, at).map(|(name, _)| name))
+                .map(|at| cstr(list, at, budget).map(|(name, _)| name))
                 .collect()
         })
         .collect()
@@ -458,7 +465,7 @@ fn read_attributes(all: &[(SectionInfo, &[u8])], budget: &mut Budget) -> Part<At
         return Ok(Vec::new());
     };
     let lists = find(all, b"ALI2")
-        .map(read_lists)
+        .map(|d| read_lists(d, budget))
         .transpose()
         .map_err(|why| (*b"ALI2", why))?
         .unwrap_or_default();
@@ -953,5 +960,69 @@ mod tests {
                 assert_eq!(&cat.problems[0].magic, b"TGG2");
             }
         }
+    }
+
+    /// A narrow table of `n` offsets all pointing at one long name.
+    fn shared(n: usize, entry: &[u8]) -> Vec<u8> {
+        let mut t = (n as u16).to_le_bytes().to_vec();
+        t.extend_from_slice(&[0, 0]);
+        let at = (4 + 4 * n) as u32;
+        t.extend(std::iter::repeat_n(at.to_le_bytes(), n).flatten());
+        t.extend_from_slice(entry);
+        t
+    }
+
+    #[test]
+    fn many_offsets_to_one_long_name_stay_bounded() {
+        const BUDGET: usize = 1 << 20;
+        let mut name = vec![b'x'; 50_000];
+        name.push(0);
+        let no_groups = (*b"TGG2", 0u32.to_le_bytes().to_vec());
+        let tag = [&[0u8, 0][..], &name].concat();
+        let param = [&[1u8][..], &name].concat();
+        for (magic, table) in [
+            (*b"TGL2", shared(1000, &name)),
+            (*b"TAG2", shared(1000, &tag)),
+            (*b"TGP2", shared(1000, &param)),
+        ] {
+            let cat = catalogue_within(&with_extra(&[no_groups.clone(), (magic, table)]), BUDGET)
+                .unwrap();
+            assert_eq!(
+                cat.problems.first().map(|p| p.magic),
+                Some(magic),
+                "{:?}",
+                cat.problems
+            );
+        }
+        // ALI2: 1000 lists sharing one list of one long item
+        let mut list = 1u32.to_le_bytes().to_vec();
+        list.extend_from_slice(&8u32.to_le_bytes());
+        list.extend_from_slice(&name);
+        let mut ali = 1000u32.to_le_bytes().to_vec();
+        ali.extend(std::iter::repeat_n(4004u32.to_le_bytes(), 1000).flatten());
+        ali.extend_from_slice(&list);
+        let bytes = with_extra(&[
+            (*b"ATI2", 0u32.to_le_bytes().to_vec()),
+            (*b"ALB1", label_block(&[])),
+            (*b"ALI2", ali),
+        ]);
+        let cat = catalogue_within(&bytes, BUDGET).unwrap();
+        assert_eq!(
+            cat.problems.first().map(|p| p.magic),
+            Some(*b"ALI2"),
+            "{:?}",
+            cat.problems
+        );
+    }
+
+    #[test]
+    fn groups_out_of_order_are_problems() {
+        // two offsets to the same group entry
+        let mut entry = 0u16.to_le_bytes().to_vec();
+        entry.extend_from_slice(b"g\0");
+        let bytes = with_extra(&[(*b"TGG2", shared(2, &entry))]);
+        let cat = catalogue(&bytes).unwrap();
+        assert!(cat.groups.is_empty(), "{:?}", cat.groups);
+        assert_eq!(cat.problems.first().map(|p| p.magic), Some(*b"TGG2"));
     }
 }
