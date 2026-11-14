@@ -189,6 +189,18 @@ pub enum Pane {
     Report,
 }
 
+impl BuiltKind {
+    /// The card that shows this result.
+    pub fn card(self) -> Option<QuickAction> {
+        Some(match self {
+            BuiltKind::File | BuiltKind::New => QuickAction::Build,
+            BuiltKind::Mod => QuickAction::Mod,
+            BuiltKind::Elf => QuickAction::Elf,
+            BuiltKind::Plain => QuickAction::Decompress,
+        })
+    }
+}
+
 /// What a finished card action produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltKind {
@@ -361,9 +373,9 @@ pub struct GuiState {
     pub keys_count: Option<usize>,
     /// The last successful build.
     pub built: Option<Built>,
-    /// A result just arrived or its card was opened again: the path scrolls the card's end, where
-    /// the result is, into view once.
-    pub reveal_result: bool,
+    /// A result just arrived or its card was opened again: the subject and the action whose
+    /// card scrolls its end, where the result is, into view once. Only that card takes it.
+    pub reveal_result: Option<(PathBuf, QuickAction)>,
     /// The workbench shows the job card or the report.
     pub pane: Pane,
     /// What the last Setup action did, for the setup sheet.
@@ -533,7 +545,7 @@ impl GuiState {
             default_keys: false,
             keys_count: None,
             built: None,
-            reveal_result: false,
+            reveal_result: None,
             pane: Pane::Job,
             setup_result: None,
             status: None,
@@ -676,16 +688,12 @@ impl GuiState {
             .built
             .as_ref()
             .filter(|b| b.project == entry.path)
-            .and_then(|b| match b.kind {
-                BuiltKind::File | BuiltKind::New => Some(QuickAction::Build),
-                BuiltKind::Mod => Some(QuickAction::Mod),
-                BuiltKind::Elf => Some(QuickAction::Elf),
-                BuiltKind::Plain => None,
-            })
+            .and_then(|b| b.kind.card())
+            .filter(|a| *a != QuickAction::Decompress)
             .filter(|a| quick_actions(&entry.kind, self.elf_allowed).contains(a));
         if let Some(action) = resumed {
             self.action = Some(action);
-            self.reveal_result = true;
+            self.reveal_result = Some((entry.path.clone(), action));
             if action == QuickAction::Mod {
                 self.choose_target(Target::Mod);
             }
@@ -1204,8 +1212,10 @@ impl GuiState {
         match &result {
             // a send or a connection test has no result card: the last build's stays
             Ok(outcome) if outcome.failure.is_none() && building.is_some() => {
+                self.reveal_result = building
+                    .as_ref()
+                    .and_then(|b| b.kind.card().map(|a| (b.project.clone(), a)));
                 self.built = building;
-                self.reveal_result = true;
             }
             // a failed build shows no earlier result
             _ if building.is_some() => self.built = None,

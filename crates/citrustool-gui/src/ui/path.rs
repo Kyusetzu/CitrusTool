@@ -272,7 +272,13 @@ fn contents(
 fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState, action: QuickAction) {
     let top = ui.cursor().top();
     editor::action_card(ui, p, state, action, true);
-    if std::mem::take(&mut state.reveal_result) {
+    let subject = state.listing.selected().map(|e| e.path.clone());
+    let ours = state
+        .reveal_result
+        .as_ref()
+        .is_some_and(|(path, a)| Some(path) == subject.as_ref() && *a == action);
+    if ours {
+        state.reveal_result = None;
         let rect =
             egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom());
         ui.scroll_to_rect(rect, Some(Align::Max));
@@ -914,6 +920,31 @@ mod tests {
             .position(|e| e.name == name)
             .unwrap();
         state.sync_form();
+    }
+
+    #[test]
+    fn a_result_scroll_waits_for_its_own_card() {
+        let f = fixture();
+        let mut state = state_at(&f, "game.cia");
+        let project = f.dir.path().join("project");
+        state.reveal_result = Some((project.clone(), QuickAction::Build));
+        // another entry's card (Unpack on game.cia) leaves it alone
+        let mut h = wide(state, egui::ThemePreference::Dark);
+        assert_eq!(
+            h.state().reveal_result,
+            Some((project.clone(), QuickAction::Build))
+        );
+        // so does another card of the same project
+        select(h.state_mut(), "project/");
+        h.state_mut().choose_action(QuickAction::Elf);
+        h.state_mut().reveal_result = Some((project.clone(), QuickAction::Build));
+        h.run();
+        assert_eq!(h.state().action, Some(QuickAction::Elf));
+        assert!(h.state().reveal_result.is_some());
+        // its own card takes it
+        h.state_mut().choose_action(QuickAction::Build);
+        h.run();
+        assert_eq!(h.state().reveal_result, None);
     }
 
     #[test]
