@@ -317,7 +317,7 @@ pub enum View {
     Code,
 }
 
-/// Whether the view has an expert window; Plain, Bytes and Code have only one view.
+/// Whether the view has an expert view; Plain, Bytes and Code have only one view.
 pub fn has_expert(view: View) -> bool {
     !matches!(view, View::Plain | View::Bytes | View::Code)
 }
@@ -333,39 +333,39 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
         ),
         (View::Text, true) => (
             "Text, expert",
-            "The expert window adds a tag bar, colors, a preview of the text box, the languages of the file and its info. Save writes your edits back into the project file. Use it when messages carry tags or when the width of a line matters.",
+            "The expert view adds a tag bar, colors, a preview of the text box, the languages of the file and its info. Save writes your edits back into the project file. Use it when messages carry tags or when the width of a line matters.",
         ),
         (View::Texture, false) => (
             "Textures",
-            "This view shows the images of the file. Export writes them as PNG files into a folder, and Import reads changed PNG files back, with a check before Apply. Restore original brings the first version of the file back, and Expert view opens a window to look at each image closely.",
+            "This is the simple view of the images in the file. Export writes them as PNG files into a folder, and Import reads changed PNG files back, with a check before Apply. Restore original brings the first version of the file back, and Expert view shows each image closely.",
         ),
         (View::Texture, true) => (
             "Textures, expert",
-            "The expert window lists the textures of the file and shows one at a time, by color channel, zoom and mip level. It is for looking closely, while Export and Import stay in the Files view. Nothing changes in the game until you build.",
+            "The expert view lists the textures of the file and previews one, with Zoom and Level. Beside it are the facts: Name, Format, Size, Levels, Bytes, where it sits in the archive, what uses it, and Find models. Nothing changes in the game until you build.",
         ),
         (View::Layout, false) => (
             "Layouts",
-            "This view draws the screen stored in the file and plays its animations. You can change the background, save a picture or an animation, and use Restore original. Edits are made in the expert window.",
+            "The simple view draws the screen stored in the file and plays its animations. You can change the background, save a picture or an animation, and use Restore original. Edits are made in the expert view.",
         ),
         (View::Layout, true) => (
             "Layouts, expert",
-            "The expert window has the tabs View, Tree, Edit and Info. Edit changes position, size, opacity, visibility and colors of a pane, and Save to project writes the file. Whether the game shows a change is decided by the game.",
+            "The expert view has the tabs View, Tree, Edit and Info. Edit changes position, size, opacity, visibility and colors of a pane, and Save to project writes the file. Whether the game shows a change is decided by the game.",
         ),
         (View::Audio, false) => (
             "Audio",
-            "This view plays the sound and draws its wave. Export writes sounds as WAV files into a folder, and Import reads changed WAV files back, with a check before Apply. Restore original brings the first version back, and Expert view opens a window for one sound.",
+            "The simple view plays the sound and draws its wave. Export writes sounds as WAV files into a folder, and Import reads changed WAV files back, with a check before Apply. Restore original brings the first version back, and Expert view works on one sound.",
         ),
         (View::Audio, true) => (
             "Audio, expert",
-            "The expert window plays one sound and lets you set trim, loop markers and gain, then Apply edits writes them into the file. Import file replaces the sound with a WAV, FLAC, OGG or MP3, converted to its rate and channels. Reset edits forgets what you set.",
+            "The expert view plays one sound and lets you set trim, loop markers and gain, then Apply edits writes them into the file. Import file replaces the sound with a WAV, FLAC, OGG or MP3, converted to its rate and channels. Reset edits forgets what you set.",
         ),
         (View::Model, false) => (
             "Models",
-            "This view draws the model, and you can pick an animation, a camera and a view. Save picture, Save animation and Save frames write images to disk. Edits are made in the expert window, and Restore original brings the first version back.",
+            "The simple view draws the model, and you can pick an animation, a camera and a view. Save picture, Save animation and Save frames write images to disk. Edits are made in the expert view, and Restore original brings the first version back.",
         ),
         (View::Model, true) => (
             "Models, expert",
-            "The expert window has the tabs View, Light, Maps, Edit, Export and Info. Edit changes colors and visibility, and Import mesh brings in a glTF file, then Save to project writes the file. Whether the game accepts a grown file only the emulator shows.",
+            "The expert view has the tabs View, Light, Maps, Edit, Export and Info. Edit changes colors and visibility, and Import mesh brings in a glTF file, then Save to project writes the file. Whether the game accepts a grown file only the emulator shows.",
         ),
         (View::Plain, _) => (
             "Plain text",
@@ -727,6 +727,19 @@ mod tests {
         for v in [Text, Texture, Layout, Audio, Model] {
             assert!(has_expert(v));
             assert_ne!(explain_view(v, true), explain_view(v, false));
+        }
+    }
+
+    #[test]
+    fn view_texts_name_no_window_or_files_view() {
+        use View::*;
+        for v in [Text, Texture, Layout, Audio, Model, Plain, Bytes, Code] {
+            for expert in [false, true] {
+                let e = explain_view(v, expert);
+                for t in [e.title, e.body] {
+                    assert!(!t.contains("window") && !t.contains("Files view"), "{t}");
+                }
+            }
         }
     }
 
