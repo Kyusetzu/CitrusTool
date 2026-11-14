@@ -2207,8 +2207,13 @@ pub(crate) mod tests {
             Hit::Entry(i) => s.listing.entries[i].name.clone(),
             Hit::Action(a) => a.label().to_string(),
         };
-        let hits = crate::state::search_hits(&state, "GAME.cia");
-        assert!(hits.iter().any(|h| name_at(&state, *h) == "game.cia"));
+        for query in ["GAME.cia", "game.cia"] {
+            let hits = crate::state::search_hits(&state, query);
+            assert!(
+                hits.iter().any(|h| name_at(&state, *h) == "game.cia"),
+                "{query}"
+            );
+        }
         let hits = crate::state::search_hits(&state, "unpa");
         assert!(hits.contains(&Hit::Action(
             citrustool::front::actions::QuickAction::Unpack
@@ -2276,10 +2281,40 @@ pub(crate) mod tests {
         let mut harness = harness(state_at(&f, "game.cia"));
         harness.get_by_label("Folder path").focus();
         harness.run();
-        let before = harness.state().path_input.clone();
-        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+        // egui binds Ctrl K to "delete to the end of the paragraph": put the caret at the start
+        harness.key_press(egui::Key::Home);
         harness.run();
+        let before = harness.state().path_input.clone();
+        assert!(!before.is_empty());
+        // as on Linux and Windows: Ctrl is both ctrl and command
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        harness.key_press_modifiers(ctrl, egui::Key::K);
+        // read before the next frame: once the path field loses focus it resets its text anyway
         assert_eq!(harness.state().path_input, before);
+        harness.run();
+        assert!(search_focused(&harness));
+    }
+
+    #[test]
+    fn ctrl_k_in_the_search_keeps_its_text() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        search_for(&mut harness, "abc");
+        // egui binds Ctrl K to "delete to the end of the paragraph": caret at the start
+        harness.key_press(egui::Key::Home);
+        harness.run();
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        harness.key_press_modifiers(ctrl, egui::Key::K);
+        harness.run();
+        assert_eq!(harness.state().search.text, "abc");
         assert!(search_focused(&harness));
     }
 
@@ -2296,16 +2331,59 @@ pub(crate) mod tests {
     #[test]
     fn the_cursor_stays_inside_a_shrinking_hit_list() {
         let f = fixture();
+        let mut state = state_at(&f, "game.cia");
+        let before = crate::state::search_hits(&state, "i");
+        assert!(before.len() > 1);
+        state.search.text = "i".into();
+        state.search.open = true;
+        state.search.cursor = before.len() - 1;
+        let notes = state
+            .listing
+            .entries
+            .iter()
+            .position(|e| e.name == "notes.txt")
+            .unwrap();
+        let mut harness = harness(state);
+        // another selection offers other quick actions: the list shrinks, the text stays
+        harness.state_mut().select_entry(notes);
+        harness.run();
+        let after = crate::state::search_hits(harness.state(), "i");
+        assert!(after.len() < before.len());
+        assert!(harness.state().search.cursor < after.len().max(1));
+    }
+
+    #[test]
+    fn escape_closes_an_open_search_without_focus() {
+        let f = fixture();
+        let mut state = state_at(&f, "game.cia");
+        state.search.text = "game".into();
+        state.search.open = true;
+        let mut harness = harness(state);
+        assert!(!search_focused(&harness));
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        assert!(!harness.state().search.open);
+    }
+
+    #[test]
+    fn another_widget_taking_focus_closes_the_search() {
+        let f = fixture();
         let mut harness = harness(state_at(&f, "game.cia"));
-        search_for(&mut harness, "e");
-        for _ in 0..5 {
-            harness.key_press(egui::Key::ArrowDown);
-        }
+        search_for(&mut harness, "game");
+        assert!(harness.state().search.open);
+        harness.get_by_label("Folder path").focus();
         harness.run();
-        harness.get_by_label("Search").type_text("y");
+        assert!(!harness.state().search.open);
+    }
+
+    #[test]
+    fn tab_closes_the_search() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        search_for(&mut harness, "game");
+        harness.key_press(egui::Key::Tab);
         harness.run();
-        let hits = crate::state::search_hits(harness.state(), &harness.state().search.text);
-        assert!(harness.state().search.cursor < hits.len().max(1));
+        assert!(!harness.state().search.open);
     }
 
     #[test]

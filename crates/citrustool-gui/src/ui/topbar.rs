@@ -216,7 +216,6 @@ fn search(ui: &mut Ui, state: &mut GuiState) {
         egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Search")
     });
     let pressed = |key| ui.input(|i| i.key_pressed(key));
-    let active = field.has_focus() || field.lost_focus();
     if field.gained_focus() || field.changed() {
         state.search.open = true;
     }
@@ -234,7 +233,8 @@ fn search(ui: &mut Ui, state: &mut GuiState) {
             state.search.cursor = state.search.cursor.saturating_sub(1);
         }
     }
-    if active && pressed(egui::Key::Escape) {
+    // Esc closes it wherever the focus is
+    if (state.search.open || field.has_focus()) && pressed(egui::Key::Escape) {
         state.search = Default::default();
         field.surrender_focus();
         return;
@@ -254,6 +254,7 @@ fn search(ui: &mut Ui, state: &mut GuiState) {
         chosen = hits.get(cursor).copied();
     }
     let mut list_rect = None;
+    let mut hit_ids = Vec::new();
     if !hits.is_empty() {
         let p = palette(ui);
         let area = egui::Area::new(egui::Id::unique("top_bar_search_hits"))
@@ -274,7 +275,9 @@ fn search(ui: &mut Ui, state: &mut GuiState) {
                         let row = egui::Button::selectable(at == cursor, name)
                             .right_text(RichText::new(note).color(p.on_surface_variant))
                             .truncate();
-                        if ui.add_sized([ui.available_width(), 28.0], row).clicked() {
+                        let row = ui.add_sized([ui.available_width(), 28.0], row);
+                        hit_ids.push(row.id);
+                        if row.clicked() {
                             chosen = Some(*hit);
                         }
                     }
@@ -289,7 +292,11 @@ fn search(ui: &mut Ui, state: &mut GuiState) {
                 !field.rect.contains(at) && !list_rect.is_some_and(|r| r.contains(at))
             })
     });
-    if outside {
+    // another widget holding the keyboard focus (not the field, not a hit) closes it too
+    let elsewhere = ui
+        .memory(|m| m.focused())
+        .is_some_and(|id| id != search_id() && !hit_ids.contains(&id));
+    if outside || elsewhere {
         state.search.open = false;
     }
     state.search.cursor = cursor;
