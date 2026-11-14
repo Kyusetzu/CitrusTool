@@ -71,7 +71,6 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
     if !super::files::reading(ui, &p, state, &project) {
         return;
     }
-    super::files::sync_text(ui, state, &project);
     let idle = state.running().is_none();
     let mut refresh = false;
     if let Some(view) = state.files.as_mut() {
@@ -129,6 +128,7 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
             } else {
                 &view.tree
             };
+            state.explorer_filters += 1;
             // the chips filter in the rows, which know what an archive holds besides its kind
             citrustool::front::files::filter_tree(base, &query, None)
         }
@@ -313,6 +313,8 @@ mod tests {
     #[test]
     fn explorer_search_and_chips_filter_the_tree() {
         let f = fixture();
+        // text files, so there is a Text chip
+        super::super::text::tests::with_text(&f);
         let mut h = browse(&f);
         h.get_by_label("Z.bin");
         h.get_by_label("Search files").focus();
@@ -321,10 +323,12 @@ mod tests {
         h.run();
         h.get_by_label("a.txt");
         assert!(h.query_by_label("Z.bin").is_none());
-        // the search's tree is kept while nothing changes
-        let kept = h.state().explorer_tree.clone().unwrap();
-        h.run();
-        assert_eq!(h.state().explorer_tree.as_ref().unwrap().0, kept.0);
+        // the search's tree is kept while nothing changes: no filtering frame by frame
+        let filtered = h.state().explorer_filters;
+        for _ in 0..5 {
+            h.run();
+        }
+        assert_eq!(h.state().explorer_filters, filtered);
         h.state_mut().explorer_query.clear();
         h.run();
         h.get_by_label("Z.bin");
@@ -335,12 +339,13 @@ mod tests {
             button(&h, &super::super::files::files_of(*c));
         }
         let text = citrustool::front::kinds::Category::Text;
-        if categories.contains(&text) {
-            button(&h, "Text files").click();
-            h.run();
-            assert_eq!(h.state().files.as_ref().unwrap().show, Some(text));
-            assert!(h.query_by_label("Z.bin").is_none());
-        }
+        assert!(categories.contains(&text));
+        button(&h, "Text files").click();
+        h.run();
+        assert_eq!(h.state().files.as_ref().unwrap().show, Some(text));
+        assert!(h.query_by_label("Z.bin").is_none());
+        // a chip filters in the rows: the tree is not filtered again
+        assert_eq!(h.state().explorer_filters, filtered + 1);
         button(&h, "All files").click();
         h.run();
         assert_eq!(h.state().files.as_ref().unwrap().show, None);
@@ -350,6 +355,72 @@ mod tests {
         h.run();
         assert!(h.query_by_label("Z.bin").is_none());
         h.get_by_label("a.txt");
+    }
+
+    #[test]
+    fn the_tree_after_a_search_is_as_before() {
+        let f = fixture();
+        let mut h = browse(&f);
+        // dir2 is closed: nothing in it changed
+        assert!(h.query_by_label("empty.bin").is_none());
+        h.state_mut().explorer_query = "empty".into();
+        h.run();
+        h.get_by_label("empty.bin");
+        h.state_mut().explorer_query.clear();
+        h.run();
+        assert!(
+            h.query_by_label("empty.bin").is_none(),
+            "the search left dir2 as it was"
+        );
+        h.get_by_label("a.txt");
+    }
+
+    #[test]
+    fn file_hits_come_first_in_the_file_view() {
+        let f = fixture();
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.load_files();
+        state.tick();
+        // "a" is in titles, actions and files: outside the file view titles lead
+        let hits = crate::state::search_hits(&state, "a");
+        assert!(matches!(hits.first(), Some(Hit::Entry(_))), "{hits:?}");
+        state.open_files(None);
+        state.tick();
+        let hits = crate::state::search_hits(&state, "a");
+        assert!(matches!(hits.first(), Some(Hit::File(_))), "{hits:?}");
+        let first_other = hits.iter().position(|h| !matches!(h, Hit::File(_)));
+        let last_file = hits.iter().rposition(|h| matches!(h, Hit::File(_)));
+        assert!(first_other.is_none_or(|o| last_file.is_some_and(|l| l < o)));
+        // the names are read once per read of the files
+        let view = state.files_here().unwrap();
+        assert!(
+            view.file_names
+                .iter()
+                .any(|(name, path)| name == "a.txt" && path == A)
+        );
+        assert_eq!(view.file_names.len(), view.file_count);
+    }
+
+    #[test]
+    fn esc_closes_the_search_list_before_the_view() {
+        let f = fixture();
+        let mut h = browse(&f);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+        h.run();
+        h.get_by_label("Search").type_text("a");
+        h.run();
+        assert!(h.state().search.open);
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(!h.state().search.open);
+        assert!(
+            h.state().open.is_some(),
+            "the first Esc closes the list only"
+        );
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().open.is_none());
     }
 
     #[test]

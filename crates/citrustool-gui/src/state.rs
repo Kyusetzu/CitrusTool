@@ -310,6 +310,10 @@ pub struct FilesView {
     pub plain_files: std::collections::BTreeSet<String>,
     /// The selected file's project-relative path.
     pub selected: Option<String>,
+    /// Each file's lower-cased name with its path, for the search (computed once).
+    pub file_names: Vec<(String, String)>,
+    /// How many files the project has (computed once).
+    pub file_count: usize,
 }
 
 /// What the explorer's tree was filtered for: project, stamp, changed count, only changes,
@@ -331,6 +335,19 @@ pub enum Hit {
     Entry(usize),
     Action(QuickAction),
     File(String),
+}
+
+/// A way out of the file view, taken once unsaved text edits are answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Exit {
+    /// Back to the path.
+    Path,
+    /// A search hit for a title or an action.
+    Hit(Hit),
+    /// Another action of the project (Code for Ghidra).
+    Action(QuickAction),
+    /// A dropped file or folder.
+    Drop(PathBuf),
 }
 
 /// The file view of a project: its explorer (or the rail it folds to) and the open file.
@@ -371,20 +388,21 @@ pub fn search_hits(state: &GuiState, query: &str) -> Vec<Hit> {
         .into_iter()
         .filter(|a| has(a.label()))
         .map(Hit::Action);
-    // the selected project's files by name, once they are read
+    // the selected project's files by name, once they are read (names lower-cased once)
     let files = state
         .files_here()
-        .map(|view| citrustool::front::files::flatten(&view.tree))
-        .unwrap_or_default()
         .into_iter()
-        .filter(|node| !node.dir && has(&node.name))
-        .map(|node| Hit::File(node.path.clone()));
-    titles
-        .map(|(i, _)| Hit::Entry(i))
-        .chain(actions)
-        .chain(files)
-        .take(MAX_HITS)
-        .collect()
+        .flat_map(|view| view.file_names.iter())
+        .filter(|(name, _)| name.contains(&query))
+        .map(|(_, path)| Hit::File(path.clone()));
+    let titles = titles.map(|(i, _)| Hit::Entry(i));
+    // in the file view its files lead
+    let hits: Vec<Hit> = if state.open.is_some() {
+        files.chain(titles).chain(actions).take(MAX_HITS).collect()
+    } else {
+        titles.chain(actions).chain(files).take(MAX_HITS).collect()
+    };
+    hits
 }
 
 pub struct GuiState {
@@ -478,7 +496,9 @@ pub struct GuiState {
     /// The explorer's tree for its query, and what it was filtered for.
     pub(crate) explorer_tree: Option<(ExplorerKey, Vec<citrustool::front::files::FileNode>)>,
     /// Back was pressed with unsaved text edits: the file view closes once they are answered.
-    pub(crate) leaving_files: bool,
+    pub(crate) leaving: Option<Exit>,
+    /// How often the explorer filtered its tree (tests count it).
+    pub(crate) explorer_filters: usize,
     /// The running action reads a project's files.
     pub(crate) files_job: bool,
     /// What an undo said; shown once the files are read again.
@@ -624,7 +644,8 @@ impl GuiState {
             open: None,
             explorer_query: String::new(),
             explorer_tree: None,
-            leaving_files: false,
+            leaving: None,
+            explorer_filters: 0,
             files_job: false,
             undo_status: None,
             card_subject: None,
@@ -976,6 +997,10 @@ impl GuiState {
     /// Takes a search hit: an entry is selected, an action chosen (as clicking it). Closes the
     /// search; nothing runs.
     pub fn choose_hit(&mut self, hit: Hit) {
+        if !matches!(hit, Hit::File(_)) && !self.may_leave(Exit::Hit(hit.clone())) {
+            self.search = Search::default();
+            return;
+        }
         match hit {
             Hit::Entry(i) => self.select_entry(i),
             Hit::Action(a) => self.choose_action(a),
@@ -987,6 +1012,9 @@ impl GuiState {
     /// Makes `action` the editor's; Info and Verify run at once, Build and As a mod set the
     /// target, Files reads the project's files.
     pub fn choose_action(&mut self, action: QuickAction) {
+        if action != QuickAction::Files && !self.may_leave(Exit::Action(action)) {
+            return;
+        }
         // a project offers Send to 3DS for the CIA it was just built into
         let offered = self.listing.selected().is_some_and(|entry| {
             quick_actions(&entry.kind, self.elf_allowed).contains(&action)
@@ -1033,7 +1061,7 @@ impl GuiState {
         self.action = Some(QuickAction::Files);
         self.pane = Pane::Job;
         self.files_failed = None;
-        self.leaving_files = false;
+        self.leaving = None;
         // the view read before (or being read again) opens on the file
         for view in self
             .files
@@ -1058,48 +1086,73 @@ impl GuiState {
         self.load_files();
     }
 
-    /// Leaves the file view for the path, the project still selected. Unsaved text edits are
-    /// asked about first (the question the explorer asks when switching files); the view closes
-    /// once they are saved or discarded.
+    /// Leaves the file view for the path, the project still selected; asks first about
+    /// unsaved text edits ([`GuiState::may_leave`]).
     pub fn close_files(&mut self) {
-        let Some(open) = &self.open else {
-            return;
-        };
-        let project = open.project.clone();
-        if let Some(pane) = self.texts.iter_mut().find(|t| t.project == project)
-            && pane.unsaved() > 0
-            && let Some(file) = pane.open.as_ref().map(|o| o.path.clone())
-        {
-            pane.leave = Some(file.clone());
-            if let Some(view) = self.files.as_mut().filter(|v| v.project == project) {
-                view.selected = Some(file);
-            }
-            self.leaving_files = true;
-            return;
+        if self.may_leave(Exit::Path) {
+            self.back_to_the_path();
         }
-        self.leaving_files = false;
-        self.back_to_the_path();
     }
 
-    /// After the leave question of Back: close when the edits are gone, else stay.
-    pub(crate) fn settle_leaving(&mut self) {
-        if !self.leaving_files {
-            return;
-        }
+    /// The one guard of every way out of the file view: true when it may close now. With
+    /// unsaved text edits it puts the question the explorer asks when switching files (on the
+    /// edited file, an archive's member under its archive), keeps `exit` and returns false;
+    /// [`GuiState::settle_leaving`] takes the way out once the edits are saved or discarded.
+    pub(crate) fn may_leave(&mut self, exit: Exit) -> bool {
         let Some(project) = self.open.as_ref().map(|o| o.project.clone()) else {
-            self.leaving_files = false;
-            return;
+            return true;
         };
-        let Some(pane) = self.texts.iter().find(|t| t.project == project) else {
-            self.leaving_files = false;
-            return;
+        let Some(pane) = self
+            .texts
+            .iter_mut()
+            .find(|t| t.project == project)
+            .filter(|pane| pane.unsaved() > 0)
+        else {
+            self.leaving = None;
+            return true;
         };
-        if pane.leave.is_some() {
+        let Some(file) = pane.open.as_ref().map(|o| o.path.clone()) else {
+            self.leaving = None;
+            return true;
+        };
+        pane.leave = Some(file.clone());
+        let shown = match file.split_once(citrustool_text::project::IN_ARCHIVE) {
+            Some((archive, _)) => {
+                pane.member = Some(file.clone());
+                pane.archive_text = true;
+                archive.to_string()
+            }
+            None => file,
+        };
+        if let Some(view) = self.files.as_mut().filter(|v| v.project == project) {
+            view.selected = Some(shown);
+        }
+        self.leaving = Some(exit);
+        false
+    }
+
+    /// After the leave question: take the kept way out when the edits are gone, else stay.
+    pub(crate) fn settle_leaving(&mut self) {
+        if self.leaving.is_none() {
             return;
         }
-        self.leaving_files = false;
-        if pane.unsaved() == 0 {
-            self.back_to_the_path();
+        let project = self.open.as_ref().map(|o| o.project.clone());
+        let pane = project.and_then(|p| self.texts.iter().find(|t| t.project == p));
+        if pane.is_some_and(|pane| pane.leave.is_some()) {
+            return;
+        }
+        let gone = pane.is_none_or(|pane| pane.unsaved() == 0);
+        let Some(exit) = self.leaving.take() else {
+            return;
+        };
+        if !gone {
+            return;
+        }
+        match exit {
+            Exit::Path => self.back_to_the_path(),
+            Exit::Hit(hit) => self.choose_hit(hit),
+            Exit::Action(action) => self.choose_action(action),
+            Exit::Drop(path) => self.drop_path(&path),
         }
     }
 
@@ -1114,7 +1167,7 @@ impl GuiState {
             && self.pane == Pane::Job;
         if !ours {
             self.open = None;
-            self.leaving_files = false;
+            self.leaving = None;
             return;
         }
         // the open file follows the explorer's selection; a file asked for before the files
@@ -1132,7 +1185,7 @@ impl GuiState {
     /// Leaves a wide view or a report for the selection's path, with its first card.
     pub fn back_to_the_path(&mut self) {
         self.open = None;
-        self.leaving_files = false;
+        self.leaving = None;
         self.pane = Pane::Job;
         self.action = self
             .listing
@@ -1260,6 +1313,12 @@ impl GuiState {
                         })
                         .map(|n| n.path.clone())
                         .collect();
+                    let file_names: Vec<(String, String)> =
+                        citrustool::front::files::flatten(&tree)
+                            .into_iter()
+                            .filter(|n| !n.dir)
+                            .map(|n| (n.name.to_lowercase(), n.path.clone()))
+                            .collect();
                     FilesView {
                         counts,
                         undoable,
@@ -1280,6 +1339,8 @@ impl GuiState {
                         only_changes,
                         show,
                         selected,
+                        file_count: file_names.len(),
+                        file_names,
                     }
                 }
             };
@@ -1994,6 +2055,9 @@ impl GuiState {
     /// A path dropped on the window: a folder is opened, a file is selected in its folder. While
     /// Setup is open, drops are ignored.
     pub fn drop_path(&mut self, path: &Path) {
+        if !self.may_leave(Exit::Drop(path.to_path_buf())) {
+            return;
+        }
         if self.confirm.is_some() {
             self.status = Some(Status::Info(
                 "answer the open question before dropping files".to_string(),

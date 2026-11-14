@@ -1328,6 +1328,111 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_rail_keeps_the_answer_to_the_leave_question() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        type_into(&mut harness, None, "!");
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
+        harness.run();
+        assert!(harness.state().open.as_ref().unwrap().folded);
+        // a Ctrl K hit for another text file, with the explorer folded
+        harness
+            .state_mut()
+            .choose_hit(crate::state::Hit::File(OTHER.into()));
+        harness.run();
+        harness.get_by_label("NPC_Test.umsbt has unsaved edits");
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert!(
+            harness
+                .query_by_label("NPC_Test.umsbt has unsaved edits")
+                .is_none(),
+            "Cancel sticks"
+        );
+        assert_eq!(
+            harness.state().files.as_ref().unwrap().selected.as_deref(),
+            Some(TALK)
+        );
+        // a save with the rail showing is taken into the tree
+        harness.get_all_by_label("Save").next().unwrap().click();
+        harness.run();
+        assert_eq!(harness.state().texts[0].unsaved(), 0);
+        assert!(
+            harness.state().texts[0].saved.is_none(),
+            "the save was marked"
+        );
+    }
+
+    #[test]
+    fn ctrl_k_out_of_the_file_view_asks_about_unsaved_text() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        type_into(&mut harness, None, "!");
+        let game = harness
+            .state()
+            .listing
+            .entries
+            .iter()
+            .position(|e| e.name == "game.cia")
+            .unwrap();
+        harness
+            .state_mut()
+            .choose_hit(crate::state::Hit::Entry(game));
+        harness.run();
+        harness.get_by_label("NPC_Test.umsbt has unsaved edits");
+        assert!(harness.state().open.is_some());
+        assert_eq!(harness.state().listing.selected().unwrap().name, "project/");
+        harness.get_by_label("Discard").click();
+        harness.run();
+        assert!(harness.state().open.is_none());
+        assert_eq!(harness.state().listing.selected().unwrap().name, "game.cia");
+        // an action hit asks too
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        type_into(&mut harness, None, "!");
+        harness
+            .state_mut()
+            .choose_hit(crate::state::Hit::Action(QuickAction::Build));
+        harness.run();
+        harness.get_by_label("NPC_Test.umsbt has unsaved edits");
+        assert_eq!(harness.state().action, Some(QuickAction::Files));
+        harness.get_by_label("Discard").click();
+        harness.run();
+        assert_eq!(harness.state().action, Some(QuickAction::Build));
+    }
+
+    #[test]
+    fn code_for_ghidra_asks_about_unsaved_text() {
+        let f = fixture();
+        let code = f.dir.path().join("project/0000/exefs");
+        std::fs::create_dir_all(&code).unwrap();
+        std::fs::write(code.join("code.bin"), [0u8; 16]).unwrap();
+        with_text(&f);
+        let mut state = state_at(&f, "project/");
+        state.elf_allowed = true;
+        let mut harness = harness(state);
+        harness.get_by_label("Files (F)").click();
+        harness.run();
+        // the text file is below the fold with exefs open: choose it directly
+        harness.state_mut().files.as_mut().unwrap().selected = Some(TALK.into());
+        harness.run();
+        type_into(&mut harness, None, "!");
+        harness.state_mut().files.as_mut().unwrap().selected = Some("0000/exefs/code.bin".into());
+        harness.run();
+        harness.get_by_label("Code for Ghidra…").click();
+        harness.run();
+        harness.get_by_label("NPC_Test.umsbt has unsaved edits");
+        assert_eq!(harness.state().action, Some(QuickAction::Files));
+        harness.get_by_label("Discard").click();
+        harness.run();
+        assert_eq!(harness.state().action, Some(QuickAction::Elf));
+        assert!(harness.state().open.is_none());
+    }
+
+    #[test]
     fn close_asks_once_about_unsaved_text() {
         let f = fixture();
         let mut harness = files_harness(&f);
@@ -1672,6 +1777,39 @@ mod preview_tests {
         h.state_mut().files.as_mut().unwrap().show = Some(citrustool::front::kinds::Category::Text);
         h.run();
         assert!(h.query_by_label("one_LZ.bin").is_some());
+    }
+
+    #[test]
+    fn back_and_esc_ask_about_edits_in_an_archive() {
+        use egui_kittest::kittest::Queryable;
+        let f = super::super::tests::fixture();
+        let mut h = two_archives(&f);
+        h.get_by_label("one_LZ.bin").click();
+        h.run();
+        h.get_by_label("first.msbt").click();
+        h.run();
+        {
+            let pane = h.state_mut().text_pane().unwrap();
+            let open = pane.open.as_mut().unwrap();
+            let (part, index) = (open.part, open.index);
+            open.drafts.insert((part, index), "Changed".into());
+        }
+        // another file of the project is shown when Back is pressed
+        h.get_by_label("Z.bin").click();
+        h.run();
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Back to the path")
+            .click();
+        h.run();
+        assert!(h.query_by_label_contains("has unsaved edits").is_some());
+        h.get_by_label("Cancel").click();
+        h.run();
+        assert!(h.state().open.is_some());
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.query_by_label_contains("has unsaved edits").is_some());
+        h.get_by_label("Discard").click();
+        h.run();
+        assert!(h.state().open.is_none());
     }
 
     #[test]

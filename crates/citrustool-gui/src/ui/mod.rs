@@ -156,6 +156,12 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     input(ui, state);
     state.sync_form();
     state.sync_open();
+    // what the text pane did, whether the explorer or its rail shows
+    if let Some(project) = state.open.as_ref().map(|o| o.project.clone())
+        && state.files_here().is_some()
+    {
+        files::sync_text(ui, state, &project);
+    }
     state.settle_leaving();
     let p = palette(ui);
     let dark = ui.visuals().dark_mode;
@@ -471,7 +477,9 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
             .ctx()
             .data(|d| d.get_temp::<bool>(text_focus_id()))
             .unwrap_or(false);
-        if pressed(egui::Key::Escape) && !was_typing {
+        // an open popup takes its Esc (egui closes it)
+        let popup = ui.ctx().any_popup_open();
+        if pressed(egui::Key::Escape) && !was_typing && !popup {
             state.close_files();
         }
         if ui.ctx().input(|i| {

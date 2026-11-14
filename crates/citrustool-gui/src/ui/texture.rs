@@ -1049,12 +1049,8 @@ mod tests {
         let f = fixture();
         super::super::text::tests::with_text(&f);
         with_textures(&f);
-        // tall enough that the explorer's tree shows tree.bcres above the fold
-        let mut harness = super::super::tests::harness_sized(
-            state_at(&f, "project/"),
-            1.0 / 60.0,
-            eframe::egui::vec2(1100.0, 1000.0),
-        );
+        let mut harness =
+            super::super::tests::harness_stepping(state_at(&f, "project/"), 1.0 / 60.0);
         harness.get_by_label("Files (F)").click();
         harness.run();
         // the dialogue file is below the test window's fold: choose it directly
@@ -1065,6 +1061,9 @@ mod tests {
         for _ in 0..30 {
             harness.step();
         }
+        // the explorer's tree scrolls to the row
+        harness.get_by_label("tree.bcres").scroll_to_me();
+        harness.run();
         harness.get_by_label("tree.bcres").click();
         harness.get_by_label("tree.bcres").click();
         harness.run();

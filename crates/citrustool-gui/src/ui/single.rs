@@ -286,10 +286,7 @@ fn nothing_chosen(ui: &mut Ui, p: &crate::theme::Palette, state: &GuiState) {
     };
     ui.label("Choose a file on the left.");
     ui.add_space(8.0);
-    let files = citrustool::front::files::flatten(&view.tree)
-        .into_iter()
-        .filter(|n| !n.dir)
-        .count();
+    let files = view.file_count;
     ui.label(
         RichText::new(format!(
             "{}, {} changed since unpacking",

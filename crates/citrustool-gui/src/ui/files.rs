@@ -416,10 +416,16 @@ fn tree_row(
         return;
     }
     if node.dir {
+        // a search's folders start open under ids of their own, so the tree's own folders stay
+        // as they were
+        let salt = if rows.open_all {
+            "files-search"
+        } else {
+            "files"
+        };
         egui::CollapsingHeader::new(&node.name)
-            .id_salt(("files", &node.path))
-            .default_open(node.state != FileState::Unchanged)
-            .open(rows.open_all.then_some(true))
+            .id_salt((salt, &node.path))
+            .default_open(rows.open_all || node.state != FileState::Unchanged)
             .show(ui, |ui| {
                 for child in &node.children {
                     tree_row(ui, p, child, selected, chosen, rows);
