@@ -101,6 +101,112 @@ pub fn search(
     summary
 }
 
+/// A replacement in markup: `pattern` (plain text, or a regular expression with `regex`, whose
+/// `with` may name groups as `$1` or `${name}`), case-sensitive with `case`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Replace {
+    pub pattern: String,
+    pub regex: bool,
+    pub case: bool,
+    pub with: String,
+}
+
+/// `markup` with every match outside its tags replaced, and how many were.
+pub fn replace_in(markup: &str, r: &Replace) -> Result<(String, usize), String> {
+    if r.pattern.is_empty() {
+        return Err("there is nothing to look for".into());
+    }
+    let pattern = if r.regex {
+        r.pattern.clone()
+    } else {
+        regex::escape(&r.pattern)
+    };
+    let re = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!r.case)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut out = String::with_capacity(markup.len());
+    let mut count = 0;
+    for piece in pieces(markup) {
+        match piece {
+            Piece::Tag(tag) => out.push_str(tag),
+            Piece::Text {
+                markup: as_written,
+                text,
+            } => {
+                let found = re.find_iter(&text).count();
+                if found == 0 {
+                    out.push_str(as_written);
+                    continue;
+                }
+                count += found;
+                let replaced = if r.regex {
+                    re.replace_all(&text, r.with.as_str())
+                } else {
+                    re.replace_all(&text, regex::NoExpand(&r.with))
+                };
+                for c in replaced.chars() {
+                    match c {
+                        '{' => out.push_str("{{"),
+                        '}' => out.push_str("}}"),
+                        c => out.push(c),
+                    }
+                }
+            }
+        }
+    }
+    Ok((out, count))
+}
+
+/// A piece of markup: a tag as written, or text as written and as it reads.
+enum Piece<'a> {
+    Tag(&'a str),
+    Text { markup: &'a str, text: String },
+}
+
+/// `markup` cut into tags and the text between them; a tag runs to its first unescaped `}`.
+fn pieces<'a>(markup: &'a str) -> Vec<Piece<'a>> {
+    let bytes = markup.as_bytes();
+    let mut out = Vec::new();
+    let (mut i, mut start) = (0, 0);
+    let mut text = String::new();
+    let flush = |out: &mut Vec<Piece<'a>>, text: &mut String, from: usize, to: usize| {
+        if to > from {
+            out.push(Piece::Text {
+                markup: &markup[from..to],
+                text: std::mem::take(text),
+            });
+        }
+    };
+    while i < markup.len() {
+        let rest = &markup[i..];
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            text.push(char::from(bytes[i]));
+            i += 2;
+        } else if bytes[i] == b'{' {
+            flush(&mut out, &mut text, start, i);
+            let mut j = i + 1;
+            while j < markup.len() && bytes[j] != b'}' {
+                j += if bytes[j] == b'\\' { 2 } else { 1 };
+            }
+            let end = (j + 1).min(markup.len());
+            let end = (end..=markup.len())
+                .find(|&e| markup.is_char_boundary(e))
+                .unwrap_or(markup.len());
+            out.push(Piece::Tag(&markup[i..end]));
+            i = end;
+            start = end;
+        } else {
+            let c = rest.chars().next().unwrap_or(' ');
+            text.push(c);
+            i += c.len_utf8();
+        }
+    }
+    flush(&mut out, &mut text, start, markup.len());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +342,73 @@ mod tests {
         assert!(summary.cancelled);
         assert!(hits.is_empty());
         assert_eq!(summary.files, 0);
+    }
+
+    fn plain(pattern: &str, with: &str) -> Replace {
+        Replace {
+            pattern: pattern.into(),
+            with: with.into(),
+            ..Replace::default()
+        }
+    }
+
+    #[test]
+    fn replace_skips_tags() {
+        let (out, n) = replace_in(
+            "color {color:2}color{/color} {f|color\\}x} x",
+            &plain("color", "hue"),
+        )
+        .unwrap();
+        assert_eq!(out, "hue {color:2}hue{/color} {f|color\\}x} x");
+        assert_eq!(n, 2);
+        // a match never spans a tag, and a brace in the replacement stays text
+        let (out, n) = replace_in("ab{x}cd", &plain("bc", "?")).unwrap();
+        assert_eq!((out.as_str(), n), ("ab{x}cd", 0));
+        let (out, _) = replace_in("a {{b}}", &plain("a", "{y}")).unwrap();
+        assert_eq!(out, "{{y}} {{b}}");
+        // literal braces are text and can be found
+        let (out, n) = replace_in("{{b}}", &plain("{b}", "c")).unwrap();
+        assert_eq!((out.as_str(), n), ("c", 1));
+    }
+
+    #[test]
+    fn replace_regex_groups() {
+        let r = Replace {
+            pattern: r"(\w+)@(?<n>\d+)".into(),
+            regex: true,
+            case: true,
+            with: "${n}:$1".into(),
+        };
+        let (out, n) = replace_in("ab@12 {t:ab@12} cd@3", &r).unwrap();
+        assert_eq!((out.as_str(), n), ("12:ab {t:ab@12} 3:cd", 2));
+        // a plain pattern takes `$` and regex signs literally
+        let (out, n) = replace_in("a.b a+b", &plain("a.b", "$1")).unwrap();
+        assert_eq!((out.as_str(), n), ("$1 a+b", 1));
+    }
+
+    #[test]
+    fn replace_invalid_regex_is_an_error() {
+        let r = Replace {
+            pattern: "(unclosed".into(),
+            regex: true,
+            ..Replace::default()
+        };
+        assert!(replace_in("x", &r).is_err());
+        assert!(
+            replace_in("x", &plain("", "y")).is_err(),
+            "an empty pattern"
+        );
+    }
+
+    #[test]
+    fn replace_counts() {
+        let (out, n) = replace_in("Aa aA {a}", &plain("a", "b")).unwrap();
+        assert_eq!((out.as_str(), n), ("bb bb {a}", 4));
+        let mut r = plain("a", "b");
+        r.case = true;
+        let (out, n) = replace_in("Aa aA {a}", &r).unwrap();
+        assert_eq!((out.as_str(), n), ("Ab bA {a}", 2));
+        let (out, n) = replace_in("none here", &plain("zz", "b")).unwrap();
+        assert_eq!((out.as_str(), n), ("none here", 0));
     }
 }

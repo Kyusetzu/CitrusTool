@@ -12,6 +12,8 @@ test-support = []
 
 [dependencies]
 encoding_rs.workspace = true
+regex.workspace = true
+similar.workspace = true
 citrus-core.workspace = true
 citrustool-texture.workspace = true
 serde.workspace = true

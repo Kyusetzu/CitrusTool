@@ -147,3 +147,42 @@ fn old_tag_names_still_parse_and_print_by_the_new_name() {
             .is_some_and(|d| d.contains("frames"))
     );
 }
+
+#[test]
+fn raw_round_trips_every_token() {
+    let tokens = vec![
+        Token::Text("a [b] {c}\nd".into()),
+        tag(0, 3, &[2, 0]),
+        tag(5, 30, &[]),
+        tag(65535, 65535, &[0xAB, 0xCD, 0xEF]),
+        tag(1, 2, &[0x01]),
+        Token::Text("é ∑".into()),
+        Token::End { group: 0, kind: 3 },
+    ];
+    let raw = print_raw(&tokens);
+    assert_eq!(
+        raw,
+        "a [[b]] {c}\nd[0.3:0200][5.30][65535.65535:abcdef][1.2:01]é ∑[/0.3]"
+    );
+    assert_eq!(parse_raw(&raw).unwrap(), tokens);
+    assert_eq!(parse_raw("").unwrap(), Vec::<Token>::new());
+    // upper-case hex reads too
+    assert_eq!(parse_raw("[1.2:AB]").unwrap(), vec![tag(1, 2, &[0xAB])]);
+}
+
+#[test]
+fn raw_errors_say_where() {
+    for (bad, column) in [
+        ("ab]", 3),
+        ("[1.2", 1),
+        ("x[1.2:abc]", 2),
+        ("[name]", 1),
+        ("[1.70000]", 1),
+        ("[/1.2:00]", 1),
+        ("a\u{e}", 2),
+    ] {
+        let err = parse_raw(bad).unwrap_err();
+        assert_eq!((err.line, err.column), (1, column), "{bad}: {err}");
+    }
+    assert_eq!(parse_raw("a\n[").unwrap_err().line, 2);
+}

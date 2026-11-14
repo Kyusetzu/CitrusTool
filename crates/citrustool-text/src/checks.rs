@@ -1,0 +1,302 @@
+//! Checks over a whole text file for the expert's Limits and Tags tabs: lines past the text box,
+//! characters the font lacks, label rules, tags the project's MSBP does not list, the file's size;
+//! and how often each tag is used.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use crate::bcfnt::FontWidths;
+use crate::lms::{TextFile, Token};
+use crate::measure::measure;
+use crate::msbp::Catalogue;
+use crate::profile::{Profile, TextBox};
+
+/// What a [`Violation`] breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Rule {
+    /// A line wider than the text box.
+    BoxWidth,
+    /// A page with more lines than the box, so the game turns a short rest onto a page of its own.
+    BoxLines,
+    /// An answer of a choice menu wider than the box.
+    ChoiceWidth,
+    /// A character the class's font has no glyph for.
+    MissingGlyph,
+    /// A message without a label in a file that labels its messages.
+    LabelEmpty,
+    /// A label a message before already has.
+    LabelDuplicate,
+    /// A label with characters outside `A-Z a-z 0-9 _`.
+    LabelChars,
+    /// A tag the project's MSBP does not list.
+    UnknownTag,
+    /// The file is larger than the game keeps for it.
+    FileSize,
+}
+
+/// One broken rule: where (part and message index; a file-wide rule names message 0 of part
+/// 0) and what.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    pub part: usize,
+    pub message: usize,
+    pub rule: Rule,
+    pub detail: String,
+}
+
+/// How often a tag opens in a file, over all parts. `name` is left for the caller, who knows the
+/// profile and catalogue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagUse {
+    pub group: u16,
+    pub kind: u16,
+    pub name: Option<String>,
+    pub count: usize,
+}
+
+/// The tags of `file` with their counts, by group and type.
+pub fn tag_uses(file: &TextFile) -> Vec<TagUse> {
+    let mut counts: BTreeMap<(u16, u16), usize> = BTreeMap::new();
+    for message in file.parts.iter().flat_map(|p| &p.messages) {
+        for token in message.tokens() {
+            if let Token::Tag { group, kind, .. } = token {
+                *counts.entry((*group, *kind)).or_default() += 1;
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .map(|((group, kind), count)| TagUse {
+            group,
+            kind,
+            name: None,
+            count,
+        })
+        .collect()
+}
+
+/// Every rule `file` breaks. `path` is the file's RomFS-relative path (a project-relative one
+/// works too); `font` is its class's font; `size_limit` what the game keeps for the file.
+pub fn check(
+    file: &TextFile,
+    path: &str,
+    profile: &Profile,
+    font: Option<&FontWidths>,
+    catalogue: Option<&Catalogue>,
+    size_limit: Option<u64>,
+) -> Vec<Violation> {
+    let rel = path.split_once("/romfs/").map_or(path, |(_, rel)| rel);
+    let text_box = profile
+        .class_of(rel)
+        .and_then(|c| c.text_box.as_ref())
+        .zip(font);
+    let known: Option<HashSet<(u16, u16)>> = catalogue.filter(|c| !c.groups.is_empty()).map(|c| {
+        c.groups
+            .iter()
+            .flat_map(|g| g.tags.iter().map(|t| (g.index, t.index)))
+            .collect()
+    });
+    let mut out = Vec::new();
+    for (part, msbt) in file.parts.iter().enumerate() {
+        let mut found = Vec::new();
+        for (message, m) in msbt.messages.iter().enumerate() {
+            let mut add = |rule: Rule, detail: String| {
+                found.push(Violation {
+                    part,
+                    message,
+                    rule,
+                    detail,
+                })
+            };
+            let tokens = m.tokens();
+            if let Some((text_box, font)) = text_box {
+                fit_rules(tokens, profile, text_box, font, &mut add);
+            }
+            if let Some(font) = font {
+                let mut missing: Vec<char> = Vec::new();
+                for token in tokens {
+                    if let Token::Text(text) = token {
+                        for c in text.chars() {
+                            if c != '\n' && !font.has(c) && !missing.contains(&c) {
+                                missing.push(c);
+                            }
+                        }
+                    }
+                }
+                if !missing.is_empty() {
+                    let list: Vec<String> = missing
+                        .iter()
+                        .map(|c| format!("{c} (U+{:04X})", u32::from(*c)))
+                        .collect();
+                    add(
+                        Rule::MissingGlyph,
+                        format!("the font has no glyph for {}", list.join(", ")),
+                    );
+                }
+            }
+            if let Some(known) = &known {
+                let mut seen = BTreeSet::new();
+                for token in tokens {
+                    let (group, kind, closing) = match token {
+                        Token::Tag { group, kind, .. } => (*group, *kind, ""),
+                        Token::End { group, kind } => (*group, *kind, "/"),
+                        Token::Text(_) => continue,
+                    };
+                    if !known.contains(&(group, kind)) && seen.insert((group, kind)) {
+                        add(
+                            Rule::UnknownTag,
+                            format!("{{{closing}{group}.{kind}}} is not in the project's MSBP"),
+                        );
+                    }
+                }
+            }
+        }
+        label_rules(&msbt.labels, part, &mut found);
+        found.sort_by_key(|v| (v.message, v.rule));
+        out.extend(found);
+    }
+    if let Some(limit) = size_limit {
+        let size = file.to_bytes().len() as u64;
+        if size > limit {
+            out.insert(
+                0,
+                Violation {
+                    part: 0,
+                    message: 0,
+                    rule: Rule::FileSize,
+                    detail: format!(
+                        "the file is {size} bytes; the game keeps {limit} bytes for it"
+                    ),
+                },
+            );
+        }
+    }
+    out
+}
+
+/// The text box rules of one message: its lines and pages up to a choice menu, then the menu's
+/// answers (one per line after the menu tag; how wide the game's menu is, is not known, so the
+/// box's width stands in).
+fn fit_rules(
+    tokens: &[Token],
+    profile: &Profile,
+    text_box: &TextBox,
+    font: &FontWidths,
+    add: &mut dyn FnMut(Rule, String),
+) {
+    let choice = tokens.iter().position(|t| {
+        matches!(t, Token::Tag { group, kind, .. }
+            if profile.tag(*group, *kind).is_some_and(|n| n.name.starts_with("choice")))
+    });
+    let (body, answers) = match choice {
+        Some(at) => (&tokens[..at], &tokens[at + 1..]),
+        None => (tokens, &[][..]),
+    };
+    let fit = measure(body, profile, text_box, font);
+    let mut number = 0;
+    for (p, page) in fit.pages.iter().enumerate() {
+        for (l, line) in page.iter().enumerate() {
+            number += 1;
+            if let Some(over) = line.over() {
+                add(
+                    Rule::BoxWidth,
+                    format!(
+                        "page {}, line {} (line {number}): {} px of {} ({over} px over)",
+                        p + 1,
+                        l + 1,
+                        line.width,
+                        line.limit
+                    ),
+                );
+            }
+        }
+    }
+    if let Some(lines) = text_box.lines.filter(|&n| n > 0) {
+        let unpaged = TextBox {
+            lines: None,
+            ..text_box.clone()
+        };
+        let pages = measure(body, profile, &unpaged, font).pages;
+        for (p, page) in pages.iter().enumerate() {
+            let count = page.len() as u32;
+            if count > lines && count % lines != 0 {
+                add(
+                    Rule::BoxLines,
+                    format!(
+                        "page {} has {count} lines; the box shows {lines}, so the last {} \
+                         stand on a page of their own",
+                        p + 1,
+                        count % lines
+                    ),
+                );
+            }
+        }
+    }
+    if !answers.is_empty() {
+        let unpaged = TextBox {
+            lines: None,
+            ..text_box.clone()
+        };
+        let fit = measure(answers, profile, &unpaged, font);
+        let lines = fit
+            .pages
+            .iter()
+            .flatten()
+            .filter(|l| !l.text.is_empty() || l.width > 0);
+        for (a, line) in lines.enumerate() {
+            if let Some(over) = line.over() {
+                add(
+                    Rule::ChoiceWidth,
+                    format!(
+                        "answer {}: {} px of {} ({over} px over)",
+                        a + 1,
+                        line.width,
+                        line.limit
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// LibMessageStudio labels: present once a file labels any message, unique, `A-Z a-z 0-9 _`.
+fn label_rules(labels: &[Option<String>], part: usize, found: &mut Vec<Violation>) {
+    if labels.iter().all(Option::is_none) {
+        return;
+    }
+    let mut seen = HashSet::new();
+    for (message, label) in labels.iter().enumerate() {
+        let mut add = |rule: Rule, detail: String| {
+            found.push(Violation {
+                part,
+                message,
+                rule,
+                detail,
+            })
+        };
+        match label.as_deref() {
+            None | Some("") => add(Rule::LabelEmpty, "the message has no label".into()),
+            Some(label) => {
+                if !seen.insert(label) {
+                    add(
+                        Rule::LabelDuplicate,
+                        format!("the label {label} is used before"),
+                    );
+                }
+                let bad: String = label
+                    .chars()
+                    .filter(|c| !(c.is_ascii_alphanumeric() || *c == '_'))
+                    .collect();
+                if !bad.is_empty() {
+                    add(
+                        Rule::LabelChars,
+                        format!("the label {label} holds {bad:?}; labels take A-Z, a-z, 0-9 and _"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "checks_tests.rs"]
+mod tests;

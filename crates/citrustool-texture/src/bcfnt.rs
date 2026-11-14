@@ -141,6 +141,11 @@ impl FontWidths {
         )
     }
 
+    /// Whether the font has a glyph of its own for `c`.
+    pub fn has(&self, c: char) -> bool {
+        u16::try_from(u32::from(c)).is_ok_and(|u| self.map.contains_key(&u))
+    }
+
     /// How many characters the font maps.
     pub fn glyph_count(&self) -> usize {
         self.map.len()
@@ -492,6 +497,14 @@ mod tests {
         let (sheet, x, y) = f.cell(3).unwrap();
         assert_eq!((sheet.width, x, y), (16, 9, 9));
         assert!(f.cell(4).is_none());
+    }
+
+    #[test]
+    fn has_tells_mapped_characters() {
+        let f = read(&font_bytes(0x41)).unwrap().metrics;
+        assert!(f.has('B'));
+        assert!(!f.has('\u{7000}'));
+        assert!(!f.has('\u{1F600}'), "beyond 16 bits");
     }
 
     #[test]

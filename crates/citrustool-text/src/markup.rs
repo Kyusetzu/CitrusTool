@@ -337,6 +337,129 @@ fn parse_tag(body: &str, profile: &Profile) -> Result<Token, String> {
     })
 }
 
+/// The raw form of `tokens`: every tag as `[group.type]` or `[group.type:hex]`, a closing tag
+/// as `[/group.type]`, a literal bracket as `[[` or `]]`. It needs no profile.
+pub fn print_raw(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    for token in tokens {
+        match token {
+            Token::Text(text) => {
+                for c in text.chars() {
+                    match c {
+                        '[' => out.push_str("[["),
+                        ']' => out.push_str("]]"),
+                        c => out.push(c),
+                    }
+                }
+            }
+            Token::Tag {
+                group,
+                kind,
+                params,
+            } if params.is_empty() => out.push_str(&format!("[{group}.{kind}]")),
+            Token::Tag {
+                group,
+                kind,
+                params,
+            } => out.push_str(&format!("[{group}.{kind}:{}]", hex(params))),
+            Token::End { group, kind } => out.push_str(&format!("[/{group}.{kind}]")),
+        }
+    }
+    out
+}
+
+/// The tokens of raw-form `text`.
+pub fn parse_raw(text: &str) -> Result<Vec<Token>, MarkupError> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut tokens = Vec::new();
+    let mut plain = String::new();
+    let (mut line, mut column) = (1, 1);
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let error = |what: String| MarkupError { line, column, what };
+        match c {
+            '[' if chars.get(i + 1) == Some(&'[') => {
+                plain.push('[');
+                i += 2;
+                column += 2;
+            }
+            ']' if chars.get(i + 1) == Some(&']') => {
+                plain.push(']');
+                i += 2;
+                column += 2;
+            }
+            ']' => return Err(error("a lone ] (write ]] for a bracket)".into())),
+            '[' => {
+                let Some(len) = chars[i + 1..].iter().position(|&c| c == ']' || c == '\n') else {
+                    return Err(error("this tag is not closed with ]".into()));
+                };
+                let j = i + 1 + len;
+                if chars[j] == '\n' {
+                    return Err(error("this tag is not closed with ]".into()));
+                }
+                let body: String = chars[i + 1..j].iter().collect();
+                if !plain.is_empty() {
+                    tokens.push(Token::Text(std::mem::take(&mut plain)));
+                }
+                tokens.push(parse_raw_tag(&body).map_err(error)?);
+                column += j + 1 - i;
+                i = j + 1;
+            }
+            '\n' => {
+                plain.push('\n');
+                line += 1;
+                column = 1;
+                i += 1;
+            }
+            '\u{0}' | '\u{e}' | '\u{f}' => {
+                return Err(error(format!(
+                    "the control character U+{:04X} would break the message",
+                    u32::from(c)
+                )));
+            }
+            c => {
+                plain.push(c);
+                column += 1;
+                i += 1;
+            }
+        }
+    }
+    if !plain.is_empty() {
+        tokens.push(Token::Text(plain));
+    }
+    Ok(tokens)
+}
+
+/// `group.type`, `group.type:hex` or `/group.type`.
+fn parse_raw_tag(body: &str) -> Result<Token, String> {
+    let numbers = |head: &str| -> Result<(u16, u16), String> {
+        head.split_once('.')
+            .and_then(|(g, k)| Some((g.parse().ok()?, k.parse().ok()?)))
+            .ok_or_else(|| format!("`{head}` is not group.type (two numbers 0 to 65535)"))
+    };
+    if let Some(head) = body.strip_prefix('/') {
+        if head.contains(':') {
+            return Err("a closing tag has no parameters".into());
+        }
+        let (group, kind) = numbers(head)?;
+        return Ok(Token::End { group, kind });
+    }
+    let (head, params) = match body.split_once(':') {
+        Some((head, value)) => (head, parse_hex(value)?),
+        None => (body, Vec::new()),
+    };
+    if params.len() > usize::from(u16::MAX) {
+        return Err("more parameter bytes than a tag holds".into());
+    }
+    let (group, kind) = numbers(head)?;
+    Ok(Token::Tag {
+        group,
+        kind,
+        params,
+    })
+}
+
 #[cfg(test)]
 #[path = "markup_tests.rs"]
 mod tests;

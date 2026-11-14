@@ -201,3 +201,43 @@ fn attributes_are_read_per_message() {
     assert_eq!(msbt.attribute(1), Some(&[1u8, 2, 3, 4][..]));
     assert_eq!(msbt.attribute(2), None);
 }
+
+#[test]
+fn crafted_label_table_reads_in_linear_time() {
+    // every slot points at the same long run of entries: read naively, each slot walks it again
+    let (slots, entries) = (20_000usize, 20_000usize);
+    let table = 4 + 8 * slots;
+    let mut data = (slots as u32).to_le_bytes().to_vec();
+    for _ in 0..slots {
+        data.extend_from_slice(&(entries as u32).to_le_bytes());
+        data.extend_from_slice(&(table as u32).to_le_bytes());
+    }
+    for _ in 0..entries {
+        // an empty name for a message that does not exist
+        data.push(0);
+        data.extend_from_slice(&u32::MAX.to_le_bytes());
+    }
+    let start = std::time::Instant::now();
+    assert!(
+        parse_labels(&data, 1).is_err(),
+        "overlapping slots claim more labels than bytes"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(500),
+        "{:?}",
+        start.elapsed()
+    );
+    // one slot over the same run is a fine table
+    let mut one = 1u32.to_le_bytes().to_vec();
+    one.extend_from_slice(&3u32.to_le_bytes());
+    one.extend_from_slice(&12u32.to_le_bytes());
+    for (name, index) in [(&b"ab"[..], 0u32), (b"c", 2), (b"zz", 9)] {
+        one.push(name.len() as u8);
+        one.extend_from_slice(name);
+        one.extend_from_slice(&index.to_le_bytes());
+    }
+    assert_eq!(
+        parse_labels(&one, 3).unwrap(),
+        vec![Some("ab".into()), None, Some("c".into())]
+    );
+}

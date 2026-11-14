@@ -423,10 +423,16 @@ pub(crate) fn parse_labels(data: &[u8], count: usize) -> Result<Vec<Option<Strin
         return Err(TextError::format(what, "more slots than bytes"));
     }
     let mut labels = vec![None; count];
+    // an entry takes at least 5 bytes and the slots' entries do not overlap, so a table that
+    // claims more is crafted; the bound keeps slots that share entries from taking slots × entries
+    let mut budget = data.len() / 5;
     for slot in 0..slots {
         let n = read_u32(data, 4 + 8 * slot).ok_or_else(bad)?;
         let mut at = read_u32(data, 8 + 8 * slot).ok_or_else(bad)? as usize;
         for _ in 0..n {
+            budget = budget
+                .checked_sub(1)
+                .ok_or_else(|| TextError::format(what, "more labels than bytes"))?;
             let len = usize::from(*data.get(at).ok_or_else(bad)?);
             let name = data.get(at + 1..at + 1 + len).ok_or_else(bad)?;
             let index = read_u32(data, at + 1 + len).ok_or_else(bad)? as usize;
