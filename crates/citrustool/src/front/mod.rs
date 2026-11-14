@@ -50,25 +50,6 @@ pub mod title;
 pub mod tone;
 pub mod undo;
 
-/// A project holding a changed file and its original, for the undo tests.
-#[cfg(test)]
-pub mod testing_project {
-    pub fn with_original(originals: &str, file: &str) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("citrus.toml"),
-            "schema = 2\n\n[[content]]\nindex = 0\nfolder = \"0000\"\n",
-        )
-        .unwrap();
-        for (base, bytes) in [("", &b"changed"[..]), (originals, &b"original"[..])] {
-            let path = dir.path().join(base).join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, bytes).unwrap();
-        }
-        dir
-    }
-}
-
 /// A sample folder for the front ends' tests (feature `test-support`).
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing {
