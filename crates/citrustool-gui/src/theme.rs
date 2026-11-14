@@ -173,6 +173,16 @@ pub fn style(theme: Theme) -> egui::Style {
     }
 
     let s = &mut style.spacing;
+    // dark: egui's resting handle is invisible over the glass; it shows in the text tone
+    if theme == Theme::Dark {
+        s.scroll = egui::style::ScrollStyle {
+            foreground_color: true,
+            dormant_handle_opacity: 0.45,
+            active_handle_opacity: 0.7,
+            interact_handle_opacity: 1.0,
+            ..egui::style::ScrollStyle::floating()
+        };
+    }
     s.item_spacing = Vec2::new(8.0, 6.0);
     s.button_padding = Vec2::new(16.0, 6.0);
     s.interact_size = Vec2::new(40.0, 28.0);
@@ -563,6 +573,38 @@ mod tests {
         assert_eq!(v.widgets.noninteractive.fg_stroke.color, g(0x1B));
         assert_eq!(v.weak_text_color, Some(g(0x47)));
         assert_eq!(v.extreme_bg_color, g(0xFF));
+    }
+
+    /// The scroll bar's handle as it rests (not hovered), in `style`.
+    fn resting_handle(style: &egui::Style) -> Color32 {
+        let scroll = &style.spacing.scroll;
+        let w = &style.visuals.widgets.inactive;
+        let colour = if scroll.foreground_color {
+            w.fg_stroke.color
+        } else {
+            w.bg_fill
+        };
+        colour.gamma_multiply(if scroll.floating {
+            scroll.dormant_handle_opacity
+        } else {
+            1.0
+        })
+    }
+
+    #[test]
+    fn dark_scroll_bars_show_over_the_glass() {
+        let st = style(Theme::Dark);
+        let under = crate::look::worst_case::lightest_under_glass(1024);
+        for glass in [Look::GLASS_ON_GROUND, veil_over(Look::GLASS, under)] {
+            let handle = veil_over(resting_handle(&st), glass);
+            let ratio = contrast(handle, glass);
+            assert!(ratio >= 3.0, "handle on {glass:?} is {ratio:.2}");
+        }
+        // light keeps egui's scroll bars
+        assert_eq!(
+            style(Theme::Light).spacing.scroll,
+            egui::style::ScrollStyle::default()
+        );
     }
 
     #[test]
