@@ -1237,9 +1237,10 @@ mod tests {
         let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
         let f = fixture();
         with_text(&f);
-        for (expert, png) in [
-            (false, "gui-32-stage3-text-simple.png"),
-            (true, "gui-32-stage3-text-expert.png"),
+        for (expert, rail, png) in [
+            (false, false, "gui-22-stage3-simple.png"),
+            (true, false, "gui-22-stage3-expert.png"),
+            (false, true, "gui-22-stage3-rail.png"),
         ] {
             let mut state = state_at(&f, "project/");
             state.theme = egui::ThemePreference::Dark;
@@ -1248,6 +1249,9 @@ mod tests {
             state.tick();
             if expert {
                 state.expert_views.insert(View::Text);
+            }
+            if let Some(open) = state.open.as_mut() {
+                open.folded = expert || rail;
             }
             let mut h = egui_kittest::Harness::builder()
                 .with_size(egui::vec2(1440.0, 900.0))
