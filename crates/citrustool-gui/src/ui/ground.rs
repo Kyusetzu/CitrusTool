@@ -48,14 +48,15 @@ pub(super) fn glass(kind: Glass) -> Frame {
         .inner_margin(margin)
 }
 
-fn tile_key(ctx: &Context, name: &str) -> Id {
-    #[allow(deprecated)] // a salted id from a name and the density is what is wanted here
-    Id::new((name, ctx.pixels_per_point().to_bits()))
+/// The cache slot of a tile texture: one per name, holding the density it was made for.
+fn slot(name: &str) -> Id {
+    Id::unique(("citrus-tile", name))
 }
 
 fn cached_tile(ctx: &Context, name: &str) -> Option<TextureHandle> {
-    let id = tile_key(ctx, name);
-    ctx.data(|d| d.get_temp::<TextureHandle>(id))
+    let ppp = ctx.pixels_per_point().to_bits();
+    ctx.data(|d| d.get_temp::<(u32, TextureHandle)>(slot(name)))
+        .and_then(|(made_for, handle)| (made_for == ppp).then_some(handle))
 }
 
 /// The ground texture if it was already made for the current density (it never creates one).
@@ -64,7 +65,18 @@ pub(super) fn cached_ground(ctx: &Context) -> Option<TextureHandle> {
     cached_tile(ctx, "citrus-ground")
 }
 
-/// A tile texture for the current pixel density, created once per density and cached in `ctx`.
+/// Physical pixels of one tile at the current density.
+fn tile_px(ctx: &Context) -> usize {
+    (TILE * ctx.pixels_per_point()).round().max(1.0) as usize
+}
+
+/// Logical size of one tile: its pixels divided by the density, so it is never rescaled.
+pub(super) fn tile_points(ctx: &Context) -> f32 {
+    tile_px(ctx) as f32 / ctx.pixels_per_point()
+}
+
+/// A tile texture for the current pixel density, made once per density and cached in `ctx`.
+/// Switching the density replaces (and so frees) the texture of the previous one.
 fn tile_texture(
     ctx: &Context,
     name: &str,
@@ -75,14 +87,12 @@ fn tile_texture(
         return handle;
     }
     let ppp = ctx.pixels_per_point();
-    let id = tile_key(ctx, name);
-    let px = (TILE * ppp).round().max(1.0) as usize;
     let handle = ctx.load_texture(
         format!("{name}@{ppp}"),
-        make(px, seed),
+        make(tile_px(ctx), seed),
         TextureOptions::LINEAR,
     );
-    ctx.data_mut(|d| d.insert_temp(id, handle.clone()));
+    ctx.data_mut(|d| d.insert_temp(slot(name), (ppp.to_bits(), handle.clone())));
     handle
 }
 
@@ -91,35 +101,50 @@ pub(super) fn ground_texture(ctx: &Context) -> TextureHandle {
     tile_texture(ctx, "citrus-ground", look::ground_tile, GROUND_SEED)
 }
 
-/// Draws `tile` repeatedly over `rect`, in 512-point steps from its top-left corner.
-fn tile_over(painter: &Painter, tile: &TextureHandle, rect: Rect, tint: Color32) {
+/// Draws `tile` repeatedly over `rect`, one tile (`size` points) per step from its top-left corner.
+fn tile_over(painter: &Painter, tile: &TextureHandle, size: f32, rect: Rect, tint: Color32) {
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     let mut y = rect.top();
     while y < rect.bottom() {
         let mut x = rect.left();
         while x < rect.right() {
-            let cell = Rect::from_min_size(pos2(x, y), vec2(TILE, TILE));
+            let cell = Rect::from_min_size(pos2(x, y), vec2(size, size));
             painter.image(tile.id(), cell, uv, tint);
-            x += TILE;
+            x += size;
         }
-        y += TILE;
+        y += size;
     }
+}
+
+/// The five segment walls of the mockup (a 1440 x 900 window), scaled to `screen`.
+fn walls(screen: Rect) -> [[Pos2; 2]; 5] {
+    const FROM: (f32, f32) = (-180.0, 1240.0);
+    const TO: [(f32, f32); 5] = [
+        (420.0, -40.0),
+        (900.0, -40.0),
+        (1460.0, 160.0),
+        (1460.0, 640.0),
+        (1460.0, 1040.0),
+    ];
+    let at = |(x, y): (f32, f32)| {
+        pos2(
+            screen.min.x + x * screen.width() / 1440.0,
+            screen.min.y + y * screen.height() / 900.0,
+        )
+    };
+    TO.map(|to| [at(FROM), at(to)])
 }
 
 /// Paints the ground tile over the screen and the five segment walls on the background layer.
 pub(super) fn paint_ground(ctx: &Context) {
     let screen = ctx.content_rect();
     let painter = ctx.layer_painter(LayerId::background());
-    tile_over(&painter, &ground_texture(ctx), screen, Color32::WHITE);
-    // Five walls fan out from the lower left corner, 3 px wide at 5 % white.
+    let tile = ground_texture(ctx);
+    tile_over(&painter, &tile, tile_points(ctx), screen, Color32::WHITE);
+    // 3 px wide at 5 % white
     let wall = Stroke::new(3.0, Color32::from_white_alpha(13));
-    let origin = Pos2::new(screen.left(), screen.bottom());
-    let (w, h) = (screen.width(), screen.height());
-    for t in [0.15, 0.35, 0.55, 0.75, 0.95] {
-        let end = pos2(screen.left() + w * t, screen.top());
-        let side = pos2(screen.right(), screen.bottom() - h * t);
-        painter.line_segment([origin, end], wall);
-        painter.line_segment([origin, side], wall);
+    for points in walls(screen) {
+        painter.line_segment(points, wall);
     }
 }
 
@@ -128,5 +153,5 @@ pub(super) fn paint_ground(ctx: &Context) {
 pub(super) fn grain(ui: &Ui, rect: Rect) {
     let tile = tile_texture(ui.ctx(), "citrus-grain", look::grain_tile, GRAIN_SEED);
     let painter = ui.painter().with_clip_rect(rect);
-    tile_over(&painter, &tile, rect, Color32::WHITE);
+    tile_over(&painter, &tile, tile_points(ui.ctx()), rect, Color32::WHITE);
 }

@@ -446,6 +446,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_ground_has_exactly_five_walls() {
+        let f = fixture();
+        let mut h = harness(state_at(&f, ".."));
+        h.set_size(eframe::egui::vec2(1440.0, 900.0));
+        h.run();
+        let walls: Vec<[eframe::egui::Pos2; 2]> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::LineSegment { points, stroke }
+                    if stroke.width == 3.0 && stroke.color == Color32::from_white_alpha(13) =>
+                {
+                    Some(*points)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(walls.len(), 5);
+        let (from, to) = (egui::pos2(-180.0, 1240.0), egui::pos2(420.0, -40.0));
+        assert_eq!(walls[0], [from, to]);
+        assert_eq!(walls[4][0], from);
+        assert_eq!(walls[4][1], egui::pos2(1460.0, 1040.0));
+    }
+
+    #[test]
+    fn the_tile_is_drawn_at_its_pixel_size_on_a_fractional_density() {
+        let f = fixture();
+        let mut h = harness(state_at(&f, ".."));
+        h.set_pixels_per_point(1.1);
+        h.run();
+        let tex = ground::ground_texture(&h.ctx);
+        let id = tex.id();
+        let sizes: Vec<_> = ground_meshes(&h, id).iter().map(|r| r.width()).collect();
+        assert!(!sizes.is_empty());
+        // each drawn tile (physical size) maps 1:1 onto the texture's pixels
+        for w in sizes {
+            assert!((w * 1.1 - tex.size()[0] as f32).abs() < 1e-2, "{w}");
+        }
+        assert!((ground::tile_points(&h.ctx) * 1.1 - tex.size()[0] as f32).abs() < 1e-3);
+    }
+
+    #[test]
+    fn only_the_current_density_stays_cached() {
+        let f = fixture();
+        let mut h = harness(state_at(&f, ".."));
+        let old = ground::ground_texture(&h.ctx).id();
+        h.set_pixels_per_point(2.0);
+        h.run();
+        assert!(h.ctx.tex_manager().read().meta(old).is_none());
+        assert!(ground::cached_ground(&h.ctx).is_some());
+    }
+
+    #[test]
     fn window_lists_the_folder() {
         let f = fixture();
         let harness = harness(state_at(&f, ".."));
