@@ -105,16 +105,22 @@ pub fn steps(kind: &EntryKind, facts: Facts) -> Option<[PathStep; 3]> {
                 FileKind::Ncch | FileKind::Ncsd => "Unpack first; then build a CIA and send it.",
                 _ => "Nothing to build from this file yet.",
             };
-            let step2 = if matches!(k, FileKind::Cia | FileKind::Ncch | FileKind::Ncsd) {
+            let game = matches!(k, FileKind::Cia | FileKind::Ncch | FileKind::Ncsd);
+            let step2 = if game {
                 "Once it is unpacked: texts, textures, sounds and models, each in its tool."
             } else {
                 "Unpacking gives you its files; there is no project to change yet."
+            };
+            let step1 = if game {
+                "Unpack it into a project folder you can change."
+            } else {
+                "Unpack it into a folder of files."
             };
             [
                 step(
                     "Unpack",
                     Current,
-                    "Unpack it into a folder of files.",
+                    step1,
                     pick(&[Unpack, Info, Verify]),
                     None,
                 ),
