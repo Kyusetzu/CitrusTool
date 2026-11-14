@@ -207,7 +207,7 @@ mod tests {
     use citrustool::front::actions::QuickAction;
     use eframe::egui;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     const A: &str = "0000/romfs/a.txt";
 
@@ -442,6 +442,128 @@ mod tests {
         let r = row(&h, "Z.bin").expect("the row is drawn");
         let (top, bottom) = (r.top(), r.bottom());
         assert!(top >= 0.0 && bottom <= 430.0, "{top} {bottom}");
+    }
+
+    /// Whether the node of that label (in the explorer) has the keyboard focus.
+    fn focused(h: &Harness<'static, GuiState>, name: &str) -> bool {
+        h.get_all_by_label(name)
+            .find(|n| n.rect().left() < 300.0)
+            .is_some_and(|n| n.accesskit_node().is_focused())
+    }
+
+    #[test]
+    fn reopening_the_file_view_scrolls_again() {
+        let f = fixture();
+        std::fs::write(f.dir.path().join("project").join(A), b"edited").unwrap();
+        let mut h = harness_sized(state_at(&f, "project/"), 0.25, egui::vec2(1440.0, 430.0));
+        h.state_mut().open_files(Some("0000/romfs/Z.bin".into()));
+        h.run();
+        let r = row(&h, "Z.bin").expect("drawn");
+        assert!(r.bottom() <= 430.0, "first open: {r:?}");
+        // scroll the tree away, leave, come back to the same file
+        h.event(egui::Event::PointerMoved(egui::pos2(100.0, 300.0)));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 500.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
+        h.state_mut().close_files();
+        h.run();
+        h.state_mut().open_files(Some("0000/romfs/Z.bin".into()));
+        h.run();
+        let r = row(&h, "Z.bin").expect("drawn again");
+        assert!(r.top() >= 0.0 && r.bottom() <= 430.0, "second open: {r:?}");
+    }
+
+    #[test]
+    fn arrows_stay_in_the_tree() {
+        let f = fixture();
+        let mut h = browse(&f);
+        // Up from the first row does not jump to the bar, the chips or the search
+        h.get_by_label("0000").focus();
+        h.run();
+        h.key_press(egui::Key::ArrowUp);
+        h.run();
+        assert!(focused(&h, "0000"), "Up from the first row stays");
+        // Left and Right on a file row move nothing
+        h.get_all_by_label("a.txt")
+            .find(|n| n.rect().left() < 300.0)
+            .unwrap()
+            .focus();
+        h.run();
+        h.key_press(egui::Key::ArrowRight);
+        h.run();
+        h.key_press(egui::Key::ArrowLeft);
+        h.run();
+        assert!(
+            focused(&h, "a.txt"),
+            "Left and Right leave a file row alone"
+        );
+        // Down walks the rows and stops at the last
+        for _ in 0..20 {
+            h.key_press(egui::Key::ArrowDown);
+            h.run();
+        }
+        let focus = |h: &Harness<'static, GuiState>| h.ctx.memory(|m| m.focused());
+        let before = focus(&h);
+        assert!(before.is_some());
+        h.key_press(egui::Key::ArrowDown);
+        h.run();
+        let (bottom, after) = (before, focus(&h));
+        assert_eq!(bottom, after, "Down from the last row stays");
+    }
+
+    #[test]
+    fn the_search_field_keeps_its_arrows() {
+        let f = fixture();
+        let mut h = browse(&f);
+        h.get_by_label("Search files").focus();
+        h.run();
+        h.get_by_label("Search files").type_text("ab");
+        h.run();
+        for key in [
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowDown,
+            egui::Key::ArrowUp,
+        ] {
+            h.key_press(key);
+            h.run();
+        }
+        assert!(
+            h.get_by_label("Search files").accesskit_node().is_focused(),
+            "the caret moved, the focus did not"
+        );
+    }
+
+    #[test]
+    fn leaving_with_the_popup_open_does_not_block_esc() {
+        let f = fixture();
+        let mut h = browse(&f);
+        h.get_by_label("a.txt").click();
+        h.run();
+        button(&h, "Explain this view").click();
+        h.run();
+        h.state_mut().close_files();
+        h.run();
+        h.state_mut().open_files(None);
+        h.run();
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().open.is_none(), "Esc in Simple leaves the view");
+    }
+
+    #[test]
+    fn question_mark_is_disabled_without_a_file() {
+        let f = fixture();
+        let h = browse(&f);
+        assert!(
+            button(&h, "Explain this view")
+                .accesskit_node()
+                .is_disabled()
+        );
     }
 
     #[test]

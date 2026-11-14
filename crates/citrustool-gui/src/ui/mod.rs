@@ -402,6 +402,9 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
     if let Some(path) = dropped.first() {
         state.drop_path(path);
     }
+    if std::mem::take(&mut state.popups_stale) {
+        egui::Popup::close_all(ui.ctx());
+    }
     let blocked = state.sheet.is_some() || state.menu_open || state.confirm.is_some();
     // Esc answers the undo question with Cancel (the mod question keeps its own buttons)
     if state.sheet.is_none()

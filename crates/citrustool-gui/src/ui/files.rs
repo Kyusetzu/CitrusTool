@@ -115,6 +115,8 @@ pub(super) fn tree(
             models: &view.model_files,
             show: view.show,
             open_all: searching,
+            generation: state.files_generation,
+            visible: std::cell::RefCell::new(Vec::new()),
             expert: std::cell::RefCell::new(false),
         };
         let selected = view.selected.as_deref();
@@ -131,6 +133,7 @@ pub(super) fn tree(
         for node in tree {
             tree_row(ui, p, node, selected, &mut chosen, &rows);
         }
+        step_focus(ui, &rows.visible.borrow());
         open_expert = rows.expert.into_inner();
     }
     if let Some(path) = chosen {
@@ -170,6 +173,8 @@ pub(super) fn word_of(state: &GuiState, project: &std::path::Path, path: &str) -
         models: &view.model_files,
         show: None,
         open_all: false,
+        generation: 0,
+        visible: std::cell::RefCell::new(Vec::new()),
         expert: std::cell::RefCell::new(false),
     };
     rows.word(node)
@@ -227,6 +232,10 @@ struct Rows<'a> {
     /// The files with models CitrusTool-Model shows.
     models: &'a std::collections::BTreeSet<String>,
     show: Option<Category>,
+    /// The file view's generation: a scroll to the open file once per generation.
+    generation: u64,
+    /// The rows drawn, in order: their focus id and whether a folder.
+    visible: std::cell::RefCell<Vec<egui::Id>>,
     /// Every folder open: the tree is a search's result.
     open_all: bool,
     /// Set by a double-click on an editable text file.
@@ -292,6 +301,42 @@ pub(super) fn files_of(category: Category) -> String {
     format!("{} files", category.label())
 }
 
+/// A focused row keeps its arrow keys from egui's spatial focus jumps: the tree moves them.
+fn hold_arrows(ui: &Ui, row: &egui::Response) {
+    if row.has_focus() {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                row.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+}
+
+/// Up and Down move the focus between the visible rows in tree order, and stop at the ends.
+fn step_focus(ui: &Ui, rows: &[egui::Id]) {
+    let Some(at) = ui
+        .memory(|m| m.focused())
+        .and_then(|f| rows.iter().position(|id| *id == f))
+    else {
+        return;
+    };
+    let down = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+    let up = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+    let to = if down {
+        (at + 1).min(rows.len() - 1)
+    } else if up {
+        at.saturating_sub(1)
+    } else {
+        return;
+    };
+    ui.memory_mut(|m| m.request_focus(rows[to]));
+}
+
 /// One row of the tree: a folder (expanded when it holds changes) or a file with its state.
 fn tree_row(
     ui: &mut Ui,
@@ -313,6 +358,9 @@ fn tree_row(
             "files"
         };
         let open_by_default = rows.open_all || node.state != FileState::Unchanged;
+        // the folder's row comes before its children, whose ids the body pushes first
+        let slot = rows.visible.borrow().len();
+        rows.visible.borrow_mut().push(egui::Id::NULL);
         let shown = egui::CollapsingHeader::new(&node.name)
             .id_salt((salt, &node.path))
             .default_open(open_by_default)
@@ -321,6 +369,8 @@ fn tree_row(
                     tree_row(ui, p, child, selected, chosen, rows);
                 }
             });
+        rows.visible.borrow_mut()[slot] = shown.header_response.id;
+        hold_arrows(ui, &shown.header_response);
         // Right opens and Left closes the focused folder
         if shown.header_response.has_focus() {
             let right =
@@ -343,13 +393,19 @@ fn tree_row(
     ui.horizontal(|ui| {
         let is_open = selected == Some(node.path.as_str());
         let response = ui.selectable_label(is_open, &node.name);
+        rows.visible.borrow_mut().push(response.id);
+        hold_arrows(ui, &response);
         // the file just opened comes into view, once
         if is_open {
             let key = egui::Id::NULL.with("explorer-scrolled");
-            let seen = ui.data(|d| d.get_temp::<String>(key));
-            if seen.as_deref() != Some(node.path.as_str()) {
+            let seen = ui.data(|d| d.get_temp::<(u64, String)>(key));
+            let now = (rows.generation, node.path.clone());
+            if seen.as_ref() != Some(&now) {
                 response.scroll_to_me(None);
-                ui.data_mut(|d| d.insert_temp(key, node.path.clone()));
+                // a search's tree is not the one to settle in
+                if !rows.open_all {
+                    ui.data_mut(|d| d.insert_temp(key, now));
+                }
             }
         }
         if response.clicked() || response.double_clicked() {

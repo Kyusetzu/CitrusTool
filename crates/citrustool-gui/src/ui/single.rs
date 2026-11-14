@@ -1210,6 +1210,25 @@ mod tests {
         assert_eq!(h.state().texts[0].unsaved(), 1);
     }
 
+    #[test]
+    fn enter_on_a_row_asks_before_leaving_unsaved_text() {
+        let f = fixture();
+        let mut h = files(&f, 0.25);
+        click(&mut h, "NPC_Test.umsbt");
+        switch(&mut h, true);
+        type_into(&mut h, Some(EXPERT_EDITOR), "!");
+        switch(&mut h, false);
+        h.get_all_by_label("NPC_Other.umsbt")
+            .find(|n| n.rect().left() < 300.0)
+            .unwrap()
+            .focus();
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        h.get_by_label("NPC_Test.umsbt has unsaved edits");
+        assert_eq!(open(&h).path.as_deref(), Some(TALK));
+    }
+
     /// One 1440 × 900 dark PNG each of a text file simple and expert, to `$CITRUSTOOL_PNG_DIR`
     /// (needs a GPU; run by hand with `-- --ignored`).
     #[test]

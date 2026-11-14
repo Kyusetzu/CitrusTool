@@ -59,7 +59,11 @@ pub(super) fn bar(ui: &mut Ui, state: &mut GuiState) {
                 .add_enabled(shown.is_some(), outlined(&p, "?").small())
                 .on_hover_text("What this view does");
             help.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, "Explain this view")
+                egui::WidgetInfo::labeled(
+                    egui::accesskit::Role::Button,
+                    shown.is_some(),
+                    "Explain this view",
+                )
             });
             if let Some(view) = shown {
                 explain(&help, &p, view, open.expert);

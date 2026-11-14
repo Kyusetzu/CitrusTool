@@ -502,6 +502,10 @@ pub struct GuiState {
     pub(crate) leaving: Option<Exit>,
     /// How often the explorer filtered its tree (tests count it).
     pub(crate) explorer_filters: usize,
+    /// Counts the times the file view opened or closed: its scroll memory starts over.
+    pub(crate) files_generation: u64,
+    /// The file view changed: open popups of it close at the next frame.
+    pub(crate) popups_stale: bool,
     /// The running action reads a project's files.
     pub(crate) files_job: bool,
     /// What an undo said; shown once the files are read again.
@@ -651,6 +655,8 @@ impl GuiState {
             explorer_tree: None,
             leaving: None,
             explorer_filters: 0,
+            files_generation: 0,
+            popups_stale: false,
             files_job: false,
             undo_status: None,
             card_subject: None,
@@ -1096,6 +1102,8 @@ impl GuiState {
             .as_ref()
             .filter(|o| o.project == project)
             .is_some_and(|o| o.folded);
+        self.files_generation += 1;
+        self.popups_stale = true;
         self.open = Some(OpenFile {
             project,
             path,
@@ -1211,6 +1219,8 @@ impl GuiState {
         // a report a job opened while the file view had the window shows now
         let waiting = self.open.is_some() && self.pane == Pane::Report && self.report.is_some();
         self.open = None;
+        self.files_generation += 1;
+        self.popups_stale = true;
         self.leaving = None;
         self.pane = if waiting { Pane::Report } else { Pane::Job };
         self.action = self
