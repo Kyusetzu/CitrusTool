@@ -15,6 +15,7 @@ mod layout;
 pub(crate) mod list;
 mod menu;
 mod model;
+mod path;
 mod report;
 mod sidebar;
 mod text;
@@ -417,7 +418,12 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
         state.up();
     }
     if pressed(egui::Key::Escape) {
-        state.pane = crate::state::Pane::Job;
+        if state.action.is_some_and(citrustool::front::path::is_wide) {
+            // a wide view lies over the path; Esc goes back to it
+            state.back_to_the_path();
+        } else {
+            state.pane = crate::state::Pane::Job;
+        }
     }
     if plain && state.running().is_none() && pressed(egui::Key::K) {
         state.keys_status();
@@ -454,7 +460,7 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
             };
             ui.add(egui::Label::new(RichText::new(text).color(colour)).truncate());
         } else {
-            // the same letters the sidebar shows beside its quick actions
+            // the same letters the steps show beside their actions
             let mut keys: Vec<String> = state
                 .quick_actions()
                 .into_iter()
@@ -489,9 +495,18 @@ pub(crate) mod tests {
 
     /// The harness with `step_dt` seconds per frame (a double-click needs short frames).
     pub(crate) fn harness_stepping(state: GuiState, step_dt: f32) -> Harness<'static, GuiState> {
+        harness_sized(state, step_dt, eframe::egui::vec2(1100.0, 700.0))
+    }
+
+    /// The harness at `size`.
+    pub(crate) fn harness_sized(
+        state: GuiState,
+        step_dt: f32,
+        size: eframe::egui::Vec2,
+    ) -> Harness<'static, GuiState> {
         let theme = state.theme;
         let mut harness = Harness::builder()
-            .with_size(eframe::egui::vec2(1100.0, 700.0))
+            .with_size(size)
             .with_step_dt(step_dt)
             .with_context_setup(move |ctx| {
                 crate::theme::install_fonts(ctx, false);
@@ -862,7 +877,12 @@ pub(crate) mod tests {
         ] {
             harness.get_by_label(label);
         }
-        button(&harness, "Build");
+        // a project opens on its path: the build card waits for Build or a target row
+        assert!(
+            harness
+                .query_by_role_and_label(egui::accesskit::Role::Button, "Build")
+                .is_none()
+        );
         assert!(harness.query_by_label("Unpack (X)").is_none());
         assert!(harness.query_by_label("Verify (V)").is_none());
         let harness = super::tests::harness(state_at(&f, ".."));
@@ -1533,7 +1553,7 @@ pub(crate) mod tests {
                 .is_none(),
             "the report has the room"
         );
-        harness.get_by_label("Back to Unpack");
+        harness.get_by_label("Back to the path");
         harness.key_press(egui::Key::Escape);
         harness.run();
         button(&harness, "Unpack");
@@ -1561,11 +1581,13 @@ pub(crate) mod tests {
     fn build_card_says_what_each_target_gives() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label("For the emulator").click_accesskit();
+        harness.run();
         harness.get_by_label(Target::Emulator.explain());
-        harness.get_by_label("For the console").click();
+        harness.get_by_label("For the console").click_accesskit();
         harness.run();
         harness.get_by_label(Target::Console.explain());
-        harness.get_by_label("Advanced").click();
+        harness.get_by_label("Advanced").click_accesskit();
         harness.run();
         harness.get_by_label(BuildMode::Auto.outcome());
     }
@@ -1800,9 +1822,12 @@ pub(crate) mod tests {
     fn console_target_builds_identically() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "project/"));
-        harness.get_by_label("For the console").click();
+        // a project opens on its path; Build opens the card in step 3
+        harness.get_by_label("Build (B)").click_accesskit();
         harness.run();
-        button(&harness, "Build").click();
+        harness.get_by_label("For the console").click_accesskit();
+        harness.run();
+        button(&harness, "Build").click_accesskit();
         harness.run();
         assert!(
             harness
@@ -1820,7 +1845,10 @@ pub(crate) mod tests {
     fn emulator_target_builds_unencrypted_and_says_what_next() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "project/"));
-        button(&harness, "Build").click();
+        // a project opens on its path; Build opens the card in step 3
+        harness.get_by_label("Build (B)").click_accesskit();
+        harness.run();
+        button(&harness, "Build").click_accesskit();
         harness.run();
         let built = std::fs::read(f.dir.path().join("project-build.cia")).unwrap();
         assert!(built != std::fs::read(f.dir.path().join("game.cia")).unwrap());
@@ -1845,7 +1873,7 @@ pub(crate) mod tests {
         let mut state = state_at(&f, "project/");
         state.settings_file = Some(settings_dir.path().join("settings.toml"));
         let mut harness = harness(state);
-        harness.get_by_label("As a mod (M)").click();
+        harness.get_by_label("As a mod (M)").click_accesskit();
         harness.run();
         // the top bar also has a "Folder" label: the destinations are the buttons
         let button = egui::accesskit::Role::Button;
@@ -1854,7 +1882,9 @@ pub(crate) mod tests {
         }
         harness.get_by_label("1 file will be sent");
         // without AzaharPlus the form starts on Folder; choosing another one is remembered
-        harness.get_by_role_and_label(button, "AzaharPlus").click();
+        harness
+            .get_by_role_and_label(button, "AzaharPlus")
+            .click_accesskit();
         harness.run();
         let saved =
             citrustool::front::settings::Settings::load(&settings_dir.path().join("settings.toml"));
@@ -1872,11 +1902,11 @@ pub(crate) mod tests {
         let mut state = state_at(&f, "project/");
         state.settings.azahar_dir = Some(az.path().to_path_buf());
         let mut harness = harness(state);
-        harness.get_by_label("As a mod (M)").click();
+        harness.get_by_label("As a mod (M)").click_accesskit();
         harness.run();
-        harness.get_by_label("AzaharPlus").click();
+        harness.get_by_label("AzaharPlus").click_accesskit();
         harness.run();
-        button(&harness, "Send mod").click();
+        button(&harness, "Send mod").click_accesskit();
         harness.run();
         let file = az.path().join("load/mods/0004000000ABC000/romfs/a.txt");
         assert_eq!(std::fs::read(file).unwrap(), b"edited");
@@ -1901,8 +1931,9 @@ pub(crate) mod tests {
         let mut state = state_at(&f, "game.cia");
         state.sync_form();
         assert_eq!(state.action, Some(QuickAction::Unpack));
+        // a project opens on its path with no card: step 2 holds its tools
         select(&mut state, "project/");
-        assert_eq!(state.action, Some(QuickAction::Build));
+        assert_eq!(state.action, None);
         select(&mut state, "sub/");
         assert_eq!(state.action, None);
     }
@@ -2060,7 +2091,12 @@ pub(crate) mod tests {
             ("sub/", &[][..]),
         ] {
             let harness = harness(state_at(&f, name));
-            assert_eq!(quick_labels(&harness), expected, "{name}");
+            // each action is a button in its step, so the order follows the steps
+            let mut found = quick_labels(&harness);
+            found.sort();
+            let mut expected = expected.to_vec();
+            expected.sort();
+            assert_eq!(found, expected, "{name}");
         }
     }
 
@@ -2068,14 +2104,15 @@ pub(crate) mod tests {
     fn choosing_an_action_switches_the_editor() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "project/"));
-        harness.get_by_label("For the console");
-        harness.get_by_label("As a mod (M)").click();
+        // the target rows of step 3 stay; the card below them follows the action
+        harness.get_by_label("As a mod (M)").click_accesskit();
         harness.run();
         harness.get_by_label("AzaharPlus");
-        assert!(harness.query_by_label("For the console").is_none());
-        harness.get_by_label("Build (B)").click();
-        harness.run();
         harness.get_by_label("For the console");
+        harness.get_by_label("Build (B)").click_accesskit();
+        harness.run();
+        assert!(harness.query_by_label("AzaharPlus").is_none());
+        harness.get_by_label("Pack the project into an installable file.");
     }
 
     #[test]
@@ -2097,10 +2134,12 @@ pub(crate) mod tests {
     fn send_without_console_points_at_the_menu() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "game.cia"));
-        harness.get_by_label("Send to 3DS (T)").click();
+        harness.get_by_label("Send to 3DS (T)").click_accesskit();
         harness.run();
         harness.get_by_label_contains("Set the console address");
-        harness.get_by_label("Open Console settings").click();
+        harness
+            .get_by_label("Open Console settings")
+            .click_accesskit();
         harness.run();
         assert_eq!(harness.state().sheet, Some(Sheet::Console));
     }
@@ -2117,9 +2156,9 @@ pub(crate) mod tests {
         state.settings.azahar_dir = Some(az.path().to_path_buf());
         state.settings.mod_destination = Some(citrustool::front::settings::ModDestination::Azahar);
         let mut harness = harness(state);
-        harness.get_by_label("As a mod (M)").click();
+        harness.get_by_label("As a mod (M)").click_accesskit();
         harness.run();
-        harness.get_by_label("Send mod").click();
+        harness.get_by_label("Send mod").click_accesskit();
         harness.run();
         harness.get_by_label_contains("did not write");
         harness.get_by_label("Replace");
@@ -2352,6 +2391,7 @@ pub(crate) mod tests {
         let mut state = state_at(&f, "project/");
         state.run_now = false;
         state.sync_form();
+        state.choose_action(citrustool::front::actions::QuickAction::Build);
         state.run_primary();
         assert!(state.running().is_some());
         select(&mut state, "game.cia");
@@ -2733,13 +2773,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_built_cia_offers_send_in_the_sidebar() {
+    fn a_built_cia_offers_send_in_its_step() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "project/"));
-        assert!(harness.query_by_label("Send to 3DS (T)").is_none());
-        button(&harness, "Build").click();
+        // a project opens on its path; Build opens the card in step 3
+        harness.get_by_label("Build (B)").click_accesskit();
         harness.run();
-        harness.get_by_label("Send to 3DS (T)").click();
+        assert!(harness.query_by_label("Send to 3DS (T)").is_none());
+        button(&harness, "Build").click_accesskit();
+        harness.run();
+        harness.get_by_label("Send to 3DS (T)").click_accesskit();
         harness.run();
         assert_eq!(
             harness.state().action,
@@ -2756,6 +2799,7 @@ pub(crate) mod tests {
         state.settings.console = Some(host.to_string());
         state.settings.ftp_port = port.parse().unwrap();
         state.sync_form();
+        state.choose_action(citrustool::front::actions::QuickAction::Build);
         state.run_primary();
         state.tick();
         assert!(state.built.is_some());
@@ -2833,13 +2877,13 @@ pub(crate) mod tests {
         state.settings.azahar_dir = Some(az.path().to_path_buf());
         state.settings.mod_destination = Some(citrustool::front::settings::ModDestination::Azahar);
         let mut harness = harness(state);
-        harness.get_by_label("As a mod (M)").click();
+        harness.get_by_label("As a mod (M)").click_accesskit();
         harness.run();
-        button(&harness, "Send mod").click();
+        button(&harness, "Send mod").click_accesskit();
         harness.run();
         harness.get_by_label_contains("did not write");
         assert!(title.join("romfs/x.bin").exists());
-        harness.get_by_label("Replace").click();
+        harness.get_by_label("Replace").click_accesskit();
         harness.run();
         assert!(!title.join("romfs/x.bin").exists());
         assert!(title.join("romfs/a.txt").exists());
@@ -2857,12 +2901,12 @@ pub(crate) mod tests {
         state.settings.azahar_dir = Some(az.path().to_path_buf());
         state.settings.mod_destination = Some(citrustool::front::settings::ModDestination::Azahar);
         let mut harness = harness(state);
-        harness.get_by_label("As a mod (M)").click();
+        harness.get_by_label("As a mod (M)").click_accesskit();
         harness.run();
         if let Some(Form::Build(request)) = &mut harness.state_mut().form {
             request.replace = true;
         }
-        button(&harness, "Send mod").click();
+        button(&harness, "Send mod").click_accesskit();
         harness.run();
         assert!(title.join("romfs/x.bin").exists());
         harness.get_by_label_contains("did not write");
@@ -2880,15 +2924,15 @@ pub(crate) mod tests {
         state.settings.azahar_dir = Some(az.path().to_path_buf());
         state.settings.mod_destination = Some(citrustool::front::settings::ModDestination::Azahar);
         let mut harness = harness(state);
-        harness.get_by_label("As a mod (M)").click();
+        harness.get_by_label("As a mod (M)").click_accesskit();
         harness.run();
-        button(&harness, "Send mod").click();
+        button(&harness, "Send mod").click_accesskit();
         harness.run();
         harness.get_by_label_contains("did not write");
         let game = f.dir.path().join("game.cia");
         harness.state_mut().drop_path(&game);
         harness.run();
-        harness.get_by_label("Replace").click();
+        harness.get_by_label("Replace").click_accesskit();
         harness.run();
         assert!(title.join("romfs/a.txt").exists());
         assert!(!f.dir.path().join("project-build.cia").exists());
@@ -2898,7 +2942,10 @@ pub(crate) mod tests {
     fn send_is_disabled_without_console() {
         let f = fixture();
         let mut harness = harness(state_at(&f, "project/"));
-        button(&harness, "Build").click();
+        // a project opens on its path; Build opens the card in step 3
+        harness.get_by_label("Build (B)").click_accesskit();
+        harness.run();
+        button(&harness, "Build").click_accesskit();
         harness.run();
         button(&harness, "Send to 3DS");
         harness.get_by_label_contains("Set the console address in the CitrusTool menu");
@@ -2916,12 +2963,14 @@ pub(crate) mod tests {
         // the glass frames take room; the Send card has to fit without scrolling
         harness.set_size(eframe::egui::vec2(1100.0, 900.0));
         harness.run();
-        button(&harness, "Build").click();
+        harness.get_by_label("Build (B)").click_accesskit();
         harness.run();
-        button(&harness, "Send to 3DS").click();
+        button(&harness, "Build").click_accesskit();
+        harness.run();
+        button(&harness, "Send to 3DS").click_accesskit();
         harness.run();
         harness.get_by_label("Copy to SD card (FTP)");
-        button(&harness, "Send").click();
+        button(&harness, "Send").click_accesskit();
         harness.run();
         harness.get_by_label_contains("sent project-build.cia to");
         assert!(console.root.path().join("cias/project-build.cia").is_file());
@@ -2956,9 +3005,11 @@ pub(crate) mod tests {
         )
         .unwrap();
         let mut harness = harness(state_at(&f, "code/"));
-        harness.get_by_label("Code for Ghidra (E)").click();
+        harness
+            .get_by_label("Code for Ghidra (E)")
+            .click_accesskit();
         harness.run();
-        button(&harness, "Export").click();
+        button(&harness, "Export").click_accesskit();
         harness.run();
         assert!(f.dir.path().join("code.elf").is_file());
         harness.get_by_label_contains("Import it in Ghidra");
@@ -3004,7 +3055,7 @@ pub(crate) mod tests {
         ] {
             harness.get_by_label(label);
         }
-        harness.get_by_label("Advanced").click();
+        harness.get_by_label("Advanced").click_accesskit();
         harness.run();
         for label in ["Title ID", "Product code", "Stack size", "Logo"] {
             harness.get_by_label(label);
@@ -3016,7 +3067,7 @@ pub(crate) mod tests {
         let f = fixture();
         std::fs::write(f.dir.path().join("hello.elf"), sample_elf()).unwrap();
         let mut harness = harness(state_at(&f, "hello.elf"));
-        harness.get_by_label("Create project").click();
+        harness.get_by_label("Create project").click_accesskit();
         harness.run();
         assert!(f.dir.path().join("hello/citrus.toml").is_file());
         assert_eq!(harness.state().listing.selected().unwrap().name, "hello/");
@@ -3034,7 +3085,7 @@ pub(crate) mod tests {
         header[0x12] = 40;
         std::fs::write(f.dir.path().join("bad.elf"), header).unwrap();
         let mut harness = harness(state_at(&f, "bad.elf"));
-        harness.get_by_label("Create project").click();
+        harness.get_by_label("Create project").click_accesskit();
         harness.run();
         assert!(!f.dir.path().join("bad").exists());
         assert!(matches!(harness.state().status, Some(Status::Error(_))));
@@ -3049,7 +3100,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let mut harness = harness(state_at(&f, "code.lz"));
-        harness.get_by_label("Decompress").click();
+        harness.get_by_label("Decompress").click_accesskit();
         harness.run();
         assert!(f.dir.path().join("code-decompressed.bin").is_file());
         // the result block and the status bar both say it
@@ -3066,9 +3117,11 @@ pub(crate) mod tests {
         let f = fixture();
         full_code_cia(f.dir.path(), "full.cia");
         let mut harness = harness(state_at(&f, "full.cia"));
-        harness.get_by_label("Code for Ghidra (E)").click();
+        harness
+            .get_by_label("Code for Ghidra (E)")
+            .click_accesskit();
         harness.run();
-        button(&harness, "Export").click();
+        button(&harness, "Export").click_accesskit();
         harness.run();
         assert!(f.dir.path().join("full.elf").is_file());
         harness.get_by_label_contains("Import it in Ghidra");
@@ -3116,7 +3169,7 @@ pub(crate) mod tests {
         std::fs::write(f.dir.path().join("a.elf"), sample_elf()).unwrap();
         std::fs::write(f.dir.path().join("b.elf"), sample_elf()).unwrap();
         let mut harness = harness(state_at(&f, "a.elf"));
-        harness.get_by_label("Create project").click();
+        harness.get_by_label("Create project").click_accesskit();
         harness.run();
         harness.get_by_label("Created a");
         let state = harness.state_mut();
@@ -3172,7 +3225,7 @@ pub(crate) mod tests {
         ));
         assert!(!f.dir.path().join("game v2.3.0/citrus.toml").exists());
         // the failure opened the report; back to the card
-        harness.get_by_label("Back to Unpack").click();
+        harness.get_by_label("Back to the path").click();
         harness.run();
         harness.get_by_label("Replace if it exists").click();
         harness.run();
@@ -3220,13 +3273,25 @@ pub(crate) mod tests {
             std::fs::write(dir.path().join(format!("f{i:04}.bin")), b"x").unwrap();
         }
         let mut harness = harness(GuiState::new(dir.path().into(), None));
-        assert!(harness.query_by_label("f0199.bin").is_none());
+        assert!(
+            harness
+                .query_by_role_and_label(egui::accesskit::Role::ListItem, "f0199.bin")
+                .is_none()
+        );
         harness.key_press(egui::Key::End);
         harness.run_steps(20);
-        assert!(harness.query_by_label("f0199.bin").is_some());
+        assert!(
+            harness
+                .query_by_role_and_label(egui::accesskit::Role::ListItem, "f0199.bin")
+                .is_some()
+        );
         harness.key_press(egui::Key::Home);
         harness.run_steps(20);
-        assert!(harness.query_by_label("f0000.bin").is_some());
+        assert!(
+            harness
+                .query_by_role_and_label(egui::accesskit::Role::ListItem, "f0000.bin")
+                .is_some()
+        );
     }
 
     #[test]

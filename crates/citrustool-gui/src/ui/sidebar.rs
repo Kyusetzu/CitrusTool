@@ -1,13 +1,10 @@
-//! The sidebar: the folder path, the library, and below it the quick actions of the selection.
+//! The sidebar: the folder path and the library.
 
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, Ui};
 
 use super::{list, palette};
 use crate::state::GuiState;
 use citrustool::front::actions::QuickAction;
-
-/// The height of one quick-action row.
-const ACTION_ROW: f32 = 30.0;
 
 /// The width of the "Change…" button.
 const CHANGE_WIDTH: f32 = 76.0;
@@ -114,48 +111,10 @@ fn shorten_start(ui: &Ui, text: &str, font: &egui::FontId, width: f32) -> String
         .collect()
 }
 
-/// The list, with the selection's quick actions underneath.
+/// The folder path and the library, over the whole height of the sidebar.
 pub(super) fn sidebar(ui: &mut Ui, state: &mut GuiState) {
-    let p = palette(ui);
-    let actions = state.quick_actions();
-    let spacing = ui.spacing().item_spacing.y;
-    let panel = if actions.is_empty() {
-        0.0
-    } else {
-        actions.len() as f32 * (ACTION_ROW + spacing) + 16.0
-    };
     header(ui, state);
-    let list_height = (ui.available_height() - panel).max(80.0);
-    ui.allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
-        list::folder_list(ui, state);
-    });
-    if actions.is_empty() {
-        return;
-    }
-    ui.separator();
-    for action in actions {
-        let selected = state.action == Some(action);
-        // room on the left for the icon, painted over the button below
-        let button = egui::Button::selectable(selected, format!("      {}", action.label()))
-            .right_text(
-                RichText::new(action.key().to_string())
-                    .monospace()
-                    .color(p.on_surface_variant),
-            )
-            .min_size(egui::vec2(ui.available_width(), ACTION_ROW));
-        let response = ui.add(button);
-        let at = egui::Rect::from_center_size(
-            egui::pos2(response.rect.left() + 18.0, response.rect.center().y),
-            egui::vec2(16.0, 16.0),
-        );
-        ui.painter().extend(icon(action, at, p.on_surface_variant));
-        let name = format!("{} ({})", action.label(), action.key());
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, &name));
-        if response.clicked() {
-            state.choose_action(action);
-        }
-    }
+    list::folder_list(ui, state);
 }
 
 /// The outline icon of `action` in `rect`, drawn in `colour`: simple strokes in the spirit of

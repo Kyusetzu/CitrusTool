@@ -8,7 +8,7 @@ use anyhow::Result;
 use citrus_core::output::Cancel;
 use citrustool::deliver::Progress;
 use citrustool::deliver::places::{PlacesEnv, find_azahar, find_sd_cards};
-use citrustool::front::actions::{QuickAction, default_action, quick_actions};
+use citrustool::front::actions::{QuickAction, quick_actions};
 use citrustool::front::guide::ModPreview;
 use citrustool::front::guide::{self, Target};
 use citrustool::front::jobs::Job;
@@ -635,7 +635,15 @@ impl GuiState {
         self.mod_preview = None;
         // a question about another item's mod is dropped with the selection
         self.confirm = None;
-        self.action = default_action(&entry.kind);
+        self.action = citrustool::front::path::first_action(&entry.kind);
+        // a project New project just made opens its build card, which says what was created
+        if self
+            .built
+            .as_ref()
+            .is_some_and(|b| b.kind == BuiltKind::New && b.project == entry.path)
+        {
+            self.action = Some(QuickAction::Build);
+        }
         self.elf_output = ExportElfRequest::new(&entry.path)
             .output
             .display()
@@ -793,6 +801,14 @@ impl GuiState {
         }
     }
 
+    /// What the selection allows beyond its kind, for its path.
+    pub fn facts(&self) -> citrustool::front::path::Facts {
+        citrustool::front::path::Facts {
+            elf_allowed: self.elf_allowed,
+            sendable: self.sendable().is_some(),
+        }
+    }
+
     /// Sends the sendable CIA to the 3DS.
     pub fn send(&mut self, choice: SendChoice) {
         let Some(cia) = self.sendable() else { return };
@@ -925,6 +941,15 @@ impl GuiState {
             }
             _ => self.pane = Pane::Job,
         }
+    }
+
+    /// Leaves a wide view or a report for the selection's path, with its first card.
+    pub fn back_to_the_path(&mut self) {
+        self.pane = Pane::Job;
+        self.action = self
+            .listing
+            .selected()
+            .and_then(|entry| citrustool::front::path::first_action(&entry.kind));
     }
 
     /// Runs the editor's action (its primary button).

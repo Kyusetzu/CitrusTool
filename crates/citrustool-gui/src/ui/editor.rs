@@ -1,5 +1,6 @@
-//! The main editor: what the selection is, then the one action chosen in the sidebar with its
-//! options (or a sub-module such as the project's files), or the report of Info and Verify.
+//! The main editor: what the selection is, then its path (the three steps with the chosen
+//! action's card inside its step), a wide view such as the project's files over the path, or the
+//! report of Info and Verify.
 
 use eframe::egui::{self, Align, CornerRadius, FontFamily, Frame, Layout, Margin, RichText, Ui};
 
@@ -10,8 +11,9 @@ use super::{
 };
 use crate::state::{BuiltKind, Form, GuiState, Pane, Sheet};
 use crate::theme::{MEDIUM, Palette};
-use citrustool::front::actions::{QuickAction, default_action};
+use citrustool::front::actions::QuickAction;
 use citrustool::front::guide::{self, SEND_CHOICES, SendChoice, Target};
+use citrustool::front::path;
 use citrustool::front::requests::{BUILD_MODES, BuildRequest, LOGO_CHOICES, LogoChoice, field};
 use citrustool::front::settings::{MOD_DESTINATIONS, ModDestination};
 
@@ -20,7 +22,10 @@ use citrustool::front::settings::{MOD_DESTINATIONS, ModDestination};
 pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
     let p = palette(ui);
     let selected = state.listing.selected().cloned();
-    let Some(entry) = selected.filter(|_| state.form.is_some()) else {
+    // a file from elsewhere has no form but still its path
+    let Some(entry) =
+        selected.filter(|e| state.form.is_some() || path::scenario(&e.kind).is_some())
+    else {
         if state.first_start() && state.report.is_none() {
             first_start_card(ui, &p, state);
             ui.add_space(12.0);
@@ -31,7 +36,30 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
         return;
     };
     let (name, detail) = row_texts(&entry);
-    ui.add(egui::Label::new(RichText::new(name).heading()).truncate());
+    // an entry on a path returns to it; folders and unreadable files have no actions to return to
+    let on_path = path::scenario(&entry.kind).is_some();
+    let wide = on_path && state.pane == Pane::Job;
+    let wide = state.action.filter(|a| wide && path::is_wide(*a));
+    if wide.is_some() {
+        // a wide view lies over the path: the way back sits beside the title
+        egui::Sides::new().shrink_left().truncate().show(
+            ui,
+            |ui| {
+                ui.add(egui::Label::new(RichText::new(name).heading()).truncate());
+            },
+            |ui| {
+                if ui
+                    .add(outlined(&p, "Back to the path"))
+                    .on_hover_text("Esc")
+                    .clicked()
+                {
+                    state.back_to_the_path();
+                }
+            },
+        );
+    } else {
+        ui.add(egui::Label::new(RichText::new(name).heading()).truncate());
+    }
     let changed = state
         .files
         .as_ref()
@@ -62,17 +90,36 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
         .wrap(),
     );
     ui.add_space(12.0);
-    let back = default_action(&entry.kind).map(QuickAction::label);
+    let back = on_path.then_some("the path");
     if state.pane == Pane::Report && state.report.is_some() {
         report::report(ui, state, back);
         return;
     }
     if state.report.is_some() && state.action.is_some_and(QuickAction::runs_at_once) {
         // Back (or Esc) from a report returns to the item's own action
-        state.action = default_action(&entry.kind);
+        state.action = path::first_action(&entry.kind);
     }
-    // a long editor (New project with Advanced open) scrolls in a small window; each item and
-    // action scrolls on its own, so a switch never starts beyond the end
+    if on_path {
+        if state.first_start() {
+            first_start_card(ui, &p, state);
+            ui.add_space(12.0);
+        }
+        if broken_card(ui, &p, state) {
+            return;
+        }
+        match wide.filter(|a| state.action == Some(*a)) {
+            Some(action) => {
+                egui::ScrollArea::vertical()
+                    .id_salt(("editor", &entry.path, action.key()))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| action_card(ui, &p, state, action, false));
+            }
+            None => super::path::path(ui, state),
+        }
+        return;
+    }
+    // a long editor scrolls in a small window; each item and action scrolls on its own, so a
+    // switch never starts beyond the end
     egui::ScrollArea::vertical()
         .id_salt(("editor", &entry.path, state.action.map(QuickAction::key)))
         .auto_shrink([false, true])
@@ -81,36 +128,53 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
                 first_start_card(ui, &p, state);
                 ui.add_space(12.0);
             }
-            if let Some(Form::Broken { error, .. }) = &state.form {
-                let error = error.clone();
-                card(ui, &p, |ui| {
-                    ui.label(
-                        RichText::new("This project cannot be built.")
-                            .family(FontFamily::Name(MEDIUM.into())),
-                    );
-                    ui.add(egui::Label::new(RichText::new(error).color(p.error)).wrap());
-                });
+            if broken_card(ui, &p, state) {
                 return;
             }
-            match state.action {
-                Some(QuickAction::Unpack) => unpack_card(ui, &p, state),
-                Some(QuickAction::Build) => build_card(ui, &p, state),
-                Some(QuickAction::Mod) => mod_card(ui, &p, state),
-                Some(QuickAction::Send) => send_card(ui, &p, state),
-                Some(QuickAction::Elf) => elf_card(ui, &p, state),
-                Some(QuickAction::New) => new_card(ui, &p, state),
-                Some(QuickAction::Decompress) => decompress_card(ui, &p, state),
-                Some(QuickAction::Files) => super::files::files(ui, &p, state),
-                Some(QuickAction::Text) => super::text::card(ui, &p, state),
-                Some(QuickAction::Textures) => super::texture::card(ui, &p, state),
-                Some(QuickAction::Audio) => super::audio::card(ui, &p, state),
-                Some(QuickAction::Models) => super::model::card(ui, &p, state),
-                Some(action @ (QuickAction::Info | QuickAction::Verify)) => {
-                    run_card(ui, &p, state, action)
-                }
-                None => {}
+            if let Some(action) = state.action {
+                action_card(ui, &p, state, action, false);
             }
         });
+}
+
+/// Why the selected project cannot be built, if it cannot; whether it said so.
+fn broken_card(ui: &mut Ui, p: &Palette, state: &GuiState) -> bool {
+    let Some(Form::Broken { error, .. }) = &state.form else {
+        return false;
+    };
+    card(ui, p, |ui| {
+        ui.label(
+            RichText::new("This project cannot be built.").family(FontFamily::Name(MEDIUM.into())),
+        );
+        ui.add(egui::Label::new(RichText::new(error).color(p.error)).wrap());
+    });
+    true
+}
+
+/// The card of `action`; `in_path` when it is drawn inside its step (the build card then leaves
+/// the target switch to the step's target rows).
+pub(super) fn action_card(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut GuiState,
+    action: QuickAction,
+    in_path: bool,
+) {
+    match action {
+        QuickAction::Unpack => unpack_card(ui, p, state),
+        QuickAction::Build => build_card(ui, p, state, in_path),
+        QuickAction::Mod => mod_card(ui, p, state),
+        QuickAction::Send => send_card(ui, p, state),
+        QuickAction::Elf => elf_card(ui, p, state),
+        QuickAction::New => new_card(ui, p, state),
+        QuickAction::Decompress => decompress_card(ui, p, state),
+        QuickAction::Files => super::files::files(ui, p, state),
+        QuickAction::Text => super::text::card(ui, p, state),
+        QuickAction::Textures => super::texture::card(ui, p, state),
+        QuickAction::Audio => super::audio::card(ui, p, state),
+        QuickAction::Models => super::model::card(ui, p, state),
+        QuickAction::Info | QuickAction::Verify => run_card(ui, p, state, action, in_path),
+    }
 }
 
 /// The action's title and what it does, at the top of its card.
@@ -182,7 +246,7 @@ fn first_start_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
 }
 
 /// Info or Verify before it ran (an inspect-only file starts here).
-fn run_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, action: QuickAction) {
+fn run_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, action: QuickAction, in_path: bool) {
     let idle = state.running().is_none();
     let inspect_only = matches!(state.form, Some(Form::Inspect(_)));
     let mut run = false;
@@ -192,7 +256,8 @@ fn run_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, action: QuickAction)
             _ => "What the file or project holds.",
         };
         action_head(ui, p, action.label(), purpose);
-        if inspect_only {
+        // in the path the step above already says so
+        if inspect_only && !in_path {
             ui.add(
                 egui::Label::new(RichText::new(guide::INSPECT_ONLY).color(p.on_surface_variant))
                     .wrap(),
@@ -534,7 +599,7 @@ fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
 }
 
 /// Building the selected project into an installable file.
-fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
     let browse_dir = state.listing.dir.clone();
     let idle = state.running().is_none();
     let built = state.built.clone();
@@ -549,7 +614,9 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let project = request.project.clone();
     card(ui, p, |ui| {
         action_head(ui, p, "Build", "Pack the project into an installable file.");
-        chosen_target = target_switch(ui, p, request, &targets);
+        if !in_path {
+            chosen_target = target_switch(ui, p, request, &targets);
+        }
         if let Some(target) = guide::target_of(request) {
             ui.add(
                 egui::Label::new(RichText::new(target.explain()).color(p.on_surface_variant))
