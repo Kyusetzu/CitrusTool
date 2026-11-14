@@ -8,18 +8,22 @@
 //!   `u32` count, `u32` offsets; each list is `u32` item count and `u32` offsets relative to the
 //!   list's start, to zero-terminated names.
 //! - `TGG2` tag groups, `TAG2` tags, `TGP2` tag parameters, `TGL2` list items: each `u16` count,
-//!   2 bytes padding, `u32` offsets. A group is `u16` index, `u16` tag count, `u16` tag indices
-//!   into TAG2, name (a group without the leading index, as older files write it, is read too and
-//!   takes its position as index). A tag is `u16` parameter count, `u16` indices into TGP2, name.
-//!   A parameter is `u8` type and name, or for type 9 (a list) `u8` type, `u8` padding, `u16` item
-//!   count, `u16` indices into TGL2, name. A list item is its name.
+//!   2 bytes padding, `u32` offsets. A group is `u16` tag count, `u16` tag indices into TAG2,
+//!   name; from MSBP version 4 on (the header byte at 0x0D; the 3DS writes 3) it starts with its
+//!   `u16` group index, before that a group's index is its position. An entry that does not fit
+//!   the layout of its version is a problem, never a guess. A tag is `u16` parameter count,
+//!   `u16` indices into TGP2, name. A parameter is `u8` type and name, or for type 9 (a list)
+//!   `u8` type, `u8` padding, `u16` item count, `u16` indices into TGL2, name. A list item is its
+//!   name.
 //! - `SYL3` styles: `u32` count, then 16 bytes each (region width, line count, font, colour);
 //!   `SLB1` names them.
 //!
-//! Names are zero-terminated (read as UTF-8, lossily). Every other section (`CTI1` included) is
-//! listed in [`Catalogue::sections`] and skipped. A section that cannot be read leaves its part of
-//! the catalogue empty and is reported in [`Catalogue::problems`]; only a broken header or section
-//! table makes [`catalogue`] fail.
+//! Names are zero-terminated (read as UTF-8, lossily); an attribute or style without a label has
+//! an empty name. Tags, parameters and list items are stored once and named by index; their copies
+//! in the catalogue are limited to 64 MiB, beyond that the section is a problem. Every other
+//! section (`CTI1` included) is listed in [`Catalogue::sections`] and skipped. A section that
+//! cannot be read leaves its part of the catalogue empty and is reported in
+//! [`Catalogue::problems`]; only a broken header or section table makes [`catalogue`] fail.
 
 use crate::TextError;
 pub use crate::section::SectionInfo;
@@ -97,7 +101,7 @@ pub enum ParamKind {
 }
 
 impl ParamKind {
-    /// The kind of type id `id` (0–9; 7 is not used by the documented files).
+    /// The kind of type id `id` (0–9; 7 is undocumented and stays [`ParamKind::Unknown`]).
     pub fn from_id(id: u8) -> ParamKind {
         match id {
             0 => ParamKind::U8,
@@ -194,8 +198,36 @@ pub fn colors(bytes: &[u8]) -> Result<Vec<NamedColor>, TextError> {
 
 type Read<T> = Result<T, String>;
 
-/// The most parameters and list items the tag groups may hold once expanded.
-const MAX_ENTRIES: usize = 1 << 20;
+/// How many bytes the names and entries of one catalogue may take. Tags, parameters and list
+/// items are stored once and named by index, so a small file could ask for many copies.
+const MAX_BYTES: usize = 64 << 20;
+
+/// What is left of the byte budget.
+struct Budget(usize);
+
+impl Budget {
+    /// Takes `bytes` from the budget, or fails without taking anything.
+    fn take(&mut self, bytes: usize) -> Read<()> {
+        match self.0.checked_sub(bytes) {
+            Some(rest) => {
+                self.0 = rest;
+                Ok(())
+            }
+            None => Err("the names repeat too often".to_string()),
+        }
+    }
+}
+
+/// The bytes one copy of `name` takes.
+fn cost_of(name: &str) -> usize {
+    std::mem::size_of::<String>() + name.len()
+}
+
+fn list_cost(list: &Option<Vec<String>>) -> usize {
+    list.iter()
+        .flatten()
+        .fold(0, |sum: usize, item| sum.saturating_add(cost_of(item)))
+}
 
 fn ends_early() -> String {
     "the section ends early".to_string()
@@ -217,17 +249,17 @@ fn cstr(data: &[u8], at: usize) -> Read<(String, usize)> {
 /// The entry offsets of a table: a count (`u32`, or with `narrow` a `u16` plus padding), then
 /// `u32` offsets relative to `data`'s start.
 fn offsets(data: &[u8], narrow: bool) -> Read<Vec<usize>> {
-    let (count, head) = if narrow {
-        (usize::from(u16_at(data, 0).ok_or_else(ends_early)?), 4)
+    let count = if narrow {
+        usize::from(u16_at(data, 0).ok_or_else(ends_early)?)
     } else {
-        (u32_at(data, 0).ok_or_else(ends_early)? as usize, 4)
+        u32_at(data, 0).ok_or_else(ends_early)? as usize
     };
-    if count > data.len().saturating_sub(head) / 4 {
+    if count > data.len().saturating_sub(4) / 4 {
         return Err(format!("{count} entries do not fit"));
     }
     (0..count)
         .map(|i| {
-            let at = u32_at(data, head + 4 * i).ok_or_else(ends_early)? as usize;
+            let at = u32_at(data, 4 + 4 * i).ok_or_else(ends_early)? as usize;
             if at >= data.len() {
                 return Err(format!("entry {i} lies outside the section"));
             }
@@ -261,7 +293,7 @@ fn names_table(data: &[u8]) -> Read<Vec<String>> {
         .collect()
 }
 
-fn params_table(tgp: &[u8], items: &[String]) -> Read<Vec<ParamInfo>> {
+fn params_table(tgp: &[u8], items: &[String], budget: &mut Budget) -> Read<Vec<ParamInfo>> {
     offsets(tgp, true)?
         .into_iter()
         .map(|at| {
@@ -278,6 +310,10 @@ fn params_table(tgp: &[u8], items: &[String]) -> Read<Vec<ParamInfo>> {
             let n = usize::from(u16_at(tgp, at + 2).ok_or_else(ends_early)?);
             let (list, after) = indices(tgp, at + 4, n, items.len(), "list item")?;
             let (name, _) = cstr(tgp, after)?;
+            let cost = list
+                .iter()
+                .fold(0, |sum: usize, &i| sum.saturating_add(cost_of(&items[i])));
+            budget.take(cost)?;
             Ok(ParamInfo {
                 name,
                 kind,
@@ -302,27 +338,26 @@ fn tags_table(tag: &[u8], params: usize) -> Read<Vec<RawTag>> {
         .collect()
 }
 
-/// The groups of TGG2: (index, tag indices, name), read with (`with_index`) or without the
-/// leading group index. Without packed entries matching the offsets exactly, `exact` fails.
-fn groups_table(
-    tgg: &[u8],
-    tags: usize,
-    with_index: bool,
-    exact: bool,
-) -> Read<Vec<(u16, Vec<usize>, String)>> {
+/// The groups of TGG2: (index, tag indices, name). From version 4 on, an entry starts with its
+/// group index; before, a group's index is its position. Each entry must end where the next one
+/// (or the section) begins, give or take fewer than 4 bytes of padding.
+fn groups_table(tgg: &[u8], tags: usize, version: u8) -> Read<Vec<(u16, Vec<usize>, String)>> {
     let offs = offsets(tgg, true)?;
     let mut out = Vec::with_capacity(offs.len());
-    for (i, &at) in offs.iter().enumerate() {
-        let (index, at) = if with_index {
-            (u16_at(tgg, at).ok_or_else(ends_early)?, at + 2)
+    for (i, &start) in offs.iter().enumerate() {
+        let (index, at) = if version >= 4 {
+            (u16_at(tgg, start).ok_or_else(ends_early)?, start + 2)
         } else {
-            (i as u16, at)
+            (i as u16, start)
         };
         let n = usize::from(u16_at(tgg, at).ok_or_else(ends_early)?);
         let (list, after) = indices(tgg, at + 2, n, tags, "tag")?;
         let (name, end) = cstr(tgg, after)?;
-        if exact && offs.get(i + 1).is_some_and(|&next| next != end) {
-            return Err("group entries do not line up".to_string());
+        let next = offs.get(i + 1).copied().unwrap_or(tgg.len());
+        if next > start && !(end <= next && next - end < 4) {
+            return Err(format!(
+                "group {i} does not fit the version {version} layout"
+            ));
         }
         out.push((index, list, name));
     }
@@ -341,68 +376,67 @@ fn labels(block: Option<&[u8]>, count: usize) -> Read<Vec<String>> {
     }
 }
 
-fn read_groups(all: &[(SectionInfo, &[u8])], problems: &mut Vec<SectionProblem>) -> Vec<TagGroup> {
+type Part<T> = Result<Vec<T>, ([u8; 4], String)>;
+
+fn read_groups(all: &[(SectionInfo, &[u8])], version: u8, budget: &mut Budget) -> Part<TagGroup> {
     let Some(tgg) = find(all, b"TGG2") else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let mut fail = |magic: &[u8; 4], why: String| {
-        problems.push(SectionProblem { magic: *magic, why });
-        Vec::new()
-    };
-    let items = match find(all, b"TGL2").map(names_table).transpose() {
-        Ok(items) => items.unwrap_or_default(),
-        Err(why) => return fail(b"TGL2", why),
-    };
-    let params = match find(all, b"TGP2")
-        .map(|d| params_table(d, &items))
+    let items = find(all, b"TGL2")
+        .map(names_table)
         .transpose()
-    {
-        Ok(params) => params.unwrap_or_default(),
-        Err(why) => return fail(b"TGP2", why),
-    };
-    let tags = match find(all, b"TAG2")
+        .map_err(|why| (*b"TGL2", why))?
+        .unwrap_or_default();
+    let params = find(all, b"TGP2")
+        .map(|d| params_table(d, &items, budget))
+        .transpose()
+        .map_err(|why| (*b"TGP2", why))?
+        .unwrap_or_default();
+    let tags = find(all, b"TAG2")
         .map(|d| tags_table(d, params.len()))
         .transpose()
-    {
-        Ok(tags) => tags.unwrap_or_default(),
-        Err(why) => return fail(b"TAG2", why),
-    };
-    let groups = groups_table(tgg, tags.len(), true, true)
-        .or_else(|_| groups_table(tgg, tags.len(), false, true))
-        .or_else(|_| groups_table(tgg, tags.len(), true, false));
-    // tags and parameters are shared by reference; copying them must stay bounded
-    let groups = groups.and_then(|groups| {
-        let cost: usize = groups
-            .iter()
-            .flat_map(|(_, list, _)| list)
-            .flat_map(|&t| &tags[t].0)
-            .map(|&p| 1 + params[p].list.as_ref().map_or(0, Vec::len))
-            .take(MAX_ENTRIES + 1)
-            .sum();
-        if cost > MAX_ENTRIES {
-            return Err("the tags repeat too often".to_string());
-        }
-        Ok(groups)
+        .map_err(|why| (*b"TAG2", why))?
+        .unwrap_or_default();
+    let groups = groups_table(tgg, tags.len(), version).map_err(|why| (*b"TGG2", why))?;
+    // what the copies take, before anything is copied
+    let param_cost: Vec<usize> = params
+        .iter()
+        .map(|p| {
+            (std::mem::size_of::<ParamInfo>() + p.name.len()).saturating_add(list_cost(&p.list))
+        })
+        .collect();
+    let tag_cost: Vec<usize> = tags
+        .iter()
+        .map(|(list, name)| {
+            list.iter().fold(
+                std::mem::size_of::<TagInfo>() + name.len(),
+                |sum: usize, &p| sum.saturating_add(param_cost[p]),
+            )
+        })
+        .collect();
+    let cost = groups.iter().fold(0, |sum: usize, (_, list, name)| {
+        list.iter().fold(
+            sum.saturating_add(std::mem::size_of::<TagGroup>() + name.len()),
+            |sum, &t| sum.saturating_add(tag_cost[t]),
+        )
     });
-    match groups {
-        Ok(groups) => groups
-            .into_iter()
-            .map(|(index, list, name)| TagGroup {
-                index,
-                name,
-                tags: list
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, t)| TagInfo {
-                        index: i as u16,
-                        name: tags[t].1.clone(),
-                        params: tags[t].0.iter().map(|&p| params[p].clone()).collect(),
-                    })
-                    .collect(),
-            })
-            .collect(),
-        Err(why) => fail(b"TGG2", why),
-    }
+    budget.take(cost).map_err(|why| (*b"TGG2", why))?;
+    Ok(groups
+        .into_iter()
+        .map(|(index, list, name)| TagGroup {
+            index,
+            name,
+            tags: list
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| TagInfo {
+                    index: i as u16,
+                    name: tags[t].1.clone(),
+                    params: tags[t].0.iter().map(|&p| params[p].clone()).collect(),
+                })
+                .collect(),
+        })
+        .collect())
 }
 
 fn read_lists(ali: &[u8]) -> Read<Vec<Vec<String>>> {
@@ -419,7 +453,7 @@ fn read_lists(ali: &[u8]) -> Read<Vec<Vec<String>>> {
         .collect()
 }
 
-fn read_attributes(all: &[(SectionInfo, &[u8])]) -> Result<Vec<AttributeInfo>, ([u8; 4], String)> {
+fn read_attributes(all: &[(SectionInfo, &[u8])], budget: &mut Budget) -> Part<AttributeInfo> {
     let Some(ati) = find(all, b"ATI2") else {
         return Ok(Vec::new());
     };
@@ -442,12 +476,14 @@ fn read_attributes(all: &[(SectionInfo, &[u8])]) -> Result<Vec<AttributeInfo>, (
             let list_index = usize::from(u16::from_le_bytes([ati[at + 2], ati[at + 3]]));
             let offset = u32::from_le_bytes([ati[at + 4], ati[at + 5], ati[at + 6], ati[at + 7]]);
             let list = if kind == ParamKind::List {
-                Some(
-                    lists
-                        .get(list_index)
-                        .cloned()
-                        .ok_or_else(|| (*b"ATI2", format!("list {list_index} does not exist")))?,
-                )
+                let list = lists
+                    .get(list_index)
+                    .ok_or_else(|| (*b"ATI2", format!("list {list_index} does not exist")))?;
+                let cost = list
+                    .iter()
+                    .fold(0, |sum: usize, item| sum.saturating_add(cost_of(item)));
+                budget.take(cost).map_err(|why| (*b"ATI2", why))?;
+                Some(list.clone())
             } else {
                 None
             };
@@ -461,7 +497,7 @@ fn read_attributes(all: &[(SectionInfo, &[u8])]) -> Result<Vec<AttributeInfo>, (
         .collect()
 }
 
-fn read_styles(all: &[(SectionInfo, &[u8])]) -> Result<Vec<Style>, ([u8; 4], String)> {
+fn read_styles(all: &[(SectionInfo, &[u8])]) -> Part<Style> {
     let Some(syl) = find(all, b"SYL3") else {
         return Ok(Vec::new());
     };
@@ -474,7 +510,11 @@ fn read_styles(all: &[(SectionInfo, &[u8])]) -> Result<Vec<Style>, ([u8; 4], Str
         .into_iter()
         .enumerate()
         .map(|(i, name)| {
-            let v = |k: usize| u32_at(syl, 4 + 16 * i + 4 * k).unwrap_or(0);
+            let at = 4 + 16 * i;
+            let v = |k: usize| {
+                let b = &syl[at + 4 * k..at + 4 * k + 4];
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            };
             Style {
                 name,
                 region_width: v(0),
@@ -486,10 +526,7 @@ fn read_styles(all: &[(SectionInfo, &[u8])]) -> Result<Vec<Style>, ([u8; 4], Str
         .collect())
 }
 
-fn or_problem<T>(
-    r: Result<Vec<T>, ([u8; 4], String)>,
-    problems: &mut Vec<SectionProblem>,
-) -> Vec<T> {
+fn or_problem<T>(r: Part<T>, problems: &mut Vec<SectionProblem>) -> Vec<T> {
     r.unwrap_or_else(|(magic, why)| {
         problems.push(SectionProblem { magic, why });
         Vec::new()
@@ -499,7 +536,14 @@ fn or_problem<T>(
 /// The catalogue of an MSBP. Fails only when the header or the section table is broken; a
 /// section that cannot be read is listed in [`Catalogue::problems`] instead.
 pub fn catalogue(bytes: &[u8]) -> Result<Catalogue, TextError> {
+    catalogue_within(bytes, MAX_BYTES)
+}
+
+/// [`catalogue`] with the copies of shared names limited to `budget` bytes.
+fn catalogue_within(bytes: &[u8], budget: usize) -> Result<Catalogue, TextError> {
     let all = msbp_sections(bytes)?;
+    let version = bytes.get(0x0D).copied().unwrap_or(0);
+    let mut budget = Budget(budget);
     let mut problems = Vec::new();
     let colors = parse_colors(find(&all, b"CLR1"), find(&all, b"CLB1")).unwrap_or_else(|e| {
         problems.push(SectionProblem {
@@ -508,8 +552,8 @@ pub fn catalogue(bytes: &[u8]) -> Result<Catalogue, TextError> {
         });
         Vec::new()
     });
-    let groups = read_groups(&all, &mut problems);
-    let attributes = or_problem(read_attributes(&all), &mut problems);
+    let groups = or_problem(read_groups(&all, version, &mut budget), &mut problems);
+    let attributes = or_problem(read_attributes(&all, &mut budget), &mut problems);
     let styles = or_problem(read_styles(&all), &mut problems);
     Ok(Catalogue {
         colors,
@@ -558,7 +602,7 @@ mod tests {
         assert_eq!(colors(&empty).unwrap(), Vec::new());
     }
 
-    use crate::testing::{MsbpSpec, msbp_catalogue_bytes, offset_table};
+    use crate::testing::{MsbpSpec, label_block, msbp_catalogue_bytes, offset_table};
 
     const KINDS: [(u8, ParamKind); 11] = [
         (0, ParamKind::U8),
@@ -608,6 +652,7 @@ mod tests {
             ],
             styles: &[("Box", [320, 3, 0, 0]), ("Sign", [200, 2, 1, 5])],
             extra: &[(*b"ZZZ1", vec![1, 2, 3])],
+            ..MsbpSpec::default()
         })
     }
 
@@ -751,37 +796,162 @@ mod tests {
             (cat.colors.len(), cat.styles.len(), cat.attributes.len()),
             (2, 2, 2)
         );
-        // a tag shared too often is refused, not copied without bound
-        let table = |entries: Vec<Vec<u8>>| offset_table(&entries, false);
-        let refs = |head: &[u8], n: u16| {
-            let mut e = head.to_vec();
-            e.extend_from_slice(&n.to_le_bytes());
-            e.extend(std::iter::repeat_n([0u8, 0], usize::from(n)).flatten());
-            e.extend_from_slice(b"x\0");
-            e
-        };
-        let tgl = table((0..1000).map(|_| b"x\0".to_vec()).collect());
-        let tgp = table(vec![refs(&[9, 0], 1000)]);
-        let tag = table(vec![refs(&[], 1000)]);
-        let tgg = table(vec![refs(&[0, 0], 1100)]);
-        let extra = [
-            (*b"TGG2", tgg),
-            (*b"TAG2", tag),
-            (*b"TGP2", tgp),
-            (*b"TGL2", tgl),
-        ];
-        let big = msbp_catalogue_bytes(&MsbpSpec {
-            extra: &extra,
-            ..MsbpSpec::default()
-        });
-        let cat = catalogue(&big).unwrap();
-        assert_eq!(&cat.problems[0].magic, b"TGG2");
-        assert!(cat.problems[0].why.contains("repeat"), "{:?}", cat.problems);
         // every byte flipped in turn: still no panic
         for i in 0x20..bytes.len() {
             let mut b = bytes.clone();
             b[i] ^= 0xFF;
             let _ = catalogue(&b);
+        }
+    }
+
+    /// The bytes of every name the catalogue holds.
+    fn heap(cat: &Catalogue) -> usize {
+        let list =
+            |l: &Option<Vec<String>>| l.iter().flatten().map(String::capacity).sum::<usize>();
+        let groups: usize = cat
+            .groups
+            .iter()
+            .map(|g| {
+                g.name.capacity()
+                    + g.tags
+                        .iter()
+                        .map(|t| {
+                            t.name.capacity()
+                                + t.params
+                                    .iter()
+                                    .map(|p| p.name.capacity() + list(&p.list))
+                                    .sum::<usize>()
+                        })
+                        .sum::<usize>()
+            })
+            .sum();
+        let attributes: usize = cat
+            .attributes
+            .iter()
+            .map(|a| a.name.capacity() + list(&a.list))
+            .sum();
+        groups + attributes
+    }
+
+    /// A table entry: `head`, a `u16` count `n`, `n` copies of index 0, then `name`.
+    fn refs(head: &[u8], n: u16, name: &[u8]) -> Vec<u8> {
+        let mut e = head.to_vec();
+        e.extend_from_slice(&n.to_le_bytes());
+        e.extend(std::iter::repeat_n([0u8, 0], usize::from(n)).flatten());
+        e.extend_from_slice(name);
+        e.push(0);
+        e
+    }
+
+    fn with_extra(extra: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+        msbp_catalogue_bytes(&MsbpSpec {
+            extra,
+            ..MsbpSpec::default()
+        })
+    }
+
+    #[test]
+    fn long_names_referenced_often_stay_bounded() {
+        let table = |entries: Vec<Vec<u8>>| offset_table(&entries, false);
+        let long = vec![b'x'; 50_000];
+        const BUDGET: usize = 1 << 20;
+        // one long list item, one list parameter naming it 1000 times
+        let bytes = with_extra(&[
+            (*b"TGG2", table(vec![refs(&[], 1, b"g")])),
+            (*b"TAG2", table(vec![refs(&[], 1, b"t")])),
+            (*b"TGP2", table(vec![refs(&[9, 0], 1000, b"p")])),
+            (*b"TGL2", table(vec![[long.as_slice(), &[0]].concat()])),
+        ]);
+        let cat = catalogue_within(&bytes, BUDGET).unwrap();
+        assert!(heap(&cat) <= BUDGET, "{}", heap(&cat));
+        assert_eq!(&cat.problems[0].magic, b"TGP2", "{:?}", cat.problems);
+        // one tag with a long name, one group naming it 3000 times
+        let bytes = with_extra(&[
+            (*b"TGG2", table(vec![refs(&[], 3000, b"g")])),
+            (*b"TAG2", table(vec![refs(&[], 0, &long)])),
+        ]);
+        let cat = catalogue_within(&bytes, BUDGET).unwrap();
+        assert!(heap(&cat) <= BUDGET, "{}", heap(&cat));
+        assert_eq!(&cat.problems[0].magic, b"TGG2", "{:?}", cat.problems);
+        // one long attribute list, 2000 attributes naming it
+        let mut list = 1u32.to_le_bytes().to_vec();
+        list.extend_from_slice(&8u32.to_le_bytes());
+        list.extend_from_slice(&long);
+        list.push(0);
+        let mut ati = 2000u32.to_le_bytes().to_vec();
+        ati.extend(std::iter::repeat_n([9u8, 0, 0, 0, 0, 0, 0, 0], 2000).flatten());
+        let bytes = with_extra(&[
+            (*b"ATI2", ati),
+            (*b"ALB1", label_block(&[])),
+            (*b"ALI2", offset_table(&[list], true)),
+        ]);
+        let cat = catalogue_within(&bytes, BUDGET).unwrap();
+        assert!(heap(&cat) <= BUDGET, "{}", heap(&cat));
+        assert_eq!(&cat.problems[0].magic, b"ATI2", "{:?}", cat.problems);
+        // the real budget lets a normal file through
+        assert!(catalogue(&full()).unwrap().problems.is_empty());
+    }
+
+    fn group_spec(version: u8, groups: &[(&str, &[crate::testing::TestTag])]) -> Vec<u8> {
+        msbp_catalogue_bytes(&MsbpSpec {
+            version,
+            first_group: 5,
+            groups,
+            ..MsbpSpec::default()
+        })
+    }
+
+    #[test]
+    fn version_3_groups_have_no_index() {
+        let tags: &[crate::testing::TestTag] = &[("A", &[]), ("B", &[]), ("C", &[])];
+        let one = catalogue(&group_spec(3, &[("Only", tags)])).unwrap();
+        assert!(one.problems.is_empty(), "{:?}", one.problems);
+        assert_eq!(
+            (
+                one.groups.len(),
+                one.groups[0].index,
+                one.groups[0].name.as_str()
+            ),
+            (1, 0, "Only")
+        );
+        assert_eq!(one.groups[0].tags.len(), 3);
+        let two = catalogue(&group_spec(3, &[("First", tags), ("Second", &tags[..1])])).unwrap();
+        let read: Vec<_> = two
+            .groups
+            .iter()
+            .map(|g| (g.index, g.name.as_str(), g.tags.len()))
+            .collect();
+        assert_eq!(read, [(0, "First", 3), (1, "Second", 1)]);
+    }
+
+    #[test]
+    fn version_4_groups_carry_their_index() {
+        let tags: &[crate::testing::TestTag] = &[("A", &[]), ("B", &[])];
+        let cat = catalogue(&group_spec(4, &[("First", tags), ("Second", tags)])).unwrap();
+        assert!(cat.problems.is_empty(), "{:?}", cat.problems);
+        let read: Vec<_> = cat
+            .groups
+            .iter()
+            .map(|g| (g.index, g.name.as_str(), g.tags.len()))
+            .collect();
+        assert_eq!(read, [(5, "First", 2), (6, "Second", 2)]);
+    }
+
+    #[test]
+    fn misfit_group_entries_are_problems() {
+        let tags: &[crate::testing::TestTag] = &[("A", &[]), ("B", &[]), ("C", &[])];
+        for (written, read) in [(4u8, 3u8), (3, 4)] {
+            for groups in [&[("Only", tags)][..], &[("First", tags), ("Second", tags)]] {
+                let mut bytes = group_spec(written, groups);
+                bytes[0x0D] = read;
+                let cat = catalogue(&bytes).unwrap();
+                assert!(
+                    cat.groups.is_empty(),
+                    "v{written} read as v{read}: {:?}",
+                    cat.groups
+                );
+                assert_eq!(&cat.problems[0].magic, b"TGG2");
+            }
         }
     }
 }

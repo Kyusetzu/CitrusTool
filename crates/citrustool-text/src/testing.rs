@@ -122,10 +122,10 @@ pub fn label_block(names: &[&str]) -> Vec<u8> {
     lbl[0x30..0x30 + size].to_vec()
 }
 
-fn msbp_file(sections: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+fn msbp_file(version: u8, sections: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"MsgPrjBn");
-    out.extend_from_slice(&[0xFF, 0xFE, 0, 0, 0, 3]);
+    out.extend_from_slice(&[0xFF, 0xFE, 0, 0, 0, version]);
     out.extend_from_slice(&(sections.len() as u16).to_le_bytes());
     out.extend_from_slice(&[0; 0x20 - 0x10]);
     for (magic, data) in sections {
@@ -147,7 +147,7 @@ pub fn msbp_bytes(colors: &[(&str, [u8; 4])], named: bool) -> Vec<u8> {
         let names: Vec<&str> = colors.iter().map(|(n, _)| *n).collect();
         sections.push((*b"CLB1", label_block(&names)));
     }
-    msbp_file(&sections)
+    msbp_file(3, &sections)
 }
 
 /// A tag parameter of a synthetic MSBP: name, type id, and the items of a list (type 9).
@@ -157,11 +157,17 @@ pub type TestTag<'a> = (&'a str, &'a [TestParam<'a>]);
 /// An attribute of a synthetic MSBP: name, type id, offset, and the items of a list (type 9).
 pub type TestAttribute<'a> = (&'a str, u8, u32, Option<&'a [&'a str]>);
 
-/// What a synthetic MSBP holds. Without groups it has no tag sections (TGG2, TAG2, TGP2, TGL2).
+/// What a synthetic MSBP holds. Without groups it has no tag sections (TGG2, TAG2, TGP2, TGL2),
+/// without attributes no ATI2, ALB1, ALI2.
 #[derive(Debug, Clone, Default)]
 pub struct MsbpSpec<'a> {
     pub colors: &'a [(&'a str, [u8; 4])],
-    /// Tag groups (name, tags); a group's index is its position.
+    /// The MSBP version: 0 writes 3, as the 3DS games do. From version 4 on, each TGG2 entry
+    /// starts with its group index.
+    pub version: u8,
+    /// The index of the first group (version 4 and later); the others follow.
+    pub first_group: u16,
+    /// Tag groups (name, tags); without an index (version 3) a group's index is its position.
     pub groups: &'a [(&'a str, &'a [TestTag<'a>])],
     pub attributes: &'a [TestAttribute<'a>],
     /// Styles: name and region width, line count, font, colour.
@@ -199,6 +205,7 @@ fn cstr(out: &mut Vec<u8>, s: &str) {
 /// An MSBP with the colours, attributes (ATI2, ALB1, ALI2), tag groups (TGG2, TAG2, TGP2, TGL2)
 /// and styles (SYL3, SLB1) of `spec`, then its `extra` sections.
 pub fn msbp_catalogue_bytes(spec: &MsbpSpec) -> Vec<u8> {
+    let version = if spec.version == 0 { 3 } else { spec.version };
     let mut sections: Vec<([u8; 4], Vec<u8>)> = Vec::new();
     let mut clr = (spec.colors.len() as u32).to_le_bytes().to_vec();
     for (_, rgba) in spec.colors {
@@ -208,37 +215,42 @@ pub fn msbp_catalogue_bytes(spec: &MsbpSpec) -> Vec<u8> {
     let names: Vec<&str> = spec.colors.iter().map(|(n, _)| *n).collect();
     sections.push((*b"CLB1", label_block(&names)));
 
-    let mut ati = (spec.attributes.len() as u32).to_le_bytes().to_vec();
-    let mut lists = Vec::new();
-    for (_, kind, offset, list) in spec.attributes {
-        ati.extend_from_slice(&[*kind, 0]);
-        let index = match list {
-            Some(items) => {
-                let entries: Vec<Vec<u8>> = items
-                    .iter()
-                    .map(|item| {
-                        let mut e = Vec::new();
-                        cstr(&mut e, item);
-                        e
-                    })
-                    .collect();
-                lists.push(offset_table(&entries, true));
-                lists.len() as u16 - 1
-            }
-            None => 0,
-        };
-        ati.extend_from_slice(&index.to_le_bytes());
-        ati.extend_from_slice(&offset.to_le_bytes());
+    if !spec.attributes.is_empty() {
+        let mut ati = (spec.attributes.len() as u32).to_le_bytes().to_vec();
+        let mut lists = Vec::new();
+        for (_, kind, offset, list) in spec.attributes {
+            ati.extend_from_slice(&[*kind, 0]);
+            let index = match list {
+                Some(items) => {
+                    let entries: Vec<Vec<u8>> = items
+                        .iter()
+                        .map(|item| {
+                            let mut e = Vec::new();
+                            cstr(&mut e, item);
+                            e
+                        })
+                        .collect();
+                    lists.push(offset_table(&entries, true));
+                    lists.len() as u16 - 1
+                }
+                None => 0,
+            };
+            ati.extend_from_slice(&index.to_le_bytes());
+            ati.extend_from_slice(&offset.to_le_bytes());
+        }
+        sections.push((*b"ATI2", ati));
+        let names: Vec<&str> = spec.attributes.iter().map(|a| a.0).collect();
+        sections.push((*b"ALB1", label_block(&names)));
+        sections.push((*b"ALI2", offset_table(&lists, true)));
     }
-    sections.push((*b"ATI2", ati));
-    let names: Vec<&str> = spec.attributes.iter().map(|a| a.0).collect();
-    sections.push((*b"ALB1", label_block(&names)));
-    sections.push((*b"ALI2", offset_table(&lists, true)));
-
     let (mut groups, mut tags, mut params, mut items) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (gi, (gname, gtags)) in spec.groups.iter().enumerate() {
-        let mut group = (gi as u16).to_le_bytes().to_vec();
+        let mut group = if version >= 4 {
+            (spec.first_group + gi as u16).to_le_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
         group.extend_from_slice(&(gtags.len() as u16).to_le_bytes());
         for (tname, tparams) in gtags.iter() {
             group.extend_from_slice(&(tags.len() as u16).to_le_bytes());
@@ -282,7 +294,7 @@ pub fn msbp_catalogue_bytes(spec: &MsbpSpec) -> Vec<u8> {
     let names: Vec<&str> = spec.styles.iter().map(|s| s.0).collect();
     sections.push((*b"SLB1", label_block(&names)));
     sections.extend(spec.extra.iter().cloned());
-    msbp_file(&sections)
+    msbp_file(version, &sections)
 }
 
 /// An MSBT with a label and a plain text per message.
