@@ -541,8 +541,9 @@ pub(crate) mod tests {
                 crate::theme::install_style(ctx, theme);
             })
             .build_ui_state(|ui, state: &mut GuiState| draw(ui, state), state);
-        // a layout that settles over a few frames (the folder list is narrower by default now)
+        // a layout may take a few frames to settle, but must settle: `run` panics when it never does
         harness.run_steps(8);
+        harness.run();
         harness
     }
 

@@ -7,16 +7,18 @@ use crate::state::GuiState;
 use crate::theme::MEDIUM;
 use citrustool::front::path;
 
-/// The narrowest the path's middle content may get: below it the steps stack, so the column
-/// gives way instead.
-pub(super) const PATH_MIN: f32 = super::path::STACK_BELOW;
-
 /// The outer width of the column (margins included) when the user has not dragged it.
 pub(super) const DEFAULT_WIDTH: f32 = 260.0;
 
-/// What the panels around the path's middle take besides the two side panels: the middle's own
-/// outer margins (8 + 8) and inner margins (24 + 24).
-const AROUND: f32 = 16.0 + 48.0;
+/// What the middle takes besides the two side panels: its inner margins (24 + 24), and in dark
+/// its outer margins (8 + 8) beside them; light has no outer margins.
+fn around(dark: bool) -> f32 {
+    if dark { 16.0 + 48.0 } else { 48.0 }
+}
+
+/// How much more room the column needs to come back than to stay, so that a window right at the
+/// threshold does not flip it with every resize step.
+const HYSTERESIS: f32 = 16.0;
 
 fn width_id(name: &'static str) -> egui::Id {
     egui::Id::unique(("panel-width", name))
@@ -33,17 +35,23 @@ fn width_of(ui: &Ui, name: &'static str, default: f32) -> f32 {
         .unwrap_or(default)
 }
 
-/// Whether the middle keeps its stacking width with the column beside it.
-pub(super) fn fits(ui: &Ui) -> bool {
+/// Whether the middle keeps its stacking width with the column beside it. The widths are those
+/// the panels were last drawn at (the column's too while it is hidden).
+fn fits(ui: &Ui, needed: f32) -> bool {
     let left = width_of(ui, "folder", 300.0);
     let right = width_of(ui, "explanation", DEFAULT_WIDTH);
-    ui.ctx().content_rect().width() - left - right - AROUND >= PATH_MIN
+    let room = ui.ctx().content_rect().width() - left - right - around(ui.visuals().dark_mode);
+    let id = egui::Id::unique("explanation-fits");
+    let was = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let ok = room >= if was { needed } else { needed + HYSTERESIS };
+    ui.ctx().data_mut(|d| d.insert_temp(id, ok));
+    ok
 }
 
 /// Whether the column is drawn: the selection is on a path, the user keeps it open and it fits.
 pub(super) fn shown(ui: &Ui, state: &GuiState) -> bool {
     state.settings.explain_steps
-        && fits(ui)
+        && fits(ui, super::path::needed_width(state))
         && state
             .listing
             .selected()
@@ -201,13 +209,8 @@ mod tests {
         h.get_by_label("Open folder").rect().right()
     }
 
-    #[test]
-    fn the_library_starts_at_300_and_can_be_widened() {
-        let f = fixture();
-        let mut h = at(1440.0, state_at(&f, "project/"));
-        // the panel is 300 px outer; its content ends 8 + 8 px of margin before that
-        let start = library_right(&h);
-        assert!((start - (300.0 - 8.0)).abs() <= 3.0, "{start}");
+    /// Drags the library's right edge (at its 300 px start) by `by` px.
+    fn drag_library(h: &mut egui_kittest::Harness<'_, GuiState>, by: f32) {
         let edge = egui::pos2(300.0 + 4.0, 400.0);
         h.input_mut().events.push(egui::Event::PointerMoved(edge));
         h.input_mut().events.push(egui::Event::PointerButton {
@@ -217,7 +220,7 @@ mod tests {
             modifiers: Default::default(),
         });
         h.step();
-        let to = edge + egui::vec2(120.0, 0.0);
+        let to = edge + egui::vec2(by, 0.0);
         h.input_mut().events.push(egui::Event::PointerMoved(to));
         h.step();
         h.input_mut().events.push(egui::Event::PointerButton {
@@ -227,6 +230,29 @@ mod tests {
             modifiers: Default::default(),
         });
         h.run_steps(4);
+    }
+
+    #[test]
+    fn the_library_is_stable_at_its_minimum() {
+        let f = fixture();
+        let mut h = at(1440.0, state_at(&f, "project/"));
+        drag_library(&mut h, -400.0);
+        let first = library_right(&h);
+        assert!((190.0..=210.0).contains(&first), "{first}");
+        for _ in 0..6 {
+            h.step();
+            assert_eq!(library_right(&h), first);
+        }
+    }
+
+    #[test]
+    fn the_library_starts_at_300_and_can_be_widened() {
+        let f = fixture();
+        let mut h = at(1440.0, state_at(&f, "project/"));
+        // the panel is 300 px outer; its content ends 8 + 8 px of margin before that
+        let start = library_right(&h);
+        assert!((start - (300.0 - 8.0)).abs() <= 3.0, "{start}");
+        drag_library(&mut h, 120.0);
         assert!(library_right(&h) > start + 60.0, "{}", library_right(&h));
     }
 
@@ -253,5 +279,136 @@ mod tests {
         );
         assert!(row("project/").ends_with(", step 2 of 3"));
         assert_eq!(row("notes.txt"), "From elsewhere");
+    }
+
+    /// The rectangle of the step column labelled "Step <n>: ...".
+    fn step(h: &egui_kittest::Harness<'_, GuiState>, n: usize) -> egui::Rect {
+        let prefix = format!("Step {n}: ");
+        h.query_all_by_role(egui::accesskit::Role::Group)
+            .filter(|node| {
+                use egui_kittest::kittest::NodeT;
+                node.accesskit_node()
+                    .label()
+                    .is_some_and(|l| l.starts_with(&prefix))
+            })
+            .map(|node| node.rect())
+            .next()
+            .unwrap_or_else(|| panic!("step {n}"))
+    }
+
+    fn themed(
+        f: &super::super::tests::Fixture,
+        name: &str,
+        theme: egui::ThemePreference,
+        size: egui::Vec2,
+    ) -> egui_kittest::Harness<'static, GuiState> {
+        let mut state = open(f, name);
+        state.theme = theme;
+        let mut h = harness_sized(state, 0.25, size);
+        h.ctx.set_theme(theme);
+        h.run();
+        h
+    }
+
+    #[test]
+    fn the_column_and_three_steps_fit_for_every_kind_and_theme() {
+        let f = fixture();
+        let size = egui::vec2(1440.0, 900.0);
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        for name in ["game.cia", "app.cxi", "project/"] {
+            for theme in [egui::ThemePreference::Dark, egui::ThemePreference::Light] {
+                let h = themed(&f, name, theme, size);
+                let title = h.get_by_label("Close the explanation").rect();
+                assert!(window.contains_rect(title), "{name} {theme:?}");
+                let steps = [step(&h, 1), step(&h, 2), step(&h, 3)];
+                for pair in steps.windows(2) {
+                    assert!(
+                        pair[1].left() >= pair[0].right(),
+                        "{name} {theme:?} {steps:?}"
+                    );
+                    assert_eq!(pair[1].top(), pair[0].top(), "{name} {theme:?}");
+                }
+                // nothing runs under the column
+                assert!(
+                    steps[2].right() <= title.left(),
+                    "{name} {theme:?} {steps:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_action_opens_beside_the_column() {
+        let f = fixture();
+        for theme in [egui::ThemePreference::Dark, egui::ThemePreference::Light] {
+            let mut h = themed(&f, "project/", theme, egui::vec2(1440.0, 900.0));
+            h.key_press(egui::Key::F);
+            h.run();
+            let close = h.get_by_label("Close the explanation").rect();
+            let back = h.get_by_label("Back to the path").rect();
+            assert!(back.right() <= close.left(), "{theme:?} {back:?} {close:?}");
+            assert!(back.left() > 300.0, "{theme:?} {back:?}");
+        }
+    }
+
+    #[test]
+    fn the_side_steps_beside_an_open_card_keep_their_headers() {
+        let f = fixture();
+        // no column, dark: the middle is the window minus 394 px; the card needs 784 px
+        for (width, side_by_side) in [(1176.0, false), (1179.0, true)] {
+            let mut state = state_at(&f, "project/");
+            state.theme = egui::ThemePreference::Dark;
+            let mut h = harness_sized(state, 0.25, egui::vec2(width, 900.0));
+            h.ctx.set_theme(egui::ThemePreference::Dark);
+            h.key_press(egui::Key::B);
+            h.run();
+            let (one, two) = (step(&h, 1), step(&h, 2));
+            assert_eq!(
+                one.top() == two.top(),
+                side_by_side,
+                "{width} {one:?} {two:?}"
+            );
+            if side_by_side {
+                assert!(one.width() >= 190.0, "{width} {one:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_column_does_not_flip_at_the_threshold() {
+        let f = fixture();
+        // dark, 300 + 260 + 64 around: the column needs 600 to stay, 616 to come back
+        let mut h = at(1250.0, open(&f, "project/"));
+        assert!(h.query_by_label(TITLE).is_some());
+        let shown = |h: &mut egui_kittest::Harness<'_, GuiState>, width: f32| {
+            h.set_size(egui::vec2(width, 900.0));
+            h.run();
+            h.query_by_label(TITLE).is_some()
+        };
+        assert!(shown(&mut h, 1230.0), "still room");
+        assert!(!shown(&mut h, 1220.0), "no room");
+        assert!(!shown(&mut h, 1230.0), "not back within the margin");
+        assert!(shown(&mut h, 1240.0), "back with room to spare");
+        assert!(shown(&mut h, 1230.0), "and stays");
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_choice_and_says_it_is_not_remembered() {
+        let f = fixture();
+        let mut state = open(&f, "project/");
+        // a file where the settings folder should be: the save cannot work
+        std::fs::write(f.dir.path().join("blocker"), b"x").unwrap();
+        state.settings_file = Some(f.dir.path().join("blocker/settings.toml"));
+        let mut h = at(1440.0, state);
+        h.get_by_label("Close the explanation").click();
+        h.run();
+        assert!(!h.state().settings.explain_steps);
+        assert!(h.query_by_label(TITLE).is_none());
+        match &h.state().status {
+            Some(crate::state::Status::Error(m)) => {
+                assert!(m.contains("cannot remember"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

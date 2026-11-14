@@ -15,6 +15,9 @@ use citrustool::front::guide::{self, Target};
 use citrustool::front::listing::{Entry, EntryKind};
 use citrustool::front::path::{self as steps, PathStep, StepState};
 
+/// The least width a side step beside an open card keeps: what its header needs.
+const SIDE_MIN: f32 = 190.0;
+
 /// Below this width of the middle the steps stack in one column.
 pub(super) const STACK_BELOW: f32 = 600.0;
 /// The room between two steps.
@@ -26,6 +29,34 @@ const RADIUS: u8 = 16;
 /// The height of one action row.
 const ACTION_ROW: f32 = 30.0;
 
+/// The step whose card is open and the card's action; a wide action opens over the path instead.
+fn open_card(state: &GuiState, entry: &Entry) -> Option<(usize, QuickAction)> {
+    state
+        .action
+        .filter(|a| !steps::is_wide(*a))
+        .and_then(|a| steps::step_of(&entry.kind, state.facts(), a).map(|at| (at, a)))
+}
+
+/// The width of the middle below which the steps stack: with a card open the side steps take a
+/// quarter each and must keep room for their headers.
+fn stack_below(card_open: bool) -> f32 {
+    if card_open {
+        4.0 * SIDE_MIN + 2.0 * GAP
+    } else {
+        STACK_BELOW
+    }
+}
+
+/// The width the path of the selection needs to keep its steps side by side.
+pub(super) fn needed_width(state: &GuiState) -> f32 {
+    stack_below(
+        state
+            .listing
+            .selected()
+            .is_some_and(|e| open_card(state, e).is_some()),
+    )
+}
+
 /// The three steps of the selected entry, with the open card inside its step.
 pub(super) fn path(ui: &mut Ui, state: &mut GuiState) {
     let Some(entry) = state.listing.selected().cloned() else {
@@ -35,14 +66,11 @@ pub(super) fn path(ui: &mut Ui, state: &mut GuiState) {
     let Some(path) = steps::steps(&entry.kind, facts) else {
         return;
     };
-    // the step whose card is open; a wide action opens over the path instead
-    let open = state
-        .action
-        .filter(|a| !steps::is_wide(*a))
-        .and_then(|a| steps::step_of(&entry.kind, facts, a).map(|at| (at, a)));
+    let open = open_card(state, &entry);
     let width = ui.available_width();
+    let stack_below = stack_below(open.is_some());
     let again = super::explain::closed(state);
-    if width < STACK_BELOW {
+    if width < stack_below {
         egui::ScrollArea::vertical()
             .id_salt(("path", &entry.path))
             .auto_shrink([false, true])
