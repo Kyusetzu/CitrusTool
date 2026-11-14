@@ -58,17 +58,18 @@ pub fn undo_change(project: &Path, file: &str) -> Result<String, String> {
             "{file} has no original to put back: it is as unpacked"
         ));
     }
-    let mut out = String::new();
+    let mut lines = Vec::new();
     for tool in &owners {
-        out.push_str(&restore_through(project, file, tool).map_err(|e| format!("{e:#}"))?);
+        lines.push(restore_through(project, file, tool).map_err(|e| format!("{e:#}"))?);
     }
-    if owners.len() > 1 {
-        out.push_str(&format!(
-            "undone through {}; the file is as unpacked\n",
-            owners.join(" and ")
-        ));
+    if owners.len() == 1 {
+        return Ok(lines.remove(0));
     }
-    Ok(out)
+    // each restore notes the other tools' originals still there: the summary says it better
+    Ok(format!(
+        "restored {file} as unpacked\nundone through {}\n",
+        owners.join(" and ")
+    ))
 }
 
 #[cfg(test)]
@@ -223,6 +224,37 @@ mod tests {
         undo_change(dir.path(), file).unwrap();
         assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), b"original 0");
         assert_eq!(undo_owner(dir.path(), file), None);
+    }
+
+    #[test]
+    fn equal_times_keep_the_list_order() {
+        let file = "0000/romfs/m.bcres";
+        let dir = project_with_originals(
+            file,
+            &[
+                citrustool_texture::project::ORIGINALS,
+                citrustool_audio::project::ORIGINALS,
+            ],
+        );
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        for base in [
+            citrustool_texture::project::ORIGINALS,
+            citrustool_audio::project::ORIGINALS,
+        ] {
+            let f = std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(base).join(file))
+                .unwrap();
+            f.set_modified(time).unwrap();
+        }
+        // a tie: the tool listed last counts as the oldest
+        assert_eq!(undo_owner(dir.path(), file), Some("CitrusTool-Audio"));
+        let line = undo_change(dir.path(), file).unwrap();
+        assert!(
+            line.contains("CitrusTool-Texture and CitrusTool-Audio"),
+            "{line}"
+        );
+        assert!(!line.contains("changed it too"), "{line}");
     }
 
     #[test]
