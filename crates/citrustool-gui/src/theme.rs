@@ -115,9 +115,9 @@ pub fn style(theme: Theme) -> egui::Style {
         Theme::Dark => egui::Visuals::dark(),
     };
     v.panel_fill = p.surface;
-    // dark: the glass frames draw panels and windows
+    // dark: the glass frames draw panels; popups, menus and windows need an opaque fill
     v.window_fill = if theme == Theme::Dark {
-        Color32::TRANSPARENT
+        Look::GLASS_ON_GROUND
     } else {
         p.container_high
     };
@@ -516,7 +516,7 @@ mod tests {
         assert_eq!(p.outline_variant, Look::EDGE);
         let v = style(Theme::Dark).visuals;
         assert_eq!(v.panel_fill, Color32::TRANSPARENT);
-        assert_eq!(v.window_fill, Color32::TRANSPARENT);
+        assert_eq!(v.window_fill, Look::GLASS_ON_GROUND);
         assert_eq!(v.override_text_color, None);
         assert_eq!(v.selection.bg_fill, Color32::from_white_alpha(31));
     }
@@ -544,6 +544,18 @@ mod tests {
         assert_eq!(v.widgets.noninteractive.fg_stroke.color, g(0x1B));
         assert_eq!(v.weak_text_color, Some(g(0x47)));
         assert_eq!(v.extreme_bg_color, g(0xFF));
+    }
+
+    #[test]
+    fn dark_popups_menus_and_windows_are_opaque() {
+        let st = style(Theme::Dark);
+        for (name, frame) in [
+            ("popup", egui::Frame::popup(&st)),
+            ("menu", egui::Frame::menu(&st)),
+            ("window", egui::Frame::window(&st)),
+        ] {
+            assert_eq!(frame.fill.a(), 255, "{name} is see-through");
+        }
     }
 
     #[test]

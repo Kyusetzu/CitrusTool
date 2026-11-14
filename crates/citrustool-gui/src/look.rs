@@ -19,6 +19,8 @@ impl Look {
     pub const GROUND: Color32 = Color32::from_rgb(0x1B, 0x1C, 0x1F);
     // Premultiplied forms of rgba(28,29,32,171), white at 33 and white at 26 (const needs premultiplied).
     pub const GLASS: Color32 = Color32::from_rgba_premultiplied(19, 19, 21, 171);
+    /// `GLASS` composited over `GROUND`: the opaque fill of popups, menus and windows.
+    pub const GLASS_ON_GROUND: Color32 = Color32::from_rgb(28, 28, 31);
     pub const EDGE: Color32 = Color32::from_rgba_premultiplied(33, 33, 33, 33);
     pub const TOP_LINE: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);
     pub const TEXT: Color32 = Color32::from_rgb(0xEC, 0xED, 0xEF);
@@ -311,6 +313,17 @@ mod tests {
             .map(|i| juice_alpha(px, (i % px) as f32 + 0.5, (i / px) as f32 + 0.5))
             .fold(0.0_f32, f32::max);
         assert!((0.085..=0.10 + 1e-6).contains(&peak), "stroke {peak}");
+    }
+
+    #[test]
+    fn glass_on_ground_is_the_glass_over_the_ground() {
+        let a = f32::from(Look::GLASS.a()) / 255.0;
+        let mix = |g: u8, b: u8| (f32::from(g) + f32::from(b) * (1.0 - a)).round() as u8;
+        let (g, b) = (Look::GLASS, Look::GROUND);
+        assert_eq!(
+            Look::GLASS_ON_GROUND,
+            Color32::from_rgb(mix(g.r(), b.r()), mix(g.g(), b.g()), mix(g.b(), b.b()))
+        );
     }
 
     #[test]

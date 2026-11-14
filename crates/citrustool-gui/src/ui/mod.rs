@@ -196,13 +196,23 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     egui::Panel::top("top")
         .frame(bar(p.surface, top, ground::Glass::Bar))
         .show(ui, |ui| {
-            top_grain(ui, dark, Margin::symmetric(16, 10));
+            top_grain(
+                ui,
+                dark,
+                Margin::symmetric(16, 10),
+                crate::look::Look::BAR_RADIUS,
+            );
             topbar::top_bar(ui, state)
         });
     egui::Panel::bottom("bottom")
         .frame(bar(p.container_low, bottom, ground::Glass::Bar))
         .show(ui, |ui| {
-            top_grain(ui, dark, Margin::symmetric(16, 10));
+            top_grain(
+                ui,
+                dark,
+                Margin::symmetric(16, 10),
+                crate::look::Look::BAR_RADIUS,
+            );
             bottom_bar(ui, state)
         });
     let widest = (ui.available_width() * FOLDER_SHARE).max(200.0);
@@ -219,7 +229,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         .size_range(200.0..=widest)
         .frame(side)
         .show(ui, |ui| {
-            top_grain(ui, dark, Margin::same(8));
+            top_grain(ui, dark, Margin::same(8), crate::look::Look::PANEL_RADIUS);
             sidebar::sidebar(ui, state)
         });
     let middle = if dark {
@@ -232,7 +242,12 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
             .inner_margin(Margin::symmetric(24, 16))
     };
     egui::CentralPanel::default().frame(middle).show(ui, |ui| {
-        top_grain(ui, dark, Margin::symmetric(24, 16));
+        top_grain(
+            ui,
+            dark,
+            Margin::symmetric(24, 16),
+            crate::look::Look::PANEL_RADIUS,
+        );
         editor::editor(ui, state)
     });
     menu::sheet(ui, state);
@@ -243,19 +258,21 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     model::windows(ui, state);
 }
 
-/// The fill behind an expert window's content: the ground in dark (its surface is transparent).
-pub(super) fn window_fill(p: &Palette) -> Color32 {
-    if p.surface == Color32::TRANSPARENT {
-        crate::look::Look::GROUND
-    } else {
-        p.surface
-    }
+/// The fill behind an expert window's content: the style's window fill (opaque in both themes).
+pub(super) fn window_fill(ui: &Ui) -> Color32 {
+    ui.visuals().window_fill
+}
+
+/// The grain's rectangle inside a rounded panel: inset so its corners stay within the arcs
+/// (an inset of r(1 - 1/sqrt 2) = 0.293 r, plus the 1 px edge).
+fn grain_rect(panel: egui::Rect, radius: f32) -> egui::Rect {
+    panel.shrink(0.3 * radius + 1.0)
 }
 
 /// Grain over the whole of the panel `ui` fills, in dark only.
-fn top_grain(ui: &Ui, dark: bool, inner: Margin) {
+fn top_grain(ui: &Ui, dark: bool, inner: Margin, radius: f32) {
     if dark {
-        ground::grain(ui, ui.max_rect() + inner);
+        ground::grain(ui, grain_rect(ui.max_rect() + inner, radius));
     }
 }
 
@@ -476,6 +493,71 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn grain_stays_inside_the_rounded_corners() {
+        for radius in [
+            crate::look::Look::BAR_RADIUS,
+            crate::look::Look::PANEL_RADIUS,
+        ] {
+            let panel = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(300.0, 200.0));
+            let grain = grain_rect(panel, radius);
+            // every corner of the grain lies inside the arc of the panel's rounded corner
+            let centre = panel.min + egui::vec2(radius, radius);
+            assert!(grain.min.distance(centre) <= radius, "radius {radius}");
+            assert!(panel.contains_rect(grain));
+        }
+    }
+
+    /// Renders the dark GUI at 1440 x 900 with a combo box open and a tooltip shown into
+    /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_dark_look() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let f = fixture();
+        let state = state_at(&f, "game.cia");
+        let mut h = Harness::builder()
+            .with_size(eframe::egui::vec2(1440.0, 900.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
+            })
+            .build_ui_state(
+                |ui, state: &mut GuiState| {
+                    draw(ui, state);
+                    egui::Area::new(egui::Id::unique("probe"))
+                        .fixed_pos(egui::pos2(700.0, 300.0))
+                        .show(ui.ctx(), |ui| {
+                            egui::ComboBox::from_id_salt("probe-combo")
+                                .selected_text("Probe choice")
+                                .show_ui(ui, |ui| {
+                                    let _ = ui.selectable_label(false, "First");
+                                    let _ = ui.selectable_label(true, "Second");
+                                });
+                            let r = ui.label("hover target");
+                            egui::Tooltip::always_open(
+                                ui.ctx().clone(),
+                                ui.layer_id(),
+                                egui::Id::unique("probe-tip"),
+                                egui::PopupAnchor::Position(egui::pos2(900.0, 520.0)),
+                            )
+                            .show(|ui| ui.label("A tooltip over the ground"));
+                            let _ = r;
+                        });
+                },
+                state,
+            );
+        h.run();
+        h.get_by_role(egui::accesskit::Role::ComboBox).click();
+        h.run();
+        h.render()
+            .unwrap()
+            .save(dir.join("dark-1440x900.png"))
+            .unwrap();
     }
 
     #[test]

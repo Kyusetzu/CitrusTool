@@ -406,7 +406,7 @@ pub(super) fn windows(ui: &mut Ui, state: &mut GuiState) {
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::new()
-                            .fill(super::window_fill(&p))
+                            .fill(super::window_fill(ui))
                             .inner_margin(16),
                     )
                     .show(ui, |ui| expert(ui, &p, pane, &mut close));
