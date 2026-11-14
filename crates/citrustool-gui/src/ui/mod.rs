@@ -24,6 +24,7 @@ mod sidebar;
 mod single;
 mod text;
 mod text_editor;
+mod text_editor_tab;
 mod texture;
 mod topbar;
 
@@ -457,6 +458,20 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
         && let Some(open) = state.open.as_mut()
     {
         open.folded = !open.folded;
+    }
+    // Esc closes the expert text view's tag list or find bar before it leaves the view (egui
+    // has dropped the focus of a field in them already)
+    if !blocked
+        && state.open.as_ref().is_some_and(|o| o.expert)
+        && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
+        && state
+            .texts
+            .iter_mut()
+            .any(|t| t.expert && t.view.close_overlay())
+    {
+        ui.ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        return;
     }
     if blocked || ui.ctx().text_edit_focused() {
         return;

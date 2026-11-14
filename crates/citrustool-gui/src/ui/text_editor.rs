@@ -31,7 +31,6 @@ pub(crate) struct ChipOptions {
 
 /// What the editor did this frame.
 pub(crate) struct ChipOutput {
-    #[expect(dead_code, reason = "the expert's Editor tab reads it")]
     pub response: Response,
     /// The text changed and the gate let it.
     pub changed: bool,
@@ -40,8 +39,7 @@ pub(crate) struct ChipOutput {
     /// The marks painted under the tags, on screen, for tests that click them.
     #[cfg(test)]
     pub marks: Vec<Rect>,
-    /// The galley as shown and where, for tests that look at glyphs.
-    #[cfg(test)]
+    /// The galley as shown and where: the expert's gutter numbers its rows.
     pub galley: (std::sync::Arc<Galley>, egui::Pos2),
 }
 
@@ -306,7 +304,6 @@ pub(crate) fn chip_editor(
         refused,
         #[cfg(test)]
         marks,
-        #[cfg(test)]
         galley: (output.galley.clone(), output.galley_pos),
     }
 }

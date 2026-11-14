@@ -72,11 +72,21 @@ impl OpenFile {
         if !self.has_message() {
             return;
         }
-        let key = (self.part, self.index);
-        let saved = markup::print(
-            self.file.parts[self.part].messages[self.index].tokens(),
-            project.profile,
-        );
+        self.edit_at(project, self.part, self.index, text);
+    }
+
+    /// Takes an edit of message `index` of part `part`; the saved text again is no edit.
+    pub fn edit_at(&mut self, project: &TextProject, part: usize, index: usize, text: String) {
+        let Some(message) = self
+            .file
+            .parts
+            .get(part)
+            .and_then(|p| p.messages.get(index))
+        else {
+            return;
+        };
+        let key = (part, index);
+        let saved = markup::print(message.tokens(), project.profile);
         if text == saved {
             self.drafts.remove(&key);
         } else {
@@ -242,6 +252,126 @@ pub struct TextPane {
     file_tags: Option<((String, usize), Vec<TagUses>)>,
     size_check: Option<(u64, Result<citrustool_text::project::SaveReport, String>)>,
     fonts: BTreeMap<String, Option<FontWidths>>,
+    /// The project's MSBP catalogue (read once; `None` inside when there is none).
+    catalogue: Option<Option<citrustool_text::msbp::Catalogue>>,
+    /// The rules the open file breaks with its edits, for (path, edits).
+    violations: Option<(u64, Vec<citrustool_text::checks::Violation>)>,
+    /// What the expert view shows: its tab and the Editor tab's switches.
+    pub view: ExpertView,
+}
+
+/// The expert view's tabs, in the order Ctrl Tab goes through them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExpertTab {
+    #[default]
+    Editor,
+    Messages,
+    Source,
+    Languages,
+    Tags,
+    Limits,
+    Format,
+}
+
+impl ExpertTab {
+    pub const ALL: [ExpertTab; 7] = [
+        ExpertTab::Editor,
+        ExpertTab::Messages,
+        ExpertTab::Source,
+        ExpertTab::Languages,
+        ExpertTab::Tags,
+        ExpertTab::Limits,
+        ExpertTab::Format,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExpertTab::Editor => "Editor",
+            ExpertTab::Messages => "Messages",
+            ExpertTab::Source => "Source",
+            ExpertTab::Languages => "Languages",
+            ExpertTab::Tags => "Tags",
+            ExpertTab::Limits => "Limits",
+            ExpertTab::Format => "Format",
+        }
+    }
+
+    /// The tab `step` places on (Ctrl Tab is 1, Ctrl Shift Tab -1), going round.
+    pub fn step(self, step: isize) -> ExpertTab {
+        let at = ExpertTab::ALL.iter().position(|t| *t == self).unwrap_or(0) as isize;
+        let n = ExpertTab::ALL.len() as isize;
+        ExpertTab::ALL[(at + step).rem_euclid(n) as usize]
+    }
+}
+
+/// Which messages the Editor tab's list shows.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ListFilter {
+    #[default]
+    All,
+    Changed,
+    /// With a broken rule ([`TextPane::violations`]).
+    Problems,
+    /// Using the tag of this name.
+    Tag(String),
+}
+
+/// Where find and replace look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FindScope {
+    Message,
+    #[default]
+    Language,
+    /// Every part of the open file.
+    All,
+}
+
+/// Matches and messages, or why the pattern is not one.
+pub type Counted = Result<(usize, usize), String>;
+
+/// The find and replace bar of the Editor tab.
+#[derive(Debug, Clone, Default)]
+pub struct FindBar {
+    pub replace: citrustool_text::search::Replace,
+    pub scope: FindScope,
+    /// The field to focus next frame: false the pattern, true the replacement.
+    pub focus: Option<bool>,
+    /// (key, matches, messages) for the pattern and the edits as they were counted.
+    pub counted: Option<(u64, Counted)>,
+}
+
+/// The tag list after `{` (chips) or `[` (raw).
+#[derive(Debug, Clone, Default)]
+pub struct Complete {
+    /// What was typed after the bracket.
+    pub filter: String,
+    /// The highlighted entry of the filtered list.
+    pub selected: usize,
+}
+
+/// The Editor tab's switches.
+#[derive(Debug, Clone, Default)]
+pub struct ExpertView {
+    pub tab: ExpertTab,
+    /// The editor shows the raw form (`[group.type:hex]`).
+    pub raw: bool,
+    /// The raw text of (part, message) while it is edited, and why it does not parse.
+    pub raw_text: Option<((usize, usize), String, Option<String>)>,
+    /// The editor shows the message against its original.
+    pub diff: bool,
+    pub list: ListFilter,
+    pub find: Option<FindBar>,
+    pub complete: Option<Complete>,
+}
+
+impl ExpertView {
+    /// Closes the topmost overlay (the tag list, then the find bar); false when none was open.
+    pub fn close_overlay(&mut self) -> bool {
+        if self.complete.take().is_some() {
+            return true;
+        }
+        self.find.take().is_some()
+    }
 }
 
 impl TextPane {
@@ -271,6 +401,9 @@ impl TextPane {
             index_shown: false,
             member: None,
             archive_text: false,
+            catalogue: None,
+            violations: None,
+            view: ExpertView::default(),
         };
         pane.text.index_in_background();
         pane.refresh_entries();
@@ -483,6 +616,9 @@ impl TextPane {
         // what the expert view computed from the file as it was
         self.file_tags = None;
         self.size_check = None;
+        self.violations = None;
+        self.view.raw_text = None;
+        self.view.complete = None;
         if !self.entry(path).is_some_and(TextEntry::editable) {
             self.open = None;
             return;
@@ -667,6 +803,132 @@ impl TextPane {
         self.file_tags.as_ref().map_or(&[], |(_, t)| t.as_slice())
     }
 
+    /// The project's MSBP catalogue, read once (`None` without a readable MSBP).
+    pub fn catalogue(&mut self) -> Option<&citrustool_text::msbp::Catalogue> {
+        let text = &self.text;
+        self.catalogue
+            .get_or_insert_with(|| text.catalogue())
+            .as_ref()
+    }
+
+    /// The rules the open file breaks with its unsaved edits (none while an edit does not
+    /// parse). Checked again only when the edits change.
+    pub fn violations(&mut self) -> &[citrustool_text::checks::Violation] {
+        let Some(key) = self.open.as_ref().map(edits_key) else {
+            return &[];
+        };
+        if self.violations.as_ref().is_none_or(|(k, _)| *k != key) {
+            let font = self.font().cloned();
+            let catalogue = self.catalogue().cloned();
+            let found = match (self.edited_file(), self.open.as_ref()) {
+                (Some(Ok(file)), Some(open)) => citrustool_text::checks::check(
+                    &file,
+                    &open.path,
+                    self.text.profile,
+                    font.as_ref(),
+                    catalogue.as_ref(),
+                    open.class.and_then(|c| c.heap_limit),
+                ),
+                _ => Vec::new(),
+            };
+            self.violations = Some((key, found));
+        }
+        self.violations.as_ref().map_or(&[], |(_, v)| v.as_slice())
+    }
+
+    /// The messages (part, index) find and replace go through in `scope`.
+    fn scope_messages(&self, scope: FindScope) -> Vec<(usize, usize)> {
+        let Some(open) = self.open.as_ref() else {
+            return Vec::new();
+        };
+        let part = |n: usize| {
+            let count = open.file.parts.get(n).map_or(0, |p| p.messages.len());
+            (0..count).map(move |i| (n, i))
+        };
+        match scope {
+            FindScope::Message if open.has_message() => vec![(open.part, open.index)],
+            FindScope::Message => Vec::new(),
+            FindScope::Language => part(open.part).collect(),
+            FindScope::All => (0..open.file.parts.len()).flat_map(part).collect(),
+        }
+    }
+
+    /// How many matches the find bar has in its scope, and in how many messages (counted again
+    /// only when the pattern, the scope or the edits change).
+    pub fn find_count(&mut self) -> Option<Result<(usize, usize), String>> {
+        use std::hash::{Hash, Hasher};
+        let find = self.view.find.as_ref()?;
+        let open = self.open.as_ref()?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (
+            &find.replace.pattern,
+            find.replace.regex,
+            find.replace.case,
+            find.scope,
+            open.part,
+            open.index,
+            edits_key(open),
+        )
+            .hash(&mut hasher);
+        let key = hasher.finish();
+        if find.counted.as_ref().is_none_or(|(k, _)| *k != key) {
+            let counted = if find.replace.pattern.is_empty() {
+                Ok((0, 0))
+            } else {
+                let mut total = (0, 0);
+                let mut failed = None;
+                for (part, index) in self.scope_messages(find.scope) {
+                    match citrustool_text::search::replace_in(
+                        &open.markup(&self.text, part, index),
+                        &find.replace,
+                    ) {
+                        Ok((_, 0)) => {}
+                        Ok((_, n)) => total = (total.0 + n, total.1 + 1),
+                        Err(err) => {
+                            failed = Some(err);
+                            break;
+                        }
+                    }
+                }
+                failed.map_or(Ok(total), Err)
+            };
+            if let Some(find) = self.view.find.as_mut() {
+                find.counted = Some((key, counted));
+            }
+        }
+        self.view
+            .find
+            .as_ref()?
+            .counted
+            .as_ref()
+            .map(|(_, c)| c.clone())
+    }
+
+    /// Replaces the find bar's matches in the selected message, or with `all` in its whole
+    /// scope; the results are unsaved edits. Gives the matches and messages replaced.
+    pub fn replace(&mut self, all: bool) -> Result<(usize, usize), String> {
+        let Some(find) = self.view.find.clone() else {
+            return Ok((0, 0));
+        };
+        let targets = self.scope_messages(if all { find.scope } else { FindScope::Message });
+        let Some(open) = self.open.as_mut() else {
+            return Ok((0, 0));
+        };
+        let mut done = (0, 0);
+        for (part, index) in targets {
+            let (now, n) = citrustool_text::search::replace_in(
+                &open.markup(&self.text, part, index),
+                &find.replace,
+            )?;
+            if n > 0 {
+                open.edit_at(&self.text, part, index, now);
+                done = (done.0 + n, done.1 + 1);
+            }
+        }
+        self.view.raw_text = None;
+        Ok(done)
+    }
+
     /// Puts the whole open file back as unpacked, dropping its unsaved edits.
     pub fn restore_file(&mut self) {
         let Some(open) = self.open.as_ref() else {
@@ -743,6 +1005,14 @@ impl TextPane {
         }
         self.refresh_entries();
     }
+}
+
+/// A hash of the open file's path and its edits, for the caches that follow them.
+fn edits_key(open: &OpenFile) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (&open.path, &open.drafts).hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The answer to "the open file has unsaved edits".

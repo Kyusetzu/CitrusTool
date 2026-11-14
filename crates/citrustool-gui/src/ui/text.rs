@@ -9,7 +9,7 @@ use eframe::egui::{
 use super::editor::{Pick, action_head, card as card_frame, output_row, path_row, primary_button};
 use super::{filled, outlined, segmented};
 use crate::state::{GuiState, Status};
-use crate::text::{Leave, TextPane, TextTask, problems};
+use crate::text::{Leave, TextPane, TextTask};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::text::count;
 
@@ -903,6 +903,22 @@ fn text_box(ui: &mut Ui, fit: &citrustool_text::measure::Fit, lines: Option<u32>
     });
 }
 
+/// The text box on its paper, as the simple view draws it.
+pub(super) fn paper_box(
+    ui: &mut Ui,
+    fit: &citrustool_text::measure::Fit,
+    lines: Option<u32>,
+    colors: &[citrustool_text::msbp::NamedColor],
+) {
+    let ink = Ink {
+        colors,
+        text: PAPER_INK,
+        muted: PAPER_MUTED,
+        chip: PAPER_CHIP,
+    };
+    text_box(ui, fit, lines, &ink);
+}
+
 /// The note when a basic edit would touch a tag.
 pub(super) const PROTECTED: &str =
     "Tags are protected here (braces too): double-click the file for the expert view.";
@@ -947,41 +963,8 @@ pub(super) fn line_job(line: &citrustool_text::measure::LineFit, ink: &Ink) -> L
     job
 }
 
-pub(super) fn pages(ui: &mut Ui, p: &Palette, fit: &citrustool_text::measure::Fit, ink: &Ink) {
-    for (n, page) in fit.pages.iter().enumerate() {
-        Frame::new()
-            .stroke(egui::Stroke::new(1.0, p.outline_variant))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(format!("Page {}", n + 1))
-                        .small()
-                        .color(p.on_surface_variant),
-                );
-                for line in page {
-                    ui.horizontal(|ui| {
-                        if line.over().is_some() {
-                            ui.label(RichText::new("!").color(p.warn).strong())
-                                .on_hover_text("This line is wider than the box");
-                        }
-                        ui.label(line_job(line, ink));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            width_bar(ui, p, line.width, line.limit);
-                        });
-                    });
-                }
-            });
-        ui.add_space(4.0);
-    }
-    for problem in problems(fit) {
-        ui.label(RichText::new(problem).color(p.warn));
-    }
-}
-
 /// "212 / 320 px" with a bar, in the warn tone past the limit.
-fn width_bar(ui: &mut Ui, p: &Palette, width: u32, limit: u32) {
+pub(super) fn width_bar(ui: &mut Ui, p: &Palette, width: u32, limit: u32) {
     let over = width > limit;
     let tone = if over { p.warn } else { p.on_surface_variant };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(60.0, 6.0), egui::Sense::hover());
@@ -1000,38 +983,6 @@ fn width_bar(ui: &mut Ui, p: &Palette, width: u32, limit: u32) {
             .small()
             .color(tone),
     );
-}
-
-/// The markup with each `{tag}` as a muted chip.
-pub(super) fn highlight(text: &str, normal: Color32, muted: Color32, chip: Color32) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    let font = FontId::proportional(14.0);
-    let plain = TextFormat::simple(font.clone(), normal);
-    let tag = TextFormat {
-        font_id: FontId::monospace(12.5),
-        color: muted,
-        background: chip,
-        ..Default::default()
-    };
-    // left to right: "{{" and "}}" are literal braces, any other "{" opens a tag
-    let mut plain_from = 0;
-    let mut i = 0;
-    while i < text.len() {
-        let rest = &text[i..];
-        if rest.starts_with("{{") || rest.starts_with("}}") {
-            i += 2;
-        } else if rest.starts_with('{') {
-            job.append(&text[plain_from..i], 0.0, plain.clone());
-            let end = rest.find('}').map_or(text.len(), |e| i + e + 1);
-            job.append(&text[i..end], 0.0, tag.clone());
-            i = end;
-            plain_from = end;
-        } else {
-            i += rest.chars().next().map_or(1, char::len_utf8);
-        }
-    }
-    job.append(&text[plain_from..], 0.0, plain);
-    job
 }
 
 #[cfg(test)]
@@ -1086,7 +1037,9 @@ pub(super) mod tests {
         );
     }
 
-    fn files_harness(f: &Fixture) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+    pub(crate) fn files_harness(
+        f: &Fixture,
+    ) -> egui_kittest::Harness<'static, crate::state::GuiState> {
         with_text(f);
         let mut harness = harness(state_at(f, "project/"));
         harness.get_by_label("Files (F)").click();
@@ -1099,7 +1052,7 @@ pub(super) mod tests {
         harness.run();
     }
 
-    fn saved_text(f: &Fixture, path: &str, part: usize, index: usize) -> String {
+    pub(crate) fn saved_text(f: &Fixture, path: &str, part: usize, index: usize) -> String {
         let project = citrustool::front::text::open(&f.dir.path().join("project")).unwrap();
         project.load(path).unwrap().parts[part].messages[index].plain_text()
     }
@@ -1124,7 +1077,15 @@ pub(super) mod tests {
         }
     }
 
-    fn editor_node<'a>(
+    /// The unsaved edit of the selected message.
+    pub(crate) fn draft(
+        harness: &egui_kittest::Harness<'static, crate::state::GuiState>,
+    ) -> Option<String> {
+        let open = harness.state().texts[0].open.as_ref().unwrap();
+        open.drafts.get(&(open.part, open.index)).cloned()
+    }
+
+    pub(crate) fn editor_node<'a>(
         harness: &'a egui_kittest::Harness<'static, crate::state::GuiState>,
     ) -> egui_kittest::Node<'a> {
         harness.get_by_role(egui::accesskit::Role::MultilineTextInput)
@@ -1275,151 +1236,6 @@ pub(super) mod tests {
                 .next()
                 .is_none()
         );
-    }
-
-    fn open_expert(harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
-        open_talk(harness);
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        harness.run();
-    }
-
-    const EXPERT_EDITOR: &str = "English, 001, markup";
-
-    fn draft(harness: &egui_kittest::Harness<'static, crate::state::GuiState>) -> Option<String> {
-        let open = harness.state().texts[0].open.as_ref().unwrap();
-        open.drafts.get(&(open.part, open.index)).cloned()
-    }
-
-    #[test]
-    fn double_click_opens_the_expert_view() {
-        let f = fixture();
-        with_text(&f);
-        // short frames, so the two clicks count as a double-click
-        let mut harness =
-            super::super::tests::harness_stepping(state_at(&f, "project/"), 1.0 / 60.0);
-        harness.get_by_label("Files (F)").click();
-        harness.run();
-        // half a second, so the Files click does not make the two below a triple-click
-        for _ in 0..30 {
-            harness.step();
-        }
-        harness.get_by_label("NPC_Test.umsbt").click();
-        harness.get_by_label("NPC_Test.umsbt").click();
-        harness.run();
-        harness.get_by_label("Page break");
-        harness.get_by_label(EXPERT_EDITOR);
-        harness.get_by_label("Simple").click();
-        harness.run();
-        assert!(harness.query_by_label("Page break").is_none());
-    }
-
-    #[test]
-    fn the_toolbar_inserts_tags_at_the_cursor() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_expert(&mut harness);
-        harness.get_by_label("Page break").click();
-        harness.run();
-        assert_eq!(draft(&harness).as_deref(), Some("Hello there{page}"));
-        // without an MSBP the colours are numbers; without a selection only the colour goes in
-        harness.get_by_label("2").click();
-        harness.run();
-        assert!(
-            draft(&harness).unwrap().contains("{color:2}"),
-            "{:?}",
-            draft(&harness)
-        );
-        // the basic view shares the edit
-        assert!(
-            harness
-                .query_all_by_label_contains("1 unsaved")
-                .next()
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn the_tags_are_listed_once_under_the_editor() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_expert(&mut harness);
-        harness.get_by_label("Page break").click();
-        harness.run();
-        // one list: the file's tags and this message's, each once
-        assert!(harness.query_by_label("Tags here").is_none());
-        harness.get_by_label("Tags");
-        assert_eq!(harness.query_all_by_label("page").count(), 1);
-        let editor = harness.get_by_label(EXPERT_EDITOR).rect();
-        let list = harness.get_by_label("Tags").rect();
-        assert!(list.top() > editor.bottom(), "the list is under the editor");
-    }
-
-    #[test]
-    fn the_expert_tabs_show_languages_and_info() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        // the fit shows in the simple view, which the expert view replaces
-        open_talk(&mut harness);
-        harness.get_by_label("Fits: 1 of 3 lines");
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        harness.run();
-        harness.get_by_label("Original & languages").click();
-        harness.run();
-        harness.get_by_label("Hola");
-        harness.get_by_label("Info").click();
-        harness.run();
-        harness.get_by_label("Utf16");
-        harness.get_by_label("3 (UMSBT)");
-    }
-
-    #[test]
-    fn a_failed_file_restore_keeps_the_edits() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_expert(&mut harness);
-        type_into(&mut harness, Some(EXPERT_EDITOR), "!");
-        harness.get_all_by_label("Save").last().unwrap().click();
-        harness.run();
-        type_into(&mut harness, Some(EXPERT_EDITOR), "?");
-        // the file's folder cannot be written: the restore fails
-        let folder = f.dir.path().join("project/0000/romfs/Script/Talk");
-        let mut perms = std::fs::metadata(&folder).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o555);
-        std::fs::set_permissions(&folder, perms.clone()).unwrap();
-        harness.get_by_label("Restore original file").click();
-        harness.run();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(&folder, perms).unwrap();
-        assert_eq!(draft(&harness).as_deref(), Some("Hello there!?"));
-    }
-
-    #[test]
-    fn caches_follow_a_save() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_expert(&mut harness);
-        assert!(
-            !harness.state_mut().texts[0]
-                .file_tags()
-                .iter()
-                .any(|(n, _)| n == "page")
-        );
-        let before = harness.state_mut().texts[0]
-            .size_report()
-            .unwrap()
-            .unwrap()
-            .size;
-        harness.get_by_label("Page break").click();
-        harness.run();
-        harness.get_all_by_label("Save").last().unwrap().click();
-        harness.run();
-        let pane = &mut harness.state_mut().texts[0];
-        assert!(pane.file_tags().iter().any(|(n, _)| n == "page"));
-        assert!(pane.size_report().unwrap().unwrap().size > before);
     }
 
     #[test]
@@ -1655,62 +1471,6 @@ pub(super) mod tests {
             .toggled(),
             Some(egui::accesskit::Toggled::True)
         );
-    }
-
-    #[test]
-    fn the_expert_view_closes_without_an_open_file() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_expert(&mut harness);
-        // the Files view moves to a plain file and the text file closes (as a load error does)
-        let state = harness.state_mut();
-        state.files.as_mut().unwrap().selected = Some("0000/romfs/a.txt".into());
-        state.texts[0].open = None;
-        harness.run();
-        assert!(!harness.state().texts[0].expert);
-    }
-
-    #[test]
-    fn a_double_click_waiting_on_the_leave_question_opens_no_expert() {
-        let f = fixture();
-        with_text(&f);
-        let mut harness =
-            super::super::tests::harness_stepping(state_at(&f, "project/"), 1.0 / 60.0);
-        harness.get_by_label("Files (F)").click();
-        harness.run();
-        open_talk(&mut harness);
-        type_into(&mut harness, None, "!");
-        for _ in 0..30 {
-            harness.step();
-        }
-        harness.get_by_label("NPC_Other.umsbt").click();
-        harness.get_by_label("NPC_Other.umsbt").click();
-        harness.run();
-        harness.get_by_label("NPC_Test.umsbt has unsaved edits");
-        assert!(!harness.state().texts[0].expert);
-    }
-
-    #[test]
-    fn bad_markup_blocks_saving() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_expert(&mut harness);
-        type_into(&mut harness, Some(EXPERT_EDITOR), "{page");
-        assert!(
-            harness
-                .query_all_by_label_contains("is not closed")
-                .next()
-                .is_some()
-        );
-        harness.get_all_by_label("Save").last().unwrap().click();
-        harness.run();
-        assert!(
-            harness
-                .query_all_by_label_contains("Nothing was saved")
-                .next()
-                .is_some()
-        );
-        assert_eq!(saved_text(&f, TALK, 0, 0), "Hello there");
     }
 
     #[test]
@@ -2127,16 +1887,17 @@ pub(super) mod tests {
 
     #[test]
     fn literal_braces_are_text_not_chips() {
-        let job = super::highlight(
+        // the chip editor's layout: tags in the muted ink
+        let job = super::super::text_editor::chip_job(
             "{{b}} {page}x",
+            14.0,
             egui::Color32::WHITE,
             egui::Color32::GRAY,
-            egui::Color32::BLACK,
         );
         let chips: Vec<&str> = job
             .sections
             .iter()
-            .filter(|s| s.format.background == egui::Color32::BLACK)
+            .filter(|s| s.format.color == egui::Color32::GRAY)
             .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
             .collect();
         assert_eq!(chips, vec!["{page}"]);

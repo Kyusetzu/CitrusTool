@@ -1375,6 +1375,61 @@ mod tests {
             .unwrap();
     }
 
+    /// The text expert's Editor tab at 1440 × 900 dark, a draft with tags, the find bar and the
+    /// diff on show, to `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_text_expert_editor() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let f = fixture();
+        with_text(&f);
+        let mut state = state_at(&f, "project/");
+        state.theme = egui::ThemePreference::Dark;
+        state.sync_form();
+        state.open_files(Some(TALK.into()));
+        state.tick();
+        state.expert_views.insert(View::Text);
+        if let Some(open) = state.open.as_mut() {
+            open.folded = true;
+        }
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
+            })
+            .build_ui_state(
+                |ui, state: &mut GuiState| super::super::draw(ui, state),
+                state,
+            );
+        h.run();
+        if let Some(pane) = h.state_mut().text_pane() {
+            if let Some(open) = pane.open.as_mut() {
+                open.drafts.insert(
+                    (0, 0),
+                    "Hello there, {player_nickname}!\nHow are you {color:2}today{color:65535}?{page}\nSee you soon."
+                        .into(),
+                );
+            }
+            pane.view.diff = true;
+            pane.view.find = Some(crate::text::FindBar {
+                replace: citrustool_text::search::Replace {
+                    pattern: "you".into(),
+                    with: "ye".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        h.run();
+        h.render()
+            .unwrap()
+            .save(dir.join("stage4-text-editor.png"))
+            .unwrap();
+    }
+
     /// The texture and layout experts at 1024 × 700 dark, to `$CITRUSTOOL_PNG_DIR` (needs a GPU;
     /// run by hand with `-- --ignored`).
     #[test]
