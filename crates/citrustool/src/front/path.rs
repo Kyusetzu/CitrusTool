@@ -297,6 +297,97 @@ pub fn is_wide(action: QuickAction) -> bool {
     matches!(action, Files | Text | Textures | Audio | Models)
 }
 
+/// The tool that shows a file in the file view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum View {
+    /// Messages and flows.
+    Text,
+    /// Images, icon, fonts, particle images.
+    Texture,
+    /// Archives with layouts.
+    Layout,
+    Audio,
+    /// Models, shaders, emitters, banner.
+    Model,
+    /// Plain text.
+    Plain,
+    /// The hex editor: no tool reads this file.
+    Bytes,
+    /// ExeFS code and CRO: the Ghidra exports.
+    Code,
+}
+
+/// What the "?" of a file view says, simple or expert.
+pub fn explain_view(view: View, expert: bool) -> Explanation {
+    let (title, body) = match (view, expert) {
+        (View::Text, false) => (
+            "Text",
+            "This view shows the messages of the file, with the tags kept safe. Edit a message and press Save to write it back into the project. Nothing changes in the game until you build.",
+        ),
+        (View::Text, true) => (
+            "Text, expert",
+            "The expert window adds a tag bar, colors, a preview of the text box, the languages of the file and its info. Save writes your edits back into the project file. Use it when messages carry tags or when the width of a line matters.",
+        ),
+        (View::Texture, false) => (
+            "Textures",
+            "This view shows the images of the file. Replace swaps an image for a PNG of the same size, and Save writes the result back into the project. Nothing changes in the game until you build.",
+        ),
+        (View::Texture, true) => (
+            "Textures, expert",
+            "The expert window lists every image with its format, size and mip levels. You can export or import whole folders of PNG files and look at a dry run first. Save writes the changes back into the project file.",
+        ),
+        (View::Layout, false) => (
+            "Layouts",
+            "This view draws the screens stored in the archive and plays their animations. You can change names, widths and colors of panes and press Save to write them into the project. Whether the game shows the change is decided by the game.",
+        ),
+        (View::Layout, true) => (
+            "Layouts, expert",
+            "The expert window adds the pane tree, the animations and the images the layout uses. Changes are patched into the file, and Save writes it back into the project. The game has the last word on whether it shows them.",
+        ),
+        (View::Audio, false) => (
+            "Audio",
+            "This view plays the sound of the file and draws its wave. Replace swaps a sound for a WAV, FLAC, OGG or MP3, converted to the rate and channels of the original. Save writes the result back into the project.",
+        ),
+        (View::Audio, true) => (
+            "Audio, expert",
+            "The expert window adds the items of a sound archive, its groups, and the loop and trim settings. You can export or import whole folders of WAV files and look at a dry run first. Save writes the changes back into the project file.",
+        ),
+        (View::Model, false) => (
+            "Models",
+            "This view draws the model and plays its animations. You can look at it from all sides and change its colors. Save to project writes the changes back, and nothing changes in the game until you build.",
+        ),
+        (View::Model, true) => (
+            "Models, expert",
+            "The expert window adds the materials, the skeleton, the animations and the edit tab. The edit tab changes colors and visibility, or brings a mesh in from a glTF file. Whether the game accepts a grown file only the emulator shows.",
+        ),
+        (View::Plain, false) => (
+            "Plain text",
+            "This view shows the file as text that you can read and edit. Save writes the text back into the project. Nothing changes in the game until you build.",
+        ),
+        (View::Plain, true) => (
+            "Plain text, expert",
+            "The expert view shows the same text with its size and where it sits in the project. Save writes your edits back into the project file. Take care with files the game reads strictly.",
+        ),
+        (View::Bytes, false) => (
+            "Bytes",
+            "No tool knows this kind of file, so it is shown as raw bytes. You can change bytes, but the file keeps its length. Save writes the change back into the project.",
+        ),
+        (View::Bytes, true) => (
+            "Bytes, expert",
+            "The hex editor shows offsets, bytes and text side by side, and you can search for values. Edits overwrite bytes in place, so the length of the file never changes. Save writes the file back into the project.",
+        ),
+        (View::Code, false) => (
+            "Code",
+            "This is the program code of the game, which has no editor. Export it as an ELF file to read it in Ghidra. The project itself stays as it is.",
+        ),
+        (View::Code, true) => (
+            "Code, expert",
+            "The code is exported with the segments of the ExHeader as an ARM ELF file. Open that file in Ghidra to read the program. CitrusTool does not change the code in the project.",
+        ),
+    };
+    Explanation { title, body }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,6 +705,20 @@ mod tests {
         }
         for a in [Unpack, Info, Verify, Send, Elf, Build, Mod, New, Decompress] {
             assert!(!is_wide(a));
+        }
+    }
+
+    #[test]
+    fn every_view_has_both_explanations() {
+        use View::*;
+        for v in [Text, Texture, Layout, Audio, Model, Plain, Bytes, Code] {
+            for expert in [false, true] {
+                let e = explain_view(v, expert);
+                assert!(!e.title.is_empty());
+                assert!(!e.title.contains('\u{b7}') && !e.body.contains('\u{b7}'));
+                let n = e.body.matches('.').count();
+                assert!((2..=4).contains(&n), "{v:?} {expert}: {n} sentences");
+            }
         }
     }
 

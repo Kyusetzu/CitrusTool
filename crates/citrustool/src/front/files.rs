@@ -3,7 +3,7 @@
 
 use citrus_core::project::LoadedProject;
 
-use crate::front::kinds::{FileKind, detect};
+use crate::front::kinds::{Category, FileKind, detect};
 
 /// What happened to a file since the project was unpacked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +243,33 @@ pub fn flatten(tree: &[FileNode]) -> Vec<&FileNode> {
     out
 }
 
+/// The tree reduced to files whose name or path contains `query` (case-insensitive) and, when given,
+/// whose category is `category`; folders stay when they hold a match. Empty query, no category: as is.
+pub fn filter_tree(tree: &[FileNode], query: &str, category: Option<Category>) -> Vec<FileNode> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() && category.is_none() {
+        return tree.to_vec();
+    }
+    tree.iter()
+        .filter_map(|node| {
+            if node.dir {
+                let children = filter_tree(&node.children, &query, category);
+                (!children.is_empty()).then(|| FileNode {
+                    children,
+                    ..node.clone()
+                })
+            } else {
+                let name_ok = query.is_empty()
+                    || node.name.to_lowercase().contains(&query)
+                    || node.path.to_lowercase().contains(&query);
+                let cat_ok =
+                    category.is_none_or(|c| node.kind.as_ref().map(|k| k.category) == Some(c));
+                (name_ok && cat_ok).then(|| node.clone())
+            }
+        })
+        .collect()
+}
+
 /// The text class of each text file the project's text profile names ("Dialogue"), by path.
 pub fn text_classes(project: &std::path::Path) -> std::collections::HashMap<String, String> {
     let Ok(text) = crate::front::text::open(project) else {
@@ -283,6 +310,75 @@ impl FileState {
 mod tests {
     use super::*;
     use citrus_core::output::Cancel;
+
+    fn leaf(path: &str, cat: Option<Category>) -> FileNode {
+        FileNode {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            dir: false,
+            state: FileState::Unchanged,
+            size: None,
+            kind: cat.map(|category| FileKind {
+                category,
+                format: "x",
+                detail: None,
+            }),
+            children: vec![],
+        }
+    }
+
+    fn dir(path: &str, children: Vec<FileNode>) -> FileNode {
+        FileNode {
+            path: path.into(),
+            name: path.into(),
+            dir: true,
+            state: FileState::Unchanged,
+            size: None,
+            kind: None,
+            children,
+        }
+    }
+
+    fn sample() -> Vec<FileNode> {
+        vec![
+            dir(
+                "romfs",
+                vec![
+                    leaf("romfs/Msg/Hello.msbt", Some(Category::Text)),
+                    leaf("romfs/Gfx/Logo.bclim", Some(Category::Texture)),
+                ],
+            ),
+            dir("empty", vec![leaf("empty/a.bin", None)]),
+        ]
+    }
+
+    #[test]
+    fn filter_keeps_folders_of_matches() {
+        let out = filter_tree(&sample(), "hello", None);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].path, "romfs");
+        assert_eq!(out[0].children.len(), 1);
+        assert_eq!(out[0].children[0].path, "romfs/Msg/Hello.msbt");
+    }
+
+    #[test]
+    fn filter_by_category() {
+        let out = filter_tree(&sample(), "", Some(Category::Texture));
+        let files = flatten(&out);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "romfs/Gfx/Logo.bclim");
+    }
+
+    #[test]
+    fn empty_filter_is_identity() {
+        assert_eq!(filter_tree(&sample(), "", None), sample());
+    }
+
+    #[test]
+    fn filter_is_case_insensitive() {
+        assert_eq!(flatten(&filter_tree(&sample(), "LOGO", None)).len(), 1);
+        assert_eq!(flatten(&filter_tree(&sample(), "gfx/", None)).len(), 1);
+    }
 
     fn find<'a>(nodes: &'a [FileNode], path: &str) -> Option<&'a FileNode> {
         nodes.iter().find_map(|node| {
