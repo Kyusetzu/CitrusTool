@@ -39,6 +39,7 @@ pub mod jobs;
 pub mod kinds;
 pub mod listing;
 pub mod model;
+pub mod path;
 pub mod requests;
 pub mod settings;
 pub mod setup;

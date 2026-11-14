@@ -1,0 +1,593 @@
+//! "The path": the three steps (unpack, change, build and send) that every library entry sits on,
+//! per kind of entry. Pure data: a front end draws it.
+
+use citrus_core::detect::FileKind;
+
+use crate::front::actions::{QuickAction, QuickAction::*, quick_actions};
+use crate::front::guide::INSPECT_ONLY;
+use crate::front::listing::{EntryKind, extractable};
+
+/// Which path an entry is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scenario {
+    /// A game or other title file: unpack it, change it, build and send.
+    Game,
+    /// An unpacked project folder.
+    Project,
+    /// A file from elsewhere (homebrew ELF, code, anything else).
+    Foreign,
+}
+
+/// Where the user is on a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepState {
+    Done,
+    Current,
+    Later,
+}
+
+/// One of the three steps of a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathStep {
+    pub title: &'static str,
+    pub state: StepState,
+    pub body: String,
+    pub actions: Vec<QuickAction>,
+    /// A placeholder for what this step will do in a later version.
+    pub not_yet: Option<&'static str>,
+}
+
+/// What the selection allows beyond its kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Facts {
+    /// The entry has code to export (see [`crate::front::listing::has_code`]).
+    pub elf_allowed: bool,
+    /// A project can be sent to the 3DS.
+    pub sendable: bool,
+}
+
+/// A short text for a scenario's current step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Explanation {
+    pub title: &'static str,
+    pub body: &'static str,
+}
+
+/// The path an entry is on; folders and unreadable files have none.
+pub fn scenario(kind: &EntryKind) -> Option<Scenario> {
+    match kind {
+        EntryKind::Title(_) => Some(Scenario::Game),
+        EntryKind::Project => Some(Scenario::Project),
+        EntryKind::Elf | EntryKind::Code | EntryKind::ExportedCode | EntryKind::Other => {
+            Some(Scenario::Foreign)
+        }
+        EntryKind::Parent | EntryKind::Folder | EntryKind::Unreadable(_) | EntryKind::Pending => {
+            None
+        }
+    }
+}
+
+fn step(
+    title: &'static str,
+    state: StepState,
+    body: &str,
+    actions: Vec<QuickAction>,
+    not_yet: Option<&'static str>,
+) -> PathStep {
+    PathStep {
+        title,
+        state,
+        body: body.to_string(),
+        actions,
+        not_yet,
+    }
+}
+
+/// The three steps of `kind`. Each step lists the actions `quick_actions` offers for it (plus Send
+/// for a project when `facts.sendable`); an action that is not offered never appears.
+pub fn steps(kind: &EntryKind, facts: Facts) -> Option<[PathStep; 3]> {
+    use StepState::*;
+    let mut offered = quick_actions(kind, facts.elf_allowed);
+    if *kind == EntryKind::Project && facts.sendable {
+        offered.push(Send);
+    }
+    let pick = |wanted: &[QuickAction]| -> Vec<QuickAction> {
+        wanted
+            .iter()
+            .copied()
+            .filter(|a| offered.contains(a))
+            .collect()
+    };
+    Some(match kind {
+        EntryKind::Title(k) if extractable(*k) => {
+            let step3 = if *k == FileKind::Cia {
+                "Nothing to build yet. You can send the CIA to the 3DS unchanged."
+            } else {
+                "Unpack first; then build a CIA and send it."
+            };
+            [
+                step(
+                    "Unpack",
+                    Current,
+                    "Unpack it into a project folder you can change.",
+                    pick(&[Unpack, Info, Verify]),
+                    None,
+                ),
+                step(
+                    "Change",
+                    Later,
+                    "Once it is unpacked: texts, textures, sounds and models, each in its tool.",
+                    pick(&[Elf]),
+                    None,
+                ),
+                step("Build and send", Later, step3, pick(&[Send]), None),
+            ]
+        }
+        EntryKind::Title(_) => [
+            step("Check", Current, INSPECT_ONLY, pick(&[Info, Verify]), None),
+            step("Change", Later, "This file is not changed.", vec![], None),
+            step(
+                "Build and send",
+                Later,
+                "Nothing to build from this file.",
+                vec![],
+                None,
+            ),
+        ],
+        EntryKind::Project => [
+            step(
+                "Unpack",
+                Done,
+                "Unpacked into this project folder.",
+                vec![],
+                None,
+            ),
+            step(
+                "Change",
+                Current,
+                "Change texts, textures, sounds and models, each in its tool.",
+                pick(&[Files, Text, Textures, Audio, Models, Elf]),
+                None,
+            ),
+            step(
+                "Build and send",
+                Later,
+                "Choose where it should run.",
+                pick(&[Build, Mod, Send, Info]),
+                None,
+            ),
+        ],
+        EntryKind::Elf => [
+            step(
+                "Make a project",
+                Current,
+                "An ARM program (ELF), as devkitARM links homebrew.",
+                pick(&[New]),
+                None,
+            ),
+            step(
+                "Change",
+                Later,
+                "Once it is a project, change its files.",
+                vec![],
+                None,
+            ),
+            step(
+                "Build and send",
+                Later,
+                "Then build it as a CIA and send it.",
+                vec![],
+                None,
+            ),
+        ],
+        EntryKind::Code => [
+            step(
+                "Recognise",
+                Done,
+                "Compressed code (BLZ), as in an ExeFS.",
+                vec![],
+                None,
+            ),
+            step(
+                "Change",
+                Current,
+                "Decompress it to read the code.",
+                pick(&[Decompress]),
+                None,
+            ),
+            step(
+                "Put it somewhere",
+                Later,
+                "",
+                vec![],
+                Some("Putting a file into a project, as a new file or onto the 3DS comes later."),
+            ),
+        ],
+        EntryKind::ExportedCode => [
+            step("Recognise", Done, "Code exported for Ghidra.", vec![], None),
+            step(
+                "Change",
+                Current,
+                "Open it in Ghidra; CitrusTool does not change it.",
+                vec![],
+                None,
+            ),
+            step(
+                "Put it somewhere",
+                Later,
+                "",
+                vec![],
+                Some("Putting a file into a project, as a new file or onto the 3DS comes later."),
+            ),
+        ],
+        EntryKind::Other => [
+            step(
+                "Recognise",
+                Done,
+                "No tool reads this file yet.",
+                vec![],
+                None,
+            ),
+            step(
+                "Change",
+                Current,
+                "",
+                vec![],
+                Some("Files from elsewhere will open in their tool or the hex editor."),
+            ),
+            step(
+                "Put it somewhere",
+                Later,
+                "",
+                vec![],
+                Some("Putting a file into a project, as a new file or onto the 3DS comes later."),
+            ),
+        ],
+        _ => return None,
+    })
+}
+
+/// The step (0, 1, 2) whose actions hold `action`.
+pub fn step_of(kind: &EntryKind, facts: Facts, action: QuickAction) -> Option<usize> {
+    steps(kind, facts)?
+        .iter()
+        .position(|s| s.actions.contains(&action))
+}
+
+/// The action whose card a fresh selection opens (None: the current step has its own content).
+pub fn first_action(kind: &EntryKind) -> Option<QuickAction> {
+    match kind {
+        EntryKind::Title(k) if extractable(*k) => Some(Unpack),
+        EntryKind::Title(_) => Some(Info),
+        EntryKind::Elf => Some(New),
+        EntryKind::Code => Some(Decompress),
+        _ => None,
+    }
+}
+
+/// Where it stands, for the library row.
+pub fn stand(kind: &EntryKind) -> Option<&'static str> {
+    Some(match scenario(kind)? {
+        Scenario::Game => "step 1 of 3",
+        Scenario::Project => "step 2 of 3",
+        Scenario::Foreign => "from elsewhere",
+    })
+}
+
+/// The explanation of an entry's scenario and current step.
+pub fn explain(kind: &EntryKind) -> Option<Explanation> {
+    Some(match scenario(kind)? {
+        Scenario::Game => Explanation {
+            title: "A game or title",
+            body: "Unpack it into a project folder first; the unpacked project is what you change. \
+                   An update is a project of its own: the game reads the base and the update as \
+                   separate archives and picks each file from one of them.",
+        },
+        Scenario::Project => Explanation {
+            title: "An unpacked project",
+            body: "This is the step where you change things: texts, textures, sounds and models, \
+                   each in its own tool. When you are done, build it and choose where it should run.",
+        },
+        Scenario::Foreign => Explanation {
+            title: "A file from elsewhere",
+            body: "This file did not come from an unpacked title. Nothing enters a project until \
+                   you choose where it should go.",
+        },
+    })
+}
+
+/// Wide actions open over the path instead of inside a column.
+pub fn is_wide(action: QuickAction) -> bool {
+    matches!(action, Files | Text | Textures | Audio | Models)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::front::actions::quick_actions;
+    use crate::front::guide::INSPECT_ONLY;
+    use crate::front::listing::EntryKind;
+    use citrus_core::detect::FileKind;
+
+    const NONE: Facts = Facts {
+        elf_allowed: false,
+        sendable: false,
+    };
+    const BOTH: Facts = Facts {
+        elf_allowed: true,
+        sendable: true,
+    };
+
+    fn kinds() -> Vec<EntryKind> {
+        let mut v = vec![
+            EntryKind::Parent,
+            EntryKind::Folder,
+            EntryKind::Project,
+            EntryKind::Elf,
+            EntryKind::Code,
+            EntryKind::ExportedCode,
+            EntryKind::Other,
+            EntryKind::Unreadable("x".into()),
+            EntryKind::Pending,
+        ];
+        for k in [
+            FileKind::Cia,
+            FileKind::Ncch,
+            FileKind::Ncsd,
+            FileKind::ExeFs,
+            FileKind::RomFs,
+            FileKind::Firm,
+            FileKind::Tmd,
+            FileKind::Ticket,
+            FileKind::Smdh,
+        ] {
+            v.push(EntryKind::Title(k));
+        }
+        v
+    }
+
+    fn all_facts() -> [Facts; 4] {
+        [
+            NONE,
+            BOTH,
+            Facts {
+                elf_allowed: true,
+                sendable: false,
+            },
+            Facts {
+                elf_allowed: false,
+                sendable: true,
+            },
+        ]
+    }
+
+    fn acts(s: &[PathStep; 3]) -> [Vec<QuickAction>; 3] {
+        [
+            s[0].actions.clone(),
+            s[1].actions.clone(),
+            s[2].actions.clone(),
+        ]
+    }
+
+    #[test]
+    fn every_kind_has_its_scenario() {
+        assert_eq!(
+            scenario(&EntryKind::Title(FileKind::Cia)),
+            Some(Scenario::Game)
+        );
+        assert_eq!(
+            scenario(&EntryKind::Title(FileKind::Tmd)),
+            Some(Scenario::Game)
+        );
+        assert_eq!(scenario(&EntryKind::Project), Some(Scenario::Project));
+        for k in [
+            EntryKind::Elf,
+            EntryKind::Code,
+            EntryKind::ExportedCode,
+            EntryKind::Other,
+        ] {
+            assert_eq!(scenario(&k), Some(Scenario::Foreign), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn steps_follow_the_table() {
+        use StepState::*;
+        let s = steps(&EntryKind::Title(FileKind::Cia), NONE).unwrap();
+        assert_eq!(
+            [s[0].title, s[1].title, s[2].title],
+            ["Unpack", "Change", "Build and send"]
+        );
+        assert_eq!(
+            [s[0].state, s[1].state, s[2].state],
+            [Current, Later, Later]
+        );
+        assert_eq!(acts(&s), [vec![Unpack, Info, Verify], vec![], vec![Send]]);
+        assert_eq!(
+            s[2].body,
+            "Nothing to build yet. You can send the CIA to the 3DS unchanged."
+        );
+
+        let s = steps(&EntryKind::Title(FileKind::Ncch), NONE).unwrap();
+        assert_eq!(acts(&s), [vec![Unpack, Info, Verify], vec![], vec![]]);
+        assert_eq!(s[2].body, "Unpack first; then build a CIA and send it.");
+
+        let s = steps(&EntryKind::Title(FileKind::Tmd), BOTH).unwrap();
+        assert_eq!(
+            [s[0].title, s[1].title, s[2].title],
+            ["Check", "Change", "Build and send"]
+        );
+        assert_eq!(
+            [s[0].state, s[1].state, s[2].state],
+            [Current, Later, Later]
+        );
+        assert_eq!(acts(&s), [vec![Info, Verify], vec![], vec![]]);
+        assert_eq!(s[0].body, INSPECT_ONLY);
+
+        let s = steps(&EntryKind::Project, NONE).unwrap();
+        assert_eq!(
+            [s[0].title, s[1].title, s[2].title],
+            ["Unpack", "Change", "Build and send"]
+        );
+        assert_eq!([s[0].state, s[1].state, s[2].state], [Done, Current, Later]);
+        assert_eq!(
+            acts(&s),
+            [
+                vec![],
+                vec![Files, Text, Textures, Audio, Models],
+                vec![Build, Mod, Info]
+            ]
+        );
+        assert_eq!(s[0].body, "Unpacked into this project folder.");
+        assert_eq!(s[2].body, "Choose where it should run.");
+
+        let s = steps(&EntryKind::Elf, NONE).unwrap();
+        assert_eq!(s[0].title, "Make a project");
+        assert_eq!(
+            [s[0].state, s[1].state, s[2].state],
+            [Current, Later, Later]
+        );
+        assert_eq!(acts(&s), [vec![New], vec![], vec![]]);
+
+        let s = steps(&EntryKind::Code, NONE).unwrap();
+        assert_eq!(
+            [s[0].title, s[1].title, s[2].title],
+            ["Recognise", "Change", "Put it somewhere"]
+        );
+        assert_eq!([s[0].state, s[1].state, s[2].state], [Done, Current, Later]);
+        assert_eq!(acts(&s), [vec![], vec![Decompress], vec![]]);
+        assert!(s[2].not_yet.is_some());
+
+        let s = steps(&EntryKind::ExportedCode, NONE).unwrap();
+        assert_eq!(acts(&s), [vec![], vec![], vec![]]);
+        assert_eq!(
+            s[1].body,
+            "Open it in Ghidra; CitrusTool does not change it."
+        );
+        assert!(s[2].not_yet.is_some());
+
+        let s = steps(&EntryKind::Other, NONE).unwrap();
+        assert_eq!(s[0].body, "No tool reads this file yet.");
+        assert_eq!(
+            s[1].not_yet,
+            Some("Files from elsewhere will open in their tool or the hex editor.")
+        );
+        assert_eq!(
+            s[2].not_yet,
+            Some("Putting a file into a project, as a new file or onto the 3DS comes later.")
+        );
+    }
+
+    #[test]
+    fn facts_add_their_actions() {
+        let cia = EntryKind::Title(FileKind::Cia);
+        assert_eq!(steps(&cia, BOTH).unwrap()[1].actions, [Elf]);
+        assert!(steps(&cia, NONE).unwrap()[1].actions.is_empty());
+        let p = steps(&EntryKind::Project, BOTH).unwrap();
+        assert_eq!(p[1].actions, [Files, Text, Textures, Audio, Models, Elf]);
+        assert_eq!(p[2].actions, [Build, Mod, Send, Info]);
+        let cci = EntryKind::Title(FileKind::Ncsd);
+        for f in all_facts() {
+            let s = steps(&cci, f).unwrap();
+            assert!(!s.iter().any(|st| st.actions.contains(&Send)), "{f:?}");
+        }
+        let c = steps(
+            &EntryKind::Project,
+            Facts {
+                elf_allowed: false,
+                sendable: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(c[2].actions, [Build, Mod, Send, Info]);
+    }
+
+    #[test]
+    fn step_of_agrees_with_steps() {
+        for kind in kinds() {
+            for f in all_facts() {
+                let Some(s) = steps(&kind, f) else {
+                    assert_eq!(step_of(&kind, f, Info), None);
+                    continue;
+                };
+                let mut offered = quick_actions(&kind, f.elf_allowed);
+                if kind == EntryKind::Project && f.sendable {
+                    offered.push(Send);
+                }
+                let mut union: Vec<_> = s.iter().flat_map(|st| st.actions.clone()).collect();
+                let mut want = offered.clone();
+                let key = |a: &QuickAction| a.label();
+                union.sort_by_key(key);
+                want.sort_by_key(key);
+                assert_eq!(union, want, "{kind:?} {f:?}");
+                for a in offered {
+                    let i = step_of(&kind, f, a).unwrap();
+                    assert!(s[i].actions.contains(&a), "{kind:?} {a:?}");
+                }
+            }
+        }
+        assert_eq!(step_of(&EntryKind::Elf, NONE, Build), None);
+    }
+
+    #[test]
+    fn first_action_is_in_the_current_step() {
+        assert_eq!(first_action(&EntryKind::Title(FileKind::Cia)), Some(Unpack));
+        assert_eq!(first_action(&EntryKind::Title(FileKind::Tmd)), Some(Info));
+        assert_eq!(first_action(&EntryKind::Elf), Some(New));
+        assert_eq!(first_action(&EntryKind::Code), Some(Decompress));
+        assert_eq!(first_action(&EntryKind::Project), None);
+        for kind in kinds() {
+            if let Some(a) = first_action(&kind) {
+                let s = steps(&kind, NONE).unwrap();
+                let cur = s.iter().find(|st| st.state == StepState::Current).unwrap();
+                assert!(cur.actions.contains(&a), "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn folders_have_no_path() {
+        for k in [
+            EntryKind::Parent,
+            EntryKind::Folder,
+            EntryKind::Unreadable("x".into()),
+            EntryKind::Pending,
+        ] {
+            assert_eq!(scenario(&k), None);
+            assert!(steps(&k, BOTH).is_none());
+            assert_eq!(first_action(&k), None);
+            assert_eq!(stand(&k), None);
+            assert!(explain(&k).is_none());
+        }
+    }
+
+    #[test]
+    fn stand_and_wide() {
+        assert_eq!(stand(&EntryKind::Title(FileKind::Cia)), Some("step 1 of 3"));
+        assert_eq!(stand(&EntryKind::Project), Some("step 2 of 3"));
+        assert_eq!(stand(&EntryKind::Other), Some("from elsewhere"));
+        for a in [Files, Text, Textures, Audio, Models] {
+            assert!(is_wide(a));
+        }
+        for a in [Unpack, Info, Verify, Send, Elf, Build, Mod, New, Decompress] {
+            assert!(!is_wide(a));
+        }
+    }
+
+    #[test]
+    fn texts_use_no_middle_dots() {
+        for kind in kinds() {
+            if let Some(e) = explain(&kind) {
+                assert!(!e.title.contains('\u{b7}') && !e.body.contains('\u{b7}'));
+                assert!(e.body.split(". ").count() <= 5 && !e.body.is_empty());
+            }
+            for f in all_facts() {
+                for st in steps(&kind, f).into_iter().flatten() {
+                    for t in [st.title, st.body.as_str(), st.not_yet.unwrap_or("")] {
+                        assert!(!t.contains('\u{b7}'), "{t}");
+                    }
+                }
+            }
+        }
+    }
+}
