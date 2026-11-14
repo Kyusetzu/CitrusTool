@@ -257,6 +257,26 @@ fn colours_come_from_the_project_msbp() {
     assert!(without.colors().is_empty());
 }
 
+#[test]
+fn the_catalogue_comes_from_the_project_msbp() {
+    use crate::testing::{MsbpSpec, msbp_catalogue_bytes};
+    let msbp = msbp_catalogue_bytes(&MsbpSpec {
+        colors: &[("Red", [255, 0, 0, 255])],
+        groups: &[("System", &[("Ruby", &[])])],
+        ..MsbpSpec::default()
+    });
+    let dir = project_with(&[
+        (TALK, talk()),
+        ("0000/romfs/Script/CTR_GardenPlus.msbp", msbp),
+    ]);
+    let project = TextProject::open(dir.path(), ACNL).unwrap();
+    let catalogue = project.catalogue().unwrap();
+    assert_eq!(catalogue.groups[0].tags[0].name, "Ruby");
+    assert_eq!(catalogue.colors, project.colors());
+    let (_dir, without) = self::project();
+    assert!(without.catalogue().is_none());
+}
+
 mod in_archives {
     use super::super::*;
     use crate::lms::Token;

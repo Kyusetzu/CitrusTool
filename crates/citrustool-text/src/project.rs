@@ -433,6 +433,19 @@ impl TextProject {
     /// The colours of the project's first MSBP (empty without one, or when it cannot be read): a
     /// loose one first, one inside an archive only once those have been found.
     pub fn colors(&self) -> Vec<crate::msbp::NamedColor> {
+        self.first_msbp(|bytes| crate::msbp::colors(bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// The catalogue of the project's first MSBP, found as [`TextProject::colors`] finds it
+    /// (`None` without one, or when it cannot be read).
+    pub fn catalogue(&self) -> Option<crate::msbp::Catalogue> {
+        self.first_msbp(|bytes| crate::msbp::catalogue(bytes).ok())
+    }
+
+    /// `read` of the first MSBP it reads: loose ones first, then those inside archives found so
+    /// far.
+    fn first_msbp<T>(&self, read: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
         let mut files = self.files_so_far();
         files.sort_by_key(|entry| entry.path.contains(IN_ARCHIVE));
         files
@@ -440,9 +453,8 @@ impl TextProject {
             .filter(|entry| entry.path.to_ascii_lowercase().ends_with(".msbp"))
             .find_map(|entry| {
                 let bytes = self.bytes_at(&self.root, &entry.path).ok()?;
-                crate::msbp::colors(&bytes).ok()
+                read(&bytes)
             })
-            .unwrap_or_default()
     }
 
     /// The file as unpacked, if CitrusTool-Text saved it since.

@@ -14,6 +14,7 @@ pub mod plain;
 pub mod profile;
 pub mod project;
 pub mod search;
+pub mod section;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
