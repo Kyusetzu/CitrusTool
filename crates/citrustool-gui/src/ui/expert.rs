@@ -47,6 +47,9 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     let height = ui.available_height() - 64.0;
     match pane.view.tab {
         ExpertTab::Editor => super::text_editor_tab::editor_tab(ui, p, pane, height),
+        ExpertTab::Messages => super::text_tabs::messages_tab(ui, p, pane, height),
+        ExpertTab::Source => super::text_tabs::source_tab(ui, p, pane, height),
+        ExpertTab::Languages => super::text_tabs::languages_tab(ui, p, pane, height),
         tab => {
             ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
                 ui.set_min_height(height);
@@ -60,10 +63,7 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
 /// What a tab that is not built yet will show, in one line.
 pub(super) fn not_yet(tab: ExpertTab) -> &'static str {
     match tab {
-        ExpertTab::Editor => "",
-        ExpertTab::Messages => "Not yet: every message in a table, with its lines, size and state.",
-        ExpertTab::Source => "Not yet: the whole file as markup, with its sections and bytes.",
-        ExpertTab::Languages => "Not yet: each message side by side in every language.",
+        ExpertTab::Editor | ExpertTab::Messages | ExpertTab::Source | ExpertTab::Languages => "",
         ExpertTab::Tags => "Not yet: every tag of the MSBP and the profile, and where it is used.",
         ExpertTab::Limits => {
             "Not yet: the limits from the game profile and the messages that break one."

@@ -1430,6 +1430,60 @@ mod tests {
             .unwrap();
     }
 
+    /// The text expert's Messages, Source and Languages tabs at 1440 × 900 dark, with an edit,
+    /// to `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_text_expert_tables() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let f = fixture();
+        with_text(&f);
+        let mut state = state_at(&f, "project/");
+        state.theme = egui::ThemePreference::Dark;
+        state.sync_form();
+        state.open_files(Some(TALK.into()));
+        state.tick();
+        state.expert_views.insert(View::Text);
+        if let Some(open) = state.open.as_mut() {
+            open.folded = true;
+        }
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
+            })
+            .build_ui_state(
+                |ui, state: &mut GuiState| super::super::draw(ui, state),
+                state,
+            );
+        h.run();
+        for (tab, png) in [
+            (crate::text::ExpertTab::Messages, "stage4-text-messages.png"),
+            (crate::text::ExpertTab::Source, "stage4-text-source.png"),
+            (
+                crate::text::ExpertTab::Languages,
+                "stage4-text-languages.png",
+            ),
+        ] {
+            if let Some(pane) = h.state_mut().text_pane() {
+                if let Some(open) = pane.open.as_mut() {
+                    open.drafts.insert(
+                        (0, 0),
+                        "Hello there, {player_nickname}!\nHow are you {color:2}today{color:65535}?"
+                            .into(),
+                    );
+                }
+                pane.view.tab = tab;
+                pane.view.sort = (crate::text::Column::Size, true);
+            }
+            h.run();
+            h.render().unwrap().save(dir.join(png)).unwrap();
+        }
+    }
+
     /// The texture and layout experts at 1024 × 700 dark, to `$CITRUSTOOL_PNG_DIR` (needs a GPU;
     /// run by hand with `-- --ignored`).
     #[test]

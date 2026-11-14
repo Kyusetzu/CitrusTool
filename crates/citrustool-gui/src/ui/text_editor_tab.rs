@@ -230,7 +230,7 @@ fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
 
 /// The list's keys while no text field has the focus: Up and Down move to the row before or
 /// after, Home and End to the first and the last. The message they reach, if another.
-fn list_keys(ui: &mut Ui, visible: &[usize], index: usize) -> Option<usize> {
+pub(super) fn list_keys(ui: &mut Ui, visible: &[usize], index: usize) -> Option<usize> {
     if ui.ctx().text_edit_focused() || visible.is_empty() {
         return None;
     }
@@ -365,7 +365,7 @@ pub(super) fn raw_id(path: &str, part: usize, index: usize) -> egui::Id {
 }
 
 /// The caret of the field `id` as a char range (from, to), if it has one.
-fn selection(ctx: &egui::Context, id: egui::Id) -> Option<(usize, usize)> {
+pub(super) fn selection(ctx: &egui::Context, id: egui::Id) -> Option<(usize, usize)> {
     TextEditState::load(ctx, id)
         .and_then(|s| s.cursor.char_range())
         .map(|r| {
@@ -1395,14 +1395,14 @@ fn rows(ui: &mut Ui, p: &Palette, id: &str, rows: &[(String, String)]) {
         });
 }
 
-fn heading(ui: &mut Ui, text: &str) {
+pub(super) fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(8.0);
     ui.label(RichText::new(text).family(FontFamily::Name(MEDIUM.into())));
 }
 
-/// The tag at the caret with its parameters and bytes, the message's attributes, its label,
-/// the original and Restore this message.
-fn inspector(ui: &mut Ui, p: &Palette, pane: &mut TextPane, caret: Option<Caret>) {
+/// The tag at the caret (given an editor's caret) with its parameters and bytes, the message's
+/// attributes, its label, the original and Restore this message.
+pub(super) fn inspector(ui: &mut Ui, p: &Palette, pane: &mut TextPane, caret: Option<Caret>) {
     let text = pane.text.clone();
     let catalogue = pane.catalogue().cloned();
     let Some(open) = pane.open.as_ref().filter(|o| o.has_message()) else {
@@ -1410,103 +1410,107 @@ fn inspector(ui: &mut Ui, p: &Palette, pane: &mut TextPane, caret: Option<Caret>
     };
     let (part, index) = (open.part, open.index);
     let msbt = &open.file.parts[part];
-    heading(ui, "Tag at the caret");
-    match caret.as_ref().and_then(|c| tag_at(c, text.profile)) {
-        Some((shown, token)) => {
-            let (group, kind, params, closing) = match &token {
-                Token::Tag {
-                    group,
-                    kind,
-                    params,
-                } => (*group, *kind, params.clone(), false),
-                Token::End { group, kind } => (*group, *kind, Vec::new(), true),
-                Token::Text(_) => return,
-            };
-            let info = catalogue.as_ref().and_then(|c| {
-                c.groups
-                    .iter()
-                    .find(|g| g.index == group)
-                    .and_then(|g| g.tags.iter().find(|t| t.index == kind))
-            });
-            let name = info
-                .map(|t| t.name.clone())
-                .or_else(|| text.profile.tag(group, kind).map(|t| t.name.clone()))
-                .unwrap_or_else(|| "unnamed".into());
-            let closes = if closing { "closes " } else { "" };
-            ui.label(RichText::new(format!("{closes}{name}, {group}.{kind}")).strong());
-            ui.label(
-                RichText::new(shown)
-                    .monospace()
-                    .small()
-                    .color(p.on_surface_variant),
-            );
-            if !closing {
-                let mut list = Vec::new();
-                let mut at = 0;
-                for param in info.map_or(&[][..], |t| t.params.as_slice()) {
-                    let Some((value, used)) = decode(
-                        param.kind,
-                        param.list.as_deref(),
-                        &params[at.min(params.len())..],
-                    ) else {
-                        break;
-                    };
-                    list.push((
-                        String::new(),
-                        format!("{} ({}): {value}", param.name, kind_name(param.kind)),
-                    ));
-                    at += used;
-                }
-                // without the MSBP's tables (as the games ship it) the profile says the value
-                if info.is_none() {
-                    let kind = text.profile.tag(group, kind).and_then(|t| match t.value {
-                        citrustool_text::profile::Value::U16 if params.len() == 2 => {
-                            Some(ParamKind::U16)
-                        }
-                        citrustool_text::profile::Value::U32 if params.len() == 4 => {
-                            Some(ParamKind::U32)
-                        }
-                        _ => None,
-                    });
-                    if let Some((kind, (value, used))) =
-                        kind.and_then(|k| decode(k, None, &params).map(|d| (k, d)))
-                    {
+    // without an editor (the Messages tab) there is no caret to follow
+    if caret.is_some() {
+        heading(ui, "Tag at the caret");
+        match caret.as_ref().and_then(|c| tag_at(c, text.profile)) {
+            Some((shown, token)) => {
+                let (group, kind, params, closing) = match &token {
+                    Token::Tag {
+                        group,
+                        kind,
+                        params,
+                    } => (*group, *kind, params.clone(), false),
+                    Token::End { group, kind } => (*group, *kind, Vec::new(), true),
+                    Token::Text(_) => return,
+                };
+                let info = catalogue.as_ref().and_then(|c| {
+                    c.groups
+                        .iter()
+                        .find(|g| g.index == group)
+                        .and_then(|g| g.tags.iter().find(|t| t.index == kind))
+                });
+                let name = info
+                    .map(|t| t.name.clone())
+                    .or_else(|| text.profile.tag(group, kind).map(|t| t.name.clone()))
+                    .unwrap_or_else(|| "unnamed".into());
+                let closes = if closing { "closes " } else { "" };
+                ui.label(RichText::new(format!("{closes}{name}, {group}.{kind}")).strong());
+                ui.label(
+                    RichText::new(shown)
+                        .monospace()
+                        .small()
+                        .color(p.on_surface_variant),
+                );
+                if !closing {
+                    let mut list = Vec::new();
+                    let mut at = 0;
+                    for param in info.map_or(&[][..], |t| t.params.as_slice()) {
+                        let Some((value, used)) = decode(
+                            param.kind,
+                            param.list.as_deref(),
+                            &params[at.min(params.len())..],
+                        ) else {
+                            break;
+                        };
                         list.push((
                             String::new(),
-                            format!("value ({}): {value}", kind_name(kind)),
+                            format!("{} ({}): {value}", param.name, kind_name(param.kind)),
                         ));
-                        at = used;
+                        at += used;
+                    }
+                    // without the MSBP's tables (as the games ship it) the profile says the value
+                    if info.is_none() {
+                        let kind = text.profile.tag(group, kind).and_then(|t| match t.value {
+                            citrustool_text::profile::Value::U16 if params.len() == 2 => {
+                                Some(ParamKind::U16)
+                            }
+                            citrustool_text::profile::Value::U32 if params.len() == 4 => {
+                                Some(ParamKind::U32)
+                            }
+                            _ => None,
+                        });
+                        if let Some((kind, (value, used))) =
+                            kind.and_then(|k| decode(k, None, &params).map(|d| (k, d)))
+                        {
+                            list.push((
+                                String::new(),
+                                format!("value ({}): {value}", kind_name(kind)),
+                            ));
+                            at = used;
+                        }
+                    }
+                    if at < params.len() {
+                        list.push((String::new(), format!("bytes: {}", hex(&params[at..]))));
+                    }
+                    if list.is_empty() {
+                        ui.label(RichText::new("No parameters").color(p.on_surface_variant));
+                    } else {
+                        ui.label(
+                            RichText::new("Parameters")
+                                .small()
+                                .color(p.on_surface_variant),
+                        );
+                        for (_, line) in list {
+                            ui.label(line);
+                        }
                     }
                 }
-                if at < params.len() {
-                    list.push((String::new(), format!("bytes: {}", hex(&params[at..]))));
-                }
-                if list.is_empty() {
-                    ui.label(RichText::new("No parameters").color(p.on_surface_variant));
-                } else {
-                    ui.label(
-                        RichText::new("Parameters")
-                            .small()
-                            .color(p.on_surface_variant),
-                    );
-                    for (_, line) in list {
-                        ui.label(line);
-                    }
-                }
+                let bytes =
+                    citrustool_text::lms::encode(std::slice::from_ref(&token), msbt.encoding);
+                ui.label(
+                    RichText::new("Bytes of the tag")
+                        .small()
+                        .color(p.on_surface_variant),
+                );
+                ui.add(egui::Label::new(RichText::new(hex(&bytes)).monospace().small()).wrap());
             }
-            let bytes = citrustool_text::lms::encode(std::slice::from_ref(&token), msbt.encoding);
-            ui.label(
-                RichText::new("Bytes of the tag")
-                    .small()
-                    .color(p.on_surface_variant),
-            );
-            ui.add(egui::Label::new(RichText::new(hex(&bytes)).monospace().small()).wrap());
-        }
-        None => {
-            ui.label(
-                RichText::new("Put the caret next to a tag to see it here.")
-                    .color(p.on_surface_variant),
-            );
+            None => {
+                ui.label(
+                    RichText::new("Put the caret next to a tag to see it here.")
+                        .color(p.on_surface_variant),
+                );
+            }
         }
     }
     heading(ui, "Message attributes");
@@ -2274,7 +2278,8 @@ mod gui_tests {
         harness.run();
         assert_eq!(tab(&harness), ExpertTab::Messages);
         assert_eq!(draft(&harness), None);
-        harness.get_by_label_contains("Not yet: every message in a table");
+        // the Messages table, with its order by column
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Size");
         assert!(harness.query_by_label(EXPERT_EDITOR).is_none());
         // backwards, round past the first
         for _ in 0..2 {

@@ -241,3 +241,24 @@ fn crafted_label_table_reads_in_linear_time() {
         vec![Some("ab".into()), None, Some("c".into())]
     );
 }
+
+#[test]
+fn sections_say_where_each_section_lies_as_written() {
+    let mut msbt = Msbt::parse(&sample()).unwrap();
+    for edited in [false, true] {
+        if edited {
+            msbt.messages[0].set_tokens(vec![Token::Text("a longer first message".into())]);
+        }
+        let bytes = msbt.to_bytes();
+        let sections = msbt.sections();
+        let names: Vec<String> = sections.iter().map(|s| s.name()).collect();
+        assert_eq!(names, ["LBL1", "ATR1", "TXT2", "XYZ1"], "edited: {edited}");
+        assert_eq!(sections[0].offset, 0x20);
+        for s in &sections {
+            let at = s.offset as usize;
+            assert_eq!(&bytes[at..at + 4], &s.magic, "edited: {edited}");
+            assert_eq!(read_u32(&bytes, at + 4), Some(s.size), "edited: {edited}");
+        }
+        assert_eq!(sections[3].size, 5);
+    }
+}

@@ -13,6 +13,7 @@ use citrustool_text::measure::{Fit, measure};
 use citrustool_text::profile::FileClass;
 use citrustool_text::project::{TextEntry, TextProject};
 use citrustool_text::search::{self, Hit, Query, SearchSummary};
+use citrustool_text::section::SectionInfo;
 
 use crate::state::{Form, GuiState, Status};
 
@@ -152,7 +153,12 @@ impl OpenFile {
 
     /// The first line of message `index` of the selected part, for the list.
     pub fn preview(&self, project: &TextProject, index: usize) -> String {
-        let text = self.markup(project, self.part, index);
+        self.preview_at(project, self.part, index)
+    }
+
+    /// The first line of message `index` of part `part`, cut at 60 characters.
+    pub fn preview_at(&self, project: &TextProject, part: usize, index: usize) -> String {
+        let text = self.markup(project, part, index);
         let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
         let mut line: String = first.chars().take(60).collect();
         if first.chars().count() > 60 {
@@ -260,6 +266,12 @@ pub struct TextPane {
     pub view: ExpertView,
     /// The messages of the open part using a tag, for (tag, part, edits).
     tag_index: Option<(u64, Vec<usize>)>,
+    /// The Messages tab's rows in their order, for (edits, part, order).
+    message_rows: Option<(u64, Vec<MessageRow>)>,
+    /// The Languages tab's rows, for the edits.
+    language_rows: Option<(u64, Vec<LanguageRow>)>,
+    /// Each part's sections as saving would write them, for the edits.
+    sections: Option<(u64, Vec<Vec<SectionInfo>>)>,
     /// How often [`TextPane::tag_messages`] went through the part (tests check the cache).
     #[cfg(test)]
     pub tag_scans: usize,
@@ -367,6 +379,84 @@ pub struct ExpertView {
     pub list: ListFilter,
     pub find: Option<FindBar>,
     pub complete: Option<Complete>,
+    /// The Messages tab's order: the column, and whether it goes down.
+    pub sort: (Column, bool),
+    /// The Languages tab's CSV out and in.
+    pub csv: CsvBox,
+}
+
+/// A column of the Messages tab to order by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Column {
+    #[default]
+    Index,
+    Label,
+    Text,
+    Lines,
+    Size,
+    State,
+}
+
+/// One row of the Messages tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageRow {
+    pub index: usize,
+    pub label: String,
+    pub first: String,
+    pub lines: usize,
+    /// The encoded size, `None` while the markup does not parse.
+    pub bytes: Option<usize>,
+    pub changed: bool,
+    /// A line too wide, a page too long or a choice too wide.
+    pub over: bool,
+    pub unknown_tags: bool,
+}
+
+impl MessageRow {
+    /// The state in words: changed, over limits, unknown tags, markup error.
+    pub fn state(&self) -> String {
+        let mut words = Vec::new();
+        if self.changed {
+            words.push("changed");
+        }
+        if self.bytes.is_none() {
+            words.push("markup error");
+        }
+        if self.over {
+            words.push("over limits");
+        }
+        if self.unknown_tags {
+            words.push("unknown tags");
+        }
+        words.join(", ")
+    }
+
+    fn rank(&self) -> u8 {
+        u8::from(self.changed)
+            + 2 * u8::from(self.over || self.unknown_tags || self.bytes.is_none())
+    }
+}
+
+/// One row of the Languages tab: a message in every part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageRow {
+    pub index: usize,
+    pub label: String,
+    /// The first line per part; `None` where the part has no such message.
+    pub cells: Vec<Option<String>>,
+    /// The widest line over the parts: its width, its part and whether it is over the box.
+    pub widest: Option<(u32, usize, bool)>,
+}
+
+/// The CSV row of the Languages tab.
+#[derive(Debug, Clone, Default)]
+pub struct CsvBox {
+    pub path: String,
+    /// Export replaces a file that is there.
+    pub replace: bool,
+    /// The last dry run: the CSV it read and what it found.
+    pub checked: Option<(String, ImportReport)>,
+    pub result: Option<Status>,
 }
 
 impl ExpertView {
@@ -410,6 +500,9 @@ impl TextPane {
             violations: None,
             view: ExpertView::default(),
             tag_index: None,
+            message_rows: None,
+            language_rows: None,
+            sections: None,
             #[cfg(test)]
             tag_scans: 0,
         };
@@ -625,6 +718,9 @@ impl TextPane {
         self.file_tags = None;
         self.size_check = None;
         self.violations = None;
+        self.message_rows = None;
+        self.language_rows = None;
+        self.sections = None;
         self.view.raw_text = None;
         self.view.complete = None;
         if !self.entry(path).is_some_and(TextEntry::editable) {
@@ -877,6 +973,249 @@ impl TextPane {
     }
 
     /// The messages (part, index) find and replace go through in `scope`.
+    /// The Messages tab's rows: the open part's messages in the view's order. Built again only
+    /// when the edits, the part or the order change.
+    pub fn messages_table(&mut self) -> &[MessageRow] {
+        use citrustool_text::checks::Rule;
+        use std::hash::{Hash, Hasher};
+        let Some(open) = self.open.as_ref() else {
+            return &[];
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (edits_key(open), open.part, self.view.sort).hash(&mut hasher);
+        let key = hasher.finish();
+        if self.message_rows.as_ref().is_none_or(|(k, _)| *k != key) {
+            let violations = self.violations().to_vec();
+            let Some(open) = self.open.as_ref() else {
+                return &[];
+            };
+            let (text, part) = (&self.text, open.part);
+            let msbt = &open.file.parts[part];
+            let mut rows: Vec<MessageRow> = (0..msbt.messages.len())
+                .map(|i| {
+                    let markup = open.markup(text, part, i);
+                    let tokens = match open.drafts.get(&(part, i)) {
+                        Some(draft) => markup::parse(draft, text.profile).ok(),
+                        None => Some(msbt.messages[i].tokens().to_vec()),
+                    };
+                    let mine = || {
+                        violations
+                            .iter()
+                            .filter(move |v| v.part == Some(part) && v.message == Some(i))
+                    };
+                    MessageRow {
+                        index: i,
+                        label: msbt.labels[i].clone().unwrap_or_else(|| format!("#{i}")),
+                        first: open.preview_at(text, part, i),
+                        lines: markup.split('\n').count(),
+                        bytes: tokens
+                            .map(|t| citrustool_text::lms::encode(&t, msbt.encoding).len()),
+                        changed: open.changed(i),
+                        over: mine().any(|v| {
+                            matches!(v.rule, Rule::BoxWidth | Rule::BoxLines | Rule::ChoiceWidth)
+                        }),
+                        unknown_tags: mine().any(|v| v.rule == Rule::UnknownTag),
+                    }
+                })
+                .collect();
+            let (column, down) = self.view.sort;
+            rows.sort_by(|a, b| {
+                let order = match column {
+                    Column::Index => a.index.cmp(&b.index),
+                    Column::Label => a.label.cmp(&b.label),
+                    Column::Text => a.first.to_lowercase().cmp(&b.first.to_lowercase()),
+                    Column::Lines => a.lines.cmp(&b.lines),
+                    Column::Size => a.bytes.cmp(&b.bytes),
+                    Column::State => a.rank().cmp(&b.rank()),
+                };
+                if down { order.reverse() } else { order }.then(a.index.cmp(&b.index))
+            });
+            self.message_rows = Some((key, rows));
+        }
+        self.message_rows
+            .as_ref()
+            .map_or(&[], |(_, r)| r.as_slice())
+    }
+
+    /// The Languages tab's rows: each message in every part, with its widest line when the
+    /// class has a text box and its font is there. Built again only when the edits change.
+    pub fn language_rows(&mut self) -> &[LanguageRow] {
+        let Some(key) = self.open.as_ref().map(edits_key) else {
+            return &[];
+        };
+        if self.language_rows.as_ref().is_none_or(|(k, _)| *k != key) {
+            let font = self.font().cloned();
+            let Some(open) = self.open.as_ref() else {
+                return &[];
+            };
+            let text = &self.text;
+            let text_box = open.class.and_then(|c| c.text_box.clone());
+            let parts = &open.file.parts;
+            let count = parts.iter().map(|p| p.messages.len()).max().unwrap_or(0);
+            let rows = (0..count)
+                .map(|i| {
+                    let has = |part: usize| i < parts[part].messages.len();
+                    let widest = match (&text_box, &font) {
+                        (Some(text_box), Some(font)) => (0..parts.len())
+                            .filter(|&part| has(part))
+                            .filter_map(|part| {
+                                let tokens =
+                                    markup::parse(&open.markup(text, part, i), text.profile)
+                                        .ok()?;
+                                let fit = measure(&tokens, text.profile, text_box, font);
+                                let line = fit.pages.iter().flatten().max_by_key(|l| l.width)?;
+                                Some((line.width, part, line.over().is_some()))
+                            })
+                            // the first of equals
+                            .fold(None, |best: Option<(u32, usize, bool)>, w| match best {
+                                Some(b) if b.0 >= w.0 => Some(b),
+                                _ => Some(w),
+                            }),
+                        _ => None,
+                    };
+                    LanguageRow {
+                        index: i,
+                        label: parts
+                            .iter()
+                            .find_map(|p| p.labels.get(i).cloned().flatten())
+                            .unwrap_or_else(|| format!("#{i}")),
+                        cells: (0..parts.len())
+                            .map(|part| has(part).then(|| open.preview_at(text, part, i)))
+                            .collect(),
+                        widest,
+                    }
+                })
+                .collect();
+            self.language_rows = Some((key, rows));
+        }
+        self.language_rows
+            .as_ref()
+            .map_or(&[], |(_, r)| r.as_slice())
+    }
+
+    /// Each part's sections as Save would write them (as saved while an edit does not parse).
+    /// Found again only when the edits change.
+    pub fn sections(&mut self) -> &[Vec<SectionInfo>] {
+        let Some(key) = self.open.as_ref().map(edits_key) else {
+            return &[];
+        };
+        if self.sections.as_ref().is_none_or(|(k, _)| *k != key) {
+            let file = match self.edited_file() {
+                Some(Ok(file)) => file,
+                _ => match self.open.as_ref() {
+                    Some(open) => open.file.clone(),
+                    None => return &[],
+                },
+            };
+            let found = file
+                .parts
+                .iter()
+                .map(citrustool_text::lms::Msbt::sections)
+                .collect();
+            self.sections = Some((key, found));
+        }
+        self.sections.as_ref().map_or(&[], |(_, s)| s.as_slice())
+    }
+
+    /// Exports the open file's text (every part) to the CSV box's path.
+    pub fn csv_export(&mut self) {
+        let Some(open) = self.open.as_ref() else {
+            return;
+        };
+        let csv = &mut self.view.csv;
+        let out = PathBuf::from(csv.path.trim());
+        if out.as_os_str().is_empty() {
+            return;
+        }
+        let scope = Scope {
+            class: None,
+            file: Some(open.path.clone()),
+        };
+        csv.result = Some(
+            match csv_io::export(&self.text, &scope, &out, csv.replace) {
+                Ok(report) => Status::Info(format!(
+                    "Exported {} to {}",
+                    count(report.rows, "message", "messages"),
+                    out.display()
+                )),
+                Err(err) => Status::Error(format!("Not exported: {err}")),
+            },
+        );
+    }
+
+    /// The dry run of importing the CSV box's file: what would change; nothing is written.
+    pub fn csv_check(&mut self) {
+        let csv = &mut self.view.csv;
+        let path = csv.path.trim().to_string();
+        if path.is_empty() {
+            return;
+        }
+        csv.checked = None;
+        match csv_io::import(&self.text, Path::new(&path), false) {
+            Ok(report) => {
+                csv.result = None;
+                csv.checked = Some((path, report));
+            }
+            Err(err) => csv.result = Some(Status::Error(format!("Not read: {err}"))),
+        }
+    }
+
+    /// Why the checked import cannot be applied here, if it cannot.
+    pub fn csv_blocked(&self) -> Option<&'static str> {
+        let open = self.open.as_ref()?;
+        let csv = &self.view.csv;
+        let Some((path, report)) = csv.checked.as_ref() else {
+            return Some("Check the import first.");
+        };
+        if *path != csv.path.trim() {
+            return Some("Check this CSV first.");
+        }
+        if report.changed.is_empty() {
+            return Some("Nothing would change.");
+        }
+        if report.changed.iter().any(|r| r.file != open.path) {
+            return Some("The CSV changes other files too; import it from the Text card.");
+        }
+        if open.unsaved() > 0 {
+            return Some("Save or revert the unsaved edits first.");
+        }
+        None
+    }
+
+    /// Imports the checked CSV into the open file (written at once, as the Text card does) and
+    /// reads the file again.
+    pub fn csv_apply(&mut self) {
+        if self.csv_blocked().is_some() {
+            return;
+        }
+        let Some(open) = self.open.as_ref() else {
+            return;
+        };
+        let (path, part, index) = (open.path.clone(), open.part, open.index);
+        let Some((csv, _)) = self.view.csv.checked.take() else {
+            return;
+        };
+        let result = match csv_io::import(&self.text, Path::new(&csv), true) {
+            Ok(report) if report.written.is_empty() => Status::Error(
+                "Nothing was written: a row has an error. Check the import again.".into(),
+            ),
+            Ok(report) => Status::Info(format!(
+                "Imported: {} written",
+                count(report.changed.len(), "message", "messages")
+            )),
+            Err(err) => Status::Error(format!("Not imported: {err}")),
+        };
+        if matches!(result, Status::Info(_)) {
+            self.load(&path);
+            if let Some(open) = self.open.as_mut() {
+                (open.part, open.index) = (part, index);
+            }
+            self.refresh_entries();
+            self.saved = Some(path);
+        }
+        self.view.csv.result = Some(result);
+    }
+
     fn scope_messages(&self, scope: FindScope) -> Vec<(usize, usize)> {
         let Some(open) = self.open.as_ref() else {
             return Vec::new();

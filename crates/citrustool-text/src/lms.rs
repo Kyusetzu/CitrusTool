@@ -273,6 +273,30 @@ impl Msbt {
         atr.data.get(8 + index * size..8 + (index + 1) * size)
     }
 
+    /// Where each section lies in the file as [`Msbt::to_bytes`] writes it (TXT2 with its edits).
+    pub fn sections(&self) -> Vec<crate::section::SectionInfo> {
+        let edited = self.messages.iter().any(Message::is_edited);
+        let mut at = HEADER;
+        let mut out = Vec::with_capacity(self.sections.len());
+        for (i, section) in self.sections.iter().enumerate() {
+            let size = if i == self.txt && edited {
+                txt2(&self.messages, self.encoding).len()
+            } else {
+                section.data.len()
+            };
+            out.push(crate::section::SectionInfo {
+                magic: section.magic,
+                offset: at as u32,
+                size: size as u32,
+            });
+            at += 16 + size;
+            if section.padded {
+                at = at.div_ceil(16) * 16;
+            }
+        }
+        out
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Msbt, TextError> {
         let what = "MSBT";
         if bytes.len() < HEADER || &bytes[..8] != b"MsgStdBn" {
