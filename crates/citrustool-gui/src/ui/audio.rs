@@ -1502,10 +1502,7 @@ mod tests {
         .unwrap();
         harness.get_by_label("Import").click();
         harness.run();
-        // the way back to the path beside the title moves the view down a little
-        harness
-            .get_by_label("Apply, mute the others")
-            .click_accesskit();
+        harness.get_by_label("Apply, mute the others").click();
         harness.run();
         let pane = &harness.state().audio_panes[0];
         assert!(pane.open.as_ref().unwrap().changed);

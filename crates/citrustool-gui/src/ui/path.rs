@@ -12,7 +12,7 @@ use crate::state::{Form, GuiState};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::actions::QuickAction;
 use citrustool::front::guide::{self, Target};
-use citrustool::front::listing::EntryKind;
+use citrustool::front::listing::{Entry, EntryKind};
 use citrustool::front::path::{self as steps, PathStep, StepState};
 
 /// Below this width of the middle the steps stack in one column.
@@ -51,7 +51,7 @@ pub(super) fn path(ui: &mut Ui, state: &mut GuiState) {
                         ui.add_space(GAP);
                     }
                     let width = ui.available_width();
-                    column(ui, state, &entry.kind, at, step, open, width, None);
+                    column(ui, state, &entry, at, step, open, width, None);
                 }
             });
         return;
@@ -74,7 +74,7 @@ pub(super) fn path(ui: &mut Ui, state: &mut GuiState) {
             column(
                 ui,
                 state,
-                &entry.kind,
+                &entry,
                 at,
                 step,
                 open,
@@ -91,7 +91,7 @@ pub(super) fn path(ui: &mut Ui, state: &mut GuiState) {
 fn column(
     ui: &mut Ui,
     state: &mut GuiState,
-    kind: &EntryKind,
+    entry: &Entry,
     at: usize,
     step: &PathStep,
     open: Option<(usize, QuickAction)>,
@@ -119,14 +119,14 @@ fn column(
                         match height {
                             Some(height) => {
                                 egui::ScrollArea::vertical()
-                                    .id_salt(("path-step", at))
+                                    .id_salt(("path-step", &entry.path, at))
                                     .auto_shrink([false, false])
                                     .max_height(height - 2.0 * f32::from(INSET))
                                     .show(ui, |ui| {
-                                        contents(ui, &p, dark, state, kind, at, step, open)
+                                        contents(ui, &p, dark, state, &entry.kind, at, step, open)
                                     });
                             }
-                            None => contents(ui, &p, dark, state, kind, at, step, open),
+                            None => contents(ui, &p, dark, state, &entry.kind, at, step, open),
                         }
                     });
             },
@@ -230,102 +230,208 @@ fn contents(
             });
     }
     ui.add_space(12.0);
-    // a project's build step chooses its target in rows; the mod is one of them
+    let open = open.filter(|(open_at, _)| *open_at == at).map(|(_, a)| a);
+    // light: the card takes the next container tone, so it stands out from its step
+    let card_palette = if dark {
+        *p
+    } else {
+        Palette {
+            container_low: p.container,
+            container: p.container_high,
+            ..*p
+        }
+    };
+    // a project's build step chooses its target in rows; the mod is one of them. With the build
+    // or mod card open the rows are short and the card follows them, so it fits the window
     let targets = *kind == EntryKind::Project && step.actions.contains(&QuickAction::Build);
+    let building = open.filter(|a| targets && matches!(a, QuickAction::Build | QuickAction::Mod));
     if targets {
-        target_rows(ui, p, dark, state, step.actions.contains(&QuickAction::Mod));
+        let with_mod = step.actions.contains(&QuickAction::Mod);
+        target_rows(ui, p, dark, state, with_mod, building.is_some());
         ui.add_space(8.0);
+    }
+    if let Some(action) = building {
+        card(ui, &card_palette, state, action);
+        ui.add_space(12.0);
     }
     for action in &step.actions {
         if targets && *action == QuickAction::Mod {
             continue;
         }
-        action_row(ui, p, state, *action);
+        let text = (targets && *action == QuickAction::Build).then(|| build_text(state));
+        action_row(ui, p, state, *action, text);
     }
-    if let Some((open_at, action)) = open
-        && open_at == at
-    {
+    if let Some(action) = open.filter(|_| building.is_none()) {
         ui.add_space(12.0);
-        editor::action_card(ui, p, state, action, true);
+        card(ui, &card_palette, state, action);
     }
+}
+
+/// The card of `action` in its step; a result that just arrived (at the card's end) is scrolled
+/// into view once.
+fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState, action: QuickAction) {
+    let top = ui.cursor().top();
+    editor::action_card(ui, p, state, action, true);
+    if std::mem::take(&mut state.reveal_result) {
+        let rect =
+            egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom());
+        ui.scroll_to_rect(rect, Some(Align::Max));
+    }
+}
+
+/// The Build row's text: Build with the target it builds for (a mod is its own row).
+fn build_text(state: &GuiState) -> String {
+    let target = match &state.form {
+        Some(Form::Build(request)) => guide::target_of(request),
+        _ => None,
+    };
+    let goal = match target {
+        Some(Target::Console) => "for the console",
+        Some(Target::GameCard) => "as a game card image",
+        _ => "for the emulator",
+    };
+    format!("Build, {goal}")
 }
 
 /// The number, the title and where the user stands on it (in words, never by colour alone).
 fn header(ui: &mut Ui, p: &Palette, dark: bool, n: usize, step: &PathStep) {
     let current = step.state == StepState::Current;
     let medium = |size| FontId::new(size, FontFamily::Name(MEDIUM.into()));
-    ui.horizontal(|ui| {
-        let (disc, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::hover());
-        let ink = if current {
-            let (fill, ink) = if dark {
-                (Look::ACTION, Look::ON_ACTION)
+    let below = ui
+        .horizontal(|ui| {
+            let (disc, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::hover());
+            let ink = if current {
+                let (fill, ink) = if dark {
+                    (Look::ACTION, Look::ON_ACTION)
+                } else {
+                    (p.primary, p.on_primary)
+                };
+                ui.painter().circle_filled(disc.center(), 13.0, fill);
+                ink
             } else {
-                (p.primary, p.on_primary)
+                ui.painter().circle_stroke(
+                    disc.center(),
+                    12.5,
+                    Stroke::new(1.0, p.on_surface_variant),
+                );
+                p.on_surface_variant
             };
-            ui.painter().circle_filled(disc.center(), 13.0, fill);
-            ink
-        } else {
-            ui.painter()
-                .circle_stroke(disc.center(), 12.5, Stroke::new(1.0, p.on_surface_variant));
-            p.on_surface_variant
-        };
-        ui.painter().text(
-            disc.center(),
-            egui::Align2::CENTER_CENTER,
-            n.to_string(),
-            medium(13.0),
-            ink,
-        );
-        let colour = if step.state == StepState::Later {
-            p.on_surface_variant
-        } else {
-            p.on_surface
-        };
-        // painted, so the title is no second node beside the button of the same name
-        let galley = ui
-            .painter()
-            .layout_no_wrap(step.title.to_string(), medium(17.0), colour);
-        let (rect, title) = ui.allocate_exact_size(galley.size(), Sense::hover());
-        ui.painter().galley(rect.min, galley, colour);
-        let name = format!("{n} {}", step.title);
-        title
-            .widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Heading, true, &name));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            match step.state {
-                StepState::Current => {
-                    Frame::new()
-                        .fill(if dark {
-                            Color32::from_white_alpha(26)
-                        } else {
-                            p.container_high
-                        })
-                        .corner_radius(CornerRadius::same(255))
-                        .inner_margin(Margin::symmetric(10, 3))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("You are here").small().color(p.on_surface));
-                        });
-                }
-                StepState::Done => {
-                    // the check is painted: the fonts have no glyph for it
-                    ui.label(RichText::new("Done").color(p.on_surface_variant));
-                    let (check, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
-                    let at = |x: f32, y: f32| check.center() + egui::vec2(x, y);
-                    ui.painter().line(
-                        vec![at(-5.0, 0.5), at(-1.5, 4.0), at(5.0, -3.5)],
-                        Stroke::new(1.6, p.on_surface_variant),
-                    );
-                }
-                StepState::Later => {}
+            ui.painter().text(
+                disc.center(),
+                egui::Align2::CENTER_CENTER,
+                n.to_string(),
+                medium(13.0),
+                ink,
+            );
+            let colour = if step.state == StepState::Later {
+                p.on_surface_variant
+            } else {
+                p.on_surface
+            };
+            // painted, so the title is no second node beside the button of the same name
+            let galley = ui
+                .painter()
+                .layout_no_wrap(step.title.to_string(), medium(17.0), colour);
+            let (rect, title) = ui.allocate_exact_size(galley.size(), Sense::hover());
+            ui.painter().galley(rect.min, galley, colour);
+            let name = format!("{n} {}", step.title);
+            title.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::accesskit::Role::Heading, true, &name)
+            });
+            // the state beside the title, or under it when the column is narrow
+            let room = ui.available_width();
+            if status_width(ui, step.state) <= room {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    status(ui, p, dark, step.state)
+                });
+                false
+            } else {
+                true
             }
+        })
+        .inner;
+    if below {
+        ui.horizontal(|ui| {
+            ui.add_space(34.0);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                status(ui, p, dark, step.state)
+            });
         });
-    });
+    }
+}
+
+const CHIP: &str = "You are here";
+const DONE: &str = "Done";
+
+/// The width the state of a step takes, with the room before it.
+fn status_width(ui: &Ui, state: StepState) -> f32 {
+    let measure = |text: &str, style: egui::TextStyle| {
+        ui.painter()
+            .layout_no_wrap(text.into(), style.resolve(ui.style()), Color32::WHITE)
+            .size()
+            .x
+    };
+    let gap = ui.spacing().item_spacing.x;
+    match state {
+        StepState::Current => measure(CHIP, egui::TextStyle::Small) + 20.0 + gap,
+        StepState::Done => measure(DONE, egui::TextStyle::Body) + 14.0 + 2.0 * gap,
+        StepState::Later => 0.0,
+    }
+}
+
+/// Where the user stands on a step, in words.
+fn status(ui: &mut Ui, p: &Palette, dark: bool, state: StepState) {
+    match state {
+        StepState::Current => {
+            Frame::new()
+                .fill(if dark {
+                    Color32::from_white_alpha(26)
+                } else {
+                    p.container_high
+                })
+                .corner_radius(CornerRadius::same(255))
+                .inner_margin(Margin::symmetric(10, 3))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(CHIP).small().color(p.on_surface));
+                });
+        }
+        StepState::Done => {
+            // a check, then "Done"; the check is painted: the fonts have no glyph for it
+            let check = |ui: &mut Ui| {
+                let (check, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                let at = |x: f32, y: f32| check.center() + egui::vec2(x, y);
+                ui.painter().line(
+                    vec![at(-5.0, 0.5), at(-1.5, 4.0), at(5.0, -3.5)],
+                    Stroke::new(1.6, p.on_surface_variant),
+                );
+            };
+            let done = |ui: &mut Ui| {
+                ui.label(RichText::new(DONE).color(p.on_surface_variant));
+            };
+            if ui.layout().prefer_right_to_left() {
+                done(ui);
+                check(ui);
+            } else {
+                check(ui);
+                done(ui);
+            }
+        }
+        StepState::Later => {}
+    }
 }
 
 /// One action of a step: its icon, label and key, as the library's rows were.
-fn action_row(ui: &mut Ui, p: &Palette, state: &mut GuiState, action: QuickAction) {
+fn action_row(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut GuiState,
+    action: QuickAction,
+    text: Option<String>,
+) {
     let selected = state.action == Some(action);
+    let text = text.unwrap_or_else(|| action.label().to_string());
     // room on the left for the icon, painted over the button below
-    let button = egui::Button::selectable(selected, format!("      {}", action.label()))
+    let button = egui::Button::selectable(selected, format!("      {text}"))
         .right_text(
             RichText::new(action.key().to_string())
                 .monospace()
@@ -350,7 +456,14 @@ fn action_row(ui: &mut Ui, p: &Palette, state: &mut GuiState, action: QuickActio
 
 /// The project's build targets, one row each with what it gives; a row opens Build with that
 /// target, or As a mod.
-fn target_rows(ui: &mut Ui, p: &Palette, dark: bool, state: &mut GuiState, with_mod: bool) {
+fn target_rows(
+    ui: &mut Ui,
+    p: &Palette,
+    dark: bool,
+    state: &mut GuiState,
+    with_mod: bool,
+    short: bool,
+) {
     let mut rows: Vec<Target> = state
         .targets
         .iter()
@@ -368,7 +481,7 @@ fn target_rows(ui: &mut Ui, p: &Palette, dark: bool, state: &mut GuiState, with_
     };
     let mut chosen = None;
     for target in rows {
-        if target_row(ui, p, dark, target, current == Some(target)) {
+        if target_row(ui, p, dark, target, current == Some(target), short) {
             chosen = Some(target);
         }
         ui.add_space(6.0);
@@ -383,11 +496,28 @@ fn target_rows(ui: &mut Ui, p: &Palette, dark: bool, state: &mut GuiState, with_
     }
 }
 
-/// One target row; whether it was clicked.
-fn target_row(ui: &mut Ui, p: &Palette, dark: bool, target: Target, selected: bool) -> bool {
+/// One target row (`short`: without what it gives, which the open card says); whether it was
+/// clicked.
+fn target_row(
+    ui: &mut Ui,
+    p: &Palette,
+    dark: bool,
+    target: Target,
+    selected: bool,
+    short: bool,
+) -> bool {
     let width = ui.available_width();
+    let mono = egui::TextStyle::Monospace.resolve(ui.style());
+    // the mod row is the As a mod action and shows its key as the other actions do
+    let key = (target == Target::Mod).then(|| {
+        ui.painter().layout_no_wrap(
+            QuickAction::Mod.key().to_string(),
+            mono,
+            p.on_surface_variant,
+        )
+    });
     let mut job = LayoutJob::default();
-    job.wrap.max_width = width - 24.0;
+    job.wrap.max_width = width - 24.0 - key.as_ref().map_or(0.0, |k| k.size().x + 12.0);
     let body = egui::TextStyle::Body.resolve(ui.style());
     let small = egui::TextStyle::Small.resolve(ui.style());
     job.append(
@@ -398,14 +528,19 @@ fn target_row(ui: &mut Ui, p: &Palette, dark: bool, target: Target, selected: bo
             p.on_surface,
         ),
     );
-    job.append(
-        &format!("\n{}", target.explain()),
-        0.0,
-        egui::TextFormat::simple(small, p.on_surface_variant),
-    );
+    if !short {
+        job.append(
+            &format!("\n{}", target.explain()),
+            0.0,
+            egui::TextFormat::simple(small, p.on_surface_variant),
+        );
+    }
     let galley = ui.painter().layout_job(job);
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, galley.size().y + 20.0), Sense::click());
+    let pad = if short { 6.0 } else { 10.0 };
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, galley.size().y + 2.0 * pad),
+        Sense::click(),
+    );
     let corner = CornerRadius::same(12);
     let (fill, edge) = match (dark, selected) {
         (true, true) => (
@@ -425,7 +560,14 @@ fn target_row(ui: &mut Ui, p: &Palette, dark: bool, target: Target, selected: bo
     );
     paint_state_layer(ui, &response, p.on_surface, corner);
     ui.painter()
-        .galley(rect.min + egui::vec2(12.0, 10.0), galley, p.on_surface);
+        .galley(rect.min + egui::vec2(12.0, pad), galley, p.on_surface);
+    if let Some(key) = key {
+        let at = egui::pos2(
+            rect.right() - 12.0 - key.size().x,
+            rect.center().y - key.size().y / 2.0,
+        );
+        ui.painter().galley(at, key, p.on_surface_variant);
+    }
     // the mod row is the As a mod action, by its name and key
     let name = match target {
         Target::Mod => format!("{} ({})", QuickAction::Mod.label(), QuickAction::Mod.key()),
@@ -706,14 +848,207 @@ mod tests {
         state.theme = egui::ThemePreference::Dark;
         // the middle is about 600 px wide here
         let h = harness_sized(state, 0.25, egui::vec2(1000.0, 800.0));
-        let (one, two) = (step(&h, 1), step(&h, 2));
-        assert!(one.width() < 720.0, "{one:?}");
-        assert!(two.top() >= one.bottom(), "{one:?} {two:?}");
+        let steps = [step(&h, 1), step(&h, 2), step(&h, 3)];
+        assert!(steps[0].width() < 720.0, "{steps:?}");
+        for pair in steps.windows(2) {
+            assert!(pair[1].top() >= pair[0].bottom(), "{steps:?}");
+            assert_eq!(pair[1].left(), pair[0].left(), "{steps:?}");
+        }
         // and side by side when there is room
         let h = dark(&f, "game.cia");
-        let (one, two) = (step(&h, 1), step(&h, 2));
-        assert!(two.left() >= one.right(), "{one:?} {two:?}");
-        assert_eq!(one.top(), two.top());
+        let steps = [step(&h, 1), step(&h, 2), step(&h, 3)];
+        for pair in steps.windows(2) {
+            assert!(pair[1].left() >= pair[0].right(), "{steps:?}");
+            assert_eq!(pair[1].top(), pair[0].top(), "{steps:?}");
+        }
+    }
+
+    /// Whether some painted text in `rect` (anywhere when None) reads `text`.
+    fn painted(h: &Harness<'_, GuiState>, text: &str, rect: Option<egui::Rect>) -> bool {
+        h.output().shapes.iter().any(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => {
+                t.galley.text() == text
+                    && rect.is_none_or(|r| r.contains(t.visual_bounding_rect().center()))
+            }
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn a_project_shows_its_result_when_selected_again() {
+        let f = fixture();
+        // a build
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.choose_action(QuickAction::Build);
+        state.run_primary();
+        state.tick();
+        assert!(state.built.is_some());
+        select(&mut state, "game.cia");
+        select(&mut state, "project/");
+        assert_eq!(state.action, Some(QuickAction::Build));
+        let h = wide(state, egui::ThemePreference::Dark);
+        assert_eq!(step_holding(&h, "Built project-build.cia"), 3);
+        // a mod
+        std::fs::write(f.dir.path().join("project/0000/romfs/a.txt"), b"edited").unwrap();
+        let az = tempfile::tempdir().unwrap();
+        let mut state = state_at(&f, "project/");
+        state.settings.azahar_dir = Some(az.path().to_path_buf());
+        state.settings.mod_destination = Some(citrustool::front::settings::ModDestination::Azahar);
+        state.sync_form();
+        state.choose_action(QuickAction::Mod);
+        state.run_primary();
+        state.tick();
+        assert!(state.built.is_some());
+        select(&mut state, "game.cia");
+        select(&mut state, "project/");
+        assert_eq!(state.action, Some(QuickAction::Mod));
+        assert!(matches!(&state.form, Some(Form::Build(r)) if r.target == Target::Mod));
+    }
+
+    fn select(state: &mut GuiState, name: &str) {
+        state.listing.selected = state
+            .listing
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap();
+        state.sync_form();
+    }
+
+    #[test]
+    fn step_headers_fit_beside_an_open_card() {
+        let f = fixture();
+        let mut h = dark(&f, "project/");
+        h.key_press(egui::Key::B);
+        h.run();
+        let chip = h.get_by_label("You are here").rect();
+        assert!(
+            step(&h, 2).contains_rect(chip),
+            "{chip:?} in {:?}",
+            step(&h, 2)
+        );
+        let done = h.get_by_label("Done").rect();
+        assert!(
+            step(&h, 1).contains_rect(done),
+            "{done:?} in {:?}",
+            step(&h, 1)
+        );
+    }
+
+    #[test]
+    fn the_mod_row_shows_its_key() {
+        let f = fixture();
+        let h = dark(&f, "project/");
+        let row = h
+            .get_by_role_and_label(egui::accesskit::Role::Button, &named(QuickAction::Mod))
+            .rect();
+        assert!(painted(&h, "M", Some(row)));
+    }
+
+    #[test]
+    fn the_build_row_names_its_target() {
+        let f = fixture();
+        let mut h = dark(&f, "project/");
+        let row = h
+            .get_by_role_and_label(egui::accesskit::Role::Button, &named(QuickAction::Build))
+            .rect();
+        assert!(painted(&h, "      Build, for the emulator", Some(row)));
+        h.get_by_role_and_label(egui::accesskit::Role::Button, Target::Console.label())
+            .click();
+        h.run();
+        // the row now sits under the open card, below the fold
+        assert_eq!(super::build_text(h.state()), "Build, for the console");
+    }
+
+    #[test]
+    fn light_cards_stand_out_from_their_step() {
+        let f = fixture();
+        let mut h = wide(state_at(&f, "project/"), egui::ThemePreference::Light);
+        h.key_press(egui::Key::B);
+        h.run();
+        let purpose = h
+            .get_by_label("Pack the project into an installable file.")
+            .rect();
+        let step_fill = crate::theme::palette(egui::Theme::Light).container_low;
+        let column = step(&h, 3);
+        let card = h.output().shapes.iter().any(|s| match &s.shape {
+            egui::epaint::Shape::Rect(r) => {
+                column.contains_rect(r.rect)
+                    && r.rect.contains_rect(purpose)
+                    && r.fill != step_fill
+                    && r.fill.a() > 0
+            }
+            _ => false,
+        });
+        assert!(card, "the card has its own tone");
+    }
+
+    /// Every card opens with a real pointer click on its row, and its primary button is inside
+    /// its step at 1440 x 900 (a pointer click there lands).
+    #[test]
+    fn every_card_opens_and_runs_by_pointer() {
+        use citrustool::front::testing::sample_elf;
+        let f = fixture();
+        std::fs::write(f.dir.path().join("hello.elf"), sample_elf()).unwrap();
+        std::fs::write(
+            f.dir.path().join("code.lz"),
+            citrus_core::test_support::BLZ_VECTOR,
+        )
+        .unwrap();
+        for (name, action, primary) in [
+            ("game.cia", QuickAction::Unpack, "Unpack"),
+            ("project/", QuickAction::Build, "Build"),
+            ("project/", QuickAction::Mod, "Send mod"),
+            ("game.cia", QuickAction::Send, "Send"),
+            ("game.cia", QuickAction::Elf, "Export"),
+            ("hello.elf", QuickAction::New, "Create project"),
+            ("code.lz", QuickAction::Decompress, "Decompress"),
+        ] {
+            let mut h = dark(&f, name);
+            h.get_by_role_and_label(egui::accesskit::Role::Button, &named(action))
+                .click();
+            h.run();
+            assert_eq!(h.state().action, Some(action), "{name}");
+            let button = h
+                .get_by_role_and_label(egui::accesskit::Role::Button, primary)
+                .rect();
+            let entry = h.state().listing.selected().unwrap().kind.clone();
+            let at = citrustool::front::path::step_of(&entry, h.state().facts(), action).unwrap();
+            assert!(
+                step(&h, at + 1).contains_rect(button),
+                "{name} {primary}: {button:?}"
+            );
+        }
+        // the pointer runs them too
+        let mut h = dark(&f, "project/");
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Build (B)")
+            .click();
+        h.run();
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Build")
+            .click();
+        h.run();
+        assert!(f.dir.path().join("project-build.cia").is_file());
+        let mut h = dark(&f, "game.cia");
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Unpack")
+            .click();
+        h.run();
+        assert!(f.dir.path().join("game v2.3.0/citrus.toml").is_file());
+        let mut h = dark(&f, "hello.elf");
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Create project")
+            .click();
+        h.run();
+        assert!(f.dir.path().join("hello/citrus.toml").is_file());
+        let mut h = dark(&f, "code.lz");
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Decompress")
+            .click();
+        h.run();
+        assert!(f.dir.path().join("code-decompressed.bin").is_file());
+        let mut h = dark(&f, "game.cia");
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Info (I)")
+            .click();
+        h.run();
+        assert_eq!(h.state().pane, Pane::Report);
     }
 
     #[test]
@@ -740,6 +1075,7 @@ mod tests {
             ("game.cia", "path-game.png"),
             ("project/", "path-project.png"),
             ("notes.txt", "path-file.png"),
+            ("project/", "path-project-build.png"),
         ] {
             let mut h = egui_kittest::Harness::builder()
                 .with_size(egui::vec2(1440.0, 900.0))
@@ -754,6 +1090,10 @@ mod tests {
                     state_at(&f, name),
                 );
             h.run();
+            if png == "path-project-build.png" {
+                h.key_press(egui::Key::B);
+                h.run();
+            }
             h.render().unwrap().save(dir.join(png)).unwrap();
         }
     }

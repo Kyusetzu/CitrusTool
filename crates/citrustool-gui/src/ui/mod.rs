@@ -467,7 +467,7 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
                 .map(|action| format!("{} {}", action.key(), action.label()))
                 .collect();
             keys.extend(["S menu", "K key details", "? shortcuts"].map(String::from));
-            ui.label(RichText::new(keys.join(" · ")).color(p.on_surface_variant));
+            ui.label(RichText::new(keys.join(", ")).color(p.on_surface_variant));
         }
     });
 }
@@ -1431,7 +1431,7 @@ pub(crate) mod tests {
     fn selected_file_name_is_readable_without_hovering() {
         let f = fixture();
         let harness = harness(state_at(&f, "game.cia"));
-        harness.get_by_label("game.cia · Title ID 0004000000ABC000");
+        harness.get_by_label("game.cia, Title ID 0004000000ABC000");
     }
 
     #[test]
@@ -1532,7 +1532,7 @@ pub(crate) mod tests {
         let harness = harness(state_at(&f, "game.cia"));
         for label in [
             "game",
-            "Game · v2.3.0",
+            "Game, v2.3.0",
             "Unpack into a project folder you can edit.",
         ] {
             harness.get_by_label(label);
@@ -3208,7 +3208,7 @@ pub(crate) mod tests {
         harness.get_by_label_contains("S menu");
         assert!(harness.query_by_label_contains("X Unpack").is_none());
         let harness = super::tests::harness(state_at(&f, "project/"));
-        harness.get_by_label_contains("B Build · M As a mod");
+        harness.get_by_label_contains("B Build, M As a mod");
         assert!(harness.query_by_label_contains("V Verify").is_none());
     }
 

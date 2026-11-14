@@ -361,6 +361,9 @@ pub struct GuiState {
     pub keys_count: Option<usize>,
     /// The last successful build.
     pub built: Option<Built>,
+    /// A result just arrived or its card was opened again: the path scrolls the card's end, where
+    /// the result is, into view once.
+    pub reveal_result: bool,
     /// The workbench shows the job card or the report.
     pub pane: Pane,
     /// What the last Setup action did, for the setup sheet.
@@ -530,6 +533,7 @@ impl GuiState {
             default_keys: false,
             keys_count: None,
             built: None,
+            reveal_result: false,
             pane: Pane::Job,
             setup_result: None,
             status: None,
@@ -636,14 +640,6 @@ impl GuiState {
         // a question about another item's mod is dropped with the selection
         self.confirm = None;
         self.action = citrustool::front::path::first_action(&entry.kind);
-        // a project New project just made opens its build card, which says what was created
-        if self
-            .built
-            .as_ref()
-            .is_some_and(|b| b.kind == BuiltKind::New && b.project == entry.path)
-        {
-            self.action = Some(QuickAction::Build);
-        }
         self.elf_output = ExportElfRequest::new(&entry.path)
             .output
             .display()
@@ -674,6 +670,26 @@ impl GuiState {
             }),
             _ => None,
         };
+        // an entry whose last result is still there opens the card that shows it: a build, a
+        // mod, a project New project made, a code export
+        let resumed = self
+            .built
+            .as_ref()
+            .filter(|b| b.project == entry.path)
+            .and_then(|b| match b.kind {
+                BuiltKind::File | BuiltKind::New => Some(QuickAction::Build),
+                BuiltKind::Mod => Some(QuickAction::Mod),
+                BuiltKind::Elf => Some(QuickAction::Elf),
+                BuiltKind::Plain => None,
+            })
+            .filter(|a| quick_actions(&entry.kind, self.elf_allowed).contains(a));
+        if let Some(action) = resumed {
+            self.action = Some(action);
+            self.reveal_result = true;
+            if action == QuickAction::Mod {
+                self.choose_target(Target::Mod);
+            }
+        }
     }
 
     /// Switches to `theme` and remembers it; a theme that cannot be remembered still applies.
@@ -1187,7 +1203,10 @@ impl GuiState {
         }
         match &result {
             // a send or a connection test has no result card: the last build's stays
-            Ok(outcome) if outcome.failure.is_none() && building.is_some() => self.built = building,
+            Ok(outcome) if outcome.failure.is_none() && building.is_some() => {
+                self.built = building;
+                self.reveal_result = true;
+            }
             // a failed build shows no earlier result
             _ if building.is_some() => self.built = None,
             _ => {}

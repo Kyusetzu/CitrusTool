@@ -146,7 +146,8 @@ pub fn row_texts(entry: &citrustool::front::listing::Entry) -> (String, Option<S
     (name, detail)
 }
 
-/// What a library row shows: `row_texts` with the parts of the detail line joined by commas.
+/// What a library row and the editor's head show: `row_texts` with the parts of the detail line
+/// joined by commas.
 pub(super) fn library_texts(entry: &citrustool::front::listing::Entry) -> (String, Option<String>) {
     let (name, detail) = row_texts(entry);
     (name, detail.map(|d| d.replace(" · ", ", ")))

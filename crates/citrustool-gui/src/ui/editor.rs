@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Align, CornerRadius, FontFamily, Frame, Layout, Margin, RichText, Ui};
 
-use super::list::row_texts;
+use super::list::library_texts;
 use super::report;
 use super::{
     BROWSE_WIDTH, PILL, file_name, filled, outlined, paint_state_layer, palette, segmented,
@@ -35,30 +35,39 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
         report::report(ui, state, None);
         return;
     };
-    let (name, detail) = row_texts(&entry);
+    let (name, detail) = library_texts(&entry);
     // an entry on a path returns to it; folders and unreadable files have no actions to return to
     let on_path = path::scenario(&entry.kind).is_some();
     let wide = on_path && state.pane == Pane::Job;
     let wide = state.action.filter(|a| wide && path::is_wide(*a));
+    // a wide view lies over the path: the way back sits at the right of the title, inside the
+    // title's own height, so the view below sits where it always did
+    let back_width = if wide.is_some() { BACK_WIDTH } else { 0.0 };
+    let title = ui
+        .allocate_ui(
+            egui::vec2((ui.available_width() - back_width).max(0.0), 0.0),
+            |ui| ui.add(egui::Label::new(RichText::new(name).heading()).truncate()),
+        )
+        .response
+        .rect;
     if wide.is_some() {
-        // a wide view lies over the path: the way back sits beside the title
-        egui::Sides::new().shrink_left().truncate().show(
-            ui,
-            |ui| {
-                ui.add(egui::Label::new(RichText::new(name).heading()).truncate());
-            },
-            |ui| {
-                if ui
-                    .add(outlined(&p, "Back to the path"))
-                    .on_hover_text("Esc")
-                    .clicked()
-                {
-                    state.back_to_the_path();
-                }
-            },
+        let at = egui::Rect::from_min_max(
+            egui::pos2(ui.max_rect().right() - back_width + 8.0, title.top()),
+            egui::pos2(ui.max_rect().right(), title.bottom()),
         );
-    } else {
-        ui.add(egui::Label::new(RichText::new(name).heading()).truncate());
+        // a child that does not move the editor's cursor
+        let mut back = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(at)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        if back
+            .add(outlined(&p, "Back to the path").small())
+            .on_hover_text("Esc")
+            .clicked()
+        {
+            state.back_to_the_path();
+        }
     }
     let changed = state
         .files
@@ -69,7 +78,7 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
         (Some(detail), Some(n)) => {
             ui.label(
                 RichText::new(format!(
-                    "{detail} · {} changed since unpacking",
+                    "{detail}, {} changed since unpacking",
                     citrustool::deliver::files_text(n)
                 ))
                 .color(p.on_surface_variant),
@@ -176,6 +185,9 @@ pub(super) fn action_card(
         QuickAction::Info | QuickAction::Verify => run_card(ui, p, state, action, in_path),
     }
 }
+
+/// The room "Back to the path" takes at the right of the title.
+const BACK_WIDTH: f32 = 132.0;
 
 /// The action's title and what it does, at the top of its card.
 pub(super) fn action_head(ui: &mut Ui, p: &Palette, title: &str, purpose: &str) {
@@ -481,7 +493,7 @@ pub(super) fn path_row(
 /// The selected entry's file name, and its title ID when known.
 fn file_line(entry: &citrustool::front::listing::Entry) -> String {
     match entry.title.as_ref().and_then(|t| t.title_id) {
-        Some(id) => format!("{} · Title ID {id:016X}", entry.name),
+        Some(id) => format!("{}, Title ID {id:016X}", entry.name),
         None => entry.name.clone(),
     }
 }
