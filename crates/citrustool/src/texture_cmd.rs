@@ -102,10 +102,15 @@ pub fn run_import(dir: &Path, folder_path: &Path, apply: bool) -> Result<()> {
     print(import_textures(dir, folder_path, apply)?)
 }
 
-pub fn run_restore(dir: &Path, file: &str) -> Result<()> {
+/// Puts a changed file back.
+pub fn restore_texture(dir: &Path, file: &str) -> Result<String> {
     let project = open(dir)?;
     let also = crate::front::other_original(dir, file, "CitrusTool-Texture");
-    print(restore_line(file, project.restore(file)?, also))
+    Ok(restore_line(file, project.restore(file)?, also))
+}
+
+pub fn run_restore(dir: &Path, file: &str) -> Result<()> {
+    print(restore_texture(dir, file)?)
 }
 
 fn unit(c: char) -> Result<u16> {
