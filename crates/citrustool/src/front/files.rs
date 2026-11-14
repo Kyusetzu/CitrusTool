@@ -375,6 +375,25 @@ mod tests {
     }
 
     #[test]
+    fn filter_combines_query_and_category() {
+        let out = filter_tree(&sample(), "o", Some(Category::Texture));
+        let files = flatten(&out);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "romfs/Gfx/Logo.bclim");
+        assert!(filter_tree(&sample(), "hello", Some(Category::Texture)).is_empty());
+    }
+
+    #[test]
+    fn an_empty_folder_never_shows_under_a_query() {
+        let tree = vec![
+            dir("hollow", vec![]),
+            dir("hollow2", vec![dir("deep", vec![])]),
+        ];
+        assert!(filter_tree(&tree, "hollow", None).is_empty());
+        assert!(filter_tree(&tree, "", Some(Category::Text)).is_empty());
+    }
+
+    #[test]
     fn filter_is_case_insensitive() {
         assert_eq!(flatten(&filter_tree(&sample(), "LOGO", None)).len(), 1);
         assert_eq!(flatten(&filter_tree(&sample(), "gfx/", None)).len(), 1);

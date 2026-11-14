@@ -317,8 +317,15 @@ pub enum View {
     Code,
 }
 
-/// What the "?" of a file view says, simple or expert.
+/// Whether the view has an expert window; Plain, Bytes and Code have only one view.
+pub fn has_expert(view: View) -> bool {
+    !matches!(view, View::Plain | View::Bytes | View::Code)
+}
+
+/// What the "?" of a file view says, simple or expert. Views without an expert view answer the
+/// simple text for both.
 pub fn explain_view(view: View, expert: bool) -> Explanation {
+    let expert = expert && has_expert(view);
     let (title, body) = match (view, expert) {
         (View::Text, false) => (
             "Text",
@@ -330,59 +337,47 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
         ),
         (View::Texture, false) => (
             "Textures",
-            "This view shows the images of the file. Replace swaps an image for a PNG of the same size, and Save writes the result back into the project. Nothing changes in the game until you build.",
+            "This view shows the images of the file. Export writes them as PNG files into a folder, and Import reads changed PNG files back, with a check before Apply. Restore original brings the first version of the file back, and Expert view opens a window to look at each image closely.",
         ),
         (View::Texture, true) => (
             "Textures, expert",
-            "The expert window lists every image with its format, size and mip levels. You can export or import whole folders of PNG files and look at a dry run first. Save writes the changes back into the project file.",
+            "The expert window lists the textures of the file and shows one at a time, by color channel, zoom and mip level. It is for looking closely, while Export and Import stay in the Files view. Nothing changes in the game until you build.",
         ),
         (View::Layout, false) => (
             "Layouts",
-            "This view draws the screens stored in the archive and plays their animations. You can change names, widths and colors of panes and press Save to write them into the project. Whether the game shows the change is decided by the game.",
+            "This view draws the screen stored in the file and plays its animations. You can change the background, save a picture or an animation, and use Restore original. Edits are made in the expert window.",
         ),
         (View::Layout, true) => (
             "Layouts, expert",
-            "The expert window adds the pane tree, the animations and the images the layout uses. Changes are patched into the file, and Save writes it back into the project. The game has the last word on whether it shows them.",
+            "The expert window has the tabs View, Tree, Edit and Info. Edit changes position, size, opacity, visibility and colors of a pane, and Save to project writes the file. Whether the game shows a change is decided by the game.",
         ),
         (View::Audio, false) => (
             "Audio",
-            "This view plays the sound of the file and draws its wave. Replace swaps a sound for a WAV, FLAC, OGG or MP3, converted to the rate and channels of the original. Save writes the result back into the project.",
+            "This view plays the sound and draws its wave. Export writes sounds as WAV files into a folder, and Import reads changed WAV files back, with a check before Apply. Restore original brings the first version back, and Expert view opens a window for one sound.",
         ),
         (View::Audio, true) => (
             "Audio, expert",
-            "The expert window adds the items of a sound archive, its groups, and the loop and trim settings. You can export or import whole folders of WAV files and look at a dry run first. Save writes the changes back into the project file.",
+            "The expert window plays one sound and lets you set trim, loop markers and gain, then Apply edits writes them into the file. Import file replaces the sound with a WAV, FLAC, OGG or MP3, converted to its rate and channels. Reset edits forgets what you set.",
         ),
         (View::Model, false) => (
             "Models",
-            "This view draws the model and plays its animations. You can look at it from all sides and change its colors. Save to project writes the changes back, and nothing changes in the game until you build.",
+            "This view draws the model, and you can pick an animation, a camera and a view. Save picture, Save animation and Save frames write images to disk. Edits are made in the expert window, and Restore original brings the first version back.",
         ),
         (View::Model, true) => (
             "Models, expert",
-            "The expert window adds the materials, the skeleton, the animations and the edit tab. The edit tab changes colors and visibility, or brings a mesh in from a glTF file. Whether the game accepts a grown file only the emulator shows.",
+            "The expert window has the tabs View, Light, Maps, Edit, Export and Info. Edit changes colors and visibility, and Import mesh brings in a glTF file, then Save to project writes the file. Whether the game accepts a grown file only the emulator shows.",
         ),
-        (View::Plain, false) => (
+        (View::Plain, _) => (
             "Plain text",
-            "This view shows the file as text that you can read and edit. Save writes the text back into the project. Nothing changes in the game until you build.",
+            "This view shows the file as text that you can edit. Save to project writes the text into the project, and Restore original brings the first version back. Nothing changes in the game until you build.",
         ),
-        (View::Plain, true) => (
-            "Plain text, expert",
-            "The expert view shows the same text with its size and where it sits in the project. Save writes your edits back into the project file. Take care with files the game reads strictly.",
-        ),
-        (View::Bytes, false) => (
+        (View::Bytes, _) => (
             "Bytes",
-            "No tool knows this kind of file, so it is shown as raw bytes. You can change bytes, but the file keeps its length. Save writes the change back into the project.",
+            "No tool knows this kind of file, so it is shown as raw bytes. You can change bytes, but the file keeps its length. Write puts the change into the project.",
         ),
-        (View::Bytes, true) => (
-            "Bytes, expert",
-            "The hex editor shows offsets, bytes and text side by side, and you can search for values. Edits overwrite bytes in place, so the length of the file never changes. Save writes the file back into the project.",
-        ),
-        (View::Code, false) => (
+        (View::Code, _) => (
             "Code",
-            "This is the program code of the game, which has no editor. Export it as an ELF file to read it in Ghidra. The project itself stays as it is.",
-        ),
-        (View::Code, true) => (
-            "Code, expert",
-            "The code is exported with the segments of the ExHeader as an ARM ELF file. Open that file in Ghidra to read the program. CitrusTool does not change the code in the project.",
+            "This is the program code of the game, which has no editor. Code for Ghidra exports the ExeFS code as an ELF file, and Module for Ghidra does the same for a CRO module. The project itself stays as it is.",
         ),
     };
     Explanation { title, body }
@@ -719,6 +714,19 @@ mod tests {
                 let n = e.body.matches('.').count();
                 assert!((2..=4).contains(&n), "{v:?} {expert}: {n} sentences");
             }
+        }
+    }
+
+    #[test]
+    fn plain_bytes_and_code_have_no_expert_view() {
+        use View::*;
+        for v in [Plain, Bytes, Code] {
+            assert!(!has_expert(v));
+            assert_eq!(explain_view(v, true), explain_view(v, false));
+        }
+        for v in [Text, Texture, Layout, Audio, Model] {
+            assert!(has_expert(v));
+            assert_ne!(explain_view(v, true), explain_view(v, false));
         }
     }
 
