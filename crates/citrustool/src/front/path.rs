@@ -100,26 +100,25 @@ pub fn steps(kind: &EntryKind, facts: Facts) -> Option<[PathStep; 3]> {
     };
     Some(match kind {
         EntryKind::Title(k) if extractable(*k) => {
-            let step3 = if *k == FileKind::Cia {
-                "Nothing to build yet. You can send the CIA to the 3DS unchanged."
+            let step3 = match k {
+                FileKind::Cia => "Nothing to build yet. You can send the CIA to the 3DS unchanged.",
+                FileKind::Ncch | FileKind::Ncsd => "Unpack first; then build a CIA and send it.",
+                _ => "Nothing to build from this file yet.",
+            };
+            let step2 = if matches!(k, FileKind::Cia | FileKind::Ncch | FileKind::Ncsd) {
+                "Once it is unpacked: texts, textures, sounds and models, each in its tool."
             } else {
-                "Unpack first; then build a CIA and send it."
+                "Unpacking gives you its files; there is no project to change yet."
             };
             [
                 step(
                     "Unpack",
                     Current,
-                    "Unpack it into a project folder you can change.",
+                    "Unpack it into a folder of files.",
                     pick(&[Unpack, Info, Verify]),
                     None,
                 ),
-                step(
-                    "Change",
-                    Later,
-                    "Once it is unpacked: texts, textures, sounds and models, each in its tool.",
-                    pick(&[Elf]),
-                    None,
-                ),
+                step("Change", Later, step2, pick(&[Elf]), None),
                 step("Build and send", Later, step3, pick(&[Send]), None),
             ]
         }
@@ -276,22 +275,27 @@ pub fn stand(kind: &EntryKind) -> Option<&'static str> {
 
 /// The explanation of an entry's scenario and current step.
 pub fn explain(kind: &EntryKind) -> Option<Explanation> {
-    Some(match scenario(kind)? {
-        Scenario::Game => Explanation {
+    Some(match (scenario(kind)?, kind) {
+        (Scenario::Game, EntryKind::Title(k)) if !extractable(*k) => Explanation {
+            title: "A file to inspect",
+            body: "This file is inspected, not unpacked. Info shows what is in it and Verify \
+                   checks its hashes and signatures. Nothing in it is changed or built.",
+        },
+        (Scenario::Game, _) => Explanation {
             title: "A game or title",
-            body: "Unpack it into a project folder first; the unpacked project is what you change. \
+            body: "Unpack it first; what you unpack is what you change. \
                    An update is a project of its own: the game reads the base and the update as \
                    separate archives and picks each file from one of them.",
         },
-        Scenario::Project => Explanation {
+        (Scenario::Project, _) => Explanation {
             title: "An unpacked project",
             body: "This is the step where you change things: texts, textures, sounds and models, \
                    each in its own tool. When you are done, build it and choose where it should run.",
         },
-        Scenario::Foreign => Explanation {
+        (Scenario::Foreign, _) => Explanation {
             title: "A file from elsewhere",
-            body: "This file did not come from an unpacked title. Nothing enters a project until \
-                   you choose where it should go.",
+            body: "This file did not come from an unpacked title. CitrusTool does not put it into \
+                   a project yet. Use the actions of its steps where there are any.",
         },
     })
 }
@@ -479,6 +483,45 @@ mod tests {
     }
 
     #[test]
+    fn texts_say_only_what_exists() {
+        let t = |k| steps(&EntryKind::Title(k), NONE).unwrap();
+        let build_cia = "Unpack first; then build a CIA and send it.";
+        for k in [FileKind::Ncch, FileKind::Ncsd] {
+            assert_eq!(t(k)[2].body, build_cia);
+        }
+        for k in [
+            FileKind::ExeFs,
+            FileKind::RomFs,
+            FileKind::Ivfc,
+            FileKind::Firm,
+        ] {
+            let s = t(k);
+            assert_eq!(s[2].body, "Nothing to build from this file yet.", "{k}");
+            assert!(!s[1].body.contains("textures"), "{k}");
+        }
+        for k in [FileKind::Cia, FileKind::Ncch, FileKind::Ncsd] {
+            assert!(t(k)[1].body.contains("textures"), "{k}");
+        }
+        for k in [FileKind::Tmd, FileKind::Ticket, FileKind::Smdh] {
+            let e = explain(&EntryKind::Title(k)).unwrap();
+            assert!(!e.body.contains("Unpack"), "{k}");
+            assert!(e.body.contains("Info"), "{k}");
+        }
+        let game = explain(&EntryKind::Title(FileKind::Cia)).unwrap();
+        assert!(game.body.contains("update is a project of its own"));
+        let foreign = explain(&EntryKind::Other).unwrap();
+        assert!(foreign.body.contains("does not put it into a project yet"));
+        assert!(!foreign.body.contains("choose"));
+        // the Check and Elf steps say what they do, or are deliberately empty
+        let c = t(FileKind::Tmd);
+        assert_eq!(c[1].body, "This file is not changed.");
+        assert_eq!(c[2].body, "Nothing to build from this file.");
+        let e = steps(&EntryKind::Elf, NONE).unwrap();
+        assert_eq!(e[1].body, "Once it is a project, change its files.");
+        assert_eq!(e[2].body, "Then build it as a CIA and send it.");
+    }
+
+    #[test]
     fn facts_add_their_actions() {
         let cia = EntryKind::Title(FileKind::Cia);
         assert_eq!(steps(&cia, BOTH).unwrap()[1].actions, [Elf]);
@@ -579,7 +622,8 @@ mod tests {
         for kind in kinds() {
             if let Some(e) = explain(&kind) {
                 assert!(!e.title.contains('\u{b7}') && !e.body.contains('\u{b7}'));
-                assert!(e.body.split(". ").count() <= 5 && !e.body.is_empty());
+                let n = e.body.matches('.').count();
+                assert!((2..=4).contains(&n), "{kind:?}: {n} sentences");
             }
             for f in all_facts() {
                 for st in steps(&kind, f).into_iter().flatten() {
