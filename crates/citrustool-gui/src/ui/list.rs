@@ -196,10 +196,17 @@ pub(super) fn folder_list(ui: &mut Ui, state: &mut GuiState) {
         for line in &lines[first..end.max(first)] {
             let i = match *line {
                 Line::Header(group) => {
-                    let (rect, _) = ui.allocate_exact_size(
+                    let (rect, response) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), HEADER_HEIGHT),
                         egui::Sense::hover(),
                     );
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::accesskit::Role::Heading,
+                            true,
+                            group.title(),
+                        )
+                    });
                     ui.painter().text(
                         egui::pos2(rect.left() + 12.0, rect.bottom() - 4.0),
                         egui::Align2::LEFT_BOTTOM,
@@ -213,11 +220,10 @@ pub(super) fn folder_list(ui: &mut Ui, state: &mut GuiState) {
             };
             let entry = &state.listing.entries[i];
             let selected = state.listing.selected == i;
-            let (rect, response) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), pitch),
-                egui::Sense::click(),
-            );
-            let rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), row));
+            // the click rect is the row; the gap below it is spaced, not clickable
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), row), egui::Sense::click());
+            ui.add_space(pitch - row);
             // the selection shows by tone and outline; the only ink fill stays the primary action
             if selected {
                 ui.painter().rect(
@@ -313,6 +319,10 @@ mod tests {
             (Parent, Group::Folders),
             (Folder, Group::Folders),
             (Project, Group::Projects),
+            (
+                Title(citrus_core::detect::FileKind::Cia),
+                Group::GamesAndUpdates,
+            ),
             (Elf, Group::Other),
             (Code, Group::Other),
             (ExportedCode, Group::Other),
@@ -330,12 +340,18 @@ mod tests {
             entry(EntryKind::Other),
             entry(EntryKind::Folder),
             entry(EntryKind::Other),
+            entry(EntryKind::Title(citrus_core::detect::FileKind::Cia)),
+            entry(EntryKind::Project),
         ];
         assert_eq!(
             lines(&entries),
             vec![
                 Line::Header(Group::Folders),
                 Line::Entry(1),
+                Line::Header(Group::Projects),
+                Line::Entry(4),
+                Line::Header(Group::GamesAndUpdates),
+                Line::Entry(3),
                 Line::Header(Group::Other),
                 Line::Entry(0),
                 Line::Entry(2),

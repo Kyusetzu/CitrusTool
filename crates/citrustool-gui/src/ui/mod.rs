@@ -1067,8 +1067,58 @@ pub(crate) mod tests {
         let harness = harness(state_at(&f, "game.cia"));
         harness.get_by_label("Folder path");
         harness.get_by_label("Open folder");
-        // the group headers are painted, not nodes: the rows carry the selection
-        assert!(harness.query_by_label("Games and updates").is_none());
+    }
+
+    #[test]
+    fn group_headers_are_nodes_in_display_order() {
+        use egui_kittest::kittest::NodeT;
+        let f = fixture();
+        let state = state_at(&f, "..");
+        let expected: Vec<&str> = list::lines(&state.listing.entries)
+            .into_iter()
+            .filter_map(|l| match l {
+                list::Line::Header(g) => Some(g.title()),
+                list::Line::Entry(_) => None,
+            })
+            .collect();
+        let harness = harness(state);
+        let found: Vec<String> = harness
+            .query_all_by_role(egui::accesskit::Role::Heading)
+            .filter_map(|n| n.accesskit_node().label())
+            .collect();
+        assert!(found.len() >= 2, "{found:?}");
+        assert_eq!(found[..], expected[..found.len()], "{found:?}");
+    }
+
+    #[test]
+    fn the_long_path_is_edited_in_full() {
+        let f = fixture();
+        let mut state = state_at(&f, "game.cia");
+        // a path far longer than the field
+        let deep = f.dir.path().join("a".repeat(120));
+        std::fs::create_dir(&deep).unwrap();
+        state.open(deep.clone());
+        let full = deep.display().to_string();
+        let mut harness = harness(state);
+        // unfocused, the shortened path is a label, not an edit field
+        assert!(
+            harness
+                .query_all_by_role(egui::accesskit::Role::TextInput)
+                .all(|n| egui_kittest::kittest::NodeT::accesskit_node(&n)
+                    .label()
+                    .as_deref()
+                    != Some("Folder path"))
+        );
+        harness.get_by_label("Folder path").focus();
+        harness.run();
+        assert!(harness.get_by_label("Folder path").is_focused());
+        assert_eq!(harness.state().path_input, full);
+        let id = egui::Id::unique("library_folder_path");
+        let range = egui::TextEdit::load_state(&harness.ctx, id)
+            .and_then(|s| s.cursor.char_range())
+            .expect("the cursor is set");
+        assert!(range.primary.index.0 <= full.chars().count());
+        assert!(range.secondary.index.0 <= full.chars().count());
     }
 
     #[test]
@@ -2372,9 +2422,7 @@ pub(crate) mod tests {
         let f = fixture();
         let mut harness = harness(state_at(&f, "game.cia"));
         search_for(&mut harness, "keys/");
-        // the hit, named by its file and what it is (the list scrolls to the selection, so the
-        // row of "keys/" may be out of view)
-        harness.get_by_label_contains("keys/").click();
+        harness.get_by_label("Search result: keys/").click();
         harness.run();
         assert_eq!(harness.state().listing.selected().unwrap().name, "keys/");
     }
@@ -2437,7 +2485,8 @@ pub(crate) mod tests {
         harness.step();
         assert!(!harness.state().search.open);
         harness.run();
-        assert!(!harness.get_by_label("Search").is_focused());
+        // the next widget in the tab order holds the focus: the key status
+        assert!(harness.get_by_label_contains("Keys ready").is_focused());
     }
 
     #[test]

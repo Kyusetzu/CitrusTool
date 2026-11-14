@@ -19,27 +19,53 @@ fn header(ui: &mut Ui, state: &mut GuiState) {
         let spacing = ui.spacing().item_spacing.x;
         let width = (ui.available_width() - CHANGE_WIDTH - spacing).max(60.0);
         let font = egui::TextStyle::Monospace.resolve(ui.style());
-        let full = state.listing.dir.display().to_string();
         let id = egui::Id::unique("library_folder_path");
-        let focused = ui.memory(|m| m.has_focus(id));
-        if !focused {
-            state.path_input = shorten_start(ui, &full, &font, width - 12.0);
-        }
-        let field = ui.add(
-            egui::TextEdit::singleline(&mut state.path_input)
-                .id(id)
-                .font(font)
-                .text_color(p.on_surface_variant)
-                .desired_width(width),
-        );
-        field.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Folder path")
-        });
-        if field.gained_focus() {
-            state.path_input = full;
-        }
-        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            state.open_typed();
+        let editing_key = id.with("editing");
+        let editing = ui
+            .data(|d| d.get_temp::<bool>(editing_key))
+            .unwrap_or(false);
+        if editing {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut state.path_input)
+                    .id(id)
+                    .font(font)
+                    .text_color(p.on_surface_variant)
+                    .desired_width(width),
+            );
+            field.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Folder path")
+            });
+            if field.lost_focus() {
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    state.open_typed();
+                }
+                ui.data_mut(|d| d.insert_temp(editing_key, false));
+            }
+        } else {
+            // the shortened path is only painted; the edit field always holds the full path
+            let full = state.listing.dir.display().to_string();
+            let shown = shorten_start(ui, &full, &font, width - 16.0);
+            let (rect, label) =
+                ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::click());
+            label.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, "Folder path")
+            });
+            ui.painter().rect_filled(rect, 6, p.container_high);
+            ui.painter().text(
+                egui::pos2(rect.left() + 8.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                shown,
+                font,
+                p.on_surface_variant,
+            );
+            let reached = ui.memory(|m| m.has_focus(label.id));
+            if label.clicked() || reached {
+                state.path_input = full;
+                ui.data_mut(|d| d.insert_temp(editing_key, true));
+                ui.memory_mut(|m| m.request_focus(id));
+                ui.request_repaint();
+            }
+            label.on_hover_text(state.listing.dir.display().to_string());
         }
         let change = ui
             .add(egui::Button::new("Change…").min_size(egui::vec2(CHANGE_WIDTH, 0.0)))

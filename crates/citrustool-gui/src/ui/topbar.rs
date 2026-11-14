@@ -240,10 +240,14 @@ fn search(ui: &mut Ui, state: &mut GuiState) {
                             }
                             Hit::Action(a) => (a.label().to_string(), "Action".to_string()),
                         };
-                        let row = egui::Button::selectable(at == cursor, name)
+                        let row = egui::Button::selectable(at == cursor, name.clone())
                             .right_text(RichText::new(note).color(p.on_surface_variant))
                             .truncate();
                         let row = ui.add_sized([ui.available_width(), 28.0], row);
+                        let label = format!("Search result: {name}");
+                        row.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, &label)
+                        });
                         hit_ids.push(row.id);
                         if row.clicked() {
                             chosen = Some(*hit);
