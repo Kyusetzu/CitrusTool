@@ -564,7 +564,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     if holder == Holder::Archive {
         ui.label(RichText::new(&item.name).family(FontFamily::Name(MEDIUM.into())));
     }
-    ui.label(RichText::new(item.facts()).color(p.on_surface_variant));
+    ui.label(RichText::new(item.facts_list()).color(p.on_surface_variant));
     if let Some(users) = used_by(&item) {
         ui.add(
             egui::Label::new(RichText::new(users).small().color(p.on_surface_variant)).truncate(),
@@ -845,7 +845,7 @@ fn expert_detail(
         return;
     };
     ui.label(RichText::new(&item.name).family(FontFamily::Name(MEDIUM.into())));
-    ui.label(RichText::new(item.facts()).color(p.on_surface_variant));
+    ui.label(RichText::new(item.facts_list()).color(p.on_surface_variant));
     if let Some(users) = used_by(&item) {
         ui.add(egui::Label::new(RichText::new(users).small().color(p.on_surface_variant)).wrap());
     }
@@ -1192,7 +1192,7 @@ mod tests {
         harness.get_by_label("town.bcstm").click();
         harness.run();
         harness.get_by_label("Music stream");
-        harness.get_by_label_contains("2 channels · 1 track · 32,728 Hz");
+        harness.get_by_label_contains("2 channels, 1 track, 32,728 Hz");
         harness.get_by_label("Play").click();
         harness.run();
         assert_eq!(

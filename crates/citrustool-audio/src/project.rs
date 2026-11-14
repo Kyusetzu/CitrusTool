@@ -160,6 +160,11 @@ impl AudioItem {
         parts.join(" · ")
     }
 
+    /// [`AudioItem::facts`] as a list with commas, for the GUI.
+    pub fn facts_list(&self) -> String {
+        self.facts().replace(" · ", ", ")
+    }
+
     /// The channel layout an import is converted to.
     pub fn layout(&self) -> Layout {
         Layout {
@@ -925,6 +930,10 @@ pub(crate) mod tests {
         assert_eq!(
             stream[0].facts(),
             "2 channels · 1 track · 32,728 Hz · 0.9 s · loops 0.4 s–0.9 s"
+        );
+        assert_eq!(
+            stream[0].facts_list(),
+            "2 channels, 1 track, 32,728 Hz, 0.9 s, loops 0.4 s–0.9 s"
         );
         let waves = p.items(ARCHIVE).unwrap();
         assert_eq!(waves.len(), 6);
