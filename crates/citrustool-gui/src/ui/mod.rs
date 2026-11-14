@@ -319,13 +319,25 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
     }
     let blocked = state.sheet.is_some() || state.menu_open || state.confirm.is_some();
     // Ctrl K reaches the search from anywhere, a text field included
-    if !blocked
-        && ui
-            .ctx()
-            .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
-    {
+    // consumed even when blocked, so no text field in a sheet takes it for "delete to the end"
+    let ctrl_k = ui
+        .ctx()
+        .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K));
+    if ctrl_k && !blocked {
         ui.ctx()
             .memory_mut(|m| m.request_focus(topbar::search_id()));
+    }
+    // Esc closes an open search and is spent on that
+    if !blocked
+        && state.search.open
+        && ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        state.search = Default::default();
+        ui.ctx()
+            .memory_mut(|m| m.surrender_focus(topbar::search_id()));
+        return;
     }
     if blocked || ui.ctx().text_edit_focused() {
         return;
@@ -2382,8 +2394,53 @@ pub(crate) mod tests {
         let mut harness = harness(state_at(&f, "game.cia"));
         search_for(&mut harness, "game");
         harness.key_press(egui::Key::Tab);
+        // the very frame of the press: the popup is closed and the path field has the focus
+        harness.step();
+        assert!(!harness.state().search.open);
+        harness.run();
+        assert!(harness.get_by_label("Folder path").is_focused());
+    }
+
+    #[test]
+    fn escape_closing_the_search_leaves_the_pane_alone() {
+        let f = fixture();
+        let mut state = state_at(&f, "game.cia");
+        state.sync_form();
+        state.choose_action(citrustool::front::actions::QuickAction::Info);
+        state.tick();
+        assert_eq!(state.pane, crate::state::Pane::Report);
+        state.search.text = "game".into();
+        state.search.open = true;
+        let mut harness = harness(state);
+        harness.key_press(egui::Key::Escape);
         harness.run();
         assert!(!harness.state().search.open);
+        assert_eq!(harness.state().pane, crate::state::Pane::Report);
+    }
+
+    #[test]
+    fn ctrl_k_is_spent_while_a_sheet_is_open() {
+        let f = fixture();
+        let mut state = state_at(&f, "game.cia");
+        state.sheet = Some(Sheet::Console);
+        state.settings.console = Some("10.0.0.5".into());
+        let mut harness = harness(state);
+        harness.get_by_label("Address").focus();
+        harness.run();
+        harness.key_press(egui::Key::Home);
+        harness.run();
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        harness.key_press_modifiers(ctrl, egui::Key::K);
+        harness.run();
+        assert_eq!(
+            harness.state().settings.console.as_deref(),
+            Some("10.0.0.5")
+        );
+        assert!(!search_focused(&harness));
     }
 
     #[test]
