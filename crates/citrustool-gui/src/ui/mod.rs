@@ -10,6 +10,7 @@ mod files;
 mod hex;
 pub use hex::OpenHex;
 mod flow;
+mod ground;
 mod layout;
 mod list;
 mod menu;
@@ -144,6 +145,9 @@ fn segmented<T: Copy + PartialEq>(
 
 /// Draws `state` into `ui` and applies what the user clicked, typed or dropped.
 pub fn draw(ui: &mut Ui, state: &mut GuiState) {
+    if ui.visuals().dark_mode {
+        ground::paint_ground(ui.ctx());
+    }
     input(ui, state);
     state.sync_form();
     let p = palette(ui);
@@ -383,6 +387,62 @@ pub(crate) mod tests {
             .unwrap();
         state.reread_keys();
         state
+    }
+
+    fn ground_meshes(
+        h: &Harness<'static, GuiState>,
+        id: egui::TextureId,
+    ) -> Vec<eframe::egui::Rect> {
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Mesh(m) if m.texture_id == id => Some(m.calc_bounds()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dark_theme_paints_the_ground() {
+        let f = fixture();
+        let mut state = state_at(&f, "..");
+        state.theme = egui::ThemePreference::Dark;
+        let h = harness(state);
+        let id = ground::ground_texture(&h.ctx).id();
+        let bounds = ground_meshes(&h, id);
+        assert!(!bounds.is_empty());
+        let covered = bounds.iter().fold(bounds[0], |a, b| a.union(*b));
+        assert!(covered.contains_rect(h.ctx.content_rect()));
+    }
+
+    #[test]
+    fn light_theme_paints_no_ground() {
+        let f = fixture();
+        let mut h = harness(state_at(&f, ".."));
+        // the first frames are dark and made the texture; once light, nothing draws it
+        let id = ground::cached_ground(&h.ctx)
+            .expect("dark frames made the ground")
+            .id();
+        assert!(!ground_meshes(&h, id).is_empty());
+        h.ctx.set_theme(egui::Theme::Light);
+        h.run();
+        assert!(ground_meshes(&h, id).is_empty());
+    }
+
+    #[test]
+    fn ground_texture_follows_the_pixel_density() {
+        let f = fixture();
+        let mut state = state_at(&f, "..");
+        state.theme = egui::ThemePreference::Dark;
+        let mut h = harness(state);
+        let one = ground::ground_texture(&h.ctx);
+        assert_eq!(one.size(), [512, 512]);
+        h.set_pixels_per_point(2.0);
+        h.run();
+        let two = ground::ground_texture(&h.ctx);
+        assert_eq!(two.size(), [1024, 1024]);
+        assert_ne!(one.id(), two.id());
     }
 
     #[test]
