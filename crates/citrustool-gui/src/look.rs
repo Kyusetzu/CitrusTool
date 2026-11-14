@@ -2,6 +2,16 @@
 
 use eframe::egui::{Color32, ColorImage};
 
+/// feDiffuseLighting-style surface scale of the height field.
+const SURFACE_SCALE: f32 = 1.5;
+/// Contrast of the lit layer before it is overlaid, so the pores read at the 4 px base frequency.
+const LIGHT_GAIN: f32 = 2.0;
+/// Opacity of the whole juice-cell layer.
+const JUICE_LAYER: f32 = 0.10;
+/// Opacity of the cell outline (full white) and of the cell fill inside the layer.
+const JUICE_STROKE: f32 = 1.0;
+const JUICE_FILL: f32 = 0.025;
+
 /// Colour, radius and shadow tokens of the dark look.
 pub struct Look;
 
@@ -114,17 +124,19 @@ fn overlay(base: f32, top: f32) -> f32 {
     }
 }
 
-/// Alpha of the juice cells at one pixel (stroke 0.10, fill 0.025), wrapping at the tile edge.
+/// Alpha of the juice cells at one pixel, wrapping at the tile edge. The layer is at
+/// `JUICE_LAYER` (0.10), so the effective alphas are 0.10 for the stroke and 0.0025 for the fill.
 fn juice_alpha(px: usize, x: f32, y: f32) -> f32 {
     let s = px as f32 / 512.0;
+    // The 28 x 46 logical px grid is fitted to 18 x 11 cells (28.4 x 46.5) so the tile wraps.
     let (cols, rows) = (18_i64, 11_i64);
     let (cw, ch) = (px as f32 / cols as f32, px as f32 / rows as f32);
     let (a, b) = (5.6 * s, 18.0 * s);
     let half_stroke = 0.4 * s;
     let (sin, cos) = (-24.0_f32).to_radians().sin_cos();
     let (cx0, cy0) = ((x / cw).floor() as i64, (y / ch).floor() as i64);
-    // A rotated ellipse reaches at most 17 logical px from its centre, less than half a cell,
-    // so only the own cell and the neighbours on the nearer side can cover this pixel.
+    // A rotated ellipse reaches about 8.9 logical px in x and 16.6 in y from its centre, both
+    // inside half a cell (14.2 and 23.3), so only the own cell and the neighbours on the nearer side can cover this pixel.
     let near = |frac: f32| if frac < 0.5 { -1 } else { 1 };
     let (nx, ny) = (near(x / cw - cx0 as f32), near(y / ch - cy0 as f32));
     let reach2 = (b + half_stroke + 1.0).powi(2);
@@ -143,8 +155,8 @@ fn juice_alpha(px: usize, x: f32, y: f32) -> f32 {
             let grad = ((u / (a * a)).powi(2) + (v / (b * b)).powi(2)).sqrt() / r.max(1e-6);
             let dist = (r - 1.0) / grad.max(1e-6);
             let stroke = (half_stroke - dist.abs() + 0.5).clamp(0.0, 1.0);
-            let fill = if r < 1.0 { 0.025_f32 } else { 0.0 };
-            let alpha = fill.max(0.10 * stroke);
+            let fill = if r < 1.0 { JUICE_FILL } else { 0.0 };
+            let alpha = JUICE_LAYER * fill.max(JUICE_STROKE * stroke);
             best = best.max(alpha);
         }
     }
@@ -192,11 +204,6 @@ pub fn ground_tile(px: usize, seed: u32) -> ColorImage {
     }
     ColorImage::new([px, px], pixels)
 }
-
-/// feDiffuseLighting-style surface scale of the height field.
-const SURFACE_SCALE: f32 = 1.5;
-/// Contrast of the lit layer before it is overlaid, so the pores read at the 4 px base frequency.
-const LIGHT_GAIN: f32 = 2.0;
 
 /// Fine grain for a 5 % overlay: per-pixel noise, grey with a constant low alpha.
 pub fn grain_tile(px: usize, seed: u32) -> ColorImage {
@@ -272,7 +279,8 @@ mod tests {
 
     fn glass_over(bg: Color32) -> Color32 {
         let a = f32::from(Look::GLASS.a()) / 255.0;
-        let g = Color32::from_rgb(28, 29, 32);
+        let g = Look::GLASS.to_srgba_unmultiplied();
+        let g = Color32::from_rgb(g[0], g[1], g[2]);
         let mix = |t: u8, b: u8| (f32::from(t) * a + f32::from(b) * (1.0 - a)).round() as u8;
         Color32::from_rgb(mix(g.r(), bg.r()), mix(g.g(), bg.g()), mix(g.b(), bg.b()))
     }
@@ -292,6 +300,25 @@ mod tests {
             "{}",
             contrast(Look::MUTED, under)
         );
+    }
+
+    #[test]
+    fn juice_alphas_are_stroke_ten_percent_and_fill_a_quarter_percent() {
+        let px = 512;
+        let cell_centre = juice_alpha(px, 0.5 * px as f32 / 18.0, 0.5 * px as f32 / 11.0);
+        assert!((cell_centre - 0.0025).abs() < 1e-6, "fill {cell_centre}");
+        let peak = (0..px * px)
+            .map(|i| juice_alpha(px, (i % px) as f32 + 0.5, (i / px) as f32 + 0.5))
+            .fold(0.0_f32, f32::max);
+        assert!((0.085..=0.10 + 1e-6).contains(&peak), "stroke {peak}");
+    }
+
+    #[test]
+    fn grain_tile_is_seeded_and_five_percent() {
+        let g = grain_tile(64, 1);
+        assert_eq!(g.pixels, grain_tile(64, 1).pixels);
+        assert_ne!(g.pixels, grain_tile(64, 2).pixels);
+        assert!(g.pixels.iter().all(|p| p.a() == 13));
     }
 
     #[test]
