@@ -6,6 +6,7 @@
 mod audio;
 mod editor;
 mod expert;
+mod explain;
 mod files;
 mod hex;
 pub use hex::OpenHex;
@@ -155,6 +156,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     let dark = ui.visuals().dark_mode;
     // dark: glass frames on the ground, 20 px to the window and 16 px between panels (each panel
     // takes half of a shared gap); light keeps its flat frames
+    let explain = explain::shown(ui, state);
     let (top, bottom, left, central) = if dark {
         (
             Margin {
@@ -177,7 +179,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
             },
             Margin {
                 left: 8,
-                right: 20,
+                right: if explain { 8 } else { 20 },
                 top: 8,
                 bottom: 8,
             },
@@ -236,6 +238,30 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
             top_grain(ui, dark, Margin::same(8), crate::look::Look::PANEL_RADIUS);
             sidebar::sidebar(ui, state)
         });
+    if explain {
+        let right = if dark {
+            ground::glass(ground::Glass::Panel).outer_margin(Margin {
+                left: 8,
+                right: 20,
+                top: 8,
+                bottom: 8,
+            })
+        } else {
+            Frame::new()
+                .fill(p.container_low)
+                .inner_margin(Margin::same(8))
+        };
+        egui::Panel::right("explanation")
+            .show_separator_line(!dark)
+            .resizable(true)
+            .default_size(280.0)
+            .size_range(240.0..=360.0)
+            .frame(right)
+            .show(ui, |ui| {
+                top_grain(ui, dark, Margin::same(8), crate::look::Look::PANEL_RADIUS);
+                explain::column(ui, state)
+            });
+    }
     let middle = if dark {
         ground::glass(ground::Glass::Panel)
             .outer_margin(central)
@@ -520,6 +546,8 @@ pub(crate) mod tests {
     pub(crate) fn state_at(f: &Fixture, name: &str) -> GuiState {
         let mut state = GuiState::new(f.dir.path().into(), Some(f.keys.clone()));
         state.run_now = true;
+        // the column takes room the other tests' layouts count on; its own tests open it
+        state.settings.explain_steps = false;
         state.listing.selected = state
             .listing
             .entries

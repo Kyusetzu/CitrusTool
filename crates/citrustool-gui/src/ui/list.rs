@@ -153,6 +153,23 @@ pub(super) fn library_texts(entry: &citrustool::front::listing::Entry) -> (Strin
     (name, detail.map(|d| d.replace(" · ", ", ")))
 }
 
+/// A library row's texts: `library_texts` with where the item stands on its path appended to the
+/// detail line (alone and capitalised when there is no detail).
+pub(super) fn library_row_texts(
+    entry: &citrustool::front::listing::Entry,
+) -> (String, Option<String>) {
+    let (name, detail) = library_texts(entry);
+    let detail = match (detail, citrustool::front::path::stand(&entry.kind)) {
+        (Some(d), Some(s)) => Some(format!("{d}, {s}")),
+        (None, Some(s)) => {
+            let mut c = s.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect())
+        }
+        (d, None) => d,
+    };
+    (name, detail)
+}
+
 /// The tooltip of a row: the file name, and the title ID when known.
 pub(super) fn row_tooltip(entry: &citrustool::front::listing::Entry) -> String {
     match entry.title.as_ref().and_then(|t| t.title_id) {
@@ -245,7 +262,7 @@ pub(super) fn folder_list(ui: &mut Ui, state: &mut GuiState) {
                     .rect_filled(rect, CornerRadius::same(12), p.container_high);
             }
             // painted, not labelled: the row itself is the one accessible node, named by its file
-            let (name, detail) = library_texts(entry);
+            let (name, detail) = library_row_texts(entry);
             let family = if selected || entry.kind == EntryKind::Project {
                 FontFamily::Name(MEDIUM.into())
             } else {

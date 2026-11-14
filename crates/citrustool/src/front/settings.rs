@@ -85,6 +85,8 @@ pub struct Settings {
     pub last_folder: Option<PathBuf>,
     /// How the model viewer last looked.
     pub model_view: Option<ModelView>,
+    /// Whether the path shows its explanation column.
+    pub explain_steps: bool,
 }
 
 impl Default for Settings {
@@ -97,6 +99,7 @@ impl Default for Settings {
             mod_destination: None,
             last_folder: None,
             model_view: None,
+            explain_steps: true,
         }
     }
 }
@@ -220,11 +223,22 @@ mod tests {
             mod_destination: Some(ModDestination::SdCard),
             last_folder: Some(dir.path().join("games")),
             model_view: None,
+            explain_steps: false,
         };
         filled.save(&file).unwrap();
         assert_eq!(Settings::load(&file), filled);
         std::fs::write(&file, "garbage = [").unwrap();
         assert_eq!(Settings::load(&file), Settings::default());
+    }
+
+    #[test]
+    fn explain_steps_defaults_to_true_for_old_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(SETTINGS_FILE);
+        std::fs::write(&file, "ftp_port = 5001\n").unwrap();
+        assert!(Settings::load(&file).explain_steps);
+        std::fs::write(&file, "explain_steps = false\n").unwrap();
+        assert!(!Settings::load(&file).explain_steps);
     }
 
     #[test]

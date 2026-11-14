@@ -41,6 +41,7 @@ pub(super) fn path(ui: &mut Ui, state: &mut GuiState) {
         .filter(|a| !steps::is_wide(*a))
         .and_then(|a| steps::step_of(&entry.kind, facts, a).map(|at| (at, a)));
     let width = ui.available_width();
+    let again = !super::explain::shown(ui, state) && steps::scenario(&entry.kind).is_some();
     if width < STACK_BELOW {
         egui::ScrollArea::vertical()
             .id_salt(("path", &entry.path))
@@ -52,6 +53,10 @@ pub(super) fn path(ui: &mut Ui, state: &mut GuiState) {
                     }
                     let width = ui.available_width();
                     column(ui, state, &entry, at, step, open, width, None);
+                }
+                if again {
+                    ui.add_space(GAP);
+                    super::explain::show_again(ui, state);
                 }
             });
         return;
@@ -67,7 +72,12 @@ pub(super) fn path(ui: &mut Ui, state: &mut GuiState) {
         })
         .collect();
     let unit = (width - 2.0 * GAP) / shares.iter().sum::<f32>();
-    let height = ui.available_height();
+    let height = ui.available_height()
+        - if again {
+            super::explain::AGAIN_HEIGHT
+        } else {
+            0.0
+        };
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
         for (at, step) in path.iter().enumerate() {
@@ -83,6 +93,10 @@ pub(super) fn path(ui: &mut Ui, state: &mut GuiState) {
             );
         }
     });
+    if again {
+        ui.add_space(4.0);
+        super::explain::show_again(ui, state);
+    }
 }
 
 /// One step: its number, title and state, what it says, its actions and the open card. With a
