@@ -121,7 +121,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                         format!("{} written", count(report.written.len(), "file", "files"))
                     } else {
                         format!(
-                            "{} change · {} refused · {} unchanged",
+                            "{} change, {} refused, {} unchanged",
                             count(report.changes.len(), "item", "items"),
                             report.refused.len(),
                             report.unchanged
@@ -450,7 +450,7 @@ fn item_list(ui: &mut Ui, pane: &mut AudioPane, height: f32) -> Option<usize> {
             for &i in &shown[range] {
                 let it = &open.items[i];
                 let label = format!(
-                    "{}  ·  {}",
+                    "{}, {}",
                     it.name,
                     citrustool_audio::project::clock(it.samples, it.rate)
                 );
@@ -614,24 +614,29 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
             .on_hover_text("Listen to it as the file holds it now (looping when it loops)")
             .clicked()
         {
-            ask = Some(if is_playing("") { None } else { Some(Listen::Now) });
+            ask = Some(if is_playing("") {
+                None
+            } else {
+                Some(Listen::Now)
+            });
         }
         if changed {
-            let label = if is_playing("#original") { "Stop" } else { "Original" };
+            let label = if is_playing("#original") {
+                "Stop"
+            } else {
+                "Original"
+            };
             if ui
                 .add(outlined(p, label))
                 .on_hover_text("Listen to it as unpacked")
                 .clicked()
             {
-                ask = Some(if is_playing("#original") { None } else { Some(Listen::Original) });
+                ask = Some(if is_playing("#original") {
+                    None
+                } else {
+                    Some(Listen::Original)
+                });
             }
-        }
-        if ui
-            .add(outlined(p, "Expert view…"))
-            .on_hover_text("Loop and trim markers, gain, listening to edits and importing a file, in the expert view (or double-click the file)")
-            .clicked()
-        {
-            pane.expert = true;
         }
         if changed
             && ui
@@ -1192,7 +1197,7 @@ mod tests {
         harness.get_by_label("town.bcstm").click();
         harness.run();
         harness.get_by_label("Music stream");
-        harness.get_by_label_contains("2 channels, 1 track, 32,728 Hz");
+        harness.get_by_label_contains("2 channels, 1 track, 32728 Hz");
         harness.get_by_label("Play").click();
         harness.run();
         assert_eq!(
@@ -1240,12 +1245,24 @@ mod tests {
         harness.get_by_label("Import").click();
         harness.run();
         harness.get_by_label_contains("1 change ready");
+        super::super::tests::make_stale(&mut harness);
         harness.get_by_label("Apply").click();
         harness.run();
         let pane = &harness.state().audio_panes[0];
         assert!(pane.open.as_ref().unwrap().changed);
-        harness.get_by_label("Restore original");
         harness.get_by_label("Original");
+        // the explorer reads the files again after a write, without a Refresh
+        assert_ne!(
+            super::super::tests::changed_files(&mut harness),
+            super::super::tests::STALE
+        );
+        super::super::tests::make_stale(&mut harness);
+        harness.get_by_label("Restore original").click();
+        harness.run();
+        assert_ne!(
+            super::super::tests::changed_files(&mut harness),
+            super::super::tests::STALE
+        );
     }
 
     /// Waits for the player to start and says where it plays.
@@ -1257,6 +1274,31 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("nothing plays");
+    }
+
+    #[test]
+    fn playing_stops_when_the_file_changes_or_the_view_closes() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        harness.get_by_label("town.bcstm").click();
+        harness.run();
+        harness.get_by_label("Play").click();
+        harness.run();
+        played_at(&harness);
+        // another file: nothing on screen could stop it
+        harness.get_by_label("game.bcsar").click();
+        harness.run();
+        assert!(harness.state().player.playing().is_none());
+        // the view closes
+        harness.get_by_label("town.bcstm").click();
+        harness.run();
+        harness.get_by_label("Play").click();
+        harness.run();
+        played_at(&harness);
+        harness.key_press(eframe::egui::Key::Escape);
+        harness.run();
+        assert!(harness.state().open.is_none());
+        assert!(harness.state().player.playing().is_none());
     }
 
     #[test]
@@ -1293,7 +1335,9 @@ mod tests {
         let mut harness = files_harness(&f);
         harness.get_by_label("town.bcstm").click();
         harness.run();
-        harness.get_by_label("Expert view…").click();
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
         harness.run();
         let view = |h: &egui_kittest::Harness<'static, crate::state::GuiState>| {
             h.state().audio_panes[0].open.as_ref().unwrap().view
@@ -1329,7 +1373,9 @@ mod tests {
         harness.run();
         harness.get_by_label("town.bcstm").click();
         harness.run();
-        harness.get_by_label("Expert view…").click();
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
         harness.run();
         harness.get_by_label("Play edited").click();
         harness.run();
@@ -1383,7 +1429,7 @@ mod tests {
         harness.run();
         harness.get_by_label("Check").click();
         harness.run();
-        harness.get_by_label_contains("0 items change · 0 refused · 1 unchanged");
+        harness.get_by_label_contains("0 items change, 0 refused, 1 unchanged");
     }
 
     const SHOP: &str = "0000/romfs/Sound/stream/shop.bcstm";
@@ -1470,7 +1516,9 @@ mod tests {
         harness.run();
         harness.get_by_label("shop.bcstm").click();
         harness.run();
-        harness.get_by_label("Expert view…").click();
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
         harness.run();
         harness.get_by_label("Whole piece");
         let file = f.dir.path().join("piece.wav");

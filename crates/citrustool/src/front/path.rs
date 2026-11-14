@@ -333,11 +333,11 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
         ),
         (View::Text, true) => (
             "Text, expert",
-            "The expert view adds a tag bar, colors, a preview of the text box, the languages of the file and its info. Save writes your edits back into the project file. Use it when messages carry tags or when the width of a line matters.",
+            "The expert view adds a tag bar, colours, a preview of the text box, the languages of the file and its info. Save writes your edits back into the project file. Use it when messages carry tags or when the width of a line matters.",
         ),
         (View::Texture, false) => (
             "Textures",
-            "This is the simple view of the images in the file. Export writes them as PNG files into a folder, and Import reads changed PNG files back, with a check before Apply. Restore original brings the first version of the file back, and Expert view shows each image closely.",
+            "This is the simple view of the images in the file. Export writes them as PNG files into a folder, and Import reads changed PNG files back, with a check before Apply. Restore original brings the first version of the file back, and the Expert switch shows each image closely.",
         ),
         (View::Texture, true) => (
             "Textures, expert",
@@ -349,11 +349,11 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
         ),
         (View::Layout, true) => (
             "Layouts, expert",
-            "The expert view has the tabs View, Tree, Edit and Info. Edit changes position, size, opacity, visibility and colors of a pane, and Save to project writes the file. Whether the game shows a change is decided by the game.",
+            "The expert view has the tabs View, Tree, Edit and Info. Edit changes position, size, opacity, visibility and colours of a pane, and Save to project writes the file. Whether the game shows a change is decided by the game.",
         ),
         (View::Audio, false) => (
             "Audio",
-            "The simple view plays the sound and draws its wave. Export writes sounds as WAV files into a folder, and Import reads changed WAV files back, with a check before Apply. Restore original brings the first version back, and Expert view works on one sound.",
+            "The simple view plays the sound and draws its wave. Export writes sounds as WAV files into a folder, and Import reads changed WAV files back, with a check before Apply. Restore original brings the first version back, and the Expert switch works on one sound.",
         ),
         (View::Audio, true) => (
             "Audio, expert",
@@ -365,7 +365,7 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
         ),
         (View::Model, true) => (
             "Models, expert",
-            "The expert view has the tabs View, Light, Maps, Edit, Export and Info. Edit changes colors and visibility, and Import mesh brings in a glTF file, then Save to project writes the file. Whether the game accepts a grown file only the emulator shows.",
+            "The expert view has the tabs View, Light, Maps, Edit, Export and Info. Edit changes colours and visibility, and Import mesh brings in a glTF file, then Save to project writes the file. Whether the game accepts a grown file only the emulator shows.",
         ),
         (View::Plain, _) => (
             "Plain text",
@@ -373,7 +373,7 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
         ),
         (View::Bytes, _) => (
             "Bytes",
-            "No tool knows this kind of file, so it is shown as raw bytes. You can change bytes, but the file keeps its length. Write puts the change into the project.",
+            "No tool knows this kind of file, so it is shown as raw bytes. A file in the RomFS can be changed byte by byte, keeping its length, and Write puts the change into the project. Other files are shown only.",
         ),
         (View::Code, _) => (
             "Code",
@@ -728,6 +728,20 @@ mod tests {
             assert!(has_expert(v));
             assert_ne!(explain_view(v, true), explain_view(v, false));
         }
+    }
+
+    #[test]
+    fn view_texts_name_the_switch_spell_colour_and_place_the_hex_editor() {
+        use View::*;
+        for v in [Text, Texture, Layout, Audio, Model, Plain, Bytes, Code] {
+            for expert in [false, true] {
+                let body = explain_view(v, expert).body;
+                assert!(!body.contains("color"), "{body}");
+                assert!(!body.contains("Expert view"), "{body}");
+            }
+        }
+        // the hex editor shows only for RomFS files
+        assert!(explain_view(Bytes, false).body.contains("RomFS"));
     }
 
     #[test]

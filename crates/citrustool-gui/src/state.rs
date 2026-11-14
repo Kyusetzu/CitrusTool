@@ -316,9 +316,19 @@ pub struct FilesView {
     pub file_count: usize,
 }
 
-/// What the explorer's tree was filtered for: project, stamp, changed count, only changes,
-/// query.
-pub(crate) type ExplorerKey = (PathBuf, Option<std::time::SystemTime>, usize, bool, String);
+/// What the explorer's tree was filtered for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExplorerKey {
+    pub project: PathBuf,
+    pub stamp: Option<std::time::SystemTime>,
+    pub changed: usize,
+    pub only_changes: bool,
+    pub query: String,
+    /// The chip's category.
+    pub show: Option<citrustool::front::kinds::Category>,
+    /// The text pane's file count and whether its search through archives is done.
+    pub texts: Option<(usize, bool)>,
+}
 
 /// The top bar's search: the typed text, whether its result list is open, and the highlighted hit.
 #[derive(Debug, Default, Clone)]
@@ -492,6 +502,8 @@ pub struct GuiState {
     /// The project whose files could not be read (cancelled or failed), and why; the view waits
     /// for Refresh instead of reading again by itself.
     pub files_failed: Option<(PathBuf, String)>,
+    /// A tool wrote into the open project (outside the text pane): the files are read again.
+    pub files_wrote: bool,
     /// The file view, while it has the window.
     pub open: Option<OpenFile>,
     /// What the explorer's search field holds.
@@ -502,6 +514,10 @@ pub struct GuiState {
     pub(crate) leaving: Option<Exit>,
     /// How often the explorer filtered its tree (tests count it).
     pub(crate) explorer_filters: usize,
+    /// The open file's place in the tree (child indices from the top), found once for the path.
+    pub(crate) node_cache: std::cell::RefCell<Option<(String, Vec<usize>)>>,
+    /// How often the tree was searched for a file (tests count it).
+    pub(crate) node_finds: std::cell::Cell<usize>,
     /// Counts the times the file view opened or closed: its scroll memory starts over.
     pub(crate) files_generation: u64,
     /// The file view changed: open popups of it close at the next frame.
@@ -589,6 +605,8 @@ pub struct GuiState {
     pub(crate) audio_slot: std::sync::Arc<std::sync::Mutex<Option<crate::audio::AudioDone>>>,
     /// Plays audio (silent until the app sets the system's output).
     pub player: crate::player::Player,
+    /// The file view's project and open file of the last frame: playing stops when they change.
+    pub(crate) heard_in: Option<(PathBuf, Option<String>)>,
 }
 
 /// A jump in the report view.
@@ -650,11 +668,14 @@ impl GuiState {
             files_slot: Default::default(),
             files_cache: Vec::new(),
             files_failed: None,
+            files_wrote: false,
             open: None,
             explorer_query: String::new(),
             explorer_tree: None,
             leaving: None,
             explorer_filters: 0,
+            node_cache: Default::default(),
+            node_finds: Default::default(),
             files_generation: 0,
             popups_stale: false,
             files_job: false,
@@ -699,6 +720,7 @@ impl GuiState {
             audio_job: false,
             audio_slot: Default::default(),
             player: crate::player::Player::silent(),
+            heard_in: None,
         }
     }
 
@@ -1097,20 +1119,24 @@ impl GuiState {
         {
             view.selected = path.clone();
         }
-        let folded = self
+        // the same project keeps its fold and the mode: the view settles the new file's mode
+        // and Simple puts back the fold from before Expert
+        let (expert, folded, folded_before_expert) = self
             .open
             .as_ref()
             .filter(|o| o.project == project)
-            .is_some_and(|o| o.folded);
+            .map_or((false, false, false), |o| {
+                (o.expert, o.folded, o.folded_before_expert)
+            });
         self.files_generation += 1;
         self.popups_stale = true;
         self.open = Some(OpenFile {
             project,
             path,
-            expert: false,
+            expert,
             expert_path: None,
             folded,
-            folded_before_expert: false,
+            folded_before_expert,
         });
         self.load_files();
     }
@@ -1211,6 +1237,19 @@ impl GuiState {
             } else {
                 open.path = view.selected.clone();
             }
+        }
+    }
+
+    /// Stops playing when the open file changes or the file view closes: no control would be
+    /// left on screen to stop it.
+    pub(crate) fn stop_sound_on_leave(&mut self) {
+        let now = self
+            .open
+            .as_ref()
+            .map(|o| (o.project.clone(), o.path.clone()));
+        if now != self.heard_in {
+            self.player.stop();
+            self.heard_in = now;
         }
     }
 

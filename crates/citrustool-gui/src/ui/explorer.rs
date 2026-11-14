@@ -108,18 +108,26 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
         });
     }
     ui.add_space(6.0);
-    // the tree for the query, filtered again only when the query or the files change
+    // the tree for the query and the chip, filtered again only when they or the files change
     let query = state.explorer_query.trim().to_lowercase();
     let Some(view) = state.files.as_ref() else {
         return;
     };
-    let key = (
-        project.clone(),
-        view.stamp,
-        view.changed,
-        view.only_changes,
-        query.clone(),
-    );
+    // the text files inside archives arrive later, and a chip counts them
+    let texts = state
+        .texts
+        .iter()
+        .find(|t| t.project == project)
+        .map(|t| (t.entries.len(), t.text.index_ready()));
+    let key = crate::state::ExplorerKey {
+        project: project.clone(),
+        stamp: view.stamp,
+        changed: view.changed,
+        only_changes: view.only_changes,
+        query: query.clone(),
+        show: view.show,
+        texts,
+    };
     let tree = match state.explorer_tree.take() {
         Some((was, tree)) if was == key => tree,
         _ => {
@@ -129,8 +137,9 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
                 &view.tree
             };
             state.explorer_filters += 1;
-            // the chips filter in the rows, which know what an archive holds besides its kind
-            citrustool::front::files::filter_tree(base, &query, None)
+            let found = citrustool::front::files::filter_tree(base, &query, None);
+            // the chip in the GUI's rows, which know what an archive holds besides its kind
+            super::files::chip_filter(state, &project, found)
         }
     };
     egui::ScrollArea::vertical()
@@ -193,11 +202,10 @@ pub(super) fn rail(ui: &mut Ui, state: &mut GuiState) {
     });
 }
 
-/// The open file's tag in the rail: the tree's tag, else the tool that shows it.
+/// The open file's tag in the rail: the tool that shows it, which fits the rail's 56 px where
+/// the tree's tag ("Dialogue") would not.
 fn tag_of(state: &GuiState, project: &std::path::Path, path: &str) -> String {
-    super::files::word_of(state, project, path).unwrap_or_else(|| {
-        super::filebar::tool_name(super::single::mode_at(state, project, path).0).to_string()
-    })
+    super::filebar::tool_name(super::single::mode_at(state, project, path).0).to_string()
 }
 
 #[cfg(test)]
@@ -311,6 +319,19 @@ mod tests {
     }
 
     #[test]
+    fn rail_names_the_tool_not_the_tag() {
+        let f = fixture();
+        super::super::text::tests::with_text(&f);
+        let mut h = browse(&f);
+        h.get_by_label("NPC_Test.umsbt").click();
+        h.run();
+        let project = f.dir.path().join("project");
+        let path = h.state().open.as_ref().unwrap().path.clone().unwrap();
+        // the tree says "Dialogue", which the rail's 56 px cut to "Dial…"
+        assert_eq!(super::tag_of(h.state(), &project, &path), "Text");
+    }
+
+    #[test]
     fn explorer_search_and_chips_filter_the_tree() {
         let f = fixture();
         // text files, so there is a Text chip
@@ -344,8 +365,12 @@ mod tests {
         h.run();
         assert_eq!(h.state().files.as_ref().unwrap().show, Some(text));
         assert!(h.query_by_label("Z.bin").is_none());
-        // a chip filters in the rows: the tree is not filtered again
-        assert_eq!(h.state().explorer_filters, filtered + 1);
+        // the chip filters once (after the cleared query), then its tree is kept frame by frame
+        assert_eq!(h.state().explorer_filters, filtered + 2);
+        for _ in 0..5 {
+            h.run();
+        }
+        assert_eq!(h.state().explorer_filters, filtered + 2);
         button(&h, "All files").click();
         h.run();
         assert_eq!(h.state().files.as_ref().unwrap().show, None);

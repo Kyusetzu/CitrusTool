@@ -196,7 +196,7 @@ fn view(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool, height: f
         painter.image(handle.id(), rect, uv, Color32::WHITE);
     }
     response.on_hover_text(
-        "Drag to turn · Shift or middle drag to move · wheel to zoom · double-click or F to fit",
+        "Drag to turn, Shift or middle drag to move, wheel to zoom, double-click or F to fit",
     );
     rect.size()
 }
@@ -248,7 +248,7 @@ fn transport(ui: &mut Ui, p: &Palette, pane: &mut ModelPane) {
                     let text = if c.file == path {
                         c.name.clone()
                     } else {
-                        format!("{}  ·  {from}", c.name)
+                        format!("{}, {from}", c.name)
                     };
                     if ui
                         .selectable_label(player.chosen == Some(i), text)
@@ -479,6 +479,9 @@ pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: 
     });
     if save {
         open.save(&models);
+    }
+    if save || restore {
+        state.files_wrote = true;
     }
     if restore {
         let status = match models.restore(path) {
@@ -718,15 +721,10 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         (Shading::Wireframe, "Wireframe"),
     ];
     let mut export = false;
-    let mut expert = false;
     ui.horizontal_wrapped(|ui| {
         if let Some(s) = segmented(ui, p, &shadings, Some(open.settings.shading)) {
             open.settings.shading = s;
         }
-        expert = ui
-            .add(outlined(p, "Expert view…"))
-            .on_hover_text("Shading, light, maps and UV layouts, every export setting, in the expert view (or double-click the file)")
-            .clicked();
     });
     ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
@@ -752,17 +750,9 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     if export {
         pane.export_model();
     }
-    if expert {
-        pane.expert = true;
-    }
-    // one picture at a time: two sizes would each undo the other's
-    if pane.expert {
-        ui.label(RichText::new("Shown in the expert view.").color(p.on_surface_variant));
-    } else {
-        transport(ui, p, pane);
-        let height = ui.available_height().clamp(180.0, 900.0) - 8.0;
-        view(ui, p, pane, threads, height);
-    }
+    transport(ui, p, pane);
+    let height = ui.available_height().clamp(180.0, 900.0) - 8.0;
+    view(ui, p, pane, threads, height);
     state.remember_model_view();
     true
 }
@@ -876,7 +866,7 @@ fn parts(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model) {
             .materials
             .get(mesh.material)
             .map_or("", |m| m.name.as_str());
-        let label = format!("{} · {material} ({})", mesh.name, mesh.triangles());
+        let label = format!("{}, {material} ({})", mesh.name, mesh.triangles());
         ui.horizontal(|ui| {
             if ui
                 .checkbox(&mut shown, label)
@@ -1486,7 +1476,7 @@ fn cameras_box(ui: &mut Ui, pane: &mut ModelPane) {
             }
             for (i, c) in open.cameras.iter().enumerate().take(LISTED) {
                 let text = format!(
-                    "{}  ·  {}",
+                    "{}, {}",
                     c.name,
                     c.file.rsplit('/').next().unwrap_or(&c.file)
                 );
@@ -1655,7 +1645,7 @@ fn maps_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
         let first = &t.levels[0];
         ui.label(
             RichText::new(format!(
-                "{} × {} · {}",
+                "{} × {}, {}",
                 first.width,
                 first.height,
                 count(t.levels.len(), "mip level", "mip levels")
@@ -1943,7 +1933,9 @@ mod tests {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_file(&mut harness);
-        harness.get_by_label("Expert view…").click();
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
         harness.run();
         assert!(harness.state().model_panes[0].expert);
         // the views
@@ -1957,7 +1949,7 @@ mod tests {
             .pitch;
         assert!(pitch > 1.5);
         // a mesh left out stays out of the picture's settings
-        harness.get_by_label("arm · skin_material (1)").click();
+        harness.get_by_label("arm, skin_material (1)").click();
         harness.run();
         assert!(
             harness.state().model_panes[0]
@@ -1994,7 +1986,9 @@ mod tests {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_file(&mut harness);
-        harness.get_by_label("Expert view…").click();
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
         harness.run();
         harness.get_by_label("Maps").click();
         harness.run();
@@ -2063,7 +2057,9 @@ mod tests {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_file(&mut harness);
-        harness.get_by_label("Expert view…").click();
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
         harness.run();
         assert_eq!(harness.query_all_by_label("Model view").count(), 1);
     }
@@ -2073,7 +2069,9 @@ mod tests {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_file(&mut harness);
-        harness.get_by_label("Expert view…").click();
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
         harness.run();
         {
             let open = harness.state_mut().model_panes[0].open.as_mut().unwrap();

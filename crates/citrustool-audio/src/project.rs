@@ -138,6 +138,17 @@ fn thousands(v: u32) -> String {
 impl AudioItem {
     /// "2 channels · 1 track · 32,728 Hz · 1:42 · loops 0:12–1:42".
     pub fn facts(&self) -> String {
+        self.fact_parts(true).join(" · ")
+    }
+
+    /// [`AudioItem::facts`] as a list with commas, for the GUI: the rate without a thousands
+    /// separator, which would read as one more item ("2 channels, 1 track, 32728 Hz").
+    pub fn facts_list(&self) -> String {
+        self.fact_parts(false).join(", ")
+    }
+
+    /// The facts, the rate with or without thousands separators.
+    fn fact_parts(&self, grouped: bool) -> Vec<String> {
         let mut parts = vec![if self.channels == 1 {
             "1 channel".to_string()
         } else {
@@ -148,7 +159,11 @@ impl AudioItem {
             1 => parts.push("1 track".into()),
             n => parts.push(format!("{n} tracks")),
         }
-        parts.push(format!("{} Hz", thousands(self.rate)));
+        parts.push(if grouped {
+            format!("{} Hz", thousands(self.rate))
+        } else {
+            format!("{} Hz", self.rate)
+        });
         parts.push(clock(self.samples, self.rate));
         if let Some((s, e)) = self.looping {
             parts.push(format!(
@@ -157,12 +172,7 @@ impl AudioItem {
                 clock(e, self.rate)
             ));
         }
-        parts.join(" · ")
-    }
-
-    /// [`AudioItem::facts`] as a list with commas, for the GUI.
-    pub fn facts_list(&self) -> String {
-        self.facts().replace(" · ", ", ")
+        parts
     }
 
     /// The channel layout an import is converted to.
@@ -933,7 +943,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             stream[0].facts_list(),
-            "2 channels, 1 track, 32,728 Hz, 0.9 s, loops 0.4 s–0.9 s"
+            "2 channels, 1 track, 32728 Hz, 0.9 s, loops 0.4 s–0.9 s"
         );
         let waves = p.items(ARCHIVE).unwrap();
         assert_eq!(waves.len(), 6);

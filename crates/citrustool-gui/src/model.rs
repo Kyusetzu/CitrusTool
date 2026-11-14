@@ -397,6 +397,8 @@ pub struct ModelPane {
     pub models: Arc<ModelProject>,
     pub open: Option<OpenModel>,
     pub load_error: Option<(String, String)>,
+    /// A write into the project happened that the explorer has not taken in yet.
+    pub wrote: bool,
     /// Whether the expert view is open.
     pub expert: bool,
     pub painter: Painter,
@@ -469,6 +471,7 @@ impl ModelPane {
             models: Arc::new(ModelProject::open(project)?),
             open: None,
             load_error: None,
+            wrote: false,
             expert: false,
             painter: Painter::default(),
             view: None,
@@ -833,6 +836,7 @@ impl ModelPane {
         });
         if saved.is_ok() {
             open.pending = None;
+            self.wrote = true;
             self.again(threads);
         }
     }
@@ -869,6 +873,7 @@ impl ModelPane {
         });
         if saved.is_ok() {
             open.edits = Edits::default();
+            self.wrote = true;
             self.again(threads);
         }
     }
@@ -887,6 +892,7 @@ impl ModelPane {
             return;
         };
         let also = citrustool::front::other_original(&self.project, &open.path, "CitrusTool-Model");
+        self.wrote = true;
         open.status = Some(match self.models.restore(&open.path) {
             Ok(done) => Status::Info(
                 citrustool::front::restore_line(&open.path, done, also)

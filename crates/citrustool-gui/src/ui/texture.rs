@@ -117,7 +117,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                         format!("{} written", count(report.written.len(), "file", "files"))
                     } else {
                         format!(
-                            "{} change · {} refused · {} unchanged",
+                            "{} change, {} refused, {} unchanged",
                             count(report.changes.len(), "texture", "textures"),
                             report.refused.len(),
                             report.unchanged
@@ -424,13 +424,6 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     ui.add_space(6.0);
     let mut restore = false;
     ui.horizontal(|ui| {
-        if ui
-            .add(outlined(p, "Expert view…"))
-            .on_hover_text("Channels, zoom, mip levels, the facts and which models use it, in the expert view (or double-click the file)")
-            .clicked()
-        {
-            pane.expert = true;
-        }
         if changed
             && ui
                 .add(outlined(p, "Restore original"))
@@ -862,7 +855,9 @@ mod tests {
         harness.run();
         harness.get_by_label("tree.bcres").click();
         harness.run();
-        harness.get_by_label("Expert view…").click();
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
         harness.run();
         assert!(reachable(&mut harness, "Export"));
         assert!(reachable(&mut harness, "Import"));
@@ -877,7 +872,9 @@ mod tests {
         let mut harness = files_harness(&f);
         harness.get_by_label("tree.bcres").click();
         harness.run();
-        harness.get_by_label("Expert view…").click();
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
         harness.run();
         assert!(harness.query_all_by_label("Zoom").next().is_some());
         assert!(harness.query_all_by_label("Level").next().is_some());
@@ -909,7 +906,9 @@ mod tests {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_model(&mut harness);
-        harness.get_by_label("Expert view…").click();
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
         harness.run();
         harness.get_by_label("Red").click();
         harness.run();
@@ -924,7 +923,9 @@ mod tests {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_model(&mut harness);
-        harness.get_by_label("Expert view…").click();
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
         harness.run();
         harness.get_all_by_label("Export").last().unwrap().click();
         harness.run();
@@ -979,12 +980,24 @@ mod tests {
         harness.run();
         assert!(!pane(&harness).open.as_ref().unwrap().changed);
         harness.get_by_label_contains("1 change");
+        super::super::tests::make_stale(&mut harness);
         harness.get_by_label("Apply").click();
         harness.run();
         let open = pane(&harness).open.as_ref().unwrap();
         assert!(open.changed);
         assert_eq!(open.images[0].1.pixels[0], [255, 255, 255, 255]);
-        harness.get_by_label("Restore original");
+        // the explorer reads the files again after a write, without a Refresh
+        assert_ne!(
+            super::super::tests::changed_files(&mut harness),
+            super::super::tests::STALE
+        );
+        super::super::tests::make_stale(&mut harness);
+        harness.get_by_label("Restore original").click();
+        harness.run();
+        assert_ne!(
+            super::super::tests::changed_files(&mut harness),
+            super::super::tests::STALE
+        );
     }
 
     #[test]
@@ -1003,7 +1016,9 @@ mod tests {
         let mut harness = files_harness(&f);
         open_model(&mut harness);
         assert_eq!(harness.query_all_by_label("Export").count(), 1);
-        harness.get_by_label("Expert view…").click();
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
         harness.run();
         // the expert view has its own, in place of the simple view's
         assert!(harness.query_all_by_label("Zoom").next().is_some());
@@ -1118,7 +1133,7 @@ mod tests {
         harness.state_mut().texture_card.folder = out.display().to_string();
         harness.get_by_label("Check").click();
         harness.run();
-        harness.get_by_label("0 textures change · 0 refused · 3 unchanged");
+        harness.get_by_label("0 textures change, 0 refused, 3 unchanged");
     }
 
     #[test]

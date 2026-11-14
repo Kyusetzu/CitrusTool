@@ -100,6 +100,8 @@ pub struct TexturePane {
     pub open: Option<OpenTextures>,
     /// A file that could not be read, and why (read again only when chosen again).
     pub load_error: Option<(String, String)>,
+    /// A write into the project happened that the explorer has not taken in yet.
+    pub wrote: bool,
     /// The file view shows the open file in its expert view.
     pub expert: bool,
     /// Which model files use each texture name (read on demand).
@@ -134,6 +136,7 @@ impl TexturePane {
             textures: TextureProject::open(project).map_err(|e| e.to_string())?,
             open: None,
             load_error: None,
+            wrote: false,
             expert: false,
             used_by: None,
             exported: None,
@@ -230,6 +233,7 @@ impl TexturePane {
         let also =
             citrustool::front::other_original(&self.textures.root, &path, "CitrusTool-Texture");
         self.names = None;
+        self.wrote = true;
         self.exported = Some(match self.textures.restore(&path) {
             Ok(done) => Status::Info(
                 citrustool::front::restore_line(&path, done, also)
@@ -335,6 +339,7 @@ impl TexturePane {
             .collect();
         names.status = Some(match self.textures.save_titles(&names.path, &changes) {
             Ok(_) => {
+                self.wrote = true;
                 names.saved = names.titles.clone();
                 Status::Info("Saved to the project; Restore original brings the file back".into())
             }
@@ -438,6 +443,7 @@ impl TexturePane {
             Status::Error(line)
         });
         if apply {
+            self.wrote = true;
             if let Some(open) = self.open.as_mut() {
                 open.stamp = None;
             }

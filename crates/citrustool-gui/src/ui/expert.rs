@@ -164,7 +164,7 @@ fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
                 let mark = if marks.is_empty() {
                     String::new()
                 } else {
-                    format!(" · {}", marks.join(" · "))
+                    format!(", {}", marks.join(", "))
                 };
                 let line = format!("{label}  {}{mark}", open.preview(&text, i));
                 let mut shown = RichText::new(line);

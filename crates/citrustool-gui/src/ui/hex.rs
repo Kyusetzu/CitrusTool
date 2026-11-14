@@ -115,6 +115,9 @@ pub(super) fn pane(
             Err(err) => Status::Error(format!("Not restored: {err}")),
         });
     }
+    if write || restore {
+        state.files_wrote = true;
+    }
     if (write || restore)
         && let Ok(bytes) = hex::read(&open.project, &open.path)
     {

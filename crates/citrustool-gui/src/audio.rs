@@ -169,6 +169,8 @@ pub struct AudioPane {
     pub open: Option<OpenAudio>,
     /// A file that could not be read, and why.
     pub load_error: Option<(String, String)>,
+    /// A write into the project happened that the explorer has not taken in yet.
+    pub wrote: bool,
     /// The expert view is open, showing the open file's selected item.
     pub expert: bool,
     /// The last line of Export, Import, Apply or Restore.
@@ -184,6 +186,7 @@ impl AudioPane {
             audio: AudioProject::open(project).map_err(|e| e.to_string())?,
             open: None,
             load_error: None,
+            wrote: false,
             expert: false,
             status: None,
             checked: None,
@@ -491,6 +494,7 @@ impl AudioPane {
         let (Some(item), Some(e)) = (self.item().cloned(), self.form().map(|f| f.edit())) else {
             return;
         };
+        self.wrote = true;
         self.status = Some(match self.audio.edit(&item, &e) {
             Ok(()) => Status::Info(format!("Wrote {} with the edits", item.name)),
             Err(err) => Status::Error(format!("Not written: {err}")),
@@ -520,6 +524,7 @@ impl AudioPane {
             Target::Track(t) => format!("track {} of {}", t + 1, item.name),
             Target::Whole => item.name.clone(),
         };
+        self.wrote = true;
         self.status = Some(match read {
             Ok(()) => Status::Info(format!(
                 "Replaced {what} with {}",
@@ -537,6 +542,7 @@ impl AudioPane {
             return;
         };
         let also = citrustool::front::other_original(&self.project, &path, "CitrusTool-Audio");
+        self.wrote = true;
         self.status = Some(match self.audio.restore(&path) {
             Ok(done) => Status::Info(
                 citrustool::front::restore_line(&path, done, also)
@@ -641,6 +647,7 @@ impl AudioPane {
             Status::Error(line)
         });
         if apply {
+            self.wrote = true;
             self.reload();
         } else if !report.changes.is_empty() {
             self.checked = Some((path, report));

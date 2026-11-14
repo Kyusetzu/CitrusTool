@@ -3,7 +3,7 @@
 
 use eframe::egui::{RichText, Ui};
 
-use super::files::{details, find, is_module, module_export};
+use super::files::{details, is_module, module_export, node_at};
 use super::{outlined, palette};
 use crate::state::{FilesView, GuiState};
 use crate::text::TextPane;
@@ -23,12 +23,13 @@ pub(super) fn view(ui: &mut Ui, state: &mut GuiState) {
     }
     let selected = state.files.as_ref().and_then(|v| v.selected.clone());
     if selected.is_none() {
+        set_expert(state, false);
         nothing_chosen(ui, p, state);
         return;
     }
     let node = selected
         .as_deref()
-        .and_then(|path| state.files.as_ref().and_then(|v| find(&v.tree, path)))
+        .and_then(|path| node_at(state, path))
         .cloned();
     let Some(node) = node else {
         set_expert(state, false);
@@ -60,7 +61,7 @@ pub(super) fn view(ui: &mut Ui, state: &mut GuiState) {
             set_flag(state, tool);
         }
     }
-    // the flag is the mode: set by the switch, a double-click or a pane's "Expert view…"
+    // the flag is the mode: set by the switch or a double-click
     let mut tool = flagged(state, &project);
     if let Some(shown) = tool {
         if unreadable(state, &project, shown, &node.path) {
@@ -490,13 +491,13 @@ pub(super) fn mode_at(
     project: &std::path::Path,
     path: &str,
 ) -> (View, Option<View>) {
-    match state.files.as_ref().and_then(|v| find(&v.tree, path)) {
+    match node_at(state, path) {
         Some(node) => mode_of(state, project, node),
         None => (View::Bytes, None),
     }
 }
 
-/// The tool whose pane asked for its expert view (its "Expert view…"), if any.
+/// The tool whose expert flag is set (by the switch or a double-click), if any.
 pub(super) fn flagged(state: &GuiState, project: &std::path::Path) -> Option<View> {
     let ours = |p: &std::path::Path| p == project;
     if state.texts.iter().any(|t| ours(&t.project) && t.expert) {
@@ -1006,7 +1007,7 @@ mod tests {
         h.key_press(egui::Key::Escape);
         h.run();
         assert!(!open(&h).expert, "Esc in expert goes to simple");
-        button(&h, "Expert view…");
+        h.get_by_label("Text, simple");
         h.key_press(egui::Key::Escape);
         h.run();
         assert!(h.state().open.is_none(), "Esc in simple leaves the view");
@@ -1019,13 +1020,14 @@ mod tests {
         click(&mut h, "NPC_Test.umsbt");
         assert!(!open(&h).expert);
         h.get_by_label("Text, simple");
-        button(&h, "Expert view…");
+        // the bar's switch is the one way to the expert view
+        assert!(h.query_by_label_contains("Expert view").is_none());
         h.get_by_label("Fits the text box");
         assert!(h.query_by_label("Page break").is_none());
         // the pane takes the middle's width, beside the explorer
         let search = h.get_by_label("Search files").rect();
-        let expert = button(&h, "Expert view…").rect();
-        assert!(expert.left() > search.right(), "{expert:?}");
+        let save = button(&h, "Save").rect();
+        assert!(save.left() > search.right(), "{save:?}");
     }
 
     #[test]
@@ -1039,7 +1041,7 @@ mod tests {
         h.get_by_label("Page break");
         h.get_by_label(EXPERT_EDITOR);
         assert!(
-            h.query_by_label("Expert view…").is_none(),
+            h.query_by_label("Fits the text box").is_none(),
             "the simple view gives way"
         );
         // no window: neither an OS viewport nor an embedded one, which egui draws as a window
@@ -1064,7 +1066,7 @@ mod tests {
         assert!(h.query_by_label("Close").is_none());
         switch(&mut h, false);
         assert!(!open(&h).expert);
-        button(&h, "Expert view…");
+        h.get_by_label("Text, simple");
         assert!(!h.state().expert_views.contains(&View::Text));
     }
 
@@ -1086,6 +1088,50 @@ mod tests {
         assert!(open(&h).folded);
         switch(&mut h, false);
         assert!(open(&h).folded);
+    }
+
+    #[test]
+    fn a_search_hit_from_expert_keeps_the_fold_from_before() {
+        let f = fixture();
+        let mut h = files(&f, 0.25);
+        click(&mut h, "NPC_Test.umsbt");
+        switch(&mut h, true);
+        assert!(open(&h).folded);
+        // another text file from Ctrl K stays expert; Simple brings the explorer back
+        let other = "0000/romfs/Script/Talk/NPC_Other.umsbt";
+        h.state_mut()
+            .choose_hit(crate::state::Hit::File(other.into()));
+        h.run();
+        assert!(open(&h).expert);
+        switch(&mut h, false);
+        assert!(!open(&h).folded, "the explorer was open before Expert");
+        // a plain file from Ctrl K has no expert view: the explorer comes back at once
+        switch(&mut h, true);
+        h.state_mut()
+            .choose_hit(crate::state::Hit::File("0000/romfs/a.txt".into()));
+        h.run();
+        assert!(!open(&h).expert);
+        assert!(!open(&h).folded, "the explorer was open before Expert");
+    }
+
+    #[test]
+    fn the_open_file_is_searched_for_once() {
+        let f = fixture();
+        let mut h = files(&f, 0.25);
+        click(&mut h, "NPC_Test.umsbt");
+        // the view, the bar and the rail ask for it every frame: found again by its place
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
+        h.run();
+        let finds = h.state().node_finds.get();
+        for _ in 0..5 {
+            h.run();
+        }
+        assert_eq!(h.state().node_finds.get(), finds);
+        // another file is searched for
+        h.state_mut().files.as_mut().unwrap().selected =
+            Some(TALK.replace("NPC_Test", "NPC_Other"));
+        h.run();
+        assert!(h.state().node_finds.get() > finds);
     }
 
     #[test]

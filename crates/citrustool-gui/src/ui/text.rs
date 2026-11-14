@@ -210,7 +210,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                             for hit in &hits[range] {
                                 let name = hit.path.rsplit('/').next().unwrap_or(&hit.path);
                                 let text = format!(
-                                    "{} · {name} · {} #{} {} - {}",
+                                    "{}, {name}, {} #{} {} - {}",
                                     hit.class_label,
                                     profile.part_name(hit.part),
                                     hit.index,
@@ -551,7 +551,7 @@ fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
                 let label = open.file.parts[open.part].labels[i]
                     .clone()
                     .unwrap_or_else(|| format!("#{i}"));
-                let mark = if open.changed(i) { " · changed" } else { "" };
+                let mark = if open.changed(i) { ", changed" } else { "" };
                 let line = format!("{label}  {}{mark}", open.preview(&text, i));
                 let response = ui.selectable_label(open.index == i, line);
                 if response.clicked() {
@@ -643,7 +643,6 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         ))
     });
     let mut revert = false;
-    let mut expert = false;
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         if ui
@@ -663,13 +662,6 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         {
             revert = true;
         }
-        if ui
-            .add(outlined(p, "Expert view…"))
-            .on_hover_text("Every tag, colour, the preview, the original and the file's details, in the expert view (or double-click the file)")
-            .clicked()
-        {
-            expert = true;
-        }
     });
     if let Some(result) = &open.result {
         let (line, tone) = match result {
@@ -683,9 +675,6 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     }
     if save && open.unsaved() > 0 {
         pane.save();
-    }
-    if expert {
-        pane.expert = true;
     }
 }
 
@@ -985,7 +974,8 @@ pub(super) mod tests {
         harness.get_by_label("Fits the text box");
         assert!(harness.query_by_label("Page 1").is_none());
         assert!(harness.query_by_label("Restore original").is_none());
-        harness.get_by_label("Expert view…");
+        // the bar's switch is the one way to the expert view
+        assert!(harness.query_by_label_contains("Expert view").is_none());
         harness.get_by_label("Spanish").click();
         harness.run();
         harness.get_by_label("001  Hola");
@@ -1003,7 +993,7 @@ pub(super) mod tests {
                 .next()
                 .is_some()
         );
-        harness.get_by_label("001  Hello there! · changed");
+        harness.get_by_label("001  Hello there!, changed");
         assert_eq!(
             saved_text(&f, TALK, 0, 0),
             "Hello there",
@@ -1062,7 +1052,9 @@ pub(super) mod tests {
 
     fn open_expert(harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
         open_talk(harness);
-        harness.get_by_label("Expert view…").click();
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
         harness.run();
     }
 
@@ -1144,7 +1136,9 @@ pub(super) mod tests {
         // the fit shows in the simple view, which the expert view replaces
         open_talk(&mut harness);
         harness.get_by_label("Fits the text box");
-        harness.get_by_label("Expert view…").click();
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
         harness.run();
         harness.get_by_label("Original & languages").click();
         harness.run();
@@ -1533,7 +1527,7 @@ pub(super) mod tests {
             2,
             "card and status"
         );
-        let hit = "Dialogue · NPC_Test.umsbt · Spanish #1 002 - Adios";
+        let hit = "Dialogue, NPC_Test.umsbt, Spanish #1 002 - Adios";
         harness.get_by_label(hit).click();
         harness.run();
         assert_eq!(harness.state().action, Some(QuickAction::Files));

@@ -156,11 +156,13 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     input(ui, state);
     state.sync_form();
     state.sync_open();
+    state.stop_sound_on_leave();
     // what the text pane did, whether the explorer or its rail shows
     if let Some(project) = state.open.as_ref().map(|o| o.project.clone())
         && state.files_here().is_some()
     {
         files::sync_text(ui, state, &project);
+        files::sync_writes(ui, state, &project);
     }
     state.settle_leaving();
     let p = palette(ui);
@@ -650,6 +652,27 @@ pub(crate) mod tests {
         harness.run_steps(8);
         harness.run();
         harness
+    }
+
+    /// A count of changed files no read of the project gives: the explorer shows it until it
+    /// reads the files again.
+    pub(crate) const STALE: usize = 999;
+
+    /// Makes the explorer's count of changed files stale.
+    pub(crate) fn make_stale(h: &mut Harness<'static, GuiState>) {
+        h.state_mut().files.as_mut().unwrap().changed = STALE;
+    }
+
+    /// How many files the explorer counts as changed, once a re-read of them settled.
+    pub(crate) fn changed_files(h: &mut Harness<'static, GuiState>) -> usize {
+        for _ in 0..200 {
+            h.run();
+            if h.state().running().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.state().files.as_ref().map_or(0, |v| v.changed)
     }
 
     pub(crate) fn state_at(f: &Fixture, name: &str) -> GuiState {

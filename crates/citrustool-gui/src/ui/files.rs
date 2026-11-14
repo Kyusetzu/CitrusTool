@@ -91,6 +91,91 @@ pub(super) fn sync_text(ui: &Ui, state: &mut GuiState, project: &std::path::Path
     }
 }
 
+/// What the other tools wrote into the project since the last frame: the files are read again,
+/// so the tree's tags and the rail's count follow a save or a restore.
+pub(super) fn sync_writes(ui: &Ui, state: &mut GuiState, project: &std::path::Path) {
+    let ours = |p: &std::path::Path| p == project;
+    let mut wrote = std::mem::take(&mut state.files_wrote);
+    for flag in state
+        .texture_panes
+        .iter_mut()
+        .filter(|t| ours(&t.project))
+        .map(|t| &mut t.wrote)
+        .chain(
+            state
+                .audio_panes
+                .iter_mut()
+                .filter(|t| ours(&t.project))
+                .map(|t| &mut t.wrote),
+        )
+        .chain(
+            state
+                .model_panes
+                .iter_mut()
+                .filter(|t| ours(&t.project))
+                .map(|t| &mut t.wrote),
+        )
+        .chain(
+            state
+                .layout_panes
+                .iter_mut()
+                .filter(|t| ours(&t.project))
+                .map(|t| &mut t.wrote),
+        )
+    {
+        wrote |= std::mem::take(flag);
+    }
+    if !wrote {
+        return;
+    }
+    if state.running().is_some() {
+        // read once the running action ends
+        state.files_wrote = true;
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(200));
+    } else {
+        state.refresh_files();
+    }
+}
+
+/// `tree` with only the files of the chip's category and the folders that hold one (all of it
+/// without a chip).
+pub(super) fn chip_filter(
+    state: &GuiState,
+    project: &std::path::Path,
+    tree: Vec<FileNode>,
+) -> Vec<FileNode> {
+    let Some(view) = state.files.as_ref().filter(|v| v.show.is_some()) else {
+        return tree;
+    };
+    let rows = Rows {
+        pane: state.texts.iter().find(|t| t.project == project),
+        textures: &view.texture_files,
+        layouts: &view.layout_files,
+        audio: &view.audio_files,
+        models: &view.model_files,
+        show: view.show,
+        open_all: false,
+        generation: 0,
+        visible: std::cell::RefCell::new(Vec::new()),
+        expert: std::cell::RefCell::new(false),
+    };
+    fn keep(rows: &Rows, nodes: Vec<FileNode>) -> Vec<FileNode> {
+        nodes
+            .into_iter()
+            .filter_map(|mut node| {
+                if node.dir {
+                    node.children = keep(rows, std::mem::take(&mut node.children));
+                    (!node.children.is_empty()).then_some(node)
+                } else {
+                    rows.shows(&node).then_some(node)
+                }
+            })
+            .collect()
+    }
+    keep(&rows, tree)
+}
+
 /// The rows of `tree` with the open file highlighted; a click opens a file (after the leave
 /// question of unsaved text), a double-click in its expert view.
 pub(super) fn tree(
@@ -113,7 +198,8 @@ pub(super) fn tree(
             layouts: &view.layout_files,
             audio: &view.audio_files,
             models: &view.model_files,
-            show: view.show,
+            // the chip filtered `tree` already ([`chip_filter`])
+            show: None,
             open_all: searching,
             generation: state.files_generation,
             visible: std::cell::RefCell::new(Vec::new()),
@@ -159,25 +245,6 @@ fn choose(state: &mut GuiState, project: &std::path::Path, path: &str, expert: b
     if expert && let (_, Some(tool)) = super::single::mode_at(state, project, path) {
         super::single::enter_expert(state, tool);
     }
-}
-
-/// The tag the tree gives the file at `path` ("Dialogue", "Model"), if any.
-pub(super) fn word_of(state: &GuiState, project: &std::path::Path, path: &str) -> Option<String> {
-    let view = state.files.as_ref()?;
-    let node = find(&view.tree, path)?;
-    let rows = Rows {
-        pane: state.texts.iter().find(|t| t.project == project),
-        textures: &view.texture_files,
-        layouts: &view.layout_files,
-        audio: &view.audio_files,
-        models: &view.model_files,
-        show: None,
-        open_all: false,
-        generation: 0,
-        visible: std::cell::RefCell::new(Vec::new()),
-        expert: std::cell::RefCell::new(false),
-    };
-    rows.word(node)
 }
 
 pub(super) fn is_module(path: &str) -> bool {
@@ -552,6 +619,53 @@ pub(super) fn details(
 }
 
 /// The node at `path` in `tree`.
+/// The node of the file at `path` in the files read: searched for once, then found again by
+/// its place in the tree (several parts of a frame ask for the open file).
+pub(super) fn node_at<'a>(state: &'a GuiState, path: &str) -> Option<&'a FileNode> {
+    let view = state.files.as_ref()?;
+    // the place found before, while it still holds the file (a re-read may move it)
+    let known = state
+        .node_cache
+        .borrow()
+        .as_ref()
+        .filter(|(was, _)| was == path)
+        .and_then(|(_, at)| resolve(&view.tree, at))
+        .filter(|node| node.path == path);
+    if known.is_some() {
+        return known;
+    }
+    state.node_finds.set(state.node_finds.get() + 1);
+    let at = place(&view.tree, path)?;
+    let node = resolve(&view.tree, &at);
+    *state.node_cache.borrow_mut() = Some((path.to_string(), at));
+    node
+}
+
+/// The child indices from the top of `tree` to the node at `path`.
+fn place(tree: &[FileNode], path: &str) -> Option<Vec<usize>> {
+    tree.iter().enumerate().find_map(|(i, node)| {
+        if node.path == path {
+            Some(vec![i])
+        } else {
+            let mut rest = place(&node.children, path)?;
+            rest.insert(0, i);
+            Some(rest)
+        }
+    })
+}
+
+/// The node at the child indices `at`.
+fn resolve<'a>(tree: &'a [FileNode], at: &[usize]) -> Option<&'a FileNode> {
+    let (first, rest) = at.split_first()?;
+    let node = tree.get(*first)?;
+    if rest.is_empty() {
+        Some(node)
+    } else {
+        resolve(&node.children, rest)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn find<'a>(tree: &'a [FileNode], path: &str) -> Option<&'a FileNode> {
     tree.iter().find_map(|node| {
         if node.path == path {

@@ -114,6 +114,8 @@ pub struct LayoutPane {
     pub open: Option<OpenLayout>,
     /// A file that could not be read, and why (read again only when chosen again).
     pub load_error: Option<(String, String)>,
+    /// A write into the project happened that the explorer has not taken in yet.
+    pub wrote: bool,
     /// The file view shows the open file in its expert view.
     pub expert: bool,
     /// Changes not saved to layouts not shown now, by archive and layout: leaving keeps them.
@@ -369,6 +371,7 @@ impl LayoutPane {
             textures: TextureProject::open(project).map_err(|e| e.to_string())?,
             open: None,
             load_error: None,
+            wrote: false,
             expert: false,
             drafts: BTreeMap::new(),
             saving: None,
@@ -620,6 +623,7 @@ impl LayoutPane {
         let edits = open.all_edits();
         let status = match self.textures.save_layout(&open.path, &inner, &edits) {
             Ok(written) => {
+                self.wrote |= written;
                 open.pane_edits.clear();
                 open.material_edits.clear();
                 Status::Info(if written {
@@ -646,6 +650,7 @@ impl LayoutPane {
         };
         let also =
             citrustool::front::other_original(&self.textures.root, &path, "CitrusTool-Texture");
+        self.wrote = true;
         let status = match self.textures.restore(&path) {
             Ok(done) => Status::Info(
                 citrustool::front::restore_line(&path, done, also)

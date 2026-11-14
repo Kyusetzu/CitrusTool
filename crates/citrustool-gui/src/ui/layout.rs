@@ -88,13 +88,6 @@ pub(super) fn pane(
     ui.add_space(6.0);
     let mut restore = false;
     ui.horizontal(|ui| {
-        if ui
-            .add(outlined(p, "Expert view…"))
-            .on_hover_text("The panes, their outlines, changes and the facts, in the expert view (or double-click the file)")
-            .clicked()
-        {
-            pane.expert = true;
-        }
         save_buttons(ui, p, pane);
         if pane.open.as_ref().is_some_and(|o| o.changed)
             && ui
@@ -860,7 +853,8 @@ mod tests {
         h.run();
         h.get_by_label("menu.arc").click();
         h.run();
-        h.get_by_label("Expert view…").click();
+        h.get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
         h.run();
         assert!(h.state().open.as_ref().unwrap().expert);
         h.get_by_label("Edit").click();
