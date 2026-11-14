@@ -1328,6 +1328,75 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn hits_that_keep_the_file_view_do_not_ask() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        type_into(&mut harness, None, "!");
+        let project = harness.state().listing.selected;
+        for hit in [
+            crate::state::Hit::Action(QuickAction::Files),
+            crate::state::Hit::Entry(project),
+        ] {
+            harness.state_mut().choose_hit(hit.clone());
+            harness.run();
+            assert!(
+                harness
+                    .query_by_label("NPC_Test.umsbt has unsaved edits")
+                    .is_none(),
+                "{hit:?}"
+            );
+            assert!(harness.state().open.is_some(), "{hit:?}");
+            assert_eq!(
+                harness.state().files.as_ref().unwrap().selected.as_deref(),
+                Some(TALK),
+                "{hit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn back_asks_with_no_file_chosen_in_the_view() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        type_into(&mut harness, None, "!");
+        let state = harness.state_mut();
+        state.files.as_mut().unwrap().selected = None;
+        state.open.as_mut().unwrap().path = None;
+        harness.run();
+        harness.get_by_label("Choose a file on the left.");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Back to the path")
+            .click();
+        harness.run();
+        harness.get_by_label("NPC_Test.umsbt has unsaved edits");
+        assert!(harness.state().open.is_some());
+    }
+
+    #[test]
+    fn a_report_waits_until_the_file_view_is_left() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        // a job started before finishes with its report
+        let state = harness.state_mut();
+        state.report = Some(crate::state::Report::new(
+            "build project".into(),
+            Err(anyhow::anyhow!("failed")),
+            Vec::new(),
+        ));
+        state.pane = crate::state::Pane::Report;
+        harness.run();
+        assert!(harness.state().open.is_some(), "the view stays");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Back to the path")
+            .click();
+        harness.run();
+        assert!(harness.state().open.is_none());
+        assert_eq!(harness.state().pane, crate::state::Pane::Report);
+    }
+
+    #[test]
     fn the_rail_keeps_the_answer_to_the_leave_question() {
         let f = fixture();
         let mut harness = files_harness(&f);

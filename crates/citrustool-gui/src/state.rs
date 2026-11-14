@@ -997,7 +997,13 @@ impl GuiState {
     /// Takes a search hit: an entry is selected, an action chosen (as clicking it). Closes the
     /// search; nothing runs.
     pub fn choose_hit(&mut self, hit: Hit) {
-        if !matches!(hit, Hit::File(_)) && !self.may_leave(Exit::Hit(hit.clone())) {
+        // a file, Files and the project itself keep the file view: nothing to ask
+        let stays = match &hit {
+            Hit::File(_) | Hit::Action(QuickAction::Files) => true,
+            Hit::Entry(i) => *i == self.listing.selected,
+            Hit::Action(_) => false,
+        };
+        if !stays && !self.may_leave(Exit::Hit(hit.clone())) {
             self.search = Search::default();
             return;
         }
@@ -1036,6 +1042,14 @@ impl GuiState {
                 if matches!(&self.form, Some(Form::Build(r)) if r.target == Target::Mod) {
                     self.choose_target(Target::Emulator);
                 }
+            }
+            // already in the file view: it stays on its file
+            QuickAction::Files
+                if self.open.as_ref().is_some_and(|o| {
+                    self.listing.selected().is_some_and(|e| e.path == o.project)
+                }) =>
+            {
+                self.pane = Pane::Job
             }
             QuickAction::Files => self.open_files(None),
             _ => {
@@ -1102,16 +1116,20 @@ impl GuiState {
         let Some(project) = self.open.as_ref().map(|o| o.project.clone()) else {
             return true;
         };
-        let Some(pane) = self
+        // the file with the edits: unsaved edits are always the open text file's
+        let edited = self
             .texts
             .iter_mut()
             .find(|t| t.project == project)
-            .filter(|pane| pane.unsaved() > 0)
-        else {
-            self.leaving = None;
-            return true;
-        };
-        let Some(file) = pane.open.as_ref().map(|o| o.path.clone()) else {
+            .and_then(|pane| {
+                let file = pane
+                    .open
+                    .as_ref()
+                    .filter(|o| o.unsaved() > 0)
+                    .map(|o| o.path.clone())?;
+                Some((pane, file))
+            });
+        let Some((pane, file)) = edited else {
             self.leaving = None;
             return true;
         };
@@ -1163,8 +1181,7 @@ impl GuiState {
             return;
         };
         let ours = matches!(&self.form, Some(Form::Build(r)) if r.project == open.project)
-            && self.action == Some(QuickAction::Files)
-            && self.pane == Pane::Job;
+            && self.action == Some(QuickAction::Files);
         if !ours {
             self.open = None;
             self.leaving = None;
@@ -1184,9 +1201,11 @@ impl GuiState {
 
     /// Leaves a wide view or a report for the selection's path, with its first card.
     pub fn back_to_the_path(&mut self) {
+        // a report a job opened while the file view had the window shows now
+        let waiting = self.open.is_some() && self.pane == Pane::Report && self.report.is_some();
         self.open = None;
         self.leaving = None;
-        self.pane = Pane::Job;
+        self.pane = if waiting { Pane::Report } else { Pane::Job };
         self.action = self
             .listing
             .selected()
