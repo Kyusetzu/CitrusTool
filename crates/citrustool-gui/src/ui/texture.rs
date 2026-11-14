@@ -595,7 +595,11 @@ pub(super) fn windows(ui: &mut Ui, state: &mut GuiState) {
                 expert(ui, &p, pane, &mut close);
             } else {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(p.surface).inner_margin(16))
+                    .frame(
+                        egui::Frame::new()
+                            .fill(super::window_fill(&p))
+                            .inner_margin(16),
+                    )
                     .show(ui, |ui| expert(ui, &p, pane, &mut close));
                 close |= ui.ctx().input(|i| i.viewport().close_requested());
             }

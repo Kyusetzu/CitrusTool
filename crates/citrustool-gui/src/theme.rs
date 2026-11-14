@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use crate::look::Look;
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle, Theme,
     ThemePreference, Vec2,
@@ -73,21 +74,22 @@ pub fn palette(theme: Theme) -> Palette {
             on_model_tag: Color32::from_rgb(0x0F, 0x52, 0x2E),
         },
         Theme::Dark => Palette {
-            surface: grey(0x13),
-            container_lowest: grey(0x0E),
-            container_low: grey(0x1B),
-            container: grey(0x1F),
-            container_high: grey(0x2A),
-            container_highest: grey(0x35),
-            on_surface: grey(0xE2),
-            on_surface_variant: grey(0xC6),
+            // the ground and the glass frames draw the surfaces; the steps are white veils
+            surface: Color32::TRANSPARENT,
+            container_lowest: Color32::from_black_alpha(80),
+            container_low: Look::GLASS,
+            container: Color32::from_white_alpha(10),
+            container_high: Color32::from_white_alpha(18),
+            container_highest: Color32::from_white_alpha(31),
+            on_surface: Look::TEXT,
+            on_surface_variant: Look::MUTED,
             outline: grey(0x91),
-            outline_variant: grey(0x47),
-            primary: grey(0xE2),
-            on_primary: grey(0x1B),
+            outline_variant: Look::EDGE,
+            primary: Look::ACTION,
+            on_primary: Look::ON_ACTION,
             error: Color32::from_rgb(0xFF, 0xB4, 0xAB),
-            warn: Color32::from_rgb(0xE9, 0xC2, 0x7A),
-            ok: Color32::from_rgb(0x9C, 0xD4, 0x9A),
+            warn: Look::WARN,
+            ok: Look::OK,
             text_tag: Color32::from_rgb(0x00, 0x45, 0x8F),
             on_text_tag: Color32::from_rgb(0xD6, 0xE3, 0xFF),
             texture_tag: Color32::from_rgb(0x6A, 0x38, 0x00),
@@ -113,7 +115,12 @@ pub fn style(theme: Theme) -> egui::Style {
         Theme::Dark => egui::Visuals::dark(),
     };
     v.panel_fill = p.surface;
-    v.window_fill = p.container_high;
+    // dark: the glass frames draw panels and windows
+    v.window_fill = if theme == Theme::Dark {
+        Color32::TRANSPARENT
+    } else {
+        p.container_high
+    };
     v.window_stroke = Stroke::NONE;
     v.window_corner_radius = CornerRadius::same(28);
     v.window_shadow = Shadow {
@@ -389,7 +396,12 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
+    /// Light is strictly grey; the dark look's tones lean at most slightly cool.
     fn grey(c: Color32) -> bool {
+        c.r().abs_diff(c.b()).max(c.g().abs_diff(c.b())) <= 12
+    }
+
+    fn strictly_grey(c: Color32) -> bool {
         c.r() == c.g() && c.g() == c.b()
     }
 
@@ -452,7 +464,12 @@ mod tests {
                 p.primary,
                 p.on_primary,
             ] {
-                assert!(grey(c), "{theme:?}: {c:?} has a hue");
+                let ok = if theme == Theme::Light {
+                    strictly_grey(c)
+                } else {
+                    grey(c)
+                };
+                assert!(ok, "{theme:?}: {c:?} has a hue");
             }
             let v = style(theme).visuals;
             assert_eq!(v.dark_mode, theme == Theme::Dark);
@@ -473,11 +490,60 @@ mod tests {
                 w.active.weak_bg_fill,
                 w.open.weak_bg_fill,
             ] {
-                assert!(grey(c), "{theme:?}: style colour {c:?} has a hue");
+                let ok = if theme == Theme::Light {
+                    strictly_grey(c)
+                } else {
+                    grey(c)
+                };
+                assert!(ok, "{theme:?}: style colour {c:?} has a hue");
             }
             assert_eq!(v.error_fg_color, p.error);
             assert_eq!(v.warn_fg_color, p.warn);
         }
+    }
+
+    #[test]
+    fn dark_palette_comes_from_the_look() {
+        let p = palette(Theme::Dark);
+        assert_eq!(p.surface, Color32::TRANSPARENT);
+        assert_eq!(p.container_low, Look::GLASS);
+        assert_eq!(p.on_surface, Look::TEXT);
+        assert_eq!(p.on_surface_variant, Look::MUTED);
+        assert_eq!(p.primary, Look::ACTION);
+        assert_eq!(p.on_primary, Look::ON_ACTION);
+        assert_eq!(p.ok, Look::OK);
+        assert_eq!(p.warn, Look::WARN);
+        assert_eq!(p.outline_variant, Look::EDGE);
+        let v = style(Theme::Dark).visuals;
+        assert_eq!(v.panel_fill, Color32::TRANSPARENT);
+        assert_eq!(v.window_fill, Color32::TRANSPARENT);
+        assert_eq!(v.override_text_color, None);
+        assert_eq!(v.selection.bg_fill, Color32::from_white_alpha(31));
+    }
+
+    #[test]
+    fn light_style_is_unchanged() {
+        let p = palette(Theme::Light);
+        let g = |v: u8| Color32::from_rgb(v, v, v);
+        assert_eq!(
+            [
+                p.surface,
+                p.container_low,
+                p.container_high,
+                p.on_surface,
+                p.on_surface_variant
+            ],
+            [g(0xF9), g(0xF3), g(0xE8), g(0x1B), g(0x47)]
+        );
+        let v = style(Theme::Light).visuals;
+        assert_eq!(v.panel_fill, g(0xF9));
+        assert_eq!(v.window_fill, g(0xE8));
+        assert_eq!(v.selection.bg_fill, g(0xE2));
+        assert_eq!(v.widgets.inactive.weak_bg_fill, g(0xE8));
+        assert_eq!(v.widgets.hovered.weak_bg_fill, g(0xE2));
+        assert_eq!(v.widgets.noninteractive.fg_stroke.color, g(0x1B));
+        assert_eq!(v.weak_text_color, Some(g(0x47)));
+        assert_eq!(v.extreme_bg_color, g(0xFF));
     }
 
     #[test]

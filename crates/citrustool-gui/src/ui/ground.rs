@@ -16,7 +16,6 @@ const GRAIN_SEED: u32 = 0x0009_AA17;
 
 /// Which kind of glass a frame is.
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // used by the panels from Task 3 on
 pub(super) enum Glass {
     Panel,
     Bar,
@@ -24,7 +23,6 @@ pub(super) enum Glass {
 }
 
 /// The frame of a glass surface: fill, edge, radius, shadow and the margin of today's frame there.
-#[allow(dead_code)] // used by the panels from Task 3 on
 pub(super) fn glass(kind: Glass) -> Frame {
     let (radius, (x, y, blur, alpha), margin) = match kind {
         Glass::Panel => (Look::PANEL_RADIUS, Look::PANEL_SHADOW, Margin::same(8)),
@@ -149,7 +147,6 @@ pub(super) fn paint_ground(ctx: &Context) {
 }
 
 /// Lays the grain tile over `rect` at 5 %, clipped to it. Panels and bars call this.
-#[allow(dead_code)] // used by the panels from Task 3 on
 pub(super) fn grain(ui: &Ui, rect: Rect) {
     let tile = tile_texture(ui.ctx(), "citrus-grain", look::grain_tile, GRAIN_SEED);
     let painter = ui.painter().with_clip_rect(rect);

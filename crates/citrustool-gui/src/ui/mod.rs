@@ -151,35 +151,90 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     input(ui, state);
     state.sync_form();
     let p = palette(ui);
-    let bar = |fill| {
-        Frame::new()
-            .fill(fill)
-            .inner_margin(Margin::symmetric(16, 10))
+    let dark = ui.visuals().dark_mode;
+    // dark: glass frames on the ground, 20 px to the window and 16 px between panels (each panel
+    // takes half of a shared gap); light keeps its flat frames
+    let (top, bottom, left, central) = if dark {
+        (
+            Margin {
+                left: 20,
+                right: 20,
+                top: 20,
+                bottom: 8,
+            },
+            Margin {
+                left: 20,
+                right: 20,
+                top: 8,
+                bottom: 20,
+            },
+            Margin {
+                left: 20,
+                right: 8,
+                top: 8,
+                bottom: 8,
+            },
+            Margin {
+                left: 8,
+                right: 20,
+                top: 8,
+                bottom: 8,
+            },
+        )
+    } else {
+        (Margin::ZERO, Margin::ZERO, Margin::ZERO, Margin::ZERO)
+    };
+    let bar = |fill, outer: Margin, kind| {
+        if dark {
+            ground::glass(kind).outer_margin(outer)
+        } else {
+            Frame::new()
+                .fill(fill)
+                .inner_margin(Margin::symmetric(16, 10))
+        }
     };
     egui::Panel::top("top")
-        .frame(bar(p.surface))
-        .show(ui, |ui| topbar::top_bar(ui, state));
+        .frame(bar(p.surface, top, ground::Glass::Bar))
+        .show(ui, |ui| {
+            top_grain(ui, dark, Margin::symmetric(16, 10));
+            topbar::top_bar(ui, state)
+        });
     egui::Panel::bottom("bottom")
-        .frame(bar(p.container_low))
-        .show(ui, |ui| bottom_bar(ui, state));
+        .frame(bar(p.container_low, bottom, ground::Glass::Bar))
+        .show(ui, |ui| {
+            top_grain(ui, dark, Margin::symmetric(16, 10));
+            bottom_bar(ui, state)
+        });
     let widest = (ui.available_width() * FOLDER_SHARE).max(200.0);
+    let side = if dark {
+        ground::glass(ground::Glass::Panel).outer_margin(left)
+    } else {
+        Frame::new()
+            .fill(p.container_low)
+            .inner_margin(Margin::same(8))
+    };
     egui::Panel::left("folder")
         .resizable(true)
         .default_size(widest)
         .size_range(200.0..=widest)
-        .frame(
-            Frame::new()
-                .fill(p.container_low)
-                .inner_margin(Margin::same(8)),
-        )
-        .show(ui, |ui| sidebar::sidebar(ui, state));
-    egui::CentralPanel::default()
-        .frame(
-            Frame::new()
-                .fill(p.surface)
-                .inner_margin(Margin::symmetric(24, 16)),
-        )
-        .show(ui, |ui| editor::editor(ui, state));
+        .frame(side)
+        .show(ui, |ui| {
+            top_grain(ui, dark, Margin::same(8));
+            sidebar::sidebar(ui, state)
+        });
+    let middle = if dark {
+        ground::glass(ground::Glass::Panel)
+            .outer_margin(central)
+            .inner_margin(Margin::symmetric(24, 16))
+    } else {
+        Frame::new()
+            .fill(p.surface)
+            .inner_margin(Margin::symmetric(24, 16))
+    };
+    egui::CentralPanel::default().frame(middle).show(ui, |ui| {
+        top_grain(ui, dark, Margin::symmetric(24, 16));
+        editor::editor(ui, state)
+    });
     menu::sheet(ui, state);
     expert::draw(ui, state);
     texture::windows(ui, state);
@@ -188,8 +243,28 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     model::windows(ui, state);
 }
 
-/// The frame of a modal sheet: container-high with the window's corner, shadow and margin.
+/// The fill behind an expert window's content: the ground in dark (its surface is transparent).
+pub(super) fn window_fill(p: &Palette) -> Color32 {
+    if p.surface == Color32::TRANSPARENT {
+        crate::look::Look::GROUND
+    } else {
+        p.surface
+    }
+}
+
+/// Grain over the whole of the panel `ui` fills, in dark only.
+fn top_grain(ui: &Ui, dark: bool, inner: Margin) {
+    if dark {
+        ground::grain(ui, ui.max_rect() + inner);
+    }
+}
+
+/// The frame of a modal sheet: glass in dark, else container-high with the window's corner,
+/// shadow and margin.
 pub(super) fn sheet_frame(ui: &Ui, p: &Palette) -> Frame {
+    if ui.visuals().dark_mode {
+        return ground::glass(ground::Glass::Window);
+    }
     Frame::new()
         .fill(p.container_high)
         .corner_radius(ui.visuals().window_corner_radius)
@@ -448,27 +523,51 @@ pub(crate) mod tests {
     #[test]
     fn the_ground_has_exactly_five_walls() {
         let f = fixture();
-        let mut h = harness(state_at(&f, ".."));
-        h.set_size(eframe::egui::vec2(1440.0, 900.0));
+        let state = state_at(&f, "..");
+        let theme = state.theme;
+        // the walls on the background layer, read inside the frame (the layers are drained after it)
+        let on_background = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let seen = on_background.clone();
+        let mut h = Harness::builder()
+            .with_size(eframe::egui::vec2(1440.0, 900.0))
+            .with_context_setup(move |ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::install_style(ctx, theme);
+            })
+            .build_ui_state(
+                move |ui, state: &mut GuiState| {
+                    draw(ui, state);
+                    *seen.borrow_mut() = ui.ctx().graphics(|g| {
+                        g.get(egui::LayerId::background())
+                            .map_or(0, |l| l.all_entries().filter(|s| is_wall(&s.shape)).count())
+                    });
+                },
+                state,
+            );
         h.run();
+        assert_eq!(*on_background.borrow(), 5);
         let walls: Vec<[eframe::egui::Pos2; 2]> = h
             .output()
             .shapes
             .iter()
             .filter_map(|s| match &s.shape {
-                egui::epaint::Shape::LineSegment { points, stroke }
-                    if stroke.width == 3.0 && stroke.color == Color32::from_white_alpha(13) =>
-                {
+                egui::epaint::Shape::LineSegment { points, .. } if is_wall(&s.shape) => {
                     Some(*points)
                 }
                 _ => None,
             })
             .collect();
+        // and none anywhere else
         assert_eq!(walls.len(), 5);
         let (from, to) = (egui::pos2(-180.0, 1240.0), egui::pos2(420.0, -40.0));
         assert_eq!(walls[0], [from, to]);
         assert_eq!(walls[4][0], from);
         assert_eq!(walls[4][1], egui::pos2(1460.0, 1040.0));
+    }
+
+    fn is_wall(shape: &egui::epaint::Shape) -> bool {
+        matches!(shape, egui::epaint::Shape::LineSegment { stroke, .. }
+            if stroke.width == 3.0 && stroke.color == Color32::from_white_alpha(13))
     }
 
     #[test]
@@ -496,7 +595,9 @@ pub(crate) mod tests {
         h.set_pixels_per_point(2.0);
         h.run();
         assert!(h.ctx.tex_manager().read().meta(old).is_none());
-        assert!(ground::cached_ground(&h.ctx).is_some());
+        let kept = ground::cached_ground(&h.ctx).expect("the density-2 ground is cached");
+        assert_eq!(kept.size(), [1024, 1024]);
+        assert_ne!(kept.id(), old);
     }
 
     #[test]
@@ -2181,6 +2282,9 @@ pub(crate) mod tests {
         state.settings.console = Some(host.to_string());
         state.settings.ftp_port = port.parse().unwrap();
         let mut harness = harness(state);
+        // the glass frames take room; the Send card has to fit without scrolling
+        harness.set_size(eframe::egui::vec2(1100.0, 900.0));
+        harness.run();
         button(&harness, "Build").click();
         harness.run();
         button(&harness, "Send to 3DS").click();
