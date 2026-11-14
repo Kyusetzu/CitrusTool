@@ -7,6 +7,8 @@ mod audio;
 mod editor;
 mod expert;
 mod explain;
+mod explorer;
+mod filebar;
 mod files;
 mod hex;
 pub use hex::OpenHex;
@@ -19,6 +21,7 @@ mod model;
 mod path;
 mod report;
 mod sidebar;
+mod single;
 mod text;
 mod texture;
 mod topbar;
@@ -152,11 +155,15 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     }
     input(ui, state);
     state.sync_form();
+    state.sync_open();
+    state.settle_leaving();
     let p = palette(ui);
     let dark = ui.visuals().dark_mode;
+    // the file view: the explorer (or its rail) in the library's place, the bar over the middle
+    let file_view = state.open.clone();
     // dark: glass frames on the ground, 20 px to the window and 16 px between panels (each panel
     // takes half of a shared gap); light keeps its flat frames
-    let explain = explain::shown(ui, state);
+    let explain = file_view.is_none() && explain::shown(ui, state);
     let (top, bottom, left, central) = if dark {
         (
             Margin {
@@ -228,17 +235,46 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
             .fill(p.container_low)
             .inner_margin(Margin::same(8))
     };
-    let folder = egui::Panel::left("folder")
-        .show_separator_line(!dark)
-        .resizable(true)
-        .size_range(200.0..=widest)
-        .default_size(300.0_f32.min(widest))
-        .frame(side)
-        .show(ui, |ui| {
-            top_grain(ui, dark, Margin::same(8), crate::look::Look::PANEL_RADIUS);
-            sidebar::sidebar(ui, state)
-        });
-    explain::remember_width(ui, "folder", folder.response.rect.width());
+    match &file_view {
+        Some(open) if open.folded => {
+            egui::Panel::left("rail")
+                .show_separator_line(!dark)
+                .resizable(false)
+                // the rail itself is 56 px; the panel adds the gaps around its glass
+                .exact_size(explorer::RAIL + left.sum().x)
+                // a narrow inset, so "changed" fits on its line
+                .frame(side.inner_margin(Margin::symmetric(4, 8)))
+                .show(ui, |ui| {
+                    top_grain(ui, dark, Margin::same(8), crate::look::Look::PANEL_RADIUS);
+                    explorer::rail(ui, state)
+                });
+        }
+        Some(_) => {
+            egui::Panel::left("explorer")
+                .show_separator_line(!dark)
+                .resizable(true)
+                .size_range(explorer::WIDTH_RANGE)
+                .default_size(explorer::WIDTH)
+                .frame(side)
+                .show(ui, |ui| {
+                    top_grain(ui, dark, Margin::same(8), crate::look::Look::PANEL_RADIUS);
+                    explorer::explorer(ui, state)
+                });
+        }
+        None => {
+            let folder = egui::Panel::left("folder")
+                .show_separator_line(!dark)
+                .resizable(true)
+                .size_range(200.0..=widest)
+                .default_size(300.0_f32.min(widest))
+                .frame(side)
+                .show(ui, |ui| {
+                    top_grain(ui, dark, Margin::same(8), crate::look::Look::PANEL_RADIUS);
+                    sidebar::sidebar(ui, state)
+                });
+            explain::remember_width(ui, "folder", folder.response.rect.width());
+        }
+    }
     let explanation = if explain {
         let right = if dark {
             ground::glass(ground::Glass::Panel).outer_margin(Margin {
@@ -286,7 +322,15 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
             Margin::symmetric(24, 16),
             crate::look::Look::PANEL_RADIUS,
         );
-        editor::editor(ui, state)
+        if file_view.is_some() {
+            filebar::bar(ui, state);
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(8.0);
+            single::view(ui, state);
+        } else {
+            editor::editor(ui, state)
+        }
     });
     if let Some(rect) = explanation {
         let mut content = ui.new_child(
@@ -303,6 +347,15 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     layout::windows(ui, state);
     audio::windows(ui, state);
     model::windows(ui, state);
+    // egui drops a text field's focus on Esc before `input` sees the key: remember the focus
+    let focused = ui.ctx().text_edit_focused();
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(text_focus_id(), focused));
+}
+
+/// Where `draw` keeps whether a text field had the focus at the end of the last frame.
+fn text_focus_id() -> egui::Id {
+    egui::Id::unique("text-field-focused-last-frame")
 }
 
 /// The fill behind an expert window's content in the theme `ui` is drawn in.
@@ -396,10 +449,40 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
             .memory_mut(|m| m.surrender_focus(topbar::search_id()));
         return;
     }
+    // Ctrl B folds the explorer to its rail and back, a text field's focus included (it types
+    // nothing there)
+    if !blocked
+        && state.open.is_some()
+        && ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B))
+        && let Some(open) = state.open.as_mut()
+    {
+        open.folded = !open.folded;
+    }
     if blocked || ui.ctx().text_edit_focused() {
         return;
     }
     let pressed = |key| ui.ctx().input(|i| i.key_pressed(key));
+    // the file view has no library and no path: Esc goes back to the path (not the Esc that
+    // leaves a text field), "?" lists the keys
+    if state.open.is_some() {
+        let was_typing = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(text_focus_id()))
+            .unwrap_or(false);
+        if pressed(egui::Key::Escape) && !was_typing {
+            state.close_files();
+        }
+        if ui.ctx().input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Text(t) if t == "?"))
+        }) {
+            state.sheet = Some(crate::state::Sheet::Shortcuts);
+        }
+        return;
+    }
     let navigation = [
         egui::Key::ArrowDown,
         egui::Key::ArrowUp,
@@ -1008,7 +1091,7 @@ pub(crate) mod tests {
         );
         let mut harness = harness(state);
         harness.run();
-        harness.get_by_label("Show only changes");
+        harness.get_by_label("Only changes");
         harness.get_by_label("0000");
     }
 
@@ -2290,7 +2373,7 @@ pub(crate) mod tests {
         harness.get_by_label("Files (F)").click();
         harness.run();
         harness.get_by_label("Z.bin");
-        harness.get_by_label("Show only changes").click();
+        harness.get_by_label("Only changes").click();
         harness.run();
         assert!(harness.query_by_label("Z.bin").is_none());
         harness.get_by_label("a.txt");
@@ -2520,14 +2603,15 @@ pub(crate) mod tests {
     fn search_finds_titles_and_actions() {
         let f = fixture();
         let state = state_at(&f, "game.cia");
-        let name_at = |s: &GuiState, hit: Hit| match hit {
-            Hit::Entry(i) => s.listing.entries[i].name.clone(),
+        let name_at = |s: &GuiState, hit: &Hit| match hit {
+            Hit::Entry(i) => s.listing.entries[*i].name.clone(),
             Hit::Action(a) => a.label().to_string(),
+            Hit::File(path) => path.clone(),
         };
         for query in ["GAME.cia", "game.cia"] {
             let hits = crate::state::search_hits(&state, query);
             assert!(
-                hits.iter().any(|h| name_at(&state, *h) == "game.cia"),
+                hits.iter().any(|h| name_at(&state, h) == "game.cia"),
                 "{query}"
             );
         }

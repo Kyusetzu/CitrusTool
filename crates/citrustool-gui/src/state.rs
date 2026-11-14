@@ -312,6 +312,10 @@ pub struct FilesView {
     pub selected: Option<String>,
 }
 
+/// What the explorer's tree was filtered for: project, stamp, changed count, only changes,
+/// query.
+pub(crate) type ExplorerKey = (PathBuf, Option<std::time::SystemTime>, usize, bool, String);
+
 /// The top bar's search: the typed text, whether its result list is open, and the highlighted hit.
 #[derive(Debug, Default, Clone)]
 pub struct Search {
@@ -320,11 +324,26 @@ pub struct Search {
     pub cursor: usize,
 }
 
-/// One search result: an entry of the folder list, or a quick action of the selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One search result: an entry of the folder list, a quick action of the selection, or a file of
+/// the selected project (project-relative) once its files are read.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hit {
     Entry(usize),
     Action(QuickAction),
+    File(String),
+}
+
+/// The file view of a project: its explorer (or the rail it folds to) and the open file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenFile {
+    pub project: PathBuf,
+    /// The open file (project-relative); none when the view opened without one.
+    pub path: Option<String>,
+    pub expert: bool,
+    /// The explorer is folded to its rail.
+    pub folded: bool,
+    /// Whether the explorer was folded before the expert view folded it.
+    pub folded_before_expert: bool,
 }
 
 /// The most hits the search lists.
@@ -352,9 +371,18 @@ pub fn search_hits(state: &GuiState, query: &str) -> Vec<Hit> {
         .into_iter()
         .filter(|a| has(a.label()))
         .map(Hit::Action);
+    // the selected project's files by name, once they are read
+    let files = state
+        .files_here()
+        .map(|view| citrustool::front::files::flatten(&view.tree))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|node| !node.dir && has(&node.name))
+        .map(|node| Hit::File(node.path.clone()));
     titles
         .map(|(i, _)| Hit::Entry(i))
         .chain(actions)
+        .chain(files)
         .take(MAX_HITS)
         .collect()
 }
@@ -443,6 +471,14 @@ pub struct GuiState {
     /// The project whose files could not be read (cancelled or failed), and why; the view waits
     /// for Refresh instead of reading again by itself.
     pub files_failed: Option<(PathBuf, String)>,
+    /// The file view, while it has the window.
+    pub open: Option<OpenFile>,
+    /// What the explorer's search field holds.
+    pub explorer_query: String,
+    /// The explorer's tree for its query, and what it was filtered for.
+    pub(crate) explorer_tree: Option<(ExplorerKey, Vec<citrustool::front::files::FileNode>)>,
+    /// Back was pressed with unsaved text edits: the file view closes once they are answered.
+    pub(crate) leaving_files: bool,
     /// The running action reads a project's files.
     pub(crate) files_job: bool,
     /// What an undo said; shown once the files are read again.
@@ -585,6 +621,10 @@ impl GuiState {
             files_slot: Default::default(),
             files_cache: Vec::new(),
             files_failed: None,
+            open: None,
+            explorer_query: String::new(),
+            explorer_tree: None,
+            leaving_files: false,
             files_job: false,
             undo_status: None,
             card_subject: None,
@@ -939,6 +979,7 @@ impl GuiState {
         match hit {
             Hit::Entry(i) => self.select_entry(i),
             Hit::Action(a) => self.choose_action(a),
+            Hit::File(path) => self.open_files(Some(path)),
         }
         self.search = Search::default();
     }
@@ -968,17 +1009,130 @@ impl GuiState {
                     self.choose_target(Target::Emulator);
                 }
             }
-            QuickAction::Files => {
+            QuickAction::Files => self.open_files(None),
+            _ => {
+                self.open = None;
                 self.pane = Pane::Job;
-                self.files_failed = None;
-                self.load_files();
             }
-            _ => self.pane = Pane::Job,
+        }
+    }
+
+    /// Enters the file view of the selected project, on `path` when given (else with no file
+    /// chosen), and reads its files.
+    pub fn open_files(&mut self, path: Option<String>) {
+        let Some(Form::Build(request)) = &self.form else {
+            return;
+        };
+        let offered = self.listing.selected().is_some_and(|entry| {
+            quick_actions(&entry.kind, self.elf_allowed).contains(&QuickAction::Files)
+        });
+        if !offered {
+            return;
+        }
+        let project = request.project.clone();
+        self.action = Some(QuickAction::Files);
+        self.pane = Pane::Job;
+        self.files_failed = None;
+        self.leaving_files = false;
+        // the view read before (or being read again) opens on the file
+        for view in self
+            .files
+            .iter_mut()
+            .chain(self.files_cache.iter_mut())
+            .filter(|v| v.project == project)
+        {
+            view.selected = path.clone();
+        }
+        let folded = self
+            .open
+            .as_ref()
+            .filter(|o| o.project == project)
+            .is_some_and(|o| o.folded);
+        self.open = Some(OpenFile {
+            project,
+            path,
+            expert: false,
+            folded,
+            folded_before_expert: false,
+        });
+        self.load_files();
+    }
+
+    /// Leaves the file view for the path, the project still selected. Unsaved text edits are
+    /// asked about first (the question the explorer asks when switching files); the view closes
+    /// once they are saved or discarded.
+    pub fn close_files(&mut self) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let project = open.project.clone();
+        if let Some(pane) = self.texts.iter_mut().find(|t| t.project == project)
+            && pane.unsaved() > 0
+            && let Some(file) = pane.open.as_ref().map(|o| o.path.clone())
+        {
+            pane.leave = Some(file.clone());
+            if let Some(view) = self.files.as_mut().filter(|v| v.project == project) {
+                view.selected = Some(file);
+            }
+            self.leaving_files = true;
+            return;
+        }
+        self.leaving_files = false;
+        self.back_to_the_path();
+    }
+
+    /// After the leave question of Back: close when the edits are gone, else stay.
+    pub(crate) fn settle_leaving(&mut self) {
+        if !self.leaving_files {
+            return;
+        }
+        let Some(project) = self.open.as_ref().map(|o| o.project.clone()) else {
+            self.leaving_files = false;
+            return;
+        };
+        let Some(pane) = self.texts.iter().find(|t| t.project == project) else {
+            self.leaving_files = false;
+            return;
+        };
+        if pane.leave.is_some() {
+            return;
+        }
+        self.leaving_files = false;
+        if pane.unsaved() == 0 {
+            self.back_to_the_path();
+        }
+    }
+
+    /// Ends the file view when its project is no longer the selection or Files no longer the
+    /// action.
+    pub(crate) fn sync_open(&mut self) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let ours = matches!(&self.form, Some(Form::Build(r)) if r.project == open.project)
+            && self.action == Some(QuickAction::Files)
+            && self.pane == Pane::Job;
+        if !ours {
+            self.open = None;
+            self.leaving_files = false;
+            return;
+        }
+        // the open file follows the explorer's selection; a file asked for before the files
+        // were read is chosen once they are
+        if let Some(view) = self.files.as_mut().filter(|v| v.project == open.project) {
+            let open = self.open.as_mut().expect("checked above");
+            if view.selected.is_none() && open.path.is_some() {
+                view.selected = open.path.clone();
+            } else {
+                open.path = view.selected.clone();
+            }
         }
     }
 
     /// Leaves a wide view or a report for the selection's path, with its first card.
     pub fn back_to_the_path(&mut self) {
+        self.open = None;
+        self.leaving_files = false;
         self.pane = Pane::Job;
         self.action = self
             .listing

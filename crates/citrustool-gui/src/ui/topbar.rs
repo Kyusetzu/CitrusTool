@@ -219,7 +219,7 @@ fn search(ui: &mut Ui, state: &mut GuiState) {
     let cursor = state.search.cursor.min(hits.len().saturating_sub(1));
     let mut chosen = None;
     if enter {
-        chosen = hits.get(cursor).copied();
+        chosen = hits.get(cursor).cloned();
     }
     let mut list_rect = None;
     let mut hit_ids = Vec::new();
@@ -232,13 +232,18 @@ fn search(ui: &mut Ui, state: &mut GuiState) {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width(SEARCH_WIDTH - 16.0);
                     for (at, hit) in hits.iter().enumerate() {
-                        let (name, note) = match *hit {
+                        let (name, note) = match hit {
                             Hit::Entry(i) => {
+                                let i = *i;
                                 let (name, detail) =
                                     super::list::row_texts(&state.listing.entries[i]);
                                 (name, detail.unwrap_or_default())
                             }
                             Hit::Action(a) => (a.label().to_string(), "Action".to_string()),
+                            Hit::File(path) => (
+                                path.rsplit('/').next().unwrap_or(path).to_string(),
+                                "File".to_string(),
+                            ),
                         };
                         let row = egui::Button::selectable(at == cursor, name.clone())
                             .right_text(RichText::new(note).color(p.on_surface_variant))
@@ -250,7 +255,7 @@ fn search(ui: &mut Ui, state: &mut GuiState) {
                         });
                         hit_ids.push(row.id);
                         if row.clicked() {
-                            chosen = Some(*hit);
+                            chosen = Some(hit.clone());
                         }
                     }
                 });

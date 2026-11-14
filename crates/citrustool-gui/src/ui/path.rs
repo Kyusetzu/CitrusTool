@@ -364,7 +364,7 @@ fn tool_text(state: &GuiState, action: QuickAction) -> Option<String> {
 }
 
 /// `path` cut at its start to at most `max` characters, with an ellipsis.
-fn ellipsised(path: &str, max: usize) -> String {
+pub(super) fn ellipsised(path: &str, max: usize) -> String {
     let chars: Vec<char> = path.chars().collect();
     if chars.len() <= max {
         return path.to_string();
@@ -412,6 +412,7 @@ fn changes(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let mono = FontId::new(12.0, FontFamily::Monospace);
     let glyph = ui.fonts_mut(|f| f.glyph_width(&mono, 'm')).max(1.0);
     let mut undo = None;
+    let mut open_file = None;
     const NOTE: &str = "Changed outside CitrusTool";
     let note = |text: &str| RichText::new(text).small().color(muted);
     let note_width = {
@@ -435,8 +436,19 @@ fn changes(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             };
             let room = (ui.available_width() - reserve).max(glyph);
             let shown = ellipsised(file, (room / glyph) as usize);
-            ui.add(egui::Label::new(RichText::new(shown).font(mono.clone())).truncate())
-                .on_hover_text(file);
+            // the path opens the file view on the file
+            if ui
+                .add(
+                    egui::Label::new(RichText::new(shown).font(mono.clone()))
+                        .truncate()
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_text(format!("{file}\nOpen it in the file view"))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                open_file = Some(file.clone());
+            }
             if owner || note_beside {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if owner {
@@ -472,6 +484,9 @@ fn changes(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     }
     if let Some(file) = undo {
         state.ask_undo(&file);
+    }
+    if let Some(file) = open_file {
+        state.open_files(Some(file));
     }
     if let Some(question) = state.undo_question().cloned() {
         ui.add_space(8.0);
@@ -1760,8 +1775,9 @@ mod tests {
             state.theme = egui::ThemePreference::Dark;
             let mut h = harness_sized(state, 0.25, egui::vec2(3840.0, 2160.0));
             h.ctx.set_theme(egui::ThemePreference::Dark);
-            // the middle's right edge: where a wide view puts its way back
-            h.key_press(egui::Key::F);
+            // the middle's right edge: where a wide view puts its way back (the file view has
+            // its own bar; the text card is still a wide view)
+            h.key_press(egui::Key::W);
             h.run();
             let right = h.get_by_label("Back to the path").rect().right();
             h.key_press(egui::Key::Escape);

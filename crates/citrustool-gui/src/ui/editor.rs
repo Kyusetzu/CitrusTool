@@ -172,7 +172,7 @@ pub(super) fn action_card(
         QuickAction::Elf => elf_card(ui, p, state, in_path),
         QuickAction::New => new_card(ui, p, state),
         QuickAction::Decompress => decompress_card(ui, p, state),
-        QuickAction::Files => super::files::files(ui, p, state),
+        QuickAction::Files => super::single::view(ui, state),
         QuickAction::Text => super::text::card(ui, p, state),
         QuickAction::Textures => super::texture::card(ui, p, state),
         QuickAction::Audio => super::audio::card(ui, p, state),

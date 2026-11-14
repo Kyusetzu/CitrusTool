@@ -1,0 +1,512 @@
+//! The file view's left side: the explorer (the project's name, a search, the category chips,
+//! Only changes, Refresh and the tree) or the rail it folds to with Ctrl B.
+
+use eframe::egui::{self, Align, FontFamily, Layout, RichText, Ui};
+
+use super::list::library_texts;
+use super::{outlined, palette};
+use crate::state::GuiState;
+use crate::theme::MEDIUM;
+
+/// The explorer's width when it opens, and the range it is resized in.
+pub(super) const WIDTH: f32 = 270.0;
+pub(super) const WIDTH_RANGE: std::ops::RangeInclusive<f32> = 220.0..=420.0;
+/// The rail's width.
+pub(super) const RAIL: f32 = 56.0;
+
+/// The name of the button that folds the explorer, and of the one that unfolds it.
+const HIDE: &str = "Hide files (Ctrl B)";
+const SHOW: &str = "Show files (Ctrl B)";
+
+/// The explorer of the open project.
+pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
+    let p = palette(ui);
+    let Some(project) = state.open.as_ref().map(|o| o.project.clone()) else {
+        return;
+    };
+    let name = state
+        .listing
+        .selected()
+        .map(|e| library_texts(e).0)
+        .unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let fold = ui.add(outlined(&p, "«").small()).on_hover_text(HIDE);
+            fold.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, HIDE)
+            });
+            if fold.clicked()
+                && let Some(open) = state.open.as_mut()
+            {
+                open.folded = true;
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())))
+                        .truncate(),
+                );
+            });
+        });
+    });
+    if let Some(view) = state.files_here() {
+        ui.label(
+            RichText::new(format!(
+                "{} changed",
+                citrustool::deliver::files_text(view.changed)
+            ))
+            .small()
+            .color(p.on_surface_variant),
+        );
+    }
+    ui.add_space(6.0);
+    let search = ui.add(
+        egui::TextEdit::singleline(&mut state.explorer_query)
+            .hint_text("Search files")
+            .desired_width(f32::INFINITY),
+    );
+    search.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Search files")
+    });
+    ui.add_space(6.0);
+    if !super::files::reading(ui, &p, state, &project) {
+        return;
+    }
+    super::files::sync_text(ui, state, &project);
+    let idle = state.running().is_none();
+    let mut refresh = false;
+    if let Some(view) = state.files.as_mut() {
+        // the chips: every category the project has
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            let choices = std::iter::once(None).chain(view.categories.iter().copied().map(Some));
+            for choice in choices.collect::<Vec<_>>() {
+                let (shown, name) = match choice {
+                    None => ("All".to_string(), "All files".to_string()),
+                    Some(c) => (c.label().to_string(), super::files::files_of(c)),
+                };
+                let on = view.show == choice;
+                let chip = ui.add(egui::Button::selectable(on, RichText::new(shown).small()));
+                chip.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::accesskit::Role::Button, true, on, &name)
+                });
+                if chip.clicked() {
+                    view.show = choice;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut view.only_changes, "Only changes");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled(idle, outlined(&p, "Refresh").small())
+                    .on_hover_text("Read the project's files again")
+                    .clicked()
+                {
+                    refresh = true;
+                }
+            });
+        });
+    }
+    ui.add_space(6.0);
+    // the tree for the query, filtered again only when the query or the files change
+    let query = state.explorer_query.trim().to_lowercase();
+    let Some(view) = state.files.as_ref() else {
+        return;
+    };
+    let key = (
+        project.clone(),
+        view.stamp,
+        view.changed,
+        view.only_changes,
+        query.clone(),
+    );
+    let tree = match state.explorer_tree.take() {
+        Some((was, tree)) if was == key => tree,
+        _ => {
+            let base = if view.only_changes {
+                &view.changes
+            } else {
+                &view.tree
+            };
+            // the chips filter in the rows, which know what an archive holds besides its kind
+            citrustool::front::files::filter_tree(base, &query, None)
+        }
+    };
+    egui::ScrollArea::vertical()
+        .id_salt("explorer-tree")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            super::files::tree(ui, &p, state, &project, &tree, !query.is_empty());
+        });
+    state.explorer_tree = Some((key, tree));
+    if refresh {
+        state.refresh_files();
+    }
+}
+
+/// The folded explorer: the way back to it, how many files changed and the open file's tag.
+pub(super) fn rail(ui: &mut Ui, state: &mut GuiState) {
+    let p = palette(ui);
+    let Some(open) = state.open.clone() else {
+        return;
+    };
+    ui.vertical_centered(|ui| {
+        let show = ui.add(outlined(&p, "»")).on_hover_text(SHOW);
+        show.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, SHOW));
+        if show.clicked()
+            && let Some(open) = state.open.as_mut()
+        {
+            open.folded = false;
+        }
+        ui.add_space(8.0);
+        if let Some(view) = state.files_here() {
+            // the count over its word: "changed" does not fit beside it
+            let n = view.changed;
+            let count = ui.label(
+                RichText::new(format!("{n}\nchanged"))
+                    .small()
+                    .color(p.on_surface_variant),
+            );
+            count.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::accesskit::Role::Label,
+                    true,
+                    format!("{n} changed"),
+                )
+            });
+        }
+        if let Some(word) = open
+            .path
+            .as_deref()
+            .map(|path| tag_of(state, &open.project, path))
+        {
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(p.container_high)
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(4, 1))
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(word).small()).truncate());
+                });
+        }
+    });
+}
+
+/// The open file's tag in the rail: the tree's tag, else the tool that shows it.
+fn tag_of(state: &GuiState, project: &std::path::Path, path: &str) -> String {
+    super::files::word_of(state, project, path).unwrap_or_else(|| {
+        super::filebar::tool_name(super::single::tool_of(state, project, path)).to_string()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{Fixture, fixture, harness_sized, state_at};
+    use crate::state::{GuiState, Hit};
+    use citrustool::front::actions::QuickAction;
+    use eframe::egui;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    const A: &str = "0000/romfs/a.txt";
+
+    fn big(state: GuiState) -> Harness<'static, GuiState> {
+        harness_sized(state, 0.25, egui::vec2(1440.0, 900.0))
+    }
+
+    /// The project with a.txt edited, its file view opened by "Browse the game's files".
+    fn browse(f: &Fixture) -> Harness<'static, GuiState> {
+        std::fs::write(f.dir.path().join("project").join(A), b"edited").unwrap();
+        let mut h = big(state_at(f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h
+    }
+
+    fn button<'a>(h: &'a Harness<'static, GuiState>, name: &'a str) -> egui_kittest::Node<'a> {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, name)
+    }
+
+    #[test]
+    fn browse_opens_the_file_view_with_explorer() {
+        let f = fixture();
+        let h = browse(&f);
+        let open = h.state().open.clone().expect("the file view is open");
+        assert_eq!(open.path, None);
+        assert!(!open.folded);
+        assert!(
+            h.query_by_label("Open folder").is_none(),
+            "the explorer takes the library's place"
+        );
+        h.get_by_label("Search files");
+        h.get_by_label("Only changes");
+        button(&h, "All files");
+        button(&h, "Refresh");
+        h.get_by_label("a.txt");
+        h.get_by_label("Choose a file on the left.");
+        button(&h, "Back to the path");
+        assert!(
+            h.query_by_label("Show only changes").is_none(),
+            "the wide view is gone"
+        );
+        // the explorer starts at its width
+        let search = h.get_by_label("Search files").rect();
+        assert!(search.right() < 20.0 + super::WIDTH, "{search:?}");
+    }
+
+    #[test]
+    fn ctrl_b_folds_and_unfolds() {
+        let f = fixture();
+        let mut h = browse(&f);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
+        h.run();
+        assert!(h.state().open.as_ref().unwrap().folded);
+        assert!(h.query_by_label("Search files").is_none());
+        button(&h, "Show files (Ctrl B)");
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
+        h.run();
+        assert!(!h.state().open.as_ref().unwrap().folded);
+        // also from a text field, which types nothing
+        h.get_by_label("Search files").focus();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
+        h.run();
+        assert!(h.state().open.as_ref().unwrap().folded);
+        assert!(h.state().explorer_query.is_empty());
+        // and the buttons do the same
+        button(&h, "Show files (Ctrl B)").click();
+        h.run();
+        assert!(!h.state().open.as_ref().unwrap().folded);
+        button(&h, "Hide files (Ctrl B)").click();
+        h.run();
+        assert!(h.state().open.as_ref().unwrap().folded);
+    }
+
+    #[test]
+    fn rail_shows_changed_count_and_tag() {
+        let f = fixture();
+        let mut h = browse(&f);
+        h.get_by_label("a.txt").click();
+        h.run();
+        assert_eq!(h.state().open.as_ref().unwrap().path.as_deref(), Some(A));
+        let project = f.dir.path().join("project");
+        let word = super::tag_of(h.state(), &project, A);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
+        h.run();
+        // within the rail: centred under its button, no wider than its inset
+        let show = button(&h, "Show files (Ctrl B)").rect();
+        let middle = button(&h, "Back to the path").rect().left();
+        let count = h.get_by_label("1 changed").rect();
+        assert!(
+            (count.center().x - show.center().x).abs() < 1.0,
+            "{count:?}"
+        );
+        assert!(count.width() <= super::RAIL - 8.0, "{count:?}");
+        let tag = h
+            .get_all_by_label(&word)
+            .map(|n| n.rect())
+            .find(|r| r.right() < middle && r.width() <= super::RAIL - 8.0);
+        assert!(tag.is_some(), "the open file's tag {word} sits in the rail");
+    }
+
+    #[test]
+    fn explorer_search_and_chips_filter_the_tree() {
+        let f = fixture();
+        let mut h = browse(&f);
+        h.get_by_label("Z.bin");
+        h.get_by_label("Search files").focus();
+        h.run();
+        h.get_by_label("Search files").type_text("a.t");
+        h.run();
+        h.get_by_label("a.txt");
+        assert!(h.query_by_label("Z.bin").is_none());
+        // the search's tree is kept while nothing changes
+        let kept = h.state().explorer_tree.clone().unwrap();
+        h.run();
+        assert_eq!(h.state().explorer_tree.as_ref().unwrap().0, kept.0);
+        h.state_mut().explorer_query.clear();
+        h.run();
+        h.get_by_label("Z.bin");
+        // a chip per category, filtering the rows
+        let categories = h.state().files.as_ref().unwrap().categories.clone();
+        assert!(!categories.is_empty());
+        for c in &categories {
+            button(&h, &super::super::files::files_of(*c));
+        }
+        let text = citrustool::front::kinds::Category::Text;
+        if categories.contains(&text) {
+            button(&h, "Text files").click();
+            h.run();
+            assert_eq!(h.state().files.as_ref().unwrap().show, Some(text));
+            assert!(h.query_by_label("Z.bin").is_none());
+        }
+        button(&h, "All files").click();
+        h.run();
+        assert_eq!(h.state().files.as_ref().unwrap().show, None);
+        h.get_by_label("Z.bin");
+        // and Only changes keeps the changed file
+        h.get_by_label("Only changes").click();
+        h.run();
+        assert!(h.query_by_label("Z.bin").is_none());
+        h.get_by_label("a.txt");
+    }
+
+    #[test]
+    fn back_to_the_path_and_esc_return() {
+        let f = fixture();
+        let mut h = browse(&f);
+        button(&h, "Back to the path").click();
+        h.run();
+        assert!(h.state().open.is_none());
+        assert_ne!(h.state().action, Some(QuickAction::Files));
+        assert_eq!(h.state().listing.selected().unwrap().name, "project/");
+        h.get_by_label("Open folder");
+        h.get_by_label("Files (F)").click();
+        h.run();
+        assert!(h.state().open.is_some());
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().open.is_none());
+        // each step chip returns too, step 2 the active one
+        for n in 1..=3 {
+            h.get_by_label("Files (F)").click();
+            h.run();
+            let name = format!("Step {n}");
+            let chip = button(&h, &name);
+            let toggled = egui_kittest::kittest::NodeT::accesskit_node(&chip).toggled();
+            assert_eq!(
+                toggled,
+                Some(if n == 2 {
+                    egui::accesskit::Toggled::True
+                } else {
+                    egui::accesskit::Toggled::False
+                })
+            );
+            chip.click();
+            h.run();
+            assert!(h.state().open.is_none(), "step {n}");
+        }
+    }
+
+    #[test]
+    fn esc_in_a_text_field_does_not_leave() {
+        let f = fixture();
+        let mut h = browse(&f);
+        h.get_by_label("Search files").focus();
+        h.run();
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().open.is_some());
+    }
+
+    #[test]
+    fn step_two_change_opens_its_file() {
+        let f = fixture();
+        std::fs::write(f.dir.path().join("project").join(A), b"edited").unwrap();
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.load_files();
+        state.tick();
+        let mut h = big(state);
+        assert!(h.state().open.is_none());
+        h.get_by_label(A).click();
+        h.run();
+        assert_eq!(h.state().open.as_ref().unwrap().path.as_deref(), Some(A));
+        assert_eq!(
+            h.state().files.as_ref().unwrap().selected.as_deref(),
+            Some(A)
+        );
+    }
+
+    #[test]
+    fn search_finds_files_of_the_project() {
+        let f = fixture();
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.load_files();
+        state.tick();
+        assert!(crate::state::search_hits(&state, "a.tx").contains(&Hit::File(A.into())));
+        let mut h = big(state);
+        h.get_by_label("Search").focus();
+        h.run();
+        h.get_by_label("Search").type_text("a.txt");
+        h.run();
+        h.get_by_label("Search result: a.txt");
+        let hits = crate::state::search_hits(h.state(), "a.txt");
+        let at = hits
+            .iter()
+            .position(|hit| *hit == Hit::File(A.into()))
+            .unwrap();
+        for _ in 0..at {
+            h.key_press(egui::Key::ArrowDown);
+        }
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(h.state().open.as_ref().unwrap().path.as_deref(), Some(A));
+    }
+
+    #[test]
+    fn letter_keys_of_the_path_do_nothing_in_the_file_view() {
+        let f = fixture();
+        let mut h = browse(&f);
+        for key in [egui::Key::B, egui::Key::I, egui::Key::M, egui::Key::W] {
+            h.key_press(key);
+            h.run();
+            assert_eq!(h.state().action, Some(QuickAction::Files), "{key:?}");
+            assert!(h.state().open.is_some(), "{key:?}");
+        }
+        assert!(h.state().report.is_none());
+    }
+
+    #[test]
+    fn no_explanation_column_in_the_file_view() {
+        let f = fixture();
+        let mut state = state_at(&f, "project/");
+        state.settings.explain_steps = true;
+        let mut h = big(state);
+        h.get_by_label("Close the explanation");
+        h.get_by_label("Files (F)").click();
+        h.run();
+        assert!(h.state().open.is_some());
+        assert!(h.query_by_label("Close the explanation").is_none());
+    }
+
+    /// The file view at 1440 x 900 in dark, with the explorer and with the rail, into
+    /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_file_view() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let f = fixture();
+        std::fs::write(f.dir.path().join("project").join(A), b"edited").unwrap();
+        for (folded, png) in [
+            (false, "gui-31-stage3-file-view.png"),
+            (true, "gui-31-stage3-file-view-rail.png"),
+        ] {
+            let mut state = state_at(&f, "project/");
+            state.theme = egui::ThemePreference::Dark;
+            state.sync_form();
+            state.open_files(Some(A.into()));
+            state.tick();
+            if let Some(open) = state.open.as_mut() {
+                open.folded = folded;
+            }
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1440.0, 900.0))
+                .wgpu()
+                .with_accessibility_check(false)
+                .with_context_setup(|ctx| {
+                    crate::theme::install_fonts(ctx, false);
+                    crate::theme::install_style(ctx, egui::ThemePreference::Dark);
+                })
+                .build_ui_state(
+                    |ui, state: &mut GuiState| super::super::draw(ui, state),
+                    state,
+                );
+            h.run();
+            h.render().unwrap().save(dir.join(png)).unwrap();
+        }
+    }
+}

@@ -939,7 +939,9 @@ pub(super) mod tests {
         let f = fixture();
         let harness = files_harness(&f);
         assert_eq!(harness.query_all_by_label("Dialogue").count(), 2);
-        harness.get_by_label("Show");
+        // the category chips of the explorer
+        harness.get_by_label("All files");
+        harness.get_by_label("Text files");
     }
 
     #[test]
@@ -965,8 +967,6 @@ pub(super) mod tests {
         std::fs::write(f.dir.path().join("project/0000/romfs/a.txt"), b"edited").unwrap();
         let mut harness = files_harness(&f);
         harness.get_by_label("a.txt");
-        harness.get_by_label("Show").click();
-        harness.run();
         harness.get_by_label("Text files").click();
         harness.run();
         assert!(harness.query_by_label("a.txt").is_none());
@@ -1299,6 +1299,31 @@ pub(super) mod tests {
         harness.get_by_label("002  Hi {player_nickname}").click();
         harness.run();
         harness.get_by_label("Fits the text box");
+        assert_eq!(saved_text(&f, TALK, 0, 0), "Hello there");
+    }
+
+    #[test]
+    fn back_to_the_path_asks_about_unsaved_text() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        type_into(&mut harness, None, "!");
+        let back = |h: &mut egui_kittest::Harness<'static, crate::state::GuiState>| {
+            h.get_by_role_and_label(egui::accesskit::Role::Button, "Back to the path")
+                .click();
+            h.run();
+        };
+        back(&mut harness);
+        harness.get_by_label("NPC_Test.umsbt has unsaved edits");
+        assert!(harness.state().open.is_some());
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert!(harness.state().open.is_some(), "Cancel stays");
+        assert_eq!(harness.state().texts[0].unsaved(), 1);
+        back(&mut harness);
+        harness.get_by_label("Discard").click();
+        harness.run();
+        assert!(harness.state().open.is_none(), "Discard leaves");
         assert_eq!(saved_text(&f, TALK, 0, 0), "Hello there");
     }
 
