@@ -17,6 +17,16 @@ pub(super) fn bar(ui: &mut Ui, state: &mut GuiState) {
         .path
         .as_deref()
         .map(|path| super::single::mode_at(state, &open.project, path));
+    // expert names the tool it shows (a banner's sound is Audio)
+    let shown = mode.map(|(kind, tool)| {
+        if open.expert {
+            super::single::flagged(state, &open.project)
+                .or(tool)
+                .unwrap_or(kind)
+        } else {
+            kind
+        }
+    });
     let mut back = false;
     ui.horizontal(|ui| {
         ui.set_min_height(ui.spacing().interact_size.y);
@@ -46,11 +56,14 @@ pub(super) fn bar(ui: &mut Ui, state: &mut GuiState) {
         ui.add_space(8.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let help = ui
-                .add_enabled(false, outlined(&p, "?").small())
-                .on_disabled_hover_text("What this view does");
+                .add_enabled(shown.is_some(), outlined(&p, "?").small())
+                .on_hover_text("What this view does");
             help.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::accesskit::Role::Button, false, "Explain this view")
+                egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, "Explain this view")
             });
+            if let Some(view) = shown {
+                explain(&help, &p, view, open.expert);
+            }
             if let Some((kind, tool)) = mode {
                 let expert = open.expert;
                 let can = expert || tool.is_some();
@@ -89,14 +102,7 @@ pub(super) fn bar(ui: &mut Ui, state: &mut GuiState) {
                     (Some(false), _) if expert => super::single::leave_expert(state),
                     _ => {}
                 }
-                // expert names the tool it shows (a banner's sound is Audio)
-                let shown = if expert {
-                    super::single::flagged(state, &open.project)
-                        .or(tool)
-                        .unwrap_or(kind)
-                } else {
-                    kind
-                };
+                let shown = shown.unwrap_or(kind);
                 let mode = if expert { "expert" } else { "simple" };
                 ui.label(
                     RichText::new(format!("{}, {mode}", tool_name(shown)))
@@ -119,6 +125,27 @@ pub(super) fn bar(ui: &mut Ui, state: &mut GuiState) {
     if back {
         state.close_files();
     }
+}
+
+/// The popup under "?": what the shown view does. Esc or a click outside closes it.
+fn explain(help: &egui::Response, p: &super::Palette, view: View, expert: bool) {
+    let text = citrustool::front::path::explain_view(view, expert);
+    let popup = egui::Popup::from_toggle_button_response(help)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    // the popup spends its Esc, so the view stays
+    if popup.is_open()
+        && help
+            .ctx
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        egui::Popup::close_all(&help.ctx);
+        return;
+    }
+    popup.show(|ui| {
+        ui.set_max_width(320.0);
+        ui.label(RichText::new(text.title).strong());
+        ui.label(RichText::new(text.body).color(p.on_surface_variant));
+    });
 }
 
 /// The tool's name in the bar.

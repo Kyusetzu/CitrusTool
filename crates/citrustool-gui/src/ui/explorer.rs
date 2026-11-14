@@ -358,6 +358,105 @@ mod tests {
     }
 
     #[test]
+    fn question_mark_explains_the_view() {
+        let f = fixture();
+        let mut h = browse(&f);
+        h.get_by_label("a.txt").click();
+        h.run();
+        let want =
+            citrustool::front::path::explain_view(citrustool::front::path::View::Plain, false);
+        assert!(h.query_by_label(want.body).is_none());
+        button(&h, "Explain this view").click();
+        h.run();
+        h.get_by_label(want.title);
+        h.get_by_label(want.body);
+        // Esc closes the popup and keeps the view
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.query_by_label(want.body).is_none());
+        assert!(h.state().open.is_some(), "the popup took the Esc");
+        // a click outside closes it too
+        button(&h, "Explain this view").click();
+        h.run();
+        h.get_by_label(want.body);
+        h.get_by_label("Search files").click();
+        h.run();
+        assert!(h.query_by_label(want.body).is_none());
+    }
+
+    /// The explorer's row of that name (the middle may show the same name).
+    fn row(h: &Harness<'static, GuiState>, name: &str) -> Option<egui::Rect> {
+        h.get_all_by_label(name)
+            .map(|n| n.rect())
+            .find(|r| r.left() < 300.0)
+    }
+
+    #[test]
+    fn explorer_by_keyboard() {
+        let f = fixture();
+        let mut h = browse(&f);
+        let selected =
+            |h: &Harness<'static, GuiState>| h.state().files.as_ref().unwrap().selected.clone();
+        h.get_by_label("a.txt").focus();
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(selected(&h).as_deref(), Some(A), "Enter opens the file");
+        // Down moves to another row, Enter opens that one; Up and Enter come back
+        h.key_press(egui::Key::ArrowDown);
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        let next = selected(&h);
+        assert!(next.is_some() && next.as_deref() != Some(A), "{next:?}");
+        h.key_press(egui::Key::ArrowUp);
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(selected(&h).as_deref(), Some(A));
+        // Left closes the focused folder, Right opens it again
+        h.get_by_label("romfs").focus();
+        h.run();
+        h.key_press(egui::Key::ArrowLeft);
+        h.run();
+        assert!(
+            row(&h, "a.txt").is_none(),
+            "Left closes the folder {:?}",
+            row(&h, "a.txt")
+        );
+        h.key_press(egui::Key::ArrowRight);
+        h.run();
+        assert!(row(&h, "a.txt").is_some());
+    }
+
+    #[test]
+    fn open_file_is_scrolled_into_view() {
+        let f = fixture();
+        std::fs::write(f.dir.path().join("project").join(A), b"edited").unwrap();
+        // a short window: the tree needs scrolling
+        let mut h = harness_sized(state_at(&f, "project/"), 0.25, egui::vec2(1440.0, 430.0));
+        h.state_mut().open_files(None);
+        h.run();
+        h.state_mut().files.as_mut().unwrap().selected = Some("0000/romfs/Z.bin".into());
+        h.run();
+        let r = row(&h, "Z.bin").expect("the row is drawn");
+        let (top, bottom) = (r.top(), r.bottom());
+        assert!(top >= 0.0 && bottom <= 430.0, "{top} {bottom}");
+    }
+
+    #[test]
+    fn filter_is_not_recomputed_every_frame() {
+        let f = fixture();
+        let mut h = browse(&f);
+        h.run();
+        let n = h.state().explorer_filters;
+        for _ in 0..5 {
+            h.run();
+        }
+        assert_eq!(h.state().explorer_filters, n);
+    }
+
+    #[test]
     fn the_tree_after_a_search_is_as_before() {
         let f = fixture();
         let mut h = browse(&f);

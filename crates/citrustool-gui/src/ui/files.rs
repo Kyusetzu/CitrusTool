@@ -312,18 +312,46 @@ fn tree_row(
         } else {
             "files"
         };
-        egui::CollapsingHeader::new(&node.name)
+        let open_by_default = rows.open_all || node.state != FileState::Unchanged;
+        let shown = egui::CollapsingHeader::new(&node.name)
             .id_salt((salt, &node.path))
-            .default_open(rows.open_all || node.state != FileState::Unchanged)
+            .default_open(open_by_default)
             .show(ui, |ui| {
                 for child in &node.children {
                     tree_row(ui, p, child, selected, chosen, rows);
                 }
             });
+        // Right opens and Left closes the focused folder
+        if shown.header_response.has_focus() {
+            let right =
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
+            let left = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
+            if right || left {
+                let id = shown.header_response.id;
+                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    id,
+                    open_by_default,
+                );
+                state.set_open(right);
+                state.store(ui.ctx());
+                ui.request_repaint();
+            }
+        }
         return;
     }
     ui.horizontal(|ui| {
-        let response = ui.selectable_label(selected == Some(node.path.as_str()), &node.name);
+        let is_open = selected == Some(node.path.as_str());
+        let response = ui.selectable_label(is_open, &node.name);
+        // the file just opened comes into view, once
+        if is_open {
+            let key = egui::Id::NULL.with("explorer-scrolled");
+            let seen = ui.data(|d| d.get_temp::<String>(key));
+            if seen.as_deref() != Some(node.path.as_str()) {
+                response.scroll_to_me(None);
+                ui.data_mut(|d| d.insert_temp(key, node.path.clone()));
+            }
+        }
         if response.clicked() || response.double_clicked() {
             *chosen = Some(node.path.clone());
         }
