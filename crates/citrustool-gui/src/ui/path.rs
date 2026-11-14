@@ -1596,19 +1596,26 @@ mod tests {
         assert!(!glass, "no raised glass in light");
     }
 
-    /// The three scenarios at 1440 x 900 in dark into `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by
-    /// hand with `-- --ignored`).
+    /// The three scenarios at 1440 x 900 in dark, explanation column open, into
+    /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
     #[test]
     #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
     fn renders_the_three_paths() {
         let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
         let f = fixture();
+        changed_with_original(&f);
         for (name, png) in [
-            ("game.cia", "path-game.png"),
-            ("project/", "path-project.png"),
-            ("notes.txt", "path-file.png"),
-            ("project/", "path-project-build.png"),
+            ("game.cia", "gui-21-stage2-game.png"),
+            ("project/", "gui-21-stage2-project.png"),
+            ("notes.txt", "gui-21-stage2-file.png"),
         ] {
+            let mut state = state_at(&f, name);
+            state.settings.explain_steps = true;
+            if name == "project/" {
+                state.sync_form();
+                state.load_files();
+                state.tick();
+            }
             let mut h = egui_kittest::Harness::builder()
                 .with_size(egui::vec2(1440.0, 900.0))
                 .wgpu()
@@ -1617,15 +1624,8 @@ mod tests {
                     crate::theme::install_fonts(ctx, false);
                     crate::theme::install_style(ctx, egui::ThemePreference::Dark);
                 })
-                .build_ui_state(
-                    |ui, state: &mut GuiState| super::super::draw(ui, state),
-                    state_at(&f, name),
-                );
+                .build_ui_state(|ui, state: &mut GuiState| super::super::draw(ui, state), state);
             h.run();
-            if png == "path-project-build.png" {
-                h.key_press(egui::Key::B);
-                h.run();
-            }
             h.render().unwrap().save(dir.join(png)).unwrap();
         }
     }
