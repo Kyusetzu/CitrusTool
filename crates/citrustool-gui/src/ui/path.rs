@@ -16,7 +16,7 @@ use citrustool::front::listing::{Entry, EntryKind};
 use citrustool::front::path::{self as steps, PathStep, StepState};
 
 /// Below this width of the middle the steps stack in one column.
-const STACK_BELOW: f32 = 600.0;
+pub(super) const STACK_BELOW: f32 = 600.0;
 /// The room between two steps.
 const GAP: f32 = 12.0;
 /// A step's inner margin.
@@ -41,7 +41,7 @@ pub(super) fn path(ui: &mut Ui, state: &mut GuiState) {
         .filter(|a| !steps::is_wide(*a))
         .and_then(|a| steps::step_of(&entry.kind, facts, a).map(|at| (at, a)));
     let width = ui.available_width();
-    let again = !super::explain::shown(ui, state) && steps::scenario(&entry.kind).is_some();
+    let again = super::explain::closed(state);
     if width < STACK_BELOW {
         egui::ScrollArea::vertical()
             .id_salt(("path", &entry.path))
@@ -1415,23 +1415,24 @@ mod tests {
     #[test]
     fn the_path_keeps_three_columns_beside_the_explanation() {
         let f = fixture();
-        for size in [egui::vec2(1440.0, 900.0), egui::vec2(1280.0, 800.0)] {
+        // 1440 and 1280: the column shows and the three steps stand beside it; 1180: no room for
+        // both, so the column is hidden and the steps still stand side by side
+        for (size, column) in [
+            (egui::vec2(1440.0, 900.0), true),
+            (egui::vec2(1280.0, 800.0), true),
+            (egui::vec2(1180.0, 800.0), false),
+        ] {
             let mut h = with_column(&f, size);
-            assert!(
+            assert_eq!(
                 h.query_by_label("An unpacked project").is_some(),
+                column,
                 "{size:?}"
             );
             let widths: Vec<f32> = (1..=3).map(|n| step(&h, n).width()).collect();
-            // at 1280 the middle is just under the stacking width: the column shows, the steps
-            // stack (measured step width 508)
-            if size.x > 1280.0 {
-                assert!(side_by_side(&h), "{size:?} {widths:?}");
-            }
+            assert!(side_by_side(&h), "{size:?} {widths:?}");
             h.key_press(egui::Key::B);
             h.run();
-            if size.x > 1280.0 {
-                assert!(side_by_side(&h), "{size:?} with the card");
-            }
+            assert!(side_by_side(&h), "{size:?} with the card");
             let chip = h.get_by_label("You are here").rect();
             assert!(step(&h, 2).contains_rect(chip), "{size:?}");
             let done = h.get_by_label("Done").rect();

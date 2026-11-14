@@ -228,17 +228,17 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
             .fill(p.container_low)
             .inner_margin(Margin::same(8))
     };
-    egui::Panel::left("folder")
+    let folder = egui::Panel::left("folder")
         .show_separator_line(!dark)
         .resizable(true)
-        // egui starts a panel at the top of its range, so the range ends at the default width
-        .size_range(200.0..=300.0_f32.min(widest))
+        .size_range(200.0..=widest)
         .default_size(300.0_f32.min(widest))
         .frame(side)
         .show(ui, |ui| {
             top_grain(ui, dark, Margin::same(8), crate::look::Look::PANEL_RADIUS);
             sidebar::sidebar(ui, state)
         });
+    explain::remember_width(ui, "folder", folder.response.rect.width());
     if explain {
         let right = if dark {
             ground::glass(ground::Glass::Panel).outer_margin(Margin {
@@ -252,7 +252,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
                 .fill(p.container_low)
                 .inner_margin(Margin::same(8))
         };
-        egui::Panel::right("explanation")
+        let column = egui::Panel::right("explanation")
             .show_separator_line(!dark)
             .resizable(true)
             .default_size(260.0)
@@ -262,6 +262,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
                 top_grain(ui, dark, Margin::same(8), crate::look::Look::PANEL_RADIUS);
                 explain::column(ui, state)
             });
+        explain::remember_width(ui, "explanation", column.response.rect.width());
     }
     let middle = if dark {
         ground::glass(ground::Glass::Panel)
@@ -1401,15 +1402,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn folder_drawer_opens_at_its_cap() {
+    fn folder_drawer_opens_at_its_default_width() {
         let f = fixture();
         let harness = harness(state_at(&f, ".."));
         let row = harness.get_by_label("game.cia").rect();
-        assert!(
-            row.max.x > 1100.0 * FOLDER_SHARE - 80.0,
-            "drawer row ends at {}",
-            row.max.x
-        );
+        assert!(row.max.x > 300.0 - 20.0, "drawer row ends at {}", row.max.x);
     }
 
     #[test]

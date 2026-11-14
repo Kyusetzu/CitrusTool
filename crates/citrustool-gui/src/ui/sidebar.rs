@@ -14,7 +14,19 @@ fn header(ui: &mut Ui, state: &mut GuiState) {
     let p = palette(ui);
     ui.horizontal(|ui| {
         let spacing = ui.spacing().item_spacing.x;
-        let width = (ui.available_width() - CHANGE_WIDTH - spacing).max(60.0);
+        // the button's real width: its text and padding can exceed the minimum, and a field sized
+        // for the minimum would push the whole panel wider with every frame
+        let text = ui
+            .painter()
+            .layout_no_wrap(
+                "Change\u{2026}".to_string(),
+                egui::TextStyle::Button.resolve(ui.style()),
+                egui::Color32::WHITE,
+            )
+            .size()
+            .x;
+        let change_width = CHANGE_WIDTH.max(text + 2.0 * ui.spacing().button_padding.x);
+        let width = (ui.available_width() - change_width - spacing).max(60.0);
         let font = egui::TextStyle::Monospace.resolve(ui.style());
         let id = egui::Id::unique("library_folder_path");
         let editing_key = id.with("editing");
@@ -65,7 +77,7 @@ fn header(ui: &mut Ui, state: &mut GuiState) {
             label.on_hover_text(state.listing.dir.display().to_string());
         }
         let change = ui
-            .add(egui::Button::new("Change…").min_size(egui::vec2(CHANGE_WIDTH, 0.0)))
+            .add(egui::Button::new("Change…").min_size(egui::vec2(change_width, 0.0)))
             .on_hover_text("Open folder");
         change.widget_info(|| {
             egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, "Open folder")
