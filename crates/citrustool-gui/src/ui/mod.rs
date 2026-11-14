@@ -231,8 +231,9 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     egui::Panel::left("folder")
         .show_separator_line(!dark)
         .resizable(true)
-        .default_size(widest)
-        .size_range(200.0..=widest)
+        // egui starts a panel at the top of its range, so the range ends at the default width
+        .size_range(200.0..=300.0_f32.min(widest))
+        .default_size(300.0_f32.min(widest))
         .frame(side)
         .show(ui, |ui| {
             top_grain(ui, dark, Margin::same(8), crate::look::Look::PANEL_RADIUS);
@@ -254,7 +255,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         egui::Panel::right("explanation")
             .show_separator_line(!dark)
             .resizable(true)
-            .default_size(280.0)
+            .default_size(260.0)
             .size_range(240.0..=360.0)
             .frame(right)
             .show(ui, |ui| {
@@ -539,7 +540,8 @@ pub(crate) mod tests {
                 crate::theme::install_style(ctx, theme);
             })
             .build_ui_state(|ui, state: &mut GuiState| draw(ui, state), state);
-        harness.run();
+        // a layout that settles over a few frames (the folder list is narrower by default now)
+        harness.run_steps(8);
         harness
     }
 
@@ -1824,7 +1826,12 @@ pub(crate) mod tests {
     #[test]
     fn unpack_card_extracts_the_sample() {
         let f = fixture();
-        let mut harness = harness(state_at(&f, "game.cia"));
+        // tall enough for the card beside the other steps
+        let mut harness = harness_sized(
+            state_at(&f, "game.cia"),
+            0.25,
+            eframe::egui::vec2(1100.0, 900.0),
+        );
         let default = f.dir.path().join("game v2.3.0").display().to_string();
         assert_eq!(
             harness.get_by_label("Output").value().as_deref(),
@@ -3244,7 +3251,11 @@ pub(crate) mod tests {
     fn card_targets_follow_the_cli_rules() {
         let f = fixture();
         std::fs::create_dir(f.dir.path().join("game v2.3.0")).unwrap();
-        let mut harness = harness(state_at(&f, "game.cia"));
+        let mut harness = harness_sized(
+            state_at(&f, "game.cia"),
+            0.25,
+            eframe::egui::vec2(1100.0, 900.0),
+        );
         button(&harness, "Unpack").click();
         harness.run();
         assert!(matches!(

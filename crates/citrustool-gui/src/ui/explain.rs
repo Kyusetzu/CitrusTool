@@ -8,7 +8,7 @@ use crate::theme::MEDIUM;
 use citrustool::front::path;
 
 /// The window width from which the column is drawn.
-pub(super) const MIN_WINDOW: f32 = 1100.0;
+pub(super) const MIN_WINDOW: f32 = 1280.0;
 
 /// Whether the column fits the window.
 pub(super) fn fits(ui: &Ui) -> bool {
@@ -46,7 +46,11 @@ pub(super) fn column(ui: &mut Ui, state: &mut GuiState) {
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             let close = ui
-                .add(egui::Button::new(RichText::new("\u{d7}").size(20.0)).frame(false))
+                .add(
+                    egui::Button::new(RichText::new("\u{d7}").size(20.0))
+                        .frame(false)
+                        .min_size(egui::vec2(24.0, 24.0)),
+                )
                 .on_hover_text("Close the explanation");
             close.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, true, "Close the explanation")

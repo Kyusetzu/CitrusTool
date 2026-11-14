@@ -16,7 +16,7 @@ use citrustool::front::listing::{Entry, EntryKind};
 use citrustool::front::path::{self as steps, PathStep, StepState};
 
 /// Below this width of the middle the steps stack in one column.
-const STACK_BELOW: f32 = 720.0;
+const STACK_BELOW: f32 = 600.0;
 /// The room between two steps.
 const GAP: f32 = 12.0;
 /// A step's inner margin.
@@ -1279,10 +1279,10 @@ mod tests {
         let f = fixture();
         let mut state = state_at(&f, "game.cia");
         state.theme = egui::ThemePreference::Dark;
-        // the middle is about 600 px wide here
-        let h = harness_sized(state, 0.25, egui::vec2(1000.0, 800.0));
+        // the middle is about 500 px wide here
+        let h = harness_sized(state, 0.25, egui::vec2(900.0, 800.0));
         let steps = [step(&h, 1), step(&h, 2), step(&h, 3)];
-        assert!(steps[0].width() < 720.0, "{steps:?}");
+        assert!(steps[0].width() < 600.0, "{steps:?}");
         for pair in steps.windows(2) {
             assert!(pair[1].top() >= pair[0].bottom(), "{steps:?}");
             assert_eq!(pair[1].left(), pair[0].left(), "{steps:?}");
@@ -1392,6 +1392,51 @@ mod tests {
             "{done:?} in {:?}",
             step(&h, 1)
         );
+    }
+
+    /// Whether the three steps of `h` stand side by side.
+    fn side_by_side(h: &Harness<'_, GuiState>) -> bool {
+        let steps = [step(h, 1), step(h, 2), step(h, 3)];
+        steps
+            .windows(2)
+            .all(|p| p[1].left() >= p[0].right() && p[1].top() == p[0].top())
+    }
+
+    fn with_column(f: &Fixture, size: egui::Vec2) -> Harness<'static, GuiState> {
+        let mut state = state_at(f, "project/");
+        state.settings.explain_steps = true;
+        state.theme = egui::ThemePreference::Dark;
+        let mut h = harness_sized(state, 0.25, size);
+        h.ctx.set_theme(egui::ThemePreference::Dark);
+        h.run();
+        h
+    }
+
+    #[test]
+    fn the_path_keeps_three_columns_beside_the_explanation() {
+        let f = fixture();
+        for size in [egui::vec2(1440.0, 900.0), egui::vec2(1280.0, 800.0)] {
+            let mut h = with_column(&f, size);
+            assert!(
+                h.query_by_label("An unpacked project").is_some(),
+                "{size:?}"
+            );
+            let widths: Vec<f32> = (1..=3).map(|n| step(&h, n).width()).collect();
+            // at 1280 the middle is just under the stacking width: the column shows, the steps
+            // stack (measured step width 508)
+            if size.x > 1280.0 {
+                assert!(side_by_side(&h), "{size:?} {widths:?}");
+            }
+            h.key_press(egui::Key::B);
+            h.run();
+            if size.x > 1280.0 {
+                assert!(side_by_side(&h), "{size:?} with the card");
+            }
+            let chip = h.get_by_label("You are here").rect();
+            assert!(step(&h, 2).contains_rect(chip), "{size:?}");
+            let done = h.get_by_label("Done").rect();
+            assert!(step(&h, 1).contains_rect(done), "{size:?}");
+        }
     }
 
     #[test]
