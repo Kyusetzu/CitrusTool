@@ -1,8 +1,6 @@
-//! Layouts in the Files view and their expert window: the picture, its animations, the panes.
+//! Layouts in the Files view and their expert view: the picture, its animations, the panes.
 
-use eframe::egui::{
-    self, Color32, FontFamily, RichText, Ui, ViewportBuilder, ViewportClass, ViewportId,
-};
+use eframe::egui::{self, Color32, FontFamily, RichText, Ui};
 
 use crate::layout::{Background, FRAMES_PER_SECOND, LayoutPane, OpenLayout, Tab};
 use crate::state::{GuiState, Status};
@@ -10,7 +8,7 @@ use crate::theme::{MEDIUM, Palette};
 use citrustool::front::text::count;
 use citrustool_texture::layout::PaneKind;
 
-use super::{outlined, palette, segmented};
+use super::{outlined, segmented};
 
 /// The height the animations and buttons take below the Files pane's picture.
 const ROOM_BELOW: f32 = 230.0;
@@ -69,7 +67,7 @@ pub(super) fn pane(
         ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));
         ui.label(
             RichText::new(format!(
-                "{} · {}",
+                "{}, {}",
                 count(open.layouts.len(), "layout", "layouts"),
                 count(open.anims.len(), "animation", "animations"),
             ))
@@ -92,7 +90,7 @@ pub(super) fn pane(
     ui.horizontal(|ui| {
         if ui
             .add(outlined(p, "Expert view…"))
-            .on_hover_text("The panes, their outlines, changes and the facts, in its own window (or double-click the file)")
+            .on_hover_text("The panes, their outlines, changes and the facts, in the expert view (or double-click the file)")
             .clicked()
         {
             pane.expert = true;
@@ -378,49 +376,8 @@ fn animations(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
     });
 }
 
-/// The expert windows of the projects that have one open.
-pub(super) fn windows(ui: &mut Ui, state: &mut GuiState) {
-    if !state.layout_panes.iter().any(|t| t.expert) {
-        return;
-    }
-    let p = palette(ui);
-    let ctx = ui.ctx().clone();
-    for pane in state.layout_panes.iter_mut().filter(|t| t.expert) {
-        let Some(name) = pane
-            .open
-            .as_ref()
-            .map(|o| o.path.rsplit('/').next().unwrap_or(&o.path).to_string())
-        else {
-            pane.expert = false;
-            continue;
-        };
-        let id = ViewportId::from_hash_of(("layout-expert", &pane.project));
-        let builder = ViewportBuilder::default()
-            .with_title(format!("{name} – CitrusTool Layouts"))
-            .with_inner_size([1200.0, 800.0]);
-        let close = ctx.show_viewport_immediate(id, builder, |ui, class| {
-            let mut close = false;
-            if class == ViewportClass::EmbeddedWindow {
-                expert(ui, &p, pane, &mut close);
-            } else {
-                egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::new()
-                            .fill(super::window_fill(ui))
-                            .inner_margin(16),
-                    )
-                    .show(ui, |ui| expert(ui, &p, pane, &mut close));
-                close |= ui.ctx().input(|i| i.viewport().close_requested());
-            }
-            close
-        });
-        if close {
-            pane.expert = false;
-        }
-    }
-}
-
-fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, close: &mut bool) {
+/// The expert view's content; `close` is set by its Close button.
+pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, close: &mut bool) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -892,7 +849,7 @@ mod tests {
         let f = fixture();
         let mut h = opened(&f);
         assert!(!h.get_all_by_label("Layout").collect::<Vec<_>>().is_empty());
-        h.get_by_label("2 layouts · 1 animation");
+        h.get_by_label("2 layouts, 1 animation");
         h.get_by_label("The layout's picture");
         let open = pane(&mut h).open.as_ref().unwrap();
         assert_eq!(open.drawing.as_ref().unwrap().image.get(5, 5), [255; 4]);
@@ -904,7 +861,7 @@ mod tests {
         let mut h = opened(&f);
         h.get_by_label("plain.arc").click();
         h.run();
-        h.get_by_label("1 layout · 0 animations");
+        h.get_by_label("1 layout, 0 animations");
         assert!(h.query_by_label("Images").is_none(), "no images to show");
     }
 
@@ -915,7 +872,7 @@ mod tests {
         h.get_by_label("Images").click();
         h.run();
         assert!(h.query_by_label("The layout's picture").is_none());
-        h.get_by_label("1 texture · Layout images");
+        h.get_by_label("1 texture, Layout images");
     }
 
     #[test]
@@ -1066,7 +1023,7 @@ mod tests {
             open.go_to_image = Some("button.bclim".into());
         }
         h.run();
-        h.get_by_label("1 texture · Layout images");
+        h.get_by_label("1 texture, Layout images");
     }
 
     #[test]
@@ -1302,7 +1259,7 @@ mod tests {
         // none of them reads: the images still show
         h.get_by_label("plain.arc").click();
         h.run();
-        h.get_by_label("1 texture · Layout images");
+        h.get_by_label("1 texture, Layout images");
     }
 
     #[test]

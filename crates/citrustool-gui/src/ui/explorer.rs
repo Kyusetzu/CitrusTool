@@ -196,7 +196,7 @@ pub(super) fn rail(ui: &mut Ui, state: &mut GuiState) {
 /// The open file's tag in the rail: the tree's tag, else the tool that shows it.
 fn tag_of(state: &GuiState, project: &std::path::Path, path: &str) -> String {
     super::files::word_of(state, project, path).unwrap_or_else(|| {
-        super::filebar::tool_name(super::single::tool_of(state, project, path)).to_string()
+        super::filebar::tool_name(super::single::mode_at(state, project, path).0).to_string()
     })
 }
 

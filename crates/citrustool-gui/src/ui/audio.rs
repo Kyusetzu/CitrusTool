@@ -1,15 +1,12 @@
 //! CitrusTool-Audio in the GUI: the Audio card (export and import a WAV folder), the basic view of
 //! an audio file in the Files view (its items, a waveform, listening, export and import), and the
-//! expert window (loop and trim markers on the waveform, gain, listening to the edits, importing
+//! expert view (loop and trim markers on the waveform, gain, listening to the edits, importing
 //! a file for the item).
 
-use eframe::egui::{
-    self, Color32, FontFamily, RichText, Sense, Stroke, Ui, ViewportBuilder, ViewportClass,
-    ViewportId,
-};
+use eframe::egui::{self, Color32, FontFamily, RichText, Sense, Stroke, Ui};
 
 use super::editor::{Pick, action_head, card as card_frame, output_row, path_row, primary_button};
-use super::{filled, outlined, palette, segmented};
+use super::{filled, outlined, segmented};
 use crate::audio::{AudioPane, AudioTask, EditForm, Listen, listen};
 use crate::player::Player;
 use crate::state::{GuiState, Status};
@@ -551,7 +548,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         if holder == Holder::Archive {
             facts.push(count(total, "wave", "waves"));
         }
-        ui.label(RichText::new(facts.join(" · ")).color(p.on_surface_variant));
+        ui.label(RichText::new(facts.join(", ")).color(p.on_surface_variant));
     });
     ui.add_space(6.0);
     if holder == Holder::Archive
@@ -631,7 +628,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         }
         if ui
             .add(outlined(p, "Expert view…"))
-            .on_hover_text("Loop and trim markers, gain, listening to edits and importing a file, in its own window (or double-click the file)")
+            .on_hover_text("Loop and trim markers, gain, listening to edits and importing a file, in the expert view (or double-click the file)")
             .clicked()
         {
             pane.expert = true;
@@ -678,7 +675,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
 }
 
 /// Export and Import of the open file's own WAV folder, with Apply after a check and the last
-/// result line; the pane and the expert window both show it.
+/// result line; the pane and the expert view both show it.
 fn transfer(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
     let folder = pane
         .file_folder()
@@ -732,53 +729,6 @@ fn transfer(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
         _ => {}
     }
     status_line(ui, p, &pane.status);
-}
-
-/// Draws the expert window of every audio pane that has one open.
-pub(super) fn windows(ui: &mut Ui, state: &mut GuiState) {
-    if !state.audio_panes.iter().any(|t| t.expert) {
-        return;
-    }
-    let p = palette(ui);
-    let ctx = ui.ctx().clone();
-    let player = &mut state.player;
-    for pane in state.audio_panes.iter_mut().filter(|t| t.expert) {
-        let Some(name) = pane
-            .open
-            .as_ref()
-            .map(|o| o.path.rsplit('/').next().unwrap_or(&o.path).to_string())
-        else {
-            pane.expert = false;
-            continue;
-        };
-        let id = ViewportId::from_hash_of(("audio-expert", &pane.project));
-        let builder = ViewportBuilder::default()
-            .with_title(format!("{name} – CitrusTool Audio"))
-            .with_inner_size([1100.0, 720.0]);
-        let close = ctx.show_viewport_immediate(id, builder, |ui, class| {
-            let mut close = false;
-            if class == ViewportClass::EmbeddedWindow {
-                expert(ui, &p, pane, player, &mut close);
-            } else {
-                egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::new()
-                            .fill(super::window_fill(ui))
-                            .inner_margin(16),
-                    )
-                    .show(ui, |ui| expert(ui, &p, pane, player, &mut close));
-                close |= ui.ctx().input(|i| i.viewport().close_requested());
-            }
-            if player.playing().is_some() {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(40));
-            }
-            close
-        });
-        if close {
-            pane.expert = false;
-        }
-    }
 }
 
 /// Zooming the expert waveform: in and out around the playhead (else the middle), back to all
@@ -883,7 +833,14 @@ pub(super) fn expert(
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), height),
             egui::Layout::top_down(egui::Align::Min),
-            |ui| expert_detail(ui, p, pane, player, changed),
+            |ui| {
+                // the middle of the window may be lower than the markers and the import
+                egui::ScrollArea::vertical()
+                    .id_salt("audio-expert-detail")
+                    .max_height(height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| expert_detail(ui, p, pane, player, changed));
+            },
         );
     });
 }
@@ -1264,7 +1221,7 @@ mod tests {
         let mut harness = files_harness(&f);
         harness.get_by_label("game.bcsar").click();
         harness.run();
-        harness.get_by_label_contains("Sound archive · 6 waves");
+        harness.get_by_label_contains("Sound archive, 6 waves");
         harness.get_by_label("6 of 6 items");
         harness.get_by_label_contains("SE_WAVE/000").click();
         harness.run();
@@ -1375,9 +1332,12 @@ mod tests {
     }
 
     #[test]
-    fn the_expert_window_applies_edits() {
+    fn the_expert_view_applies_edits() {
         let f = fixture();
         let mut harness = files_harness(&f);
+        // the expert view in the middle of a full window, as it opened in its own
+        harness.set_size(eframe::egui::vec2(1440.0, 900.0));
+        harness.run();
         harness.get_by_label("town.bcstm").click();
         harness.run();
         harness.get_by_label("Expert view…").click();
@@ -1516,6 +1476,9 @@ mod tests {
         let f = fixture();
         with_shop(&f);
         let mut harness = files_harness(&f);
+        // the expert view in the middle of a full window, as it opened in its own
+        harness.set_size(eframe::egui::vec2(1440.0, 900.0));
+        harness.run();
         harness.get_by_label("shop.bcstm").click();
         harness.run();
         harness.get_by_label("Expert view…").click();

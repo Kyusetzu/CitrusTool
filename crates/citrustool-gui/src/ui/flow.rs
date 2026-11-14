@@ -129,7 +129,7 @@ pub(super) fn plain_pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &s
     ui.horizontal(|ui| {
         ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
         ui.label(
-            RichText::new(format!("Plain text · {}", open.encoding.name()))
+            RichText::new(format!("Plain text, {}", open.encoding.name()))
                 .color(p.on_surface_variant),
         );
     });
@@ -194,7 +194,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) {
         ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
         ui.label(
             RichText::new(format!(
-                "{} · {}",
+                "{}, {}",
                 count(open.flow.nodes.len(), "node", "nodes"),
                 count(open.flow.entries.len(), "entry", "entries"),
             ))
@@ -318,7 +318,7 @@ mod tests {
         h.run();
         h.get_by_label("NPC_Test.msbf").click();
         h.run();
-        h.get_by_label("3 nodes · 1 entry");
+        h.get_by_label("3 nodes, 1 entry");
         h.get_by_label("1  branch -> 2, end");
         h.get_by_label("Node 0: entry");
         h.get_by_label("1  branch -> 2, end").click();
@@ -396,7 +396,7 @@ mod tests {
         h.run();
         h.get_by_label("face_a.txt").click();
         h.run();
-        h.get_by_label("Plain text · UTF-8");
+        h.get_by_label("Plain text, UTF-8");
         h.state_mut().texts[0].plain.as_mut().unwrap().text = "// x\r\nA=2\r\n".into();
         h.run();
         assert_eq!(std::fs::read(&file).unwrap(), b"// x\r\nA=1\r\n");

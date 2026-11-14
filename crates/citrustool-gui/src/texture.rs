@@ -1,5 +1,5 @@
 //! The GUI's state for CitrusTool-Texture: a project's texture pane (the open file's decoded
-//! textures, the expert window) and the Textures card's export and import jobs.
+//! textures, the expert view) and the Textures card's export and import jobs.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -76,7 +76,7 @@ pub struct OpenTextures {
     pub stamp: Option<std::time::SystemTime>,
     /// Changed since unpacking (an original is kept).
     pub changed: bool,
-    /// The Files pane's own view: alpha on or off, always level 1 (the expert window keeps
+    /// The Files pane's own view: alpha on or off, always level 1 (the expert view keeps
     /// `channel` and `level`).
     pub pane_alpha: bool,
     pub pane_big: Option<((usize, bool), egui::TextureHandle)>,
@@ -100,7 +100,7 @@ pub struct TexturePane {
     pub open: Option<OpenTextures>,
     /// A file that could not be read, and why (read again only when chosen again).
     pub load_error: Option<(String, String)>,
-    /// The expert window is open, showing the open file.
+    /// The file view shows the open file in its expert view.
     pub expert: bool,
     /// Which model files use each texture name (read on demand).
     pub used_by: Option<HashMap<String, Vec<String>>>,

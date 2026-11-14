@@ -1,15 +1,12 @@
-//! The expert view of a text file, in its own window: every message, the markup with editable
+//! The expert view of a text file, in the file view's middle: every message, the markup with editable
 //! tags and a toolbar for them, and tabs for the preview, the original and other languages, and
 //! the file's details.
 
-use eframe::egui::{
-    self, Color32, CornerRadius, FontFamily, Layout, RichText, Ui, ViewportBuilder, ViewportClass,
-    ViewportId,
-};
+use eframe::egui::{self, Color32, CornerRadius, FontFamily, Layout, RichText, Ui};
 use egui::text::{CCursor, CCursorRange};
 
-use super::{filled, outlined, palette, segmented};
-use crate::state::{GuiState, Status};
+use super::{filled, outlined, segmented};
+use crate::state::Status;
 use crate::text::TextPane;
 use crate::theme::{MEDIUM, Palette};
 
@@ -24,48 +21,6 @@ pub enum Tab {
 
 /// Size presets the toolbar offers (ACNL uses these most).
 const SIZES: [u16; 4] = [75, 100, 150, 200];
-
-/// Draws the expert window of every text pane that has one open.
-pub(super) fn windows(ui: &mut Ui, state: &mut GuiState) {
-    let p = palette(ui);
-    let ctx = ui.ctx().clone();
-    for pane in state.texts.iter_mut().filter(|t| t.expert) {
-        let Some(name) = pane
-            .open
-            .as_ref()
-            .map(|o| o.path.rsplit('/').next().unwrap_or(&o.path).to_string())
-        else {
-            // no open file: the window closes rather than popping up with the next one
-            pane.expert = false;
-            continue;
-        };
-        let title = format!("{name} – CitrusTool Text");
-        let id = ViewportId::from_hash_of(("text-expert", &pane.project));
-        let builder = ViewportBuilder::default()
-            .with_title(title)
-            .with_inner_size([1180.0, 760.0]);
-        let close = ctx.show_viewport_immediate(id, builder, |ui, class| {
-            let mut close = false;
-            if class == ViewportClass::EmbeddedWindow {
-                expert(ui, &p, pane, &mut close);
-            } else {
-                egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::new()
-                            .fill(super::window_fill(ui))
-                            .inner_margin(16),
-                    )
-                    .show(ui, |ui| expert(ui, &p, pane, &mut close));
-                close |= ui.ctx().input(|i| i.viewport().close_requested());
-            }
-            close
-        });
-        if close {
-            // the edits stay in the pane; only the window closes
-            pane.expert = false;
-        }
-    }
-}
 
 /// The expert view's content; `close` is set by its Close button.
 pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TextPane, close: &mut bool) {
@@ -95,7 +50,7 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TextPane, close: &mut 
         if unsaved > 0 {
             facts.push(format!("{unsaved} unsaved"));
         }
-        ui.label(RichText::new(facts.join(" · ")).color(p.on_surface_variant));
+        ui.label(RichText::new(facts.join(", ")).color(p.on_surface_variant));
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add(outlined(p, "Close")).clicked() {
                 *close = true;
@@ -121,30 +76,42 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TextPane, close: &mut 
     ui.add_space(8.0);
     let height = ui.available_height() - 64.0;
     let width = ui.available_width();
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(width * 0.24, height),
-            Layout::top_down(egui::Align::Min),
-            |ui| message_list(ui, p, pane, height),
-        );
-        ui.separator();
-        ui.allocate_ui_with_layout(
-            egui::vec2(width * 0.40, height),
-            Layout::top_down(egui::Align::Min),
-            |ui| centre(ui, p, pane),
-        );
-        ui.separator();
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), height),
-            Layout::top_down(egui::Align::Min),
-            |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("text-expert-tabs")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| tabs(ui, p, pane));
-            },
-        );
-    });
+    // the columns and their separators end above the buttons
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        Layout::left_to_right(egui::Align::Min),
+        |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width * 0.24, height),
+                Layout::top_down(egui::Align::Min),
+                |ui| message_list(ui, p, pane, height),
+            );
+            ui.separator();
+            ui.allocate_ui_with_layout(
+                egui::vec2(width * 0.40, height),
+                Layout::top_down(egui::Align::Min),
+                |ui| {
+                    // the middle of the window may be lower than the editor and its tags
+                    egui::ScrollArea::vertical()
+                        .id_salt("text-expert-centre")
+                        .max_height(height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| centre(ui, p, pane));
+                },
+            );
+            ui.separator();
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), height),
+                Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("text-expert-tabs")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| tabs(ui, p, pane));
+                },
+            );
+        },
+    );
     buttons(ui, p, pane);
 }
 
@@ -782,13 +749,6 @@ fn buttons(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     }
     if restore {
         pane.restore_file();
-    }
-}
-
-/// The state's expert windows, for `draw`.
-pub(super) fn draw(ui: &mut Ui, state: &mut GuiState) {
-    if state.texts.iter().any(|t| t.expert) {
-        windows(ui, state);
     }
 }
 

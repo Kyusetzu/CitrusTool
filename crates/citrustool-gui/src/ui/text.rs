@@ -426,7 +426,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));
         ui.label(RichText::new(path).color(p.on_surface_variant).small());
         ui.label(format!(
-            "{label} · {}",
+            "{label}, {}",
             citrustool::deliver::size_text(entry.size)
         ));
         ui.add_space(6.0);
@@ -459,7 +459,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         if unsaved > 0 {
             facts.push(format!("{unsaved} unsaved"));
         }
-        ui.label(RichText::new(facts.join(" · ")).color(p.on_surface_variant));
+        ui.label(RichText::new(facts.join(", ")).color(p.on_surface_variant));
     });
     if parts > 1 {
         let names: Vec<String> = (0..parts).map(|i| profile.part_name(i)).collect();
@@ -484,7 +484,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
 }
 
 /// "The open file has unsaved edits": Save, Discard or Cancel before another file opens.
-fn leave_block(ui: &mut Ui, p: &Palette, pane: &mut TextPane, target: &str) {
+pub(super) fn leave_block(ui: &mut Ui, p: &Palette, pane: &mut TextPane, target: &str) {
     let open = pane
         .open
         .as_ref()
@@ -665,7 +665,7 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         }
         if ui
             .add(outlined(p, "Expert view…"))
-            .on_hover_text("Every tag, colour, the preview, the original and the file's details, in their own window (or double-click the file)")
+            .on_hover_text("Every tag, colour, the preview, the original and the file's details, in the expert view (or double-click the file)")
             .clicked()
         {
             expert = true;
@@ -958,7 +958,7 @@ pub(super) mod tests {
         // the row is below the test window's fold, where a click does not land
         harness.state_mut().files.as_mut().unwrap().selected = Some("0000/romfs/m.bcres".into());
         harness.run();
-        harness.get_by_label("Model · CGFX · 1 model");
+        harness.get_by_label("Model, CGFX, 1 model");
     }
 
     #[test]
@@ -1141,8 +1141,11 @@ pub(super) mod tests {
     fn the_expert_tabs_show_languages_and_info() {
         let f = fixture();
         let mut harness = files_harness(&f);
-        open_expert(&mut harness);
+        // the fit shows in the simple view, which the expert view replaces
+        open_talk(&mut harness);
         harness.get_by_label("Fits the text box");
+        harness.get_by_label("Expert view…").click();
+        harness.run();
         harness.get_by_label("Original & languages").click();
         harness.run();
         harness.get_by_label("Hola");
@@ -1213,7 +1216,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_expert_window_closes_without_an_open_file() {
+    fn the_expert_view_closes_without_an_open_file() {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_expert(&mut harness);

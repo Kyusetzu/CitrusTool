@@ -1,5 +1,5 @@
 //! The GUI's state for CitrusTool-Audio: a project's audio pane (the open file's items, the
-//! selected item's samples and waveform, the expert window's edits) and the Audio card's export
+//! selected item's samples and waveform, the expert view's edits) and the Audio card's export
 //! and import jobs.
 
 use std::path::PathBuf;
@@ -75,7 +75,7 @@ pub fn pan(view: (usize, usize), len: usize, by: isize) -> (usize, usize) {
     (start, start + span)
 }
 
-/// The expert window's edits, in samples of the item's rate.
+/// The expert view's edits, in samples of the item's rate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditForm {
     /// For which item (its key) the form was filled.
@@ -134,11 +134,11 @@ pub struct OpenAudio {
     pub original: Option<(usize, Arc<Vec<Vec<i16>>>)>,
     /// The selected item's waveform.
     pub peaks: Option<(usize, Vec<(f32, f32)>)>,
-    /// The expert window's edits.
+    /// The expert view's edits.
     pub form: Option<EditForm>,
     /// Which tracks to listen to and to draw (all when the list is shorter).
     pub listen_tracks: Vec<bool>,
-    /// Where the expert window's "Import file…" goes.
+    /// Where the expert view's "Import file…" goes.
     pub import_target: Target,
     /// A file picked for a whole piece of a stream with several tracks, waiting for the choice of
     /// what happens to the other tracks.
@@ -169,7 +169,7 @@ pub struct AudioPane {
     pub open: Option<OpenAudio>,
     /// A file that could not be read, and why.
     pub load_error: Option<(String, String)>,
-    /// The expert window is open, showing the open file's selected item.
+    /// The expert view is open, showing the open file's selected item.
     pub expert: bool,
     /// The last line of Export, Import, Apply or Restore.
     pub status: Option<Status>,

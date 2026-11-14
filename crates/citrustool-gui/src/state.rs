@@ -356,7 +356,10 @@ pub struct OpenFile {
     pub project: PathBuf,
     /// The open file (project-relative); none when the view opened without one.
     pub path: Option<String>,
+    /// The open file shows in its tool's expert view.
     pub expert: bool,
+    /// The file the tools' expert flags were last set for; another file clears them.
+    pub expert_path: Option<String>,
     /// The explorer is folded to its rail.
     pub folded: bool,
     /// Whether the explorer was folded before the expert view folded it.
@@ -554,6 +557,8 @@ pub struct GuiState {
     pub icon_names: bool,
     /// The Files view shows the banner's sound, not its model.
     pub banner_sound: bool,
+    /// The file views that open in expert, for the session.
+    pub expert_views: std::collections::BTreeSet<citrustool::front::path::View>,
     /// The Textures card's fields and results.
     pub texture_card: crate::texture::TextureCard,
     /// The running action is a Textures card job.
@@ -674,6 +679,7 @@ impl GuiState {
             emitter_tab: false,
             icon_names: false,
             banner_sound: false,
+            expert_views: std::collections::BTreeSet::new(),
             texture_card: Default::default(),
             texture_job: false,
             texture_slot: Default::default(),
@@ -1094,6 +1100,7 @@ impl GuiState {
             project,
             path,
             expert: false,
+            expert_path: None,
             folded,
             folded_before_expert: false,
         });

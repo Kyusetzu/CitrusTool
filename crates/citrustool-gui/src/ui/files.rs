@@ -92,7 +92,7 @@ pub(super) fn sync_text(ui: &Ui, state: &mut GuiState, project: &std::path::Path
 }
 
 /// The rows of `tree` with the open file highlighted; a click opens a file (after the leave
-/// question of unsaved text), a double-click also its expert window.
+/// question of unsaved text), a double-click in its expert view.
 pub(super) fn tree(
     ui: &mut Ui,
     p: &Palette,
@@ -138,134 +138,23 @@ pub(super) fn tree(
     }
 }
 
-/// Opens `path` in the file view, asking first about unsaved text; `expert` also opens its
-/// expert window (as a double-click does).
-fn choose(state: &mut GuiState, project: &std::path::Path, path: &str, open_expert: bool) {
+/// Opens `path` in the file view, asking first about unsaved text; `expert` (a double-click)
+/// opens it in its expert view.
+fn choose(state: &mut GuiState, project: &std::path::Path, path: &str, expert: bool) {
     let ask = state
         .texts
         .iter_mut()
         .find(|t| t.project == project)
         .is_some_and(|pane| pane.ask_before(path));
-    let has = |set: fn(&crate::state::FilesView) -> &std::collections::BTreeSet<String>| {
-        state.files.as_ref().is_some_and(|v| set(v).contains(path))
-    };
-    let texture = has(|v| &v.texture_files);
-    let audio = has(|v| &v.audio_files);
-    let model = has(|v| &v.model_files);
-    let layout = has(|v| &v.layout_files);
-    if !ask && let Some(view) = state.files.as_mut() {
+    if ask {
+        // not while the leave question waits: the expert view would show the file being left
+        return;
+    }
+    if let Some(view) = state.files.as_mut() {
         view.selected = Some(path.to_string());
     }
-    // not while the leave question waits: the window would show the file being left
-    if !open_expert || ask {
-        return;
-    }
-    open_expert_window(state, project, path, model, layout, texture, audio);
-}
-
-/// Opens the expert window of the file at `path`.
-fn open_expert_window(
-    state: &mut GuiState,
-    project: &std::path::Path,
-    path: &str,
-    model: bool,
-    layout: bool,
-    texture: bool,
-    audio: bool,
-) {
-    if model {
-        let threads = state.model_threads;
-        if let Some(pane) = state.model_pane() {
-            pane.choose(path, threads);
-            pane.expert = true;
-        }
-    } else if layout {
-        if let Some(pane) = state.layout_pane() {
-            pane.choose(path);
-            pane.expert = true;
-        }
-    } else if texture {
-        if let Some(pane) = state.texture_pane() {
-            pane.choose(path);
-            pane.expert = true;
-        }
-    } else if audio {
-        if let Some(pane) = state.audio_pane() {
-            pane.choose(path);
-            pane.expert = true;
-        }
-    } else if let Some(pane) = state.texts.iter_mut().find(|t| t.project == project) {
-        pane.expert = true;
-    }
-}
-
-/// Opens the expert window of the open file, as a double-click on its row does; false when it
-/// has none.
-pub(super) fn open_expert(state: &mut GuiState, project: &std::path::Path, path: &str) -> bool {
-    let Some(view) = state.files.as_ref() else {
-        return false;
-    };
-    let model = view.model_files.contains(path);
-    let layout = view.layout_files.contains(path);
-    let texture = view.texture_files.contains(path) || layout;
-    let audio = view.audio_files.contains(path);
-    let text = super::text::editable_text(state.texts.iter().find(|t| t.project == project), path);
-    if !(model || texture || audio || text) {
-        return false;
-    }
-    open_expert_window(state, project, path, model, layout, texture, audio);
-    true
-}
-
-/// Whether the expert window of the file at `path` is open.
-pub(super) fn expert_open(state: &mut GuiState, project: &std::path::Path, path: &str) -> bool {
-    let Some(view) = state.files.as_ref() else {
-        return false;
-    };
-    let model = view.model_files.contains(path);
-    let layout = view.layout_files.contains(path);
-    let texture = view.texture_files.contains(path);
-    let audio = view.audio_files.contains(path);
-    if model {
-        state.model_pane().is_some_and(|p| p.expert)
-    } else if layout {
-        state.layout_pane().is_some_and(|p| p.expert)
-    } else if texture {
-        state.texture_pane().is_some_and(|p| p.expert)
-    } else if audio {
-        state.audio_pane().is_some_and(|p| p.expert)
-    } else {
-        state.texts.iter().any(|t| t.project == project && t.expert)
-    }
-}
-
-/// Closes the expert window of the file at `path`.
-pub(super) fn close_expert(state: &mut GuiState, project: &std::path::Path, path: &str) {
-    let Some(view) = state.files.as_ref() else {
-        return;
-    };
-    let model = view.model_files.contains(path);
-    let layout = view.layout_files.contains(path);
-    let texture = view.texture_files.contains(path);
-    let audio = view.audio_files.contains(path);
-    if model {
-        if let Some(pane) = state.model_pane() {
-            pane.expert = false;
-        }
-    } else if layout {
-        if let Some(pane) = state.layout_pane() {
-            pane.expert = false;
-        }
-    } else if texture {
-        if let Some(pane) = state.texture_pane() {
-            pane.expert = false;
-        }
-    } else if audio {
-        if let Some(pane) = state.audio_pane() {
-            pane.expert = false;
-        }
-    } else if let Some(pane) = state.texts.iter_mut().find(|t| t.project == project) {
-        pane.expert = false;
+    if expert && let (kind, Some(_)) = super::single::mode_at(state, project, path) {
+        state.expert_views.insert(kind);
     }
 }
 
@@ -438,7 +327,7 @@ fn tree_row(
         if response.clicked() || response.double_clicked() {
             *chosen = Some(node.path.clone());
         }
-        // a double-click on an editable text or texture file opens its expert window
+        // a double-click on an editable text or texture file opens its expert view
         let layout = rows.layouts.contains(&node.path);
         let texture = rows.textures.contains(&node.path) || layout;
         let audio = rows.audio.contains(&node.path);
@@ -535,7 +424,11 @@ pub(super) fn details(
             .small(),
     );
     if let Some(kind) = &node.kind {
-        ui.label(format!("{} · {}", kind.category.label(), kind.describe()));
+        ui.label(format!(
+            "{}, {}",
+            kind.category.label(),
+            kind.describe().replace(" · ", ", ")
+        ));
         // the panes above took all a tool can open
         if !node.dir {
             ui.label(
@@ -550,7 +443,7 @@ pub(super) fn details(
         facts.push(citrustool::deliver::size_text(size));
     }
     facts.push(node.state.word().unwrap_or("unchanged").to_string());
-    ui.label(facts.join(" · "));
+    ui.label(facts.join(", "));
     ui.add_space(6.0);
     let effect = match node.state {
         FileState::Unchanged => "Unchanged since unpacking: a build keeps it as it was.",

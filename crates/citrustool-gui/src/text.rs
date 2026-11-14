@@ -235,7 +235,7 @@ pub struct TextPane {
     pub pending_message: Option<(String, usize, usize)>,
     /// A file this pane just saved, for the Files tree to mark changed.
     pub saved: Option<String>,
-    /// The expert window is open, showing the open file.
+    /// The file view shows the open file in its expert view.
     pub expert: bool,
     /// The expert view's caches: the project's colours, the open part's tags, the size check.
     pub colors: Option<Vec<citrustool_text::msbp::NamedColor>>,

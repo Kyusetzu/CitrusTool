@@ -149,7 +149,7 @@ impl Painter {
     }
 }
 
-/// The right side of the expert window.
+/// The right side of the expert view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
     #[default]
@@ -397,7 +397,7 @@ pub struct ModelPane {
     pub models: Arc<ModelProject>,
     pub open: Option<OpenModel>,
     pub load_error: Option<(String, String)>,
-    /// Whether the expert window is open.
+    /// Whether the expert view is open.
     pub expert: bool,
     pub painter: Painter,
     /// How the viewer looked last time, for the first file.

@@ -348,11 +348,6 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         explain::column(&mut content, state);
     }
     menu::sheet(ui, state);
-    expert::draw(ui, state);
-    texture::windows(ui, state);
-    layout::windows(ui, state);
-    audio::windows(ui, state);
-    model::windows(ui, state);
     // egui drops a text field's focus on Esc before `input` sees the key: remember the focus
     let focused = ui.ctx().text_edit_focused();
     ui.ctx()
@@ -362,21 +357,6 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
 /// Where `draw` keeps whether a text field had the focus at the end of the last frame.
 fn text_focus_id() -> egui::Id {
     egui::Id::unique("text-field-focused-last-frame")
-}
-
-/// The fill behind an expert window's content in the theme `ui` is drawn in.
-pub(super) fn window_fill(ui: &Ui) -> Color32 {
-    expert_fill(
-        &palette(ui),
-        ui.visuals().dark_mode,
-        ui.visuals().window_fill,
-    )
-}
-
-/// Light: the palette's surface (as always). Dark: the style's opaque window fill, because the
-/// dark surface is transparent.
-fn expert_fill(p: &Palette, dark: bool, style_window_fill: Color32) -> Color32 {
-    if dark { style_window_fill } else { p.surface }
 }
 
 /// The grain's rectangle inside a rounded panel: inset so its corners stay within the arcs
@@ -715,22 +695,6 @@ pub(crate) mod tests {
             })
             .collect();
         assert!(long.is_empty(), "{long:?}");
-    }
-
-    #[test]
-    fn expert_windows_keep_light_and_get_opaque_glass_in_dark() {
-        use crate::{look::Look, theme};
-        let light = theme::style(egui::Theme::Light).visuals.window_fill;
-        let dark = theme::style(egui::Theme::Dark).visuals.window_fill;
-        let g = |v: u8| Color32::from_rgb(v, v, v);
-        assert_eq!(
-            expert_fill(&theme::palette(egui::Theme::Light), false, light),
-            g(0xF9)
-        );
-        assert_eq!(
-            expert_fill(&theme::palette(egui::Theme::Dark), true, dark),
-            Look::GLASS_ON_GROUND
-        );
     }
 
     #[test]
@@ -2370,7 +2334,7 @@ pub(crate) mod tests {
         harness.get_by_label("a.txt").click();
         harness.run();
         // a text file of its own opens in CitrusTool-Text
-        assert!(harness.query_by_label_contains("Plain text · ").is_some());
+        assert!(harness.query_by_label_contains("Plain text, UTF").is_some());
     }
 
     #[test]

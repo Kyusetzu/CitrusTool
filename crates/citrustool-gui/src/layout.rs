@@ -25,7 +25,7 @@ const PANES: usize = 2;
 /// Layouts run at the console's frame rate.
 pub const FRAMES_PER_SECOND: f32 = 60.0;
 
-/// The expert window's tabs.
+/// The expert view's tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
     #[default]
@@ -114,7 +114,7 @@ pub struct LayoutPane {
     pub open: Option<OpenLayout>,
     /// A file that could not be read, and why (read again only when chosen again).
     pub load_error: Option<(String, String)>,
-    /// The expert window is open, showing the open file.
+    /// The file view shows the open file in its expert view.
     pub expert: bool,
     /// Changes not saved to layouts not shown now, by archive and layout: leaving keeps them.
     pub drafts: BTreeMap<(String, String), Draft>,

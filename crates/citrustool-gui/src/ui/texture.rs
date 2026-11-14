@@ -1,13 +1,11 @@
 //! CitrusTool-Texture in the GUI: the Textures card (export and import a PNG folder), the basic
 //! view of a texture file in the Files view (thumbnails and a larger preview), and the expert
-//! window (channels, zoom, mip levels, facts, which models use a texture).
+//! view (channels, zoom, mip levels, facts, which models use a texture).
 
-use eframe::egui::{
-    self, Color32, FontFamily, RichText, Ui, ViewportBuilder, ViewportClass, ViewportId,
-};
+use eframe::egui::{self, Color32, FontFamily, RichText, Ui};
 
 use super::editor::{Pick, action_head, card as card_frame, output_row, path_row, primary_button};
-use super::{filled, outlined, palette, segmented};
+use super::{filled, outlined, segmented};
 use crate::state::{GuiState, Status};
 use crate::texture::{Channel, TexturePane, TextureTask, view};
 use crate::theme::{MEDIUM, Palette};
@@ -319,7 +317,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         if let Some(holder) = holder {
             facts.push(holder_word(holder).to_string());
         }
-        ui.label(RichText::new(facts.join(" · ")).color(p.on_surface_variant));
+        ui.label(RichText::new(facts.join(", ")).color(p.on_surface_variant));
     });
     ui.add_space(6.0);
     // above the sheets, of which a font may have a hundred
@@ -393,7 +391,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         ui.label(RichText::new(&entry.name).family(FontFamily::Name(MEDIUM.into())));
         ui.label(RichText::new(entry.facts()).color(p.on_surface_variant));
     });
-    // the pane's own view: alpha on or off at level 1; the expert window keeps its choices
+    // the pane's own view: alpha on or off at level 1; the expert view keeps its choices
     ui.checkbox(&mut open.pane_alpha, "Alpha")
         .on_hover_text("Show transparency on a checkerboard; off shows the colours alone");
     let key = (open.selected, open.pane_alpha);
@@ -428,7 +426,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     ui.horizontal(|ui| {
         if ui
             .add(outlined(p, "Expert view…"))
-            .on_hover_text("Channels, zoom, mip levels, the facts and which models use it, in its own window (or double-click the file)")
+            .on_hover_text("Channels, zoom, mip levels, the facts and which models use it, in the expert view (or double-click the file)")
             .clicked()
         {
             pane.expert = true;
@@ -518,7 +516,7 @@ fn font_section(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, path: &str) {
 }
 
 /// Export and Import of the open file's own PNG folder, with Apply after a check and the last
-/// result line; the pane and the expert window both show it.
+/// result line; the pane and the expert view both show it.
 fn transfer(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
     let folder = pane
         .file_folder()
@@ -566,48 +564,6 @@ fn transfer(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
             Status::Error(line) => (line, p.warn),
         };
         ui.add(egui::Label::new(RichText::new(line).color(tone)).wrap());
-    }
-}
-
-/// Draws the expert window of every texture pane that has one open.
-pub(super) fn windows(ui: &mut Ui, state: &mut GuiState) {
-    if !state.texture_panes.iter().any(|t| t.expert) {
-        return;
-    }
-    let p = palette(ui);
-    let ctx = ui.ctx().clone();
-    for pane in state.texture_panes.iter_mut().filter(|t| t.expert) {
-        let Some(name) = pane
-            .open
-            .as_ref()
-            .map(|o| o.path.rsplit('/').next().unwrap_or(&o.path).to_string())
-        else {
-            pane.expert = false;
-            continue;
-        };
-        let id = ViewportId::from_hash_of(("texture-expert", &pane.project));
-        let builder = ViewportBuilder::default()
-            .with_title(format!("{name} – CitrusTool Textures"))
-            .with_inner_size([1100.0, 760.0]);
-        let close = ctx.show_viewport_immediate(id, builder, |ui, class| {
-            let mut close = false;
-            if class == ViewportClass::EmbeddedWindow {
-                expert(ui, &p, pane, &mut close);
-            } else {
-                egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::new()
-                            .fill(super::window_fill(ui))
-                            .inner_margin(16),
-                    )
-                    .show(ui, |ui| expert(ui, &p, pane, &mut close));
-                close |= ui.ctx().input(|i| i.viewport().close_requested());
-            }
-            close
-        });
-        if close {
-            pane.expert = false;
-        }
     }
 }
 
@@ -870,7 +826,7 @@ mod tests {
         );
         harness.get_by_label("tree.bcres").click();
         harness.run();
-        harness.get_by_label("2 textures · Model textures");
+        harness.get_by_label("2 textures, Model textures");
         // the thumbnail's name and the selected texture's heading
         assert_eq!(harness.query_all_by_label("bark").count(), 2);
         harness.get_by_label("16×8 · RGB565 · 2 levels");
@@ -878,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn the_expert_window_shows_levels_and_facts() {
+    fn the_expert_view_shows_levels_and_facts() {
         let f = fixture();
         let mut harness = files_harness(&f);
         harness.get_by_label("tree.bcres").click();
@@ -890,7 +846,10 @@ mod tests {
         harness.get_by_label("RGB565");
         harness.get_by_label("Find models").click();
         harness.run();
-        harness.get_all_by_label("leaf").next().unwrap();
+        // the expert view's own list names the other texture (the simple view's thumbnails
+        // are gone while it shows)
+        harness.get_all_by_label_contains("leaf").next().unwrap();
+        harness.get_by_label("no model names it");
         harness.get_by_label("Close").click();
         harness.run();
         assert!(harness.query_all_by_label("Zoom").next().is_none());
@@ -1001,14 +960,17 @@ mod tests {
     }
 
     #[test]
-    fn the_expert_window_exports_and_imports_too() {
+    fn the_expert_view_exports_and_imports_too() {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_model(&mut harness);
+        assert_eq!(harness.query_all_by_label("Export").count(), 1);
         harness.get_by_label("Expert view…").click();
         harness.run();
-        assert_eq!(harness.query_all_by_label("Export").count(), 2);
-        assert_eq!(harness.query_all_by_label("Import").count(), 2);
+        // the expert view has its own, in place of the simple view's
+        assert!(harness.query_all_by_label("Zoom").next().is_some());
+        assert_eq!(harness.query_all_by_label("Export").count(), 1);
+        assert_eq!(harness.query_all_by_label("Import").count(), 1);
     }
 
     #[test]
@@ -1045,7 +1007,7 @@ mod tests {
     }
 
     #[test]
-    fn a_texture_window_opens_beside_unsaved_text_edits() {
+    fn a_texture_expert_view_opens_beside_unsaved_text_edits() {
         let f = fixture();
         super::super::text::tests::with_text(&f);
         with_textures(&f);
@@ -1067,7 +1029,7 @@ mod tests {
         harness.get_by_label("tree.bcres").click();
         harness.get_by_label("tree.bcres").click();
         harness.run();
-        // a texture file is no text file: nothing asks, the window opens and the edits stay
+        // a texture file is no text file: nothing asks, the expert view opens and the edits stay
         assert!(harness.state().texture_panes.iter().any(|t| t.expert));
         assert_eq!(harness.state().texts[0].unsaved(), 1);
     }
@@ -1139,7 +1101,7 @@ mod tests {
         h.run();
         h.get_by_label("icon.bin").click();
         h.run();
-        h.get_by_label("2 textures · Title icon");
+        h.get_by_label("2 textures, Title icon");
         h.get_by_label("Names").click();
         h.run();
         h.get_by_label("Short name");

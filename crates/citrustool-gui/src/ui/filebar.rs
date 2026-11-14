@@ -5,7 +5,7 @@ use eframe::egui::{self, Align, FontFamily, FontId, Layout, RichText, Ui};
 
 use super::{outlined, palette, segmented};
 use crate::state::GuiState;
-use citrustool::front::path::{View, has_expert};
+use citrustool::front::path::View;
 
 /// The bar of the open file view.
 pub(super) fn bar(ui: &mut Ui, state: &mut GuiState) {
@@ -13,10 +13,10 @@ pub(super) fn bar(ui: &mut Ui, state: &mut GuiState) {
     let Some(open) = state.open.clone() else {
         return;
     };
-    let view = open
+    let mode = open
         .path
         .as_deref()
-        .map(|path| super::single::tool_of(state, &open.project, path));
+        .map(|path| super::single::mode_at(state, &open.project, path));
     let mut back = false;
     ui.horizontal(|ui| {
         ui.set_min_height(ui.spacing().interact_size.y);
@@ -51,12 +51,9 @@ pub(super) fn bar(ui: &mut Ui, state: &mut GuiState) {
             help.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::accesskit::Role::Button, false, "Explain this view")
             });
-            if let (Some(view), Some(path)) = (view, open.path.as_deref()) {
-                let can = has_expert(view);
-                let expert = can && super::files::expert_open(state, &open.project, path);
-                if let Some(open) = state.open.as_mut() {
-                    open.expert = expert;
-                }
+            if let Some((kind, tool)) = mode {
+                let expert = open.expert;
+                let can = expert || tool.is_some();
                 // the switch keeps its own left-to-right order inside the right-to-left row
                 let font = egui::TextStyle::Button.resolve(ui.style());
                 let pad = 2.0 * ui.spacing().button_padding.x;
@@ -72,33 +69,39 @@ pub(super) fn bar(ui: &mut Ui, state: &mut GuiState) {
                     .sum::<f32>()
                     + 8.0;
                 let height = ui.spacing().interact_size.y;
-                let choice = ui
-                    .allocate_ui_with_layout(
-                        egui::vec2(width, height),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.add_enabled_ui(can, |ui| {
-                                segmented(
-                                    ui,
-                                    &p,
-                                    &[(false, "Simple"), (true, "Expert")],
-                                    Some(expert),
-                                )
-                            })
-                            .inner
-                        },
-                    )
-                    .inner;
-                match choice {
-                    Some(true) => {
-                        super::files::open_expert(state, &open.project, path);
-                    }
-                    Some(false) => super::files::close_expert(state, &open.project, path),
-                    None => {}
+                let switch = ui.allocate_ui_with_layout(
+                    egui::vec2(width, height),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add_enabled_ui(can, |ui| {
+                            segmented(ui, &p, &[(false, "Simple"), (true, "Expert")], Some(expert))
+                        })
+                        .inner
+                    },
+                );
+                if !can {
+                    switch
+                        .response
+                        .on_hover_text("This file has no expert view yet.");
                 }
+                match switch.inner {
+                    Some(true) if !expert => {
+                        state.expert_views.insert(kind);
+                    }
+                    Some(false) if expert => super::single::leave_expert(state, kind),
+                    _ => {}
+                }
+                // expert names the tool it shows (a banner's sound is Audio)
+                let shown = if expert {
+                    super::single::flagged(state, &open.project)
+                        .or(tool)
+                        .unwrap_or(kind)
+                } else {
+                    kind
+                };
                 let mode = if expert { "expert" } else { "simple" };
                 ui.label(
-                    RichText::new(format!("{}, {mode}", tool_name(view)))
+                    RichText::new(format!("{}, {mode}", tool_name(shown)))
                         .color(p.on_surface_variant),
                 );
             }

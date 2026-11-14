@@ -1,15 +1,12 @@
 //! The screens of CitrusTool-Model: the Models card, the pane beside a model file in the Files view
-//! (the model turning under the mouse, a quick export), and the expert window with everything a
+//! (the model turning under the mouse, a quick export), and the expert view with everything a
 //! viewer can set: shading, overlays, projection, light, the maps with their UV layouts, and the
 //! export for each model editor.
 
-use eframe::egui::{
-    self, Color32, FontFamily, RichText, Sense, TextureOptions, Ui, ViewportBuilder, ViewportClass,
-    ViewportId,
-};
+use eframe::egui::{self, Color32, FontFamily, RichText, Sense, TextureOptions, Ui};
 
 use super::editor::{action_head, card as card_frame, output_row, primary_button};
-use super::{filled, outlined, palette, segmented};
+use super::{filled, outlined, segmented};
 use crate::model::{AnimationExport, ModelPane, OpenModel, Tab};
 use crate::state::{GuiState, Status};
 use crate::theme::{MEDIUM, Palette};
@@ -728,7 +725,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         }
         expert = ui
             .add(outlined(p, "Expert view…"))
-            .on_hover_text("Shading, light, maps and UV layouts, every export setting, in its own window (or double-click the file)")
+            .on_hover_text("Shading, light, maps and UV layouts, every export setting, in the expert view (or double-click the file)")
             .clicked();
     });
     ui.add_space(2.0);
@@ -760,7 +757,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     }
     // one picture at a time: two sizes would each undo the other's
     if pane.expert {
-        ui.label(RichText::new("Shown in the expert window.").color(p.on_surface_variant));
+        ui.label(RichText::new("Shown in the expert view.").color(p.on_surface_variant));
     } else {
         transport(ui, p, pane);
         let height = ui.available_height().clamp(180.0, 900.0) - 8.0;
@@ -794,54 +791,7 @@ fn model_box(ui: &mut Ui, pane: &mut ModelPane) {
     }
 }
 
-/// The expert windows that are open.
-pub(super) fn windows(ui: &mut Ui, state: &mut GuiState) {
-    if !state.model_panes.iter().any(|t| t.expert) {
-        return;
-    }
-    let p = palette(ui);
-    let ctx = ui.ctx().clone();
-    let threads = state.model_threads;
-    for pane in state.model_panes.iter_mut().filter(|t| t.expert) {
-        pane.finish_loading();
-        if pane.busy() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(60));
-        }
-        let Some(name) = pane
-            .open
-            .as_ref()
-            .map(|o| o.path.rsplit('/').next().unwrap_or(&o.path).to_string())
-        else {
-            pane.expert = false;
-            continue;
-        };
-        let id = ViewportId::from_hash_of(("model-expert", &pane.project));
-        let builder = ViewportBuilder::default()
-            .with_title(format!("{name} – CitrusTool Model"))
-            .with_inner_size([1280.0, 800.0]);
-        let close = ctx.show_viewport_immediate(id, builder, |ui, class| {
-            let mut close = false;
-            if class == ViewportClass::EmbeddedWindow {
-                expert(ui, &p, pane, threads, &mut close);
-            } else {
-                egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::new()
-                            .fill(super::window_fill(ui))
-                            .inner_margin(16),
-                    )
-                    .show(ui, |ui| expert(ui, &p, pane, threads, &mut close));
-                close |= ui.ctx().input(|i| i.viewport().close_requested());
-            }
-            close
-        });
-        if close {
-            pane.expert = false;
-        }
-    }
-}
-
-/// The expert window: what the model is made of, the model, and every setting.
+/// The expert view: what the model is made of, the model, and every setting.
 pub(super) fn expert(
     ui: &mut Ui,
     p: &Palette,
@@ -2000,7 +1950,7 @@ mod tests {
     }
 
     #[test]
-    fn the_expert_window_sets_view_and_export() {
+    fn the_expert_view_sets_view_and_export() {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_file(&mut harness);
@@ -2120,7 +2070,7 @@ mod tests {
     }
 
     #[test]
-    fn the_expert_window_alone_draws_the_model_while_it_is_open() {
+    fn the_expert_view_alone_draws_the_model_while_it_is_open() {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_file(&mut harness);
@@ -2130,7 +2080,7 @@ mod tests {
     }
 
     #[test]
-    fn reading_again_keeps_the_window_and_the_settings() {
+    fn reading_again_keeps_the_expert_view_and_the_settings() {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_file(&mut harness);
@@ -2838,7 +2788,7 @@ mod tests {
         h.run();
         h.get_by_label("a.ptcl").click();
         h.run();
-        h.get_by_label("2 textures · Particle images");
+        h.get_by_label("2 textures, Particle images");
         h.get_by_label("Emitters").click();
         h.run();
         h.get_by_label("3 emitters");
