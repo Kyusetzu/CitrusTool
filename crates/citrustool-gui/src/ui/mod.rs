@@ -194,6 +194,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         }
     };
     egui::Panel::top("top")
+        .show_separator_line(!dark)
         .frame(bar(p.surface, top, ground::Glass::Bar))
         .show(ui, |ui| {
             top_grain(
@@ -205,6 +206,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
             topbar::top_bar(ui, state)
         });
     egui::Panel::bottom("bottom")
+        .show_separator_line(!dark)
         .frame(bar(p.container_low, bottom, ground::Glass::Bar))
         .show(ui, |ui| {
             top_grain(
@@ -224,6 +226,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
             .inner_margin(Margin::same(8))
     };
     egui::Panel::left("folder")
+        .show_separator_line(!dark)
         .resizable(true)
         .default_size(widest)
         .size_range(200.0..=widest)
@@ -493,6 +496,30 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn dark_panels_draw_no_separator_lines() {
+        let f = fixture();
+        let mut h = harness(state_at(&f, ".."));
+        h.set_size(eframe::egui::vec2(1440.0, 900.0));
+        h.run();
+        // straight lines (the ground's walls are diagonal) that run across the window or down the
+        // list's edge would be egui's panel separators
+        let long: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::LineSegment { points, .. } => Some(*points),
+                _ => None,
+            })
+            .filter(|[a, b]| {
+                (a.y == b.y && (a.x - b.x).abs() > 1000.0)
+                    || (a.x == b.x && (a.y - b.y).abs() > 500.0)
+            })
+            .collect();
+        assert!(long.is_empty(), "{long:?}");
     }
 
     #[test]
