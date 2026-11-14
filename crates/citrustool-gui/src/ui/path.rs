@@ -20,6 +20,8 @@ const SIDE_MIN: f32 = 190.0;
 
 /// Below this width of the middle the steps stack in one column.
 pub(super) const STACK_BELOW: f32 = 600.0;
+/// The widest a step gets in a very wide middle.
+const STEP_MAX: f32 = 520.0;
 /// The room between two steps.
 const GAP: f32 = 12.0;
 /// A step's inner margin.
@@ -70,6 +72,7 @@ pub(super) fn path(ui: &mut Ui, state: &mut GuiState) {
     let width = ui.available_width();
     let stack_below = stack_below(open.is_some());
     let again = super::explain::closed(state);
+    let below = super::explain::below(ui, state);
     if width < stack_below {
         egui::ScrollArea::vertical()
             .id_salt(("path", &entry.path))
@@ -86,6 +89,11 @@ pub(super) fn path(ui: &mut Ui, state: &mut GuiState) {
                     ui.add_space(GAP);
                     super::explain::show_again(ui, state);
                 }
+                if let Some(text) = below {
+                    ui.add_space(GAP);
+                    let (label, _) = super::explain::paragraph(ui, text, ui.available_width());
+                    ui.add(label);
+                }
             });
         return;
     }
@@ -99,32 +107,39 @@ pub(super) fn path(ui: &mut Ui, state: &mut GuiState) {
             }
         })
         .collect();
+    // at most STEP_MAX each, centred in a very wide middle
     let unit = (width - 2.0 * GAP) / shares.iter().sum::<f32>();
+    let widths: Vec<f32> = shares.iter().map(|s| (unit * s).min(STEP_MAX)).collect();
+    let total = widths.iter().sum::<f32>() + 2.0 * GAP;
+    let offset = ((width - total) / 2.0).max(0.0).floor();
+    let paragraph = below.map(|text| super::explain::paragraph(ui, text, total));
     let height = ui.available_height()
         - if again {
             super::explain::AGAIN_HEIGHT
         } else {
             0.0
-        };
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = GAP;
-        for (at, step) in path.iter().enumerate() {
-            column(
-                ui,
-                state,
-                &entry,
-                at,
-                step,
-                open,
-                unit * shares[at],
-                Some(height),
-            );
         }
+        - paragraph.as_ref().map_or(0.0, |(_, h)| *h);
+    ui.horizontal_top(|ui| {
+        ui.add_space(offset);
+        ui.vertical(|ui| {
+            ui.set_width(total);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                for (at, step) in path.iter().enumerate() {
+                    column(ui, state, &entry, at, step, open, widths[at], Some(height));
+                }
+            });
+            if again {
+                ui.add_space(4.0);
+                super::explain::show_again(ui, state);
+            }
+            if let Some((label, _)) = paragraph {
+                ui.add_space(GAP);
+                ui.add(label);
+            }
+        });
     });
-    if again {
-        ui.add_space(4.0);
-        super::explain::show_again(ui, state);
-    }
 }
 
 /// One step: its number, title and state, what it says, its actions and the open card. With a
@@ -393,32 +408,51 @@ fn changes(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let mono = FontId::new(12.0, FontFamily::Monospace);
     let glyph = ui.fonts_mut(|f| f.glyph_width(&mono, 'm')).max(1.0);
     let mut undo = None;
+    const NOTE: &str = "Changed outside CitrusTool";
+    let note = |text: &str| RichText::new(text).small().color(muted);
+    let note_width = {
+        let small = egui::TextStyle::Small.resolve(ui.style());
+        ui.painter()
+            .layout_no_wrap(NOTE.into(), small, muted)
+            .size()
+            .x
+            + ui.spacing().item_spacing.x
+    };
+    // the note stands beside the path while that leaves the path some room, else on a line
+    // of its own under it: beside it, it would run over the path in a narrow step
+    let note_beside = ui.available_width() - note_width >= 12.0 * glyph;
     for file in files.iter().take(LISTED) {
         let owner = view_undoable.contains(file);
         ui.horizontal(|ui| {
-            let room = (ui.available_width() - 80.0).max(glyph);
+            let reserve = match (owner, note_beside) {
+                (true, _) => 80.0,
+                (false, true) => note_width,
+                (false, false) => 0.0,
+            };
+            let room = (ui.available_width() - reserve).max(glyph);
             let shown = ellipsised(file, (room / glyph) as usize);
             ui.add(egui::Label::new(RichText::new(shown).font(mono.clone())).truncate())
                 .on_hover_text(file);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if owner {
-                    let response = ui.add_enabled(idle, super::outlined(p, "Undo"));
-                    let name = format!("Undo {file}");
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, idle, &name)
-                    });
-                    if response.clicked() {
-                        undo = Some(file.clone());
+            if owner || note_beside {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if owner {
+                        let response = ui.add_enabled(idle, super::outlined(p, "Undo"));
+                        let name = format!("Undo {file}");
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::accesskit::Role::Button, idle, &name)
+                        });
+                        if response.clicked() {
+                            undo = Some(file.clone());
+                        }
+                    } else {
+                        ui.label(note(NOTE));
                     }
-                } else {
-                    ui.label(
-                        RichText::new("Changed outside CitrusTool")
-                            .small()
-                            .color(muted),
-                    );
-                }
-            });
+                });
+            }
         });
+        if !owner && !note_beside {
+            ui.add(egui::Label::new(note(NOTE)).wrap());
+        }
     }
     if files.len() > LISTED {
         let more = format!("and {} more", files.len() - LISTED);
@@ -635,15 +669,17 @@ fn action_row(
 ) {
     let selected = state.action == Some(action);
     let text = text.unwrap_or_else(|| action.label().to_string());
-    // room on the left for the icon, painted over the button below
+    // room on the left for the icon, painted over the button below; the label stays on one
+    // line beside it, cut short in a narrow step with the whole of it on hover
     let button = egui::Button::selectable(selected, format!("      {text}"))
         .right_text(
             RichText::new(action.key().to_string())
                 .monospace()
                 .color(p.on_surface_variant),
         )
+        .truncate()
         .min_size(egui::vec2(ui.available_width(), ACTION_ROW));
-    let response = ui.add(button);
+    let response = ui.add(button).on_hover_text(&text);
     let at = egui::Rect::from_center_size(
         egui::pos2(response.rect.left() + 18.0, response.rect.center().y),
         egui::vec2(16.0, 16.0),
@@ -1099,10 +1135,7 @@ mod tests {
         assert_eq!(step_holding(&h, "You are here"), 1);
         assert!(h.query_by_label("Done").is_none());
         // the unpack card opens in the first step
-        assert_eq!(
-            step_holding(&h, "Unpack into a project folder you can edit."),
-            1
-        );
+        assert_eq!(step_holding(&h, "Replace if it exists"), 1);
     }
 
     #[test]
@@ -1137,13 +1170,7 @@ mod tests {
         );
         let h = dark(&f, "notes.txt");
         // a step with only a placeholder shows it as a chip
-        assert_eq!(
-            step_holding(
-                &h,
-                "Putting a file into a project, as a new file or onto the 3DS comes later."
-            ),
-            3
-        );
+        assert_eq!(step_holding(&h, citrustool::front::path::NOT_YET_PUT), 3);
         assert_eq!(
             step_holding(
                 &h,
@@ -1196,17 +1223,13 @@ mod tests {
     fn letter_keys_open_the_card_in_its_column() {
         let f = fixture();
         let mut h = dark(&f, "project/");
-        assert!(
-            h.query_by_label("Pack the project into an installable file.")
-                .is_none()
-        );
+        let emulator = Target::Emulator.explain();
+        assert!(h.query_by_label(emulator).is_none());
         h.key_press(egui::Key::B);
         h.run();
         assert_eq!(h.state().action, Some(QuickAction::Build));
-        assert_eq!(
-            step_holding(&h, "Pack the project into an installable file."),
-            3
-        );
+        // the card says what its target gives; the short rows above it do not
+        assert_eq!(step_holding(&h, emulator), 3);
     }
 
     #[test]
@@ -1499,9 +1522,7 @@ mod tests {
         let mut h = wide(state_at(&f, "project/"), egui::ThemePreference::Light);
         h.key_press(egui::Key::B);
         h.run();
-        let purpose = h
-            .get_by_label("Pack the project into an installable file.")
-            .rect();
+        let purpose = h.get_by_label(Target::Emulator.explain()).rect();
         let step_fill = crate::theme::palette(egui::Theme::Light).container_low;
         let column = step(&h, 3);
         let card = h.output().shapes.iter().any(|s| match &s.shape {
@@ -1596,6 +1617,175 @@ mod tests {
         assert!(!glass, "no raised glass in light");
     }
 
+    #[test]
+    fn a_long_path_and_its_note_do_not_overlap() {
+        let f = fixture();
+        let long = "0000/romfs/some/deeply/nested/folder/with/a/long/name/file.bin";
+        let file = f.dir.path().join("project").join(long);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"edited").unwrap();
+        let mut state = state_at(&f, "project/");
+        state.settings.explain_steps = true;
+        state.sync_form();
+        state.load_files();
+        state.tick();
+        let h = wide(state, egui::ThemePreference::Dark);
+        let note = h.get_by_label("Changed outside CitrusTool").rect();
+        let shown = h.get_by_label_contains("file.bin").rect();
+        assert!(!note.intersects(shown), "{note:?} {shown:?}");
+        assert!(step(&h, 2).contains_rect(note), "{note:?}");
+        assert!(step(&h, 2).contains_rect(shown), "{shown:?}");
+    }
+
+    /// The painted text of the action row `action`: its rectangle and its number of lines.
+    fn action_text(h: &Harness<'_, GuiState>, action: QuickAction) -> (egui::Rect, usize) {
+        let row = h
+            .get_by_role_and_label(egui::accesskit::Role::Button, &named(action))
+            .rect();
+        h.output()
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t)
+                    if t.galley.text().trim() == action.label()
+                        && row.contains(t.visual_bounding_rect().center()) =>
+                {
+                    Some((t.visual_bounding_rect(), t.galley.rows.len()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{action:?} has no text"))
+    }
+
+    #[test]
+    fn action_labels_stay_on_one_line_beside_their_icon() {
+        let f = fixture();
+        let mut state = state_at(&f, "game.cia");
+        state.settings.explain_steps = true;
+        let h = wide(state, egui::ThemePreference::Dark);
+        assert!(h.query_by_label("Close the explanation").is_some());
+        for action in h.state().quick_actions() {
+            let row = h
+                .get_by_role_and_label(egui::accesskit::Role::Button, &named(action))
+                .rect();
+            let (text, lines) = action_text(&h, action);
+            assert_eq!(lines, 1, "{action:?} {text:?}");
+            // the icon is painted 10 to 26 px from the row's left
+            assert!(
+                text.left() >= row.left() + 26.0,
+                "{action:?} {text:?} {row:?}"
+            );
+            assert!(row.contains_rect(text), "{action:?} {text:?} {row:?}");
+        }
+    }
+
+    #[test]
+    fn a_card_in_the_path_leaves_its_purpose_to_the_step() {
+        let f = fixture();
+        let h = dark(&f, "game.cia");
+        assert_eq!(h.state().action, Some(QuickAction::Unpack));
+        assert!(
+            h.query_by_label("Unpack into a project folder you can edit.")
+                .is_none()
+        );
+        let mut h = dark(&f, "project/");
+        h.key_press(egui::Key::B);
+        h.run();
+        assert!(
+            h.query_by_label("Pack the project into an installable file.")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_head_names_a_file_without_title_once() {
+        let f = fixture();
+        let h = dark(&f, "notes.txt");
+        let library = h
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Folder path")
+            .rect();
+        let middle = h
+            .query_all_by_label("notes.txt")
+            .filter(|n| n.rect().left() > library.right())
+            .count();
+        assert_eq!(middle, 1);
+    }
+
+    #[test]
+    fn undo_beside_another_question_says_to_answer_it() {
+        let f = fixture();
+        changed_with_original(&f);
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.confirm = Some(crate::state::Confirm {
+            text: "Replace the mod?".into(),
+            project: f.dir.path().join("project"),
+            destination: Some(citrustool::front::settings::ModDestination::Folder),
+            output: "out".into(),
+        });
+        state.ask_undo(A);
+        assert!(
+            matches!(&state.status,
+                Some(crate::state::Status::Info(t)) if t == "Answer the open question first."),
+            "{:?}",
+            state.status
+        );
+    }
+
+    #[test]
+    fn esc_cancels_the_undo_question() {
+        let f = fixture();
+        changed_with_original(&f);
+        let mut h = read(&f);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, &undo_name())
+            .click();
+        h.run();
+        assert!(h.state().undo_question().is_some());
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().confirm.is_none());
+        let project = f.dir.path().join("project");
+        assert_eq!(std::fs::read(project.join(A)).unwrap(), b"edited");
+    }
+
+    #[test]
+    fn very_wide_windows_keep_the_steps_narrow_and_centred() {
+        let f = fixture();
+        for card in [false, true] {
+            let mut state = state_at(&f, "project/");
+            state.theme = egui::ThemePreference::Dark;
+            let mut h = harness_sized(state, 0.25, egui::vec2(3840.0, 2160.0));
+            h.ctx.set_theme(egui::ThemePreference::Dark);
+            // the middle's right edge: where a wide view puts its way back
+            h.key_press(egui::Key::F);
+            h.run();
+            let right = h.get_by_label("Back to the path").rect().right();
+            h.key_press(egui::Key::Escape);
+            h.run();
+            if card {
+                h.key_press(egui::Key::B);
+            }
+            h.run();
+            let steps = [step(&h, 1), step(&h, 2), step(&h, 3)];
+            for s in steps {
+                assert!(s.width() <= 520.0 + 0.5, "{card} {steps:?}");
+            }
+            assert!(side_by_side(&h), "{card}");
+            // the middle: from the heading's left to the way back's right
+            let library = h
+                .get_by_role_and_label(egui::accesskit::Role::Button, "Folder path")
+                .rect();
+            let heading = crate::ui::list::library_texts(h.state().listing.selected().unwrap()).0;
+            let left = h
+                .query_all_by_label(&heading)
+                .map(|n| n.rect().left())
+                .filter(|x| *x > library.right())
+                .fold(f32::INFINITY, f32::min);
+            let (before, after) = (steps[0].left() - left, right - steps[2].right());
+            assert!((before - after).abs() <= 4.0, "{card} {before} {after}");
+        }
+    }
+
     /// The three scenarios at 1440 x 900 in dark, explanation column open, into
     /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
     #[test]
@@ -1624,7 +1814,10 @@ mod tests {
                     crate::theme::install_fonts(ctx, false);
                     crate::theme::install_style(ctx, egui::ThemePreference::Dark);
                 })
-                .build_ui_state(|ui, state: &mut GuiState| super::super::draw(ui, state), state);
+                .build_ui_state(
+                    |ui, state: &mut GuiState| super::super::draw(ui, state),
+                    state,
+                );
             h.run();
             h.render().unwrap().save(dir.join(png)).unwrap();
         }

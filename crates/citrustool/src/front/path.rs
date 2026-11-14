@@ -200,13 +200,7 @@ pub fn steps(kind: &EntryKind, facts: Facts) -> Option<[PathStep; 3]> {
                 pick(&[Decompress]),
                 None,
             ),
-            step(
-                "Put it somewhere",
-                Later,
-                "",
-                vec![],
-                Some("Putting a file into a project, as a new file or onto the 3DS comes later."),
-            ),
+            step("Put it somewhere", Later, "", vec![], Some(NOT_YET_PUT)),
         ],
         EntryKind::ExportedCode => [
             step("Recognise", Done, "Code exported for Ghidra.", vec![], None),
@@ -217,13 +211,7 @@ pub fn steps(kind: &EntryKind, facts: Facts) -> Option<[PathStep; 3]> {
                 vec![],
                 None,
             ),
-            step(
-                "Put it somewhere",
-                Later,
-                "",
-                vec![],
-                Some("Putting a file into a project, as a new file or onto the 3DS comes later."),
-            ),
+            step("Put it somewhere", Later, "", vec![], Some(NOT_YET_PUT)),
         ],
         EntryKind::Other => [
             step(
@@ -240,13 +228,7 @@ pub fn steps(kind: &EntryKind, facts: Facts) -> Option<[PathStep; 3]> {
                 vec![],
                 Some("Files from elsewhere will open in their tool or the hex editor."),
             ),
-            step(
-                "Put it somewhere",
-                Later,
-                "",
-                vec![],
-                Some("Putting a file into a project, as a new file or onto the 3DS comes later."),
-            ),
+            step("Put it somewhere", Later, "", vec![], Some(NOT_YET_PUT)),
         ],
         _ => return None,
     })
@@ -279,6 +261,10 @@ pub fn stand(kind: &EntryKind) -> Option<&'static str> {
     })
 }
 
+/// The last step of a file from elsewhere, which has no actions yet.
+pub const NOT_YET_PUT: &str =
+    "Putting it into a project, saving it as a new file or sending it to the 3DS comes later.";
+
 /// The explanation of an entry's scenario and current step.
 pub fn explain(kind: &EntryKind) -> Option<Explanation> {
     Some(match (scenario(kind)?, kind) {
@@ -301,7 +287,7 @@ pub fn explain(kind: &EntryKind) -> Option<Explanation> {
         (Scenario::Foreign, _) => Explanation {
             title: "A file from elsewhere",
             body: "This file did not come from an unpacked title. CitrusTool does not put it into \
-                   a project yet. Use the actions of its steps where there are any.",
+                   a project yet. Its steps show what CitrusTool can do with it today.",
         },
     })
 }
@@ -482,9 +468,10 @@ mod tests {
             s[1].not_yet,
             Some("Files from elsewhere will open in their tool or the hex editor.")
         );
+        assert_eq!(s[2].not_yet, Some(NOT_YET_PUT));
         assert_eq!(
-            s[2].not_yet,
-            Some("Putting a file into a project, as a new file or onto the 3DS comes later.")
+            NOT_YET_PUT,
+            "Putting it into a project, saving it as a new file or sending it to the 3DS comes later."
         );
     }
 
@@ -518,6 +505,13 @@ mod tests {
         let foreign = explain(&EntryKind::Other).unwrap();
         assert!(foreign.body.contains("does not put it into a project yet"));
         assert!(!foreign.body.contains("choose"));
+        assert!(
+            foreign
+                .body
+                .ends_with("Its steps show what CitrusTool can do with it today."),
+            "{}",
+            foreign.body
+        );
         // the Check and Elf steps say what they do, or are deliberately empty
         let c = t(FileKind::Tmd);
         assert_eq!(c[1].body, "This file is not changed.");

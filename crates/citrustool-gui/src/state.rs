@@ -1174,8 +1174,15 @@ impl GuiState {
     /// Asks whether to undo the change to `file` of the selected project; nothing is written
     /// before the answer.
     pub fn ask_undo(&mut self, file: &str) {
-        // another question stays; a running job owns the project
-        if self.confirm.is_some() || self.job.is_some() {
+        // a running job owns the project
+        if self.job.is_some() {
+            return;
+        }
+        // another question stays, and says why the click did nothing
+        if self.confirm.is_some() {
+            if self.undo_question().is_none() {
+                self.status = Some(Status::Info("Answer the open question first.".into()));
+            }
             return;
         }
         let Some(Form::Build(request)) = &self.form else {

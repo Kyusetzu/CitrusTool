@@ -3,7 +3,7 @@
 use eframe::egui::{self, RichText, Ui};
 
 use super::{outlined, palette};
-use crate::state::GuiState;
+use crate::state::{GuiState, Pane};
 use crate::theme::MEDIUM;
 use citrustool::front::path;
 
@@ -48,14 +48,62 @@ fn fits(ui: &Ui, needed: f32) -> bool {
     ok
 }
 
-/// Whether the column is drawn: the selection is on a path, the user keeps it open and it fits.
+/// Whether a wide view or a report has the middle: the column then steps aside for it.
+fn work_view(state: &GuiState) -> bool {
+    match state.pane {
+        Pane::Report => state.report.is_some(),
+        Pane::Job => state.action.is_some_and(path::is_wide),
+    }
+}
+
+fn below_id() -> egui::Id {
+    egui::Id::unique("explanation-below")
+}
+
+/// Whether the column is drawn: the selection is on a path, the user keeps it open, no wide
+/// view or report has the middle and it fits. When it does not fit, its text goes under the
+/// steps instead ([`below`]).
 pub(super) fn shown(ui: &Ui, state: &GuiState) -> bool {
-    state.settings.explain_steps
-        && fits(ui, super::path::needed_width(state))
+    let wanted = state.settings.explain_steps
+        && !work_view(state)
         && state
             .listing
             .selected()
-            .is_some_and(|e| path::explain(&e.kind).is_some())
+            .is_some_and(|e| path::explain(&e.kind).is_some());
+    let fits = wanted && fits(ui, super::path::needed_width(state));
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(below_id(), wanted && !fits));
+    fits
+}
+
+/// The explanation's text when the column is hidden for room (not closed by the user): what
+/// the path shows as a muted paragraph under its steps.
+pub(super) fn below(ui: &Ui, state: &GuiState) -> Option<&'static str> {
+    if !ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(below_id()))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    state
+        .listing
+        .selected()
+        .and_then(|e| path::explain(&e.kind))
+        .map(|e| e.body)
+}
+
+/// The paragraph under the steps, and the height it takes at `width` with the gap above it.
+pub(super) fn paragraph(ui: &Ui, text: &str, width: f32) -> (egui::Label, f32) {
+    let p = palette(ui);
+    let rich = RichText::new(text).color(p.on_surface_variant);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let height = ui
+        .painter()
+        .layout(text.to_string(), font, p.on_surface_variant, width)
+        .size()
+        .y;
+    (egui::Label::new(rich).wrap(), height + 12.0)
 }
 
 /// The column at the right of the path: the scenario's title and text, with a close button.
@@ -338,17 +386,87 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_action_opens_beside_the_column() {
+    fn wide_views_and_reports_hide_the_explanation() {
         let f = fixture();
         for theme in [egui::ThemePreference::Dark, egui::ThemePreference::Light] {
             let mut h = themed(&f, "project/", theme, egui::vec2(1440.0, 900.0));
             h.key_press(egui::Key::F);
             h.run();
-            let close = h.get_by_label("Close the explanation").rect();
-            let back = h.get_by_label("Back to the path").rect();
-            assert!(back.right() <= close.left(), "{theme:?} {back:?} {close:?}");
-            assert!(back.left() > 300.0, "{theme:?} {back:?}");
+            h.get_by_label("Back to the path");
+            assert!(
+                h.query_by_label("Close the explanation").is_none(),
+                "{theme:?}"
+            );
+            h.key_press(egui::Key::Escape);
+            h.run();
+            assert!(
+                h.query_by_label("Close the explanation").is_some(),
+                "{theme:?}"
+            );
         }
+        let mut h = themed(
+            &f,
+            "game.cia",
+            egui::ThemePreference::Dark,
+            egui::vec2(1440.0, 900.0),
+        );
+        h.key_press(egui::Key::I);
+        h.run();
+        assert_eq!(h.state().pane, crate::state::Pane::Report);
+        assert!(h.query_by_label("Close the explanation").is_none());
+    }
+
+    #[test]
+    fn tab_reaches_step_one_before_the_explanation() {
+        let f = fixture();
+        let mut h = at(1440.0, open(&f, "game.cia"));
+        assert!(h.query_by_label("Close the explanation").is_some());
+        let first = step(&h, 1);
+        let close = h.get_by_label("Close the explanation").rect();
+        let mut order = Vec::new();
+        for _ in 0..200 {
+            h.key_press(egui::Key::Tab);
+            h.run();
+            let focused = h.query_by(|n| n.is_focused()).map(|n| n.rect());
+            match focused {
+                Some(r) if r == close => {
+                    order.push("close");
+                    break;
+                }
+                Some(r) if first.contains(r.center()) && !order.contains(&"step 1") => {
+                    order.push("step 1")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["step 1", "close"]);
+    }
+
+    #[test]
+    fn no_room_puts_the_explanation_under_the_steps() {
+        let f = fixture();
+        for name in ["project/", "game.cia"] {
+            let h = harness_sized(open(&f, name), 0.25, egui::vec2(1024.0, 700.0));
+            assert!(
+                h.query_by_label("Close the explanation").is_none(),
+                "{name}"
+            );
+            let kind = h.state().listing.selected().unwrap().kind.clone();
+            let body = citrustool::front::path::explain(&kind).unwrap().body;
+            let text = h.get_by_label(body).rect();
+            let bottom = (1..=3).map(|n| step(&h, n).bottom()).fold(0.0, f32::max);
+            assert!(text.top() >= bottom, "{name} {text:?} {bottom}");
+        }
+        // closed by the user: no text, the button instead
+        let mut state = open(&f, "project/");
+        state.settings.explain_steps = false;
+        let h = harness_sized(state, 0.25, egui::vec2(1024.0, 700.0));
+        let body =
+            citrustool::front::path::explain(&citrustool::front::listing::EntryKind::Project)
+                .unwrap()
+                .body;
+        assert!(h.query_by_label(body).is_none());
+        assert!(h.query_by_label("Show this for every step").is_some());
     }
 
     #[test]

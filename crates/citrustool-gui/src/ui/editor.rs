@@ -46,7 +46,7 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
     let title = ui
         .allocate_ui(
             egui::vec2((ui.available_width() - back_width).max(0.0), 0.0),
-            |ui| ui.add(egui::Label::new(RichText::new(name).heading()).truncate()),
+            |ui| ui.add(egui::Label::new(RichText::new(&name).heading()).truncate()),
         )
         .response
         .rect;
@@ -90,14 +90,9 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
         _ => {}
     }
     // the file name and title ID, readable without hovering
-    ui.add(
-        egui::Label::new(
-            RichText::new(file_line(&entry))
-                .color(p.on_surface_variant)
-                .small(),
-        )
-        .wrap(),
-    );
+    if let Some(line) = file_line(&entry, &name) {
+        ui.add(egui::Label::new(RichText::new(line).color(p.on_surface_variant).small()).wrap());
+    }
     ui.add_space(12.0);
     let back = on_path.then_some("the path");
     if state.pane == Pane::Report && state.report.is_some() {
@@ -170,11 +165,11 @@ pub(super) fn action_card(
     in_path: bool,
 ) {
     match action {
-        QuickAction::Unpack => unpack_card(ui, p, state),
+        QuickAction::Unpack => unpack_card(ui, p, state, in_path),
         QuickAction::Build => build_card(ui, p, state, in_path),
         QuickAction::Mod => mod_card(ui, p, state),
-        QuickAction::Send => send_card(ui, p, state),
-        QuickAction::Elf => elf_card(ui, p, state),
+        QuickAction::Send => send_card(ui, p, state, in_path),
+        QuickAction::Elf => elf_card(ui, p, state, in_path),
         QuickAction::New => new_card(ui, p, state),
         QuickAction::Decompress => decompress_card(ui, p, state),
         QuickAction::Files => super::files::files(ui, p, state),
@@ -194,6 +189,16 @@ pub(super) fn action_head(ui: &mut Ui, p: &Palette, title: &str, purpose: &str) 
     ui.label(RichText::new(title).family(FontFamily::Name(MEDIUM.into())));
     ui.add(egui::Label::new(RichText::new(purpose).color(p.on_surface_variant)).wrap());
     ui.add_space(10.0);
+}
+
+/// The head of a card: in the path only its title, since the step above says what it does.
+fn card_head(ui: &mut Ui, p: &Palette, title: &str, purpose: &str, in_path: bool) {
+    if in_path {
+        ui.label(RichText::new(title).family(FontFamily::Name(MEDIUM.into())));
+        ui.add_space(10.0);
+    } else {
+        action_head(ui, p, title, purpose);
+    }
 }
 
 /// Before there are keys: where they come from, and the two ways to put them in place.
@@ -267,7 +272,7 @@ fn run_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, action: QuickAction,
             QuickAction::Verify => "Check the structure, every hash and every signature.",
             _ => "What the file or project holds.",
         };
-        action_head(ui, p, action.label(), purpose);
+        card_head(ui, p, action.label(), purpose, in_path);
         // in the path the step above already says so
         if inspect_only && !in_path {
             ui.add(
@@ -491,10 +496,11 @@ pub(super) fn path_row(
 }
 
 /// The selected entry's file name, and its title ID when known.
-fn file_line(entry: &citrustool::front::listing::Entry) -> String {
+/// The file name, and its title ID when known; none when it would only repeat the `heading`.
+fn file_line(entry: &citrustool::front::listing::Entry, heading: &str) -> Option<String> {
     match entry.title.as_ref().and_then(|t| t.title_id) {
-        Some(id) => format!("{}, Title ID {id:016X}", entry.name),
-        None => entry.name.clone(),
+        Some(id) => Some(format!("{}, Title ID {id:016X}", entry.name)),
+        None => (entry.name != heading).then(|| entry.name.clone()),
     }
 }
 
@@ -562,7 +568,7 @@ fn start_card(ui: &mut Ui, p: &Palette) {
 }
 
 /// Unpacking the selected title into a project folder.
-fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
     let browse_dir = state.listing.dir.clone();
     let idle = state.running().is_none();
     let keys_missing = state.keys_count.is_none();
@@ -572,11 +578,12 @@ fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         return;
     };
     card(ui, p, |ui| {
-        action_head(
+        card_head(
             ui,
             p,
             "Unpack",
             "Unpack into a project folder you can edit.",
+            in_path,
         );
         egui::Grid::new("unpack-fields")
             .num_columns(2)
@@ -625,7 +632,13 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
     };
     let project = request.project.clone();
     card(ui, p, |ui| {
-        action_head(ui, p, "Build", "Pack the project into an installable file.");
+        card_head(
+            ui,
+            p,
+            "Build",
+            "Pack the project into an installable file.",
+            in_path,
+        );
         if !in_path {
             chosen_target = target_switch(ui, p, request, &targets);
         }
@@ -799,7 +812,7 @@ fn mod_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
 }
 
 /// Sending the CIA to the 3DS: copied onto the SD card over FTP, or installed with FBI.
-fn send_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+fn send_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
     let idle = state.running().is_none();
     let cia = state.sendable();
     let ftp = state.settings.ftp_addr();
@@ -810,7 +823,13 @@ fn send_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let mut open_console = false;
     card(ui, p, |ui| {
         let name = cia.as_deref().map(file_name).unwrap_or_default();
-        action_head(ui, p, "Send to 3DS", &format!("Send {name} to the 3DS."));
+        card_head(
+            ui,
+            p,
+            "Send to 3DS",
+            &format!("Send {name} to the 3DS."),
+            in_path,
+        );
         let choices: Vec<(SendChoice, &str)> =
             SEND_CHOICES.iter().map(|c| (*c, c.label())).collect();
         if let Some(chosen) = segmented(ui, p, &choices, Some(choice)) {
@@ -860,18 +879,19 @@ fn send_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
 }
 
 /// Exporting the code as an ARM ELF for Ghidra.
-fn elf_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+fn elf_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
     let browse_dir = state.listing.dir.clone();
     let idle = state.running().is_none();
     let built = state.built.clone();
     let subject = state.form.as_ref().map(|f| f.subject().to_path_buf());
     let mut run = false;
     card(ui, p, |ui| {
-        action_head(
+        card_head(
             ui,
             p,
             "Code for Ghidra",
             "Write the game code as an ARM ELF that Ghidra can analyse.",
+            in_path,
         );
         egui::Grid::new("elf-fields")
             .num_columns(2)

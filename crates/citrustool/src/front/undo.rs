@@ -59,8 +59,18 @@ pub fn undo_change(project: &Path, file: &str) -> Result<String, String> {
         ));
     }
     let mut lines = Vec::new();
-    for tool in &owners {
-        lines.push(restore_through(project, file, tool).map_err(|e| format!("{e:#}"))?);
+    for (done, tool) in owners.iter().enumerate() {
+        match restore_through(project, file, tool) {
+            Ok(line) => lines.push(line),
+            Err(e) if done == 0 => return Err(format!("{e:#}")),
+            // the restores before this one have run: the file is at an earlier edit, not as unpacked
+            Err(e) => {
+                return Err(format!(
+                    "{file} is partly restored: restored through {}, {tool} failed: {e:#}",
+                    owners[..done].join(" and ")
+                ));
+            }
+        }
     }
     if owners.len() == 1 {
         return Ok(lines.remove(0));
@@ -255,6 +265,24 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("changed it too"), "{line}");
+    }
+
+    #[test]
+    fn a_failure_halfway_says_what_was_restored_and_what_failed() {
+        // the text tool kept the oldest original, but cannot restore a file it does not read:
+        // the hex editor's restore runs first and succeeds, the text one fails
+        let file = "0000/romfs/m.bin";
+        let dir = project_with_originals(
+            file,
+            &[
+                citrustool_text::project::ORIGINALS,
+                crate::front::hex::ORIGINALS,
+            ],
+        );
+        let err = undo_change(dir.path(), file).unwrap_err();
+        assert!(err.contains("partly restored"), "{err}");
+        assert!(err.contains("restored through the hex editor"), "{err}");
+        assert!(err.contains("CitrusTool-Text failed"), "{err}");
     }
 
     #[test]

@@ -35,7 +35,7 @@ pub use report::report_row_height;
 pub const FOLDER_SHARE: f32 = 0.34;
 
 /// The room the Browse… button and its gap take beside the output field.
-const BROWSE_WIDTH: f32 = 102.0;
+const BROWSE_WIDTH: f32 = 105.0;
 
 /// The logo's edge length at the start of the top bar, about a button's height.
 const LOGO_SIZE: f32 = 28.0;
@@ -239,7 +239,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
             sidebar::sidebar(ui, state)
         });
     explain::remember_width(ui, "folder", folder.response.rect.width());
-    if explain {
+    let explanation = if explain {
         let right = if dark {
             ground::glass(ground::Glass::Panel).outer_margin(Margin {
                 left: 8,
@@ -260,10 +260,16 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
             .frame(right)
             .show(ui, |ui| {
                 top_grain(ui, dark, Margin::same(8), crate::look::Look::PANEL_RADIUS);
-                explain::column(ui, state)
+                // the frame keeps its width; the content is drawn after the path, so Tab
+                // reaches the steps first
+                ui.allocate_space(egui::vec2(ui.available_width(), 0.0));
+                ui.max_rect()
             });
         explain::remember_width(ui, "explanation", column.response.rect.width());
-    }
+        Some(column.inner)
+    } else {
+        None
+    };
     let middle = if dark {
         ground::glass(ground::Glass::Panel)
             .outer_margin(central)
@@ -282,6 +288,15 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         );
         editor::editor(ui, state)
     });
+    if let Some(rect) = explanation {
+        let mut content = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("explanation-content")
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        explain::column(&mut content, state);
+    }
     menu::sheet(ui, state);
     expert::draw(ui, state);
     texture::windows(ui, state);
@@ -349,6 +364,17 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
         state.drop_path(path);
     }
     let blocked = state.sheet.is_some() || state.menu_open || state.confirm.is_some();
+    // Esc answers the undo question with Cancel (the mod question keeps its own buttons)
+    if state.sheet.is_none()
+        && !state.menu_open
+        && state.undo_question().is_some()
+        && ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        state.cancel_undo();
+        return;
+    }
     // Ctrl K reaches the search from anywhere, a text field included; it is consumed even when
     // blocked, so no text field in a sheet takes it for "delete to the end"
     let ctrl_k = ui
@@ -1558,11 +1584,7 @@ pub(crate) mod tests {
     fn title_shows_the_unpack_card() {
         let f = fixture();
         let harness = harness(state_at(&f, "game.cia"));
-        for label in [
-            "game",
-            "Game, v2.3.0",
-            "Unpack into a project folder you can edit.",
-        ] {
+        for label in ["game", "Game, v2.3.0", "Replace if it exists"] {
             harness.get_by_label(label);
         }
         button(&harness, "Unpack");
@@ -2145,7 +2167,8 @@ pub(crate) mod tests {
         harness.get_by_label("Build (B)").click_accesskit();
         harness.run();
         assert!(harness.query_by_label("AzaharPlus").is_none());
-        harness.get_by_label("Pack the project into an installable file.");
+        // the build card's own primary button
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Build");
     }
 
     #[test]
