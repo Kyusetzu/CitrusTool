@@ -273,6 +273,9 @@ pub enum KeyStatus {
     Broken,
 }
 
+/// How many changed files step 2 lists, so how many get their undo owner read.
+pub const UNDO_LISTED: usize = 8;
+
 /// The Files sub-module's data for one project.
 #[derive(Debug, Clone)]
 pub struct FilesView {
@@ -285,6 +288,10 @@ pub struct FilesView {
     /// How many files changed (computed once).
     pub changed: usize,
     pub only_changes: bool,
+    /// How many files of each category the project has (computed once).
+    pub counts: std::collections::BTreeMap<citrustool::front::kinds::Category, usize>,
+    /// The first changed files CitrusTool can undo (computed once; step 2 lists no more).
+    pub undoable: std::collections::BTreeSet<String>,
     /// The category the tree is filtered to, if any.
     pub show: Option<citrustool::front::kinds::Category>,
     /// The categories of the project's files, for the filter (computed once).
@@ -437,9 +444,9 @@ pub struct GuiState {
     /// for Refresh instead of reading again by itself.
     pub files_failed: Option<(PathBuf, String)>,
     /// The running action reads a project's files.
-    files_job: bool,
+    pub(crate) files_job: bool,
     /// What an undo said; shown once the files are read again.
-    undo_status: Option<Status>,
+    pub(crate) undo_status: Option<Status>,
     /// The item the running card action is for: its result only changes that item's view.
     card_subject: Option<PathBuf>,
     job: Option<(Job, Instant)>,
@@ -1084,7 +1091,24 @@ impl GuiState {
                         .as_ref()
                         .map(|m| m.support_files().into_iter().collect())
                         .unwrap_or_default();
+                    let mut counts = std::collections::BTreeMap::new();
+                    for node in citrustool::front::files::flatten(&tree) {
+                        if let Some(kind) = &node.kind {
+                            *counts.entry(kind.category).or_insert(0) += 1;
+                        }
+                    }
+                    let changes = citrustool::front::files::changes_only(&tree);
+                    let undoable = citrustool::front::files::flatten(&changes)
+                        .into_iter()
+                        .take(UNDO_LISTED)
+                        .filter(|n| {
+                            citrustool::front::undo::undo_owner(&project, &n.path).is_some()
+                        })
+                        .map(|n| n.path.clone())
+                        .collect();
                     FilesView {
+                        counts,
+                        undoable,
                         categories: categories(&tree),
                         texture_files,
                         layout_files,
@@ -1094,7 +1118,7 @@ impl GuiState {
                         plain_files: citrustool_text::project::TextProject::open(&project, None)
                             .map(|t| t.plain_files().into_iter().collect())
                             .unwrap_or_default(),
-                        changes: citrustool::front::files::changes_only(&tree),
+                        changes,
                         changed: citrustool::front::files::changed_count(&tree),
                         project,
                         stamp,
@@ -1150,6 +1174,10 @@ impl GuiState {
     /// Asks whether to undo the change to `file` of the selected project; nothing is written
     /// before the answer.
     pub fn ask_undo(&mut self, file: &str) {
+        // another question stays; a running job owns the project
+        if self.confirm.is_some() || self.job.is_some() {
+            return;
+        }
         let Some(Form::Build(request)) = &self.form else {
             return;
         };
@@ -1177,6 +1205,9 @@ impl GuiState {
         let Some(confirm) = self.undo_question().cloned() else {
             return;
         };
+        if self.job.is_some() {
+            return;
+        }
         self.confirm = None;
         let line = match citrustool::front::undo::undo_change(&confirm.project, &confirm.output) {
             Ok(line) => Status::Info(line.trim().to_string()),
@@ -1362,11 +1393,15 @@ impl GuiState {
             Err(err) if job.is_cancelled() && citrustool::is_cancelled(&err) => {
                 self.select_after = None;
                 self.status = Some(Status::Info(format!("{}: cancelled", job.what)));
+                if files_job {
+                    self.undo_status = None;
+                }
                 if files_job && let Some(project) = card_subject {
                     self.files_failed = Some((project, "cancelled".into()));
                 }
             }
             Err(err) if files_job => {
+                self.undo_status = None;
                 // the Files view says why and waits for Refresh; the report stays as it was
                 self.status = Some(Status::Error(format!("{}: failed", job.what)));
                 if let Some(project) = card_subject {

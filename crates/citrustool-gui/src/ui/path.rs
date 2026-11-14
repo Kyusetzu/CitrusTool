@@ -280,7 +280,7 @@ fn contents(
 }
 
 /// How many changed files the step lists before "and N more".
-const LISTED: usize = 8;
+const LISTED: usize = crate::state::UNDO_LISTED;
 
 /// The text of a tool button of a project's step: Files is the way to the whole tree, the tools
 /// show how many of the project's files they handle once the files are read.
@@ -298,10 +298,7 @@ fn tool_text(state: &GuiState, action: QuickAction) -> Option<String> {
         _ => return None,
     };
     let view = state.files_here()?;
-    let count = citrustool::front::files::flatten(&view.tree)
-        .into_iter()
-        .filter(|node| node.kind.as_ref().is_some_and(|k| k.category == category))
-        .count();
+    let count = view.counts.get(&category).copied().unwrap_or(0);
     Some(format!("{}, {count}", action.label()))
 }
 
@@ -332,7 +329,8 @@ fn changes(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         }
         return;
     };
-    let project = view.project.clone();
+    let view_undoable = view.undoable.clone();
+    let idle = state.running().is_none();
     let changed = view.changed;
     let files: Vec<String> = citrustool::front::files::flatten(&view.changes)
         .into_iter()
@@ -354,15 +352,20 @@ fn changes(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let glyph = ui.fonts_mut(|f| f.glyph_width(&mono, 'm')).max(1.0);
     let mut undo = None;
     for file in files.iter().take(LISTED) {
-        let owner = citrustool::front::undo::undo_owner(&project, file);
+        let owner = view_undoable.contains(file);
         ui.horizontal(|ui| {
             let room = (ui.available_width() - 80.0).max(glyph);
             let shown = ellipsised(file, (room / glyph) as usize);
             ui.add(egui::Label::new(RichText::new(shown).font(mono.clone())).truncate())
                 .on_hover_text(file);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if owner.is_some() {
-                    if ui.add(super::outlined(p, "Undo")).clicked() {
+                if owner {
+                    let response = ui.add_enabled(idle, super::outlined(p, "Undo"));
+                    let name = format!("Undo {file}");
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, idle, &name)
+                    });
+                    if response.clicked() {
                         undo = Some(file.clone());
                     }
                 } else {
@@ -402,7 +405,10 @@ fn changes(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 ui.add(egui::Label::new(&question.text).wrap());
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.add(super::filled(p, "Yes, undo")).clicked() {
+                    if ui
+                        .add_enabled(idle, super::filled(p, "Yes, undo"))
+                        .clicked()
+                    {
                         answer = Some(true);
                     }
                     if ui.add(super::outlined(p, "Cancel")).clicked() {
@@ -849,7 +855,7 @@ mod tests {
         let f = fixture();
         let h = read(&f);
         h.get_by_label("Nothing changed yet.");
-        assert!(!button(&h, "Undo"));
+        assert!(!button(&h, &undo_name()));
     }
 
     #[test]
@@ -859,7 +865,7 @@ mod tests {
         let mut h = read(&f);
         h.get_by_label("1 file changed since unpacking");
         h.get_by_label(A);
-        h.get_by_role_and_label(egui::accesskit::Role::Button, "Undo")
+        h.get_by_role_and_label(egui::accesskit::Role::Button, &undo_name())
             .click();
         h.run();
         h.get_by_label("Undo the change to 0000/romfs/a.txt? Your edit is lost.");
@@ -881,7 +887,7 @@ mod tests {
         changed_with_original(&f);
         let mut h = read(&f);
         let project = f.dir.path().join("project");
-        h.get_by_role_and_label(egui::accesskit::Role::Button, "Undo")
+        h.get_by_role_and_label(egui::accesskit::Role::Button, &undo_name())
             .click();
         h.run();
         assert_eq!(std::fs::read(project.join(A)).unwrap(), b"edited");
@@ -899,7 +905,7 @@ mod tests {
         let h = read(&f);
         h.get_by_label("1 file changed since unpacking");
         h.get_by_label("Changed outside CitrusTool");
-        assert!(!button(&h, "Undo"));
+        assert!(!button(&h, &undo_name()));
     }
 
     #[test]
@@ -919,6 +925,129 @@ mod tests {
         assert_eq!(h.state().pane, Pane::Job);
         assert_eq!(h.state().action, Some(QuickAction::Files));
         assert!(h.state().files_here().unwrap().only_changes);
+    }
+
+    fn undo_name() -> String {
+        format!("Undo {A}")
+    }
+
+    #[test]
+    fn counts_and_undo_owners_are_read_with_the_view() {
+        let f = fixture();
+        changed_with_original(&f);
+        let h = read(&f);
+        let view = h.state().files_here().unwrap();
+        assert!(view.counts.values().sum::<usize>() > 0);
+        assert!(view.undoable.contains(A));
+    }
+
+    #[test]
+    fn undo_waits_for_a_running_job() {
+        let f = fixture();
+        changed_with_original(&f);
+        let mut h = read(&f);
+        h.state_mut().run_now = false;
+        h.state_mut().start("busy", |_| {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            Ok(citrustool::ops::Outcome::default())
+        });
+        assert!(h.state().running().is_some());
+        h.run_steps(3);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, &undo_name())
+            .click();
+        h.run_steps(3);
+        assert!(h.state().confirm.is_none(), "no question during a job");
+        // asked some other way, it still writes nothing
+        h.state_mut().ask_undo(A);
+        assert!(h.state().confirm.is_none());
+        let project = f.dir.path().join("project");
+        assert_eq!(std::fs::read(project.join(A)).unwrap(), b"edited");
+        h.state_mut().cancel();
+    }
+
+    #[test]
+    fn confirm_undo_writes_nothing_during_a_job() {
+        let f = fixture();
+        changed_with_original(&f);
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.load_files();
+        state.tick();
+        state.ask_undo(A);
+        assert!(state.confirm.is_some());
+        state.run_now = false;
+        state.start("busy", |_| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Ok(citrustool::ops::Outcome::default())
+        });
+        state.confirm_undo();
+        let project = f.dir.path().join("project");
+        assert_eq!(std::fs::read(project.join(A)).unwrap(), b"edited");
+    }
+
+    #[test]
+    fn a_cancelled_or_failed_re_read_drops_the_undo_line() {
+        let f = fixture();
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.undo_status = Some(crate::state::Status::Info("restored".into()));
+        state.files_job = true;
+        state.start("read the files of project", |_| anyhow::bail!("broken"));
+        state.tick();
+        assert!(state.undo_status.is_none());
+        assert!(!matches!(&state.status,
+            Some(crate::state::Status::Info(t)) if t == "restored"));
+    }
+
+    #[test]
+    fn asking_to_undo_keeps_another_open_question() {
+        let f = fixture();
+        changed_with_original(&f);
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        let other = crate::state::Confirm {
+            text: "Replace the mod?".into(),
+            project: f.dir.path().join("project"),
+            destination: Some(citrustool::front::settings::ModDestination::Folder),
+            output: "out".into(),
+        };
+        state.confirm = Some(other.clone());
+        state.ask_undo(A);
+        assert_eq!(state.confirm, Some(other));
+    }
+
+    #[test]
+    fn eight_changes_list_without_more_and_nine_say_one_more() {
+        for (n, more) in [(8usize, false), (9, true)] {
+            let f = fixture();
+            let dir = f.dir.path().join("project/0000/romfs");
+            for i in 0..n {
+                std::fs::write(dir.join(format!("extra{i}.bin")), b"new").unwrap();
+            }
+            let h = read(&f);
+            assert_eq!(h.state().files_here().unwrap().changed, n);
+            assert_eq!(h.query_by_label("and 1 more").is_some(), more, "{n}");
+            assert!(h.query_by_label_contains("more").is_some() == more);
+        }
+    }
+
+    #[test]
+    fn a_failed_undo_shows_the_error_and_changes_nothing() {
+        let f = fixture();
+        let project = f.dir.path().join("project");
+        std::fs::write(project.join(A), b"edited").unwrap();
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.load_files();
+        state.tick();
+        state.ask_undo(A);
+        state.confirm_undo();
+        assert!(matches!(
+            &state.status,
+            Some(crate::state::Status::Error(_))
+        ));
+        assert_eq!(std::fs::read(project.join(A)).unwrap(), b"edited");
+        assert!(state.confirm.is_none());
     }
 
     #[test]
