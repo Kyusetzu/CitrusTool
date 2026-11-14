@@ -24,6 +24,10 @@ pub(super) const STACK_BELOW: f32 = 600.0;
 const STEP_MAX: f32 = 520.0;
 /// The room between two steps.
 const GAP: f32 = 12.0;
+/// How many characters of a changed file's path stay visible beside its note.
+const PATH_KEEPS: f32 = 12.0;
+/// The room an Undo button takes beside a changed file.
+const UNDO_ROOM: f32 = 80.0;
 /// A step's inner margin.
 const INSET: i8 = 20;
 /// A step's corner.
@@ -420,12 +424,12 @@ fn changes(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     };
     // the note stands beside the path while that leaves the path some room, else on a line
     // of its own under it: beside it, it would run over the path in a narrow step
-    let note_beside = ui.available_width() - note_width >= 12.0 * glyph;
+    let note_beside = ui.available_width() - note_width >= PATH_KEEPS * glyph;
     for file in files.iter().take(LISTED) {
         let owner = view_undoable.contains(file);
         ui.horizontal(|ui| {
             let reserve = match (owner, note_beside) {
-                (true, _) => 80.0,
+                (true, _) => UNDO_ROOM,
                 (false, true) => note_width,
                 (false, false) => 0.0,
             };
