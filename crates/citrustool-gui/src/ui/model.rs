@@ -792,13 +792,7 @@ fn model_box(ui: &mut Ui, pane: &mut ModelPane) {
 }
 
 /// The expert view: what the model is made of, the model, and every setting.
-pub(super) fn expert(
-    ui: &mut Ui,
-    p: &Palette,
-    pane: &mut ModelPane,
-    threads: bool,
-    close: &mut bool,
-) {
+pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool) {
     let Some(open) = pane.open.as_ref() else {
         return;
     };
@@ -818,11 +812,6 @@ pub(super) fn expert(
                 .size(18.0),
         );
         ui.label(RichText::new(facts(&model)).color(p.on_surface_variant));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(outlined(p, "Close")).clicked() {
-                *close = true;
-            }
-        });
     });
     ui.add_space(8.0);
     let height = ui.available_height() - 8.0;
@@ -1995,7 +1984,7 @@ mod tests {
                 .settings
                 .skeleton
         );
-        harness.get_by_label("Close").click();
+        harness.get_by_label("Simple").click();
         harness.run();
         assert!(!harness.state().model_panes[0].expert);
     }

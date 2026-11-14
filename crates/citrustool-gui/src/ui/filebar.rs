@@ -84,11 +84,9 @@ pub(super) fn bar(ui: &mut Ui, state: &mut GuiState) {
                         .response
                         .on_hover_text("This file has no expert view yet.");
                 }
-                match switch.inner {
-                    Some(true) if !expert => {
-                        state.expert_views.insert(kind);
-                    }
-                    Some(false) if expert => super::single::leave_expert(state, kind),
+                match (switch.inner, tool) {
+                    (Some(true), Some(tool)) if !expert => super::single::enter_expert(state, tool),
+                    (Some(false), _) if expert => super::single::leave_expert(state),
                     _ => {}
                 }
                 // expert names the tool it shows (a banner's sound is Audio)

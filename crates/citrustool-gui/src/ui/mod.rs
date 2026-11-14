@@ -460,7 +460,12 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
         // an open popup takes its Esc (egui closes it)
         let popup = ui.ctx().any_popup_open();
         if pressed(egui::Key::Escape) && !was_typing && !popup {
-            state.close_files();
+            // one step back: expert to simple, simple out of the view
+            if state.open.as_ref().is_some_and(|o| o.expert) {
+                single::leave_expert(state);
+            } else {
+                state.close_files();
+            }
         }
         if ui.ctx().input(|i| {
             i.events

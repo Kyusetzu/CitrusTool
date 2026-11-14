@@ -126,6 +126,11 @@ impl TextureEntry {
         }
         out
     }
+
+    /// [`TextureEntry::facts`] as a list with commas ("64×64, ETC1A4, 3 levels"), for the GUI.
+    pub fn facts_list(&self) -> String {
+        self.facts().replace(" · ", ", ")
+    }
 }
 
 /// One texture file of the project.
@@ -1097,6 +1102,7 @@ pub(crate) mod tests {
         );
         let model = p.entries(MODEL).unwrap();
         assert_eq!(model[0].facts(), "16×8 · RGB565 · 2 levels");
+        assert_eq!(model[0].facts_list(), "16×8, RGB565, 2 levels");
         let layout = p.entries(LAYOUT).unwrap();
         assert_eq!(
             (layout[0].name.as_str(), layout[0].inner.as_deref()),

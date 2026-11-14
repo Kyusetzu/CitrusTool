@@ -583,7 +583,7 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         .clone()
         .unwrap_or_else(|| format!("#{index}"));
     let heading = ui.label(
-        RichText::new(format!("{} · {label}", text.profile.part_name(part)))
+        RichText::new(format!("{}, {label}", text.profile.part_name(part)))
             .family(FontFamily::Name(MEDIUM.into())),
     );
     let mut markup_text = open.markup(&text, part, index);
@@ -1066,7 +1066,7 @@ pub(super) mod tests {
         harness.run();
     }
 
-    const EXPERT_EDITOR: &str = "English · 001 · markup";
+    const EXPERT_EDITOR: &str = "English, 001, markup";
 
     fn draft(harness: &egui_kittest::Harness<'static, crate::state::GuiState>) -> Option<String> {
         let open = harness.state().texts[0].open.as_ref().unwrap();
@@ -1091,7 +1091,7 @@ pub(super) mod tests {
         harness.run();
         harness.get_by_label("Page break");
         harness.get_by_label(EXPERT_EDITOR);
-        harness.get_by_label("Close").click();
+        harness.get_by_label("Simple").click();
         harness.run();
         assert!(harness.query_by_label("Page break").is_none());
     }
@@ -1539,7 +1539,7 @@ pub(super) mod tests {
         assert_eq!(harness.state().action, Some(QuickAction::Files));
         harness.run();
         // the hit's language and message are selected
-        harness.get_by_label("Spanish · 002");
+        harness.get_by_label("Spanish, 002");
     }
 
     #[test]
@@ -1626,7 +1626,7 @@ pub(super) mod tests {
         harness.run();
         harness.run();
         // the hit's message, not the first one
-        harness.get_by_label("English · 002");
+        harness.get_by_label("English, 002");
     }
 
     #[test]

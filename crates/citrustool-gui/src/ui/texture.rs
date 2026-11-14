@@ -371,7 +371,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
                             .inner
                         })
                         .inner
-                        .on_hover_text(format!("{} · {}", entry.name, entry.facts()));
+                        .on_hover_text(format!("{}, {}", entry.name, entry.facts_list()));
                     if response.clicked() {
                         chosen = Some(i);
                     }
@@ -389,7 +389,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new(&entry.name).family(FontFamily::Name(MEDIUM.into())));
-        ui.label(RichText::new(entry.facts()).color(p.on_surface_variant));
+        ui.label(RichText::new(entry.facts_list()).color(p.on_surface_variant));
     });
     // the pane's own view: alpha on or off at level 1; the expert view keeps its choices
     ui.checkbox(&mut open.pane_alpha, "Alpha")
@@ -567,8 +567,8 @@ fn transfer(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
     }
 }
 
-/// The expert view's content; `close` is set by its Close button.
-pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, close: &mut bool) {
+/// The expert view's content, drawn in the file view's middle.
+pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
     let Some((path, total)) = pane.open.as_ref().map(|o| (o.path.clone(), o.images.len())) else {
         return;
     };
@@ -580,11 +580,6 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, close: &m
                 .size(18.0),
         );
         ui.label(RichText::new(count(total, "texture", "textures")).color(p.on_surface_variant));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(outlined(p, "Close")).clicked() {
-                *close = true;
-            }
-        });
     });
     ui.add_space(8.0);
     let height = ui.available_height() - 40.0;
@@ -599,7 +594,14 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, close: &m
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), height),
             egui::Layout::top_down(egui::Align::Min),
-            |ui| expert_detail(ui, p, pane, height),
+            |ui| {
+                // a short window still reaches the facts and the export
+                egui::ScrollArea::vertical()
+                    .id_salt("texture-expert-detail")
+                    .max_height(height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| expert_detail(ui, p, pane, height));
+            },
         );
     });
 }
@@ -618,7 +620,7 @@ fn texture_list(ui: &mut Ui, pane: &mut TexturePane) {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for i in range {
                 let (entry, _) = &open.images[i];
-                let line = format!("{}  {}", entry.name, entry.facts());
+                let line = format!("{}  {}", entry.name, entry.facts_list());
                 if ui.selectable_label(open.selected == i, line).clicked() {
                     chosen = Some(i);
                 }
@@ -763,10 +765,10 @@ fn expert_detail(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, height: f32) 
     transfer(ui, p, pane);
 }
 
-/// "Level 1 · 32×32".
+/// "Level 1, 32×32".
 fn level_name(entry: &citrustool_texture::project::TextureEntry, level: u32) -> String {
     let (w, h) = citrustool_texture::pica::level_size(entry.width, entry.height, level);
-    format!("Level {} · {w}×{h}", level + 1)
+    format!("Level {}, {w}×{h}", level + 1)
 }
 
 #[cfg(test)]
@@ -829,8 +831,44 @@ mod tests {
         harness.get_by_label("2 textures, Model textures");
         // the thumbnail's name and the selected texture's heading
         assert_eq!(harness.query_all_by_label("bark").count(), 2);
-        harness.get_by_label("16×8 · RGB565 · 2 levels");
+        harness.get_by_label("16×8, RGB565, 2 levels");
         harness.get_by_label("Alpha");
+    }
+
+    /// Whether the node labelled `label`, scrolled into view, lies above the bottom bar.
+    fn reachable(
+        h: &mut egui_kittest::Harness<'static, crate::state::GuiState>,
+        label: &str,
+    ) -> bool {
+        h.get_by_label(label).scroll_to_me();
+        h.run();
+        let bar = h
+            .get_by_label_contains("changed since unpacking")
+            .rect()
+            .top();
+        h.get_by_label(label).rect().bottom() <= bar
+    }
+
+    #[test]
+    fn the_expert_view_reaches_export_and_import_in_a_small_window() {
+        let f = fixture();
+        with_textures(&f);
+        let mut harness = super::super::tests::harness_sized(
+            state_at(&f, "project/"),
+            0.25,
+            eframe::egui::vec2(1024.0, 700.0),
+        );
+        harness.get_by_label("Files (F)").click();
+        harness.run();
+        harness.get_by_label("tree.bcres").click();
+        harness.run();
+        harness.get_by_label("Expert view…").click();
+        harness.run();
+        assert!(reachable(&mut harness, "Export"));
+        assert!(reachable(&mut harness, "Import"));
+        harness.get_by_label("Import").click();
+        harness.run();
+        harness.get_by_label_contains("Export this file first");
     }
 
     #[test]
@@ -850,7 +888,7 @@ mod tests {
         // are gone while it shows)
         harness.get_all_by_label_contains("leaf").next().unwrap();
         harness.get_by_label("no model names it");
-        harness.get_by_label("Close").click();
+        harness.get_by_label("Simple").click();
         harness.run();
         assert!(harness.query_all_by_label("Zoom").next().is_none());
     }

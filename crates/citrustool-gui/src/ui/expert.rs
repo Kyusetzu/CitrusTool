@@ -22,8 +22,8 @@ pub enum Tab {
 /// Size presets the toolbar offers (ACNL uses these most).
 const SIZES: [u16; 4] = [75, 100, 150, 200];
 
-/// The expert view's content; `close` is set by its Close button.
-pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TextPane, close: &mut bool) {
+/// The expert view's content, drawn in the file view's middle.
+pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     let text = pane.text.clone();
     let Some(open) = pane.open.as_ref() else {
         return;
@@ -51,11 +51,6 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TextPane, close: &mut 
             facts.push(format!("{unsaved} unsaved"));
         }
         ui.label(RichText::new(facts.join(", ")).color(p.on_surface_variant));
-        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(outlined(p, "Close")).clicked() {
-                *close = true;
-            }
-        });
     });
     if parts > 1 {
         let names: Vec<String> = (0..parts).map(|i| text.profile.part_name(i)).collect();
@@ -221,11 +216,8 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         .clone()
         .unwrap_or_else(|| format!("#{index}"));
     let heading = ui.label(
-        RichText::new(format!(
-            "{} · {label} · markup",
-            text.profile.part_name(part)
-        ))
-        .family(FontFamily::Name(MEDIUM.into())),
+        RichText::new(format!("{}, {label}, markup", text.profile.part_name(part)))
+            .family(FontFamily::Name(MEDIUM.into())),
     );
     let chip = p.container_highest;
     let (muted, normal) = (p.on_surface_variant, p.on_surface);
@@ -497,7 +489,7 @@ fn preview(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             .map_or("any number of lines".to_string(), |n| format!("{n} lines"));
         ui.label(
             RichText::new(format!(
-                "Box: {lines} × {} px · font {}",
+                "Box: {lines} × {} px, font {}",
                 text_box.width, text_box.font
             ))
             .color(p.on_surface_variant),
@@ -533,7 +525,7 @@ fn preview(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             let mut line = format!("File: {size} (original {original})");
             if let Some(limit) = limit {
                 line.push_str(&format!(
-                    " · limit {}",
+                    ", limit {}",
                     citrustool::deliver::size_text(limit)
                 ));
             }

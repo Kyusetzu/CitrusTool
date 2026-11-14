@@ -376,8 +376,8 @@ fn animations(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
     });
 }
 
-/// The expert view's content; `close` is set by its Close button.
-pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, close: &mut bool) {
+/// The expert view's content, drawn in the file view's middle.
+pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -393,11 +393,6 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, close: &mu
                 .family(FontFamily::Name(MEDIUM.into()))
                 .size(18.0),
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(outlined(p, "Close")).clicked() {
-                *close = true;
-            }
-        });
     });
     ui.add_space(6.0);
     layout_choice(ui, pane);
@@ -412,15 +407,22 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, close: &mu
             egui::vec2(width * 0.62, height),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                if let Some(open) = pane.open.as_mut() {
-                    let max = egui::vec2(ui.available_width(), height - 220.0);
-                    picture(ui, p, open, max, open.zoom);
-                }
-                ui.add_space(6.0);
-                animations(ui, p, pane, 120.0);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| save_buttons(ui, p, pane));
-                status(ui, p, pane);
+                // a short window still reaches the animations and Save
+                egui::ScrollArea::vertical()
+                    .id_salt("layout-expert-left")
+                    .max_height(height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if let Some(open) = pane.open.as_mut() {
+                            let max = egui::vec2(ui.available_width(), (height - 220.0).max(120.0));
+                            picture(ui, p, open, max, open.zoom);
+                        }
+                        ui.add_space(6.0);
+                        animations(ui, p, pane, 120.0);
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| save_buttons(ui, p, pane));
+                        status(ui, p, pane);
+                    });
             },
         );
         ui.separator();
@@ -832,6 +834,38 @@ mod tests {
         harness.get_by_label("menu.arc").click();
         harness.run();
         harness
+    }
+
+    /// Whether the node labelled `label`, scrolled into view, lies above the bottom bar.
+    fn reachable(h: &mut egui_kittest::Harness<'static, GuiState>, label: &str) -> bool {
+        h.get_by_label(label).scroll_to_me();
+        h.run();
+        let bar = h
+            .get_by_label_contains("changed since unpacking")
+            .rect()
+            .top();
+        h.get_by_label(label).rect().bottom() <= bar
+    }
+
+    #[test]
+    fn the_expert_view_reaches_save_in_a_small_window() {
+        let f = fixture();
+        with_layouts(&f);
+        let mut h = super::super::tests::harness_sized(
+            state_at(&f, "project/"),
+            0.25,
+            eframe::egui::vec2(1024.0, 700.0),
+        );
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("menu.arc").click();
+        h.run();
+        h.get_by_label("Expert view…").click();
+        h.run();
+        assert!(h.state().open.as_ref().unwrap().expert);
+        h.get_by_label("Edit").click();
+        h.run();
+        assert!(reachable(&mut h, "Save to project"));
     }
 
     fn pane<'a>(

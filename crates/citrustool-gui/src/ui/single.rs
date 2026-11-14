@@ -30,7 +30,13 @@ pub(super) fn view(ui: &mut Ui, state: &mut GuiState) {
         .as_deref()
         .and_then(|path| state.files.as_ref().and_then(|v| find(&v.tree, path)))
         .cloned();
-    // the tools' expert flags belong to one file
+    let Some(node) = node else {
+        set_expert(state, false);
+        simple(ui, p, state, &project, None);
+        return;
+    };
+    // the tools' expert flags belong to one file; a file opens in the mode last used for the
+    // tool that shows it, and flipping a sub-tab later never changes the mode
     if state
         .open
         .as_ref()
@@ -40,28 +46,62 @@ pub(super) fn view(ui: &mut Ui, state: &mut GuiState) {
         if let Some(open) = state.open.as_mut() {
             open.expert_path = selected.clone();
         }
-    }
-    if let Some(node) = &node {
-        let (kind, default) = mode_of(state, &project, node);
-        // a pane's "Expert view…" asks for its own tool
-        let flagged = flagged(state, &project);
-        if flagged.is_some() {
-            state.expert_views.insert(kind);
+        // the Shader tab of a model with shaders has no expert view: know them first
+        if state
+            .files
+            .as_ref()
+            .is_some_and(|v| v.model_files.contains(&node.path))
+        {
+            shader_counts(state, &project, &node.path);
         }
-        let tool = flagged.or(default);
-        let expert = state.expert_views.contains(&kind) && tool.is_some();
-        set_expert(state, expert);
-        if let (true, Some(tool)) = (expert, tool) {
-            inline(ui, p, state, &project, node, kind, tool);
-            return;
+        if let (_, Some(tool)) = mode_of(state, &project, &node)
+            && state.expert_views.contains(&tool)
+        {
+            set_flag(state, tool);
         }
-    } else {
-        set_expert(state, false);
     }
-    simple(ui, p, state, &project, node.as_ref());
+    // the flag is the mode: set by the switch, a double-click or a pane's "Expert view…"
+    let mut tool = flagged(state, &project);
+    if let Some(shown) = tool {
+        if unreadable(state, &project, shown, &node.path) {
+            // the simple view says why
+            clear_flags(state);
+            tool = None;
+        } else {
+            state.expert_views.insert(shown);
+        }
+    }
+    // the bar, drawn first, shows the new mode on the next frame
+    if set_expert(state, tool.is_some()) {
+        ui.ctx().request_repaint();
+    }
+    if let Some(tool) = tool
+        && inline(ui, p, state, &project, &node, tool)
+    {
+        return;
+    }
+    simple(ui, p, state, &project, Some(&node));
     if flagged(state, &project).is_some() {
         ui.ctx().request_repaint();
     }
+}
+
+/// How many shaders and particle sets the model file at `path` holds, read once.
+fn shader_counts(state: &mut GuiState, project: &std::path::Path, path: &str) -> (usize, usize) {
+    let key = (project.to_path_buf(), path.to_string());
+    if let Some(&counts) = state.shader_counts.get(&key) {
+        return counts;
+    }
+    let bytes = state
+        .model_pane()
+        .and_then(|m| m.models.read(path).ok())
+        .unwrap_or_default();
+    let counts = (
+        citrustool_model::shader::programs(&bytes).len(),
+        citrustool_model::cgfx::particle_names(&bytes).map_or(0, |n| n.len()),
+    );
+    state.shader_counts.insert(key, counts);
+    counts
 }
 
 /// The open file's simple view: its tool's pane with the sub-tab switches, or for a file no
@@ -204,22 +244,7 @@ fn simple(
         }
         Some(node) if !node.dir && is_model(&node.path) => {
             // a few model files hold shaders of their own
-            let key = (project.clone(), node.path.clone());
-            let (shaders, particles) = match state.shader_counts.get(&key) {
-                Some(&counts) => counts,
-                None => {
-                    let bytes = state
-                        .model_pane()
-                        .and_then(|m| m.models.read(&node.path).ok())
-                        .unwrap_or_default();
-                    let counts = (
-                        citrustool_model::shader::programs(&bytes).len(),
-                        citrustool_model::cgfx::particle_names(&bytes).map_or(0, |n| n.len()),
-                    );
-                    state.shader_counts.insert(key, counts);
-                    counts
-                }
-            };
+            let (shaders, particles) = shader_counts(state, &project, &node.path);
             if particles > 0 {
                 ui.label(
                     RichText::new(format!(
@@ -519,12 +544,12 @@ fn clear_flags(state: &mut GuiState) {
 
 /// Shows the open file simple or expert: expert folds the explorer and remembers how it was,
 /// simple puts it back.
-fn set_expert(state: &mut GuiState, expert: bool) {
+fn set_expert(state: &mut GuiState, expert: bool) -> bool {
     let Some(open) = state.open.as_mut() else {
-        return;
+        return false;
     };
     if open.expert == expert {
-        return;
+        return false;
     }
     if expert {
         open.folded_before_expert = open.folded;
@@ -533,29 +558,73 @@ fn set_expert(state: &mut GuiState, expert: bool) {
         open.folded = open.folded_before_expert;
     }
     open.expert = expert;
+    true
 }
 
-/// Back to simple for files of `kind`.
-pub(super) fn leave_expert(state: &mut GuiState, kind: View) {
-    state.expert_views.remove(&kind);
+/// Back to simple, for the tool shown and the files it shows from now on.
+pub(super) fn leave_expert(state: &mut GuiState) {
+    if let Some(project) = state.open.as_ref().map(|o| o.project.clone())
+        && let Some(tool) = flagged(state, &project)
+    {
+        state.expert_views.remove(&tool);
+    }
     clear_flags(state);
     set_expert(state, false);
 }
 
-/// The expert view of `tool` on `node`, drawn in the middle; its Close goes back to simple.
+/// Shows the open file in `tool`'s expert view (from the next frame), and files it shows
+/// from now on.
+pub(super) fn enter_expert(state: &mut GuiState, tool: View) {
+    state.expert_views.insert(tool);
+    set_flag(state, tool);
+}
+
+/// Sets `tool`'s expert flag, which [`view`] reads as the mode.
+fn set_flag(state: &mut GuiState, tool: View) {
+    clear_flags(state);
+    match tool {
+        View::Text => {
+            if let Some(pane) = state.text_pane() {
+                pane.expert = true;
+            }
+        }
+        View::Layout => {
+            if let Some(pane) = state.layout_pane() {
+                pane.expert = true;
+            }
+        }
+        View::Texture => {
+            if let Some(pane) = state.texture_pane() {
+                pane.expert = true;
+            }
+        }
+        View::Audio => {
+            if let Some(pane) = state.audio_pane() {
+                pane.expert = true;
+            }
+        }
+        View::Model => {
+            if let Some(pane) = state.model_pane() {
+                pane.expert = true;
+            }
+        }
+        View::Plain | View::Bytes | View::Code => {}
+    }
+}
+
+/// The expert view of `tool` on `node`, drawn in the middle. False when it has nothing to show
+/// (a text file that did not open): the simple view shows instead, and the mode is simple.
 fn inline(
     ui: &mut Ui,
     p: &crate::theme::Palette,
     state: &mut GuiState,
     project: &std::path::Path,
     node: &FileNode,
-    kind: View,
     tool: View,
-) {
+) -> bool {
     let path = node.path.as_str();
     let threads = state.model_threads;
     let ours = |p: &std::path::Path| p == project;
-    let mut close = false;
     match tool {
         View::Text => {
             // an archive's text file is its member
@@ -569,48 +638,44 @@ fn inline(
                 });
             let target = member.unwrap_or_else(|| path.to_string());
             let Some(pane) = state.text_pane() else {
-                return;
+                return false;
             };
             pane.choose(&target);
-            pane.expert = true;
+            if pane.open.is_none() {
+                clear_flags(state);
+                set_expert(state, false);
+                return false;
+            }
             // the leave question, as the simple view asks it
             if let Some(leave) = pane.leave.clone() {
                 super::text::leave_block(ui, p, pane, &leave);
             }
-            if pane.open.is_none() {
-                // nothing to show: the simple view says why
-                ui.ctx().request_repaint();
-                return;
-            }
-            super::expert::expert(ui, p, pane, &mut close);
+            super::expert::expert(ui, p, pane);
         }
         View::Layout => {
             let Some(pane) = state.layout_pane() else {
-                return;
+                return false;
             };
             pane.choose(path);
-            pane.expert = true;
-            super::layout::expert(ui, p, pane, &mut close);
+            super::layout::expert(ui, p, pane);
         }
         View::Texture => {
             let Some(pane) = state.texture_pane() else {
-                return;
+                return false;
             };
             pane.choose(path);
-            pane.expert = true;
-            super::texture::expert(ui, p, pane, &mut close);
+            super::texture::expert(ui, p, pane);
         }
         View::Audio => {
             let Some(pane) = state.audio_pane() else {
-                return;
+                return false;
             };
             pane.choose(path);
-            pane.expert = true;
             let player = &mut state.player;
             let Some(pane) = state.audio_panes.iter_mut().find(|t| ours(&t.project)) else {
-                return;
+                return false;
             };
-            super::audio::expert(ui, p, pane, player, &mut close);
+            super::audio::expert(ui, p, pane, player);
             if player.playing().is_some() {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(40));
@@ -618,22 +683,19 @@ fn inline(
         }
         View::Model => {
             let Some(pane) = state.model_pane() else {
-                return;
+                return false;
             };
             pane.choose(path, threads);
-            pane.expert = true;
             pane.finish_loading();
             if pane.busy() {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(60));
             }
-            super::model::expert(ui, p, pane, threads, &mut close);
+            super::model::expert(ui, p, pane, threads);
         }
-        View::Plain | View::Bytes | View::Code => {}
+        View::Plain | View::Bytes | View::Code => return false,
     }
-    if close {
-        leave_expert(state, kind);
-    }
+    true
 }
 
 /// No file chosen: where to choose one, and what the project holds.
@@ -669,9 +731,7 @@ fn nothing_chosen(ui: &mut Ui, p: &crate::theme::Palette, state: &GuiState) {
 mod tests {
     use super::super::tests::{Fixture, fixture, harness_sized, state_at};
     use super::super::text::tests::{type_into, with_text};
-    use crate::state::{FilesView, GuiState};
-    use citrustool::front::files::{FileNode, FileState};
-    use citrustool::front::kinds::{Category, FileKind};
+    use crate::state::GuiState;
     use citrustool::front::path::View;
     use eframe::egui;
     use egui_kittest::Harness;
@@ -679,7 +739,7 @@ mod tests {
 
     const TALK: &str = "0000/romfs/Script/Talk/NPC_Test.umsbt";
     /// The expert text view's editor.
-    const EXPERT_EDITOR: &str = "English · 001 · markup";
+    const EXPERT_EDITOR: &str = "English, 001, markup";
 
     /// The text fixture's file view, opened with Files (F).
     fn files(f: &Fixture, step_dt: f32) -> Harness<'static, GuiState> {
@@ -699,6 +759,15 @@ mod tests {
         h.get_by_role_and_label(egui::accesskit::Role::Button, name)
     }
 
+    /// Clicks the control labelled `label` in the middle (not the explorer's row or chip).
+    fn middle(h: &mut Harness<'static, GuiState>, label: &str) {
+        h.get_all_by_label(label)
+            .find(|n| n.rect().left() > 400.0)
+            .unwrap_or_else(|| panic!("{label} in the middle"))
+            .click();
+        h.run();
+    }
+
     fn switch(h: &mut Harness<'static, GuiState>, expert: bool) {
         button(h, if expert { "Expert" } else { "Simple" }).click();
         h.run();
@@ -708,120 +777,239 @@ mod tests {
         h.state().open.clone().expect("the file view is open")
     }
 
-    fn node(path: &str, kind: Option<Category>) -> FileNode {
-        FileNode {
-            path: path.into(),
-            name: path.rsplit('/').next().unwrap().into(),
-            dir: false,
-            state: FileState::Unchanged,
-            size: Some(1),
-            kind: kind.map(|category| FileKind {
-                category,
-                format: "test",
-                detail: None,
-            }),
-            children: Vec::new(),
+    /// A DVLB with one empty program: a shader file, or shaders inside a model file.
+    fn shader_bytes() -> Vec<u8> {
+        let mut bytes = b"DVLB".to_vec();
+        for v in [1u32, 0] {
+            bytes.extend(v.to_le_bytes());
         }
+        bytes.extend(b"DVLP");
+        for v in [0u32, 0x18, 1, 0x1C, 0, 0x22 << 26] {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes
     }
 
-    fn set(paths: &[&str]) -> std::collections::BTreeSet<String> {
-        paths.iter().map(|p| (*p).to_string()).collect()
+    const TEXT_ARCHIVE: &str = "0000/romfs/msg/talk_LZ.bin";
+    const MIXED_ARCHIVE: &str = "0000/romfs/msg/menu_LZ.bin";
+    const SHADER: &str = "0000/romfs/shader/a.shbin";
+    const PARTICLES: &str = "0000/romfs/Particle/a.ptcl";
+    const SUPPORT: &str = "0000/romfs/Model/walk.bcres";
+    const ICON: &str = "0000/exefs/icon.bin";
+    const BANNER: &str = "0000/exefs/banner.bin";
+    const LAYOUT: &str = "0000/romfs/Layout/menu.arc";
+    const MODEL: &str = "0000/romfs/Model/thing.bcres";
+    const SHADED: &str = "0000/romfs/Model/shaded.bcres";
+    const TEXTURE: &str = "0000/romfs/timg/a.bclim";
+    const CODE: &str = "0000/exefs/code.bin";
+    const MODULE: &str = "0000/romfs/mod.cro";
+
+    /// The text fixture plus a file of every kind the file view tells apart.
+    fn every_kind(f: &Fixture) {
+        use citrustool_texture::pica::Format;
+        use citrustool_texture::testing as tex;
+        with_text(f);
+        let project = f.dir.path().join("project");
+        let write = |rel: &str, bytes: Vec<u8>| {
+            let path = project.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        let clim = || tex::clim_bytes(8, 8, Format::Rgba4);
+        let msbt = || citrustool_text::testing::msbt_bytes(&[("one", "Hello")]);
+        let packed =
+            |files: &[(&str, Vec<u8>)]| citrustool_texture::lz11::compress(&tex::darc_bytes(files));
+        write(TEXT_ARCHIVE, packed(&[("a.msbt", msbt())]));
+        write(
+            MIXED_ARCHIVE,
+            packed(&[("b.msbt", msbt()), ("timg/b.bclim", clim())]),
+        );
+        write(SHADER, shader_bytes());
+        write(PARTICLES, tex::ptcl_bytes());
+        write(
+            SUPPORT,
+            citrustool_model::testing::cgfx_named(&[(9, "walk")]),
+        );
+        write(ICON, tex::smdh_bytes());
+        let model = citrustool_model::testing::cgfx_model();
+        let tone = citrustool_audio::testing::tone(800, 8000, 300.0, 9000.0);
+        let sound = citrustool_audio::cwav::write(0x0201_0000, 8000, &[tone], None).unwrap();
+        write(
+            BANNER,
+            // a second part, so no zero at the end of the packed model is taken for padding
+            tex::cbmd_bytes(
+                &[
+                    (0, citrustool_texture::lz11::compress(&model)),
+                    (1, vec![1; 8]),
+                ],
+                &sound,
+            ),
+        );
+        let mut root = tex::TestPane::new("root", tex::TestKind::Null, [40.0, 20.0]);
+        root.children
+            .push(tex::TestPane::picture("back", [40.0, 20.0]));
+        let screen = tex::layout_bytes(
+            [40.0, 20.0],
+            &[],
+            &[],
+            &[tex::TestMaterial::plain("mat")],
+            &root,
+        );
+        write(
+            LAYOUT,
+            tex::darc_bytes(&[("blyt/menu.bclyt", screen), ("timg/button.bclim", clim())]),
+        );
+        write(MODEL, model.clone());
+        let mut shaded = model;
+        shaded.extend(shader_bytes());
+        write(SHADED, shaded);
+        write(TEXTURE, clim());
+        let sample = citrustool_audio::testing::sample_project();
+        let stream = citrustool_audio::testing::STREAM;
+        std::fs::create_dir_all(project.join(stream).parent().unwrap()).unwrap();
+        std::fs::copy(sample.path().join(stream), project.join(stream)).unwrap();
+        write(CODE, vec![0; 16]);
+        write(MODULE, vec![0; 16]);
+    }
+
+    /// [`every_kind`]'s file view, its files read and the search through archives done.
+    fn every_kind_view(f: &Fixture) -> Harness<'static, GuiState> {
+        every_kind(f);
+        let mut h = harness_sized(state_at(f, "project/"), 0.25, egui::vec2(1440.0, 900.0));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        for _ in 0..500 {
+            h.run();
+            if h.state().texts.iter().any(|t| t.text.index_ready()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+        h
+    }
+
+    /// Opens `path` in the file view.
+    fn select(h: &mut Harness<'static, GuiState>, path: &str) {
+        h.state_mut().files.as_mut().unwrap().selected = Some(path.into());
+        h.run();
     }
 
     #[test]
     fn view_kind_matches_the_old_dispatch() {
         let f = fixture();
-        with_text(&f);
-        let project = f.dir.path().join("project");
-        let mut pane = crate::text::TextPane::open(&project).unwrap();
-        let entry = |path: &str| citrustool_text::project::TextEntry {
-            path: path.into(),
-            romfs: path.into(),
-            class: None,
-            changed: false,
-            size: 1,
+        let mut h = every_kind_view(&f);
+        let state = h.state_mut();
+        let view = state.files.clone().unwrap();
+        let node = |path: &str| {
+            super::super::files::find(&view.tree, path)
+                .unwrap_or_else(|| panic!("{path} is in the tree"))
+                .clone()
         };
-        let inside = citrustool_text::project::IN_ARCHIVE;
-        for archive in ["r/arc.sarc", "r/pics.sarc"] {
-            let member = format!("{archive}{inside}msg.rst");
-            pane.entries.insert(member.clone(), entry(&member));
-        }
-        pane.entries
-            .insert("r/talk.msbt".into(), entry("r/talk.msbt"));
-        let view = FilesView {
-            project: project.clone(),
-            stamp: None,
-            tree: Vec::new(),
-            changes: Vec::new(),
-            changed: 0,
-            only_changes: false,
-            counts: Default::default(),
-            undoable: Default::default(),
-            show: None,
-            categories: Vec::new(),
-            texture_files: set(&[
-                "r/pics.sarc",
-                "r/fx.ptcl",
-                "r/both.bclyt",
-                "r/both.bcmdl",
-                "r/look.bcres",
-                "r/tex.bcres",
-            ]),
-            layout_files: set(&["r/ui.arc", "r/both.bclyt"]),
-            audio_files: set(&["0000/exefs/banner.bin", "r/a.bcstm", "r/plain.txt"]),
-            model_files: set(&["r/m.bcres", "r/both.bcmdl"]),
-            support_files: set(&["r/look.bcres", "r/sup.bcres"]),
-            plain_files: set(&["r/plain.txt"]),
-            selected: None,
-            file_names: Vec::new(),
-            file_count: 0,
-        };
-        let kind = |n: FileNode, text: bool| {
-            super::view_kind(&view, &n, if text { Some(&pane) } else { None })
+        let pane = &mut state.texts[0];
+        pane.archive_text = false;
+        let kind = |pane: &crate::text::TextPane, path: &str| {
+            super::view_kind(&view, &node(path), Some(pane))
         };
         // an archive with text: text, unless it also holds images and shows them
-        assert_eq!(kind(node("r/arc.sarc", None), true), View::Text);
-        assert_eq!(kind(node("r/pics.sarc", None), true), View::Texture);
+        assert_eq!(kind(pane, TEXT_ARCHIVE), View::Text);
+        assert_eq!(kind(pane, MIXED_ARCHIVE), View::Texture);
         pane.archive_text = true;
-        let kind = |n: FileNode, text: bool| {
-            super::view_kind(&view, &n, if text { Some(&pane) } else { None })
-        };
-        assert_eq!(kind(node("r/pics.sarc", None), true), View::Text);
-        assert_eq!(kind(node("r/pics.sarc", None), false), View::Texture);
+        assert_eq!(kind(pane, MIXED_ARCHIVE), View::Text);
+        pane.archive_text = false;
         // shaders, particles, what models use, plain text
-        assert_eq!(
-            kind(node("r/s.shbin", Some(Category::Shader)), false),
-            View::Model
-        );
-        assert_eq!(kind(node("r/fx.ptcl", None), false), View::Texture);
-        assert_eq!(kind(node("r/sup.bcres", None), false), View::Model);
-        assert_eq!(kind(node("r/look.bcres", None), false), View::Texture);
-        assert_eq!(kind(node("r/plain.txt", None), false), View::Plain);
-        // the ExeFS's icon and banner
-        assert_eq!(
-            kind(node("0000/exefs/icon.bin", None), false),
-            View::Texture
-        );
-        assert_eq!(
-            kind(node("0000/exefs/banner.bin", None), false),
-            View::Model
-        );
-        // layouts before models before textures before audio
-        assert_eq!(kind(node("r/ui.arc", None), false), View::Layout);
-        assert_eq!(kind(node("r/both.bclyt", None), false), View::Layout);
-        assert_eq!(kind(node("r/m.bcres", None), false), View::Model);
-        assert_eq!(kind(node("r/both.bcmdl", None), false), View::Model);
-        assert_eq!(kind(node("r/tex.bcres", None), false), View::Texture);
-        assert_eq!(kind(node("r/a.bcstm", None), false), View::Audio);
+        assert_eq!(kind(pane, SHADER), View::Model);
+        assert_eq!(kind(pane, PARTICLES), View::Texture);
+        assert_eq!(kind(pane, SUPPORT), View::Model);
+        assert_eq!(kind(pane, "0000/romfs/a.txt"), View::Plain);
+        // the ExeFS's icon and banner (model and sound)
+        assert_eq!(kind(pane, ICON), View::Texture);
+        assert!(view.audio_files.contains(BANNER));
+        assert_eq!(kind(pane, BANNER), View::Model);
+        // a layout with images is a layout; models, textures, audio
+        assert!(view.texture_files.contains(LAYOUT));
+        assert_eq!(kind(pane, LAYOUT), View::Layout);
+        assert_eq!(kind(pane, MODEL), View::Model);
+        assert_eq!(kind(pane, TEXTURE), View::Texture);
+        assert_eq!(kind(pane, citrustool_audio::testing::STREAM), View::Audio);
         // the text pane's files, the code, the rest
-        assert_eq!(kind(node("r/talk.msbt", None), true), View::Text);
-        assert_eq!(kind(node("r/talk.msbt", None), false), View::Bytes);
-        assert_eq!(kind(node("0000/exefs/code.bin", None), false), View::Code);
-        assert_eq!(kind(node("0000/romfs/m.cro", None), false), View::Code);
-        assert_eq!(kind(node("0000/romfs/z.bin", None), false), View::Bytes);
-        let mut dir = node("r/folder", None);
-        dir.dir = true;
-        assert_eq!(kind(dir, true), View::Bytes);
+        assert_eq!(kind(pane, TALK), View::Text);
+        assert_eq!(
+            super::view_kind(&view, &node(TALK), None),
+            View::Bytes,
+            "without the text pane nothing reads it"
+        );
+        assert_eq!(kind(pane, CODE), View::Code);
+        assert_eq!(kind(pane, MODULE), View::Code);
+        assert_eq!(kind(pane, "0000/romfs/Z.bin"), View::Bytes);
+        assert_eq!(kind(pane, "0000/romfs"), View::Bytes);
+    }
+
+    #[test]
+    fn a_banner_remembers_the_tool_its_sub_tab_shows() {
+        let f = fixture();
+        let mut h = every_kind_view(&f);
+        // the sound's expert view
+        select(&mut h, BANNER);
+        middle(&mut h, "Sound");
+        switch(&mut h, true);
+        h.get_by_label("Audio, expert");
+        assert!(h.state().expert_views.contains(&View::Audio));
+        assert!(!h.state().expert_views.contains(&View::Model));
+        // back: the sub-tab is as it was, and flipping it does not change the mode
+        switch(&mut h, false);
+        assert!(h.state().banner_sound);
+        middle(&mut h, "Banner");
+        assert!(!open(&h).expert);
+        // a model file opens simple; audio left expert above
+        select(&mut h, MODEL);
+        assert!(!open(&h).expert);
+        switch(&mut h, true);
+        assert!(h.state().expert_views.contains(&View::Model));
+        select(&mut h, citrustool_audio::testing::STREAM);
+        assert!(!open(&h).expert, "audio left expert above");
+        // the banner's model side remembers Model's expert
+        select(&mut h, BANNER);
+        assert!(open(&h).expert);
+        h.get_by_label("Model, expert");
+    }
+
+    #[test]
+    fn flipping_the_shader_sub_tab_keeps_the_mode() {
+        let f = fixture();
+        let mut h = every_kind_view(&f);
+        select(&mut h, MODEL);
+        switch(&mut h, true);
+        assert!(h.state().expert_views.contains(&View::Model));
+        // a model with shaders on its Shader tab has no expert view: simple
+        h.state_mut().shader_tab = true;
+        select(&mut h, SHADED);
+        for _ in 0..50 {
+            if h.query_all_by_label("Shader").next().is_some() {
+                break;
+            }
+            h.run();
+        }
+        assert!(!open(&h).expert);
+        // its Model tab is a click on the sub-tab, not on Expert: still simple
+        middle(&mut h, "Model");
+        assert!(!h.state().shader_tab);
+        assert!(!open(&h).expert);
+    }
+
+    #[test]
+    fn esc_goes_to_simple_first_then_leaves() {
+        let f = fixture();
+        let mut h = files(&f, 0.25);
+        click(&mut h, "NPC_Test.umsbt");
+        switch(&mut h, true);
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(!open(&h).expert, "Esc in expert goes to simple");
+        button(&h, "Expert view…");
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().open.is_none(), "Esc in simple leaves the view");
     }
 
     #[test]
@@ -869,8 +1057,12 @@ mod tests {
         let bar = button(&h, "Back to the path").rect();
         let editor = h.get_by_label(EXPERT_EDITOR).rect();
         assert!(editor.top() > bar.bottom() && editor.left() >= bar.left() - 1.0);
-        // its Close goes back to simple
-        click(&mut h, "Close");
+        // its facts list with commas
+        h.get_by_label_contains("px, font ");
+        h.get_by_label_contains("), limit ");
+        // the switch is the one way back to simple: no Close of its own
+        assert!(h.query_by_label("Close").is_none());
+        switch(&mut h, false);
         assert!(!open(&h).expert);
         button(&h, "Expert view…");
         assert!(!h.state().expert_views.contains(&View::Text));
@@ -943,7 +1135,7 @@ mod tests {
         let mut h = files(&f, 0.25);
         click(&mut h, "NPC_Test.umsbt");
         switch(&mut h, true);
-        click(&mut h, "Close");
+        switch(&mut h, false);
         // the other dialogue file cannot be read: its error shows, not an empty expert view
         let other = "0000/romfs/Script/Talk/NPC_Other.umsbt";
         let state = h.state_mut();
@@ -954,6 +1146,22 @@ mod tests {
         assert_eq!(open(&h).path.as_deref(), Some(other));
         assert!(!open(&h).expert);
         h.get_by_label("This file cannot be read: broken");
+    }
+
+    #[test]
+    fn a_text_that_does_not_open_shows_simple_and_settles() {
+        let f = fixture();
+        let mut h = files(&f, 0.25);
+        click(&mut h, "NPC_Test.umsbt");
+        switch(&mut h, true);
+        // the file closes and no longer counts as editable: nothing to show, no error either
+        let pane = &mut h.state_mut().texts[0];
+        pane.open = None;
+        pane.entries.get_mut(TALK).unwrap().class = None;
+        // `run` panics on a frame that keeps asking for the next
+        h.run();
+        assert!(!open(&h).expert);
+        assert!(h.query_by_label("Page break").is_none());
     }
 
     #[test]
@@ -1024,6 +1232,45 @@ mod tests {
             }
             let mut h = egui_kittest::Harness::builder()
                 .with_size(egui::vec2(1440.0, 900.0))
+                .wgpu()
+                .with_accessibility_check(false)
+                .with_context_setup(|ctx| {
+                    crate::theme::install_fonts(ctx, false);
+                    crate::theme::install_style(ctx, egui::ThemePreference::Dark);
+                })
+                .build_ui_state(
+                    |ui, state: &mut GuiState| super::super::draw(ui, state),
+                    state,
+                );
+            h.run();
+            h.render().unwrap().save(dir.join(png)).unwrap();
+        }
+    }
+
+    /// The texture and layout experts at 1024 × 700 dark, to `$CITRUSTOOL_PNG_DIR` (needs a GPU;
+    /// run by hand with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_texture_and_layout_experts_small() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let f = fixture();
+        every_kind(&f);
+        for (path, tool, png) in [
+            (
+                TEXTURE,
+                View::Texture,
+                "gui-33-stage3-texture-expert-1024.png",
+            ),
+            (LAYOUT, View::Layout, "gui-33-stage3-layout-expert-1024.png"),
+        ] {
+            let mut state = state_at(&f, "project/");
+            state.theme = egui::ThemePreference::Dark;
+            state.sync_form();
+            state.open_files(Some(path.into()));
+            state.tick();
+            state.expert_views.insert(tool);
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1024.0, 700.0))
                 .wgpu()
                 .with_accessibility_check(false)
                 .with_context_setup(|ctx| {

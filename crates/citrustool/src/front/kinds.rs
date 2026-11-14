@@ -100,6 +100,12 @@ impl FileKind {
             None => self.format.to_string(),
         }
     }
+
+    /// [`FileKind::describe`] as a list with commas, for the GUI's details line ("CGFX, 2
+    /// models"); the CLI keeps its dots.
+    pub fn describe_list(&self) -> String {
+        self.describe().replace(" · ", ", ")
+    }
 }
 
 /// How much of a file's start is read: enough for a container's table of contents.
@@ -353,6 +359,8 @@ mod tests {
         let k = kind("a.bcres", &cgfx_bytes(c)).unwrap();
         assert_eq!(k.category, Category::Model);
         assert_eq!(k.describe(), "CGFX · 2 models · 5 textures · 1 animation");
+        // the GUI's details line lists with commas
+        assert_eq!(k.describe_list(), "CGFX, 2 models, 5 textures, 1 animation");
         let mut t = [0; 16];
         t[1] = 1;
         let k = kind("t.bcres", &cgfx_bytes(t)).unwrap();
@@ -417,6 +425,7 @@ mod tests {
         let k = kind("menu.arc", &layout).unwrap();
         assert_eq!(k.category, Category::Layout);
         assert_eq!(k.describe(), "DARC · 2 files");
+        assert_eq!(k.describe_list(), "DARC, 2 files");
         let plain = darc_bytes(&[("a.bin", false)]);
         let icons = darc_bytes(&[("timg", true), ("a.bclim", false), ("b.BCLIM", false)]);
         assert_eq!(

@@ -153,8 +153,8 @@ fn choose(state: &mut GuiState, project: &std::path::Path, path: &str, expert: b
     if let Some(view) = state.files.as_mut() {
         view.selected = Some(path.to_string());
     }
-    if expert && let (kind, Some(_)) = super::single::mode_at(state, project, path) {
-        state.expert_views.insert(kind);
+    if expert && let (_, Some(tool)) = super::single::mode_at(state, project, path) {
+        super::single::enter_expert(state, tool);
     }
 }
 
@@ -427,7 +427,7 @@ pub(super) fn details(
         ui.label(format!(
             "{}, {}",
             kind.category.label(),
-            kind.describe().replace(" · ", ", ")
+            kind.describe_list()
         ));
         // the panes above took all a tool can open
         if !node.dir {

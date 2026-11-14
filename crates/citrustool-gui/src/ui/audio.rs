@@ -785,14 +785,8 @@ fn sample_field(ui: &mut Ui, name: &str, value: &mut usize, max: usize, rate: u3
     ui.label(RichText::new(time(*value, rate)).small());
 }
 
-/// The expert view's content; `close` is set by its Close button.
-pub(super) fn expert(
-    ui: &mut Ui,
-    p: &Palette,
-    pane: &mut AudioPane,
-    player: &mut Player,
-    close: &mut bool,
-) {
+/// The expert view's content, drawn in the file view's middle.
+pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Player) {
     let Some((path, holder, changed)) = pane
         .open
         .as_ref()
@@ -808,11 +802,6 @@ pub(super) fn expert(
                 .size(18.0),
         );
         ui.label(RichText::new(holder_word(holder)).color(p.on_surface_variant));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(outlined(p, "Close")).clicked() {
-                *close = true;
-            }
-        });
     });
     ui.add_space(8.0);
     let height = ui.available_height() - 8.0;
@@ -1364,7 +1353,7 @@ mod tests {
         let pane = &harness.state().audio_panes[0];
         let item = &pane.open.as_ref().unwrap().items[0];
         assert_eq!((item.samples, item.looping), (20_000, None));
-        harness.get_by_label("Close").click();
+        harness.get_by_label("Simple").click();
         harness.run();
         assert!(!harness.state().audio_panes[0].expert);
     }
