@@ -1913,7 +1913,7 @@ fn info_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) -> bo
 mod tests {
     use egui_kittest::kittest::Queryable;
 
-    use super::super::tests::{Fixture, fixture, harness, state_at};
+    use super::super::tests::{Fixture, fixture, harness, harness_sized, state_at};
     use citrustool_model::testing::{cgfx_animated, cgfx_model};
 
     const FILE: &str = "0000/romfs/Model/thing.bcres";
@@ -2079,7 +2079,8 @@ mod tests {
         let out = f.dir.path().join("exported");
         let mut state = state_at(&f, "project/");
         state.model_card.output = out.display().to_string();
-        let mut harness = harness(state);
+        // step 2 lists what changed above the tools: the card needs the room
+        let mut harness = harness_sized(state, 0.25, eframe::egui::vec2(1100.0, 1000.0));
         harness.get_by_label("Models (D)").click();
         harness.run();
         harness.get_all_by_label("Export").last().unwrap().click();

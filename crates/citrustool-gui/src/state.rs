@@ -438,6 +438,8 @@ pub struct GuiState {
     pub files_failed: Option<(PathBuf, String)>,
     /// The running action reads a project's files.
     files_job: bool,
+    /// What an undo said; shown once the files are read again.
+    undo_status: Option<Status>,
     /// The item the running card action is for: its result only changes that item's view.
     card_subject: Option<PathBuf>,
     job: Option<(Job, Instant)>,
@@ -577,6 +579,7 @@ impl GuiState {
             files_cache: Vec::new(),
             files_failed: None,
             files_job: false,
+            undo_status: None,
             card_subject: None,
             job: None,
             subject: None,
@@ -1136,6 +1139,68 @@ impl GuiState {
         }
     }
 
+    /// The selected project's files, when they were read for it.
+    pub fn files_here(&self) -> Option<&FilesView> {
+        let Some(Form::Build(request)) = &self.form else {
+            return None;
+        };
+        self.files.as_ref().filter(|f| f.project == request.project)
+    }
+
+    /// Asks whether to undo the change to `file` of the selected project; nothing is written
+    /// before the answer.
+    pub fn ask_undo(&mut self, file: &str) {
+        let Some(Form::Build(request)) = &self.form else {
+            return;
+        };
+        self.confirm = Some(Confirm {
+            text: format!("Undo the change to {file}? Your edit is lost."),
+            project: request.project.clone(),
+            destination: None,
+            output: file.to_string(),
+        });
+    }
+
+    /// The undo question waiting for the selected project, if any.
+    pub fn undo_question(&self) -> Option<&Confirm> {
+        let Some(Form::Build(request)) = &self.form else {
+            return None;
+        };
+        self.confirm
+            .as_ref()
+            .filter(|c| c.destination.is_none() && c.project == request.project)
+    }
+
+    /// The user agreed: puts the file back through the tools that hold its original, says what
+    /// happened and reads the files again.
+    pub fn confirm_undo(&mut self) {
+        let Some(confirm) = self.undo_question().cloned() else {
+            return;
+        };
+        self.confirm = None;
+        let line = match citrustool::front::undo::undo_change(&confirm.project, &confirm.output) {
+            Ok(line) => Status::Info(line.trim().to_string()),
+            Err(err) => Status::Error(err),
+        };
+        self.status = Some(line.clone());
+        self.refresh_files();
+        // the re-read's own status line would replace this one
+        if self.files_job {
+            self.undo_status = Some(line);
+        } else {
+            // it ended at once, or did not start
+            self.status = Some(line);
+        }
+    }
+
+    /// The user kept the change.
+    pub fn cancel_undo(&mut self) {
+        if self.undo_question().is_some() {
+            self.confirm = None;
+            self.status = Some(Status::Info("nothing was undone".into()));
+        }
+    }
+
     /// Setup's "Test connection": logs in to the console's FTP server and out again.
     pub fn test_connection(&mut self) {
         let Some(addr) = self.settings.ftp_addr() else {
@@ -1342,6 +1407,9 @@ impl GuiState {
                 }
                 if files_job {
                     // a Files read only needs its status line: the listing and report stay
+                    if let Some(line) = self.undo_status.take() {
+                        self.status = Some(line);
+                    }
                     return;
                 }
                 self.reselect();

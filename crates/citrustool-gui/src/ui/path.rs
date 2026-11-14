@@ -254,16 +254,167 @@ fn contents(
         card(ui, &card_palette, state, action);
         ui.add_space(12.0);
     }
+    // a project's tool step: what changed since unpacking comes first
+    let tools = *kind == EntryKind::Project && step.actions.contains(&QuickAction::Files);
+    if tools {
+        changes(ui, p, state);
+        ui.add_space(8.0);
+    }
     for action in &step.actions {
         if targets && *action == QuickAction::Mod {
             continue;
         }
-        let text = (targets && *action == QuickAction::Build).then(|| build_text(state));
+        let text = if targets && *action == QuickAction::Build {
+            Some(build_text(state))
+        } else if tools {
+            tool_text(state, *action)
+        } else {
+            None
+        };
         action_row(ui, p, state, *action, text);
     }
     if let Some(action) = open.filter(|_| building.is_none()) {
         ui.add_space(12.0);
         card(ui, &card_palette, state, action);
+    }
+}
+
+/// How many changed files the step lists before "and N more".
+const LISTED: usize = 8;
+
+/// The text of a tool button of a project's step: Files is the way to the whole tree, the tools
+/// show how many of the project's files they handle once the files are read.
+fn tool_text(state: &GuiState, action: QuickAction) -> Option<String> {
+    use citrustool::front::kinds::Category;
+    if action == QuickAction::Files {
+        return Some("Browse the game's files".to_string());
+    }
+    let category = match action {
+        QuickAction::Text => Category::Text,
+        QuickAction::Textures => Category::Texture,
+        QuickAction::Audio => Category::Sound,
+        QuickAction::Models => Category::Model,
+        QuickAction::Elf => Category::Code,
+        _ => return None,
+    };
+    let view = state.files_here()?;
+    let count = citrustool::front::files::flatten(&view.tree)
+        .into_iter()
+        .filter(|node| node.kind.as_ref().is_some_and(|k| k.category == category))
+        .count();
+    Some(format!("{}, {count}", action.label()))
+}
+
+/// `path` cut at its start to at most `max` characters, with an ellipsis.
+fn ellipsised(path: &str, max: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= max {
+        return path.to_string();
+    }
+    let keep = max.saturating_sub(1).max(1);
+    format!(
+        "…{}",
+        chars[chars.len() - keep..].iter().collect::<String>()
+    )
+}
+
+/// What changed since unpacking: a button to read it, or the changed files with Undo.
+fn changes(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+    let muted = p.on_surface_variant;
+    let Some(view) = state.files_here() else {
+        let idle = state.running().is_none();
+        if ui
+            .add_enabled(idle, super::outlined(p, "Show what changed"))
+            .clicked()
+        {
+            state.files_failed = None;
+            state.load_files();
+        }
+        return;
+    };
+    let project = view.project.clone();
+    let changed = view.changed;
+    let files: Vec<String> = citrustool::front::files::flatten(&view.changes)
+        .into_iter()
+        .map(|node| node.path.clone())
+        .collect();
+    if changed == 0 {
+        ui.label(RichText::new("Nothing changed yet.").color(muted));
+        return;
+    }
+    ui.add(
+        egui::Label::new(format!(
+            "{} changed since unpacking",
+            citrustool::deliver::files_text(changed)
+        ))
+        .wrap(),
+    );
+    ui.add_space(4.0);
+    let mono = FontId::new(12.0, FontFamily::Monospace);
+    let glyph = ui.fonts_mut(|f| f.glyph_width(&mono, 'm')).max(1.0);
+    let mut undo = None;
+    for file in files.iter().take(LISTED) {
+        let owner = citrustool::front::undo::undo_owner(&project, file);
+        ui.horizontal(|ui| {
+            let room = (ui.available_width() - 80.0).max(glyph);
+            let shown = ellipsised(file, (room / glyph) as usize);
+            ui.add(egui::Label::new(RichText::new(shown).font(mono.clone())).truncate())
+                .on_hover_text(file);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if owner.is_some() {
+                    if ui.add(super::outlined(p, "Undo")).clicked() {
+                        undo = Some(file.clone());
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Changed outside CitrusTool")
+                            .small()
+                            .color(muted),
+                    );
+                }
+            });
+        });
+    }
+    if files.len() > LISTED {
+        let more = format!("and {} more", files.len() - LISTED);
+        if ui
+            .add(egui::Button::new(RichText::new(more).color(p.primary)).frame(false))
+            .clicked()
+        {
+            if let Some(view) = state.files.as_mut() {
+                view.only_changes = true;
+            }
+            state.choose_action(QuickAction::Files);
+        }
+    }
+    if let Some(file) = undo {
+        state.ask_undo(&file);
+    }
+    if let Some(question) = state.undo_question().cloned() {
+        ui.add_space(8.0);
+        let mut answer = None;
+        Frame::new()
+            .fill(p.container)
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(&question.text).wrap());
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(super::filled(p, "Yes, undo")).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.add(super::outlined(p, "Cancel")).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            Some(true) => state.confirm_undo(),
+            Some(false) => state.cancel_undo(),
+            None => {}
+        }
     }
 }
 
@@ -635,6 +786,139 @@ mod tests {
 
     fn named(action: QuickAction) -> String {
         format!("{} ({})", action.label(), action.key())
+    }
+
+    const A: &str = "0000/romfs/a.txt";
+
+    /// The fixture's project with `A` edited, and an original of it kept by CitrusTool-Texture.
+    fn changed_with_original(f: &Fixture) {
+        let project = f.dir.path().join("project");
+        std::fs::write(project.join(A), b"edited").unwrap();
+        let original = project.join(citrustool_texture::project::ORIGINALS).join(A);
+        std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+        std::fs::write(original, b"as unpacked").unwrap();
+    }
+
+    /// A project of the fixture, selected, with its files read.
+    fn read(f: &Fixture) -> Harness<'static, GuiState> {
+        let mut state = state_at(f, "project/");
+        state.sync_form();
+        state.load_files();
+        state.tick();
+        assert!(state.files_here().is_some());
+        wide(state, egui::ThemePreference::Dark)
+    }
+
+    fn button(h: &Harness<'_, GuiState>, label: &str) -> bool {
+        h.query_by_role_and_label(egui::accesskit::Role::Button, label)
+            .is_some()
+    }
+
+    #[test]
+    fn unread_project_offers_show_what_changed_and_starts_no_job() {
+        let f = fixture();
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        let mut h = wide(state, egui::ThemePreference::Dark);
+        assert!(h.state().running().is_none());
+        assert!(h.state().files_here().is_none());
+        // no counts while the view is unread
+        assert!(!painted(&h, "      Textures, 0", None));
+        assert!(painted(&h, "      Browse the game's files", None));
+        assert!(
+            step(&h, 2).contains_rect(
+                h.get_by_role_and_label(egui::accesskit::Role::Button, "Show what changed")
+                    .rect()
+            )
+        );
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Show what changed")
+            .click();
+        h.run();
+        h.state_mut().tick();
+        h.run();
+        assert!(h.state().files_here().is_some());
+        h.get_by_label("Nothing changed yet.");
+        assert!(!button(&h, "Show what changed"));
+        // the tools show their counts now
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Text (W)");
+        assert!(painted(&h, "      Textures, 0", None));
+    }
+
+    #[test]
+    fn nothing_changed_says_so() {
+        let f = fixture();
+        let h = read(&f);
+        h.get_by_label("Nothing changed yet.");
+        assert!(!button(&h, "Undo"));
+    }
+
+    #[test]
+    fn changes_list_with_undo() {
+        let f = fixture();
+        changed_with_original(&f);
+        let mut h = read(&f);
+        h.get_by_label("1 file changed since unpacking");
+        h.get_by_label(A);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Undo")
+            .click();
+        h.run();
+        h.get_by_label("Undo the change to 0000/romfs/a.txt? Your edit is lost.");
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Yes, undo")
+            .click();
+        h.run();
+        h.state_mut().tick();
+        h.run();
+        let project = f.dir.path().join("project");
+        assert_eq!(std::fs::read(project.join(A)).unwrap(), b"as unpacked");
+        assert!(h.state().confirm.is_none());
+        assert!(matches!(&h.state().status,
+            Some(crate::state::Status::Info(t)) if t.contains("restored")));
+    }
+
+    #[test]
+    fn undo_asks_first() {
+        let f = fixture();
+        changed_with_original(&f);
+        let mut h = read(&f);
+        let project = f.dir.path().join("project");
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Undo")
+            .click();
+        h.run();
+        assert_eq!(std::fs::read(project.join(A)).unwrap(), b"edited");
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel")
+            .click();
+        h.run();
+        assert_eq!(std::fs::read(project.join(A)).unwrap(), b"edited");
+        assert!(h.state().confirm.is_none());
+    }
+
+    #[test]
+    fn a_change_without_original_has_no_undo() {
+        let f = fixture();
+        std::fs::write(f.dir.path().join("project").join(A), b"edited").unwrap();
+        let h = read(&f);
+        h.get_by_label("1 file changed since unpacking");
+        h.get_by_label("Changed outside CitrusTool");
+        assert!(!button(&h, "Undo"));
+    }
+
+    #[test]
+    fn more_than_eight_changes_open_files_with_only_changes() {
+        let f = fixture();
+        let dir = f.dir.path().join("project/0000/romfs");
+        for n in 0..10 {
+            std::fs::write(dir.join(format!("extra{n}.bin")), b"new").unwrap();
+        }
+        let mut h = read(&f);
+        let changed = h.state().files_here().unwrap().changed;
+        assert!(changed > 8, "{changed}");
+        h.get_by_label(&format!("and {} more", changed - 8)).click();
+        h.run();
+        h.state_mut().tick();
+        h.run();
+        assert_eq!(h.state().pane, Pane::Job);
+        assert_eq!(h.state().action, Some(QuickAction::Files));
+        assert!(h.state().files_here().unwrap().only_changes);
     }
 
     #[test]
