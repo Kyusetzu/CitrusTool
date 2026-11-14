@@ -80,7 +80,7 @@ pub fn palette(theme: Theme) -> Palette {
             container_low: Look::GLASS,
             container: Color32::from_white_alpha(10),
             container_high: Color32::from_white_alpha(18),
-            container_highest: Color32::from_white_alpha(31),
+            container_highest: Color32::from_white_alpha(28),
             on_surface: Look::TEXT,
             on_surface_variant: Look::MUTED,
             outline: grey(0x91),
@@ -405,6 +405,17 @@ mod tests {
         c.r() == c.g() && c.g() == c.b()
     }
 
+    /// A translucent (premultiplied) veil composited over an opaque colour.
+    fn veil_over(veil: Color32, under: Color32) -> Color32 {
+        let k = 1.0 - f32::from(veil.a()) / 255.0;
+        let mix = |v: u8, u: u8| (f32::from(v) + f32::from(u) * k).round().min(255.0) as u8;
+        Color32::from_rgb(
+            mix(veil.r(), under.r()),
+            mix(veil.g(), under.g()),
+            mix(veil.b(), under.b()),
+        )
+    }
+
     const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
 
     #[test]
@@ -419,7 +430,15 @@ mod tests {
                 p.container_highest,
             ];
             let texts = [p.on_surface, p.on_surface_variant, p.error, p.warn, p.ok];
+            // a translucent veil is measured over the worst case: the lightest ground pixel
+            // under the glass
+            let under = crate::look::worst_case::lightest_under_glass(1024);
             for surface in surfaces {
+                let surface = if surface.a() == 255 || surface.a() == 0 {
+                    surface
+                } else {
+                    veil_over(surface, under)
+                };
                 for text in texts {
                     let ratio = contrast(text, surface);
                     assert!(
@@ -518,7 +537,7 @@ mod tests {
         assert_eq!(v.panel_fill, Color32::TRANSPARENT);
         assert_eq!(v.window_fill, Look::GLASS_ON_GROUND);
         assert_eq!(v.override_text_color, None);
-        assert_eq!(v.selection.bg_fill, Color32::from_white_alpha(31));
+        assert_eq!(v.selection.bg_fill, Color32::from_white_alpha(28));
     }
 
     #[test]

@@ -9,8 +9,6 @@ use crate::look::{self, Look};
 
 /// Logical size of one ground or grain tile in points.
 const TILE: f32 = 512.0;
-/// The fixed seed of the ground tile, so the ground looks the same on every start.
-const GROUND_SEED: u32 = 0x00C1_7205;
 /// The fixed seed of the grain tile.
 const GRAIN_SEED: u32 = 0x0009_AA17;
 
@@ -63,6 +61,12 @@ pub(super) fn cached_ground(ctx: &Context) -> Option<TextureHandle> {
     cached_tile(ctx, "citrus-ground")
 }
 
+/// A cached tile by name, for tests.
+#[cfg(test)]
+pub(super) fn cached_tile_for_test(ctx: &Context, name: &str) -> Option<TextureHandle> {
+    cached_tile(ctx, name)
+}
+
 /// Physical pixels of one tile at the current density.
 fn tile_px(ctx: &Context) -> usize {
     (TILE * ctx.pixels_per_point()).round().max(1.0) as usize
@@ -96,15 +100,24 @@ fn tile_texture(
 
 /// The ground texture for the current pixel density.
 pub(super) fn ground_texture(ctx: &Context) -> TextureHandle {
-    tile_texture(ctx, "citrus-ground", look::ground_tile, GROUND_SEED)
+    tile_texture(ctx, "citrus-ground", look::ground_tile, look::GROUND_SEED)
 }
 
-/// Draws `tile` repeatedly over `rect`, one tile (`size` points) per step from its top-left corner.
-fn tile_over(painter: &Painter, tile: &TextureHandle, size: f32, rect: Rect, tint: Color32) {
+/// Draws `tile` over `rect` on a grid of `size`-point cells that starts at `origin`, so the tiles
+/// land on the same whole physical pixels wherever `rect` lies.
+fn tile_over(
+    painter: &Painter,
+    tile: &TextureHandle,
+    size: f32,
+    origin: Pos2,
+    rect: Rect,
+    tint: Color32,
+) {
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    let mut y = rect.top();
+    let first = |from: f32, o: f32| o + ((from - o) / size).floor() * size;
+    let mut y = first(rect.top(), origin.y);
     while y < rect.bottom() {
-        let mut x = rect.left();
+        let mut x = first(rect.left(), origin.x);
         while x < rect.right() {
             let cell = Rect::from_min_size(pos2(x, y), vec2(size, size));
             painter.image(tile.id(), cell, uv, tint);
@@ -138,7 +151,14 @@ pub(super) fn paint_ground(ctx: &Context) {
     let screen = ctx.content_rect();
     let painter = ctx.layer_painter(LayerId::background());
     let tile = ground_texture(ctx);
-    tile_over(&painter, &tile, tile_points(ctx), screen, Color32::WHITE);
+    tile_over(
+        &painter,
+        &tile,
+        tile_points(ctx),
+        screen.min,
+        screen,
+        Color32::WHITE,
+    );
     // 3 px wide at 5 % white
     let wall = Stroke::new(3.0, Color32::from_white_alpha(13));
     for points in walls(screen) {
@@ -146,9 +166,17 @@ pub(super) fn paint_ground(ctx: &Context) {
     }
 }
 
-/// Lays the grain tile over `rect` at 5 %, clipped to it. Panels and bars call this.
+/// Lays the grain tile over `rect` at 5 %, clipped to it, on the screen's tile grid. Panels and bars call this.
 pub(super) fn grain(ui: &Ui, rect: Rect) {
     let tile = tile_texture(ui.ctx(), "citrus-grain", look::grain_tile, GRAIN_SEED);
     let painter = ui.painter().with_clip_rect(rect);
-    tile_over(&painter, &tile, tile_points(ui.ctx()), rect, Color32::WHITE);
+    let origin = ui.ctx().content_rect().min;
+    tile_over(
+        &painter,
+        &tile,
+        tile_points(ui.ctx()),
+        origin,
+        rect,
+        Color32::WHITE,
+    );
 }

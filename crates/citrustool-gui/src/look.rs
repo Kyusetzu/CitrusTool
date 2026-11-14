@@ -12,6 +12,9 @@ const JUICE_LAYER: f32 = 0.10;
 const JUICE_STROKE: f32 = 1.0;
 const JUICE_FILL: f32 = 0.025;
 
+/// The fixed seed of the ground tile, so the ground looks the same on every start.
+pub(crate) const GROUND_SEED: u32 = 0x00C1_7205;
+
 /// Colour, radius and shadow tokens of the dark look.
 pub struct Look;
 
@@ -220,8 +223,38 @@ pub fn grain_tile(px: usize, seed: u32) -> ColorImage {
     ColorImage::new([px, px], pixels)
 }
 
+/// Test helpers shared with the theme tests: the worst-case surface text sits on in dark.
+#[cfg(test)]
+pub(crate) mod worst_case {
+    use super::*;
+
+    fn lum(c: Color32) -> f32 {
+        0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b())
+    }
+
+    /// `GLASS` composited over an opaque `bg`.
+    pub(crate) fn glass_over(bg: Color32) -> Color32 {
+        let a = f32::from(Look::GLASS.a()) / 255.0;
+        let g = Look::GLASS.to_srgba_unmultiplied();
+        let mix = |t: u8, b: u8| (f32::from(t) * a + f32::from(b) * (1.0 - a)).round() as u8;
+        Color32::from_rgb(mix(g[0], bg.r()), mix(g[1], bg.g()), mix(g[2], bg.b()))
+    }
+
+    /// The lightest pixel of the shipped ground tile at `px`, under the glass.
+    pub(crate) fn lightest_under_glass(px: usize) -> Color32 {
+        let img = ground_tile(px, GROUND_SEED);
+        let lightest = *img
+            .pixels
+            .iter()
+            .max_by(|a, b| lum(**a).total_cmp(&lum(**b)))
+            .unwrap();
+        glass_over(lightest)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::worst_case::*;
     use super::*;
 
     fn lum(c: Color32) -> f32 {
@@ -279,29 +312,17 @@ mod tests {
         assert!(var.sqrt() >= 4.0, "std {}", var.sqrt());
     }
 
-    fn glass_over(bg: Color32) -> Color32 {
-        let a = f32::from(Look::GLASS.a()) / 255.0;
-        let g = Look::GLASS.to_srgba_unmultiplied();
-        let g = Color32::from_rgb(g[0], g[1], g[2]);
-        let mix = |t: u8, b: u8| (f32::from(t) * a + f32::from(b) * (1.0 - a)).round() as u8;
-        Color32::from_rgb(mix(g.r(), bg.r()), mix(g.g(), bg.g()), mix(g.b(), bg.b()))
-    }
-
     #[test]
     fn text_meets_aa_on_the_lightest_ground() {
-        let img = ground_tile(256, 3);
-        let lightest = *img
-            .pixels
-            .iter()
-            .max_by(|a, b| lum(**a).total_cmp(&lum(**b)))
-            .unwrap();
-        let under = glass_over(lightest);
-        assert!(contrast(Look::TEXT, under) >= 4.5);
-        assert!(
-            contrast(Look::MUTED, under) >= 4.5,
-            "{}",
-            contrast(Look::MUTED, under)
-        );
+        for px in [256, 512, 1024] {
+            let under = lightest_under_glass(px);
+            assert!(contrast(Look::TEXT, under) >= 4.5, "px {px}");
+            assert!(
+                contrast(Look::MUTED, under) >= 4.5,
+                "px {px}: {}",
+                contrast(Look::MUTED, under)
+            );
+        }
     }
 
     #[test]

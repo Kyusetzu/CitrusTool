@@ -293,7 +293,9 @@ fn top_grain(ui: &Ui, dark: bool, inner: Margin, radius: f32) {
 /// shadow and margin.
 pub(super) fn sheet_frame(ui: &Ui, p: &Palette) -> Frame {
     if ui.visuals().dark_mode {
-        return ground::glass(ground::Glass::Window);
+        // opaque: the modal backdrop is dim, not opaque, so translucent glass would let the
+        // panel text behind it ghost through
+        return ground::glass(ground::Glass::Window).fill(crate::look::Look::GLASS_ON_GROUND);
     }
     Frame::new()
         .fill(p.container_high)
@@ -565,6 +567,52 @@ pub(crate) mod tests {
             expert_fill(&theme::palette(egui::Theme::Dark), true, dark),
             Look::GLASS_ON_GROUND
         );
+    }
+
+    #[test]
+    fn dark_sheets_are_opaque_and_light_sheets_keep_their_fill() {
+        use crate::{look::Look, theme};
+        for (t, dark) in [(egui::Theme::Dark, true), (egui::Theme::Light, false)] {
+            let p = theme::palette(t);
+            let mut fill = None;
+            let mut h = Harness::builder()
+                .with_context_setup(move |ctx| theme::install_style(ctx, t.into()))
+                .build_ui(|ui| fill = Some(sheet_frame(ui, &p).fill));
+            h.ctx.set_theme(t);
+            h.step();
+            h.step();
+            drop(h);
+            let fill = fill.unwrap();
+            if dark {
+                assert_eq!(fill, Look::GLASS_ON_GROUND, "dark sheet is see-through");
+            } else {
+                assert_eq!(fill, theme::palette(t).container_high);
+            }
+        }
+    }
+
+    #[test]
+    fn grain_tiles_from_the_screen_origin_on_a_fractional_density() {
+        let f = fixture();
+        let mut h = harness(state_at(&f, ".."));
+        h.set_pixels_per_point(1.25);
+        h.run();
+        let grain = ground::cached_tile_for_test(&h.ctx, "citrus-grain").expect("grain is made");
+        let size = ground::tile_points(&h.ctx);
+        let origin = h.ctx.content_rect().min;
+        let mins: Vec<_> = ground_meshes(&h, grain.id())
+            .iter()
+            .map(|r| r.min)
+            .collect();
+        assert!(!mins.is_empty());
+        // every grain tile sits a whole number of tiles from the screen origin, so its pixels
+        // land on whole physical pixels
+        for m in mins {
+            for (v, o) in [(m.x, origin.x), (m.y, origin.y)] {
+                let k = (v - o) / size;
+                assert!((k - k.round()).abs() < 1e-3, "tile at {m:?}");
+            }
+        }
     }
 
     #[test]
@@ -1337,6 +1385,24 @@ pub(crate) mod tests {
             ("game".into(), Some("Project · Game · v2.3.0".into()))
         );
         assert_eq!(texts("sub/"), ("sub/".into(), None));
+        // the library rows join the parts with commas, never the middle dot
+        let library = |name: &str| {
+            list::library_texts(
+                state
+                    .listing
+                    .entries
+                    .iter()
+                    .find(|e| e.name == name)
+                    .unwrap(),
+            )
+            .1
+        };
+        assert_eq!(
+            library("project/").as_deref(),
+            Some("Project, Game, v2.3.0")
+        );
+        let detail = library("game.cia").unwrap();
+        assert!(detail.contains(", ") && !detail.contains('·'), "{detail}");
         let harness = harness(state);
         assert!(harness.query_by_label("CIA").is_none());
     }
