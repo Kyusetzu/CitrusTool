@@ -45,7 +45,9 @@ fn real_msbp_catalogue() {
         catalogue.styles.len(),
         catalogue.colors.len()
     );
-    assert!(!catalogue.groups.is_empty() && tags > 0);
+    // shipped 3DS MSBPs (ACNL, HHD) hold only CLR1, CLB1 and CTI1: no tag, attribute or style
+    // tables, so the catalogue has colours and nothing else
     assert!(catalogue.groups.iter().all(|g| !g.name.is_empty()));
+    assert!(catalogue.sections.iter().any(|s| &s.magic == b"CTI1"));
     assert_eq!(catalogue.colors, msbp::colors(&bytes).unwrap());
 }
