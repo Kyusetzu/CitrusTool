@@ -111,7 +111,9 @@ pub struct Replace {
     pub with: String,
 }
 
-/// `markup` with every match outside its tags replaced, and how many were.
+/// `markup` with every match outside its tags replaced, and how many were. Each text piece
+/// between tags is searched on its own, so `^` and `$` anchor at a tag as at the message's
+/// start and end; empty matches are skipped (neither counted nor replaced).
 pub fn replace_in(markup: &str, r: &Replace) -> Result<(String, usize), String> {
     if r.pattern.is_empty() {
         return Err("there is nothing to look for".into());
@@ -135,17 +137,29 @@ pub fn replace_in(markup: &str, r: &Replace) -> Result<(String, usize), String> 
                 markup: as_written,
                 text,
             } => {
-                let found = re.find_iter(&text).count();
+                // an empty match (`^`, `$`, `\b`, `x*` between letters) replaces nothing
+                let mut replaced = String::with_capacity(text.len());
+                let mut last = 0;
+                let mut found = 0;
+                for caps in re.captures_iter(&text) {
+                    let Some(m) = caps.get(0).filter(|m| !m.is_empty()) else {
+                        continue;
+                    };
+                    found += 1;
+                    replaced.push_str(&text[last..m.start()]);
+                    if r.regex {
+                        caps.expand(&r.with, &mut replaced);
+                    } else {
+                        replaced.push_str(&r.with);
+                    }
+                    last = m.end();
+                }
                 if found == 0 {
                     out.push_str(as_written);
                     continue;
                 }
+                replaced.push_str(&text[last..]);
                 count += found;
-                let replaced = if r.regex {
-                    re.replace_all(&text, r.with.as_str())
-                } else {
-                    re.replace_all(&text, regex::NoExpand(&r.with))
-                };
                 for c in replaced.chars() {
                     match c {
                         '{' => out.push_str("{{"),
@@ -398,6 +412,36 @@ mod tests {
             replace_in("x", &plain("", "y")).is_err(),
             "an empty pattern"
         );
+    }
+
+    #[test]
+    fn replace_ignores_empty_matches() {
+        for pattern in ["^", "$", r"\b", "x*", "()"] {
+            let r = Replace {
+                pattern: pattern.into(),
+                regex: true,
+                with: "#".into(),
+                ..Replace::default()
+            };
+            let (out, n) = replace_in("ab cd{t}ef", &r).unwrap();
+            assert_eq!((out.as_str(), n), ("ab cd{t}ef", 0), "{pattern}");
+        }
+        // `^` and `$` anchor at each text piece between tags
+        let r = Replace {
+            pattern: "^a|f$".into(),
+            regex: true,
+            with: "#".into(),
+            ..Replace::default()
+        };
+        assert_eq!(replace_in("ab{t}af", &r).unwrap(), ("#b{t}##".into(), 3));
+        // a pattern that can be empty still replaces where it is not
+        let r = Replace {
+            pattern: "x*".into(),
+            regex: true,
+            with: "#".into(),
+            ..Replace::default()
+        };
+        assert_eq!(replace_in("axxb", &r).unwrap(), ("a#b".into(), 1));
     }
 
     #[test]

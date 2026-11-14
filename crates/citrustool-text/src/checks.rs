@@ -17,7 +17,7 @@ pub enum Rule {
     BoxWidth,
     /// A page with more lines than the box, so the game turns a short rest onto a page of its own.
     BoxLines,
-    /// An answer of a choice menu wider than the box.
+    /// An answer of a choice menu wider than the menu (only where the profile states its width).
     ChoiceWidth,
     /// A character the class's font has no glyph for.
     MissingGlyph,
@@ -25,7 +25,7 @@ pub enum Rule {
     LabelEmpty,
     /// A label a message before already has.
     LabelDuplicate,
-    /// A label with characters outside `A-Z a-z 0-9 _`.
+    /// A label with characters LBL1 cannot hold as written: non-ASCII or control characters.
     LabelChars,
     /// A tag the project's MSBP does not list.
     UnknownTag,
@@ -33,12 +33,12 @@ pub enum Rule {
     FileSize,
 }
 
-/// One broken rule: where (part and message index; a file-wide rule names message 0 of part
-/// 0) and what.
+/// One broken rule: where (part and message index; both `None` for a file-wide rule such as
+/// [`Rule::FileSize`]) and what.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Violation {
-    pub part: usize,
-    pub message: usize,
+    pub part: Option<usize>,
+    pub message: Option<usize>,
     pub rule: Rule,
     pub detail: String,
 }
@@ -101,8 +101,8 @@ pub fn check(
         for (message, m) in msbt.messages.iter().enumerate() {
             let mut add = |rule: Rule, detail: String| {
                 found.push(Violation {
-                    part,
-                    message,
+                    part: Some(part),
+                    message: Some(message),
                     rule,
                     detail,
                 })
@@ -160,8 +160,8 @@ pub fn check(
             out.insert(
                 0,
                 Violation {
-                    part: 0,
-                    message: 0,
+                    part: None,
+                    message: None,
                     rule: Rule::FileSize,
                     detail: format!(
                         "the file is {size} bytes; the game keeps {limit} bytes for it"
@@ -173,9 +173,9 @@ pub fn check(
     out
 }
 
-/// The text box rules of one message: its lines and pages up to a choice menu, then the menu's
-/// answers (one per line after the menu tag; how wide the game's menu is, is not known, so the
-/// box's width stands in).
+/// The text box rules of one message: its lines and pages; with a choice width (and the tags that
+/// open a menu) stated, the lines after a menu tag are its answers, measured against that width
+/// alone. Without one, the answers are lines like any other.
 fn fit_rules(
     tokens: &[Token],
     profile: &Profile,
@@ -183,12 +183,15 @@ fn fit_rules(
     font: &FontWidths,
     add: &mut dyn FnMut(Rule, String),
 ) {
-    let choice = tokens.iter().position(|t| {
-        matches!(t, Token::Tag { group, kind, .. }
-            if profile.tag(*group, *kind).is_some_and(|n| n.name.starts_with("choice")))
+    let choice = text_box.choice_width.and_then(|width| {
+        let at = tokens.iter().position(|t| {
+            matches!(t, Token::Tag { group, kind, .. }
+                if text_box.choice_tags.contains(&(*group, *kind)))
+        })?;
+        Some((at, width))
     });
     let (body, answers) = match choice {
-        Some(at) => (&tokens[..at], &tokens[at + 1..]),
+        Some((at, _)) => (&tokens[..at], &tokens[at + 1..]),
         None => (tokens, &[][..]),
     };
     let fit = measure(body, profile, text_box, font);
@@ -231,9 +234,10 @@ fn fit_rules(
             }
         }
     }
-    if !answers.is_empty() {
+    if let Some((_, width)) = choice.filter(|_| !answers.is_empty()) {
         let unpaged = TextBox {
             lines: None,
+            width,
             ..text_box.clone()
         };
         let fit = measure(answers, profile, &unpaged, font);
@@ -258,7 +262,7 @@ fn fit_rules(
     }
 }
 
-/// LibMessageStudio labels: present once a file labels any message, unique, `A-Z a-z 0-9 _`.
+/// LibMessageStudio labels: present once a file labels any message, unique, printable ASCII.
 fn label_rules(labels: &[Option<String>], part: usize, found: &mut Vec<Violation>) {
     if labels.iter().all(Option::is_none) {
         return;
@@ -267,8 +271,8 @@ fn label_rules(labels: &[Option<String>], part: usize, found: &mut Vec<Violation
     for (message, label) in labels.iter().enumerate() {
         let mut add = |rule: Rule, detail: String| {
             found.push(Violation {
-                part,
-                message,
+                part: Some(part),
+                message: Some(message),
                 rule,
                 detail,
             })
@@ -284,12 +288,14 @@ fn label_rules(labels: &[Option<String>], part: usize, found: &mut Vec<Violation
                 }
                 let bad: String = label
                     .chars()
-                    .filter(|c| !(c.is_ascii_alphanumeric() || *c == '_'))
+                    .filter(|c| !c.is_ascii() || c.is_ascii_control())
                     .collect();
                 if !bad.is_empty() {
                     add(
                         Rule::LabelChars,
-                        format!("the label {label} holds {bad:?}; labels take A-Z, a-z, 0-9 and _"),
+                        format!(
+                            "the label {label:?} holds {bad:?}; labels store printable ASCII only"
+                        ),
                     );
                 }
             }

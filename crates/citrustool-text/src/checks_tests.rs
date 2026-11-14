@@ -28,7 +28,10 @@ fn file(markups: &[&str]) -> TextFile {
 }
 
 fn rules(found: &[Violation]) -> Vec<(usize, Rule)> {
-    found.iter().map(|v| (v.message, v.rule)).collect()
+    found
+        .iter()
+        .map(|v| (v.message.expect("a message rule"), v.rule))
+        .collect()
 }
 
 fn run(
@@ -79,14 +82,38 @@ fn box_lines_leave_a_short_page() {
     assert!(run(&f, acnl(), letter, Some(&font)).is_empty());
 }
 
+/// The ACNL profile with a dialogue box that states a choice menu width and menu tag.
+fn with_choice_width(width: u32) -> Profile {
+    let mut p = acnl().clone();
+    let dialogue = p.classes.iter_mut().find(|c| c.id == "dialogue").unwrap();
+    let text_box = dialogue.text_box.as_mut().unwrap();
+    text_box.choice_width = Some(width);
+    text_box.choice_tags = vec![(15, 0)];
+    p
+}
+
 #[test]
-fn choice_answers_are_measured_on_their_own() {
+fn choice_width_only_with_a_stated_width() {
     let font = font();
-    let wide = format!("pick one{{choice_2}}\n{}\nno", "a".repeat(33));
+    let wide = format!("pick one{{choice_2}}\n{}\nno", "a".repeat(12));
     let f = file(&[&wide, "pick{choice_2}\nyes\nno"]);
-    let found = check(&f, TALK, acnl(), Some(&font), None, None);
+    // no profile states a choice width today: answers are lines like any other
+    assert!(run(&f, acnl(), TALK, Some(&font)).is_empty());
+    let long = format!("pick{{choice_2}}\n{}", "a".repeat(33));
+    assert_eq!(
+        run(&file(&[&long]), acnl(), TALK, Some(&font)),
+        vec![(0, Rule::BoxWidth)]
+    );
+    // with one, the answers after the menu tag are measured against it
+    let p = with_choice_width(100);
+    let found = check(&f, TALK, &p, Some(&font), None, None);
     assert_eq!(rules(&found), vec![(0, Rule::ChoiceWidth)]);
     assert!(found[0].detail.contains("answer 1"), "{}", found[0].detail);
+    assert!(
+        found[0].detail.contains("120 px of 100"),
+        "{}",
+        found[0].detail
+    );
 }
 
 #[test]
@@ -116,14 +143,15 @@ fn missing_glyph_found() {
 
 #[test]
 fn labels_empty_duplicate_and_chars() {
-    let mut f = file(&["", "", "", "", "", ""]);
+    let mut f = file(&["", "", "", "", "", "", ""]);
     f.parts[0].labels = vec![
         Some("ok_1".into()),
         Some(String::new()),
         Some("ok_1".into()),
-        Some("bad-label".into()),
+        Some("bad\u{e9}".into()),
         None,
-        Some("Fine_09".into()),
+        Some("Fine_09-a.b@c".into()),
+        Some("tab\there".into()),
     ];
     assert_eq!(
         run(&f, acnl(), "Script/Str/B.umsbt", None),
@@ -132,10 +160,11 @@ fn labels_empty_duplicate_and_chars() {
             (2, Rule::LabelDuplicate),
             (3, Rule::LabelChars),
             (4, Rule::LabelEmpty),
+            (6, Rule::LabelChars),
         ]
     );
     // a file without labels breaks no label rule
-    f.parts[0].labels = vec![None; 6];
+    f.parts[0].labels = vec![None; 7];
     assert!(run(&f, acnl(), "Script/Str/B.umsbt", None).is_empty());
 }
 
@@ -171,7 +200,11 @@ fn file_size_over_limit() {
     let f = file(&["abc"]);
     let size = f.to_bytes().len() as u64;
     let over = check(&f, TALK, acnl(), None, None, Some(size - 1));
-    assert_eq!(rules(&over), vec![(0, Rule::FileSize)]);
+    assert_eq!(over.len(), 1);
+    assert_eq!(
+        (over[0].part, over[0].message, over[0].rule),
+        (None, None, Rule::FileSize)
+    );
     assert!(over[0].detail.contains(&size.to_string()));
     assert!(check(&f, TALK, acnl(), None, None, Some(size)).is_empty());
 }

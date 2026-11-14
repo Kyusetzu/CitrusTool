@@ -188,6 +188,8 @@ mod tests {
             lines,
             width,
             font: String::new(),
+            choice_width: None,
+            choice_tags: Vec::new(),
         };
         measure(&tokens, p, &text_box, &font())
     }

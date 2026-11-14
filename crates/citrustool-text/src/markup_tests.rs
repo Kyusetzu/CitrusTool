@@ -180,9 +180,45 @@ fn raw_errors_say_where() {
         ("[1.70000]", 1),
         ("[/1.2:00]", 1),
         ("a\u{e}", 2),
+        ("[+1.2]", 1),
+        ("[1.+2]", 1),
+        ("[/+1.2]", 1),
     ] {
         let err = parse_raw(bad).unwrap_err();
         assert_eq!((err.line, err.column), (1, column), "{bad}: {err}");
     }
     assert_eq!(parse_raw("a\n[").unwrap_err().line, 2);
+}
+
+#[test]
+fn raw_form_rebuilds_a_file_byte_for_byte() {
+    use crate::lms::TextFile;
+    use crate::testing::{Piece, message, msbt_raw, umsbt_bytes};
+    let part = msbt_raw(
+        Some(&["a", "b", "c"]),
+        &[
+            message(&[
+                Piece::T("x [y] {z}\n"),
+                Piece::Tag(0, 3, &[2, 0]),
+                Piece::End(0, 3),
+            ]),
+            message(&[
+                Piece::Tag(9, 9, &[1, 2, 3]),
+                Piece::T("\u{e9}"),
+                Piece::Tag(0, 4, &[]),
+            ]),
+            message(&[]),
+        ],
+        &[],
+    );
+    let bytes = umsbt_bytes(&[part.clone(), part]);
+    let mut file = TextFile::parse(&bytes, true).unwrap();
+    for message in file.parts.iter_mut().flat_map(|p| p.messages.iter_mut()) {
+        let tokens = parse_raw(&print_raw(message.tokens())).unwrap();
+        // through other tokens first, so the file is written from the tokens
+        message.set_tokens(vec![Token::Text("\u{1}".into())]);
+        message.set_tokens(tokens);
+        assert!(message.is_edited());
+    }
+    assert_eq!(file.to_bytes(), bytes);
 }

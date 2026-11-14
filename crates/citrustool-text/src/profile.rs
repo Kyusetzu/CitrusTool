@@ -12,6 +12,12 @@ pub struct TextBox {
     pub width: u32,
     /// The font the widths come from, RomFS-relative.
     pub font: String,
+    /// The widest answer of a choice menu, in pixels at 100 %; no profile states one yet.
+    #[serde(default)]
+    pub choice_width: Option<u32>,
+    /// The tags that open a choice menu: the lines after one are its answers.
+    #[serde(default)]
+    pub choice_tags: Vec<(u16, u16)>,
 }
 
 /// A kind of file: its label and whether CitrusTool-Text edits it.

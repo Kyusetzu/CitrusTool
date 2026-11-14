@@ -435,6 +435,7 @@ pub fn parse_raw(text: &str) -> Result<Vec<Token>, MarkupError> {
 fn parse_raw_tag(body: &str) -> Result<Token, String> {
     let numbers = |head: &str| -> Result<(u16, u16), String> {
         head.split_once('.')
+            .filter(|(g, k)| [g, k].iter().all(|n| n.bytes().all(|b| b.is_ascii_digit())))
             .and_then(|(g, k)| Some((g.parse().ok()?, k.parse().ok()?)))
             .ok_or_else(|| format!("`{head}` is not group.type (two numbers 0 to 65535)"))
     };
