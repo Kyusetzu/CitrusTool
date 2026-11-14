@@ -345,7 +345,7 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
         ),
         (View::Layout, false) => (
             "Layouts",
-            "The simple view draws the screen stored in the file and plays its animations. You can change the background, save a picture or an animation, and use Restore original. Edits are made in the expert view.",
+            "The simple view draws the screen stored in the file and plays its animations, with Play and Loop. Save picture and Save animation write images to disk, and Restore original brings the first version back. The background, outlines and edits are in the expert view.",
         ),
         (View::Layout, true) => (
             "Layouts, expert",
@@ -361,7 +361,7 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
         ),
         (View::Model, false) => (
             "Models",
-            "The simple view draws the model, and you can pick an animation, a camera and a view. Save picture, Save animation and Save frames write images to disk. Edits are made in the expert view, and Restore original brings the first version back.",
+            "The simple view draws the model in Material, Clay or Wireframe shading. Choose a target and press Export to write the model with its textures to disk. Animations, cameras, saved pictures, edits and Restore original are in the expert view.",
         ),
         (View::Model, true) => (
             "Models, expert",
@@ -377,7 +377,7 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
         ),
         (View::Code, _) => (
             "Code",
-            "This is the program code of the game, which has no editor. Code for Ghidra exports the ExeFS code as an ELF file, and Module for Ghidra does the same for a CRO module. The project itself stays as it is.",
+            "This is the program code of the game, which has no editor. Code for Ghidra exports the ExeFS code (code.bin) as an ELF file when the project allows it, and Module for Ghidra does the same for a CRO module. The project itself stays as it is.",
         ),
     };
     Explanation { title, body }
