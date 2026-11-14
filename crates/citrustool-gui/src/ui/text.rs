@@ -449,37 +449,32 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         return true;
     };
     let parts = open.file.parts.len();
-    let unsaved = open.unsaved();
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));
-        let mut facts = vec![label.to_string()];
-        if parts > 1 {
-            facts.push(format!("{parts} languages"));
-        }
-        if unsaved > 0 {
-            facts.push(format!("{unsaved} unsaved"));
-        }
-        ui.label(RichText::new(facts.join(", ")).color(p.on_surface_variant));
+    let names: Vec<String> = (0..parts).map(|i| profile.part_name(i)).collect();
+    let list_width = (ui.available_width() * 0.3).clamp(180.0, 300.0);
+    let height = ui.available_height();
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(list_width, height),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_width(list_width);
+                message_list(ui, p, pane);
+            },
+        );
+        ui.add_space(16.0);
+        ui.vertical(|ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("text-simple-editor")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if parts > 1 {
+                        language_chips(ui, p, pane, &names);
+                        ui.add_space(14.0);
+                    }
+                    editor(ui, p, pane);
+                });
+        });
     });
-    if parts > 1 {
-        let names: Vec<String> = (0..parts).map(|i| profile.part_name(i)).collect();
-        let choices: Vec<(usize, &str)> = names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (i, n.as_str()))
-            .collect();
-        if let Some(part) = segmented(ui, p, &choices, Some(open.part))
-            && let Some(open) = pane.open.as_mut()
-        {
-            open.part = part;
-            let count = open.file.parts[part].messages.len();
-            open.index = open.index.min(count.saturating_sub(1));
-        }
-    }
-    ui.add_space(6.0);
-    message_list(ui, p, pane);
-    ui.add_space(8.0);
-    editor(ui, p, pane);
     true
 }
 
@@ -522,39 +517,93 @@ pub(super) fn leave_block(ui: &mut Ui, p: &Palette, pane: &mut TextPane, target:
     }
 }
 
-/// The messages of the selected language, with a filter.
+/// The languages of the file as chips; the chosen one is marked by its outline and weight.
+fn language_chips(ui: &mut Ui, p: &Palette, pane: &mut TextPane, names: &[String]) {
+    let Some(open) = pane.open.as_mut() else {
+        return;
+    };
+    let mut chosen = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for (i, name) in names.iter().enumerate() {
+            let selected = open.part == i;
+            let mut text = RichText::new(name).color(p.on_surface);
+            if selected {
+                text = text.family(FontFamily::Name(MEDIUM.into()));
+            }
+            let chip = egui::Button::selectable(selected, text)
+                .fill(if selected {
+                    p.container_highest
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if selected {
+                        p.outline
+                    } else {
+                        p.outline_variant
+                    },
+                ))
+                .corner_radius(CornerRadius::same(255));
+            if ui.add(chip).clicked() && !selected {
+                chosen = Some(i);
+            }
+        }
+    });
+    if let Some(part) = chosen {
+        open.part = part;
+        let count = open.file.parts[part].messages.len();
+        open.index = open.index.min(count.saturating_sub(1));
+    }
+}
+
+/// The messages of the selected language: how many, a filter, then each with its label (muted)
+/// over its first line.
 fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     let text = pane.text.clone();
     let Some(open) = pane.open.as_mut() else {
         return;
     };
     ui.horizontal(|ui| {
-        let label = ui.label("Filter");
+        let label = ui.label(RichText::new("Find").color(p.on_surface_variant));
         ui.add(
             egui::TextEdit::singleline(&mut open.filter)
-                .hint_text("label or text")
+                .hint_text("Find a message")
                 .desired_width(f32::INFINITY),
         )
         .labelled_by(label.id);
     });
+    let count = open.file.parts[open.part].messages.len();
+    let mut head = match count {
+        1 => "1 message in this file".to_string(),
+        n => format!("{n} messages in this file"),
+    };
+    let unsaved = open.unsaved();
+    if unsaved > 0 {
+        head.push_str(&format!(", {unsaved} unsaved"));
+    }
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(head)
+            .color(p.on_surface_variant)
+            .family(FontFamily::Name(MEDIUM.into())),
+    );
+    ui.add_space(4.0);
     let visible = open.visible(&text).to_vec();
-    let row = ui.spacing().interact_size.y;
+    let row = 50.0;
     let mut chosen = None;
     egui::ScrollArea::vertical()
         .id_salt(("text-messages", &open.path, open.part))
-        .max_height(row * 8.0)
-        .auto_shrink([false, true])
+        .auto_shrink([false, false])
         .show_rows(ui, row, visible.len(), |ui, range| {
-            // one line per row, as show_rows counts them
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for &i in &visible[range] {
                 let label = open.file.parts[open.part].labels[i]
                     .clone()
                     .unwrap_or_else(|| format!("#{i}"));
-                let mark = if open.changed(i) { ", changed" } else { "" };
-                let line = format!("{label}  {}{mark}", open.preview(&text, i));
-                let response = ui.selectable_label(open.index == i, line);
-                if response.clicked() {
+                let first = open.preview(&text, i);
+                let changed = open.changed(i);
+                if message_row(ui, p, &label, &first, changed, open.index == i).clicked() {
                     chosen = Some(i);
                 }
             }
@@ -567,10 +616,95 @@ fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     }
 }
 
-/// The selected message's markup, its fit preview, the original and the buttons.
+/// One message in the list: its label in muted monospace, "changed" beside it when edited,
+/// and its first line below; the chosen one on a lighter row.
+fn message_row(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    first: &str,
+    changed: bool,
+    selected: bool,
+) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), 50.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let mark = if changed { ", changed" } else { "" };
+    let name = format!("{label}  {first}{mark}");
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::accesskit::Role::Button, true, selected, &name)
+    });
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let fill = if selected {
+        p.container_highest
+    } else if response.hovered() {
+        p.container_high
+    } else {
+        Color32::TRANSPARENT
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(12), fill);
+    let inner = rect.shrink2(egui::vec2(12.0, 7.0));
+    let line = |text: &str, font: FontId, color: Color32, width: f32| {
+        let mut job = LayoutJob::single_section(text.to_string(), TextFormat::simple(font, color));
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let note = changed.then(|| {
+        line(
+            "changed",
+            FontId::proportional(11.0),
+            p.on_surface_variant,
+            80.0,
+        )
+    });
+    let room = inner.width() - note.as_ref().map_or(0.0, |g| g.size().x + 8.0);
+    let top = line(label, FontId::monospace(12.0), p.on_surface_variant, room);
+    let low = line(
+        first,
+        FontId::proportional(14.0),
+        p.on_surface,
+        inner.width(),
+    );
+    let top_height = top.size().y;
+    painter.galley(inner.left_top(), top, p.on_surface_variant);
+    if let Some(note) = note {
+        let at = egui::pos2(inner.right() - note.size().x, inner.top());
+        painter.galley(at, note, p.on_surface_variant);
+    }
+    painter.galley(
+        inner.left_top() + egui::vec2(0.0, top_height + 2.0),
+        low,
+        p.on_surface,
+    );
+    response
+}
+
+/// The line under the editor that says what the marks are.
+pub(super) const CODES: &str =
+    "The grey marks are the game's own codes. They stay where they are; you write around them.";
+
+/// The id of the simple editor of a message.
+pub(super) fn editor_id(path: &str, part: usize, index: usize) -> egui::Id {
+    super::text_editor::editor_id(("text-editor", path, part, index))
+}
+
+/// The paper of the text box preview and its ink: the game draws dark text on a light box.
+const PAPER: Color32 = Color32::from_rgb(0xF4, 0xF1, 0xEA);
+const PAPER_INK: Color32 = Color32::from_rgb(0x2A, 0x26, 0x22);
+const PAPER_MUTED: Color32 = Color32::from_rgb(0x6B, 0x65, 0x5E);
+const PAPER_CHIP: Color32 = Color32::from_rgb(0xE2, 0xDD, 0xD2);
+/// The warn tone on the paper, dark enough to read.
+const PAPER_WARN: Color32 = Color32::from_rgb(0x9A, 0x4A, 0x00);
+
+/// The selected message's label, the chip editor, the text box preview with the fit, and the
+/// buttons.
 fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     let text = pane.text.clone();
     let fit = pane.fit();
+    let lines = pane.box_lines();
+    let colors = pane.colors().to_vec();
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -582,60 +716,43 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     let label = open.file.parts[part].labels[index]
         .clone()
         .unwrap_or_else(|| format!("#{index}"));
-    let heading = ui.label(
-        RichText::new(format!("{}, {label}", text.profile.part_name(part)))
-            .family(FontFamily::Name(MEDIUM.into())),
-    );
-    let mut markup_text = open.markup(&text, part, index);
-    let chip = p.container_highest;
+    // "English, greeting_morning": the language, then the label in monospace
+    let mut job = LayoutJob::default();
     let muted = p.on_surface_variant;
-    let normal = p.on_surface;
-    let mut layouter = |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap: f32| {
-        let mut job = highlight(buffer.as_str(), normal, muted, chip);
-        job.wrap.max_width = wrap;
-        ui.fonts_mut(|f| f.layout_job(job))
+    job.append(
+        &format!("{}, ", text.profile.part_name(part)),
+        0.0,
+        TextFormat::simple(FontId::proportional(13.0), muted),
+    );
+    job.append(
+        &label,
+        0.0,
+        TextFormat::simple(FontId::monospace(13.0), muted),
+    );
+    let heading = ui.label(job);
+    ui.add_space(6.0);
+    let mut markup_text = open.markup(&text, part, index);
+    let parses = |m: &str| citrustool_text::markup::parse(m, text.profile).is_ok();
+    // tags are protected; a lone brace would start or end one: refused like a tag edit
+    let gate = |before: &str, after: &str| {
+        citrustool_text::markup::protected_edit(before, after) && (parses(after) || !parses(before))
     };
-    let response = ui
-        .add(
-            egui::TextEdit::multiline(&mut markup_text)
-                .id_salt(("text-editor", &open.path, part, index))
-                .desired_rows(4)
-                .desired_width(f32::INFINITY)
-                .layouter(&mut layouter),
-        )
-        .labelled_by(heading.id);
-    if response.changed() {
-        let before = open.markup(&text, part, index);
-        let parses = |m: &str| citrustool_text::markup::parse(m, text.profile).is_ok();
-        // a lone brace would start or end a tag: refused like a tag edit
-        if citrustool_text::markup::protected_edit(&before, &markup_text)
-            && (parses(&markup_text) || !parses(&before))
-        {
-            open.edit(&text, markup_text);
-        } else {
-            open.result = Some(Status::Error(PROTECTED.into()));
-        }
+    let options = super::text_editor::ChipOptions {
+        id: editor_id(&open.path, part, index),
+        label: Some(heading.id),
+        rows: 4,
+        whole_tags: false,
+        size: 16.0,
+    };
+    let out = super::text_editor::chip_editor(ui, p, &mut markup_text, options, &gate);
+    if out.changed {
+        open.edit(&text, markup_text);
+    } else if out.refused {
+        open.result = Some(Status::Error(PROTECTED.into()));
     }
-    // one line on the fit: the first problem, or that it fits
-    match fit {
-        Some(Ok(fit)) => match problems(&fit).as_slice() {
-            [] => {
-                ui.label(RichText::new("Fits the text box").small().color(p.ok));
-            }
-            [first, rest @ ..] => {
-                let more = if rest.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({} more)", rest.len())
-                };
-                ui.label(RichText::new(format!("{first}{more}")).color(p.warn));
-            }
-        },
-        Some(Err(err)) => {
-            ui.label(RichText::new(err.to_string()).color(p.warn));
-        }
-        None => {}
-    }
+    ui.add_space(6.0);
+    ui.label(RichText::new(CODES).small().color(p.on_surface_variant));
+    ui.add_space(16.0);
     let mut save = ui.input_mut(|i| {
         i.consume_shortcut(&egui::KeyboardShortcut::new(
             egui::Modifiers::COMMAND,
@@ -643,39 +760,147 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         ))
     });
     let mut revert = false;
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(open.unsaved() > 0, filled(p, "Save"))
-            .on_hover_text("Save the file (Ctrl+S)")
-            .clicked()
-        {
-            save = true;
+    ui.horizontal_top(|ui| {
+        match &fit {
+            Some(Ok(fit)) => {
+                let ink = Ink {
+                    colors: &colors,
+                    text: PAPER_INK,
+                    muted: PAPER_MUTED,
+                    chip: PAPER_CHIP,
+                };
+                text_box(ui, fit, lines, &ink);
+            }
+            Some(Err(err)) => {
+                ui.label(RichText::new(err.to_string()).color(p.warn));
+            }
+            None if text.profile.is_generic() => {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(citrustool_text::profile::NO_PROFILE)
+                            .color(p.on_surface_variant),
+                    )
+                    .wrap(),
+                );
+            }
+            None => {
+                ui.label(
+                    RichText::new("This kind of file has no text box to measure.")
+                        .color(p.on_surface_variant),
+                );
+            }
         }
-        if ui
-            .add_enabled(
-                open.drafts.contains_key(&(part, index)),
-                outlined(p, "Revert"),
-            )
-            .on_hover_text("Drop the unsaved edit of this message")
-            .clicked()
-        {
-            revert = true;
-        }
+        ui.add_space(24.0);
+        ui.vertical(|ui| {
+            if let Some(Ok(fit)) = &fit {
+                let (fits, line) = crate::text::fit_line(fit, lines);
+                ui.horizontal(|ui| {
+                    let tone = if fits { p.ok } else { p.warn };
+                    fit_icon(ui, fits, tone);
+                    ui.label(RichText::new(line).color(tone));
+                });
+                for note in &fit.notes {
+                    ui.label(RichText::new(note).small().color(p.on_surface_variant));
+                }
+                ui.add_space(6.0);
+            }
+            if ui
+                .add_enabled(open.unsaved() > 0, filled(p, "Save"))
+                .on_hover_text("Save the file (Ctrl+S)")
+                .clicked()
+            {
+                save = true;
+            }
+            if ui
+                .add_enabled(
+                    open.drafts.contains_key(&(part, index)),
+                    outlined(p, "Revert"),
+                )
+                .on_hover_text("Drop the unsaved edit of this message")
+                .clicked()
+            {
+                revert = true;
+            }
+            if let Some(result) = &open.result {
+                let (line, tone) = match result {
+                    Status::Info(line) => (line, p.ok),
+                    Status::Error(line) => (line, p.warn),
+                };
+                ui.add(egui::Label::new(RichText::new(line).color(tone)).wrap());
+            }
+        });
     });
-    if let Some(result) = &open.result {
-        let (line, tone) = match result {
-            Status::Info(line) => (line, p.ok),
-            Status::Error(line) => (line, p.warn),
-        };
-        ui.add(egui::Label::new(RichText::new(line).color(tone)).wrap());
-    }
     if revert {
         open.drafts.remove(&(part, index));
     }
     if save && open.unsaved() > 0 {
         pane.save();
     }
+}
+
+/// A check for a fit, an exclamation mark for a line too long: the shape says it, not only
+/// the tone.
+fn fit_icon(ui: &mut Ui, fits: bool, tone: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let stroke = egui::Stroke::new(2.0, tone);
+    if fits {
+        let at = |x: f32, y: f32| rect.left_top() + egui::vec2(x, y) * rect.width() / 24.0;
+        painter.line(vec![at(5.0, 12.5), at(9.5, 17.0), at(19.0, 7.0)], stroke);
+    } else {
+        let c = rect.center();
+        painter.line_segment([c - egui::vec2(0.0, 6.0), c + egui::vec2(0.0, 2.0)], stroke);
+        painter.circle_filled(c + egui::vec2(0.0, 5.5), 1.2, tone);
+    }
+}
+
+/// The text box as the game shows it: one light box per page with its lines, a line too long
+/// marked with "!"; page captions only when there are several.
+fn text_box(ui: &mut Ui, fit: &citrustool_text::measure::Fit, lines: Option<u32>, ink: &Ink) {
+    let limit = fit
+        .pages
+        .iter()
+        .flatten()
+        .map(|l| l.limit)
+        .max()
+        .unwrap_or(320);
+    let width = (limit as f32 * 1.25)
+        .min(ui.available_width() * 0.6)
+        .max(160.0);
+    let row = 24.0;
+    let pages = fit.pages.len();
+    ui.vertical(|ui| {
+        for (n, page) in fit.pages.iter().enumerate() {
+            if pages > 1 {
+                ui.label(
+                    RichText::new(format!("Page {} of {pages}", n + 1))
+                        .small()
+                        .color(ink.muted),
+                );
+            }
+            let rows = (lines.unwrap_or(1) as usize).max(page.len());
+            Frame::new()
+                .fill(PAPER)
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::symmetric(24, 16))
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.set_min_height(rows as f32 * row);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for line in page {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(row - 2.0);
+                            if line.over().is_some() {
+                                ui.label(RichText::new("!").color(PAPER_WARN).strong())
+                                    .on_hover_text("This line is wider than the box");
+                            }
+                            ui.label(line_job(line, ink));
+                        });
+                    }
+                });
+            ui.add_space(6.0);
+        }
+    });
 }
 
 /// The note when a basic edit would touch a tag.
@@ -970,8 +1195,8 @@ pub(super) mod tests {
         harness.get_by_label("English");
         harness.get_by_label("Spanish");
         harness.get_by_label("001  Hello there");
-        // the basic view: one fit line, no preview, no original
-        harness.get_by_label("Fits the text box");
+        // the basic view: the fit line and the box, no page captions, no original
+        harness.get_by_label("Fits: 1 of 3 lines");
         assert!(harness.query_by_label("Page 1").is_none());
         assert!(harness.query_by_label("Restore original").is_none());
         // the bar's switch is the one way to the expert view
@@ -1024,7 +1249,7 @@ pub(super) mod tests {
         type_into(&mut harness, None, &"x".repeat(30));
         assert!(
             harness
-                .query_all_by_label_contains("px too wide")
+                .query_all_by_label_contains("px over")
                 .next()
                 .is_some()
         );
@@ -1135,7 +1360,7 @@ pub(super) mod tests {
         let mut harness = files_harness(&f);
         // the fit shows in the simple view, which the expert view replaces
         open_talk(&mut harness);
-        harness.get_by_label("Fits the text box");
+        harness.get_by_label("Fits: 1 of 3 lines");
         harness
             .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
             .click();
@@ -1206,6 +1431,227 @@ pub(super) mod tests {
                 .query_all_by_label_contains("unsaved")
                 .next()
                 .is_none()
+        );
+    }
+
+    /// The caret (secondary, primary) of the simple editor of `path`'s message.
+    fn caret(
+        harness: &egui_kittest::Harness<'static, crate::state::GuiState>,
+        path: &str,
+        part: usize,
+        index: usize,
+    ) -> (usize, usize) {
+        let range =
+            egui::text_edit::TextEditState::load(&harness.ctx, super::editor_id(path, part, index))
+                .and_then(|s| s.cursor.char_range())
+                .unwrap();
+        (range.secondary.index.0, range.primary.index.0)
+    }
+
+    fn set_caret(
+        harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>,
+        path: &str,
+        at: usize,
+    ) {
+        let id = super::editor_id(path, 0, 1);
+        let mut state = egui::text_edit::TextEditState::load(&harness.ctx, id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(at),
+            )));
+        state.store(&harness.ctx, id);
+        harness.run();
+    }
+
+    /// The simple view of NPC_Other's second message, "Hi {player_nickname}", with the editor
+    /// focused.
+    fn open_tagged(harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
+        harness.get_by_label("NPC_Other.umsbt").click();
+        harness.run();
+        harness.get_by_label("002  Hi {player_nickname}").click();
+        harness.run();
+        editor_node(harness).click();
+        harness.run();
+    }
+
+    #[test]
+    fn simple_shows_list_editor_and_preview() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        harness.get_by_label("2 messages in this file");
+        let row = harness.get_by_label("001  Hello there").rect();
+        let editor = editor_node(&harness).rect();
+        // the preview draws the line as the box shows it
+        let line = harness.get_by_label("Hello there").rect();
+        let fits = harness.get_by_label("Fits: 1 of 3 lines").rect();
+        assert!(row.right() <= editor.left(), "list left of the editor");
+        assert!(line.top() >= editor.bottom(), "the box below the editor");
+        assert!(fits.left() > line.right(), "the fit beside the box");
+        harness.get_by_label(super::CODES);
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Save");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Revert");
+    }
+
+    #[test]
+    fn caret_never_enters_a_tag() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_tagged(&mut harness);
+        // "Hi " then the tag at 3..20
+        set_caret(&mut harness, OTHER, 6);
+        assert_eq!(caret(&harness, OTHER, 0, 1), (3, 3));
+        set_caret(&mut harness, OTHER, 18);
+        assert_eq!(caret(&harness, OTHER, 0, 1), (20, 20));
+        harness.key_press(egui::Key::ArrowLeft);
+        harness.run();
+        assert_eq!(
+            caret(&harness, OTHER, 0, 1),
+            (3, 3),
+            "a step crosses the tag"
+        );
+    }
+
+    #[test]
+    fn simple_cannot_remove_a_tag() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_tagged(&mut harness);
+        set_caret(&mut harness, OTHER, 20);
+        for _ in 0..2 {
+            harness.key_press(egui::Key::Backspace);
+            harness.run();
+        }
+        set_caret(&mut harness, OTHER, 3);
+        harness.key_press(egui::Key::Delete);
+        harness.run();
+        assert!(
+            harness
+                .query_all_by_label_contains("Tags are protected here")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("unsaved")
+                .next()
+                .is_none()
+        );
+        assert_eq!(draft(&harness), None);
+        let (a, b) = caret(&harness, OTHER, 0, 1);
+        assert!(!(4..20).contains(&a) && !(4..20).contains(&b), "{a} {b}");
+    }
+
+    #[test]
+    fn fits_line_counts_lines() {
+        use citrustool_text::measure::{Fit, LineFit};
+        let line = |width| LineFit {
+            width,
+            limit: 320,
+            ..Default::default()
+        };
+        let fit = |pages: Vec<Vec<LineFit>>| Fit {
+            pages,
+            notes: Vec::new(),
+        };
+        let one = fit(vec![vec![line(100), line(200)]]);
+        assert_eq!(
+            crate::text::fit_line(&one, Some(3)),
+            (true, "Fits: 2 of 3 lines".to_string())
+        );
+        assert_eq!(
+            crate::text::fit_line(&one, None),
+            (true, "Fits: 2 lines".to_string())
+        );
+        let two = fit(vec![vec![line(1); 3], vec![line(1)]]);
+        assert_eq!(
+            crate::text::fit_line(&two, Some(3)),
+            (true, "Fits: 3 of 3 lines, 2 pages".to_string())
+        );
+        let over = fit(vec![vec![line(1), line(332), line(400)]]);
+        assert_eq!(
+            crate::text::fit_line(&over, Some(3)),
+            (false, "Too long: line 2 is 12 px over (1 more)".to_string())
+        );
+        let later = fit(vec![vec![line(1)], vec![line(330)]]);
+        assert_eq!(
+            crate::text::fit_line(&later, Some(3)),
+            (false, "Too long: page 2, line 1 is 10 px over".to_string())
+        );
+        // the view counts the lines the editor holds
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        harness.get_by_label("Fits: 1 of 3 lines");
+        type_into(&mut harness, None, "\nyes");
+        harness.get_by_label("Fits: 2 of 3 lines");
+    }
+
+    #[test]
+    fn no_profile_hides_preview_and_says_so() {
+        let f = fixture();
+        with_text(&f);
+        std::fs::remove_file(
+            f.dir
+                .path()
+                .join("project/0000/romfs/Script/CTR_GardenPlus.msbp"),
+        )
+        .unwrap();
+        let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label("Files (F)").click();
+        harness.run();
+        open_talk(&mut harness);
+        harness.get_by_label(citrustool_text::profile::NO_PROFILE);
+        assert!(harness.query_all_by_label_contains("Fits").next().is_none());
+        assert!(
+            harness
+                .query_all_by_label_contains("Too long")
+                .next()
+                .is_none()
+        );
+        assert!(harness.query_all_by_label_contains(" px").next().is_none());
+        assert!(harness.query_by_label("Hello there").is_none(), "no box");
+        // the editor and the buttons stay
+        editor_node(&harness);
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Save");
+    }
+
+    #[test]
+    fn language_chips_switch_part() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        for name in ["English", "Spanish", "French"] {
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, name);
+        }
+        assert_eq!(
+            egui_kittest::kittest::NodeT::accesskit_node(
+                &harness.get_by_role_and_label(egui::accesskit::Role::Button, "English")
+            )
+            .toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+        harness.get_by_label("Spanish").click();
+        harness.run();
+        harness.get_by_label("001  Hola");
+        assert_eq!(
+            harness
+                .state_mut()
+                .text_pane()
+                .unwrap()
+                .open
+                .as_ref()
+                .unwrap()
+                .part,
+            1
+        );
+        assert_eq!(
+            egui_kittest::kittest::NodeT::accesskit_node(
+                &harness.get_by_role_and_label(egui::accesskit::Role::Button, "Spanish")
+            )
+            .toggled(),
+            Some(egui::accesskit::Toggled::True)
         );
     }
 
@@ -1295,7 +1741,7 @@ pub(super) mod tests {
         // a variable shows by its name, and the box keeps its room
         harness.get_by_label("002  Hi {player_nickname}").click();
         harness.run();
-        harness.get_by_label("Fits the text box");
+        harness.get_by_label("Fits: 1 of 3 lines");
         assert_eq!(saved_text(&f, TALK, 0, 0), "Hello there");
     }
 

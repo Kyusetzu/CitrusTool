@@ -527,6 +527,11 @@ impl TextPane {
             .as_ref()
     }
 
+    /// The lines per page of the open file's text box, when the box counts them.
+    pub fn box_lines(&self) -> Option<u32> {
+        self.open.as_ref()?.class?.text_box.as_ref()?.lines
+    }
+
     /// The fit check of the selected message, when its class has a text box.
     pub fn fit(&mut self) -> Option<Result<Fit, MarkupError>> {
         let open = self.open.as_ref().filter(|o| o.has_message())?;
@@ -1100,6 +1105,41 @@ pub fn mark_saved(tree: &mut [citrustool::front::files::FileNode], path: &str) -
 /// The problems of a fit, for the preview's footer.
 pub fn problems(fit: &Fit) -> Vec<String> {
     fit_problems(fit)
+}
+
+/// The fit in one line: whether it fits, and "Fits: 2 of 3 lines" (the fullest page against the
+/// box's lines) or "Too long: line 2 is 12 px over" (the first line past the width).
+pub fn fit_line(fit: &Fit, lines: Option<u32>) -> (bool, String) {
+    let pages = fit.pages.len();
+    let mut over = fit.pages.iter().enumerate().flat_map(|(p, page)| {
+        page.iter()
+            .enumerate()
+            .filter_map(move |(l, line)| line.over().map(|o| (p, l, o)))
+    });
+    if let Some((p, l, px)) = over.next() {
+        let at = if pages > 1 {
+            format!("page {}, line {}", p + 1, l + 1)
+        } else {
+            format!("line {}", l + 1)
+        };
+        let more = over.count();
+        let more = if more > 0 {
+            format!(" ({more} more)")
+        } else {
+            String::new()
+        };
+        return (false, format!("Too long: {at} is {px} px over{more}"));
+    }
+    let used = fit.pages.iter().map(Vec::len).max().unwrap_or(0);
+    let mut line = match lines {
+        Some(n) => format!("Fits: {used} of {n} lines"),
+        None if used == 1 => "Fits: 1 line".to_string(),
+        None => format!("Fits: {used} lines"),
+    };
+    if pages > 1 {
+        line.push_str(&format!(", {pages} pages"));
+    }
+    (true, line)
 }
 
 /// A tag name and its most used instances in a part ("color", ["{color:2}", …]).

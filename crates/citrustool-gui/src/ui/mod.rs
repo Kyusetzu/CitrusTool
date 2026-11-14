@@ -23,6 +23,7 @@ mod report;
 mod sidebar;
 mod single;
 mod text;
+mod text_editor;
 mod texture;
 mod topbar;
 

@@ -1042,7 +1042,7 @@ mod tests {
         h.get_by_label("Text, simple");
         // the bar's switch is the one way to the expert view
         assert!(h.query_by_label_contains("Expert view").is_none());
-        h.get_by_label("Fits the text box");
+        h.get_by_label("Fits: 1 of 3 lines");
         assert!(h.query_by_label("Page break").is_none());
         // the pane takes the middle's width, beside the explorer
         let search = h.get_by_label("Search files").rect();
@@ -1061,7 +1061,7 @@ mod tests {
         h.get_by_label("Page break");
         h.get_by_label(EXPERT_EDITOR);
         assert!(
-            h.query_by_label("Fits the text box").is_none(),
+            h.query_by_label("Fits: 1 of 3 lines").is_none(),
             "the simple view gives way"
         );
         // no window: neither an OS viewport nor an embedded one, which egui draws as a window
@@ -1334,6 +1334,45 @@ mod tests {
             h.run();
             h.render().unwrap().save(dir.join(png)).unwrap();
         }
+    }
+
+    /// The simple text view at 1440 × 900 dark, a draft with a tag on show, to
+    /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_simple_text_view() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let f = fixture();
+        with_text(&f);
+        let mut state = state_at(&f, "project/");
+        state.theme = egui::ThemePreference::Dark;
+        state.sync_form();
+        state.open_files(Some(TALK.into()));
+        state.tick();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
+            })
+            .build_ui_state(
+                |ui, state: &mut GuiState| super::super::draw(ui, state),
+                state,
+            );
+        h.run();
+        if let Some(open) = h.state_mut().text_pane().and_then(|t| t.open.as_mut()) {
+            open.drafts.insert(
+                (0, 0),
+                "Hello there, {player_nickname}!\nHow are you today?".into(),
+            );
+        }
+        h.run();
+        h.render()
+            .unwrap()
+            .save(dir.join("stage4-text-simple.png"))
+            .unwrap();
     }
 
     /// The texture and layout experts at 1024 × 700 dark, to `$CITRUSTOOL_PNG_DIR` (needs a GPU;

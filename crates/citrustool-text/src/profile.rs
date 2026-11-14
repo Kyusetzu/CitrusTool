@@ -101,6 +101,10 @@ pub struct Profile {
     pub variables: Vec<Variable>,
 }
 
+/// What a view says in place of the text box when the game has no profile.
+pub const NO_PROFILE: &str =
+    "This game has no profile yet, so CitrusTool cannot measure its text box.";
+
 const GENERIC: &str = include_str!("../profiles/generic.toml");
 const GAMES: [&str; 1] = [include_str!("../profiles/acnl-welcome-amiibo.toml")];
 
@@ -141,7 +145,8 @@ impl Profile {
         &profiles().0
     }
 
-    fn is_generic(&self) -> bool {
+    /// Whether this is the generic profile: no game is known, so no text box either.
+    pub fn is_generic(&self) -> bool {
         std::ptr::eq(self, Profile::generic())
     }
 
