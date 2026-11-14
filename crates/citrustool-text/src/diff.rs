@@ -10,14 +10,15 @@ pub enum Span {
     Removed(String),
 }
 
-/// The words of markup: a tag (`{…}`, escapes inside kept) is one word, as is a run of spaces
-/// and a run of other characters; `{{` and `}}` are part of the text.
+/// The words of markup: a tag (`{…}`, escapes inside kept) is one word, as is a run of spaces,
+/// a run of punctuation (`{{` and `}}` count as punctuation) and a run of other characters, so
+/// "there," is "there" and ",".
 fn words<'a>(markup: &'a str) -> Vec<&'a str> {
     let mut out = Vec::new();
     let bytes = markup.as_bytes();
     let mut i = 0;
     let mut start = 0;
-    // 0: none yet, 1: spaces, 2: other text
+    // 0: none yet, 1: spaces, 2: other text, 3: punctuation
     let mut run = 0u8;
     let cut = |out: &mut Vec<&'a str>, from: &mut usize, to: usize| {
         if to > *from {
@@ -28,9 +29,9 @@ fn words<'a>(markup: &'a str) -> Vec<&'a str> {
     while i < markup.len() {
         let rest = &markup[i..];
         if rest.starts_with("{{") || rest.starts_with("}}") {
-            if run != 2 {
+            if run != 3 {
                 cut(&mut out, &mut start, i);
-                run = 2;
+                run = 3;
             }
             i += 2;
         } else if bytes[i] == b'{' {
@@ -53,7 +54,13 @@ fn words<'a>(markup: &'a str) -> Vec<&'a str> {
             run = 0;
         } else {
             let c = rest.chars().next().unwrap_or(' ');
-            let kind = if c.is_whitespace() { 1 } else { 2 };
+            let kind = if c.is_whitespace() {
+                1
+            } else if c.is_alphanumeric() {
+                2
+            } else {
+                3
+            };
             if kind != run {
                 cut(&mut out, &mut start, i);
                 run = kind;
@@ -90,6 +97,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn punctuation_is_a_word_of_its_own() {
+        assert_eq!(
+            message_diff("Hello there", "Hello there,"),
+            vec![Span::Same("Hello there".into()), Span::Added(",".into())]
+        );
+        assert_eq!(
+            message_diff("Wait... what?!", "Wait... who?!"),
+            vec![
+                Span::Same("Wait... ".into()),
+                Span::Removed("what".into()),
+                Span::Added("who".into()),
+                Span::Same("?!".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn diff_marks_words_and_keeps_tags_whole() {
         let spans = message_diff(
             "Hello {player}, the cat sat.",
@@ -116,8 +140,8 @@ mod tests {
                 .any(|s| matches!(s, Span::Removed(r) if r.contains("{f|a\\}b}"))),
             "{spans:?}"
         );
-        // literal braces are text, not tags
-        assert_eq!(words("{{a}} b"), vec!["{{a}}", " ", "b"]);
+        // literal braces are text (punctuation), not tags
+        assert_eq!(words("{{a}} b"), vec!["{{", "a", "}}", " ", "b"]);
         // an unclosed tag runs to the end
         assert_eq!(words("a {b"), vec!["a", " ", "{b"]);
     }
