@@ -1,5 +1,4 @@
-//! The top bar: the CitrusTool menu behind the logo, the search, the folder path with "…" to pick
-//! another, and the state of the keys.
+//! The top bar: the CitrusTool menu behind the logo, the search and the state of the keys.
 
 use eframe::egui::{self, RichText, Ui};
 
@@ -7,8 +6,6 @@ use super::{LOGO_SIZE, palette};
 use crate::state::{GuiState, Hit, KeyStatus, SHEETS, Sheet, search_hits};
 use crate::theme::Palette;
 
-/// The width of the "…" button.
-const OPEN_WIDTH: f32 = 28.0;
 /// The width of the key status icon.
 const KEY_WIDTH: f32 = 28.0;
 /// The width of the search field.
@@ -31,7 +28,7 @@ fn key_label(state: &GuiState) -> Option<&'static str> {
 /// The CitrusTool menu's accessible name.
 pub const MENU_NAME: &str = "CitrusTool menu";
 
-/// The logo with its menu, the path, "…" and the key status.
+/// The logo with its menu, the search and the key status.
 pub(super) fn top_bar(ui: &mut Ui, state: &mut GuiState) {
     let p = palette(ui);
     let theme = if ui.visuals().dark_mode {
@@ -56,35 +53,6 @@ pub(super) fn top_bar(ui: &mut Ui, state: &mut GuiState) {
         }
         menu(&button, &p, state);
         search(ui, state);
-        // left to right, so Tab goes search, path, "…", key status; the path takes what is left
-        let spacing = ui.spacing().item_spacing.x;
-        let key_width = key_label(state).map_or(0.0, |text| key_pill_width(ui, text) + spacing);
-        let reserve = OPEN_WIDTH + spacing + key_width;
-        let field = ui.add(
-            egui::TextEdit::singleline(&mut state.path_input)
-                .desired_width((ui.available_width() - reserve).max(80.0)),
-        );
-        field.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Folder path")
-        });
-        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            state.open_typed();
-        } else if !field.has_focus() {
-            state.path_input = state.listing.dir.display().to_string();
-        }
-        let open = ui
-            .add(egui::Button::new("…").min_size(egui::vec2(OPEN_WIDTH, 0.0)))
-            .on_hover_text("Open folder");
-        open.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, "Open folder")
-        });
-        if open.clicked()
-            && let Some(dir) = rfd::FileDialog::new()
-                .set_directory(&state.listing.dir)
-                .pick_folder()
-        {
-            state.open(dir);
-        }
         key_status(ui, &p, state);
     });
 }
@@ -233,8 +201,8 @@ fn search(ui: &mut Ui, state: &mut GuiState) {
             state.search.cursor = state.search.cursor.saturating_sub(1);
         }
     }
-    // Esc closes it wherever the focus is
-    if (state.search.open || field.has_focus()) && pressed(egui::Key::Escape) {
+    // Esc with the field focused (an open search was closed by `input` already)
+    if field.has_focus() && pressed(egui::Key::Escape) {
         state.search = Default::default();
         field.surrender_focus();
         return;

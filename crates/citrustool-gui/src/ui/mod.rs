@@ -318,8 +318,8 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
         state.drop_path(path);
     }
     let blocked = state.sheet.is_some() || state.menu_open || state.confirm.is_some();
-    // Ctrl K reaches the search from anywhere, a text field included
-    // consumed even when blocked, so no text field in a sheet takes it for "delete to the end"
+    // Ctrl K reaches the search from anywhere, a text field included; it is consumed even when
+    // blocked, so no text field in a sheet takes it for "delete to the end"
     let ctrl_k = ui
         .ctx()
         .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K));
@@ -355,23 +355,23 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
         state.reveal_selection = true;
     }
     if pressed(egui::Key::ArrowDown) {
-        state.listing.move_by(1);
+        list::move_shown(&mut state.listing, 1);
     }
     let alt = ui.ctx().input(|i| i.modifiers.alt);
     if pressed(egui::Key::ArrowUp) && !alt {
-        state.listing.move_by(-1);
+        list::move_shown(&mut state.listing, -1);
     }
     if pressed(egui::Key::PageDown) {
-        state.listing.move_by(20);
+        list::move_shown(&mut state.listing, 20);
     }
     if pressed(egui::Key::PageUp) {
-        state.listing.move_by(-20);
+        list::move_shown(&mut state.listing, -20);
     }
     if pressed(egui::Key::Home) {
-        state.listing.home();
+        list::home_shown(&mut state.listing);
     }
     if pressed(egui::Key::End) {
-        state.listing.end();
+        list::end_shown(&mut state.listing);
     }
     let command = ui.ctx().input(|i| i.modifiers.command);
     // Enter on a focused button clicks it; only Enter on the list opens the selection
@@ -1059,6 +1059,43 @@ pub(crate) mod tests {
         for gone in ["Up", "Setup", "Open folder…", "Keys missing"] {
             assert!(harness.query_by_label(gone).is_none(), "{gone}");
         }
+    }
+
+    #[test]
+    fn folder_path_and_change_are_in_the_library() {
+        let f = fixture();
+        let harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Folder path");
+        harness.get_by_label("Open folder");
+        // the group headers are painted, not nodes: the rows carry the selection
+        assert!(harness.query_by_label("Games and updates").is_none());
+    }
+
+    #[test]
+    fn arrow_keys_follow_the_shown_order() {
+        let f = fixture();
+        let mut state = state_at(&f, "..");
+        let order: Vec<usize> = list::lines(&state.listing.entries)
+            .into_iter()
+            .filter_map(|l| match l {
+                list::Line::Entry(i) => Some(i),
+                list::Line::Header(_) => None,
+            })
+            .collect();
+        assert!(
+            order.windows(2).any(|w| w[0] > w[1]),
+            "the fixture reorders"
+        );
+        state.listing.selected = order[0];
+        let mut harness = harness(state);
+        for next in &order[1..] {
+            harness.key_press(egui::Key::ArrowDown);
+            harness.run();
+            assert_eq!(harness.state().listing.selected, *next);
+        }
+        harness.key_press(egui::Key::Home);
+        harness.run();
+        assert_eq!(harness.state().listing.selected, order[0]);
     }
 
     #[test]
@@ -2335,7 +2372,9 @@ pub(crate) mod tests {
         let f = fixture();
         let mut harness = harness(state_at(&f, "game.cia"));
         search_for(&mut harness, "keys/");
-        harness.get_by_label("keys/").click();
+        // the hit, named by its file and what it is (the list scrolls to the selection, so the
+        // row of "keys/" may be out of view)
+        harness.get_by_label_contains("keys/").click();
         harness.run();
         assert_eq!(harness.state().listing.selected().unwrap().name, "keys/");
     }
@@ -2394,11 +2433,11 @@ pub(crate) mod tests {
         let mut harness = harness(state_at(&f, "game.cia"));
         search_for(&mut harness, "game");
         harness.key_press(egui::Key::Tab);
-        // the very frame of the press: the popup is closed and the path field has the focus
+        // the very frame of the press: the popup is closed and the focus has moved on
         harness.step();
         assert!(!harness.state().search.open);
         harness.run();
-        assert!(harness.get_by_label("Folder path").is_focused());
+        assert!(!harness.get_by_label("Search").is_focused());
     }
 
     #[test]

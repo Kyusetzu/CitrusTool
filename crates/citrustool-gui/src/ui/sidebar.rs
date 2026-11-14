@@ -1,4 +1,4 @@
-//! The sidebar: the folder list, and below it the quick actions of the selection.
+//! The sidebar: the folder path, the library, and below it the quick actions of the selection.
 
 use eframe::egui::{self, RichText, Ui};
 
@@ -8,6 +8,85 @@ use citrustool::front::actions::QuickAction;
 
 /// The height of one quick-action row.
 const ACTION_ROW: f32 = 30.0;
+
+/// The width of the "Change…" button.
+const CHANGE_WIDTH: f32 = 76.0;
+
+/// The folder path (muted, mono, shortened at the start when not being edited) and "Change…".
+fn header(ui: &mut Ui, state: &mut GuiState) {
+    let p = palette(ui);
+    ui.horizontal(|ui| {
+        let spacing = ui.spacing().item_spacing.x;
+        let width = (ui.available_width() - CHANGE_WIDTH - spacing).max(60.0);
+        let font = egui::TextStyle::Monospace.resolve(ui.style());
+        let full = state.listing.dir.display().to_string();
+        let id = egui::Id::unique("library_folder_path");
+        let focused = ui.memory(|m| m.has_focus(id));
+        if !focused {
+            state.path_input = shorten_start(ui, &full, &font, width - 12.0);
+        }
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut state.path_input)
+                .id(id)
+                .font(font)
+                .text_color(p.on_surface_variant)
+                .desired_width(width),
+        );
+        field.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Folder path")
+        });
+        if field.gained_focus() {
+            state.path_input = full;
+        }
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            state.open_typed();
+        }
+        let change = ui
+            .add(egui::Button::new("Change…").min_size(egui::vec2(CHANGE_WIDTH, 0.0)))
+            .on_hover_text("Open folder");
+        change.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, "Open folder")
+        });
+        if change.clicked()
+            && let Some(dir) = rfd::FileDialog::new()
+                .set_directory(&state.listing.dir)
+                .pick_folder()
+        {
+            state.open(dir);
+        }
+    });
+}
+
+/// `text` with its start cut to "…" so that it fits `width` in `font`.
+fn shorten_start(ui: &Ui, text: &str, font: &egui::FontId, width: f32) -> String {
+    let fits = |s: &str| {
+        ui.painter()
+            .layout_no_wrap(s.to_string(), font.clone(), egui::Color32::WHITE)
+            .size()
+            .x
+            <= width
+    };
+    if fits(text) {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0, chars.len());
+    // the fewest characters cut so that "…" and the rest fit
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let candidate: String = std::iter::once('…')
+            .chain(chars[mid..].iter().copied())
+            .collect();
+        if fits(&candidate) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    std::iter::once('…')
+        .chain(chars[lo..].iter().copied())
+        .collect()
+}
 
 /// The list, with the selection's quick actions underneath.
 pub(super) fn sidebar(ui: &mut Ui, state: &mut GuiState) {
@@ -19,6 +98,7 @@ pub(super) fn sidebar(ui: &mut Ui, state: &mut GuiState) {
     } else {
         actions.len() as f32 * (ACTION_ROW + spacing) + 16.0
     };
+    header(ui, state);
     let list_height = (ui.available_height() - panel).max(80.0);
     ui.allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
         list::folder_list(ui, state);
