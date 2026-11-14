@@ -437,7 +437,15 @@ pub fn restore_text(
     which: Option<&Which>,
 ) -> Result<String> {
     let project = open(dir)?;
-    let path = project.find(file)?;
+    // plain text files (.txt, packed XML) are no message files, so `find` does not know them
+    let plain = project
+        .plain_files()
+        .into_iter()
+        .find(|p| p == file.trim_start_matches("./"));
+    let path = match (which, plain) {
+        (None, Some(plain)) => plain,
+        _ => project.find(file)?,
+    };
     match which {
         Some(which) => {
             let text = project.load(&path)?;
@@ -711,4 +719,29 @@ pub fn run_plain_set(dir: &Path, file: &str, text: &Path, apply: bool) -> Result
     print(format!(
         "{file}: changed. `citrustool text restore` brings it back\n"
     ))
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[test]
+    fn restore_brings_a_plain_text_file_back() {
+        let file = "0000/romfs/face/E00_m.txt";
+        let bytes = b"// \x96\xda\r\nA=1\r\n".to_vec();
+        let dir = citrustool_text::testing::project_with(&[(file, bytes.clone())]);
+        let project = crate::front::text::open(dir.path()).unwrap();
+        let (text, ..) = project.plain(file).unwrap();
+        assert!(
+            project
+                .save_plain(file, &text.replace("A=1", "A=7"))
+                .unwrap()
+        );
+        let line = restore_text(dir.path(), file, None, None).unwrap();
+        assert_eq!(line, format!("restored {file} as unpacked\n"));
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), bytes);
+        let again = restore_text(dir.path(), file, None, None).unwrap();
+        assert_eq!(again, format!("{file} is as unpacked already\n"));
+        assert!(restore_text(dir.path(), "nothing.txt", None, None).is_err());
+    }
 }

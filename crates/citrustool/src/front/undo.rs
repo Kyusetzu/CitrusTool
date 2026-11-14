@@ -40,12 +40,7 @@ fn restore_through(project: &Path, file: &str, tool: &str) -> anyhow::Result<Str
         "CitrusTool-Texture" => crate::texture_cmd::restore_texture(project, file),
         "CitrusTool-Model" => crate::model_cmd::restore_model(project, file),
         "CitrusTool-Audio" => crate::audio_cmd::restore_audio(project, file),
-        // the whole file by its path: plain text files are no message files, so no name lookup
-        "CitrusTool-Text" => {
-            let restored = super::text::open(project)?.restore_file(file)?;
-            let also = other_original(project, file, tool);
-            Ok(super::restore_line(file, restored, also))
-        }
+        "CitrusTool-Text" => crate::text_cmd::restore_text(project, file, None, None),
         _ => {
             let restored = super::hex::restore(project, file)?;
             let also = other_original(project, file, tool);
