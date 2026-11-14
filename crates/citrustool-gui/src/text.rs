@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use citrustool::front::text::{count, fit_problems, save_summary};
 use citrustool_text::bcfnt::FontWidths;
@@ -267,11 +268,11 @@ pub struct TextPane {
     /// The messages of the open part using a tag, for (tag, part, edits).
     tag_index: Option<(u64, Vec<usize>)>,
     /// The Messages tab's rows in their order, for (edits, part, order).
-    message_rows: Option<(u64, Vec<MessageRow>)>,
+    message_rows: Option<(u64, Arc<[MessageRow]>)>,
     /// The Languages tab's rows, for the edits.
-    language_rows: Option<(u64, Vec<LanguageRow>)>,
+    language_rows: Option<(u64, Arc<[LanguageRow]>)>,
     /// Each part's sections as saving would write them, for the edits.
-    sections: Option<(u64, Vec<Vec<SectionInfo>>)>,
+    sections: Option<(u64, Arc<[Vec<SectionInfo>]>)>,
     /// How often [`TextPane::tag_messages`] went through the part (tests check the cache).
     #[cfg(test)]
     pub tag_scans: usize,
@@ -975,11 +976,11 @@ impl TextPane {
     /// The messages (part, index) find and replace go through in `scope`.
     /// The Messages tab's rows: the open part's messages in the view's order. Built again only
     /// when the edits, the part or the order change.
-    pub fn messages_table(&mut self) -> &[MessageRow] {
+    pub fn messages_table(&mut self) -> Arc<[MessageRow]> {
         use citrustool_text::checks::Rule;
         use std::hash::{Hash, Hasher};
         let Some(open) = self.open.as_ref() else {
-            return &[];
+            return Arc::from([]);
         };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (edits_key(open), open.part, self.view.sort).hash(&mut hasher);
@@ -987,7 +988,7 @@ impl TextPane {
         if self.message_rows.as_ref().is_none_or(|(k, _)| *k != key) {
             let violations = self.violations().to_vec();
             let Some(open) = self.open.as_ref() else {
-                return &[];
+                return Arc::from([]);
             };
             let (text, part) = (&self.text, open.part);
             let msbt = &open.file.parts[part];
@@ -1030,29 +1031,29 @@ impl TextPane {
                 };
                 if down { order.reverse() } else { order }.then(a.index.cmp(&b.index))
             });
-            self.message_rows = Some((key, rows));
+            self.message_rows = Some((key, rows.into()));
         }
         self.message_rows
             .as_ref()
-            .map_or(&[], |(_, r)| r.as_slice())
+            .map_or_else(|| Arc::from([]), |(_, r)| r.clone())
     }
 
     /// The Languages tab's rows: each message in every part, with its widest line when the
     /// class has a text box and its font is there. Built again only when the edits change.
-    pub fn language_rows(&mut self) -> &[LanguageRow] {
+    pub fn language_rows(&mut self) -> Arc<[LanguageRow]> {
         let Some(key) = self.open.as_ref().map(edits_key) else {
-            return &[];
+            return Arc::from([]);
         };
         if self.language_rows.as_ref().is_none_or(|(k, _)| *k != key) {
             let font = self.font().cloned();
             let Some(open) = self.open.as_ref() else {
-                return &[];
+                return Arc::from([]);
             };
             let text = &self.text;
             let text_box = open.class.and_then(|c| c.text_box.clone());
             let parts = &open.file.parts;
             let count = parts.iter().map(|p| p.messages.len()).max().unwrap_or(0);
-            let rows = (0..count)
+            let rows: Vec<LanguageRow> = (0..count)
                 .map(|i| {
                     let has = |part: usize| i < parts[part].messages.len();
                     let widest = match (&text_box, &font) {
@@ -1086,35 +1087,37 @@ impl TextPane {
                     }
                 })
                 .collect();
-            self.language_rows = Some((key, rows));
+            self.language_rows = Some((key, rows.into()));
         }
         self.language_rows
             .as_ref()
-            .map_or(&[], |(_, r)| r.as_slice())
+            .map_or_else(|| Arc::from([]), |(_, r)| r.clone())
     }
 
     /// Each part's sections as Save would write them (as saved while an edit does not parse).
     /// Found again only when the edits change.
-    pub fn sections(&mut self) -> &[Vec<SectionInfo>] {
+    pub fn sections(&mut self) -> Arc<[Vec<SectionInfo>]> {
         let Some(key) = self.open.as_ref().map(edits_key) else {
-            return &[];
+            return Arc::from([]);
         };
         if self.sections.as_ref().is_none_or(|(k, _)| *k != key) {
             let file = match self.edited_file() {
                 Some(Ok(file)) => file,
                 _ => match self.open.as_ref() {
                     Some(open) => open.file.clone(),
-                    None => return &[],
+                    None => return Arc::from([]),
                 },
             };
-            let found = file
+            let found: Vec<Vec<SectionInfo>> = file
                 .parts
                 .iter()
                 .map(citrustool_text::lms::Msbt::sections)
                 .collect();
-            self.sections = Some((key, found));
+            self.sections = Some((key, found.into()));
         }
-        self.sections.as_ref().map_or(&[], |(_, s)| s.as_slice())
+        self.sections
+            .as_ref()
+            .map_or_else(|| Arc::from([]), |(_, r)| r.clone())
     }
 
     /// Exports the open file's text (every part) to the CSV box's path.
@@ -1183,9 +1186,16 @@ impl TextPane {
     }
 
     /// Imports the checked CSV into the open file (written at once, as the Text card does) and
-    /// reads the file again.
+    /// reads the file again. The CSV is checked once more first: it may have changed since.
     pub fn csv_apply(&mut self) {
         if self.csv_blocked().is_some() {
+            return;
+        }
+        self.csv_check();
+        if let Some(why) = self.csv_blocked() {
+            self.view.csv.result = Some(Status::Error(format!(
+                "Not imported: the CSV changed since the check. {why}"
+            )));
             return;
         }
         let Some(open) = self.open.as_ref() else {

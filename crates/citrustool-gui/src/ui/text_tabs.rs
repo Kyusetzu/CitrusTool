@@ -19,18 +19,40 @@ pub(super) fn source_id(path: &str, part: usize, index: usize) -> egui::Id {
 /// One cell: its text and, for a state that must show, the warning tone (the words say it too).
 type Cell = (String, bool);
 
-/// A row of `cells` in columns `widths` wide, chosen as one; the selected row is filled and
-/// marked at its left edge (shape, not only tone).
+/// The id of row `index` (a message index) of the table `table`.
+fn row_id(table: &str, index: usize) -> egui::Id {
+    egui::Id::unique(("text-table-row", table, index))
+}
+
+/// A row of `cells` in columns `widths` wide, chosen as one (a click gives it the focus, and
+/// the arrows stay with the table then); the selected row is filled and marked at its left edge
+/// (shape, not only tone).
 fn table_row(
     ui: &mut Ui,
     p: &Palette,
     widths: &[f32],
     cells: &[Cell],
     selected: bool,
+    id: egui::Id,
 ) -> egui::Response {
     let row = ui.spacing().interact_size.y;
     let total: f32 = widths.iter().sum();
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(total, row), Sense::click());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(total, row), Sense::hover());
+    let response = ui.interact(rect, id, Sense::click());
+    if response.clicked() {
+        response.request_focus();
+    }
+    if response.has_focus() {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+    }
     let painter = ui.painter();
     if selected {
         painter.rect_filled(rect, 6.0, p.container_highest);
@@ -143,10 +165,16 @@ fn table_head(
     clicked
 }
 
-/// Enter, while no field has the focus.
-fn enter(ui: &mut Ui) -> bool {
-    !ui.ctx().text_edit_focused()
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
+/// The table's keys: the row the arrows reach (the focus follows it when the table had it), and
+/// whether Enter was pressed on the table's selected row (not on a button or a field).
+fn table_keys(ui: &mut Ui, table: &str, order: &[usize], index: usize) -> (Option<usize>, bool) {
+    let focused = ui.memory(|m| m.focused()) == Some(row_id(table, index));
+    let chosen = list_keys(ui, order, index);
+    if focused && let Some(i) = chosen {
+        ui.memory_mut(|m| m.request_focus(row_id(table, i)));
+    }
+    let enter = focused && ui.input(|i| i.key_pressed(Key::Enter));
+    (chosen, enter)
 }
 
 /// The scroll offset that brings row `at` (reached by the keys) into a list `height` high.
@@ -195,7 +223,7 @@ pub(super) fn messages_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height
 
 fn messages_table(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
     let (column, down) = pane.view.sort;
-    let rows = pane.messages_table().to_vec();
+    let rows = pane.messages_table();
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -221,8 +249,7 @@ fn messages_table(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
         pane.view.sort = (chosen, chosen == column && !down);
     }
     let order: Vec<usize> = rows.iter().map(|r| r.index).collect();
-    let mut chosen = list_keys(ui, &order, open.index);
-    let open_in_editor = enter(ui);
+    let (mut chosen, open_in_editor) = table_keys(ui, "messages", &order, open.index);
     let row = ui.spacing().interact_size.y;
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(("text-expert-message-table", &open.path, open.part))
@@ -236,14 +263,15 @@ fn messages_table(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
         for r in &rows[range] {
             let warn = r.over || r.unknown_tags || r.bytes.is_none();
             let cells: [Cell; 6] = [
-                (r.index.to_string(), false),
+                ((r.index + 1).to_string(), false),
                 (r.label.clone(), false),
                 (r.first.clone(), false),
                 (r.lines.to_string(), false),
                 (r.bytes.map_or("-".into(), |b| format!("{b} B")), false),
                 (r.state(), warn),
             ];
-            let response = table_row(ui, p, &widths, &cells, r.index == open.index);
+            let id = row_id("messages", r.index);
+            let response = table_row(ui, p, &widths, &cells, r.index == open.index, id);
             if response.clicked() {
                 chosen = Some(r.index);
             }
@@ -310,7 +338,7 @@ pub(super) fn source_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
 }
 
 fn section_tree(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
-    let sections = pane.sections().to_vec();
+    let sections = pane.sections();
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -510,7 +538,7 @@ fn source_body(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
 /// The Languages tab, `height` high: each message in every language side by side, its widest
 /// line where the game profile and font allow; CSV out and in under the table.
 pub(super) fn languages_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
-    let rows = pane.language_rows().to_vec();
+    let rows = pane.language_rows();
     let blocked = pane.csv_blocked();
     let Some(open) = pane.open.as_mut() else {
         return;
@@ -543,8 +571,7 @@ pub(super) fn languages_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, heigh
             }
             table_head(ui, p, &widths, &names, None);
             let order: Vec<usize> = rows.iter().map(|r| r.index).collect();
-            let mut chosen = list_keys(ui, &order, open.index);
-            let open_in_editor = enter(ui);
+            let (mut chosen, open_in_editor) = table_keys(ui, "languages", &order, open.index);
             let row = ui.spacing().interact_size.y;
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt(("text-expert-languages", &open.path))
@@ -574,7 +601,8 @@ pub(super) fn languages_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, heigh
                             None => ("-".into(), false),
                         });
                     }
-                    let response = table_row(ui, p, &widths, &cells, r.index == open.index);
+                    let id = row_id("languages", r.index);
+                    let response = table_row(ui, p, &widths, &cells, r.index == open.index, id);
                     if response.clicked() {
                         chosen = Some(r.index);
                     }
@@ -722,6 +750,19 @@ mod gui_tests {
         // the state in words, the size in bytes (UTF-16, with the end mark)
         harness.get_by_label("changed");
         harness.get_by_label("8 B");
+        // counted from 1, as the inspector counts
+        assert!(harness.query_by_label("0").is_none(), "no message 0");
+        harness.get_by_label("2");
+        // Enter on a focused button is the button's, not the table's
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Label")
+            .focus();
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert_eq!(harness.state().texts[0].view.tab, ExpertTab::Messages);
+        harness.state_mut().texts[0].view.sort = Default::default();
+        harness.run();
         harness.get_by_label_contains("Size").click();
         harness.run();
         assert_eq!(order(&mut harness), [1, 0], "the shorter first");
@@ -853,5 +894,70 @@ mod gui_tests {
         let open = harness.state().texts[0].open.as_ref().unwrap();
         assert_eq!(open.file.parts[1].messages[0].plain_text(), "Buenas");
         harness.get_by_label("Buenas");
+    }
+
+    #[test]
+    fn apply_checks_the_csv_again() {
+        const OTHER: &str = "0000/romfs/Script/Talk/NPC_Other.umsbt";
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_tab(&mut harness, "Languages");
+        let csv = f.dir.path().join("talk.csv");
+        type_into(&mut harness, Some("CSV file"), &csv.display().to_string());
+        harness.get_by_label("Export CSV").click();
+        harness.run();
+        let exported = std::fs::read_to_string(&csv).unwrap();
+        std::fs::write(&csv, exported.replace(",Hola\r\n", ",Buenas\r\n")).unwrap();
+        harness.get_by_label("Check import").click();
+        harness.run();
+        harness.get_by_label_contains("1 message would change");
+        // the CSV changes after the check: now it reaches another file too
+        let first = exported
+            .lines()
+            .find(|l| l.contains(",Hello there,Hello there"))
+            .unwrap()
+            .replace(TALK, OTHER)
+            .replace(",Hello there,Hello there", ",Other,Changed");
+        let changed = std::fs::read_to_string(&csv).unwrap() + &first + "\r\n";
+        std::fs::write(&csv, changed).unwrap();
+        harness.get_by_label("Apply import").click();
+        harness.run();
+        assert_eq!(saved_text(&f, TALK, 1, 0), "Hola", "nothing written");
+        assert_eq!(saved_text(&f, OTHER, 0, 0), "Other", "nothing written");
+        harness.get_by_label_contains("Not imported: the CSV changed since the check");
+    }
+
+    #[test]
+    fn selection_bytes_with_a_tag_and_wide_characters() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        harness.state_mut().texts[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .drafts
+            .insert((0, 0), "né{page}ü!".into());
+        open_tab(&mut harness, "Source");
+        let id = super::source_id(TALK, 0, 0);
+        let ctx = harness.ctx.clone();
+        ctx.memory_mut(|m| m.request_focus(id));
+        harness.run();
+        let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+        // é, the page break and ü
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(1),
+                egui::text::CCursor::new(9),
+            )));
+        state.store(&ctx, id);
+        harness.run();
+        harness.get_by_label("Bytes of the selection, from byte 2 of the message");
+        harness.get_by_label_contains("E9 00 0E 00 00 00 04 00 00 00 FC 00");
+        assert!(
+            harness.query_by_label_contains("21 00").is_none(),
+            "not the !"
+        );
     }
 }
