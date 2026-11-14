@@ -293,8 +293,57 @@ pub struct FilesView {
     pub selected: Option<String>,
 }
 
+/// The top bar's search: the typed text, whether its result list is open, and the highlighted hit.
+#[derive(Debug, Default, Clone)]
+pub struct Search {
+    pub text: String,
+    pub open: bool,
+    pub cursor: usize,
+}
+
+/// One search result: an entry of the folder list, or a quick action of the selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    Entry(usize),
+    Action(QuickAction),
+}
+
+/// The most hits the search lists.
+pub const MAX_HITS: usize = 8;
+
+/// The hits for `query`: entries whose name or second line contain it, then the selection's quick
+/// actions whose label does (case-insensitive), at most [`MAX_HITS`]. An empty query has none.
+pub fn search_hits(state: &GuiState, query: &str) -> Vec<Hit> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let has = |text: &str| text.to_lowercase().contains(&query);
+    let titles = state
+        .listing
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            let (name, detail) = crate::ui::list::row_texts(entry);
+            has(&name) || detail.is_some_and(|d| has(&d))
+        });
+    let actions = state
+        .quick_actions()
+        .into_iter()
+        .filter(|a| has(a.label()))
+        .map(Hit::Action);
+    titles
+        .map(|(i, _)| Hit::Entry(i))
+        .chain(actions)
+        .take(MAX_HITS)
+        .collect()
+}
+
 pub struct GuiState {
     pub listing: Listing,
+    /// The top bar's search.
+    pub search: Search,
     pub keys: Option<PathBuf>,
     pub report: Option<Report>,
     /// The workbench form of the selected title or project.
@@ -486,6 +535,7 @@ impl GuiState {
             status: None,
             run_now: false,
             scroll_to: None,
+            search: Search::default(),
             path_input: String::new(),
             reveal_selection: true,
             theme: eframe::egui::ThemePreference::System,
@@ -824,6 +874,23 @@ impl GuiState {
             .as_ref()
             .map(|form| form.subject().to_path_buf())
             .or_else(|| self.listing.selected().map(|entry| entry.path.clone()));
+    }
+
+    /// Selects the entry at `index` as a click in the folder list does, and shows it.
+    pub fn select_entry(&mut self, index: usize) {
+        self.reveal_selection = true;
+        self.listing.selected = index.min(self.listing.entries.len().saturating_sub(1));
+        self.listing.resolve_selected();
+    }
+
+    /// Takes a search hit: an entry is selected, an action chosen (as clicking it). Closes the
+    /// search; nothing runs.
+    pub fn choose_hit(&mut self, hit: Hit) {
+        match hit {
+            Hit::Entry(i) => self.select_entry(i),
+            Hit::Action(a) => self.choose_action(a),
+        }
+        self.search = Search::default();
     }
 
     /// Makes `action` the editor's; Info and Verify run at once, Build and As a mod set the

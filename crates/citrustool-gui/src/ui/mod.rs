@@ -12,7 +12,7 @@ pub use hex::OpenHex;
 mod flow;
 mod ground;
 mod layout;
-mod list;
+pub(crate) mod list;
 mod menu;
 mod model;
 mod report;
@@ -263,17 +263,17 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
 
 /// The fill behind an expert window's content in the theme `ui` is drawn in.
 pub(super) fn window_fill(ui: &Ui) -> Color32 {
-    expert_fill(&palette(ui), ui.visuals().window_fill)
+    expert_fill(
+        &palette(ui),
+        ui.visuals().dark_mode,
+        ui.visuals().window_fill,
+    )
 }
 
 /// Light: the palette's surface (as always). Dark: the style's opaque window fill, because the
 /// dark surface is transparent.
-fn expert_fill(p: &Palette, style_window_fill: Color32) -> Color32 {
-    if p.surface == Color32::TRANSPARENT {
-        style_window_fill
-    } else {
-        p.surface
-    }
+fn expert_fill(p: &Palette, dark: bool, style_window_fill: Color32) -> Color32 {
+    if dark { style_window_fill } else { p.surface }
 }
 
 /// The grain's rectangle inside a rounded panel: inset so its corners stay within the arcs
@@ -317,11 +317,17 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
     if let Some(path) = dropped.first() {
         state.drop_path(path);
     }
-    if state.sheet.is_some()
-        || state.menu_open
-        || state.confirm.is_some()
-        || ui.ctx().text_edit_focused()
+    let blocked = state.sheet.is_some() || state.menu_open || state.confirm.is_some();
+    // Ctrl K reaches the search from anywhere, a text field included
+    if !blocked
+        && ui
+            .ctx()
+            .input(|i| i.modifiers.command && i.key_pressed(egui::Key::K))
     {
+        ui.ctx()
+            .memory_mut(|m| m.request_focus(topbar::search_id()));
+    }
+    if blocked || ui.ctx().text_edit_focused() {
         return;
     }
     let pressed = |key| ui.ctx().input(|i| i.key_pressed(key));
@@ -452,6 +458,7 @@ pub(crate) mod tests {
 
     use citrus_core::output::Cancel;
 
+    use crate::state::Hit;
     use crate::state::Sheet;
     use crate::state::{Form, ResultLine};
     use citrustool::front::guide::Target;
@@ -539,11 +546,11 @@ pub(crate) mod tests {
         let dark = theme::style(egui::Theme::Dark).visuals.window_fill;
         let g = |v: u8| Color32::from_rgb(v, v, v);
         assert_eq!(
-            expert_fill(&theme::palette(egui::Theme::Light), light),
+            expert_fill(&theme::palette(egui::Theme::Light), false, light),
             g(0xF9)
         );
         assert_eq!(
-            expert_fill(&theme::palette(egui::Theme::Dark), dark),
+            expert_fill(&theme::palette(egui::Theme::Dark), true, dark),
             Look::GLASS_ON_GROUND
         );
     }
@@ -2178,6 +2185,113 @@ pub(crate) mod tests {
         let view = state.files.as_ref().unwrap();
         assert_eq!(view.project, f.dir.path().join("project"));
         assert!(view.only_changes, "the project's own view came back");
+    }
+
+    fn search_focused(h: &Harness<'_, GuiState>) -> bool {
+        h.get_by_label("Search").is_focused()
+    }
+
+    /// Focuses the search and types `text` into it.
+    fn search_for(h: &mut Harness<'static, GuiState>, text: &str) {
+        h.get_by_label("Search").focus();
+        h.run();
+        h.get_by_label("Search").type_text(text);
+        h.run();
+    }
+
+    #[test]
+    fn search_finds_titles_and_actions() {
+        let f = fixture();
+        let state = state_at(&f, "game.cia");
+        let name_at = |s: &GuiState, hit: Hit| match hit {
+            Hit::Entry(i) => s.listing.entries[i].name.clone(),
+            Hit::Action(a) => a.label().to_string(),
+        };
+        let hits = crate::state::search_hits(&state, "GAME");
+        assert!(hits.iter().any(|h| name_at(&state, *h) == "game.cia"));
+        let hits = crate::state::search_hits(&state, "unpa");
+        assert!(hits.contains(&Hit::Action(
+            citrustool::front::actions::QuickAction::Unpack
+        )));
+        let all = crate::state::search_hits(&state, "e");
+        assert!(all.len() <= crate::state::MAX_HITS);
+        let first_action = all.iter().position(|h| matches!(h, Hit::Action(_)));
+        let last_entry = all.iter().rposition(|h| matches!(h, Hit::Entry(_)));
+        if let (Some(a), Some(e)) = (first_action, last_entry) {
+            assert!(e < a, "titles come first");
+        }
+        assert!(crate::state::search_hits(&state, "").is_empty());
+    }
+
+    #[test]
+    fn ctrl_k_focuses_the_search() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        assert!(!search_focused(&harness));
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+        harness.run();
+        assert!(search_focused(&harness));
+    }
+
+    #[test]
+    fn enter_on_a_title_selects_it() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        search_for(&mut harness, "keys/");
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert_eq!(harness.state().listing.selected().unwrap().name, "keys/");
+        assert!(harness.state().reveal_selection || harness.state().search.text.is_empty());
+        assert!(harness.state().search.text.is_empty());
+    }
+
+    #[test]
+    fn enter_on_an_action_chooses_it_without_running() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.state_mut().action = None;
+        search_for(&mut harness, "unpack");
+        let hits = crate::state::search_hits(harness.state(), "unpack");
+        assert_eq!(
+            hits.last(),
+            Some(&Hit::Action(
+                citrustool::front::actions::QuickAction::Unpack
+            ))
+        );
+        for _ in 1..hits.len() {
+            harness.key_press(egui::Key::ArrowDown);
+        }
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert_eq!(
+            harness.state().action,
+            Some(citrustool::front::actions::QuickAction::Unpack)
+        );
+        assert!(!harness.state().is_busy());
+    }
+
+    #[test]
+    fn escape_closes_the_search() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        search_for(&mut harness, "game");
+        assert!(harness.state().search.open);
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        assert!(!harness.state().search.open);
+        assert!(harness.state().search.text.is_empty());
+        assert!(!search_focused(&harness));
+    }
+
+    #[test]
+    fn letter_keys_do_nothing_while_searching() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.state_mut().action = None;
+        search_for(&mut harness, "b");
+        assert_eq!(harness.state().search.text, "b");
+        assert_eq!(harness.state().action, None);
     }
 
     #[test]

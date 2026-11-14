@@ -1,16 +1,32 @@
-//! The top bar: the CitrusTool menu behind the logo, the folder path with "…" to pick another,
-//! and the state of the keys.
+//! The top bar: the CitrusTool menu behind the logo, the search, the folder path with "…" to pick
+//! another, and the state of the keys.
 
 use eframe::egui::{self, RichText, Ui};
 
 use super::{LOGO_SIZE, palette};
-use crate::state::{GuiState, KeyStatus, SHEETS, Sheet};
+use crate::state::{GuiState, Hit, KeyStatus, SHEETS, Sheet, search_hits};
 use crate::theme::Palette;
 
 /// The width of the "…" button.
 const OPEN_WIDTH: f32 = 28.0;
-/// The width of the key status.
+/// The width of the key status icon.
 const KEY_WIDTH: f32 = 28.0;
+/// The width of the search field.
+const SEARCH_WIDTH: f32 = 320.0;
+
+/// The search field's id (Ctrl K focuses it).
+pub(super) fn search_id() -> egui::Id {
+    egui::Id::unique("top_bar_search")
+}
+
+/// The words beside the key status icon; none before there is a key file.
+fn key_label(state: &GuiState) -> Option<&'static str> {
+    match state.key_status() {
+        KeyStatus::Ready(_) => Some("Keys ready"),
+        KeyStatus::Broken => Some("Keys need attention"),
+        KeyStatus::Missing => None,
+    }
+}
 
 /// The CitrusTool menu's accessible name.
 pub const MENU_NAME: &str = "CitrusTool menu";
@@ -39,10 +55,11 @@ pub(super) fn top_bar(ui: &mut Ui, state: &mut GuiState) {
             state.menu_open = !state.menu_open;
         }
         menu(&button, &p, state);
-        // left to right, so Tab goes path, "…", key status; the path takes what is left
-        let key_shown = state.key_status() != KeyStatus::Missing;
+        search(ui, state);
+        // left to right, so Tab goes search, path, "…", key status; the path takes what is left
         let spacing = ui.spacing().item_spacing.x;
-        let reserve = OPEN_WIDTH + spacing + if key_shown { KEY_WIDTH + spacing } else { 0.0 };
+        let key_width = key_label(state).map_or(0.0, |text| key_pill_width(ui, text) + spacing);
+        let reserve = OPEN_WIDTH + spacing + key_width;
         let field = ui.add(
             egui::TextEdit::singleline(&mut state.path_input)
                 .desired_width((ui.available_width() - reserve).max(80.0)),
@@ -131,8 +148,10 @@ fn key_status(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         KeyStatus::Broken => (true, p.warn, "Keys need attention".to_string()),
         KeyStatus::Missing => return,
     };
-    let size = egui::vec2(KEY_WIDTH, 28.0);
+    let label = key_label(state).unwrap_or_default();
+    let size = egui::vec2(key_pill_width(ui, label), 28.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let icon = egui::Rect::from_min_size(rect.min, egui::vec2(KEY_WIDTH, rect.height()));
     let response = response.on_hover_text(&name);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, &name));
     if response.hovered() {
@@ -143,7 +162,7 @@ fn key_status(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         );
     }
     let stroke = egui::Stroke::new(2.0, colour);
-    let c = rect.center();
+    let c = icon.center();
     let at = |x: f32, y: f32| c + egui::vec2(x, y);
     let painter = ui.painter();
     if alert {
@@ -162,7 +181,119 @@ fn key_status(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             stroke,
         ));
     }
+    // painted beside the icon; the pill stays one accessible button with its own name
+    ui.painter().text(
+        egui::pos2(icon.right() + 2.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::TextStyle::Small.resolve(ui.style()),
+        colour,
+    );
     if response.clicked() {
         state.sheet = Some(Sheet::Keys);
+    }
+}
+
+/// The key status pill's width: the icon and its words.
+fn key_pill_width(ui: &Ui, label: &str) -> f32 {
+    let text = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::TextStyle::Small.resolve(ui.style()),
+        egui::Color32::WHITE,
+    );
+    KEY_WIDTH + 2.0 + text.size().x + 6.0
+}
+
+/// The search field with its result list under it.
+fn search(ui: &mut Ui, state: &mut GuiState) {
+    let field = ui.add(
+        egui::TextEdit::singleline(&mut state.search.text)
+            .id(search_id())
+            .hint_text("Search (Ctrl K)")
+            .desired_width(SEARCH_WIDTH),
+    );
+    field.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Search")
+    });
+    let pressed = |key| ui.input(|i| i.key_pressed(key));
+    let active = field.has_focus() || field.lost_focus();
+    if field.gained_focus() || field.changed() {
+        state.search.open = true;
+    }
+    if field.changed() {
+        state.search.cursor = 0;
+    }
+    if field.has_focus() && state.search.open {
+        let last = search_hits(state, &state.search.text)
+            .len()
+            .saturating_sub(1);
+        if pressed(egui::Key::ArrowDown) {
+            state.search.cursor = (state.search.cursor + 1).min(last);
+        }
+        if pressed(egui::Key::ArrowUp) {
+            state.search.cursor = state.search.cursor.saturating_sub(1);
+        }
+    }
+    if active && pressed(egui::Key::Escape) {
+        state.search = Default::default();
+        field.surrender_focus();
+        return;
+    }
+    // Tab away closes it; a press on a result takes the focus first, so the pointer is told apart
+    let enter = field.lost_focus() && pressed(egui::Key::Enter);
+    if field.lost_focus() && !enter && !ui.input(|i| i.pointer.any_down()) {
+        state.search.open = false;
+    }
+    if !state.search.open {
+        return;
+    }
+    let hits = search_hits(state, &state.search.text);
+    let cursor = state.search.cursor.min(hits.len().saturating_sub(1));
+    let mut chosen = None;
+    if enter {
+        chosen = hits.get(cursor).copied();
+    }
+    let mut list_rect = None;
+    if !hits.is_empty() {
+        let p = palette(ui);
+        let area = egui::Area::new(egui::Id::unique("top_bar_search_hits"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(field.rect.left_bottom() + egui::vec2(0.0, 4.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(SEARCH_WIDTH - 16.0);
+                    for (at, hit) in hits.iter().enumerate() {
+                        let (name, note) = match *hit {
+                            Hit::Entry(i) => {
+                                let (name, detail) =
+                                    super::list::row_texts(&state.listing.entries[i]);
+                                (name, detail.unwrap_or_default())
+                            }
+                            Hit::Action(a) => (a.label().to_string(), "Action".to_string()),
+                        };
+                        let row = egui::Button::selectable(at == cursor, name)
+                            .right_text(RichText::new(note).color(p.on_surface_variant))
+                            .truncate();
+                        if ui.add_sized([ui.available_width(), 28.0], row).clicked() {
+                            chosen = Some(*hit);
+                        }
+                    }
+                });
+            });
+        list_rect = Some(area.response.rect);
+    }
+    // a click outside the field and the list closes it
+    let outside = ui.input(|i| {
+        i.pointer.primary_pressed()
+            && i.pointer.interact_pos().is_some_and(|at| {
+                !field.rect.contains(at) && !list_rect.is_some_and(|r| r.contains(at))
+            })
+    });
+    if outside {
+        state.search.open = false;
+    }
+    state.search.cursor = cursor;
+    if let Some(hit) = chosen {
+        state.choose_hit(hit);
     }
 }
