@@ -261,9 +261,19 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     model::windows(ui, state);
 }
 
-/// The fill behind an expert window's content: the style's window fill (opaque in both themes).
+/// The fill behind an expert window's content in the theme `ui` is drawn in.
 pub(super) fn window_fill(ui: &Ui) -> Color32 {
-    ui.visuals().window_fill
+    expert_fill(&palette(ui), ui.visuals().window_fill)
+}
+
+/// Light: the palette's surface (as always). Dark: the style's opaque window fill, because the
+/// dark surface is transparent.
+fn expert_fill(p: &Palette, style_window_fill: Color32) -> Color32 {
+    if p.surface == Color32::TRANSPARENT {
+        style_window_fill
+    } else {
+        p.surface
+    }
 }
 
 /// The grain's rectangle inside a rounded panel: inset so its corners stay within the arcs
@@ -520,6 +530,22 @@ pub(crate) mod tests {
             })
             .collect();
         assert!(long.is_empty(), "{long:?}");
+    }
+
+    #[test]
+    fn expert_windows_keep_light_and_get_opaque_glass_in_dark() {
+        use crate::{look::Look, theme};
+        let light = theme::style(egui::Theme::Light).visuals.window_fill;
+        let dark = theme::style(egui::Theme::Dark).visuals.window_fill;
+        let g = |v: u8| Color32::from_rgb(v, v, v);
+        assert_eq!(
+            expert_fill(&theme::palette(egui::Theme::Light), light),
+            g(0xF9)
+        );
+        assert_eq!(
+            expert_fill(&theme::palette(egui::Theme::Dark), dark),
+            Look::GLASS_ON_GROUND
+        );
     }
 
     #[test]
