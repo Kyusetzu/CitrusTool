@@ -239,9 +239,9 @@ fn search(ui: &mut Ui, state: &mut GuiState) {
         field.surrender_focus();
         return;
     }
-    // Tab away closes it; a press on a result takes the focus first, so the pointer is told apart
+    // Tab away closes it; a press on a result also takes the focus, so only Tab counts here
     let enter = field.lost_focus() && pressed(egui::Key::Enter);
-    if field.lost_focus() && !enter && !ui.input(|i| i.pointer.any_down()) {
+    if field.lost_focus() && pressed(egui::Key::Tab) {
         state.search.open = false;
     }
     if !state.search.open {

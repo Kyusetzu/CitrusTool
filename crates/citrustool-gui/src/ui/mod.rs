@@ -322,7 +322,7 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
     if !blocked
         && ui
             .ctx()
-            .input(|i| i.modifiers.command && i.key_pressed(egui::Key::K))
+            .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
     {
         ui.ctx()
             .memory_mut(|m| m.request_focus(topbar::search_id()));
@@ -2207,7 +2207,7 @@ pub(crate) mod tests {
             Hit::Entry(i) => s.listing.entries[i].name.clone(),
             Hit::Action(a) => a.label().to_string(),
         };
-        let hits = crate::state::search_hits(&state, "GAME");
+        let hits = crate::state::search_hits(&state, "GAME.cia");
         assert!(hits.iter().any(|h| name_at(&state, *h) == "game.cia"));
         let hits = crate::state::search_hits(&state, "unpa");
         assert!(hits.contains(&Hit::Action(
@@ -2241,7 +2241,6 @@ pub(crate) mod tests {
         harness.key_press(egui::Key::Enter);
         harness.run();
         assert_eq!(harness.state().listing.selected().unwrap().name, "keys/");
-        assert!(harness.state().reveal_selection || harness.state().search.text.is_empty());
         assert!(harness.state().search.text.is_empty());
     }
 
@@ -2269,6 +2268,44 @@ pub(crate) mod tests {
             Some(citrustool::front::actions::QuickAction::Unpack)
         );
         assert!(!harness.state().is_busy());
+    }
+
+    #[test]
+    fn ctrl_k_leaves_the_path_text_alone_and_moves_focus() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        harness.get_by_label("Folder path").focus();
+        harness.run();
+        let before = harness.state().path_input.clone();
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+        harness.run();
+        assert_eq!(harness.state().path_input, before);
+        assert!(search_focused(&harness));
+    }
+
+    #[test]
+    fn a_click_on_a_title_hit_selects_it() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        search_for(&mut harness, "keys/");
+        harness.get_by_label("keys/").click();
+        harness.run();
+        assert_eq!(harness.state().listing.selected().unwrap().name, "keys/");
+    }
+
+    #[test]
+    fn the_cursor_stays_inside_a_shrinking_hit_list() {
+        let f = fixture();
+        let mut harness = harness(state_at(&f, "game.cia"));
+        search_for(&mut harness, "e");
+        for _ in 0..5 {
+            harness.key_press(egui::Key::ArrowDown);
+        }
+        harness.run();
+        harness.get_by_label("Search").type_text("y");
+        harness.run();
+        let hits = crate::state::search_hits(harness.state(), &harness.state().search.text);
+        assert!(harness.state().search.cursor < hits.len().max(1));
     }
 
     #[test]

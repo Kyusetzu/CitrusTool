@@ -326,7 +326,7 @@ pub fn search_hits(state: &GuiState, query: &str) -> Vec<Hit> {
         .enumerate()
         .filter(|(_, entry)| {
             let (name, detail) = crate::ui::list::row_texts(entry);
-            has(&name) || detail.is_some_and(|d| has(&d))
+            has(&name) || has(&entry.name) || detail.is_some_and(|d| has(&d))
         });
     let actions = state
         .quick_actions()
