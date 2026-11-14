@@ -37,6 +37,12 @@ pub(crate) struct ChipOutput {
     pub changed: bool,
     /// The text changed but the gate refused it: the text and the caret stay as they were.
     pub refused: bool,
+    /// The marks painted under the tags, on screen, for tests that click them.
+    #[cfg(test)]
+    pub marks: Vec<Rect>,
+    /// The galley as shown and where, for tests that look at glyphs.
+    #[cfg(test)]
+    pub galley: (std::sync::Arc<Galley>, egui::Pos2),
 }
 
 /// The id of a chip editor for `salt`; the same everywhere, so tests can reach its caret.
@@ -59,11 +65,15 @@ fn tag_bytes(text: &str) -> Vec<Range<usize>> {
 
 /// The tags of `text` as character ranges (the caret counts characters).
 pub(crate) fn tag_ranges(text: &str) -> Vec<Range<usize>> {
+    // one pass: count the characters between tags, not from the start each time
+    let (mut byte, mut chars) = (0, 0);
     tag_bytes(text)
         .into_iter()
         .map(|r| {
-            let start = text[..r.start].chars().count();
-            start..start + text[r].chars().count()
+            let start = chars + text[byte..r.start].chars().count();
+            let end = start + text[r.clone()].chars().count();
+            (byte, chars) = (r.end, end);
+            start..end
         })
         .collect()
 }
@@ -88,19 +98,20 @@ const GAP: f32 = 5.0;
 /// The layout of `text`: plain text in `normal`, each tag in monospace `muted` (its mark is
 /// painted under it by [`chip_editor`]).
 pub(crate) fn chip_job(text: &str, size: f32, normal: Color32, muted: Color32) -> LayoutJob {
+    // both on one baseline (the bottom), so the marks sit on the text's line
     let line_height = Some((size * 1.7).round());
     let plain = TextFormat {
         font_id: FontId::proportional(size),
         color: normal,
         line_height,
-        valign: Align::Center,
+        valign: Align::BOTTOM,
         ..Default::default()
     };
     let tag = TextFormat {
         font_id: FontId::monospace((size * 0.75).round()),
         color: muted,
         line_height,
-        valign: Align::Center,
+        valign: Align::BOTTOM,
         ..Default::default()
     };
     let mut job = LayoutJob::default();
@@ -110,7 +121,10 @@ pub(crate) fn chip_job(text: &str, size: f32, normal: Color32, muted: Color32) -
             let gap = if from > 0 { GAP } else { 0.0 };
             job.append(&text[from..range.start], gap, plain.clone());
         }
-        job.append(&text[range.clone()], GAP, tag.clone());
+        // a line that starts with a tag keeps its left edge
+        let line_start = range.start == 0 || text[..range.start].ends_with('\n');
+        let gap = if line_start { 0.0 } else { GAP };
+        job.append(&text[range.clone()], gap, tag.clone());
         from = range.end;
     }
     if from < text.len() || job.sections.is_empty() {
@@ -125,11 +139,22 @@ fn mark_rects(galley: &Galley) -> Vec<Rect> {
     let tags = tag_ranges(galley.text());
     let mut out = Vec::new();
     let mut index = 0;
+    // the tags are in order: a moving index finds the one a glyph is in
+    let mut next = 0;
     for row in &galley.rows {
         let mut current: Option<(usize, Rect)> = None;
         for (i, glyph) in row.row.glyphs.iter().enumerate() {
-            let tag = tags.iter().position(|t| t.contains(&(index + i)));
-            let rect = glyph.logical_rect().translate(row.pos.to_vec2());
+            let at = index + i;
+            while tags.get(next).is_some_and(|t| t.end <= at) {
+                next += 1;
+            }
+            let tag = tags.get(next).filter(|t| t.contains(&at)).map(|_| next);
+            // the glyph's own font height, not the line's
+            let rect = Rect::from_min_size(
+                glyph.pos - egui::vec2(0.0, glyph.font_ascent),
+                egui::vec2(glyph.advance_width, glyph.font_height),
+            )
+            .translate(row.pos.to_vec2());
             current = match (current, tag) {
                 (Some((t, r)), Some(n)) if t == n => Some((t, r.union(rect))),
                 (done, now) => {
@@ -142,16 +167,16 @@ fn mark_rects(galley: &Galley) -> Vec<Rect> {
         index += row.char_count_including_newline().0;
     }
     out.into_iter()
-        .map(|r| r.expand2(egui::vec2(GAP * 0.6, 1.0)))
+        .map(|r| r.expand2(egui::vec2(GAP * 0.4, 1.0)))
         .collect()
 }
 
-/// Whether a key press of `key` waits in this frame's input.
+/// Whether a plain press of `key` (no modifiers) waits in this frame's input.
 fn pressed(ui: &Ui, key: Key) -> bool {
     ui.input(|i| {
         i.events
             .iter()
-            .any(|e| matches!(e, Event::Key { key: k, pressed: true, .. } if *k == key))
+            .any(|e| matches!(e, Event::Key { key: k, pressed: true, modifiers, .. } if *k == key && modifiers.is_none()))
     })
 }
 
@@ -190,8 +215,9 @@ pub(crate) fn chip_editor(
                         Event::Key {
                             key: Key::Backspace | Key::Delete,
                             pressed: true,
+                            modifiers,
                             ..
-                        }
+                        } if modifiers.is_none()
                     )
                 });
             });
@@ -225,6 +251,10 @@ pub(crate) fn chip_editor(
         // the text and the caret as they were
         markup.clone_from(&before);
         output.state.cursor.set_char_range(before_range);
+        // undo goes back from the restored text, not from the refused one
+        if let Some(state) = &before_state {
+            output.state.set_undoer(state.undoer());
+        }
         output.state.clone().store(&ctx, id);
         changed = false;
         refused = true;
@@ -255,12 +285,15 @@ pub(crate) fn chip_editor(
     )];
     let origin = output.galley_pos.to_vec2();
     let clip = output.text_clip_rect;
+    let marks: Vec<Rect> = mark_rects(&output.galley)
+        .into_iter()
+        .map(|r| r.translate(origin))
+        .filter(|r| clip.intersects(*r))
+        .collect();
     shapes.extend(
-        mark_rects(&output.galley)
-            .into_iter()
-            .map(|r| r.translate(origin))
-            .filter(|r| clip.intersects(*r))
-            .map(|r| Shape::rect_filled(r, CornerRadius::same(6), p.container_highest)),
+        marks
+            .iter()
+            .map(|r| Shape::rect_filled(*r, CornerRadius::same(6), p.container_highest)),
     );
     ui.painter().set(backdrop, Shape::Vec(shapes));
     let mut response = output.response.response;
@@ -271,6 +304,10 @@ pub(crate) fn chip_editor(
         response,
         changed,
         refused,
+        #[cfg(test)]
+        marks,
+        #[cfg(test)]
+        galley: (output.galley.clone(), output.galley_pos),
     }
 }
 
@@ -287,6 +324,8 @@ mod tests {
         text: String,
         refused: usize,
         whole_tags: bool,
+        marks: Vec<Rect>,
+        galley: Option<(std::sync::Arc<Galley>, egui::Pos2)>,
     }
 
     fn field(text: &str, whole_tags: bool) -> Harness<'static, Field> {
@@ -312,11 +351,15 @@ mod tests {
                         f.refused += 1;
                     }
                     f.text = text;
+                    f.marks = out.marks;
+                    f.galley = Some(out.galley);
                 },
                 Field {
                     text: text.into(),
                     refused: 0,
                     whole_tags,
+                    marks: Vec::new(),
+                    galley: None,
                 },
             );
         h.get_by_role(egui::accesskit::Role::MultilineTextInput)
@@ -439,5 +482,119 @@ mod tests {
         h.key_press(egui::Key::Backspace);
         h.run();
         assert_eq!(h.state().text, "Hi you");
+    }
+
+    fn select(h: &mut Harness<'static, Field>, from: usize, to: usize) {
+        let id = editor_id("test");
+        let mut state = TextEditState::load(&h.ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(from),
+            CCursor::new(to),
+        )));
+        state.store(&h.ctx, id);
+        h.run();
+    }
+
+    #[test]
+    fn modified_backspace_beside_a_tag_follows_egui() {
+        let mut h = field("Hi {page} you", true);
+        set_caret(&mut h, 9);
+        h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Backspace);
+        h.run();
+        assert_ne!(caret(&h), (3, 9), "no whole-tag selection");
+        assert_ne!(h.state().text, "Hi {page} you", "egui's word delete acted");
+    }
+
+    #[test]
+    fn a_line_starting_with_a_tag_is_not_indented() {
+        let job = chip_job("{a} x\n{b} y", 16.0, Color32::WHITE, Color32::GRAY);
+        let leading = |piece: &str| {
+            job.sections
+                .iter()
+                .find(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0] == piece)
+                .unwrap()
+                .leading_space
+        };
+        assert_eq!(leading("{a}"), 0.0);
+        assert_eq!(leading("{b}"), 0.0);
+        let job = chip_job("x {a}", 16.0, Color32::WHITE, Color32::GRAY);
+        assert!(job.sections[1].leading_space > 0.0);
+    }
+
+    #[test]
+    fn a_mark_keeps_clear_of_the_next_glyph_and_sits_on_the_line() {
+        let h = field("Hi {page}! you", false);
+        let (galley, pos) = h.state().galley.clone().unwrap();
+        let mark = h.state().marks[0];
+        let row = &galley.rows[0];
+        let glyph = |c: char| {
+            let g = row.row.glyphs.iter().find(|g| g.chr == c).unwrap();
+            pos + row.pos.to_vec2() + g.pos.to_vec2()
+        };
+        let bang = glyph('!');
+        assert!(mark.right() + 1.0 < bang.x, "{mark:?} {bang:?}");
+        // the text's baseline: the mark reaches down to it and not much below
+        let baseline = glyph('H').y;
+        assert!(mark.bottom() >= baseline, "{mark:?} {baseline}");
+        assert!(mark.bottom() <= baseline + 5.0, "{mark:?} {baseline}");
+        let line = row.rect().translate(pos.to_vec2());
+        assert!(mark.top() >= line.top() && mark.bottom() <= line.bottom());
+    }
+
+    #[test]
+    fn multibyte_text_before_a_tag_counts_characters() {
+        let mut h = field("äö {page} ü", false);
+        set_caret(&mut h, 5);
+        assert_eq!(caret(&h), (3, 3));
+        h.key_press(egui::Key::ArrowRight);
+        h.run();
+        assert_eq!(caret(&h), (9, 9));
+    }
+
+    #[test]
+    fn a_click_inside_a_tag_lands_on_an_edge() {
+        let mut h = field("Hi {page} you", false);
+        let mark = h.state().marks[0];
+        let at = mark.center() + egui::vec2(-mark.width() * 0.2, 0.0);
+        h.hover_at(at);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run();
+        }
+        let (a, b) = caret(&h);
+        assert_eq!(a, b);
+        assert!([3, 9].contains(&a), "{a}");
+    }
+
+    #[test]
+    fn simple_paste_over_a_tag_is_refused_and_the_caret_stays() {
+        let mut h = field("Hi {page} you", false);
+        select(&mut h, 1, 10);
+        h.event(egui::Event::Paste("x".into()));
+        h.run();
+        assert_eq!(h.state().text, "Hi {page} you");
+        assert!(h.state().refused >= 1);
+        assert_eq!(caret(&h), (1, 10));
+    }
+
+    #[test]
+    fn undo_after_a_refusal_goes_back_to_the_last_accepted_text() {
+        let mut h = field("Hi {page} you", false);
+        set_caret(&mut h, 13);
+        h.event(egui::Event::Text("x".into()));
+        h.run();
+        assert_eq!(h.state().text, "Hi {page} youx");
+        set_caret(&mut h, 9);
+        h.key_press(egui::Key::Backspace);
+        h.run();
+        assert_eq!(h.state().text, "Hi {page} youx", "refused");
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run();
+        assert_eq!(h.state().text, "Hi {page} you");
     }
 }

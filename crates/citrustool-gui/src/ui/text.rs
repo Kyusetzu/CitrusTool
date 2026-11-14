@@ -920,6 +920,7 @@ pub(super) struct Ink<'a> {
 /// One preview line as a layout: each run in its colour and size, each tag as a small chip.
 pub(super) fn line_job(line: &citrustool_text::measure::LineFit, ink: &Ink) -> LayoutJob {
     let mut job = LayoutJob::default();
+    let mut after_marker = false;
     for run in &line.runs {
         let size = 14.0 * f32::from(run.size) / 100.0;
         let format = if run.marker {
@@ -938,8 +939,9 @@ pub(super) fn line_job(line: &citrustool_text::measure::LineFit, ink: &Ink) -> L
                 });
             TextFormat::simple(FontId::proportional(size.clamp(4.0, 64.0)), color)
         };
-        // a tag keeps a little room before it, so neighbouring tags do not run together
-        let space = if run.marker { 4.0 } else { 0.0 };
+        // a tag keeps a little room on both sides, so it runs into neither text nor tags
+        let space = if run.marker || after_marker { 4.0 } else { 0.0 };
+        after_marker = run.marker;
         job.append(&run.text, space, format);
     }
     job
