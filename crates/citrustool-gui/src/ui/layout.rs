@@ -41,6 +41,11 @@ pub(super) fn pane(
     let Some(open) = pane.open.as_mut() else {
         return true;
     };
+    // back from the expert view: what played there stops
+    if open.in_expert {
+        open.in_expert = false;
+        open.play(false);
+    }
     if images {
         let tabs = [(false, "Layout"), (true, "All images")];
         if let Some(choice) = segmented(ui, p, &tabs, Some(open.show_images)) {

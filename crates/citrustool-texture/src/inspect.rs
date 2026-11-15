@@ -162,8 +162,9 @@ fn section(name: impl Into<String>, offset: usize, size: usize) -> Section {
 
 /// The parts of a texture file, by offset: a BCLIM's pixels, CLIM header and `imag` block; a
 /// CGFX's header, blocks, texture dictionary, texture objects and each texture's pixels; a DARC's
-/// header, table, names and files; a BCLYT's or BCLAN's header and sections. Any other file is one section, `file`; an empty one has none.
-/// Sections stay inside the file; a CGFX's dictionary and textures lie inside its blocks.
+/// header, table, names and files; a BCLYT's or BCLAN's header and sections. Any other file is
+/// one section, `file`; an empty one has none. Sections stay inside the file; a CGFX's dictionary
+/// and textures lie inside its blocks.
 pub fn sections(bytes: &[u8]) -> Vec<Section> {
     let mut out = if bytes.starts_with(b"darc") {
         darc_sections(bytes)

@@ -194,12 +194,12 @@ fn number_order(a: &[f32], b: &[f32]) -> std::cmp::Ordering {
         .unwrap_or(std::cmp::Ordering::Equal)
 }
 
-/// Sorts `rows` (stably, so equal ones keep the file's order).
-pub fn sort_panes(rows: &mut [PaneRow], sort: Sort) {
+/// Sorts `rows`, each with its pane's index (stably, so equal ones keep the file's order).
+pub fn sort_panes(rows: &mut [(usize, PaneRow)], sort: Sort) {
     let Some((column, ascending)) = sort else {
         return;
     };
-    rows.sort_by(|a, b| {
+    rows.sort_by(|(_, a), (_, b)| {
         let o = match column {
             0 => text_order(&a.name, &b.name),
             1 => text_order(a.kind, b.kind),
@@ -249,6 +249,9 @@ pub fn sort_materials(rows: &mut [MaterialRow], sort: Sort) {
         if ascending { o } else { o.reverse() }
     });
 }
+
+/// The panes (each with its index in the layout) and the materials as table rows.
+pub type PaneTables = (Vec<(usize, PaneRow)>, Vec<MaterialRow>);
 
 /// What the File tab shows, read once when first shown.
 pub struct FileFacts {
@@ -456,7 +459,16 @@ pub struct OpenLayout {
     pub track: Option<usize>,
     /// The panes and materials as sorted table rows, made again when the layout or a sort
     /// changes.
-    rows: Option<(Vec<PaneRow>, Vec<MaterialRow>)>,
+    rows: Option<PaneTables>,
+    /// The frames of the keys the timeline marks: the chosen track's, else every track's.
+    pub key_frames: Vec<f32>,
+    /// The chosen animation's keys in all and its tags, found when it is chosen.
+    pub anim_keys: usize,
+    pub anim_tags: String,
+    /// What is drawn approximately, found again when the layout changes.
+    approx: Option<Vec<String>>,
+    /// The expert view drew it last; the simple view pauses it on its return.
+    pub in_expert: bool,
     pub pane_sort: Sort,
     pub material_sort: Sort,
     /// What the File tab shows, read when first shown.
@@ -509,6 +521,7 @@ impl OpenLayout {
         self.dirty = true;
         self.listed = None;
         self.rows = None;
+        self.approx = None;
         match result {
             Ok(base) => {
                 self.base = base;
@@ -581,6 +594,7 @@ impl OpenLayout {
         self.anim = None;
         self.tracks.clear();
         self.track = None;
+        self.key_frames.clear();
         self.frame = 0.0;
         self.playing = false;
         self.last_tick = None;
@@ -593,7 +607,17 @@ impl OpenLayout {
             Ok(anim) => {
                 self.looped = anim.looped;
                 self.tracks = tracks(&anim);
+                self.anim_keys = self.tracks.iter().map(|t| t.curve.keys.len()).sum();
+                let mut tags: Vec<&str> = self.tracks.iter().map(Track::code).collect();
+                tags.sort_unstable();
+                tags.dedup();
+                self.anim_tags = if tags.is_empty() {
+                    "none".to_string()
+                } else {
+                    tags.join(", ")
+                };
                 self.anim = Some((index, Arc::new(anim)));
+                self.choose_track(None);
             }
             Err(err) => {
                 self.status = Some(Status::Error(format!(
@@ -681,9 +705,10 @@ impl OpenLayout {
     }
 
     /// The panes and materials as table rows, sorted as chosen; made again only on a change.
-    pub fn tables(&mut self) -> &(Vec<PaneRow>, Vec<MaterialRow>) {
+    pub fn tables(&mut self) -> &PaneTables {
         if self.rows.is_none() {
-            let (mut panes, mut materials) = tables(&self.base);
+            let (panes, mut materials) = tables(&self.base);
+            let mut panes: Vec<(usize, PaneRow)> = panes.into_iter().enumerate().collect();
             sort_panes(&mut panes, self.pane_sort);
             sort_materials(&mut materials, self.material_sort);
             self.rows = Some((panes, materials));
@@ -703,6 +728,33 @@ impl OpenLayout {
             _ => Some((column, true)),
         };
         self.rows = None;
+    }
+
+    /// Looks at the track at `index` (or none): the timeline marks its keys, else every key.
+    pub fn choose_track(&mut self, index: Option<usize>) {
+        self.track = index.filter(|&i| i < self.tracks.len());
+        self.key_frames = match self.track.and_then(|t| self.tracks.get(t)) {
+            Some(t) => t.curve.keys.iter().map(|k| k.frame).collect(),
+            None => self
+                .tracks
+                .iter()
+                .flat_map(|t| t.curve.keys.iter().map(|k| k.frame))
+                .collect(),
+        };
+        self.key_frames.sort_by(f32::total_cmp);
+        self.key_frames.dedup();
+    }
+
+    /// What is drawn approximately, found once per change of the layout or its drawing.
+    pub fn approximations(&mut self) -> &[String] {
+        if self.approx.is_none() {
+            let mut lines = self.base.approximations(&self.assets);
+            if self.drawing.as_ref().is_some_and(|d| d.cut_short) {
+                lines.push("It takes too much work to draw it all".to_string());
+            }
+            self.approx = Some(lines);
+        }
+        self.approx.as_deref().unwrap_or_default()
     }
 
     /// One frame on (or back), from the whole frame shown; playing stops.
@@ -748,6 +800,7 @@ impl OpenLayout {
                     self.drawing = Some(Arc::new(drawing));
                     self.corners = corners;
                     self.picture_stale = true;
+                    self.approx = None;
                     self.worker = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -771,6 +824,7 @@ impl OpenLayout {
                 self.drawing = Some(Arc::new(draw(&posed, &self.assets)));
                 self.corners = pane_corners(&posed);
                 self.picture_stale = true;
+                self.approx = None;
             }
         }
     }
@@ -974,6 +1028,11 @@ impl LayoutPane {
             tracks: Vec::new(),
             track: None,
             rows: None,
+            key_frames: Vec::new(),
+            anim_keys: 0,
+            anim_tags: String::new(),
+            approx: None,
+            in_expert: false,
             pane_sort: None,
             material_sort: None,
             file: None,
@@ -1019,7 +1078,8 @@ impl LayoutPane {
                 if at.is_some() {
                     open.choose_anim(&self.textures, at);
                     open.frame = old.frame.min(open.frames());
-                    open.track = old.track.filter(|&t| t < open.tracks.len());
+                    open.choose_track(old.track);
+                    open.in_expert = old.in_expert;
                 }
             }
         }
@@ -1092,7 +1152,9 @@ impl LayoutPane {
                 open.anim = None;
                 open.tracks.clear();
                 open.track = None;
+                open.key_frames.clear();
                 open.rows = None;
+                open.approx = None;
                 open.file = None;
                 open.frame = 0.0;
                 open.playing = false;

@@ -19,7 +19,10 @@ use citrustool_texture::layout::PaneKind;
 const SIDE: f32 = 280.0;
 /// A table row's height.
 const ROW: f32 = 20.0;
-/// What the status lines under the tabs are given.
+/// What the Animations tab keeps under its picture: transport, timeline, buttons and the
+/// heading, header and four rows of the tracks.
+const UNDER_PICTURE: f32 = 270.0;
+/// What the status lines under the tabs are given at least (and before they were measured).
 const BELOW: f32 = 44.0;
 
 /// The expert view's content, drawn in the file view's middle.
@@ -59,9 +62,16 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
     if let Some(tab) = tab_bar(ui, p, &tabs, open.tab) {
         open.tab = tab;
     }
+    open.in_expert = true;
+    // only the Animations tab plays: elsewhere nothing moves and nothing repaints
+    if open.tab != Tab::Animations && open.playing {
+        open.play(false);
+    }
     open.refresh(ui.ctx());
     ui.add_space(6.0);
-    let height = (ui.available_height() - BELOW).max(120.0);
+    let room = egui::Id::unique("layout-expert-below");
+    let below = ui.data(|d| d.get_temp::<f32>(room)).unwrap_or(BELOW);
+    let height = (ui.available_height() - below).max(120.0);
     let tab = open.tab;
     ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), height),
@@ -76,7 +86,14 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
             }
         },
     );
+    let top = ui.cursor().top();
     status(ui, p, pane);
+    // the status lines take what they took last time, measured
+    let used = (ui.cursor().top() - top + 8.0).max(BELOW);
+    if (used - below).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(room, used));
+        ui.ctx().request_repaint();
+    }
 }
 
 /// Ctrl Tab and Ctrl Shift Tab change the tab; in the Animations tab Space plays and pauses
@@ -97,7 +114,7 @@ fn keys(ui: &mut Ui, open: &mut OpenLayout) {
     }
     if open.tab == Tab::Animations
         && open.anim.is_some()
-        && !ui.ctx().egui_wants_keyboard_input()
+        && !ui.ctx().text_edit_focused()
         && shortcut(ui, egui::Modifiers::NONE, egui::Key::Space)
     {
         let on = !open.playing;
@@ -300,11 +317,15 @@ fn inspector(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
     let mut save = false;
     let mut restore = false;
     if let Some(open) = pane.open.as_mut() {
+        // the buttons keep the room they took last time, measured (they wrap when narrow)
+        let room = egui::Id::unique("layout-inspector-buttons");
+        let buttons = ui.data(|d| d.get_temp::<f32>(room)).unwrap_or(44.0);
         egui::ScrollArea::vertical()
             .id_salt("layout-inspector")
-            .max_height(height - 44.0)
+            .max_height((height - buttons).max(40.0))
             .auto_shrink([false, true])
             .show(ui, |ui| edit_fields(ui, p, open));
+        let top = ui.cursor().top();
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -331,6 +352,11 @@ fn inspector(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                 restore = true;
             }
         });
+        let used = ui.cursor().top() - top + 8.0;
+        if (used - buttons).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(room, used));
+            ui.ctx().request_repaint();
+        }
     }
     if save {
         pane.save();
@@ -509,8 +535,10 @@ fn animations_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) 
             let Some(open) = pane.open.as_mut() else {
                 return;
             };
-            let max = egui::vec2(middle, (height * 0.32).max(80.0));
-            picture(ui, p, open, max, open.zoom);
+            // the picture takes the width it can at one scale, leaving the transport, the
+            // timeline and a few tracks their room
+            let max = egui::vec2(middle, (height - UNDER_PICTURE).max(80.0));
+            picture(ui, p, open, max, f32::INFINITY);
             ui.add_space(4.0);
             if open.anim.is_none() {
                 ui.label(
@@ -702,16 +730,8 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
         );
         t += step;
     }
-    // the chosen track's keys, else every track's
-    let keys: Vec<f32> = match open.track.and_then(|t| open.tracks.get(t)) {
-        Some(track) => track.curve.keys.iter().map(|k| k.frame).collect(),
-        None => open
-            .tracks
-            .iter()
-            .flat_map(|t| t.curve.keys.iter().map(|k| k.frame))
-            .collect(),
-    };
-    for frame in keys {
+    // the chosen track's keys, else every track's (found when chosen)
+    for &frame in &open.key_frames {
         let c = egui::pos2(x_of(frame.clamp(0.0, end)), mid);
         painter.add(egui::Shape::convex_polygon(
             vec![
@@ -736,11 +756,11 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
 
 /// Each curve of the chosen animation: what it moves, its curve and keys, its value now.
 fn track_list(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
-    let images = open
-        .anim
-        .as_ref()
-        .map(|(_, a)| a.images.clone())
-        .unwrap_or_default();
+    // the animation itself is shared, not its image names copied
+    let Some(anim) = open.anim.as_ref().map(|(_, a)| a.clone()) else {
+        return;
+    };
+    let images = &anim.images;
     heading(ui, &count(open.tracks.len(), "track", "tracks"));
     let widths = [170.0, 170.0, 120.0, 90.0];
     let header = ["Pane or material", "Track", "Curve", "Now"];
@@ -780,13 +800,13 @@ fn track_list(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
                     let now = t
                         .curve
                         .sample(frame)
-                        .map_or("none".to_string(), |v| t.value_text(v, &images));
+                        .map_or("none".to_string(), |v| t.value_text(v, images));
                     cell(ui, widths[3], RichText::new(now).monospace());
                 });
             }
         });
     if let Some(i) = chosen {
-        open.track = Some(i);
+        open.choose_track(Some(i));
     }
 }
 
@@ -797,11 +817,6 @@ fn key_side(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
     ui.add_space(6.0);
     if let Some((i, anim)) = &open.anim {
         let name = open.anims.get(*i).map_or("", |e| e.name.as_str());
-        let keys: usize = open.tracks.iter().map(|t| t.curve.keys.len()).sum();
-        let mut tags: Vec<&str> = open.tracks.iter().map(|t| t.code()).collect();
-        tags.dedup();
-        tags.sort_unstable();
-        tags.dedup();
         heading(ui, name);
         facts(
             ui,
@@ -811,31 +826,29 @@ fn key_side(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
                 ("Frames", anim.frames.to_string()),
                 ("Loops", if anim.looped { "yes" } else { "no" }.to_string()),
                 ("Tracks", open.tracks.len().to_string()),
-                ("Keys", keys.to_string()),
-                (
-                    "Tags",
-                    if tags.is_empty() {
-                        "none".to_string()
-                    } else {
-                        tags.join(", ")
-                    },
-                ),
+                ("Keys", open.anim_keys.to_string()),
             ],
         );
+        // any number of tags, wrapped in the column
+        ui.add(egui::Label::new(format!("Tags: {}", open.anim_tags)).wrap());
     }
     ui.add_space(8.0);
     let Some(track) = open.track.and_then(|t| open.tracks.get(t)) else {
         ui.label(RichText::new("Click a track to see its keys.").color(p.on_surface_variant));
         return;
     };
-    let images = open
-        .anim
-        .as_ref()
-        .map(|(_, a)| a.images.clone())
-        .unwrap_or_default();
-    heading(
-        ui,
-        &format!("{}, {} {}", track.owner, track.code(), track.target()),
+    let images: &[String] = open.anim.as_ref().map_or(&[], |(_, a)| &a.images);
+    ui.add(
+        egui::Label::new(
+            RichText::new(format!(
+                "{}, {} {}",
+                track.owner,
+                track.code(),
+                track.target()
+            ))
+            .family(FontFamily::Name(MEDIUM.into())),
+        )
+        .wrap(),
     );
     ui.label(RichText::new(track.kind_and_keys()).color(p.on_surface_variant));
     let hermite = track.curve.kind == citrustool_texture::layout_anim::CurveKind::Hermite;
@@ -857,7 +870,7 @@ fn key_side(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
                     ui.end_row();
                     for k in &track.curve.keys {
                         ui.label(number_text(k.frame));
-                        ui.label(RichText::new(track.value_text(k.value, &images)).monospace());
+                        ui.label(RichText::new(track.value_text(k.value, images)).monospace());
                         if hermite {
                             ui.label(RichText::new(number_text(k.slope)).monospace());
                         }
@@ -960,10 +973,7 @@ fn tables_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
         return;
     };
     let (pane_sort, material_sort) = (open.pane_sort, open.material_sort);
-    let chosen_name = open
-        .pane
-        .and_then(|i| open.base.panes.get(i))
-        .map(|q| q.name.clone());
+    let chosen_pane = open.pane;
     let mut choose = None;
     let mut sort = None;
     let pane_widths = [180.0, 70.0, 150.0, 110.0, 100.0, 50.0, 60.0, 150.0];
@@ -983,7 +993,7 @@ fn tables_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                 .max_height(pane_room)
                 .auto_shrink([false, true])
                 .show_rows(ui, ROW, panes.len(), |ui, range| {
-                    for row in &panes[range] {
+                    for (index, row) in &panes[range] {
                         ui.horizontal(|ui| {
                             let w = pane_widths;
                             ui.allocate_ui_with_layout(
@@ -995,17 +1005,17 @@ fn tables_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                                     if pane_sort.is_none() {
                                         ui.add_space(row.depth.min(12) as f32 * 8.0);
                                     }
-                                    let chosen = chosen_name.as_deref() == Some(&row.name);
+                                    let chosen = chosen_pane == Some(*index);
                                     if ui
                                         .add(
                                             egui::Button::selectable(chosen, &row.name)
                                                 .frame_when_inactive(false)
                                                 .truncate(),
                                         )
-                                        .on_hover_text("Choose this pane in the Layout tab")
+                                        .on_hover_text("Open this pane in the Layout tab")
                                         .clicked()
                                     {
-                                        choose = Some(row.name.clone());
+                                        choose = Some(*index);
                                     }
                                 },
                             );
@@ -1078,8 +1088,9 @@ fn tables_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                     }
                 });
         });
-    if let Some(name) = choose {
-        open.pane = open.base.panes.iter().position(|q| q.name == name);
+    if let Some(index) = choose {
+        open.pane = Some(index);
+        open.tab = Tab::Layout;
     }
     if let Some((materials, column)) = sort {
         open.sort_by(materials, column);
@@ -1137,19 +1148,18 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
             heading(ui, "Archive members");
             match &file.members {
                 Ok(members) => {
-                    egui::ScrollArea::vertical()
-                        .id_salt("layout-members")
-                        .max_height(height * 0.45)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            offsets_grid(
-                                ui,
-                                p,
-                                "layout-members-grid",
-                                "Member",
-                                members.iter().map(|m| (m.path.as_str(), m.offset, m.size)),
-                            );
-                        });
+                    offsets_table(
+                        ui,
+                        p,
+                        "layout-members",
+                        "Member",
+                        height * 0.45,
+                        members.len(),
+                        |i| {
+                            let m = &members[i];
+                            (m.path.as_str(), m.offset, m.size)
+                        },
+                    );
                 }
                 Err(err) => {
                     ui.label(RichText::new(format!("They cannot be listed: {err}")).color(p.warn));
@@ -1163,21 +1173,19 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                     open.layouts[open.chosen].rsplit('/').next().unwrap_or("")
                 ),
             );
-            egui::ScrollArea::vertical()
-                .id_salt("layout-sections")
-                .max_height(ui.available_height())
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    offsets_grid(
-                        ui,
-                        p,
-                        "layout-sections-grid",
-                        "Section",
-                        file.sections
-                            .iter()
-                            .map(|s| (s.name.as_str(), s.offset, s.size)),
-                    );
-                });
+            let room = ui.available_height();
+            offsets_table(
+                ui,
+                p,
+                "layout-sections",
+                "Section",
+                room,
+                file.sections.len(),
+                |i| {
+                    let s = &file.sections[i];
+                    (s.name.as_str(), s.offset, s.size)
+                },
+            );
         });
         ui.separator();
         column(ui, ui.available_width(), height, |ui| {
@@ -1204,27 +1212,43 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
     }
 }
 
-fn offsets_grid<'a>(
+/// Named offsets and sizes, a header and then only the rows in view (an archive may hold
+/// thousands of members).
+fn offsets_table<'a>(
     ui: &mut Ui,
     p: &Palette,
     id: &str,
     what: &str,
-    rows: impl Iterator<Item = (&'a str, usize, usize)>,
+    max_height: f32,
+    len: usize,
+    row: impl Fn(usize) -> (&'a str, usize, usize),
 ) {
-    egui::Grid::new(id)
-        .num_columns(3)
-        .spacing([16.0, 4.0])
-        .striped(true)
-        .show(ui, |ui| {
-            for title in [what, "Offset", "Size"] {
-                ui.label(RichText::new(title).color(p.on_surface_variant));
-            }
-            ui.end_row();
-            for (name, offset, size) in rows {
-                ui.label(RichText::new(name).monospace());
-                ui.label(format!("0x{offset:X}"));
-                ui.label(format!("0x{size:X}, {}", bytes_text(size)));
-                ui.end_row();
+    let widths = [
+        (ui.available_width() - 260.0).clamp(120.0, 320.0),
+        90.0,
+        150.0,
+    ];
+    ui.horizontal(|ui| {
+        for (w, title) in widths.iter().zip([what, "Offset", "Size"]) {
+            cell(ui, *w, RichText::new(title).color(p.on_surface_variant));
+        }
+    });
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height((max_height - ROW).max(ROW * 2.0))
+        .auto_shrink([false, true])
+        .show_rows(ui, ROW, len, |ui, range| {
+            for i in range {
+                let (name, offset, size) = row(i);
+                ui.horizontal(|ui| {
+                    cell(ui, widths[0], RichText::new(name).monospace());
+                    cell(ui, widths[1], RichText::new(format!("0x{offset:X}")));
+                    cell(
+                        ui,
+                        widths[2],
+                        RichText::new(format!("0x{size:X}, {}", bytes_text(size))),
+                    );
+                });
             }
         });
 }
@@ -1282,10 +1306,7 @@ fn layout_facts(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) -> (bool, bool)
         count(open.base.panes.len(), "pane", "panes"),
         count(open.base.materials.len(), "material", "materials")
     ));
-    let mut lines = open.base.approximations(&open.assets);
-    if open.drawing.as_ref().is_some_and(|d| d.cut_short) {
-        lines.push("It takes too much work to draw it all".to_string());
-    }
+    let lines = open.approximations();
     if !lines.is_empty() {
         ui.add_space(6.0);
         heading(ui, "Drawn approximately");
@@ -1570,6 +1591,82 @@ mod tests {
     }
 
     #[test]
+    fn space_plays_after_the_timeline_took_focus() {
+        let f = fixture();
+        let mut h = animations(&f);
+        let line = h.get_by_label("Timeline").rect();
+        click_at(&mut h, line.center());
+        assert!(!pane(&mut h).open.as_ref().unwrap().playing);
+        h.key_press(egui::Key::Space);
+        h.step();
+        assert!(
+            pane(&mut h).open.as_ref().unwrap().playing,
+            "Space plays after scrubbing"
+        );
+        h.key_press(egui::Key::Space);
+        h.step();
+        assert!(!pane(&mut h).open.as_ref().unwrap().playing);
+    }
+
+    #[test]
+    fn leaving_the_animations_tab_or_expert_pauses() {
+        let f = fixture();
+        let mut h = animations(&f);
+        let playing = |h: &mut H| pane(h).open.as_ref().unwrap().playing;
+        h.key_press(egui::Key::Space);
+        h.step();
+        assert!(playing(&mut h));
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Tab);
+        h.step();
+        h.step();
+        assert!(!playing(&mut h), "the Tables tab pauses it");
+        h.run();
+        pane(&mut h).open.as_mut().unwrap().tab = Tab::Animations;
+        h.run();
+        h.key_press(egui::Key::Space);
+        h.step();
+        assert!(playing(&mut h));
+        pane(&mut h).expert = false;
+        h.step();
+        h.step();
+        assert!(!playing(&mut h), "the simple view pauses it");
+        h.run();
+    }
+
+    #[test]
+    fn a_table_row_opens_its_pane_in_the_layout_tab_by_index() {
+        use citrustool_texture::testing::{
+            TestKind, TestMaterial, TestPane, darc_bytes, layout_bytes,
+        };
+        let f = fixture();
+        with_layouts(&f);
+        let mut root = TestPane::new("root", TestKind::Null, [40.0, 20.0]);
+        root.children.push(TestPane::picture("twin", [10.0, 10.0]));
+        root.children.push(TestPane::picture("twin", [20.0, 20.0]));
+        let bytes = darc_bytes(&[(
+            "blyt/twins.bclyt",
+            layout_bytes([40.0, 20.0], &[], &[], &[TestMaterial::plain("mat")], &root),
+        )]);
+        let path = f.dir.path().join("project/0000/romfs/Layout/twins.arc");
+        std::fs::write(path, bytes).unwrap();
+        let mut h = super::super::tests::harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("twins.arc").click();
+        h.run();
+        pane(&mut h).expert = true;
+        h.run();
+        tab_button(&mut h, "Tables").click();
+        h.run();
+        let twins: Vec<_> = h.get_all_by_label("twin").map(|n| n.rect()).collect();
+        assert_eq!(twins.len(), 2);
+        click_at(&mut h, twins[1].center());
+        let open = pane(&mut h).open.as_ref().unwrap();
+        assert_eq!(open.tab, Tab::Layout, "it opens in the Layout tab");
+        assert_eq!(open.pane, Some(2), "the second twin, not the first");
+    }
+
+    #[test]
     fn tables_sort() {
         let f = fixture();
         let mut h = expert(&f);
@@ -1580,7 +1677,7 @@ mod tests {
             open.tables()
                 .0
                 .iter()
-                .map(|r| r.name.clone())
+                .map(|r| r.1.name.clone())
                 .collect::<Vec<_>>()
         };
         assert_eq!(names(&mut h), ["root", "back"], "file order first");
@@ -1620,7 +1717,15 @@ mod tests {
                 m.path
             );
         }
-        for name in ["lyt1", "mat1", "pic1", "CLYT", "Bytes, start of the layout"] {
+        // the sections list draws the rows in view only
+        assert!(h.query_all_by_label("Sections").next().is_some());
+        for name in [
+            "header",
+            "lyt1",
+            "mat1",
+            "CLYT",
+            "Bytes, start of the layout",
+        ] {
             assert!(h.query_all_by_label(name).next().is_some(), "{name}");
         }
         h.get_by_label_contains("0000  43 4C 59 54");
