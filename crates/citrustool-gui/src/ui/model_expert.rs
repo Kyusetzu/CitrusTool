@@ -2322,8 +2322,15 @@ mod tests {
     #[test]
     fn rotation_shows_in_degrees() {
         use std::f32::consts::{FRAC_PI_2, PI};
-        let degrees = [FRAC_PI_2, 0.0, PI].map(f32::to_degrees);
-        assert_eq!(super::three(degrees, 1, "°"), "90.0°, 0.0°, 180.0°");
+        let f = fixture();
+        let mut h = scene(&f);
+        {
+            let open = h.state_mut().model_panes[0].open.as_mut().unwrap();
+            std::sync::Arc::make_mut(&mut open.models[0]).bones[1].rotation = [FRAC_PI_2, 0.0, PI];
+        }
+        h.get_all_by_label("arm").next().unwrap().click_accesskit();
+        h.run();
+        assert!(h.query_by_label("90.0°, 0.0°, 180.0°").is_some());
     }
 
     #[test]
