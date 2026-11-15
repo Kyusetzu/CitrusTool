@@ -166,25 +166,37 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     }
 }
 
-/// Paints a checkerboard behind `rect`, so transparent pixels show as such.
+/// Paints a checkerboard behind `rect`, so transparent pixels show as such. Only the part inside
+/// the clip rect is painted, aligned to `rect`'s corner so the pattern does not swim.
 pub(super) fn checkerboard(ui: &Ui, p: &Palette, rect: egui::Rect) {
+    checkerboard_of(ui, p, rect, 8.0);
+}
+
+/// `checkerboard` with squares of `size` points, for small boxes such as colour swatches.
+pub(super) fn checkerboard_of(ui: &Ui, p: &Palette, rect: egui::Rect, size: f32) {
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, p.container_high);
-    let size = 8.0;
-    let mut y = rect.top();
-    let mut row = 0;
-    while y < rect.bottom() {
-        let mut x = rect.left() + if row % 2 == 0 { 0.0 } else { size };
-        while x < rect.right() {
-            painter.rect_filled(
-                egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(size, size)),
-                0.0,
-                p.container_highest,
-            );
-            x += 2.0 * size;
+    let visible = painter.clip_rect().intersect(rect);
+    if !visible.is_positive() {
+        return;
+    }
+    painter.rect_filled(visible, 0.0, p.checker[0]);
+    let first_row = ((visible.top() - rect.top()) / size).floor().max(0.0) as i64;
+    let first_col = ((visible.left() - rect.left()) / size).floor().max(0.0) as i64;
+    let mut row = first_row;
+    let mut y = rect.top() + row as f32 * size;
+    while y < visible.bottom() {
+        // the first painted square in this row: squares where row + column is even
+        let mut col = first_col + (row + first_col) % 2;
+        let mut x = rect.left() + col as f32 * size;
+        while x < visible.right() {
+            let square =
+                egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(size, size)).intersect(rect);
+            painter.rect_filled(square, 0.0, p.checker[1]);
+            col += 2;
+            x = rect.left() + col as f32 * size;
         }
-        y += size;
         row += 1;
+        y = rect.top() + row as f32 * size;
     }
 }
 
@@ -446,7 +458,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
 }
 
 /// An image file's simple view: its stored sizes side by side, colour or alpha only, and
-/// Replace, Save, Save all sizes, Put the original back; a file of several images lists them on
+/// Replace, Save, Save all sizes, Restore original; a file of several images lists them on
 /// the left. Icons, fonts, particle images and banners keep [`pane`]. Returns false when the
 /// pane cannot open.
 pub(super) fn image_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
@@ -507,27 +519,15 @@ fn image_list(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
     }
     ui.label(RichText::new(facts.join(", ")).color(p.on_surface_variant));
     ui.add_space(4.0);
-    let row = ui.spacing().interact_size.y;
-    let mut chosen = None;
-    egui::ScrollArea::vertical()
-        .id_salt(("texture-image-list", &open.path))
-        .auto_shrink([false, true])
-        .show_rows(ui, row, open.images.len(), |ui, range| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-            for i in range {
-                let (entry, _) = &open.images[i];
-                let line = format!(
-                    "{}, {}×{}, {}",
-                    entry.name,
-                    entry.width,
-                    entry.height,
-                    entry.format.name()
-                );
-                if ui.selectable_label(open.selected == i, line).clicked() {
-                    chosen = Some(i);
-                }
-            }
-        });
+    let chosen = image_rows(ui, "texture-image-list", [false, true], open, |entry| {
+        format!(
+            "{}, {}×{}, {}",
+            entry.name,
+            entry.width,
+            entry.height,
+            entry.format.name()
+        )
+    });
     if let Some(i) = chosen
         && i != open.selected
     {
@@ -536,6 +536,88 @@ fn image_list(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
         // the last line was about the other image
         pane.exported = None;
     }
+}
+
+/// An image list as last drawn: its rows in view (index, widget id), the scroll offset and the
+/// height in view.
+type ListView = (Vec<(usize, egui::Id)>, f32, f32);
+
+/// The rows of `open`'s images in a scroll area that builds only the rows in view, the selected
+/// one marked. Tab reaches the rows in view; Up and Down move the selection from the focused row
+/// and scroll it into view, so a long list is reachable by keyboard. The row clicked or stepped
+/// to, if any.
+pub(super) fn image_rows(
+    ui: &mut Ui,
+    salt: &str,
+    auto_shrink: [bool; 2],
+    open: &crate::texture::OpenTextures,
+    line: impl Fn(&citrustool_texture::project::TextureEntry) -> String,
+) -> Option<usize> {
+    let list = ui.make_persistent_id((salt, &open.path));
+    let len = open.images.len();
+    let row = ui.spacing().interact_size.y;
+    let step = row + ui.spacing().item_spacing.y;
+    // last frame's rows in view and the scroll area's offset and height
+    let seen: Option<ListView> = ui.data(|d| d.get_temp(list));
+    let mut chosen = None;
+    let mut offset = None;
+    if let Some((rows, top, height)) = &seen {
+        let focused = ui.memory(|m| m.focused());
+        let at = rows
+            .iter()
+            .find(|(_, id)| Some(*id) == focused)
+            .map(|(i, _)| *i);
+        if let Some(at) = at {
+            let down = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+            let up = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+            let to = if down {
+                Some((at + 1).min(len.saturating_sub(1)))
+            } else if up {
+                Some(at.saturating_sub(1))
+            } else {
+                None
+            };
+            if let Some(to) = to.filter(|&to| to != at) {
+                chosen = Some(to);
+                let (row_top, row_bottom) = (to as f32 * step, to as f32 * step + row);
+                if row_top < *top {
+                    offset = Some(row_top);
+                } else if row_bottom > top + height {
+                    offset = Some(row_bottom - height);
+                }
+            }
+        }
+    }
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(list)
+        .auto_shrink(auto_shrink);
+    if let Some(offset) = offset {
+        area = area.vertical_scroll_offset(offset);
+    }
+    let mut shown = Vec::new();
+    let output = area.show_rows(ui, row, len, |ui, range| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        for i in range {
+            let (entry, _) = &open.images[i];
+            let marked = chosen.map_or(open.selected == i, |c| c == i);
+            let response = ui.selectable_label(marked, line(entry));
+            if response.clicked() {
+                chosen = Some(i);
+            }
+            // a clicked row takes the focus, so the arrows go on from it
+            if chosen == Some(i) {
+                response.request_focus();
+            }
+            shown.push((i, response.id));
+        }
+    });
+    let view = (
+        shown,
+        output.state.clamped_offset().y,
+        output.inner_rect.height(),
+    );
+    ui.data_mut(|d| d.insert_temp(list, view));
+    chosen
 }
 
 /// The selected image's GPU textures, one per stored size, made when the image or the switch
@@ -696,7 +778,7 @@ fn sizes_view(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
                 .clicked();
         }
         restore = ui
-            .add_enabled(changed, outlined(p, "Put the original back"))
+            .add_enabled(changed, outlined(p, "Restore original"))
             .on_hover_text("Put this file back as unpacked")
             .on_disabled_hover_text("Nothing in this file has changed yet")
             .clicked();
@@ -902,6 +984,93 @@ pub(super) mod tests {
         harness
     }
 
+    /// The shapes `checkerboard` adds for a 1024² image at 16× zoom, seen through a small view.
+    fn checker_shapes() -> usize {
+        let ctx = eframe::egui::Context::default();
+        let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            let p = crate::theme::palette(eframe::egui::Theme::Light);
+            let view = eframe::egui::Rect::from_min_size(
+                eframe::egui::pos2(10.0, 10.0),
+                eframe::egui::vec2(400.0, 300.0),
+            );
+            ui.set_clip_rect(view);
+            let image = eframe::egui::Rect::from_min_size(
+                eframe::egui::pos2(-3000.0, -5000.0),
+                eframe::egui::vec2(1024.0 * 16.0, 1024.0 * 16.0),
+            );
+            super::checkerboard(ui, &p, image);
+        });
+        out.textures_delta.clear();
+        out.shapes.len()
+    }
+
+    #[test]
+    fn checkerboard_paints_only_the_visible_part() {
+        // a 400×300 view holds about 51×39 squares, half of them painted
+        let shapes = checker_shapes();
+        assert!(shapes < 2_000, "{shapes} shapes");
+    }
+
+    #[test]
+    fn light_checkerboard_squares_are_clearly_apart() {
+        let p = crate::theme::palette(eframe::egui::Theme::Light);
+        let [a, b] = p.checker;
+        let luma = |c: eframe::egui::Color32| {
+            0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b())
+        };
+        assert!((luma(a) - luma(b)).abs() >= 40.0, "{a:?} vs {b:?}");
+    }
+
+    const MANY: &str = "0000/romfs/Model/many.bcres";
+
+    /// A project with one file of 60 small images, more than the list shows at once.
+    pub(crate) fn many_harness() -> (
+        Fixture,
+        egui_kittest::Harness<'static, crate::state::GuiState>,
+    ) {
+        let f = fixture();
+        with_textures(&f);
+        let names: Vec<String> = (0..60).map(|i| format!("t{i:02}")).collect();
+        let images: Vec<_> = names
+            .iter()
+            .map(|n| (n.as_str(), 8, 8, Format::Rgba8, 1))
+            .collect();
+        let path = f.dir.path().join("project").join(MANY);
+        std::fs::write(path, cgfx_bytes(&images, &[])).unwrap();
+        let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label("Files (F)").click();
+        harness.run();
+        harness.get_by_label("many.bcres").click();
+        harness.run();
+        (f, harness)
+    }
+
+    /// Clicks the first row, then walks the whole list with Down and back with Up.
+    pub(crate) fn walk_the_list(
+        h: &mut egui_kittest::Harness<'static, crate::state::GuiState>,
+        first: &str,
+        last: &str,
+    ) {
+        h.get_by_label_contains(first).click();
+        h.run();
+        for _ in 0..59 {
+            h.key_press(eframe::egui::Key::ArrowDown);
+            h.run();
+        }
+        assert_eq!(pane(h).open.as_ref().unwrap().selected, 59);
+        // the row is built, so it is in view, and it keeps the focus
+        assert!(h.get_by_label_contains(last).is_focused());
+        h.key_press(eframe::egui::Key::ArrowUp);
+        h.run();
+        assert_eq!(pane(h).open.as_ref().unwrap().selected, 58);
+    }
+
+    #[test]
+    fn a_long_image_list_is_reachable_by_keyboard() {
+        let (_f, mut h) = many_harness();
+        walk_the_list(&mut h, "t00, 8×8", "t59, 8×8");
+    }
+
     #[test]
     fn texture_files_carry_the_texture_tag_and_show_their_textures() {
         let f = fixture();
@@ -1082,6 +1251,66 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_etc1a4_replace_keeps_its_format_and_leaves_the_rest_alone() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_model(&mut harness);
+        harness.get_by_label("leaf, 8×8, ETC1A4").click();
+        harness.run();
+        assert_eq!(pane(&harness).open.as_ref().unwrap().selected, 1);
+        let project = f.dir.path().join("project");
+        let menu = project.join("0000/romfs/Layout/menu.arc");
+        let (model_before, menu_before) = (
+            std::fs::read(project.join(MODEL)).unwrap(),
+            std::fs::read(&menu).unwrap(),
+        );
+        let leaf = textures(&f).stored(MODEL).unwrap().images[1].unwrap();
+        let png = white_png(&f, 8, 8);
+        pane_mut(&mut harness).replace_png(&png);
+        harness.run();
+        harness.get_by_label_contains("Replaced leaf as ETC1A4");
+        let textures = textures(&f);
+        let entry = textures
+            .entries(MODEL)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "leaf")
+            .unwrap();
+        assert_eq!(
+            (entry.width, entry.height, entry.format, entry.levels),
+            (8, 8, Format::Etc1A4, 1)
+        );
+        let after = std::fs::read(project.join(MODEL)).unwrap();
+        // only the leaf's 64 bytes (8×8 at 8 bits) changed: bark and the headers kept theirs
+        let end = leaf.offset + 64;
+        assert_eq!(after.len(), model_before.len());
+        assert_eq!(after[..leaf.offset], model_before[..leaf.offset]);
+        assert_eq!(after[end..], model_before[end..]);
+        assert_ne!(after[leaf.offset..end], model_before[leaf.offset..end]);
+        assert_eq!(std::fs::read(&menu).unwrap(), menu_before);
+        let levels = textures.levels(MODEL, "leaf").unwrap();
+        assert!(levels[0].pixels.iter().all(|p| *p == [255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn a_replace_keeps_the_pinned_pixel() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_model(&mut harness);
+        {
+            let open = pane_mut(&mut harness).open.as_mut().unwrap();
+            open.pinned = Some((3, 2));
+            open.pinned_of = (0, 0);
+        }
+        let png = white_png(&f, 16, 8);
+        pane_mut(&mut harness).replace_png(&png);
+        harness.run();
+        harness.get_by_label_contains("Replaced bark");
+        let open = pane(&harness).open.as_ref().unwrap();
+        assert_eq!((open.pinned, open.pinned_of), (Some((3, 2)), (0, 0)));
+    }
+
+    #[test]
     fn save_all_sizes_writes_one_png_per_level() {
         let f = fixture();
         let mut harness = files_harness(&f);
@@ -1177,7 +1406,7 @@ pub(super) mod tests {
         // offered, but not before there is something to put back
         assert!(
             harness
-                .get_by_label("Put the original back")
+                .get_by_label("Restore original")
                 .accesskit_node()
                 .is_disabled()
         );
@@ -1185,7 +1414,7 @@ pub(super) mod tests {
         pane_mut(&mut harness).replace_png(&png);
         harness.run();
         assert!(textures(&f).changed(MODEL));
-        harness.get_by_label("Put the original back").click();
+        harness.get_by_label("Restore original").click();
         harness.run();
         assert!(!textures(&f).changed(MODEL));
         assert!(!pane(&harness).open.as_ref().unwrap().changed);
@@ -1297,7 +1526,7 @@ pub(super) mod tests {
             pane(&harness).open.as_ref().unwrap().images[0].1.pixels[0],
             [255, 255, 255, 255]
         );
-        harness.get_by_label("Put the original back").click();
+        harness.get_by_label("Restore original").click();
         harness.run();
         assert!(
             !textures

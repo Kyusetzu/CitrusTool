@@ -58,10 +58,13 @@ pub(super) fn pane(
             let shown = super::texture::pane(ui, p, state, path);
             if let Some(image) = go_to
                 && let Some(open) = state.texture_pane().and_then(|t| t.open.as_mut())
-                && let Some(at) = open
-                    .images
-                    .iter()
-                    .position(|(e, _)| e.inner.as_deref().is_some_and(|i| i.ends_with(&image)))
+                && let Some(at) = open.images.iter().position(|(e, _)| {
+                    // the file name whole, in any case, as `entry_of` matches it
+                    e.inner
+                        .as_deref()
+                        .and_then(|i| i.rsplit('/').next())
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&image))
+                })
             {
                 open.selected = at;
             }
@@ -264,7 +267,8 @@ fn screens(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, max: egui::Vec2) {
                 let (response, image, fit) =
                     screen_frame(ui, p, &label, frame, &texture, open.background);
                 if let Some(chosen) = &open.image {
-                    let panes = panes_showing(&open.base, chosen);
+                    // as the click picks: on the posed layout, hidden panes left out
+                    let panes = panes_showing(&open.posed(), chosen);
                     outline_panes(ui, p, response.rect, image, fit, &open.corners, &panes);
                 }
                 if response.clicked()
@@ -367,10 +371,11 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
                 let is = open.image.as_deref() == Some(name.as_str());
                 ui.horizontal(|ui| {
                     let size = egui::vec2(40.0, 40.0);
-                    match entry {
-                        Some(i) => {
-                            let (key, image) =
-                                (format!("layout-thumb-{}-{i}", open.path), &open.images[i].1);
+                    // the thumbnail shows the image as the drawing has it, decoded once
+                    let image = open.assets.images.get(&name.to_ascii_lowercase());
+                    match entry.zip(image) {
+                        Some((i, image)) => {
+                            let key = format!("layout-thumb-{}-{i}", open.path);
                             let thumb = open.thumbs[i].get_or_insert_with(|| {
                                 ctx.load_texture(
                                     key,
@@ -445,7 +450,7 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
         ui.label(RichText::new("This image is not in this file.").color(p.on_surface_variant));
         return;
     };
-    ui.label(RichText::new(open.images[i].0.facts_list()).color(p.on_surface_variant));
+    ui.label(RichText::new(open.images[i].facts_list()).color(p.on_surface_variant));
     let mut replace = None;
     let mut save = None;
     ui.horizontal_wrapped(|ui| {
@@ -1410,6 +1415,93 @@ pub(crate) mod tests {
         pane(&mut h).save_image(&saved);
         let back = citrustool_texture::folder::read_png(&saved).unwrap();
         assert_eq!(back.get(0, 0), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn show_in_all_images_matches_the_file_name_whole_and_in_any_case() {
+        let f = fixture();
+        with_layouts(&f);
+        let rel = "0000/romfs/Layout/case.arc";
+        let bytes = darc_bytes(&[
+            (
+                "blyt/bottom.bclyt",
+                one_picture([320.0, 240.0], "btn_pane", "Button.bclim", [40.0, 20.0]),
+            ),
+            ("timg/xbutton.bclim", clim_bytes(8, 8, Format::Rgba8)),
+            ("timg/Button.bclim", clim_bytes(8, 8, Format::Rgba8)),
+        ]);
+        std::fs::write(f.dir.path().join("project").join(rel), bytes).unwrap();
+        let mut h = super::super::tests::harness_sized(
+            state_at(&f, "project/"),
+            0.25,
+            eframe::egui::vec2(1440.0, 900.0),
+        );
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("case.arc").click();
+        h.run();
+        {
+            let open = pane(&mut h).open.as_mut().unwrap();
+            open.go_to_image = Some("button.bclim".into());
+            open.show_images = true;
+        }
+        h.run();
+        let images = &h.state().texture_panes[0].open.as_ref().unwrap();
+        let chosen = &images.images[images.selected].0;
+        assert_eq!(chosen.inner.as_deref(), Some("timg/Button.bclim"));
+    }
+
+    #[test]
+    fn outlines_leave_out_hidden_panes() {
+        use citrustool_texture::testing::{TestKind, TestMaterial, TestPane, layout_bytes};
+        let picture = TestKind::Picture {
+            material: 0,
+            colors: [[255; 4]; 4],
+        };
+        let mut root = TestPane::new("root", TestKind::Null, [400.0, 240.0]);
+        let shown = TestPane::new("shown", picture.clone(), [10.0, 10.0]);
+        let mut hidden = TestPane::new("hidden", picture.clone(), [10.0, 10.0]);
+        hidden.flags = 0;
+        let mut clear = TestPane::new("clear", picture.clone(), [10.0, 10.0]);
+        clear.alpha = 0;
+        let mut box_ = TestPane::new("box", TestKind::Null, [10.0, 10.0]);
+        box_.flags = 0;
+        box_.children = vec![TestPane::new("inside", picture, [10.0, 10.0])];
+        root.children = vec![shown, hidden, clear, box_];
+        let bytes = layout_bytes(
+            [400.0, 240.0],
+            &["button.bclim"],
+            &[],
+            &[TestMaterial::with_image("m", 0)],
+            &root,
+        );
+        let layout = citrustool_texture::layout::read(&bytes).unwrap();
+        let names: Vec<&str> = crate::layout::panes_showing(&layout, "Button.bclim")
+            .into_iter()
+            .map(|i| layout.panes[i].name.as_str())
+            .collect();
+        assert_eq!(names, ["shown"]);
+    }
+
+    #[test]
+    fn opening_and_reading_again_decode_no_images() {
+        let f = fixture();
+        let mut h = screens(&f);
+        // the list of images on the screen and the chosen image's facts show
+        h.get_by_label("button").click();
+        h.run();
+        h.get_by_label("Replace with a PNG…");
+        pane(&mut h).read_again();
+        h.run();
+        pane(&mut h).read_again();
+        h.run();
+        assert_eq!(pane(&mut h).decoded, 0);
+        // Save as PNG decodes the one image it writes
+        let out = tempfile::tempdir().unwrap();
+        let saved = out.path().join("button.png");
+        pane(&mut h).save_image(&saved);
+        assert!(saved.exists());
+        assert_eq!(pane(&mut h).decoded, 1);
     }
 
     #[test]

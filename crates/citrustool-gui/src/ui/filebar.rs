@@ -156,7 +156,7 @@ fn explain(help: &egui::Response, p: &super::Palette, view: View, expert: bool) 
 pub(super) fn tool_name(view: View) -> &'static str {
     match view {
         View::Text => "Text",
-        View::Texture => "Texture",
+        View::Texture => "Image",
         View::Layout => "Layout",
         View::Audio => "Audio",
         View::Model => "Model",

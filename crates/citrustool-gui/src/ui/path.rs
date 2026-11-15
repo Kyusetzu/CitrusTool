@@ -277,18 +277,7 @@ fn contents(
     }
     if let Some(text) = step.not_yet {
         ui.add_space(6.0);
-        Frame::new()
-            .fill(if dark {
-                Color32::from_black_alpha(61)
-            } else {
-                p.container
-            })
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add(egui::Label::new(RichText::new(text).small().color(muted)).wrap());
-            });
+        super::not_yet(ui, p, text);
     }
     ui.add_space(12.0);
     let open = open.filter(|(open_at, _)| *open_at == at).map(|(_, a)| a);

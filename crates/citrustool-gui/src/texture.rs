@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use citrustool::front::text::count;
@@ -160,8 +161,18 @@ pub struct PinnedPixel {
 /// What "Compare encodings" gives: the candidates, or why it failed.
 pub type Compared = Result<Vec<Candidate>, String>;
 
-/// A "Compare encodings" run: the image it compared and, once done, its result.
-pub type Comparison = (usize, Arc<Mutex<Option<Compared>>>);
+/// A "Compare encodings" run on one image: its result once done. Dropping it (another run on
+/// the image, another file, closing) cancels the run between two formats.
+pub struct Comparison {
+    slot: Arc<Mutex<Option<Compared>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Comparison {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
 
 /// `image` as the preview shows `channel`.
 pub fn view(image: &Rgba, channel: Channel) -> egui::ColorImage {
@@ -264,8 +275,8 @@ pub struct OpenTextures {
     pub histogram: Option<((usize, u32), Box<ImageStats>)>,
     /// The Channels tab's red, green, blue and alpha thumbnails, and which (image, level).
     pub channel_thumbs: Option<((usize, u32), Vec<egui::TextureHandle>)>,
-    /// The last "Compare encodings" run.
-    pub compare: Option<Comparison>,
+    /// The "Compare encodings" runs, by image.
+    pub compare: HashMap<usize, Comparison>,
     /// The Pixels tab: its zoom, the pinned pixel (x, y) and which (image, level) it is of, and
     /// the grid's GPU texture.
     pub pixel_zoom: f32,
@@ -383,7 +394,7 @@ impl TexturePane {
                     sections: None,
                     histogram: None,
                     channel_thumbs: None,
-                    compare: None,
+                    compare: HashMap::new(),
                     pixel_zoom: 16.0,
                     pinned: None,
                     pinned_of: (0, 0),
@@ -395,6 +406,18 @@ impl TexturePane {
                         (old.channel, old.zoom, old.level, old.pane_alpha);
                     open.alpha_only = old.alpha_only;
                     open.pixel_zoom = old.pixel_zoom;
+                    // the pinned pixel stays while its image, level and place still exist
+                    let (image, level) = old.pinned_of;
+                    let fits = |(x, y): (usize, usize)| {
+                        open.images.get(image).is_some_and(|(e, _)| {
+                            level < e.levels
+                                && x < (e.width >> level).max(1)
+                                && y < (e.height >> level).max(1)
+                        })
+                    };
+                    if old.pinned.is_some_and(fits) {
+                        (open.pinned, open.pinned_of) = (old.pinned, old.pinned_of);
+                    }
                 }
                 self.open = Some(open);
             }
@@ -486,17 +509,18 @@ impl TexturePane {
 
     /// Starts "Compare encodings" for the selected image (level 0): on a thread with `threads`.
     pub fn compare(&mut self, threads: bool) {
-        self.compare_with(threads, |image| {
-            citrustool_texture::inspect::compare_encodings(image, &GPU_FORMATS)
+        self.compare_with(threads, |image, go_on| {
+            citrustool_texture::inspect::compare_encodings_while(image, &GPU_FORMATS, go_on)
         });
     }
 
-    /// Runs `work` on the selected image as "Compare encodings" does; a panic in it ends the
-    /// run with an error, so the view never waits for it.
+    /// Runs `work` on the selected image as "Compare encodings" does. `work` asks its second
+    /// argument whether to go on and gives None once told to stop. A panic in it ends the run
+    /// with an error, so the view never waits for it.
     pub fn compare_with(
         &mut self,
         threads: bool,
-        work: impl FnOnce(&Rgba) -> Vec<Candidate> + Send + 'static,
+        work: impl FnOnce(&Rgba, &dyn Fn() -> bool) -> Option<Vec<Candidate>> + Send + 'static,
     ) {
         let Some(open) = self.open.as_mut() else {
             return;
@@ -506,10 +530,26 @@ impl TexturePane {
         };
         let image = image.clone();
         let slot = Arc::new(Mutex::new(None));
-        open.compare = Some((open.selected, slot.clone()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        // a run before on this image is dropped, which cancels it
+        open.compare.insert(
+            open.selected,
+            Comparison {
+                slot: slot.clone(),
+                cancel: cancel.clone(),
+            },
+        );
         let run = move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&image)))
-                .map_err(|_| "the encoder stopped on this image".to_string());
+            let go_on = || !cancel.load(Ordering::Relaxed);
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&image, &go_on)))
+                    .map_err(|_| "the encoder stopped on this image".to_string());
+            let result = match result {
+                Ok(Some(candidates)) => Ok(candidates),
+                // cancelled: nobody waits for it
+                Ok(None) => return,
+                Err(err) => Err(err),
+            };
             if let Ok(mut s) = slot.lock() {
                 *s = Some(result);
             }
@@ -524,12 +564,9 @@ impl TexturePane {
     /// The selected image's comparison: None when none ran for it, Some(None) while it runs.
     pub fn comparison(&self) -> Option<Option<Compared>> {
         let open = self.open.as_ref()?;
-        let (image, slot) = open.compare.as_ref()?;
-        if *image != open.selected {
-            return None;
-        }
+        let run = open.compare.get(&open.selected)?;
         // a poisoned lock means the worker died: say so rather than wait
-        Some(match slot.lock() {
+        Some(match run.slot.lock() {
             Ok(s) => s.clone(),
             Err(_) => Some(Err("the encoder stopped on this image".into())),
         })
@@ -539,8 +576,8 @@ impl TexturePane {
     pub fn comparing(&self) -> bool {
         self.open
             .as_ref()
-            .and_then(|o| o.compare.as_ref().filter(|(i, _)| *i == o.selected))
-            .is_some_and(|(_, slot)| slot.lock().is_ok_and(|s| s.is_none()))
+            .and_then(|o| o.compare.get(&o.selected))
+            .is_some_and(|run| run.slot.lock().is_ok_and(|s| s.is_none()))
     }
 
     /// Pixel (`x`, `y`) of the chosen level as stored: None when the file keeps its pixels in
@@ -646,7 +683,7 @@ impl TexturePane {
                     ""
                 };
                 Status::Info(format!(
-                    "Replaced {} as {}{again}; Put the original back brings the file back",
+                    "Replaced {} as {}{again}; Restore original brings the file back",
                     entry.name,
                     entry.format.name()
                 ))

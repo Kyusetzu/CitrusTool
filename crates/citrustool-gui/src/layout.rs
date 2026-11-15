@@ -20,7 +20,6 @@ use citrustool_texture::layout_draw::{
 };
 use citrustool_texture::layout_patch::{self, LayoutEdit, MaterialEdit, PaneEdit};
 use citrustool_texture::layout_project::AnimEntry;
-use citrustool_texture::pica::Rgba;
 use citrustool_texture::project::{TextureEntry, TextureProject};
 use eframe::egui;
 
@@ -362,12 +361,15 @@ pub fn used_images(layout: &Layout) -> Vec<String> {
     out
 }
 
-/// The picture panes of `layout` whose first map is `image`.
+/// The picture panes of `layout` that show and whose first map is `image`: the panes a click
+/// on the picture picks it from (`Drawing::image_at`).
 pub fn panes_showing(layout: &Layout, image: &str) -> Vec<usize> {
+    let shown = citrustool_texture::layout_draw::shown_panes(layout);
     layout
         .panes
         .iter()
         .enumerate()
+        .filter(|&(i, _)| shown.get(i).copied().unwrap_or(false))
         .filter_map(|(i, p)| match &p.kind {
             PaneKind::Picture(s) => layout
                 .materials
@@ -449,8 +451,9 @@ pub struct OpenLayout {
     pub other: Option<OtherScreen>,
     /// The chosen image, by file name in lower case.
     pub image: Option<String>,
-    /// The archive's images and their thumbnails' GPU textures (made when first drawn).
-    pub images: Vec<(TextureEntry, Rgba)>,
+    /// The archive's images (read from their headers; the pixels are the assets') and their
+    /// thumbnails' GPU textures (made when first drawn).
+    pub images: Vec<TextureEntry>,
     pub thumbs: Vec<Option<egui::TextureHandle>>,
     /// The images of the layouts shown, made again when they change.
     listed: Option<Vec<(String, Vec<Screen>)>>,
@@ -492,6 +495,9 @@ pub struct LayoutPane {
     pub saving: Option<SaveJob>,
     /// How the last "Save animation" ended.
     pub saved: Option<Status>,
+    /// How often the pane decoded images of an archive for itself (the drawing's own images
+    /// come with the assets): opening and reading again decode none.
+    pub decoded: usize,
 }
 
 impl OpenLayout {
@@ -667,7 +673,7 @@ impl OpenLayout {
 
     /// Which of `images` is the image file `name`.
     pub fn entry_of(&self, name: &str) -> Option<usize> {
-        self.images.iter().position(|(e, _)| {
+        self.images.iter().position(|e| {
             e.inner
                 .as_deref()
                 .and_then(|i| i.rsplit('/').next())
@@ -868,6 +874,7 @@ impl LayoutPane {
             drafts: BTreeMap::new(),
             saving: None,
             saved: None,
+            decoded: 0,
         })
     }
 
@@ -1022,7 +1029,7 @@ impl LayoutPane {
             picked: [None; 2],
             other: None,
             image: None,
-            images: self.textures.images(path).unwrap_or_default(),
+            images: self.textures.entries(path).unwrap_or_default(),
             thumbs: Vec::new(),
             listed: None,
             tracks: Vec::new(),
@@ -1182,7 +1189,7 @@ impl LayoutPane {
         let Some(open) = self.open.as_mut() else {
             return;
         };
-        let Some((entry, _)) = open
+        let Some(entry) = open
             .image
             .as_deref()
             .and_then(|name| open.entry_of(name))
@@ -1236,10 +1243,19 @@ impl LayoutPane {
         let Some(i) = open.image.as_deref().and_then(|n| open.entry_of(n)) else {
             return;
         };
+        let (path, name) = (open.path.clone(), open.images[i].name.clone());
         let write = refused.and_then(|()| {
-            citrustool_texture::folder::write_png(target, &open.images[i].1)
-                .map_err(|e| e.to_string())
+            self.decoded += 1;
+            let levels = self
+                .textures
+                .levels(&path, &name)
+                .map_err(|e| e.to_string())?;
+            let image = levels.first().ok_or("it has no pixels")?;
+            citrustool_texture::folder::write_png(target, image).map_err(|e| e.to_string())
         });
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
         open.status = Some(match write {
             Ok(()) => Status::Info(format!("Saved {}", target.display())),
             Err(err) => Status::Error(format!("Not saved: {err}")),

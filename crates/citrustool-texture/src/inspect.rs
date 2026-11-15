@@ -302,9 +302,19 @@ pub const COMPARE_LIMIT: usize = 1024;
 /// is the shrunk image's, `compared` says its size; `bytes` stay the whole image's). An empty
 /// image gives nothing.
 pub fn compare_encodings(image: &Rgba, formats: &[Format]) -> Vec<Candidate> {
+    compare_encodings_while(image, formats, || true).unwrap_or_default()
+}
+
+/// `compare_encodings` that asks `go_on` before each format and gives None at the first no, so
+/// a caller can cancel a long run.
+pub fn compare_encodings_while(
+    image: &Rgba,
+    formats: &[Format],
+    go_on: impl Fn() -> bool,
+) -> Option<Vec<Candidate>> {
     let (w, h) = (image.width, image.height);
     if w == 0 || h == 0 || image.pixels.len() != w * h || w > 4096 || h > 4096 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let full = |format: Format| w.div_ceil(8) * 8 * h.div_ceil(8) * 8 * format.bits() / 8;
     let shrunk;
@@ -323,9 +333,12 @@ pub fn compare_encodings(image: &Rgba, formats: &[Format]) -> Vec<Candidate> {
             padded.pixels[y * pw + x] = image.get(x.min(w - 1), y.min(h - 1));
         }
     }
-    let mut out: Vec<Candidate> = formats
-        .iter()
-        .filter_map(|&format| {
+    let mut out = Vec::new();
+    for &format in formats {
+        if !go_on() {
+            return None;
+        }
+        let candidate = (|| {
             let data = pica::encode(format, &padded).ok()?;
             let back = pica::decode(format, &data, pw, ph).ok()?;
             let mut total = 0u64;
@@ -341,14 +354,15 @@ pub fn compare_encodings(image: &Rgba, formats: &[Format]) -> Vec<Candidate> {
                 mean_error: total as f32 / (4 * w * h) as f32,
                 compared: [w, h],
             })
-        })
-        .collect();
+        })();
+        out.extend(candidate);
+    }
     out.sort_by(|a, b| {
         a.mean_error
             .total_cmp(&b.mean_error)
             .then(a.bytes.cmp(&b.bytes))
     });
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -582,6 +596,32 @@ mod tests {
         assert_eq!(c[1].bytes, 1032 * 16 / 2);
         let small = compare_encodings(&picture(12, 10), &[Format::Rgba8]);
         assert_eq!(small[0].compared, [12, 10]);
+    }
+
+    #[test]
+    fn a_cancelled_comparison_stops_between_formats() {
+        let image = picture(12, 10);
+        let asked = std::cell::Cell::new(0);
+        let stop_after_one = || {
+            asked.set(asked.get() + 1);
+            asked.get() <= 1
+        };
+        let c = compare_encodings_while(
+            &image,
+            &[Format::Rgba8, Format::Etc1, Format::L4],
+            stop_after_one,
+        );
+        assert_eq!(c, None);
+        assert_eq!(
+            asked.get(),
+            2,
+            "it asks before each format and stops at the first no"
+        );
+        let all = compare_encodings_while(&image, &[Format::Rgba8, Format::Etc1], || true);
+        assert_eq!(
+            all,
+            Some(compare_encodings(&image, &[Format::Rgba8, Format::Etc1]))
+        );
     }
 
     #[test]

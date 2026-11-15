@@ -93,20 +93,20 @@ fn paint_state_layer(
     }
 }
 
-/// A secondary action next to content: an outlined pill.
 /// A "Not yet" chip: a feature that is planned but not built, in an outlined pill with words
-/// (never colour alone).
+/// (never colour alone). A long text wraps inside the pill.
 fn not_yet(ui: &mut Ui, p: &Palette, text: &str) -> egui::Response {
     egui::Frame::new()
         .stroke(Stroke::new(1.0, p.outline_variant))
         .corner_radius(CornerRadius::same(255))
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).small().color(p.on_surface_variant))
+            ui.add(egui::Label::new(RichText::new(text).small().color(p.on_surface_variant)).wrap())
         })
         .inner
 }
 
+/// A secondary action next to content: an outlined pill.
 fn outlined(p: &Palette, text: &str) -> egui::Button<'static> {
     egui::Button::new(text.to_string())
         .fill(Color32::TRANSPARENT)

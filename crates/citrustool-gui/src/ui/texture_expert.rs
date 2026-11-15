@@ -163,21 +163,9 @@ fn texture_list(ui: &mut Ui, pane: &mut TexturePane) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
-    let row = ui.spacing().interact_size.y;
-    let mut chosen = None;
-    egui::ScrollArea::vertical()
-        .id_salt(("texture-expert-list", &open.path))
-        .auto_shrink([false, false])
-        .show_rows(ui, row, open.images.len(), |ui, range| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-            for i in range {
-                let (entry, _) = &open.images[i];
-                let line = format!("{}  {}", entry.name, entry.facts_list());
-                if ui.selectable_label(open.selected == i, line).clicked() {
-                    chosen = Some(i);
-                }
-            }
-        });
+    let chosen = super::texture::image_rows(ui, "texture-expert-list", [false, false], open, |e| {
+        format!("{}  {}", e.name, e.facts_list())
+    });
     if let Some(i) = chosen
         && i != open.selected
     {
@@ -884,7 +872,11 @@ fn pixels_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, height: f32) {
             };
             hovered = response.hover_pos().and_then(at);
             if response.clicked() {
-                clicked = response.interact_pointer_pos().and_then(at);
+                // Enter or Space on the focused grid has no pointer: pin the centre of what shows
+                clicked = match response.interact_pointer_pos() {
+                    Some(pos) => at(pos),
+                    None => at(clip.center()),
+                };
             }
             if let Some((x, y)) = clicked.or(pinned) {
                 // two rings: one shows on light pixels, the other on dark
@@ -922,7 +914,7 @@ fn pixels_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, height: f32) {
             });
             format!("Hover x {x}, y {y}{value}")
         }
-        None => format!("{lines}. Hover a pixel, click to pin it."),
+        None => format!("{lines}. Hover a pixel, click to pin it, or press Enter on the grid."),
     };
     ui.label(RichText::new(hover).color(p.on_surface_variant));
     ui.add_space(6.0);
@@ -1282,7 +1274,7 @@ mod tests {
         super::super::tests::make_stale(&mut harness);
         harness.get_by_label("Simple").click();
         harness.run();
-        harness.get_by_label("Put the original back").click();
+        harness.get_by_label("Restore original").click();
         harness.run();
         assert_ne!(
             super::super::tests::changed_files(&mut harness),
@@ -1453,16 +1445,23 @@ mod tests {
         h.get_by_label(&format!("0x{:06X}", stored.offset));
         h.get_by_label(&format!("0x{:06X}", stored.offset + 256));
         h.get_by_label("Formats the GPU can read");
-        assert!(pane(&h).open.as_ref().unwrap().compare.is_none());
+        assert!(pane(&h).open.as_ref().unwrap().compare.is_empty());
         // below the fold of the test window
         h.get_by_label("Compare encodings").scroll_to_me();
         h.run();
         h.get_by_label("Compare encodings").click();
         h.run();
-        let open = pane(&h).open.as_ref().unwrap();
-        let (image, slot) = open.compare.as_ref().unwrap();
-        assert_eq!(*image, 0);
-        let candidates = slot.lock().unwrap().clone().unwrap().unwrap();
+        assert_eq!(
+            pane(&h)
+                .open
+                .as_ref()
+                .unwrap()
+                .compare
+                .keys()
+                .collect::<Vec<_>>(),
+            [&0]
+        );
+        let candidates = pane(&h).comparison().unwrap().unwrap().unwrap();
         assert_eq!(candidates.len(), GPU_FORMATS.len());
         // lossless with every channel: no error
         let rgba8 = candidates
@@ -1705,7 +1704,7 @@ mod tests {
         let (_f, mut h) = expert_on_model();
         h.get_by_label("Format and sizes").click();
         h.run();
-        h.state_mut().texture_panes[0].compare_with(false, |_| panic!("no encoder"));
+        h.state_mut().texture_panes[0].compare_with(false, |_, _| panic!("no encoder"));
         h.run();
         assert!(!h.state().texture_panes[0].comparing());
         h.get_by_label_contains("Compare encodings failed");
@@ -1746,6 +1745,90 @@ mod tests {
         h.key_press(egui::Key::ArrowRight);
         h.run();
         assert_eq!(pane(&h).open.as_ref().unwrap().pinned, Some((4, 2)));
+    }
+
+    #[test]
+    fn enter_on_the_focused_grid_pins_the_centre_then_arrows_move_it() {
+        let (_f, mut h) = expert_on_model();
+        h.get_by_label("Pixels").click();
+        h.run();
+        // the pointer is away from the grid, only the keyboard is used
+        h.input_mut()
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(5.0, 5.0)));
+        h.get_by_label("Pixel grid").focus();
+        h.run();
+        assert_eq!(pane(&h).open.as_ref().unwrap().pinned, None);
+        h.key_press(egui::Key::Enter);
+        h.run();
+        // the 16×8 image shows whole, so the centre of the visible area is its centre
+        assert_eq!(pane(&h).open.as_ref().unwrap().pinned, Some((8, 4)));
+        h.key_press(egui::Key::ArrowLeft);
+        h.run();
+        assert_eq!(pane(&h).open.as_ref().unwrap().pinned, Some((7, 4)));
+    }
+
+    #[test]
+    fn the_bar_names_the_image_tool_like_the_rail_and_restore_is_worded_once() {
+        let (_f, mut h) = expert_on_model();
+        h.get_by_label("Image, expert");
+        h.get_by_label("Simple").click();
+        h.run();
+        h.get_by_label("Image, simple");
+        h.get_by_label("Restore original");
+        assert!(h.query_by_label("Put the original back").is_none());
+    }
+
+    #[test]
+    fn the_expert_image_list_is_reachable_by_keyboard() {
+        let (_f, mut h) = super::super::texture::tests::many_harness();
+        open_expert(&mut h);
+        super::super::texture::tests::walk_the_list(&mut h, "t00  ", "t59  ");
+    }
+
+    #[test]
+    fn comparisons_are_kept_per_image() {
+        let (_f, mut h) = expert_on_model();
+        let pane = &mut h.state_mut().texture_panes[0];
+        pane.compare(false);
+        pane.open.as_mut().unwrap().selected = 1;
+        assert!(pane.comparison().is_none());
+        pane.compare(false);
+        assert!(matches!(pane.comparison(), Some(Some(Ok(_)))));
+        pane.open.as_mut().unwrap().selected = 0;
+        assert!(
+            matches!(pane.comparison(), Some(Some(Ok(_)))),
+            "the first image's result stays"
+        );
+    }
+
+    #[test]
+    fn a_running_comparison_stops_when_the_file_goes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_f, mut h) = expert_on_model();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let seen = stopped.clone();
+        let pane = &mut h.state_mut().texture_panes[0];
+        pane.compare_with(true, move |_, go_on| {
+            for _ in 0..1000 {
+                if !go_on() {
+                    seen.store(true, Ordering::SeqCst);
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Some(Vec::new())
+        });
+        assert!(pane.comparing());
+        pane.open = None;
+        for _ in 0..1000 {
+            if stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(stopped.load(Ordering::SeqCst), "the worker saw the cancel");
     }
 
     #[test]

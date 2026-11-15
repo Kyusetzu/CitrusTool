@@ -70,7 +70,7 @@ impl Drawing {
 
 /// Whether each pane shows: it and all its parents are visible, and its alpha (with its
 /// parent's, when it takes it, as `draw` reckons it) is above 0.
-fn shown_panes(layout: &Layout) -> Vec<bool> {
+pub fn shown_panes(layout: &Layout) -> Vec<bool> {
     let mut visible = vec![true; layout.panes.len()];
     let mut alphas = vec![1.0f32; layout.panes.len()];
     for (i, p) in layout.panes.iter().enumerate() {

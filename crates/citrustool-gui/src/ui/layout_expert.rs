@@ -97,7 +97,7 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
 }
 
 /// Ctrl Tab and Ctrl Shift Tab change the tab; in the Animations tab Space plays and pauses
-/// (unless a text field has the keys).
+/// while nothing or the timeline has the focus.
 fn keys(ui: &mut Ui, open: &mut OpenLayout) {
     let shortcut = |ui: &mut Ui, modifiers, key| {
         ui.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(modifiers, key)))
@@ -112,9 +112,14 @@ fn keys(ui: &mut Ui, open: &mut OpenLayout) {
     } else if shortcut(ui, egui::Modifiers::COMMAND, egui::Key::Tab) {
         open.tab = open.tab.step(1);
     }
+    // Space is the focused control's own (a button, the Loop box, a track row, a text field),
+    // except on the timeline
+    let focus = ui.memory(|m| m.focused());
+    let timeline = ui.data(|d| d.get_temp::<egui::Id>(timeline_key()));
+    let free = focus.is_none() || focus == timeline;
     if open.tab == Tab::Animations
         && open.anim.is_some()
-        && !ui.ctx().text_edit_focused()
+        && free
         && shortcut(ui, egui::Modifiers::NONE, egui::Key::Space)
     {
         let on = !open.playing;
@@ -652,6 +657,11 @@ fn transport(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
 
 /// The frames as a line with ticks, the keys on it and where it is; a click or a drag moves
 /// there, and while it has the focus Left and Right step a frame.
+/// Where the timeline leaves its id, so the keys know when it has the focus.
+fn timeline_key() -> egui::Id {
+    egui::Id::unique("layout-expert-timeline")
+}
+
 fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
     let end = open.frames();
     let (rect, response) =
@@ -659,6 +669,7 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
     response
         .widget_info(|| egui::WidgetInfo::slider(true, f64::from(open.frame.floor()), "Timeline"));
     let id = response.id;
+    ui.data_mut(|d| d.insert_temp(timeline_key(), id));
     if response.clicked() || response.drag_started() {
         response.request_focus();
     }
@@ -1110,6 +1121,10 @@ fn swatches(ui: &mut Ui, width: f32, black: [u8; 4], colors: &[[u8; 4]; 6]) {
             for (n, (name, [r, g, b, a])) in all.enumerate() {
                 let (rect, response) =
                     ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                // a translucent colour shows on squares, so a clear one is not an empty box
+                if a < 255 {
+                    super::texture::checkerboard_of(ui, &super::palette(ui), rect, 3.5);
+                }
                 ui.painter()
                     .rect_filled(rect, 2.0, Color32::from_rgba_unmultiplied(r, g, b, a));
                 ui.painter().rect_stroke(
@@ -1560,6 +1575,27 @@ mod tests {
         h.get_by_label("Edit keys: Not yet");
     }
 
+    /// The shapes `swatches` paints for these colours.
+    fn swatch_shapes(colors: [[u8; 4]; 6]) -> usize {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            super::swatches(ui, 200.0, [0, 0, 0, 255], &colors);
+        });
+        out.textures_delta.clear();
+        out.shapes.len()
+    }
+
+    #[test]
+    fn translucent_swatches_sit_on_a_checkerboard() {
+        let opaque = swatch_shapes([[255, 0, 0, 255]; 6]);
+        let mut colors = [[255, 0, 0, 255]; 6];
+        colors[2] = [255, 0, 0, 64];
+        assert!(
+            swatch_shapes(colors) > opaque,
+            "the translucent swatch has squares under it"
+        );
+    }
+
     #[test]
     fn space_plays_and_arrows_step() {
         let f = fixture();
@@ -1606,6 +1642,30 @@ mod tests {
         h.key_press(egui::Key::Space);
         h.step();
         assert!(!pane(&mut h).open.as_ref().unwrap().playing);
+    }
+
+    #[test]
+    fn space_on_a_focused_control_is_the_control_s() {
+        let f = fixture();
+        let mut h = animations(&f);
+        let playing = |h: &mut H| pane(h).open.as_ref().unwrap().playing;
+        let looped = pane(&mut h).open.as_ref().unwrap().looped;
+        h.get_by_label("Loop").focus();
+        h.run();
+        h.key_press(egui::Key::Space);
+        h.step();
+        h.step();
+        assert!(
+            !playing(&mut h),
+            "Space toggles the focused Loop, not playback"
+        );
+        assert_ne!(pane(&mut h).open.as_ref().unwrap().looped, looped);
+        // with the focus on the timeline Space plays again
+        h.get_by_label("Timeline").focus();
+        h.run();
+        h.key_press(egui::Key::Space);
+        h.step();
+        assert!(playing(&mut h));
     }
 
     #[test]
