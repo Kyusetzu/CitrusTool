@@ -235,7 +235,21 @@ pub struct Settings {
     /// Draw meshes the game keeps hidden until it needs them.
     pub show_hidden: bool,
     pub apply_uv_transforms: bool,
+    /// What the viewer points at: drawn over the picture in [`FOCUS_COLOR`].
+    pub focus: Option<Focus>,
 }
+
+/// A part of the model to point at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    /// Its link to its parent and its mark, thicker, when the skeleton is shown.
+    Bone(usize),
+    /// A wireframe over the meshes of this material.
+    Material(usize),
+}
+
+/// The colour of what [`Settings::focus`] points at.
+pub const FOCUS_COLOR: [f32; 4] = [0.55, 1.0, 0.3, 1.0];
 
 impl Default for Settings {
     fn default() -> Settings {
@@ -273,6 +287,7 @@ impl Default for Settings {
             hidden: HashSet::new(),
             show_hidden: false,
             apply_uv_transforms: true,
+            focus: None,
         }
     }
 }
@@ -1465,8 +1480,27 @@ fn overlay_lines(model: &Model, order: &[usize], settings: &Settings) -> Vec<Lin
         }
     }
     let wire = settings.wireframe || settings.shading == Shading::Wireframe;
+    let focus_material = match settings.focus {
+        Some(Focus::Material(i)) => Some(i),
+        _ => None,
+    };
     for &m in order {
         let mesh = &model.meshes[m];
+        if focus_material == Some(mesh.material) {
+            for t in mesh.indices.chunks_exact(3) {
+                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                    if a < b || !has_edge(t, b, a) {
+                        lines.push(Line {
+                            from: mesh.positions[a as usize],
+                            to: mesh.positions[b as usize],
+                            color: FOCUS_COLOR,
+                            depth: false,
+                            width: 1,
+                        });
+                    }
+                }
+            }
+        }
         if wire {
             let color = if settings.shading == Shading::Wireframe {
                 [0.75, 0.82, 0.95, 1.0]
@@ -1500,15 +1534,21 @@ fn overlay_lines(model: &Model, order: &[usize], settings: &Settings) -> Vec<Lin
         }
     }
     if settings.skeleton {
-        for bone in &model.bones {
+        for (i, bone) in model.bones.iter().enumerate() {
+            let focused = settings.focus == Some(Focus::Bone(i));
+            let (link, mark, width) = if focused {
+                (FOCUS_COLOR, FOCUS_COLOR, 4)
+            } else {
+                ([1.0, 0.72, 0.15, 1.0], [1.0, 0.95, 0.5, 1.0], 2)
+            };
             let at = [bone.world[0][3], bone.world[1][3], bone.world[2][3]];
             if let Some(p) = bone.parent.and_then(|p| model.bones.get(p)) {
                 lines.push(Line {
                     from: [p.world[0][3], p.world[1][3], p.world[2][3]],
                     to: at,
-                    color: [1.0, 0.72, 0.15, 1.0],
+                    color: link,
                     depth: false,
-                    width: 2,
+                    width,
                 });
             }
             let dot_size = size * 0.006;
@@ -1520,9 +1560,9 @@ fn overlay_lines(model: &Model, order: &[usize], settings: &Settings) -> Vec<Lin
                 lines.push(Line {
                     from: sub(at, axis),
                     to: add(at, axis),
-                    color: [1.0, 0.95, 0.5, 1.0],
+                    color: mark,
                     depth: false,
-                    width: 2,
+                    width,
                 });
             }
         }
@@ -1913,7 +1953,7 @@ mod tests {
         };
         assert_eq!(Camera::framing(&hidden).target[0], 5.0);
     }
-    use crate::scene::{Material, Mesh, Model};
+    use crate::scene::{Bone, Material, Mesh, Model};
 
     /// A square facing +Z, side 2, with a solid material.
     fn square() -> Model {
@@ -2237,5 +2277,120 @@ mod tests {
             4,
         );
         assert!(image.pixels.iter().all(|p| *p == [0, 0, 255, 255]));
+    }
+
+    /// The square with a second mesh of another material beside it, and two bones.
+    fn two_parts() -> Model {
+        let mut m = square();
+        let mut other = m.meshes[0].clone();
+        other.material = 1;
+        for p in other.positions.iter_mut() {
+            p[0] += 3.0;
+        }
+        m.meshes.push(other);
+        m.materials.push(m.materials[0].clone());
+        let at = |y: f32| {
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, y],
+                [0.0, 0.0, 1.0, 0.0],
+            ]
+        };
+        m.bones = vec![
+            Bone {
+                world: at(0.0),
+                ..Bone::default()
+            },
+            Bone {
+                parent: Some(0),
+                world: at(1.0),
+                ..Bone::default()
+            },
+        ];
+        m
+    }
+
+    fn lines_of(m: &Model, settings: &Settings) -> Vec<([f32; 4], usize)> {
+        let order = draw_order(m, settings);
+        overlay_lines(m, &order, settings)
+            .iter()
+            .map(|l| (l.color, l.width))
+            .collect()
+    }
+
+    #[test]
+    fn focus_bone_changes_only_the_skeleton_overlay() {
+        let m = two_parts();
+        let plain = Settings {
+            skeleton: true,
+            ..flat()
+        };
+        let focused = Settings {
+            focus: Some(Focus::Bone(1)),
+            ..plain.clone()
+        };
+        let (a, b) = (lines_of(&m, &plain), lines_of(&m, &focused));
+        assert_eq!(a.len(), b.len());
+        let changed: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        // the bone's link to its parent and its three dot strokes
+        assert_eq!(changed.len(), 4);
+        for &i in &changed {
+            assert_eq!(b[i].0, FOCUS_COLOR);
+            assert!(b[i].1 > a[i].1, "drawn thicker");
+        }
+        // without the skeleton there is nothing to focus
+        let off = Settings {
+            skeleton: false,
+            ..focused
+        };
+        assert!(lines_of(&m, &off).is_empty());
+        let image = |s: &Settings| render(&m, &Textures::default(), &front(&m), s, 48, 48);
+        assert_ne!(
+            image(&plain).pixels,
+            image(&Settings {
+                focus: Some(Focus::Bone(1)),
+                ..plain.clone()
+            })
+            .pixels
+        );
+        let flat = flat();
+        assert_eq!(
+            image(&flat).pixels,
+            image(&Settings {
+                focus: Some(Focus::Bone(1)),
+                ..flat.clone()
+            })
+            .pixels
+        );
+    }
+
+    #[test]
+    fn focus_material_outlines_its_meshes() {
+        let m = two_parts();
+        let focused = Settings {
+            focus: Some(Focus::Material(1)),
+            ..flat()
+        };
+        let lines = lines_of(&m, &focused);
+        // the second square's two triangles, three edges each, as the wireframe draws them
+        assert_eq!(lines.len(), 6);
+        assert!(lines.iter().all(|l| l.0 == FOCUS_COLOR));
+        let order = draw_order(&m, &focused);
+        let drawn = overlay_lines(&m, &order, &focused);
+        assert!(
+            drawn.iter().all(|l| l.from[0] >= 2.0 && l.to[0] >= 2.0),
+            "only material 1's mesh"
+        );
+        let none = Settings {
+            focus: Some(Focus::Material(7)),
+            ..flat()
+        };
+        assert!(lines_of(&m, &none).is_empty());
+        // a hidden mesh is not outlined
+        let hidden = Settings {
+            hidden: HashSet::from([1]),
+            ..focused
+        };
+        assert!(lines_of(&m, &hidden).is_empty());
     }
 }

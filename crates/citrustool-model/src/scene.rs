@@ -58,6 +58,50 @@ pub struct Bone {
     pub inverse: [[f32; 4]; 3],
     /// Segment scale compensation: it takes on its parent's place, not its parent's scale.
     pub compensate: bool,
+    /// The bone's flag word as the file holds it, for showing; only `compensate` is acted on.
+    pub flags: u32,
+    /// How the game turns the bone towards the camera; shown, not drawn.
+    pub billboard: Billboard,
+}
+
+/// How a bone faces the camera (the CGFX bone's billboard mode).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Billboard {
+    #[default]
+    Off,
+    World,
+    WorldViewpoint,
+    Screen,
+    ScreenViewpoint,
+    YAxial,
+    YAxialViewpoint,
+}
+
+impl Billboard {
+    /// The mode for the file's number; numbers it does not know are off.
+    pub fn from_code(code: u32) -> Billboard {
+        match code {
+            1 => Billboard::World,
+            2 => Billboard::WorldViewpoint,
+            3 => Billboard::Screen,
+            4 => Billboard::ScreenViewpoint,
+            5 => Billboard::YAxial,
+            6 => Billboard::YAxialViewpoint,
+            _ => Billboard::Off,
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Billboard::Off => "off",
+            Billboard::World => "world",
+            Billboard::WorldViewpoint => "world viewpoint",
+            Billboard::Screen => "screen",
+            Billboard::ScreenViewpoint => "screen viewpoint",
+            Billboard::YAxial => "Y axial",
+            Billboard::YAxialViewpoint => "Y axial viewpoint",
+        }
+    }
 }
 
 /// How a texture's edge continues.

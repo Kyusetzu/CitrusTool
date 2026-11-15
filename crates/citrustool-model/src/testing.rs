@@ -419,6 +419,9 @@ fn model_file() -> File {
 
     let root = f.bone("root", 0, -1, [0.0, 0.0, 0.0]);
     let arm = f.bone("arm", 1, 0, [0.0, 2.0, 0.0]);
+    // uniform scale and drawn; it faces the screen
+    f.u32(arm + 4, 0x50);
+    f.u32(arm + 0xD4, 3);
     let skeleton = f.record(0x2C, 0x0200_0000, b"SOBJ", "");
     f.dict(skeleton + 0x18, &[("root", root), ("arm", arm)]);
     f.link(skeleton + 0x20, root);

@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use crate::ModelError;
 use crate::bin::Reader;
 use crate::scene::{
-    AlphaTest, Blend, Bone, Collapsed, Combine, Cull, Factor, LightTable, MapRole, Mapping,
-    Material, Mesh, Model, Operand, Source, Stage, TextureMap, Wrap,
+    AlphaTest, Billboard, Blend, Bone, Collapsed, Combine, Cull, Factor, LightTable, MapRole,
+    Mapping, Material, Mesh, Model, Operand, Source, Stage, TextureMap, Wrap,
 };
 
 const WHAT: &str = "CGFX";
@@ -23,6 +23,8 @@ const PARTICLES: u32 = 0x4000_0112;
 const MAX_BONES: usize = 4096;
 /// A bone's flag: it does not inherit its parent's scale (Maya's segment scale compensation).
 const SEGMENT_SCALE: u32 = 1 << 5;
+/// Where a bone holds its billboard mode: after its three matrices (local, world, inverse).
+const BILLBOARD: usize = 0xD4;
 const MAX_VERTICES: usize = 1 << 22;
 /// Indices of one model. The largest real model has far fewer; lists that point at one big part
 /// many times must not unpack to more than this.
@@ -251,6 +253,8 @@ fn bones(r: &Reader, skeleton: usize) -> Option<Vec<Bone>> {
             world: [[0.0; 4]; 3],
             inverse: r.mat3x4(at + 0xA4)?,
             compensate: r.u32(at + 4)? & SEGMENT_SCALE != 0,
+            flags: r.u32(at + 4)?,
+            billboard: Billboard::from_code(r.u32(at + BILLBOARD)?),
         };
     }
     let count = bones.len();
@@ -1057,6 +1061,7 @@ fn uses_input(stage: &Stage, source: Source) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::Billboard;
     use crate::testing::cgfx_model;
 
     fn thing() -> Model {
@@ -1127,6 +1132,16 @@ mod tests {
         assert!(m.meshes[0].visible);
         assert!(!m.meshes[2].visible);
         assert_eq!(m.meshes[0].priority, 2);
+    }
+
+    #[test]
+    fn bone_flags_and_billboard_read() {
+        let m = thing();
+        assert_eq!(m.bones[0].flags, 0);
+        assert_eq!(m.bones[0].billboard, Billboard::Off);
+        assert_eq!(m.bones[1].flags, 0x50);
+        assert_eq!(m.bones[1].billboard, Billboard::Screen);
+        assert!(!m.bones[1].compensate);
     }
 
     #[test]
