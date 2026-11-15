@@ -28,6 +28,7 @@ mod text_editor_tab;
 mod text_info_tabs;
 mod text_tabs;
 mod texture;
+mod texture_expert;
 mod topbar;
 
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};

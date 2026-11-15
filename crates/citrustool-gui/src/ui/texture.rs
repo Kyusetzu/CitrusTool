@@ -189,7 +189,7 @@ pub(super) fn checkerboard(ui: &Ui, p: &Palette, rect: egui::Rect) {
 }
 
 /// An image scaled to fit `max` (never up beyond `scale`), on a checkerboard.
-fn picture(
+pub(super) fn picture(
     ui: &mut Ui,
     p: &Palette,
     texture: &egui::TextureHandle,
@@ -211,18 +211,18 @@ fn picture(
 }
 
 /// The selected texture's GPU texture for `channel` at the chosen level, made when it changes.
-fn big_texture(ui: &Ui, pane: &mut TexturePane) -> Option<egui::TextureHandle> {
-    let image = pane.shown()?;
-    let open = pane.open.as_mut()?;
-    let key = (open.selected, open.channel, open.level);
+pub(super) fn big_texture(ui: &Ui, pane: &mut TexturePane) -> Option<egui::TextureHandle> {
+    let open = pane.open.as_ref()?;
+    let (key, path) = ((open.selected, open.channel, open.level), open.path.clone());
     if open.big.as_ref().is_none_or(|(k, _)| *k != key) {
         let texture = ui.ctx().load_texture(
-            format!("texture-big-{}-{key:?}", open.path),
-            view(&image, open.channel),
+            format!("texture-big-{path}-{key:?}"),
+            view(pane.level_image()?, key.1),
             egui::TextureOptions::NEAREST,
         );
-        open.big = Some((key, texture));
+        pane.open.as_mut()?.big = Some((key, texture));
     }
+    let open = pane.open.as_mut()?;
     open.big.as_ref().map(|(_, t)| t.clone())
 }
 
@@ -378,9 +378,13 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
                 }
             });
         });
-    if let Some(i) = chosen {
+    if let Some(i) = chosen
+        && i != open.selected
+    {
         open.selected = i;
         open.level = 0;
+        // the last line was about the other image
+        pane.exported = None;
     }
     let Some((entry, _)) = open.images.get(open.selected).cloned() else {
         ui.label(RichText::new("This file has no textures.").color(p.on_surface_variant));
@@ -798,7 +802,7 @@ fn font_section(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, path: &str) {
 
 /// Export and Import of the open file's own PNG folder, with Apply after a check and the last
 /// result line; the pane and the expert view both show it.
-fn transfer(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
+pub(super) fn transfer(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
     let folder = pane
         .file_folder()
         .map(|f| f.display().to_string())
@@ -848,225 +852,23 @@ fn transfer(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
     }
 }
 
-/// The expert view's content, drawn in the file view's middle.
-pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
-    let Some((path, total)) = pane.open.as_ref().map(|o| (o.path.clone(), o.images.len())) else {
-        return;
-    };
-    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(&name)
-                .family(FontFamily::Name(MEDIUM.into()))
-                .size(18.0),
-        );
-        ui.label(RichText::new(count(total, "texture", "textures")).color(p.on_surface_variant));
-    });
-    ui.add_space(8.0);
-    let height = ui.available_height() - 40.0;
-    let width = ui.available_width();
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(width * 0.26, height),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| texture_list(ui, pane),
-        );
-        ui.separator();
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), height),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                // a short window still reaches the facts and the export
-                egui::ScrollArea::vertical()
-                    .id_salt("texture-expert-detail")
-                    .max_height(height)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| expert_detail(ui, p, pane, height));
-            },
-        );
-    });
-}
-
-/// The expert view's list of the file's textures.
-fn texture_list(ui: &mut Ui, pane: &mut TexturePane) {
-    let Some(open) = pane.open.as_mut() else {
-        return;
-    };
-    let row = ui.spacing().interact_size.y;
-    let mut chosen = None;
-    egui::ScrollArea::vertical()
-        .id_salt(("texture-expert-list", &open.path))
-        .auto_shrink([false, false])
-        .show_rows(ui, row, open.images.len(), |ui, range| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-            for i in range {
-                let (entry, _) = &open.images[i];
-                let line = format!("{}  {}", entry.name, entry.facts_list());
-                if ui.selectable_label(open.selected == i, line).clicked() {
-                    chosen = Some(i);
-                }
-            }
-        });
-    if let Some(i) = chosen
-        && i != open.selected
-    {
-        open.selected = i;
-        open.level = 0;
-        // the last line was about the other image
-        pane.exported = None;
-    }
-}
-
-/// The selected texture: channels, zoom, level, the preview, its facts and its users.
-fn expert_detail(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, height: f32) {
-    let Some(entry) = pane
-        .open
-        .as_ref()
-        .and_then(|o| o.images.get(o.selected))
-        .map(|(e, _)| e.clone())
-    else {
-        return;
-    };
-    let zoom = {
-        let Some(open) = pane.open.as_mut() else {
-            return;
-        };
-        ui.horizontal_wrapped(|ui| {
-            let channels: Vec<(Channel, &str)> =
-                Channel::ALL.iter().map(|&c| (c, c.label())).collect();
-            if let Some(c) = segmented(ui, p, &channels, Some(open.channel)) {
-                open.channel = c;
-            }
-            ui.add_space(12.0);
-            let label = ui.label("Zoom");
-            ui.add(
-                egui::Slider::new(&mut open.zoom, 1.0..=8.0)
-                    .step_by(1.0)
-                    .suffix("×"),
-            )
-            .labelled_by(label.id);
-            if entry.levels > 1 {
-                ui.add_space(12.0);
-                let label = ui.label("Level");
-                let current = open.level.min(entry.levels - 1);
-                egui::ComboBox::from_id_salt("texture-level")
-                    .selected_text(level_name(&entry, current))
-                    .show_ui(ui, |ui| {
-                        for level in 0..entry.levels {
-                            ui.selectable_value(&mut open.level, level, level_name(&entry, level));
-                        }
-                    })
-                    .response
-                    .labelled_by(label.id);
-            }
-        });
-        open.zoom
-    };
-    ui.add_space(6.0);
-    let preview_height = (height - 220.0).max(160.0);
-    egui::ScrollArea::both()
-        .id_salt("texture-expert-preview")
-        .max_height(preview_height)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            if let Some(texture) = big_texture(ui, pane) {
-                let [w, h] = texture.size().map(|v| v as f32 * zoom);
-                picture(ui, p, &texture, egui::vec2(w, h), zoom);
-            }
-        });
-    ui.add_space(8.0);
-    let mut facts = vec![
-        ("Name", entry.name.clone()),
-        ("Size", format!("{}×{}", entry.width, entry.height)),
-        ("Format", entry.format.name().to_string()),
-        ("Levels", entry.levels.to_string()),
-        (
-            "Bytes",
-            citrustool::deliver::size_text(citrustool_texture::pica::data_size(
-                entry.format,
-                entry.width,
-                entry.height,
-                entry.levels,
-            ) as u64),
-        ),
-    ];
-    if let Some(inner) = &entry.inner {
-        facts.push(("In the archive", inner.clone()));
-    }
-    egui::Grid::new("texture-expert-facts")
-        .num_columns(2)
-        .spacing([12.0, 4.0])
-        .show(ui, |ui| {
-            for (key, value) in facts {
-                ui.label(RichText::new(key).color(p.on_surface_variant));
-                ui.label(value);
-                ui.end_row();
-            }
-        });
-    if entry.format.lossy() {
-        ui.label(
-            RichText::new("ETC1 compresses: an imported image comes back close, not exact.")
-                .small()
-                .color(p.on_surface_variant),
-        );
-    }
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Used by").color(p.on_surface_variant));
-        match pane.used_by.as_ref() {
-            Some(index) => match index.get(&entry.name) {
-                Some(files) => {
-                    for file in files {
-                        ui.label(
-                            RichText::new(file.rsplit('/').next().unwrap_or(file))
-                                .small()
-                                .monospace(),
-                        )
-                        .on_hover_text(file);
-                    }
-                }
-                None => {
-                    ui.label(
-                        RichText::new("no model names it")
-                            .small()
-                            .color(p.on_surface_variant),
-                    );
-                }
-            },
-            None => {
-                if ui
-                    .add(outlined(p, "Find models"))
-                    .on_hover_text(
-                        "Read every model file for the textures its materials name (takes a moment)",
-                    )
-                    .clicked()
-                {
-                    pane.used_by = Some(pane.textures.references());
-                }
-            }
-        }
-    });
-    ui.add_space(6.0);
-    transfer(ui, p, pane);
-}
-
 /// "Level 1, 32×32".
-fn level_name(entry: &citrustool_texture::project::TextureEntry, level: u32) -> String {
+pub(super) fn level_name(entry: &citrustool_texture::project::TextureEntry, level: u32) -> String {
     let (w, h) = citrustool_texture::pica::level_size(entry.width, entry.height, level);
     format!("Level {}, {w}×{h}", level + 1)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::super::tests::{Fixture, fixture, harness, state_at};
     use citrustool_texture::pica::Format;
     use citrustool_texture::testing::{cgfx_bytes, clim_bytes, darc_bytes};
 
-    const MODEL: &str = "0000/romfs/Model/tree.bcres";
+    pub(crate) const MODEL: &str = "0000/romfs/Model/tree.bcres";
 
-    fn with_textures(f: &Fixture) {
+    pub(crate) fn with_textures(f: &Fixture) {
         let project = f.dir.path().join("project");
         for (rel, bytes) in [
             (
@@ -1090,7 +892,9 @@ mod tests {
         }
     }
 
-    fn files_harness(f: &Fixture) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+    pub(crate) fn files_harness(
+        f: &Fixture,
+    ) -> egui_kittest::Harness<'static, crate::state::GuiState> {
         with_textures(f);
         let mut harness = harness(state_at(f, "project/"));
         harness.get_by_label("Files (F)").click();
@@ -1122,7 +926,7 @@ mod tests {
     }
 
     /// Whether the node labelled `label`, scrolled into view, lies above the bottom bar.
-    fn reachable(
+    pub(crate) fn reachable(
         h: &mut egui_kittest::Harness<'static, crate::state::GuiState>,
         label: &str,
     ) -> bool {
@@ -1135,73 +939,27 @@ mod tests {
         h.get_by_label(label).rect().bottom() <= bar
     }
 
-    #[test]
-    fn the_expert_view_reaches_export_and_import_in_a_small_window() {
-        let f = fixture();
-        with_textures(&f);
-        let mut harness = super::super::tests::harness_sized(
-            state_at(&f, "project/"),
-            0.25,
-            eframe::egui::vec2(1024.0, 700.0),
-        );
-        harness.get_by_label("Files (F)").click();
-        harness.run();
-        harness.get_by_label("tree.bcres").click();
-        harness.run();
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        harness.run();
-        assert!(reachable(&mut harness, "Export"));
-        assert!(reachable(&mut harness, "Import"));
-        harness.get_by_label("Import").click();
-        harness.run();
-        harness.get_by_label_contains("Export this file first");
-    }
-
-    #[test]
-    fn the_expert_view_shows_levels_and_facts() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        harness.get_by_label("tree.bcres").click();
-        harness.run();
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        harness.run();
-        assert!(harness.query_all_by_label("Zoom").next().is_some());
-        assert!(harness.query_all_by_label("Level").next().is_some());
-        harness.get_by_label("RGB565");
-        harness.get_by_label("Find models").click();
-        harness.run();
-        // the expert view's own list names the other texture (the simple view's thumbnails
-        // are gone while it shows)
-        harness.get_all_by_label_contains("leaf").next().unwrap();
-        harness.get_by_label("no model names it");
-        harness.get_by_label("Simple").click();
-        harness.run();
-        assert!(harness.query_all_by_label("Zoom").next().is_none());
-    }
-
-    fn open_model(harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
+    pub(crate) fn open_model(harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
         harness.get_by_label("tree.bcres").click();
         harness.run();
     }
 
-    fn open_expert(harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
+    pub(crate) fn open_expert(
+        harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>,
+    ) {
         harness
             .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
             .click();
         harness.run();
     }
 
-    fn pane<'a>(
+    pub(crate) fn pane<'a>(
         harness: &'a egui_kittest::Harness<'static, crate::state::GuiState>,
     ) -> &'a crate::texture::TexturePane {
         &harness.state().texture_panes[0]
     }
 
-    fn pane_mut<'a>(
+    pub(crate) fn pane_mut<'a>(
         harness: &'a mut egui_kittest::Harness<'static, crate::state::GuiState>,
     ) -> &'a mut crate::texture::TexturePane {
         &mut harness.state_mut().texture_panes[0]
@@ -1219,7 +977,7 @@ mod tests {
         png
     }
 
-    fn textures(f: &Fixture) -> citrustool_texture::project::TextureProject {
+    pub(crate) fn textures(f: &Fixture) -> citrustool_texture::project::TextureProject {
         citrustool_texture::project::TextureProject::open(&f.dir.path().join("project")).unwrap()
     }
 
@@ -1505,51 +1263,7 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn the_expert_choices_survive_the_files_pane() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_model(&mut harness);
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        harness.run();
-        harness.get_by_label("Red").click();
-        harness.run();
-        assert_eq!(
-            pane(&harness).open.as_ref().unwrap().channel,
-            crate::texture::Channel::Red
-        );
-    }
-
-    #[test]
-    fn export_this_file_goes_to_its_own_folder_once() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_model(&mut harness);
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        harness.run();
-        harness.get_all_by_label("Export").last().unwrap().click();
-        harness.run();
-        assert!(
-            f.dir
-                .path()
-                .join("project textures/tree.bcres/textures.toml")
-                .is_file()
-        );
-        harness.get_all_by_label("Export").last().unwrap().click();
-        harness.run();
-        assert!(
-            harness
-                .query_all_by_label_contains("is not empty")
-                .next()
-                .is_some()
-        );
-    }
-
-    fn find_png(dir: &std::path::Path, stem: &str) -> std::path::PathBuf {
+    pub(crate) fn find_png(dir: &std::path::Path, stem: &str) -> std::path::PathBuf {
         for e in std::fs::read_dir(dir).unwrap() {
             let path = e.unwrap().path();
             if path.is_dir() {
@@ -1562,74 +1276,6 @@ mod tests {
             }
         }
         std::path::PathBuf::new()
-    }
-
-    #[test]
-    fn the_expert_exports_and_imports_this_file() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_model(&mut harness);
-        open_expert(&mut harness);
-        harness.get_by_label("Export").click();
-        harness.run();
-        let folder = f.dir.path().join("project textures/tree.bcres");
-        let png = find_png(&folder, "bark");
-        let mut image = citrustool_texture::folder::read_png(&png).unwrap();
-        image
-            .pixels
-            .iter_mut()
-            .for_each(|p| *p = [255, 255, 255, 255]);
-        citrustool_texture::folder::write_png(&png, &image).unwrap();
-        // the first click only checks
-        harness.get_by_label("Import").click();
-        harness.run();
-        assert!(!pane(&harness).open.as_ref().unwrap().changed);
-        harness.get_by_label_contains("1 change");
-        super::super::tests::make_stale(&mut harness);
-        harness.get_by_label("Apply").click();
-        harness.run();
-        let open = pane(&harness).open.as_ref().unwrap();
-        assert!(open.changed);
-        assert_eq!(open.images[0].1.pixels[0], [255, 255, 255, 255]);
-        // the explorer reads the files again after a write, without a Refresh
-        assert_ne!(
-            super::super::tests::changed_files(&mut harness),
-            super::super::tests::STALE
-        );
-        super::super::tests::make_stale(&mut harness);
-        harness.get_by_label("Simple").click();
-        harness.run();
-        harness.get_by_label("Put the original back").click();
-        harness.run();
-        assert_ne!(
-            super::super::tests::changed_files(&mut harness),
-            super::super::tests::STALE
-        );
-    }
-
-    #[test]
-    fn import_without_an_export_says_where_it_looks() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_model(&mut harness);
-        open_expert(&mut harness);
-        harness.get_by_label("Import").click();
-        harness.run();
-        harness.get_by_label_contains("Export this file first");
-    }
-
-    #[test]
-    fn the_file_export_and_import_live_in_the_expert_view() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_model(&mut harness);
-        // the simple image view has Save as PNG and Save all sizes instead
-        assert_eq!(harness.query_all_by_label("Export").count(), 0);
-        assert_eq!(harness.query_all_by_label("Import").count(), 0);
-        open_expert(&mut harness);
-        assert!(harness.query_all_by_label("Zoom").next().is_some());
-        assert_eq!(harness.query_all_by_label("Export").count(), 1);
-        assert_eq!(harness.query_all_by_label("Import").count(), 1);
     }
 
     #[test]
@@ -1780,6 +1426,45 @@ mod tests {
         h.run();
         let now = citrustool_texture::smdh::titles(&std::fs::read(&icon).unwrap()).unwrap();
         assert_eq!(now[1].short, "New");
+    }
+
+    #[test]
+    fn picking_another_thumbnail_clears_the_last_line() {
+        let f = fixture();
+        let project = f.dir.path().join("project");
+        let icon = project.join("0000/exefs/icon.bin");
+        std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        std::fs::write(&icon, citrustool_texture::testing::smdh_bytes()).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("icon.bin").click();
+        h.run();
+        h.state_mut().texture_panes[0].exported =
+            Some(crate::state::Status::Info("Exported 2 textures".into()));
+        h.run();
+        // the thumbnail's picture sits above its name
+        let name = h.get_by_label("icon_large").rect();
+        let at = eframe::egui::pos2(name.center().x, name.top() - 12.0);
+        h.input_mut()
+            .events
+            .push(eframe::egui::Event::PointerMoved(at));
+        h.step();
+        for pressed in [true, false] {
+            h.input_mut()
+                .events
+                .push(eframe::egui::Event::PointerButton {
+                    pos: at,
+                    button: eframe::egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            h.step();
+        }
+        h.run();
+        let pane = &h.state().texture_panes[0];
+        assert_eq!(pane.open.as_ref().unwrap().selected, 1);
+        assert!(pane.exported.is_none());
     }
 
     #[test]

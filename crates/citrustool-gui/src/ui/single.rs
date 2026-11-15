@@ -665,7 +665,7 @@ fn inline(
                 return false;
             };
             pane.choose(path);
-            super::texture::expert(ui, p, pane);
+            super::texture_expert::expert(ui, p, pane, threads);
         }
         View::Audio => {
             let Some(pane) = state.audio_pane() else {

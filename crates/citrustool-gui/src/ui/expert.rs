@@ -40,7 +40,8 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         ui.label(RichText::new(facts.join(", ")).color(p.on_surface_variant));
     });
     ui.add_space(4.0);
-    if let Some(tab) = tab_bar(ui, p, pane.view.tab) {
+    let tabs = ExpertTab::ALL.map(|t| (t, t.label()));
+    if let Some(tab) = tab_bar(ui, p, &tabs, pane.view.tab) {
         pane.view.tab = tab;
     }
     ui.add_space(8.0);
@@ -93,13 +94,18 @@ fn keys(ui: &mut Ui, pane: &mut TextPane) {
 
 /// The tab row: the current tab in the medium weight with a line under it (shape, not only
 /// tone). The tab clicked this frame, if it is a new one.
-fn tab_bar(ui: &mut Ui, p: &Palette, current: ExpertTab) -> Option<ExpertTab> {
+pub(super) fn tab_bar<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    p: &Palette,
+    tabs: &[(T, &str)],
+    current: T,
+) -> Option<T> {
     let mut chosen = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        for tab in ExpertTab::ALL {
+        for &(tab, label) in tabs {
             let selected = tab == current;
-            let mut text = RichText::new(tab.label()).color(if selected {
+            let mut text = RichText::new(label).color(if selected {
                 p.on_surface
             } else {
                 p.on_surface_variant

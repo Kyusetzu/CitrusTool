@@ -3,11 +3,13 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use citrustool::front::text::count;
 use citrustool_texture::folder::{self, Filter, ImportReport};
-use citrustool_texture::pica::Rgba;
-use citrustool_texture::project::{Holder, TextureEntry, TextureProject};
+use citrustool_texture::inspect::{Candidate, Histogram, PixelSource};
+use citrustool_texture::pica::{self, Format, Rgba};
+use citrustool_texture::project::{Holder, StoredFile, TextureEntry, TextureProject};
 use eframe::egui;
 
 use crate::state::{GuiState, Status};
@@ -50,6 +52,113 @@ impl Channel {
         }
     }
 }
+
+/// The image expert view's tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageTab {
+    #[default]
+    Channels,
+    Format,
+    Pixels,
+    File,
+}
+
+impl ImageTab {
+    pub const ALL: [ImageTab; 4] = [
+        ImageTab::Channels,
+        ImageTab::Format,
+        ImageTab::Pixels,
+        ImageTab::File,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ImageTab::Channels => "Channels",
+            ImageTab::Format => "Format and sizes",
+            ImageTab::Pixels => "Pixels",
+            ImageTab::File => "File",
+        }
+    }
+
+    /// The tab `step` places on (Ctrl Tab is 1, Ctrl Shift Tab -1), going round.
+    pub fn step(self, step: isize) -> ImageTab {
+        let at = ImageTab::ALL.iter().position(|t| *t == self).unwrap_or(0) as isize;
+        let n = ImageTab::ALL.len() as isize;
+        ImageTab::ALL[(at + step).rem_euclid(n) as usize]
+    }
+}
+
+/// The formats "Compare encodings" tries: every one the GPU reads for a colour image (HILO8
+/// holds normal maps, not pictures).
+pub const GPU_FORMATS: [Format; 13] = [
+    Format::Rgba8,
+    Format::Rgb8,
+    Format::Rgba5551,
+    Format::Rgb565,
+    Format::Rgba4,
+    Format::La8,
+    Format::L8,
+    Format::A8,
+    Format::La4,
+    Format::L4,
+    Format::A4,
+    Format::Etc1,
+    Format::Etc1A4,
+];
+
+/// The Pixels tab's zoom steps, in screen pixels per image pixel.
+pub const PIXEL_ZOOMS: [f32; 9] = [2.0, 4.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0];
+
+/// One image level's histogram and counts, made once per image and level.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageStats {
+    pub histogram: Histogram,
+    /// Distinct RGBA values.
+    pub colours: usize,
+    /// Pixels with alpha 0, and with alpha between 0 and 255.
+    pub clear: usize,
+    pub half_clear: usize,
+    /// The mean colour and alpha.
+    pub mean: [u8; 4],
+}
+
+impl ImageStats {
+    pub fn of(image: &Rgba) -> ImageStats {
+        let mut seen = std::collections::HashSet::new();
+        let (mut clear, mut half_clear) = (0, 0);
+        let mut sum = [0u64; 4];
+        for &p in &image.pixels {
+            seen.insert(u32::from_le_bytes(p));
+            match p[3] {
+                0 => clear += 1,
+                255 => {}
+                _ => half_clear += 1,
+            }
+            for (s, v) in sum.iter_mut().zip(p) {
+                *s += u64::from(v);
+            }
+        }
+        let n = image.pixels.len().max(1) as u64;
+        ImageStats {
+            histogram: citrustool_texture::inspect::histogram(image),
+            colours: seen.len(),
+            clear,
+            half_clear,
+            mean: sum.map(|s| (s / n) as u8),
+        }
+    }
+}
+
+/// A pinned pixel: what it reads as and where it is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedPixel {
+    pub source: PixelSource,
+    /// Where its bytes start in the (unpacked) file.
+    pub file_offset: usize,
+}
+
+/// A "Compare encodings" run: the image it compared and, once done, its result.
+pub type Comparison = (usize, Arc<Mutex<Option<Vec<Candidate>>>>);
 
 /// `image` as the preview shows `channel`.
 pub fn view(image: &Rgba, channel: Channel) -> egui::ColorImage {
@@ -143,6 +252,21 @@ pub struct OpenTextures {
     pub thumbs: Vec<Option<egui::TextureHandle>>,
     /// The large preview's GPU texture and what it shows.
     pub big: Option<((usize, Channel, u32), egui::TextureHandle)>,
+    /// The file as stored, read when the Format, Pixels or File tab first needs it, with its
+    /// size on disk.
+    pub stored: Option<Result<(StoredFile, u64), String>>,
+    /// The chosen image level's histogram and counts, and which (image, level) they are of.
+    pub histogram: Option<((usize, u32), Box<ImageStats>)>,
+    /// The Channels tab's red, green, blue and alpha thumbnails, and which (image, level).
+    pub channel_thumbs: Option<((usize, u32), Vec<egui::TextureHandle>)>,
+    /// The last "Compare encodings" run.
+    pub compare: Option<Comparison>,
+    /// The Pixels tab: its zoom, the pinned pixel (x, y) and which (image, level) it is of, and
+    /// the grid's GPU texture.
+    pub pixel_zoom: f32,
+    pub pinned: Option<(usize, usize)>,
+    pub pinned_of: (usize, u32),
+    pub pixels: Option<((usize, u32), egui::TextureHandle)>,
 }
 
 /// One project's textures.
@@ -156,6 +280,8 @@ pub struct TexturePane {
     pub wrote: bool,
     /// The file view shows the open file in its expert view.
     pub expert: bool,
+    /// The image expert view's tab.
+    pub tab: ImageTab,
     /// Which model files use each texture name (read on demand).
     pub used_by: Option<HashMap<String, Vec<String>>>,
     /// The last "Export" or "Import" line for the open file.
@@ -190,6 +316,7 @@ impl TexturePane {
             load_error: None,
             wrote: false,
             expert: false,
+            tab: ImageTab::Channels,
             used_by: None,
             exported: None,
             checked: None,
@@ -247,12 +374,21 @@ impl TexturePane {
                     level: 0,
                     levels: None,
                     big: None,
+                    stored: None,
+                    histogram: None,
+                    channel_thumbs: None,
+                    compare: None,
+                    pixel_zoom: 16.0,
+                    pinned: None,
+                    pinned_of: (0, 0),
+                    pixels: None,
                 };
                 if let Some(old) = kept {
                     open.selected = old.selected.min(open.images.len().saturating_sub(1));
                     (open.channel, open.zoom, open.level, open.pane_alpha) =
                         (old.channel, old.zoom, old.level, old.pane_alpha);
                     open.alpha_only = old.alpha_only;
+                    open.pixel_zoom = old.pixel_zoom;
                 }
                 self.open = Some(open);
             }
@@ -263,24 +399,143 @@ impl TexturePane {
         }
     }
 
-    /// The selected texture's image at the chosen level.
-    pub fn shown(&mut self) -> Option<Rgba> {
-        let textures = &self.textures;
-        let open = self.open.as_mut()?;
-        let (entry, image) = open.images.get(open.selected)?;
-        if open.level == 0 || entry.levels <= 1 {
-            return Some(image.clone());
-        }
-        if open
-            .levels
-            .as_ref()
-            .is_none_or(|(i, _)| *i != open.selected)
-        {
-            let levels = textures.levels(&open.path, &entry.name).unwrap_or_default();
+    /// The selected texture's image at the chosen level, decoded once per image.
+    pub fn level_image(&mut self) -> Option<&Rgba> {
+        let (whole, stale) = {
+            let open = self.open.as_ref()?;
+            let (entry, _) = open.images.get(open.selected)?;
+            let stale = open
+                .levels
+                .as_ref()
+                .is_none_or(|(i, _)| *i != open.selected);
+            (open.level == 0 || entry.levels <= 1, stale)
+        };
+        if !whole && stale {
+            let open = self.open.as_mut()?;
+            let name = open.images.get(open.selected)?.0.name.clone();
+            let levels = self.textures.levels(&open.path, &name).unwrap_or_default();
             open.levels = Some((open.selected, levels));
         }
+        let open = self.open.as_ref()?;
+        let image = open.images.get(open.selected).map(|(_, image)| image);
+        if whole {
+            return image;
+        }
         let levels = &open.levels.as_ref()?.1;
-        levels.get(open.level as usize).or(levels.first()).cloned()
+        levels.get(open.level as usize).or(levels.first()).or(image)
+    }
+
+    /// The open file as stored and its size on disk, read once.
+    pub fn stored(&mut self) -> Option<&(StoredFile, u64)> {
+        let open = self.open.as_mut()?;
+        if open.stored.is_none() {
+            let disk = std::fs::metadata(self.project.join(&open.path)).map_or(0, |m| m.len());
+            open.stored = Some(
+                self.textures
+                    .stored(&open.path)
+                    .map(|s| (s, disk))
+                    .map_err(|e| e.to_string()),
+            );
+        }
+        self.open.as_ref()?.stored.as_ref()?.as_ref().ok()
+    }
+
+    /// Why the open file's stored bytes cannot be read, if they cannot.
+    pub fn stored_error(&self) -> Option<&str> {
+        self.open
+            .as_ref()?
+            .stored
+            .as_ref()?
+            .as_ref()
+            .err()
+            .map(String::as_str)
+    }
+
+    /// The chosen image level's histogram and counts, made once per image and level.
+    pub fn stats(&mut self) -> Option<&ImageStats> {
+        let key = self.open.as_ref().map(|o| (o.selected, o.level))?;
+        let stale = self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.histogram.as_ref().is_none_or(|(k, _)| *k != key));
+        if stale {
+            let stats = Box::new(ImageStats::of(self.level_image()?));
+            self.open.as_mut()?.histogram = Some((key, stats));
+        }
+        self.open
+            .as_ref()?
+            .histogram
+            .as_ref()
+            .map(|(_, s)| s.as_ref())
+    }
+
+    /// Starts "Compare encodings" for the selected image (level 0): on a thread with `threads`.
+    pub fn compare(&mut self, threads: bool) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let Some((_, image)) = open.images.get(open.selected) else {
+            return;
+        };
+        let image = image.clone();
+        let slot = Arc::new(Mutex::new(None));
+        open.compare = Some((open.selected, slot.clone()));
+        let work = move || {
+            let candidates = citrustool_texture::inspect::compare_encodings(&image, &GPU_FORMATS);
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(candidates);
+            }
+        };
+        if threads {
+            std::thread::spawn(work);
+        } else {
+            work();
+        }
+    }
+
+    /// The selected image's comparison: None when none ran for it, Some(None) while it runs.
+    pub fn comparison(&self) -> Option<Option<Vec<Candidate>>> {
+        let open = self.open.as_ref()?;
+        let (image, slot) = open.compare.as_ref()?;
+        if *image != open.selected {
+            return None;
+        }
+        Some(slot.lock().ok().and_then(|s| s.clone()))
+    }
+
+    /// Pixel (`x`, `y`) of the chosen level as stored: None when the file keeps its pixels in
+    /// a way the view does not trace (icons, fonts, particles, banners, patterns).
+    pub fn pixel(&mut self, x: usize, y: usize) -> Option<PinnedPixel> {
+        let (selected, level, format) = self.open.as_ref().and_then(|o| {
+            o.images.get(o.selected).map(|(e, _)| {
+                (
+                    o.selected,
+                    o.level.min(e.levels.saturating_sub(1)),
+                    e.format,
+                )
+            })
+        })?;
+        let (stored, _) = self.stored()?;
+        let image = (*stored.images.get(selected)?)?;
+        // the levels before this one (`data_size` counts at least one)
+        let before = match level {
+            0 => 0,
+            n => pica::data_size(format, image.width, image.height, n),
+        };
+        let start = image.offset + before;
+        let (w, h) = pica::level_size(image.width, image.height, level);
+        let source = citrustool_texture::inspect::pixel_source(
+            format,
+            stored.bytes.get(start..)?,
+            w,
+            h,
+            x,
+            y,
+        )?;
+        Some(PinnedPixel {
+            file_offset: start + source.offset,
+            source,
+        })
     }
 
     /// Every stored size of the selected image, the largest first.

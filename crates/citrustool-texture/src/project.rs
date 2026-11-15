@@ -102,6 +102,28 @@ impl Holder {
     }
 }
 
+/// A texture file's bytes as the expert view inspects them, and where each image's pixels lie.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredFile {
+    /// The file's bytes, unpacked when it is LZ11-packed.
+    pub bytes: Vec<u8>,
+    /// Whether the file on disk is LZ11-packed (`bytes` are then its unpacked content).
+    pub packed: bool,
+    /// Per image, in [`TextureProject::entries`]' order: where its pixels lie in `bytes`, or None
+    /// when they are not stored as one stretch of PICA pixels (icons, fonts, particles, banners,
+    /// patterns).
+    pub images: Vec<Option<StoredImage>>,
+}
+
+/// Where one image's pixels lie: level 0 at `offset`, `width`×`height` as stored (whole tiles,
+/// a BCLIM's padded size), the smaller levels right after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredImage {
+    pub offset: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
 /// One texture of the project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextureEntry {
@@ -665,6 +687,63 @@ impl TextureProject {
             .collect()
     }
 
+    /// The file at `path` as stored: its (unpacked) bytes and where each image's pixels lie.
+    pub fn stored(&self, path: &str) -> Result<StoredFile, TextureError> {
+        let (holder, bytes) = self.read(path)?;
+        let packed = matches!(
+            holder,
+            Holder::PackedDarc | Holder::PackedCgfx | Holder::PackedIcon | Holder::PackedRawImage
+        );
+        let (holder, bytes) = Self::unpacked(holder, bytes)?;
+        let bytes = Self::archive(holder, bytes)?;
+        let count = self.entries(path)?.len();
+        let images = match holder {
+            Holder::Clim => {
+                let c = clim::read(&bytes)?;
+                vec![Some(StoredImage {
+                    offset: 0,
+                    width: c.stored_width,
+                    height: c.stored_height,
+                })]
+            }
+            Holder::RawImage => {
+                let side = raw_side(bytes.len() as u64).unwrap_or(0);
+                vec![Some(StoredImage {
+                    offset: 0,
+                    width: side,
+                    height: side,
+                })]
+            }
+            Holder::Cgfx | Holder::PackedCgfx => cgfx::textures(&bytes)?
+                .into_iter()
+                .map(|t| {
+                    Some(StoredImage {
+                        offset: t.offset,
+                        width: t.width,
+                        height: t.height,
+                    })
+                })
+                .collect(),
+            Holder::Darc | Holder::PackedDarc => darc_images(&bytes)?
+                .into_iter()
+                .map(|f| {
+                    let c = clim::read(&bytes[f.offset..f.offset + f.size]).ok()?;
+                    Some(StoredImage {
+                        offset: f.offset,
+                        width: c.stored_width,
+                        height: c.stored_height,
+                    })
+                })
+                .collect(),
+            _ => vec![None; count],
+        };
+        Ok(StoredFile {
+            bytes,
+            packed,
+            images,
+        })
+    }
+
     /// Every mip level of the CGFX texture `name` in the file at `path`, largest first (a BCLIM
     /// has one).
     pub fn levels(&self, path: &str, name: &str) -> Result<Vec<Rgba>, TextureError> {
@@ -1084,6 +1163,34 @@ pub(crate) mod tests {
             ("0000/romfs/Model/bare.bcres", bare),
             ("0000/romfs/Layout/plain.arc", plain),
         ])
+    }
+
+    #[test]
+    fn stored_locates_each_images_pixels() {
+        let dir = sample();
+        let textures = TextureProject::open(dir.path()).unwrap();
+        // a CGFX: the file as it is, each texture's pixels where `cgfx` finds them
+        let model = textures.stored(MODEL).unwrap();
+        assert!(!model.packed);
+        let cgfx = cgfx::textures(&model.bytes).unwrap();
+        assert_eq!(model.images.len(), 2);
+        let bark = model.images[0].unwrap();
+        assert_eq!(
+            (bark.offset, bark.width, bark.height),
+            (cgfx[0].offset, 16, 8)
+        );
+        // a packed archive: unpacked, the BCLIM's pixels at the file's start, padded to 32×8
+        let icons = textures.stored(ICONS).unwrap();
+        assert!(icons.packed);
+        assert!(icons.bytes.starts_with(b"darc"));
+        let face = icons.images[0].unwrap();
+        assert_eq!((face.width, face.height), (8, 8));
+        let layout = textures.stored(LAYOUT).unwrap();
+        let button = layout.images[0].unwrap();
+        assert_eq!((button.width, button.height), (32, 8));
+        let f = darc::files(&layout.bytes).unwrap();
+        let file = f.iter().find(|f| f.path.ends_with("button.bclim")).unwrap();
+        assert_eq!(button.offset, file.offset);
     }
 
     #[test]
