@@ -84,93 +84,141 @@ pub fn check(
     catalogue: Option<&Catalogue>,
     size_limit: Option<u64>,
 ) -> Vec<Violation> {
-    let rel = path.split_once("/romfs/").map_or(path, |(_, rel)| rel);
-    let text_box = profile
-        .class_of(rel)
-        .and_then(|c| c.text_box.as_ref())
-        .zip(font);
-    let known: Option<HashSet<(u16, u16)>> = catalogue.filter(|c| !c.groups.is_empty()).map(|c| {
-        c.groups
-            .iter()
-            .flat_map(|g| g.tags.iter().map(|t| (g.index, t.index)))
-            .collect()
-    });
+    let checker = Checker::new(path, profile, font, catalogue);
     let mut out = Vec::new();
     for (part, msbt) in file.parts.iter().enumerate() {
+        let mut found: Vec<Violation> = msbt
+            .messages
+            .iter()
+            .enumerate()
+            .flat_map(|(message, m)| checker.message(part, message, m.tokens()))
+            .collect();
+        found.extend(label_violations(&msbt.labels, part));
+        order(&mut found);
+        out.extend(found);
+    }
+    if let Some(v) = size_limit.and_then(|limit| size_violation(file.to_bytes().len(), limit)) {
+        out.insert(0, v);
+    }
+    out
+}
+
+/// The order [`check`] gives one part's violations in: by message, then rule (labels after the
+/// message rules they share a message with, as found).
+pub fn order(part: &mut [Violation]) {
+    part.sort_by_key(|v| (v.message, v.rule));
+}
+
+/// The per-message rules of a file, set up once: so an editor can check only the messages that
+/// changed. [`check`] is this over every message, plus [`label_violations`] and
+/// [`size_violation`].
+pub struct Checker<'a> {
+    profile: &'a Profile,
+    font: Option<&'a FontWidths>,
+    text_box: Option<(&'a TextBox, &'a FontWidths)>,
+    known: Option<HashSet<(u16, u16)>>,
+}
+
+impl<'a> Checker<'a> {
+    /// The checks of the file at `path` (see [`check`]).
+    pub fn new(
+        path: &str,
+        profile: &'a Profile,
+        font: Option<&'a FontWidths>,
+        catalogue: Option<&Catalogue>,
+    ) -> Checker<'a> {
+        let rel = path.split_once("/romfs/").map_or(path, |(_, rel)| rel);
+        let text_box = profile
+            .class_of(rel)
+            .and_then(|c| c.text_box.as_ref())
+            .zip(font);
+        let known = catalogue.filter(|c| !c.groups.is_empty()).map(|c| {
+            c.groups
+                .iter()
+                .flat_map(|g| g.tags.iter().map(|t| (g.index, t.index)))
+                .collect()
+        });
+        Checker {
+            profile,
+            font,
+            text_box,
+            known,
+        }
+    }
+
+    /// The rules message `message` of part `part` breaks with `tokens`: text box, glyphs and
+    /// tags (labels and size are the file's).
+    pub fn message(&self, part: usize, message: usize, tokens: &[Token]) -> Vec<Violation> {
         let mut found = Vec::new();
-        for (message, m) in msbt.messages.iter().enumerate() {
-            let mut add = |rule: Rule, detail: String| {
-                found.push(Violation {
-                    part: Some(part),
-                    message: Some(message),
-                    rule,
-                    detail,
-                })
-            };
-            let tokens = m.tokens();
-            if let Some((text_box, font)) = text_box {
-                fit_rules(tokens, profile, text_box, font, &mut add);
-            }
-            if let Some(font) = font {
-                let mut missing: Vec<char> = Vec::new();
-                for token in tokens {
-                    if let Token::Text(text) = token {
-                        for c in text.chars() {
-                            if c != '\n' && !font.has(c) && !missing.contains(&c) {
-                                missing.push(c);
-                            }
+        let mut add = |rule: Rule, detail: String| {
+            found.push(Violation {
+                part: Some(part),
+                message: Some(message),
+                rule,
+                detail,
+            })
+        };
+        if let Some((text_box, font)) = self.text_box {
+            fit_rules(tokens, self.profile, text_box, font, &mut add);
+        }
+        if let Some(font) = self.font {
+            let mut missing: Vec<char> = Vec::new();
+            for token in tokens {
+                if let Token::Text(text) = token {
+                    for c in text.chars() {
+                        if c != '\n' && !font.has(c) && !missing.contains(&c) {
+                            missing.push(c);
                         }
                     }
                 }
-                if !missing.is_empty() {
-                    let list: Vec<String> = missing
-                        .iter()
-                        .map(|c| format!("{c} (U+{:04X})", u32::from(*c)))
-                        .collect();
+            }
+            if !missing.is_empty() {
+                let list: Vec<String> = missing
+                    .iter()
+                    .map(|c| format!("{c} (U+{:04X})", u32::from(*c)))
+                    .collect();
+                add(
+                    Rule::MissingGlyph,
+                    format!("the font has no glyph for {}", list.join(", ")),
+                );
+            }
+        }
+        if let Some(known) = &self.known {
+            let mut seen = BTreeSet::new();
+            for token in tokens {
+                let (group, kind, closing) = match token {
+                    Token::Tag { group, kind, .. } => (*group, *kind, ""),
+                    Token::End { group, kind } => (*group, *kind, "/"),
+                    Token::Text(_) => continue,
+                };
+                if !known.contains(&(group, kind)) && seen.insert((group, kind)) {
                     add(
-                        Rule::MissingGlyph,
-                        format!("the font has no glyph for {}", list.join(", ")),
+                        Rule::UnknownTag,
+                        format!("{{{closing}{group}.{kind}}} is not in the project's MSBP"),
                     );
                 }
             }
-            if let Some(known) = &known {
-                let mut seen = BTreeSet::new();
-                for token in tokens {
-                    let (group, kind, closing) = match token {
-                        Token::Tag { group, kind, .. } => (*group, *kind, ""),
-                        Token::End { group, kind } => (*group, *kind, "/"),
-                        Token::Text(_) => continue,
-                    };
-                    if !known.contains(&(group, kind)) && seen.insert((group, kind)) {
-                        add(
-                            Rule::UnknownTag,
-                            format!("{{{closing}{group}.{kind}}} is not in the project's MSBP"),
-                        );
-                    }
-                }
-            }
         }
-        label_rules(&msbt.labels, part, &mut found);
-        found.sort_by_key(|v| (v.message, v.rule));
-        out.extend(found);
+        found
     }
-    if let Some(limit) = size_limit {
-        let size = file.to_bytes().len() as u64;
-        if size > limit {
-            out.insert(
-                0,
-                Violation {
-                    part: None,
-                    message: None,
-                    rule: Rule::FileSize,
-                    detail: format!(
-                        "the file is {size} bytes; the game keeps {limit} bytes for it"
-                    ),
-                },
-            );
-        }
-    }
-    out
+}
+
+/// The label rules of part `part` (see [`Rule::LabelEmpty`] and the two after it).
+pub fn label_violations(labels: &[Option<String>], part: usize) -> Vec<Violation> {
+    let mut found = Vec::new();
+    label_rules(labels, part, &mut found);
+    found
+}
+
+/// [`Rule::FileSize`] for a file of `size` bytes, when the game keeps less than that.
+pub fn size_violation(size: usize, limit: u64) -> Option<Violation> {
+    let size = size as u64;
+    (size > limit).then(|| Violation {
+        part: None,
+        message: None,
+        rule: Rule::FileSize,
+        detail: format!("the file is {size} bytes; the game keeps {limit} bytes for it"),
+    })
 }
 
 /// The text box rules of one message: its lines and pages; with a choice width (and the tags that

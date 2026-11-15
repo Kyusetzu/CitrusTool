@@ -111,66 +111,107 @@ pub struct Replace {
     pub with: String,
 }
 
-/// `markup` with every match outside its tags replaced, and how many were. Each text piece
-/// between tags is searched on its own, so `^` and `$` anchor at a tag as at the message's
-/// start and end; empty matches are skipped (neither counted nor replaced).
-pub fn replace_in(markup: &str, r: &Replace) -> Result<(String, usize), String> {
-    if r.pattern.is_empty() {
-        return Err("there is nothing to look for".into());
+impl Replace {
+    /// The pattern compiled once, for many messages; why it is not one otherwise.
+    pub fn compile(&self) -> Result<Replacer, String> {
+        if self.pattern.is_empty() {
+            return Err("there is nothing to look for".into());
+        }
+        let pattern = if self.regex {
+            self.pattern.clone()
+        } else {
+            regex::escape(&self.pattern)
+        };
+        let re = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(!self.case)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Replacer {
+            re,
+            regex: self.regex,
+            with: self.with.clone(),
+        })
     }
-    let pattern = if r.regex {
-        r.pattern.clone()
-    } else {
-        regex::escape(&r.pattern)
-    };
-    let re = regex::RegexBuilder::new(&pattern)
-        .case_insensitive(!r.case)
-        .size_limit(1 << 20)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut out = String::with_capacity(markup.len());
-    let mut count = 0;
-    for piece in pieces(markup) {
-        match piece {
-            Piece::Tag(tag) => out.push_str(tag),
-            Piece::Text {
-                markup: as_written,
-                text,
-            } => {
-                // an empty match (`^`, `$`, `\b`, `x*` between letters) replaces nothing
-                let mut replaced = String::with_capacity(text.len());
-                let mut last = 0;
-                let mut found = 0;
-                for caps in re.captures_iter(&text) {
-                    let Some(m) = caps.get(0).filter(|m| !m.is_empty()) else {
-                        continue;
-                    };
-                    found += 1;
-                    replaced.push_str(&text[last..m.start()]);
-                    if r.regex {
-                        caps.expand(&r.with, &mut replaced);
-                    } else {
-                        replaced.push_str(&r.with);
+}
+
+/// A [`Replace`] compiled: see [`Replacer::replace_in`].
+#[derive(Debug, Clone)]
+pub struct Replacer {
+    re: regex::Regex,
+    regex: bool,
+    with: String,
+}
+
+/// `markup` with every match outside its tags replaced, and how many were (see
+/// [`Replacer::replace_in`]); compiles the pattern for this one call.
+pub fn replace_in(markup: &str, r: &Replace) -> Result<(String, usize), String> {
+    Ok(r.compile()?.replace_in(markup))
+}
+
+impl Replacer {
+    /// How many matches `markup` has outside its tags (empty ones not counted).
+    pub fn count(&self, markup: &str) -> usize {
+        pieces(markup)
+            .into_iter()
+            .map(|piece| match piece {
+                Piece::Tag(_) => 0,
+                Piece::Text { text, .. } => {
+                    self.re.find_iter(&text).filter(|m| !m.is_empty()).count()
+                }
+            })
+            .sum()
+    }
+
+    /// `markup` with every match outside its tags replaced, and how many were. Each text piece
+    /// between tags is searched on its own, so `^` and `$` anchor at a tag as at the message's
+    /// start and end; empty matches are skipped (neither counted nor replaced).
+    pub fn replace_in(&self, markup: &str) -> (String, usize) {
+        let re = &self.re;
+        let mut out = String::with_capacity(markup.len());
+        let mut count = 0;
+        for piece in pieces(markup) {
+            match piece {
+                Piece::Tag(tag) => out.push_str(tag),
+                Piece::Text {
+                    markup: as_written,
+                    text,
+                } => {
+                    // an empty match (`^`, `$`, `\b`, `x*` between letters) replaces nothing
+                    let mut replaced = String::with_capacity(text.len());
+                    let mut last = 0;
+                    let mut found = 0;
+                    for caps in re.captures_iter(&text) {
+                        let Some(m) = caps.get(0).filter(|m| !m.is_empty()) else {
+                            continue;
+                        };
+                        found += 1;
+                        replaced.push_str(&text[last..m.start()]);
+                        if self.regex {
+                            caps.expand(&self.with, &mut replaced);
+                        } else {
+                            replaced.push_str(&self.with);
+                        }
+                        last = m.end();
                     }
-                    last = m.end();
-                }
-                if found == 0 {
-                    out.push_str(as_written);
-                    continue;
-                }
-                replaced.push_str(&text[last..]);
-                count += found;
-                for c in replaced.chars() {
-                    match c {
-                        '{' => out.push_str("{{"),
-                        '}' => out.push_str("}}"),
-                        c => out.push(c),
+                    if found == 0 {
+                        out.push_str(as_written);
+                        continue;
+                    }
+                    replaced.push_str(&text[last..]);
+                    count += found;
+                    for c in replaced.chars() {
+                        match c {
+                            '{' => out.push_str("{{"),
+                            '}' => out.push_str("}}"),
+                            c => out.push(c),
+                        }
                     }
                 }
             }
         }
+        (out, count)
     }
-    Ok((out, count))
 }
 
 /// A piece of markup: a tag as written, or text as written and as it reads.
@@ -454,5 +495,25 @@ mod tests {
         assert_eq!((out.as_str(), n), ("Ab bA {a}", 2));
         let (out, n) = replace_in("none here", &plain("zz", "b")).unwrap();
         assert_eq!((out.as_str(), n), ("none here", 0));
+    }
+
+    #[test]
+    fn a_compiled_pattern_counts_and_replaces_as_replace_in() {
+        let mut r = plain("a", "b");
+        let compiled = r.compile().unwrap();
+        for markup in ["Aa aA {a}", "none here", "{a}a{/a}"] {
+            let (out, n) = replace_in(markup, &r).unwrap();
+            assert_eq!(compiled.replace_in(markup), (out, n));
+            assert_eq!(compiled.count(markup), n);
+        }
+        r.regex = true;
+        r.pattern = "x*".into();
+        assert_eq!(
+            r.compile().unwrap().count("abc"),
+            0,
+            "empty matches are not counted"
+        );
+        r.pattern = "(".into();
+        assert!(r.compile().is_err());
     }
 }
