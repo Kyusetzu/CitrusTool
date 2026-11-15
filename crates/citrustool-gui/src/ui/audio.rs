@@ -11,7 +11,9 @@ use crate::audio::{AudioPane, AudioTask, EditForm, Listen, listen};
 use crate::player::Player;
 use crate::state::{GuiState, Status};
 use crate::theme::{MEDIUM, Palette};
-use citrustool::front::audio::{holder_word, kind_word, replace_line, time};
+use citrustool::front::audio::{
+    holder_word, kind_word, length, loop_block_note, replace_line, time,
+};
 use citrustool::front::text::count;
 use citrustool_audio::project::{AudioItem, Holder};
 use citrustool_audio::project::{Others, Placement, Target};
@@ -466,7 +468,7 @@ fn item_list(ui: &mut Ui, pane: &mut AudioPane, height: f32) -> Option<usize> {
                     "{}, {}, {}",
                     it.name,
                     kind_word(stream, it.looping.is_some()),
-                    time(it.samples as usize, it.rate)
+                    length(it.samples, it.rate)
                 );
                 if ui.selectable_label(i == open.selected, label).clicked() {
                     chosen = Some(i);
@@ -582,12 +584,13 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
                     chosen = item_list(ui, pane, (height - 80.0).max(120.0));
                 },
             );
+            // the click shows its item in this very frame
+            if let Some(i) = chosen {
+                choose_item(pane, player, i);
+            }
             ui.separator();
             ui.vertical(|ui| simple(ui, p, pane, player));
         });
-        if let Some(i) = chosen {
-            choose_item(pane, player, i);
-        }
     } else {
         simple(ui, p, pane, player);
     }
@@ -697,7 +700,8 @@ fn simple_column(
 ) {
     ui.add_space(8.0);
     ui.label(
-        RichText::new(kind_word(stream, pane.loops()))
+        // one loop for the kind, the markers and the words: the item's
+        RichText::new(kind_word(stream, item.looping.is_some()))
             .small()
             .color(p.on_surface_variant),
     );
@@ -814,7 +818,8 @@ fn simple_column(
         |ui| {
             ui.add(
                 egui::Label::new(
-                    RichText::new(replace_line(item, stream)).color(p.on_surface_variant),
+                    RichText::new(replace_line(item, stream, pane.block_samples()))
+                        .color(p.on_surface_variant),
                 )
                 .wrap(),
             );
@@ -1219,7 +1224,7 @@ fn expert_detail(
             ui.end_row();
         });
     ui.label(
-        RichText::new("The game starts a loop on a block of 14,336 samples: a loop start between blocks is moved there by playing the loop's first part once more at the end, so it sounds the same.")
+        RichText::new(loop_block_note(pane.block_samples()))
             .small()
             .color(p.on_surface_variant),
     );
@@ -1823,13 +1828,18 @@ mod tests {
         );
         harness.get_by_label("Pause");
         let at = played_at(&harness);
+        // playing: the playhead moves, so the view asks to be drawn again
+        harness.run();
+        assert!(harness.ctx.has_requested_repaint());
         harness.state_mut().player.seek(at + 5000);
         harness.key_press(eframe::egui::Key::Space);
         harness.run();
         assert!(harness.state().player.playing().is_none());
-        // paused, not stopped: the next play goes on from there, and nothing repaints meanwhile
+        // paused, not stopped: the position is kept, and nothing repaints meanwhile
         let cursor = harness.state().audio_panes[0].open.as_ref().unwrap().cursor;
-        assert!(cursor.is_some_and(|c| c >= at + 5000), "{cursor:?}");
+        assert_eq!(cursor, Some(at + 5000));
+        harness.run();
+        assert!(!harness.ctx.has_requested_repaint());
         harness.get_by_label("Play");
         // a text field keeps its Space
         harness.get_by_label("Search files").focus();
@@ -1837,6 +1847,45 @@ mod tests {
         harness.key_press(eframe::egui::Key::Space);
         harness.run();
         assert!(harness.state().player.playing().is_none());
+        // Play goes on from the paused position
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Play")
+            .click();
+        harness.run();
+        assert_eq!(played_at(&harness), at + 5000);
+    }
+
+    #[test]
+    fn a_stream_without_a_loop_says_so_everywhere() {
+        let f = fixture();
+        let ch = citrustool_audio::testing::tone(30_000, 32_728, 440.0, 9000.0);
+        let to = f.dir.path().join("project").join(SHOP);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(
+            &to,
+            citrustool_audio::testing::cstm_bytes(
+                &[ch.clone(), ch],
+                32_728,
+                Some(&[&[0, 1]]),
+                None,
+            ),
+        )
+        .unwrap();
+        let mut harness = files_harness(&f);
+        harness.set_size(eframe::egui::vec2(1440.0, 900.0));
+        harness.run();
+        harness.get_by_label("shop.bcstm").click();
+        harness.run();
+        // the kind, the markers and the words read the same loop
+        harness.get_by_label("Music");
+        assert!(harness.query_by_label_contains("Loops from").is_none());
+        harness.get_by_label_contains("It plays once");
+        // and the looping one agrees as well
+        harness.get_by_label("town.bcstm").click();
+        harness.run();
+        harness.get_by_label("Music, loops");
+        harness.get_by_label_contains("Loops from");
+        harness.get_by_label_contains("It loops like the original");
     }
 
     #[test]
@@ -1935,6 +1984,8 @@ mod tests {
             .map(|n| n.accesskit_node().label().unwrap_or_default())
             .collect();
         assert_eq!(rows.len(), 6, "{rows:?}");
+        // lengths as m:ss
+        assert!(rows.iter().all(|r| r.ends_with(", 0:00")), "{rows:?}");
         harness.get_by_label(&rows[3]).click();
         harness.run();
         let chosen = open_item(&harness);

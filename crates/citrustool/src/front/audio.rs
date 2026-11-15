@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use citrustool_audio::folder::{ExportReport, ImportReport};
+use citrustool_audio::inspect::StreamFacts;
 use citrustool_audio::project::{AudioItem, AudioProject, Holder, Others};
 
 use crate::front::text::count;
@@ -34,9 +35,51 @@ pub fn kind_word(stream: bool, loops: bool) -> &'static str {
     }
 }
 
-/// How a replacement for `item` (of a stream when `stream`) is made to fit: its rate, channels
-/// and tracks, and what becomes of the loop.
-pub fn replace_line(item: &AudioItem, stream: bool) -> String {
+/// Samples per block of a stream (`None` for a wave, which has no blocks).
+pub fn block_samples(facts: &StreamFacts) -> Option<u32> {
+    let bytes = facts.block_size;
+    let samples = match facts.codec.as_str() {
+        "PCM8" => bytes,
+        "PCM16" => bytes / 2,
+        // DSP-ADPCM: 14 samples in a frame of 8 bytes
+        _ => bytes / 8 * 14,
+    };
+    (samples > 0).then_some(samples)
+}
+
+/// "14,336".
+fn grouped(v: u32) -> String {
+    let s = v.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "a block of 14,336 samples", or "a block" when the block size is not known.
+fn a_block(block: Option<u32>) -> String {
+    block.map_or_else(
+        || "a block".to_string(),
+        |n| format!("a block of {} samples", grouped(n)),
+    )
+}
+
+/// How the game starts a stream's loop, for the expert's loop markers.
+pub fn loop_block_note(block: Option<u32>) -> String {
+    format!(
+        "The game starts a loop on {}: a loop start between blocks is moved there by playing the \
+         loop's first part once more at the end, so it sounds the same.",
+        a_block(block)
+    )
+}
+
+/// How a replacement for `item` (of a stream when `stream`, with `block` samples per block) is
+/// made to fit: its rate, channels and tracks, and what becomes of the loop.
+pub fn replace_line(item: &AudioItem, stream: bool, block: Option<u32>) -> String {
     let mut fit = vec![
         format!("{} Hz", item.rate),
         count(item.channels, "channel", "channels"),
@@ -45,17 +88,26 @@ pub fn replace_line(item: &AudioItem, stream: bool) -> String {
         fit.push(count(item.tracks.len(), "track", "tracks"));
     }
     let looping = match (item.looping.is_some(), stream) {
-        (true, true) => {
+        (true, true) => format!(
             "It loops like the original, over your file's own loop or else all of it, the loop \
-             start moved onto a block of 14,336 samples."
+             start moved onto {}.",
+            a_block(block)
+        ),
+        (true, false) => {
+            "It loops like the original, over your file's own loop or else all of it.".to_string()
         }
-        (true, false) => "It loops like the original, over your file's own loop or else all of it.",
-        (false, _) => "It plays once, like the original, unless your file has a loop.",
+        (false, _) => "It plays once, like the original, unless your file has a loop.".to_string(),
     };
     format!(
         "Any WAV, FLAC, OGG or MP3 works. It is made to fit the game: {}. {looping}",
         fit.join(", ")
     )
+}
+
+/// A length as "3:02" (rounded to the second), for lists.
+pub fn length(samples: u32, rate: u32) -> String {
+    let s = (f64::from(samples) / f64::from(rate.max(1))).round() as u64;
+    format!("{}:{:02}", s / 60, s % 60)
 }
 
 /// What happens to a stream's other tracks, as typed: "mute" or "keep".
@@ -182,6 +234,8 @@ mod tests {
         assert_eq!(parse_range("1..2.5", 1000), Some((1, 2500)));
         assert_eq!(parse_range("5..5", 1000), None);
         assert_eq!(time(62_250, 1000), "1:02.250");
+        assert_eq!(length(182_400, 1000), "3:02");
+        assert_eq!(length(7_000, 1000), "0:07");
     }
 
     #[test]
@@ -219,16 +273,26 @@ mod tests {
         assert_eq!(kind_word(false, true), "Sound, loops");
         assert_eq!(kind_word(false, false), "Sound effect");
         assert_eq!(
-            replace_line(&item(2, 1, true), true),
+            replace_line(&item(2, 1, true), true, Some(14_336)),
             "Any WAV, FLAC, OGG or MP3 works. It is made to fit the game: 32728 Hz, 2 channels. \
              It loops like the original, over your file's own loop or else all of it, the loop \
              start moved onto a block of 14,336 samples."
         );
+        assert!(
+            replace_line(&item(2, 1, true), true, Some(1024))
+                .ends_with("onto a block of 1,024 samples.")
+        );
+        assert!(replace_line(&item(2, 1, true), true, None).ends_with("onto a block."));
+        assert!(
+            loop_block_note(Some(512))
+                .starts_with("The game starts a loop on a block of 512 samples:")
+        );
+        assert!(loop_block_note(None).starts_with("The game starts a loop on a block:"));
         assert_eq!(
-            replace_line(&item(4, 2, false), false),
+            replace_line(&item(4, 2, false), false, None),
             "Any WAV, FLAC, OGG or MP3 works. It is made to fit the game: 32728 Hz, 4 channels, \
              2 tracks. It plays once, like the original, unless your file has a loop."
         );
-        assert!(replace_line(&item(1, 0, true), false).contains("1 channel. It loops"));
+        assert!(replace_line(&item(1, 0, true), false, None).contains("1 channel. It loops"));
     }
 }

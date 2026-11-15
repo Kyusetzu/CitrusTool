@@ -284,15 +284,13 @@ impl AudioPane {
         }
     }
 
-    /// Whether the selected item loops: a stream as its header says, a wave as its info says.
-    pub fn loops(&self) -> bool {
-        let Some(item) = self.item() else {
-            return false;
-        };
+    /// Samples per block of the open stream, as its header says (`None` for anything else).
+    pub fn block_samples(&self) -> Option<u32> {
         self.open
+            .as_ref()?
+            .facts
             .as_ref()
-            .and_then(|o| o.facts.as_ref())
-            .map_or(item.looping.is_some(), |f| f.loop_range.is_some())
+            .and_then(citrustool::front::audio::block_samples)
     }
 
     /// Whether track `t` of the selected item is listened to.
