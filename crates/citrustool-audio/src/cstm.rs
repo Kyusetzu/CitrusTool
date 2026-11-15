@@ -39,21 +39,21 @@ pub struct Stream {
 }
 
 /// Where the parts of a stream lie.
-struct Layout {
-    stream: Stream,
-    info: (usize, usize),
-    stream_info: usize,
+pub(crate) struct Layout {
+    pub(crate) stream: Stream,
+    pub(crate) info: (usize, usize),
+    pub(crate) stream_info: usize,
     /// Each channel's DSP-ADPCM info (absent for PCM).
-    dsp: Vec<Option<usize>>,
-    data: usize,
-    blocks: usize,
-    block_size: usize,
-    block_samples: usize,
-    last_size: usize,
-    last_padded: usize,
+    pub(crate) dsp: Vec<Option<usize>>,
+    pub(crate) data: usize,
+    pub(crate) blocks: usize,
+    pub(crate) block_size: usize,
+    pub(crate) block_samples: usize,
+    pub(crate) last_size: usize,
+    pub(crate) last_padded: usize,
 }
 
-fn layout(b: &[u8]) -> Result<Layout, AudioError> {
+pub(crate) fn layout(b: &[u8]) -> Result<Layout, AudioError> {
     let r = Reader::new(WHAT, b);
     if r.get::<4>(0)? != *b"CSTM" || r.u16(4)? != 0xFEFF {
         return Err(r.bad("not a little-endian CSTM file"));

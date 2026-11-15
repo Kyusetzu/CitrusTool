@@ -12,8 +12,10 @@ pub mod decode;
 pub mod dsp;
 pub mod edit;
 pub mod folder;
+pub mod inspect;
 pub mod project;
 pub mod resample;
+pub mod spectrum;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 pub mod wav;

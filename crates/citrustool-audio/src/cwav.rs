@@ -22,12 +22,12 @@ pub struct Wave {
     pub channels: usize,
 }
 
-struct Channel {
-    data: usize,
-    dsp: Option<usize>,
+pub(crate) struct Channel {
+    pub(crate) data: usize,
+    pub(crate) dsp: Option<usize>,
 }
 
-fn layout(b: &[u8]) -> Result<(Wave, Vec<Channel>), AudioError> {
+pub(crate) fn layout(b: &[u8]) -> Result<(Wave, Vec<Channel>), AudioError> {
     let r = Reader::new(WHAT, b);
     if r.get::<4>(0)? != *b"CWAV" || r.u16(4)? != 0xFEFF {
         return Err(r.bad("not a little-endian CWAV file"));
