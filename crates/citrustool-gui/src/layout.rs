@@ -10,12 +10,13 @@ use std::time::{Instant, SystemTime};
 
 use citrus_core::output::{WriteOptions, lies_inside, write_file_atomic};
 use citrustool_texture::apng::{encode_apng, encode_png};
-use citrustool_texture::layout::{self, Layout};
+use citrustool_texture::layout::{self, Layout, PaneKind};
 use citrustool_texture::layout_anim::{LayoutAnim, Tag};
 use citrustool_texture::layout_draw::{Assets, Drawing, draw, pane_corners};
 use citrustool_texture::layout_patch::{self, LayoutEdit, MaterialEdit, PaneEdit};
 use citrustool_texture::layout_project::AnimEntry;
-use citrustool_texture::project::TextureProject;
+use citrustool_texture::pica::Rgba;
+use citrustool_texture::project::{TextureEntry, TextureProject};
 use eframe::egui;
 
 use crate::state::{GuiState, Status};
@@ -42,6 +43,116 @@ pub enum Background {
     Checkers,
     Black,
     White,
+}
+
+/// Which of the console's screens a layout is made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Top,
+    Bottom,
+}
+
+impl Screen {
+    /// The top screen is 400 × 240 and the bottom one 320 × 240, and a layout is made at its
+    /// screen's size: one wider than 360 (half way between the two) is the top screen's, any
+    /// other the bottom screen's (narrow parts such as buttons included).
+    pub fn of(width: f32) -> Screen {
+        if width > 360.0 {
+            Screen::Top
+        } else {
+            Screen::Bottom
+        }
+    }
+
+    pub fn size(self) -> [f32; 2] {
+        match self {
+            Screen::Top => [400.0, 240.0],
+            Screen::Bottom => [320.0, 240.0],
+        }
+    }
+
+    pub fn other(self) -> Screen {
+        match self {
+            Screen::Top => Screen::Bottom,
+            Screen::Bottom => Screen::Top,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Screen::Top => "Top screen",
+            Screen::Bottom => "Bottom screen",
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Screen::Top => "top",
+            Screen::Bottom => "bottom",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// The other screen's layout, drawn once as the file (and its changes not saved) say: it does
+/// not play, a click on it shows it as the chosen layout.
+pub struct OtherScreen {
+    /// Which of the archive's layouts.
+    pub index: usize,
+    pub layout: Layout,
+    pub drawing: Arc<Drawing>,
+    pub corners: Vec<[[f32; 2]; 4]>,
+    picture: Option<egui::TextureHandle>,
+}
+
+impl OtherScreen {
+    /// Its GPU texture, made once.
+    pub fn texture(&mut self, ctx: &egui::Context, path: &str) -> egui::TextureHandle {
+        self.picture
+            .get_or_insert_with(|| {
+                ctx.load_texture(
+                    format!("layout-other-{path}-{}", self.index),
+                    crate::texture::view(&self.drawing.image, crate::texture::Channel::Rgba),
+                    egui::TextureOptions::NEAREST,
+                )
+            })
+            .clone()
+    }
+}
+
+/// The images a layout's materials show, by file name in lower case, each once.
+pub fn used_images(layout: &Layout) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for m in &layout.materials {
+        for map in &m.maps {
+            let name = map.image.to_ascii_lowercase();
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// The picture panes of `layout` whose first map is `image`.
+pub fn panes_showing(layout: &Layout, image: &str) -> Vec<usize> {
+    layout
+        .panes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| match &p.kind {
+            PaneKind::Picture(s) => layout
+                .materials
+                .get(s.material)
+                .and_then(|m| m.maps.first())
+                .filter(|m| m.image.eq_ignore_ascii_case(image))
+                .map(|_| i),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A picture drawn in the background, with each pane's corners on it.
@@ -105,6 +216,17 @@ pub struct OpenLayout {
     /// An image to go to in the Images tab.
     pub go_to_image: Option<String>,
     pub status: Option<Status>,
+    /// Each layout's screen (None for one that does not read).
+    pub screens: Vec<Option<Screen>>,
+    /// The layout last shown on each screen, by [`Screen::index`].
+    pub picked: [Option<usize>; 2],
+    /// The other screen's layout, when the archive has layouts for both.
+    pub other: Option<OtherScreen>,
+    /// The chosen image, by file name in lower case.
+    pub image: Option<String>,
+    /// The archive's images and their thumbnails' GPU textures (made when first drawn).
+    pub images: Vec<(TextureEntry, Rgba)>,
+    pub thumbs: Vec<Option<egui::TextureHandle>>,
 }
 
 /// One project's layouts.
@@ -275,7 +397,44 @@ impl OpenLayout {
         })
     }
 
-    fn posed(&self) -> Layout {
+    /// The screen of the chosen layout.
+    pub fn screen(&self) -> Screen {
+        Screen::of(self.base.width)
+    }
+
+    /// Which of `images` is the image file `name`.
+    pub fn entry_of(&self, name: &str) -> Option<usize> {
+        self.images.iter().position(|(e, _)| {
+            e.inner
+                .as_deref()
+                .and_then(|i| i.rsplit('/').next())
+                .is_some_and(|f| f.eq_ignore_ascii_case(name))
+        })
+    }
+
+    /// The images of the screens shown, each with the screens it is on.
+    pub fn screen_images(&self) -> Vec<(String, Vec<Screen>)> {
+        let mut out: Vec<(String, Vec<Screen>)> = Vec::new();
+        let here = (self.screen(), &self.base);
+        let there = self
+            .other
+            .as_ref()
+            .map(|o| (self.screen().other(), &o.layout));
+        let mut shown = [Some(here), there];
+        shown.sort_by_key(|s| s.map(|(screen, _)| screen.index()));
+        for (screen, layout) in shown.into_iter().flatten() {
+            for name in used_images(layout) {
+                match out.iter_mut().find(|(n, _)| *n == name) {
+                    Some((_, on)) => on.push(screen),
+                    None => out.push((name, vec![screen])),
+                }
+            }
+        }
+        out
+    }
+
+    /// The layout as shown now, the animation applied.
+    pub fn posed(&self) -> Layout {
         let mut posed = self.base.clone();
         if let Some((_, a)) = &self.anim {
             a.apply(&mut posed, self.frame);
@@ -525,7 +684,22 @@ impl LayoutPane {
             show_images: false,
             go_to_image: None,
             status: first_error.map(|e| Status::Error(format!("Cannot be read: {e}"))),
+            screens: Vec::new(),
+            picked: [None; 2],
+            other: None,
+            image: None,
+            images: self.textures.images(path).unwrap_or_default(),
+            thumbs: Vec::new(),
         };
+        open.thumbs = open.images.iter().map(|_| None).collect();
+        open.screens = open
+            .layouts
+            .iter()
+            .map(|l| {
+                let bytes = self.textures.layout_bytes(path, l).ok()?;
+                Some(Screen::of(layout::read(&bytes).ok()?.width))
+            })
+            .collect();
         if !gone.is_empty() {
             open.status = Some(Status::Error(format!(
                 "A layout with changes not saved has gone from the file: {}",
@@ -552,7 +726,9 @@ impl LayoutPane {
             if open.status.is_none() {
                 open.status = old.status.clone();
             }
+            open.picked = old.picked.map(|i| i.filter(|&i| i < open.layouts.len()));
             if wanted == Some(open.chosen) {
+                open.image = old.image.clone();
                 open.pane = old.pane.filter(|&i| i < open.base.panes.len());
                 let member = old.anim.as_ref().map(|(i, _)| old.anims[*i].member.clone());
                 let at = member.and_then(|m| open.anims.iter().position(|e| e.member == m));
@@ -563,7 +739,41 @@ impl LayoutPane {
             }
         }
         self.take_draft(&mut open);
+        open.picked[open.screen().index()] = Some(open.chosen);
+        open.other = self.other_screen(&open);
         Ok(open)
+    }
+
+    /// The other screen's layout for `open`: the one last shown there, else the first made for
+    /// it; None when the archive has none.
+    fn other_screen(&self, open: &OpenLayout) -> Option<OtherScreen> {
+        let there = open.screen().other();
+        let index = open.picked[there.index()]
+            .filter(|&i| open.screens.get(i) == Some(&Some(there)))
+            .or_else(|| open.screens.iter().position(|s| *s == Some(there)))?;
+        let inner = &open.layouts[index];
+        let bytes = self.textures.layout_bytes(&open.path, inner).ok()?;
+        let edits: Vec<LayoutEdit> = self
+            .drafts
+            .get(&(open.path.clone(), inner.clone()))
+            .map(|(panes, materials)| {
+                panes
+                    .iter()
+                    .cloned()
+                    .map(LayoutEdit::Pane)
+                    .chain(materials.iter().cloned().map(LayoutEdit::Material))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let bytes = layout_patch::apply(&bytes, &edits).unwrap_or(bytes);
+        let layout = layout::read(&bytes).ok()?;
+        Some(OtherScreen {
+            index,
+            drawing: Arc::new(draw(&layout, &open.assets)),
+            corners: pane_corners(&layout),
+            layout,
+            picture: None,
+        })
     }
 
     fn take_draft(&mut self, open: &mut OpenLayout) {
@@ -596,15 +806,88 @@ impl LayoutPane {
                 open.frame = 0.0;
                 open.playing = false;
                 open.pane = None;
+                open.image = None;
                 open.dirty = true;
                 open.status = None;
                 self.take_draft(&mut open);
+                open.picked[open.screen().index()] = Some(chosen);
+                open.other = self.other_screen(&open);
             }
             Err(err) => {
                 open.status = Some(Status::Error(format!("This layout cannot be read: {err}")));
             }
         }
         self.open = Some(open);
+    }
+
+    /// Replaces the chosen image with the PNG at `png`, which must have its size: the archive
+    /// keeps the image's format and its number of sizes.
+    pub fn replace_image(&mut self, png: &Path) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let Some((entry, _)) = open
+            .image
+            .as_deref()
+            .and_then(|name| open.entry_of(name))
+            .map(|i| open.images[i].clone())
+        else {
+            return;
+        };
+        let path = open.path.clone();
+        let result = citrustool_texture::folder::read_png(png)
+            .map_err(|e| e.to_string())
+            .and_then(|image| {
+                if (image.width, image.height) != (entry.width, entry.height) {
+                    return Err(format!(
+                        "the PNG is {}×{}, {} is {}×{}: scale it to {}×{} first",
+                        image.width,
+                        image.height,
+                        entry.name,
+                        entry.width,
+                        entry.height,
+                        entry.width,
+                        entry.height
+                    ));
+                }
+                self.textures
+                    .replace(&path, &[(entry.clone(), image)])
+                    .map_err(|e| e.to_string())
+            });
+        let status = match result {
+            Ok(()) => {
+                self.wrote = true;
+                self.read_again();
+                Status::Info(format!(
+                    "Replaced {} as {}; Restore original brings the file back",
+                    entry.name,
+                    entry.format.name()
+                ))
+            }
+            Err(err) => Status::Error(format!("Not replaced: {err}")),
+        };
+        if let Some(open) = self.open.as_mut() {
+            open.status = Some(status);
+        }
+    }
+
+    /// Writes the chosen image, full size, as a PNG, refused inside the project.
+    pub fn save_image(&mut self, target: &Path) {
+        let refused = self.outside(target);
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let Some(i) = open.image.as_deref().and_then(|n| open.entry_of(n)) else {
+            return;
+        };
+        let write = refused.and_then(|()| {
+            citrustool_texture::folder::write_png(target, &open.images[i].1)
+                .map_err(|e| e.to_string())
+        });
+        open.status = Some(match write {
+            Ok(()) => Status::Info(format!("Saved {}", target.display())),
+            Err(err) => Status::Error(format!("Not saved: {err}")),
+        });
     }
 
     /// Picks the animation at `index`.
