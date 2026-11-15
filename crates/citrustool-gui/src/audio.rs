@@ -162,6 +162,8 @@ pub struct OpenAudio {
     pub snap: bool,
     /// The spectrogram of the selected item, running or done.
     pub spectrum: Option<SpectrumRun>,
+    /// What plays the file, once known ([`AudioPane::played_by`]).
+    pub played: Option<Vec<String>>,
 }
 
 /// What the File tab shows of a stream or a wave, read once per read of the file.
@@ -224,9 +226,9 @@ pub struct AudioPane {
     pub tab: StreamTab,
     /// The spectrogram's frequencies on a log scale (else linear).
     pub log_scale: bool,
-    /// The streams the project's sound archives name: (path the archive names, "archive,
-    /// sound"), read once when first asked.
-    stream_users: Option<Vec<(String, String)>>,
+    /// The streams the project's sound archives name, read once when first asked (see
+    /// [`stream_users`]); `None` in the slot while it is read.
+    stream_users: Option<Arc<Mutex<Option<StreamUsers>>>>,
 }
 
 impl AudioPane {
@@ -300,6 +302,7 @@ impl AudioPane {
                     file,
                     snap: false,
                     spectrum: None,
+                    played: None,
                 };
                 if let Some(old) = kept {
                     open.selected = old.selected.min(open.items.len().saturating_sub(1));
@@ -686,11 +689,23 @@ impl AudioPane {
         {
             return;
         }
-        let (Some(rate), Some(pcm)) = (self.item().map(|i| i.rate), self.pcm()) else {
+        let Some(rate) = self.item().map(|i| i.rate) else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let Some(pcm) = self.pcm() else {
+            // kept, so the decode is not tried again every frame
+            if let Some(open) = self.open.as_mut() {
+                open.spectrum = Some(SpectrumRun {
+                    selected,
+                    cancel,
+                    slot: Arc::new(Mutex::new(Some(Err("the audio does not decode".into())))),
+                    textures: None,
+                });
+            }
             return;
         };
         let slot = Arc::new(Mutex::new(None));
-        let cancel = Arc::new(AtomicBool::new(false));
         let run = {
             let (slot, cancel) = (slot.clone(), cancel.clone());
             move || {
@@ -746,50 +761,59 @@ impl AudioPane {
         }
     }
 
-    /// What plays the open file: for a stream the sounds of the project's sound archives that
-    /// name it ("game.bcsar, BGM_TOWN"), for a wave in an archive the sounds and banks that use
-    /// it. Empty when none is known.
-    pub fn played_by(&mut self) -> Vec<String> {
-        let Some((path, holder)) = self.open.as_ref().map(|o| (o.path.clone(), o.holder)) else {
-            return Vec::new();
-        };
-        if holder != Holder::Stream {
-            return self.item().map(|i| i.used_by.clone()).unwrap_or_default();
+    /// Starts reading which streams the project's sound archives name, unless it ran; with
+    /// `threads`, off the UI thread. `work` gets the project folder.
+    pub fn scan_players_with(
+        &mut self,
+        threads: bool,
+        work: impl FnOnce(&std::path::Path) -> StreamUsers + Send + 'static,
+    ) {
+        if self.stream_users.is_some() {
+            return;
         }
-        let users = self.stream_users.get_or_insert_with(|| {
-            let mut out = Vec::new();
-            for file in self.audio.files() {
-                if file.holder != Holder::Archive {
-                    continue;
-                }
-                let Ok(bytes) = std::fs::read(self.project.join(&file.path)) else {
-                    continue;
-                };
-                let Ok(archive) = citrustool_audio::csar::read(&bytes) else {
-                    continue;
-                };
-                let name = file.path.rsplit('/').next().unwrap_or(&file.path);
-                for (n, sound) in archive.sounds.iter().enumerate() {
-                    let entry = archive.files.get((sound.file & 0x00FF_FFFF) as usize);
-                    if let Some(citrustool_audio::csar::FileData::External(named)) =
-                        entry.map(|e| &e.data)
-                    {
-                        let who = sound.name.clone().unwrap_or_else(|| format!("sound {n}"));
-                        out.push((named.clone(), format!("{name}, {who}")));
-                    }
-                }
+        let slot = Arc::new(Mutex::new(None));
+        self.stream_users = Some(slot.clone());
+        let project = self.project.clone();
+        let run = move || {
+            // a panic leaves the list empty rather than the view waiting
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&project)))
+                .unwrap_or_default();
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(found);
             }
-            out
-        });
-        let lower = path.to_ascii_lowercase();
-        users
-            .iter()
-            .filter(|(named, _)| {
-                let named = named.trim_start_matches("./").trim_start_matches('/');
-                !named.is_empty() && lower.ends_with(&format!("/{}", named.to_ascii_lowercase()))
-            })
-            .map(|(_, who)| who.clone())
-            .collect()
+        };
+        if threads {
+            std::thread::spawn(run);
+        } else {
+            run();
+        }
+    }
+
+    /// What plays the open file, once known: for a stream the sounds of the project's sound
+    /// archives that name it ("game.bcsar, BGM_TOWN"), for a wave in an archive the sounds and
+    /// banks that use it; empty when none is known. `None` while the archives are read (started
+    /// here, off the UI thread with `threads`).
+    pub fn played_by(&mut self, threads: bool) -> Option<&[String]> {
+        let (path, holder, known) = self
+            .open
+            .as_ref()
+            .map(|o| (o.path.clone(), o.holder, o.played.is_some()))?;
+        if !known {
+            let played = if holder == Holder::Stream {
+                self.scan_players_with(threads, stream_users);
+                let found = self.stream_users.as_ref()?.lock().ok()?.clone()?;
+                let lower = path.to_ascii_lowercase();
+                found
+                    .into_iter()
+                    .filter(|(named, _)| lower.ends_with(named.as_str()))
+                    .map(|(_, who)| who)
+                    .collect()
+            } else {
+                self.item().map(|i| i.used_by.clone()).unwrap_or_default()
+            };
+            self.open.as_mut()?.played = Some(played);
+        }
+        self.open.as_ref()?.played.as_deref()
     }
 
     /// Puts the open file back as unpacked.
@@ -911,6 +935,46 @@ impl AudioPane {
     }
 }
 
+/// What [`stream_users`] finds: ("/path/they/name", "archive, sound").
+pub type StreamUsers = Vec<(String, String)>;
+
+/// The streams the sound archives of the project at `project` name: ("/path/they/name" in lower
+/// case, "archive, sound"), to match the end of a stream's path.
+pub fn stream_users(project: &std::path::Path) -> StreamUsers {
+    let Ok(audio) = AudioProject::open(project) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for file in audio.files() {
+        if file.holder != Holder::Archive {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(project.join(&file.path)) else {
+            continue;
+        };
+        let Ok(archive) = citrustool_audio::csar::read(&bytes) else {
+            continue;
+        };
+        let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+        for (n, sound) in archive.sounds.iter().enumerate() {
+            let entry = archive.files.get((sound.file & 0x00FF_FFFF) as usize);
+            if let Some(citrustool_audio::csar::FileData::External(named)) = entry.map(|e| &e.data)
+            {
+                let named = named.trim_start_matches("./").trim_start_matches('/');
+                if named.is_empty() {
+                    continue;
+                }
+                let who = sound.name.clone().unwrap_or_else(|| format!("sound {n}"));
+                out.push((
+                    format!("/{}", named.to_ascii_lowercase()),
+                    format!("{name}, {who}"),
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// The expert tabs of a stream or a single wave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StreamTab {
@@ -977,7 +1041,8 @@ impl Drop for SpectrumRun {
 
 /// The spectrogram's window, in samples.
 pub const SPECTRUM_WINDOW: usize = 1024;
-/// The most columns a spectrogram has: memory stays under 4 MiB a channel however long it is.
+/// The most columns a spectrogram has: with 513 bins of 4 bytes, about 4 MiB a channel however
+/// long it is.
 pub const SPECTRUM_FRAMES: usize = 2048;
 /// Rows of a spectrogram's picture.
 pub const SPECTRUM_ROWS: usize = 256;
@@ -1403,6 +1468,25 @@ mod tests {
         pane.select(1);
         assert!(cancel.load(Ordering::Relaxed));
         assert!(pane.spectra().is_none());
+    }
+
+    #[test]
+    fn a_failed_decode_is_kept_not_tried_every_frame() {
+        let dir = citrustool_audio::testing::sample_project();
+        let mut pane = AudioPane::open(dir.path()).unwrap();
+        let stream = citrustool_audio::testing::STREAM;
+        pane.choose(stream);
+        // the samples go, the header stays
+        let path = dir.path().join(stream);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..0x200]).unwrap();
+        pane.start_spectrum(false);
+        assert!(matches!(pane.spectra(), Some(Some(Err(_)))));
+        assert!(pane.status.is_some());
+        pane.status = None;
+        pane.start_spectrum(false);
+        assert!(pane.status.is_none(), "decoded again");
+        assert!(matches!(pane.spectra(), Some(Some(Err(_)))));
     }
 
     fn spectrum_of(pcm: &[Vec<i16>]) -> Spectrogram {

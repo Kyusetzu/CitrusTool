@@ -73,15 +73,8 @@ fn keys(ui: &mut Ui, pane: &mut TextPane) {
     let shortcut = |ui: &mut Ui, modifiers, key| {
         ui.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(modifiers, key)))
     };
-    // Shift first: Ctrl Tab would match Ctrl Shift Tab too
-    if shortcut(
-        ui,
-        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-        egui::Key::Tab,
-    ) {
-        pane.view.tab = pane.view.tab.step(-1);
-    } else if shortcut(ui, egui::Modifiers::COMMAND, egui::Key::Tab) {
-        pane.view.tab = pane.view.tab.step(1);
+    if let Some(step) = super::expert::tab_step(ui) {
+        pane.view.tab = pane.view.tab.step(step);
     }
     for (key, replace) in [(egui::Key::F, false), (egui::Key::H, true)] {
         if shortcut(ui, egui::Modifiers::COMMAND, key) {
@@ -89,6 +82,24 @@ fn keys(ui: &mut Ui, pane: &mut TextPane) {
             let find = pane.view.find.get_or_insert_with(Default::default);
             find.focus = Some(replace);
         }
+    }
+}
+
+/// Ctrl Tab (1) or Ctrl Shift Tab (-1) pressed this frame, consumed: the step every expert
+/// view's tab row takes.
+pub(super) fn tab_step(ui: &mut Ui) -> Option<isize> {
+    let shortcut = |ui: &mut Ui, modifiers| {
+        ui.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(modifiers, egui::Key::Tab))
+        })
+    };
+    // Shift first: Ctrl Tab would match Ctrl Shift Tab too
+    if shortcut(ui, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT) {
+        Some(-1)
+    } else if shortcut(ui, egui::Modifiers::COMMAND) {
+        Some(1)
+    } else {
+        None
     }
 }
 

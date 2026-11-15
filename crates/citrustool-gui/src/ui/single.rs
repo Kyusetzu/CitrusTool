@@ -22,6 +22,16 @@ pub(super) fn view(ui: &mut Ui, state: &mut GuiState) {
         return;
     }
     let selected = state.files.as_ref().and_then(|v| v.selected.clone());
+    // a spectrogram of a file no longer shown is not waited for
+    for pane in &mut state.audio_panes {
+        if pane
+            .open
+            .as_ref()
+            .is_some_and(|o| Some(&o.path) != selected.as_ref())
+        {
+            pane.cancel_spectrum();
+        }
+    }
     if selected.is_none() {
         set_expert(state, false);
         nothing_chosen(ui, p, state);

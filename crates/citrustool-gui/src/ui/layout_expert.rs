@@ -102,15 +102,8 @@ fn keys(ui: &mut Ui, open: &mut OpenLayout) {
     let shortcut = |ui: &mut Ui, modifiers, key| {
         ui.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(modifiers, key)))
     };
-    // Shift first: Ctrl Tab would match Ctrl Shift Tab too
-    if shortcut(
-        ui,
-        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-        egui::Key::Tab,
-    ) {
-        open.tab = open.tab.step(-1);
-    } else if shortcut(ui, egui::Modifiers::COMMAND, egui::Key::Tab) {
-        open.tab = open.tab.step(1);
+    if let Some(step) = super::expert::tab_step(ui) {
+        open.tab = open.tab.step(step);
     }
     // Space is the focused control's own (a button, the Loop box, a track row, a text field),
     // except on the timeline

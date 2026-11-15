@@ -272,7 +272,7 @@ pub(super) fn expert(
                 .id_salt("audio-expert-file")
                 .max_height(height)
                 .auto_shrink([false, true])
-                .show(ui, |ui| file_tab(ui, p, pane));
+                .show(ui, |ui| file_tab(ui, p, pane, threads));
         }
     }
     // a spectrogram still running is not waited for outside its tab
@@ -283,18 +283,8 @@ pub(super) fn expert(
 
 /// Ctrl Tab and Ctrl Shift Tab change the tab.
 fn keys(ui: &mut Ui, pane: &mut AudioPane) {
-    let shortcut = |ui: &mut Ui, modifiers, key| {
-        ui.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(modifiers, key)))
-    };
-    // Shift first: Ctrl Tab would match Ctrl Shift Tab too
-    if shortcut(
-        ui,
-        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-        egui::Key::Tab,
-    ) {
-        pane.tab = pane.tab.step(-1);
-    } else if shortcut(ui, egui::Modifiers::COMMAND, egui::Key::Tab) {
-        pane.tab = pane.tab.step(1);
+    if let Some(step) = super::expert::tab_step(ui) {
+        pane.tab = pane.tab.step(step);
     }
 }
 
@@ -307,7 +297,10 @@ fn archive_view(
     player: &mut Player,
     changed: bool,
 ) {
-    let list = pane.open.as_ref().is_some_and(|o| o.holder == Holder::Archive);
+    let list = pane
+        .open
+        .as_ref()
+        .is_some_and(|o| o.holder == Holder::Archive);
     let height = ui.available_height() - 8.0;
     let width = ui.available_width();
     ui.horizontal_top(|ui| {
@@ -501,14 +494,19 @@ fn expert_detail(
         && form.looping
         && let Some(b) = block
     {
+        // the writer counts the loop from the trim start (`EditForm::edit`)
         let (start, end) = form.loop_range;
-        let mut at = crate::audio::snap_to_block(start, b);
+        let from = form.trim.0;
+        let written = start.saturating_sub(from);
+        let mut at = crate::audio::snap_to_block(written, b) + from;
         if at >= end {
-            at = start / b * b;
+            at = written / b * b + from;
         }
         form.loop_range.0 = at;
     }
-    let aligned = form.looping.then_some(form.loop_range.0);
+    let aligned = form
+        .looping
+        .then_some(form.loop_range.0.saturating_sub(form.trim.0));
     if let Some(open) = pane.open.as_mut() {
         open.snap = snap_on;
     }
@@ -663,6 +661,19 @@ fn channel_names(n: usize) -> Vec<String> {
     }
 }
 
+/// For a stream of several tracks, which views show the mix listened to and which the stored
+/// channels; `None` when they are the same.
+fn mix_line(pane: &AudioPane) -> Option<String> {
+    let item = pane.item()?;
+    (item.tracks.len() > 1).then(|| {
+        format!(
+            "The waveforms and the levels show the mix you listen to; the spectrum and the ADPCM \
+             state show the {} stored channels.",
+            item.channels
+        )
+    })
+}
+
 /// "-10.8 dB", or "silent" for no level at all.
 fn db_text(db: f32) -> String {
     if db.is_finite() {
@@ -694,8 +705,8 @@ fn grouped(n: usize) -> String {
     out
 }
 
-/// Whether a loop start of `start` lies on a block of `block` samples, and where the writer
-/// puts it when not.
+/// Whether a loop start written at `start` (counted from the trim start) lies on a block of
+/// `block` samples, and where the writer puts it when not.
 fn aligned_line(start: usize, block: usize) -> String {
     if start.is_multiple_of(block) {
         format!(
@@ -758,6 +769,10 @@ fn info_side(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
         rows.push(("Last block", bytes_text(f.last_block as usize)));
     }
     facts(ui, p, "audio-expert-info", &rows);
+    if let Some(line) = mix_line(pane) {
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(RichText::new(line).small().color(p.on_surface_variant)).wrap());
+    }
     if let Some(levels) = pane.source_levels() {
         ui.add_space(10.0);
         heading(ui, "Levels");
@@ -808,7 +823,21 @@ fn info_side(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
 /// The colours of the spectrogram, from quiet to loud: readable in the dark look and in the
 /// light Material alike.
 fn ramp(p: &Palette) -> [egui::Color32; 3] {
-    [p.container_lowest, p.audio_tag, p.on_audio_tag]
+    // light: the tag's pale tone and white would blur the quieter half into the card, so the
+    // quiet end is a grey step and the middle lies halfway to the tag's dark tone
+    let light = p.on_surface.r() < 128;
+    if light {
+        [
+            p.container_high,
+            level_colour(
+                -crate::audio::SPECTRUM_RANGE_DB / 4.0,
+                [p.audio_tag, p.audio_tag, p.on_audio_tag],
+            ),
+            p.on_audio_tag,
+        ]
+    } else {
+        [p.container_lowest, p.audio_tag, p.on_audio_tag]
+    }
 }
 
 /// The levels the legend names.
@@ -836,6 +865,9 @@ fn spectrum_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
         };
         ui.label(RichText::new(range).color(p.on_surface_variant));
     });
+    if let Some(line) = mix_line(pane) {
+        ui.add(egui::Label::new(RichText::new(line).small().color(p.on_surface_variant)).wrap());
+    }
     ui.add_space(4.0);
     pane.start_spectrum(threads);
     match pane.spectra() {
@@ -1078,8 +1110,12 @@ fn writing_back(stream: bool) -> &'static str {
 
 /// The File tab: sections, blocks and seek table, header, what writing back keeps, what plays
 /// the file, and its first bytes.
-fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
-    let played = pane.played_by();
+fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
+    let looking = pane.played_by(threads).is_none();
+    if looking {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
+    }
     let Some(open) = pane.open.as_ref() else {
         return;
     };
@@ -1174,7 +1210,10 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
     ui.add(egui::Label::new(writing_back(stream)).wrap());
     ui.add_space(10.0);
     heading(ui, "Played by");
-    if played.is_empty() {
+    let played = open.played.as_deref().unwrap_or_default();
+    if looking {
+        ui.label(RichText::new("Looking for what plays it…").color(p.on_surface_variant));
+    } else if played.is_empty() {
         let line = if stream {
             "No sound archive in this project names this stream."
         } else {
@@ -1182,7 +1221,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
         };
         ui.label(RichText::new(line).color(p.on_surface_variant));
     } else {
-        for who in &played {
+        for who in played {
             ui.label(who);
         }
     }
@@ -1294,6 +1333,16 @@ mod tests {
         assert_eq!(set(&mut h, 22_000), 28_672);
         assert_eq!(set(&mut h, 3_000), 0);
         h.get_by_label("Aligned: yes, the loop starts on block 1 (14,336 samples a block)");
+        // a trim start moves the written loop: the block counts from there
+        h.state_mut().audio_panes[0].form().unwrap().trim.0 = 1_000;
+        assert_eq!(set(&mut h, 20_000), 15_336);
+        h.get_by_label("Aligned: yes, the loop starts on block 2 (14,336 samples a block)");
+        // and never before it
+        assert_eq!(set(&mut h, 500), 1_000);
+        h.get_by_label("Snap to block").click();
+        h.run();
+        assert_eq!(set(&mut h, 20_000), 20_000);
+        h.get_by_label("Aligned: no, written at 28,672 (the next block start)");
     }
 
     #[test]
@@ -1418,6 +1467,34 @@ mod tests {
     }
 
     #[test]
+    fn leaving_for_another_file_cancels_the_spectrum() {
+        let f = fixture();
+        let mut h = town_expert(&f);
+        h.state_mut().audio_panes[0].tab = StreamTab::Spectrum;
+        h.state_mut().audio_panes[0].start_spectrum_with(true, |_, _, go_on| {
+            while go_on() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            None
+        });
+        let cancel = h.state().audio_panes[0]
+            .open
+            .as_ref()
+            .unwrap()
+            .spectrum
+            .as_ref()
+            .unwrap()
+            .cancel
+            .clone();
+        h.run();
+        assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+        // a file that is not audio
+        h.state_mut().files.as_mut().unwrap().selected = Some("0000/romfs/notes.txt".into());
+        h.run();
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
     fn no_regions_line() {
         let f = fixture();
         let mut h = town_expert(&f);
@@ -1476,6 +1553,7 @@ mod tests {
         ctrl_tab(&mut h, true);
         h.get_by_label("game.bcsar, STRM_X");
     }
+
     #[test]
     fn the_pane_exports_and_imports_this_file() {
         let f = fixture();
@@ -1695,28 +1773,55 @@ mod tests {
     }
 
     #[test]
+    fn played_by_is_read_off_the_ui_thread() {
+        let f = fixture();
+        let mut h = town_expert(&f);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        h.state_mut().audio_panes[0].scan_players_with(true, move |_| {
+            rx.recv().ok();
+            vec![("/stream/town.bcstm".into(), "test.bcsar, STRM_TOWN".into())]
+        });
+        // the tab opens while the archives are still read
+        ctrl_tab(&mut h, true);
+        h.get_by_label("Looking for what plays it…");
+        h.get_by_label("Sections");
+        tx.send(()).unwrap();
+        for _ in 0..500 {
+            if h.query_by_label("test.bcsar, STRM_TOWN").is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            h.step();
+        }
+        panic!("the players never came");
+    }
+
+    #[test]
+    fn several_tracks_say_which_channels_each_view_shows() {
+        let f = fixture();
+        with_shop(&f);
+        let mut h = files_harness(&f);
+        h.set_size(egui::vec2(1440.0, 900.0));
+        h.run();
+        h.get_by_label("shop.bcstm").click();
+        h.run();
+        expert(&mut h);
+        let line = "The waveforms and the levels show the mix you listen to; the spectrum and the ADPCM state show the 4 stored channels.";
+        h.get_by_label(line);
+        ctrl_tab(&mut h, false);
+        h.get_by_label(line);
+        // one track: nothing to tell apart
+        let f = fixture();
+        let h = town_expert(&f);
+        assert!(h.query_by_label_contains("stored channels").is_none());
+    }
+
+    #[test]
     #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
     fn renders_the_stream_expert_tabs() {
         let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
         let f = fixture();
-        super::super::audio::tests::with_audio(&f);
-        let mut state = super::super::tests::state_at(&f, "project/");
-        state.theme = egui::ThemePreference::Dark;
-        state.sync_form();
-        state.open_files(Some(STREAM.into()));
-        state.tick();
-        let mut h = egui_kittest::Harness::builder()
-            .with_size(egui::vec2(1440.0, 900.0))
-            .wgpu()
-            .with_accessibility_check(false)
-            .with_context_setup(|ctx| {
-                crate::theme::install_fonts(ctx, false);
-                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
-            })
-            .build_ui_state(
-                |ui, state: &mut crate::state::GuiState| super::super::draw(ui, state),
-                state,
-            );
+        let mut h = render_harness(&f, egui::ThemePreference::Dark);
         h.run();
         expert(&mut h);
         for (tab, name) in [
@@ -1732,5 +1837,46 @@ mod tests {
                 .save(dir.join(format!("stage6-audio-expert-{name}.png")))
                 .unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_spectrum_in_the_light_theme() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let f = fixture();
+        let mut h = render_harness(&f, egui::ThemePreference::Light);
+        // the harness starts in its own theme
+        h.ctx.set_theme(egui::ThemePreference::Light);
+        h.run();
+        expert(&mut h);
+        h.state_mut().audio_panes[0].tab = StreamTab::Spectrum;
+        h.run();
+        h.run();
+        h.render()
+            .unwrap()
+            .save(dir.join("stage6-audio-expert-spectrum-light.png"))
+            .unwrap();
+    }
+
+    /// town.bcstm in the Files view of a 1440 × 900 GPU harness in `theme`.
+    fn render_harness(f: &Fixture, theme: egui::ThemePreference) -> H {
+        super::super::audio::tests::with_audio(f);
+        let mut state = super::super::tests::state_at(f, "project/");
+        state.theme = theme;
+        state.sync_form();
+        state.open_files(Some(STREAM.into()));
+        state.tick();
+        egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .with_context_setup(move |ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::install_style(ctx, theme);
+            })
+            .build_ui_state(
+                |ui, state: &mut crate::state::GuiState| super::super::draw(ui, state),
+                state,
+            )
     }
 }
