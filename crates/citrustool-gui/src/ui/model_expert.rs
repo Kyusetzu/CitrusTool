@@ -910,12 +910,14 @@ fn materials(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, thre
     let [left, middle, right] = material_widths(ui.available_width(), ui.spacing().item_spacing.x);
     let mut out = EditAction::default();
     let mut choose = None;
-    // the tab opens on a material: its values and its map, as the old Maps tab showed them
+    // the material shown has its map on the right; the scene's choice stays as it is
     if let Some(open) = pane.open.as_mut()
-        && chosen_material(open, model).is_none()
-        && !model.materials.is_empty()
+        && let Some(m) = chosen_material(open, model)
+        && open.map.is_none_or(|(i, _)| i != m)
     {
-        open.choose_part(Some(Part::Material(0)));
+        let unit = model.materials[m].maps.iter().position(Option::is_some);
+        open.map = unit.map(|u| (m, u));
+        open.map_picture = None;
     }
     ui.horizontal_top(|ui| {
         let column = egui::Layout::top_down(egui::Align::Min);
@@ -962,12 +964,15 @@ fn materials(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, thre
     apply(pane, out, threads);
 }
 
-/// The chosen material, by its place among the model's.
+/// The material the tab shows, by its place among the model's: the chosen material, the chosen
+/// mesh's, else the first. Only a click in the tab's list changes the choice.
 fn chosen_material(open: &OpenModel, model: &Model) -> Option<usize> {
-    match open.chosen {
-        Some(Part::Material(m)) if m < model.materials.len() => Some(m),
-        _ => None,
-    }
+    let m = match open.chosen {
+        Some(Part::Material(m)) => m,
+        Some(Part::Mesh(x)) => model.meshes.get(x).map_or(0, |mesh| mesh.material),
+        _ => 0,
+    };
+    (m < model.materials.len()).then_some(m)
 }
 
 /// Each material with how many of its stages do something; the one clicked.
@@ -3156,17 +3161,31 @@ mod tests {
     }
 
     #[test]
-    fn the_tab_opens_on_a_material() {
+    fn the_tab_opens_on_a_material_and_keeps_the_scene_choice() {
         let f = fixture();
         let mut h = scene(&f);
         h.get_by_label("arm").click_accesskit();
         h.run();
         h.get_by_label("Materials").click();
         h.run();
+        assert!(h.query_by_label("Material skin_material").is_some());
         let o = open(&h);
-        assert_eq!(o.chosen, Some(Part::Material(0)));
-        assert_eq!(o.settings.focus, Some(Focus::Material(0)));
+        assert_eq!(o.chosen, Some(Part::Bone(1)), "the scene's choice stays");
+        assert_eq!(o.settings.focus, Some(Focus::Bone(1)));
         assert!(o.map_picture.is_some());
+        h.get_by_label("Scene").click();
+        h.run();
+        assert!(h.query_by_label("Bone arm").is_some());
+        // a mesh shows its own material
+        h.state_mut().model_panes[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .choose_part(Some(Part::Mesh(0)));
+        h.get_by_label("Materials").click();
+        h.run();
+        assert!(h.query_by_label("Material skin_material").is_some());
+        assert_eq!(open(&h).chosen, Some(Part::Mesh(0)));
     }
 
     /// The Scene tab at 1440 × 900 dark, the arm bone chosen, to `$CITRUSTOOL_PNG_DIR` (needs a
