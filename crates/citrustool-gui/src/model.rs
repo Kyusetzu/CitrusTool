@@ -204,6 +204,20 @@ pub enum AnimationExport {
     Held,
 }
 
+/// A line of the simple view's list of animations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListLine {
+    /// The model without an animation.
+    Still,
+    /// The heading of this file's animations (true) or other files' (false).
+    Heading(bool),
+    /// An animation, by its place among the choices.
+    Animation(usize),
+}
+
+/// The most animations of a group the simple list shows; the filter finds the rest.
+pub const LISTED: usize = 200;
+
 /// The animation playing and how.
 pub struct Player {
     /// What can play on the model shown.
@@ -217,9 +231,53 @@ pub struct Player {
     pub running: bool,
     pub speed: f32,
     pub looping: bool,
+    /// The simple list's scroll offset and height as last drawn.
+    pub list_view: (f32, f32),
+    /// The simple list's lines as last made, and the filter and count they were made for.
+    lines: Option<(String, usize, Arc<Vec<ListLine>>)>,
 }
 
 impl Player {
+    /// The simple list's lines: Still, then each group's heading and up to [`LISTED`] of its
+    /// animations the filter lets through. Made again only when the filter or the list changes.
+    pub fn lines(&mut self, path: &str) -> Arc<Vec<ListLine>> {
+        if let Some((filter, n, lines)) = &self.lines
+            && *filter == self.filter
+            && *n == self.choices.len()
+        {
+            return lines.clone();
+        }
+        let needle = self.filter.to_lowercase();
+        let shown: Vec<usize> = self
+            .choices
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| needle.is_empty() || c.name.to_lowercase().contains(&needle))
+            .map(|(i, _)| i)
+            .collect();
+        let mut lines = vec![ListLine::Still];
+        for own in [true, false] {
+            let group: Vec<usize> = shown
+                .iter()
+                .copied()
+                .filter(|&i| (self.choices[i].file == path) == own)
+                .take(LISTED)
+                .collect();
+            if !group.is_empty() {
+                lines.push(ListLine::Heading(own));
+                lines.extend(group.into_iter().map(ListLine::Animation));
+            }
+        }
+        let lines = Arc::new(lines);
+        self.lines = Some((self.filter.clone(), self.choices.len(), lines.clone()));
+        lines
+    }
+
+    /// Lets go of the lines made, for a list read anew.
+    pub fn forget_lines(&mut self) {
+        self.lines = None;
+    }
+
     fn new(choices: Vec<AnimationInfo>) -> Player {
         Player {
             choices,
@@ -231,6 +289,8 @@ impl Player {
             running: false,
             speed: 1.0,
             looping: true,
+            list_view: (0.0, 0.0),
+            lines: None,
         }
     }
 
@@ -591,6 +651,7 @@ impl ModelPane {
             open.textures = loaded.textures;
             open.asked = None;
             open.map_picture = None;
+            open.player.forget_lines();
             open.player.choices = loaded
                 .animations
                 .get(open.selected)

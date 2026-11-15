@@ -7,7 +7,7 @@ use eframe::egui::{self, Color32, FontFamily, RichText, Sense, TextureOptions, U
 
 use super::editor::{action_head, card as card_frame, output_row, primary_button};
 use super::{filled, outlined, segmented};
-use crate::model::{AnimationExport, ModelPane, OpenModel, Tab};
+use crate::model::{AnimationExport, LISTED, ListLine, ModelPane, OpenModel, Tab};
 use crate::state::{GuiState, Status};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::model::{facts, map_line, material_line, missing_textures, stage_line};
@@ -201,9 +201,6 @@ fn view(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool, height: f
     );
     rect
 }
-
-/// The longest list of animations shown at once; the filter finds the rest.
-const LISTED: usize = 200;
 
 /// What plays on the model: the list, then how it runs. A model nothing fits shows nothing.
 fn transport(ui: &mut Ui, p: &Palette, pane: &mut ModelPane) {
@@ -722,10 +719,10 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
                 ui.set_width(width);
                 model_box(ui, pane);
                 if let Some(open) = pane.open.as_mut()
-                    && let Some(i) = animation_list(ui, p, open, scroll)
+                    && let Some(choice) = animation_list(ui, p, open, scroll)
                 {
                     // the click plays its animation in this very frame
-                    pane.choose_animation(Some(i));
+                    pane.choose_animation(choice);
                 }
             },
         );
@@ -737,8 +734,8 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
 }
 
 /// The simple view's keys while no control has the focus (a focused one takes its own): Space
-/// plays and pauses, Left and Right step a frame, Up and Down walk the list. True when the list
-/// moved, so its line is scrolled into view.
+/// plays and pauses, Left and Right step a frame, Up and Down walk the list's lines, Still
+/// first. True when the list moved, so its line is scrolled into view.
 fn simple_keys(ui: &mut Ui, pane: &mut ModelPane) -> bool {
     if ui.memory(|m| m.focused()).is_some() {
         return false;
@@ -746,6 +743,7 @@ fn simple_keys(ui: &mut Ui, pane: &mut ModelPane) -> bool {
     let key = |ui: &mut Ui, k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
     let mut next = None;
     if let Some(open) = pane.open.as_mut() {
+        let path = open.path.clone();
         let player = &mut open.player;
         if player.chosen.is_some() {
             if key(ui, egui::Key::Space) {
@@ -762,23 +760,27 @@ fn simple_keys(ui: &mut Ui, pane: &mut ModelPane) -> bool {
             }
         }
         let by = super::audio::up_down(ui);
-        if by != 0 {
-            let shown = shown_animations(player);
-            let at = player
-                .chosen
-                .and_then(|c| shown.iter().position(|&i| i == c));
+        if by != 0 && !player.choices.is_empty() {
+            // the lines drawn, without the headings: what can be chosen
+            let walk: Vec<Option<usize>> = player
+                .lines(&path)
+                .iter()
+                .filter_map(|l| match l {
+                    ListLine::Still => Some(None),
+                    ListLine::Animation(i) => Some(Some(*i)),
+                    ListLine::Heading(_) => None,
+                })
+                .collect();
+            let at = walk.iter().position(|&c| c == player.chosen);
             let line = match at {
-                Some(at) => (at as isize + by).clamp(0, shown.len() as isize - 1) as usize,
+                Some(at) => (at as isize + by).clamp(0, walk.len() as isize - 1) as usize,
                 None => 0,
             };
-            next = shown
-                .get(line)
-                .copied()
-                .filter(|&i| Some(i) != player.chosen);
+            next = walk.get(line).copied().filter(|&c| c != player.chosen);
         }
     }
-    if let Some(i) = next {
-        pane.choose_animation(Some(i));
+    if let Some(choice) = next {
+        pane.choose_animation(choice);
     }
     next.is_some()
 }
@@ -791,23 +793,20 @@ fn toggle_play(player: &mut crate::model::Player) {
     player.running = !player.running;
 }
 
-/// The animations the filter lets through, in the list's order.
-fn shown_animations(player: &crate::model::Player) -> Vec<usize> {
-    let filter = player.filter.to_lowercase();
-    player
-        .choices
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| filter.is_empty() || c.name.to_lowercase().contains(&filter))
-        .map(|(i, _)| i)
-        .collect()
-}
-
 /// The most animations before the list gets a filter.
 const UNFILTERED: usize = 12;
 
-/// The list of animations in its two groups, or why there is none; the one clicked.
-fn animation_list(ui: &mut Ui, p: &Palette, open: &mut OpenModel, scroll: bool) -> Option<usize> {
+/// The height of each line of the simple list, headings included.
+const LINE: f32 = 30.0;
+
+/// The list of animations, Still above its two groups, or why there is none; the line clicked
+/// (`Some(None)` for Still). Only the lines in view are built.
+fn animation_list(
+    ui: &mut Ui,
+    p: &Palette,
+    open: &mut OpenModel,
+    scroll: bool,
+) -> Option<Option<usize>> {
     let path = open.path.clone();
     let player = &mut open.player;
     if player.choices.is_empty() {
@@ -827,29 +826,56 @@ fn animation_list(ui: &mut Ui, p: &Palette, open: &mut OpenModel, scroll: bool) 
                 .desired_width(f32::INFINITY),
         );
     }
-    let shown = shown_animations(player);
-    if shown.is_empty() {
-        ui.label(RichText::new("Nothing matches the filter.").color(p.on_surface_variant));
-        return None;
-    }
+    let lines = player.lines(&path);
     let mut clicked = None;
-    egui::ScrollArea::vertical()
+    let step = LINE + ui.spacing().item_spacing.y;
+    let mut area = egui::ScrollArea::vertical()
         .id_salt(("model-animations", &path))
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            for (title, own) in [("In this file", true), ("From other files", false)] {
-                let lines: Vec<usize> = shown
-                    .iter()
-                    .copied()
-                    .filter(|&i| (player.choices[i].file == path) == own)
-                    .take(LISTED)
-                    .collect();
-                if lines.is_empty() {
-                    continue;
+        .auto_shrink([false, true]);
+    if scroll {
+        let chosen = player.chosen;
+        let at = lines.iter().position(|l| match l {
+            ListLine::Still => chosen.is_none(),
+            ListLine::Animation(i) => chosen == Some(*i),
+            ListLine::Heading(_) => false,
+        });
+        if let Some(at) = at {
+            area = super::audio::keep_in_view(area, at, LINE, step, player.list_view);
+        }
+    }
+    let out = area.show_rows(ui, LINE, lines.len(), |ui, range| {
+        for (n, line) in lines[range.clone()].iter().enumerate() {
+            let mut row =
+                super::audio::fixed_line(ui, LINE, ("model-animation-line", range.start + n));
+            match *line {
+                ListLine::Heading(own) => {
+                    let title = if own {
+                        "In this file"
+                    } else {
+                        "From other files"
+                    };
+                    row.label(RichText::new(title).small().color(p.on_surface_variant));
                 }
-                ui.add_space(6.0);
-                ui.label(RichText::new(title).small().color(p.on_surface_variant));
-                for i in lines {
+                ListLine::Still => {
+                    let selected = player.chosen.is_none();
+                    let width = row.available_width();
+                    let still = "Still (no animation)";
+                    let r = row.add(
+                        egui::Button::selectable(selected, still)
+                            // the empty right part keeps the words to the left, as below
+                            .right_text("")
+                            .truncate()
+                            .min_size(egui::vec2(width, LINE)),
+                    );
+                    // named by its words alone, without the empty right part
+                    r.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::Button, true, selected, still)
+                    });
+                    if r.on_hover_text("The model without an animation").clicked() && !selected {
+                        clicked = Some(None);
+                    }
+                }
+                ListLine::Animation(i) => {
                     let c = &player.choices[i];
                     let seconds = c.frames / crate::model::FRAMES_PER_SECOND;
                     let length = RichText::new(format!("{seconds:.1} s"))
@@ -857,25 +883,29 @@ fn animation_list(ui: &mut Ui, p: &Palette, open: &mut OpenModel, scroll: bool) 
                         .small()
                         .color(p.on_surface_variant);
                     let selected = player.chosen == Some(i);
-                    let mut r = ui.add(
+                    let width = row.available_width();
+                    let mut r = row.add(
                         egui::Button::selectable(selected, &c.name)
                             .right_text(length)
                             .truncate()
-                            .min_size(egui::vec2(ui.available_width(), 30.0)),
+                            .min_size(egui::vec2(width, LINE)),
                     );
-                    if !own {
+                    if c.file != path {
                         r = r.on_hover_text(format!("From {}", c.file));
                     }
-                    if selected && scroll {
-                        r.scroll_to_me(None);
-                    }
-                    if r.clicked() {
-                        clicked = Some(i);
+                    if r.clicked() && !selected {
+                        clicked = Some(Some(i));
                     }
                 }
             }
-        });
-    clicked.filter(|&i| player.chosen != Some(i))
+        }
+    });
+    let view = (out.state.clamped_offset().y, out.inner_rect.height());
+    player.list_view = view;
+    if lines.len() == 1 {
+        ui.label(RichText::new("Nothing matches the filter.").color(p.on_surface_variant));
+    }
+    clicked
 }
 
 /// The right side of the simple view: the title line, the model, how it plays and the saves.
@@ -962,11 +992,10 @@ fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
             .open
             .as_ref()
             .map_or_else(String::new, |o| o.folder.clone());
+        let animation = info.as_ref().map(|c| c.name.as_str());
         blender = ui
             .add(filled(p, "Save for Blender (glTF)").min_size(egui::vec2(0.0, 40.0)))
-            .on_hover_text(format!(
-                "Write the model with its textures and the chosen animation as GLB to {folder}"
-            ))
+            .on_hover_text(blender_hover(animation, &folder))
             .clicked();
     });
     if changed {
@@ -987,7 +1016,7 @@ fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
             .set_file_name(format!("{}.png", citrustool_model::export::safe_name(stem)))
             .save_file()
         {
-            pane.save_video(&target, true);
+            pane.save_video(&target, threads);
         }
     }
     if blender {
@@ -1021,12 +1050,11 @@ fn playback(ui: &mut Ui, p: &Palette, player: &mut crate::model::Player) {
         let width = (ui.available_width() - room).max(80.0);
         frame_bar(ui, p, player, width);
         ui.label(RichText::new(counter).monospace());
-        if ui.add(chip(p, player.looping, "Loop")).clicked() {
+        if chip(ui, p, player.looping, "Loop").clicked() {
             player.looping = !player.looping;
         }
         let slow = player.speed == crate::model::SLOW;
-        if ui
-            .add(chip(p, slow, "Slow"))
+        if chip(ui, p, slow, "Slow")
             .on_hover_text("A quarter of the speed")
             .clicked()
         {
@@ -1035,19 +1063,80 @@ fn playback(ui: &mut Ui, p: &Palette, player: &mut crate::model::Player) {
     });
 }
 
-/// A switch drawn as a pill: on shows by tone and outline.
-fn chip<'a>(p: &Palette, on: bool, text: &'a str) -> egui::Button<'a> {
+/// A switch drawn as a pill: on shows by a check mark in front, tone and outline (not by
+/// colour alone); its name stays `text` either way.
+fn chip(ui: &mut Ui, p: &Palette, on: bool, text: &str) -> egui::Response {
     let (fill, stroke) = if on {
         (p.container_highest, p.outline)
     } else {
         (Color32::TRANSPARENT, p.outline_variant)
     };
-    egui::Button::new(text)
-        .selected(on)
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0, stroke))
-        .corner_radius(egui::CornerRadius::same(255))
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, p.on_surface);
+    let mark = if on { MARK } else { 0.0 };
+    let size = egui::vec2(galley.size().x + mark + 24.0, galley.size().y + 8.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, text));
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        egui::CornerRadius::same(255),
+        fill,
+        egui::Stroke::new(1.0, stroke),
+        egui::StrokeKind::Inside,
+    );
+    if let Some(layer) = super::state_layer(
+        p.on_surface,
+        response.hovered(),
+        response.is_pointer_button_down_on(),
+    ) {
+        painter.rect_filled(rect, egui::CornerRadius::same(255), layer);
+    }
+    let left = rect.left() + 12.0;
+    if on {
+        let c = egui::pos2(left + 5.0, rect.center().y);
+        painter.line(
+            vec![
+                c + egui::vec2(-4.0, 0.0),
+                c + egui::vec2(-1.0, 3.0),
+                c + egui::vec2(5.0, -4.0),
+            ],
+            egui::Stroke::new(1.6, p.on_surface),
+        );
+    }
+    painter.galley(
+        egui::pos2(left + mark, rect.center().y - galley.size().y / 2.0),
+        galley,
+        p.on_surface,
+    );
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            egui::CornerRadius::same(255),
+            egui::Stroke::new(2.0, p.on_surface),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response
 }
+
+/// The room the check mark of a switch that is on takes before its words.
+const MARK: f32 = 16.0;
+
+/// What Save for Blender writes, with the animation chosen if there is one.
+fn blender_hover(animation: Option<&str>, folder: &str) -> String {
+    match animation {
+        Some(name) => {
+            format!("Write the model with its textures and the animation {name} as GLB to {folder}")
+        }
+        None => format!("Write the model with its textures as GLB to {folder}"),
+    }
+}
+
+/// The frame bar's steps: a tick at each tenth, both ends included.
+const TICKS: usize = 10;
 
 /// The frames as a bar: what has played filled, the playhead a line; a click or drag goes there.
 fn frame_bar(ui: &mut Ui, p: &Palette, player: &mut crate::model::Player, width: f32) {
@@ -1065,8 +1154,8 @@ fn frame_bar(ui: &mut Ui, p: &Palette, player: &mut crate::model::Player, width:
     let painter = ui.painter_at(rect.expand(4.0));
     let corner = egui::CornerRadius::same(10);
     painter.rect_filled(rect, corner, p.container_lowest);
-    for tick in 0..10 {
-        let x = rect.left() + rect.width() * tick as f32 / 10.0;
+    for tick in 0..=TICKS {
+        let x = rect.left() + rect.width() * tick as f32 / TICKS as f32;
         let tone = if tick % 5 == 0 {
             p.outline
         } else {
@@ -2180,7 +2269,7 @@ fn info_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) -> bo
 
 #[cfg(test)]
 mod tests {
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::super::tests::{Fixture, fixture, harness, harness_sized, state_at};
     use citrustool_model::testing::{cgfx_animated, cgfx_model};
@@ -2541,6 +2630,145 @@ mod tests {
         assert_eq!(player(&h).chosen, before.map(|c| c + 1));
     }
 
+    /// Whether the control named `label` shows as on.
+    fn on(h: &egui_kittest::Harness<'static, crate::state::GuiState>, label: &str) -> bool {
+        h.get_by_label(label).accesskit_node().toggled()
+            == Some(eframe::egui::accesskit::Toggled::True)
+    }
+
+    #[test]
+    fn still_goes_back_to_the_bind_pose() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        assert!(on(&h, "Still (no animation)"), "still until a choice");
+        choose_wave(&mut h);
+        h.get_by_label("Still (no animation)").click();
+        h.run();
+        assert_eq!(player(&h).chosen, None);
+        assert!(player(&h).animations.is_empty());
+        // the walk starts at Still: Down to the first line, Up back to Still
+        h.key_press(eframe::egui::Key::ArrowDown);
+        h.run();
+        assert_eq!(player(&h).chosen, Some(0));
+        h.key_press(eframe::egui::Key::ArrowUp);
+        h.run();
+        assert_eq!(player(&h).chosen, None);
+    }
+
+    /// `n` animations of this file named `a000`…, put in the list of the open model.
+    fn many(h: &mut egui_kittest::Harness<'static, crate::state::GuiState>, n: usize) {
+        let open = h.state_mut().model_panes[0].open.as_mut().unwrap();
+        let path = open.path.clone();
+        open.player.choices = (0..n)
+            .map(|i| {
+                let mut a = citrustool_model::project::AnimationInfo::default();
+                a.file = path.clone();
+                a.name = format!("a{i:03}");
+                a.frames = 30.0;
+                a
+            })
+            .collect();
+        h.run();
+    }
+
+    #[test]
+    fn a_long_list_builds_only_the_lines_in_view() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        many(&mut h, 150);
+        let built = h.query_all_by_label_contains("1.0 s").count();
+        assert!(built > 5 && built < 60, "{built} lines built");
+        // the filter narrows it, and the list follows it
+        h.state_mut().model_panes[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .player
+            .filter = "a149".into();
+        h.run();
+        assert_eq!(h.query_all_by_label_contains("1.0 s").count(), 1);
+    }
+
+    #[test]
+    fn the_keys_walk_only_the_lines_listed() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        many(&mut h, 205);
+        h.state_mut().model_panes[0].choose_animation(Some(super::LISTED - 1));
+        h.run();
+        h.key_press(eframe::egui::Key::ArrowDown);
+        h.run();
+        assert_eq!(
+            player(&h).chosen,
+            Some(super::LISTED - 1),
+            "the last line listed"
+        );
+    }
+
+    #[test]
+    fn the_blender_hover_names_what_goes_along() {
+        assert_eq!(
+            super::blender_hover(None, "/out"),
+            "Write the model with its textures as GLB to /out"
+        );
+        assert_eq!(
+            super::blender_hover(Some("wave"), "/out"),
+            "Write the model with its textures and the animation wave as GLB to /out"
+        );
+    }
+
+    #[test]
+    fn switches_show_on_by_a_mark_not_colour_alone() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        choose_wave(&mut h);
+        // the name stays the same either way; on, a check mark goes in front
+        let looping = player(&h).looping;
+        assert_eq!(on(&h, "Loop"), looping);
+        let off = h.get_by_label("Slow").rect().width();
+        assert!(!on(&h, "Slow"));
+        h.get_by_label("Slow").click();
+        h.run();
+        assert!(on(&h, "Slow"));
+        let width = h.get_by_label("Slow").rect().width();
+        assert!((width - off - super::MARK).abs() < 0.5, "room for the mark");
+    }
+
+    #[test]
+    fn the_frame_bar_has_a_tick_at_each_end() {
+        assert_eq!(super::TICKS, 10);
+        assert_eq!((0..=super::TICKS).filter(|t| t % 5 == 0).count(), 3);
+    }
+
+    #[test]
+    fn the_expert_view_tab_offers_the_shading() {
+        let f = fixture();
+        let mut h = files_harness(&f);
+        open_file(&mut h);
+        h.get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
+        h.run();
+        h.get_all_by_label("View").last().unwrap().click();
+        h.run();
+        // a box "Shading" whose list holds the simple view's former three, and more
+        h.get_by_label("Shading").click_accesskit();
+        h.run();
+        for s in ["Material", "Clay", "Wireframe"] {
+            assert!(h.query_all_by_label(s).next().is_some(), "{s}");
+        }
+        h.get_all_by_label("Clay").last().unwrap().click_accesskit();
+        h.run();
+        assert_eq!(
+            h.state().model_panes[0]
+                .open
+                .as_ref()
+                .unwrap()
+                .settings
+                .shading,
+            citrustool_model::render::Shading::Clay
+        );
+    }
+
     #[test]
     fn space_plays_and_pauses() {
         let f = fixture();
@@ -2618,10 +2846,17 @@ mod tests {
         let f = fixture();
         let mut h = animated_harness(&f);
         assert!(
-            h.query_by_label("Save as video (PNG)").is_some(),
+            h.get_by_label("Save as video (PNG)")
+                .accesskit_node()
+                .is_disabled(),
             "there before a choice, not yet usable"
         );
         choose_wave(&mut h);
+        assert!(
+            !h.get_by_label("Save as video (PNG)")
+                .accesskit_node()
+                .is_disabled()
+        );
         let target = f.dir.path().join("video.png");
         let pane = &mut h.state_mut().model_panes[0];
         let size = pane.open.as_ref().unwrap().view_size;
