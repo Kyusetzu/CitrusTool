@@ -52,13 +52,18 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
     let Ok(data) = data_block(&r) else {
         return whole();
     };
+    // a size the file states, if it stays inside the file
+    let within = |offset: usize, size: Option<u32>| {
+        size.map(|s| s as usize)
+            .filter(|&s| offset.checked_add(s).is_some_and(|end| end <= bytes.len()))
+    };
     let mut out = vec![Section {
         name: "CGFX header".into(),
         offset: 0,
         size: Some(data),
         count: None,
     }];
-    let data_size = r.u32(data + 4).map(|s| s as usize);
+    let data_size = within(data, r.u32(data + 4));
     out.push(Section {
         name: "DATA".into(),
         offset: data,
@@ -79,8 +84,8 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
         out.push(Section {
             name: (*name).into(),
             offset: dict,
-            // the header with the root node, then one node per entry
-            size: count.checked_mul(16).and_then(|n| n.checked_add(0x1C)),
+            size: within(dict, r.u32(dict + 4)),
+            // the count the DATA block gives for it
             count: Some(count),
         });
     }
@@ -90,7 +95,7 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
         out.push(Section {
             name: "IMAG".into(),
             offset: imag,
-            size: r.u32(imag + 4).map(|s| s as usize),
+            size: within(imag, r.u32(imag + 4)),
             count: None,
         });
     }
@@ -300,22 +305,6 @@ pub fn tracks(animation: &Animation) -> Vec<Track> {
     out
 }
 
-/// Baked frames between two whole frames, held at the ends.
-fn baked_at(values: &[f32], frame: f32) -> f32 {
-    let Some(last) = values.len().checked_sub(1) else {
-        return 0.0;
-    };
-    let frame = if frame.is_finite() {
-        frame.max(0.0)
-    } else {
-        0.0
-    };
-    let at = (frame as usize).min(last);
-    let next = (at + 1).min(last);
-    let t = (frame - at as f32).clamp(0.0, 1.0);
-    values[at] + (values[next] - values[at]) * t
-}
-
 /// The track's value at `points` frames spread evenly over `0..=frames`; flags are 1 or 0, a
 /// texture its index.
 pub fn sample(track: &Track, frames: f32, points: usize) -> Vec<f32> {
@@ -330,7 +319,7 @@ pub fn sample(track: &Track, frames: f32, points: usize) -> Vec<f32> {
             match &track.curve {
                 TrackCurve::Keys(curve) | TrackCurve::Texture(curve, _) => curve.at(frame),
                 TrackCurve::Flags(flags) => f32::from(u8::from(flags.at(frame))),
-                TrackCurve::Baked(values) => baked_at(values, frame),
+                TrackCurve::Baked(values) => crate::anim::sample_one(values, frame),
             }
         })
         .collect()
@@ -395,7 +384,85 @@ mod tests {
         for n in 0..=bytes.len() {
             let s = sections(&bytes[..n]);
             assert!(!s.is_empty());
+            for section in &s {
+                assert!(
+                    section.offset <= n,
+                    "{} starts inside {n} bytes",
+                    section.name
+                );
+                if let Some(size) = section.size {
+                    assert!(
+                        section.offset + size <= n,
+                        "{} ends inside {n} bytes",
+                        section.name
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn a_dictionary_has_the_size_it_says() {
+        let mut bytes = cgfx_model();
+        let models = sections(&bytes)[2].offset;
+        bytes[models + 4..models + 8].copy_from_slice(&0x40u32.to_le_bytes());
+        assert_eq!(sections(&bytes)[2].size, Some(0x40));
+        // a size that runs past the end is not one
+        bytes[models + 4..models + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(sections(&bytes)[2].size, None);
+    }
+
+    #[test]
+    fn tracks_name_single_numbers_other_targets_and_plain_flags() {
+        let constant = |v: f32| {
+            Some(Curve {
+                segments: vec![crate::anim::Segment {
+                    keys: vec![crate::anim::Key {
+                        value: v,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Curve::default()
+            })
+        };
+        let element = |name: &str, value| crate::anim::Element {
+            name: name.into(),
+            value,
+        };
+        let light = Animation {
+            name: "l".into(),
+            kind: Kind::Light,
+            frames: 1.0,
+            looping: false,
+            elements: vec![
+                element(
+                    "LightNodes[\"sun\"].Intensity",
+                    Value::Numbers(vec![constant(2.0)]),
+                ),
+                element(
+                    "LightNodes[\"sun\"].IsEnabled",
+                    Value::Flags(Flags::default()),
+                ),
+                element(
+                    "Materials[\"m\"].Shininess",
+                    Value::Numbers(vec![constant(1.0)]),
+                ),
+            ],
+        };
+        let other = TrackTarget::Other("LightNodes[\"sun\"].Intensity".into());
+        assert_eq!(
+            channels(&light),
+            [
+                (other, "value".to_string()),
+                (
+                    TrackTarget::Other("LightNodes[\"sun\"].IsEnabled".into()),
+                    "flag".to_string()
+                ),
+                (TrackTarget::Material("m".into()), "Shininess".to_string()),
+            ]
+        );
+        assert_eq!(sample(&tracks(&light)[0], 1.0, 2), [2.0, 2.0]);
     }
 
     #[test]

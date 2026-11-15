@@ -233,7 +233,11 @@ pub struct Baked {
 
 fn sample<const N: usize>(list: &[[f32; N]], frame: f32) -> Option<[f32; N]> {
     let last = list.len().checked_sub(1)?;
-    let frame = frame.max(0.0);
+    let frame = if frame.is_finite() {
+        frame.max(0.0)
+    } else {
+        0.0
+    };
     let at = (frame as usize).min(last);
     let next = (at + 1).min(last);
     let t = (frame - at as f32).clamp(0.0, 1.0);
@@ -242,6 +246,12 @@ fn sample<const N: usize>(list: &[[f32; N]], frame: f32) -> Option<[f32; N]> {
         *o += (*b - *o) * t;
     }
     Some(out)
+}
+
+/// One baked channel at a frame, as the pose plays it; nothing is 0.
+pub(crate) fn sample_one(values: &[f32], frame: f32) -> f32 {
+    let list: Vec<[f32; 1]> = values.iter().map(|&v| [v]).collect();
+    sample(&list, frame).map_or(0.0, |[v]| v)
 }
 
 impl Baked {

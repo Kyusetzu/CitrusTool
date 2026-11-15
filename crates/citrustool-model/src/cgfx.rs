@@ -244,6 +244,7 @@ fn bones(r: &Reader, skeleton: usize) -> Option<Vec<Bone>> {
             return None;
         }
         let parent = r.i32(at + 0xC)?;
+        let flags = r.u32(at + 4)?;
         *bones.get_mut(index)? = Bone {
             name,
             parent: usize::try_from(parent).ok(),
@@ -252,8 +253,8 @@ fn bones(r: &Reader, skeleton: usize) -> Option<Vec<Bone>> {
             translation: r.vec3(at + 0x38)?,
             world: [[0.0; 4]; 3],
             inverse: r.mat3x4(at + 0xA4)?,
-            compensate: r.u32(at + 4)? & SEGMENT_SCALE != 0,
-            flags: r.u32(at + 4)?,
+            compensate: flags & SEGMENT_SCALE != 0,
+            flags,
             billboard: Billboard::from_code(r.u32(at + BILLBOARD)?),
         };
     }

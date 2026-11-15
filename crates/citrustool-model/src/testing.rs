@@ -79,6 +79,7 @@ impl File {
         let names: Vec<usize> = entries.iter().map(|(n, _)| self.text(n)).collect();
         let d = self.alloc(0x1C + 16 * entries.len());
         self.b[d..d + 4].copy_from_slice(b"DICT");
+        self.u32(d + 4, (0x1C + 16 * entries.len()) as u32);
         self.u32(d + 8, entries.len() as u32);
         for (i, (_, target)) in entries.iter().enumerate() {
             let node = d + 0x1C + 16 * i;

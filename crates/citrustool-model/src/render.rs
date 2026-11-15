@@ -1487,19 +1487,7 @@ fn overlay_lines(model: &Model, order: &[usize], settings: &Settings) -> Vec<Lin
     for &m in order {
         let mesh = &model.meshes[m];
         if focus_material == Some(mesh.material) {
-            for t in mesh.indices.chunks_exact(3) {
-                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                    if a < b || !has_edge(t, b, a) {
-                        lines.push(Line {
-                            from: mesh.positions[a as usize],
-                            to: mesh.positions[b as usize],
-                            color: FOCUS_COLOR,
-                            depth: false,
-                            width: 1,
-                        });
-                    }
-                }
-            }
+            mesh_edges(mesh, FOCUS_COLOR, false, &mut lines);
         }
         if wire {
             let color = if settings.shading == Shading::Wireframe {
@@ -1507,19 +1495,12 @@ fn overlay_lines(model: &Model, order: &[usize], settings: &Settings) -> Vec<Lin
             } else {
                 [0.05, 0.05, 0.08, 0.75]
             };
-            for t in mesh.indices.chunks_exact(3) {
-                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                    if a < b || !has_edge(t, b, a) {
-                        lines.push(Line {
-                            from: mesh.positions[a as usize],
-                            to: mesh.positions[b as usize],
-                            color,
-                            depth: settings.shading != Shading::Wireframe,
-                            width: 1,
-                        });
-                    }
-                }
-            }
+            mesh_edges(
+                mesh,
+                color,
+                settings.shading != Shading::Wireframe,
+                &mut lines,
+            );
         }
         if settings.normals {
             for (p, n) in mesh.positions.iter().zip(&mesh.normals) {
@@ -1568,6 +1549,23 @@ fn overlay_lines(model: &Model, order: &[usize], settings: &Settings) -> Vec<Lin
         }
     }
     lines
+}
+
+/// A mesh's triangle edges as thin lines.
+fn mesh_edges(mesh: &Mesh, color: [f32; 4], depth: bool, lines: &mut Vec<Line>) {
+    for t in mesh.indices.chunks_exact(3) {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            if a < b || !has_edge(t, b, a) {
+                lines.push(Line {
+                    from: mesh.positions[a as usize],
+                    to: mesh.positions[b as usize],
+                    color,
+                    depth,
+                    width: 1,
+                });
+            }
+        }
+    }
 }
 
 fn has_edge(t: &[u32], a: u32, b: u32) -> bool {
