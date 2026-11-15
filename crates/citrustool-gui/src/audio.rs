@@ -142,6 +142,8 @@ pub struct OpenAudio {
     pub pcm: Option<(usize, Arc<Vec<Vec<i16>>>)>,
     /// The item whose samples did not decode (not tried again every frame).
     pub pcm_failed: Option<usize>,
+    /// Where Save as WAV writes once the spectrum's worker has decoded the item.
+    pub pending_save: Option<PathBuf>,
     pub original: Option<(usize, Arc<Vec<Vec<i16>>>)>,
     /// The selected item's waveform.
     pub peaks: Option<(usize, Vec<(f32, f32)>)>,
@@ -240,6 +242,15 @@ pub struct AudioPane {
     /// The streams the project's sound archives name, read once when first asked (see
     /// [`stream_users`]); `None` in the slot while it is read.
     stream_users: Option<Arc<Mutex<Option<StreamUsers>>>>,
+    /// How an item is decoded ([`AudioProject::pcm`]; tests put in their own).
+    pub decoder: Decoder,
+}
+
+/// Decodes an item's samples as the file holds them now.
+pub type Decoder = fn(&AudioProject, &AudioItem) -> Result<Vec<Vec<i16>>, String>;
+
+fn decode(audio: &AudioProject, item: &AudioItem) -> Result<Vec<Vec<i16>>, String> {
+    audio.pcm(item).map_err(|e| e.to_string())
 }
 
 impl AudioPane {
@@ -257,6 +268,7 @@ impl AudioPane {
             archive_tab: ArchiveTab::default(),
             log_scale: true,
             stream_users: None,
+            decoder: decode,
         })
     }
 
@@ -302,6 +314,7 @@ impl AudioPane {
                     list_focus: false,
                     pcm: None,
                     pcm_failed: None,
+                    pending_save: None,
                     original: None,
                     peaks: None,
                     form: None,
@@ -350,6 +363,7 @@ impl AudioPane {
             open.selected = i;
             open.pcm = None;
             open.pcm_failed = None;
+            open.pending_save = None;
             open.original = None;
             open.peaks = None;
             open.form = None;
@@ -423,28 +437,47 @@ impl AudioPane {
         if open.pcm_failed == Some(open.selected) {
             return None;
         }
-        // the samples the spectrum's worker decoded for this item
-        let decoded = open
+        // the spectrum's worker decodes this item: its samples are waited for, not decoded twice
+        let from_worker = open
             .spectrum
             .as_ref()
-            .filter(|r| r.selected == open.selected)
-            .and_then(|r| r.decoded.lock().ok()?.clone());
-        if let Some(pcm) = decoded {
-            open.pcm = Some((open.selected, pcm.clone()));
-            return Some(pcm);
-        }
-        match self.audio.pcm(&item) {
+            .filter(|r| r.selected == open.selected && r.decodes)
+            .and_then(|r| r.decoded.lock().ok().map(|d| d.clone()));
+        let decoded = match from_worker {
+            Some(None) => return None,
+            Some(Some(done)) => done,
+            // a panic is a failed decode too
+            None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (self.decoder)(&self.audio, &item)
+            }))
+            .unwrap_or_else(|_| Err("the decoder stopped".into()))
+            .map(Arc::new),
+        };
+        match decoded {
             Ok(pcm) => {
-                let pcm = Arc::new(pcm);
                 open.pcm = Some((open.selected, pcm.clone()));
+                if let Some(out) = open.pending_save.take() {
+                    self.write_wav(&item, &pcm, &out);
+                }
                 Some(pcm)
             }
             Err(err) => {
                 open.pcm_failed = Some(open.selected);
+                open.pending_save = None;
                 self.status = Some(Status::Error(format!("Cannot decode {}: {err}", item.name)));
                 None
             }
         }
+    }
+
+    /// True while the spectrum's worker decodes the selected item.
+    pub fn decoding(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| {
+            o.spectrum
+                .as_ref()
+                .filter(|r| r.selected == o.selected && r.decodes)
+                .is_some_and(|r| r.decoded.lock().is_ok_and(|d| d.is_none()))
+        })
     }
 
     /// The selected item's samples as unpacked.
@@ -683,11 +716,24 @@ impl AudioPane {
     /// Writes the selected item, decoded as the file holds it now, as a WAV at `out` (its loop
     /// in the WAV's sampler chunk).
     pub fn save_wav(&mut self, out: &std::path::Path) {
+        if self.decoding() {
+            // written when the worker hands the samples over
+            let name = self.item().map(|i| i.name.clone()).unwrap_or_default();
+            if let Some(open) = self.open.as_mut() {
+                open.pending_save = Some(out.to_path_buf());
+            }
+            self.status = Some(Status::Info(format!("Saving {name} once it is decoded…")));
+            return;
+        }
         let (Some(item), Some(pcm)) = (self.item().cloned(), self.pcm()) else {
             return;
         };
+        self.write_wav(&item, &pcm, out);
+    }
+
+    fn write_wav(&mut self, item: &AudioItem, pcm: &[Vec<i16>], out: &std::path::Path) {
         let looping = item.looping.map(|(a, b)| (a as usize, b as usize));
-        let bytes = citrustool_audio::wav::write(item.rate, &pcm, looping);
+        let bytes = citrustool_audio::wav::write(item.rate, pcm, looping);
         let file = out
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -739,6 +785,7 @@ impl AudioPane {
                 cancel,
                 slot: Arc::new(Mutex::new(Some(Err("the audio does not decode".into())))),
                 decoded,
+                decodes: false,
                 textures: None,
             });
             return;
@@ -749,7 +796,8 @@ impl AudioPane {
             .as_ref()
             .filter(|(i, _)| *i == selected)
             .map(|(_, p)| p.clone());
-        let audio = self.audio.clone();
+        let decodes = cached.is_none();
+        let (audio, decoder) = (self.audio.clone(), self.decoder);
         let slot = Arc::new(Mutex::new(None));
         let run = {
             let (slot, cancel, decoded) = (slot.clone(), cancel.clone(), decoded.clone());
@@ -758,18 +806,22 @@ impl AudioPane {
                     Some(pcm) => pcm,
                     // a panic is a failed decode, not a view waiting for ever
                     None => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        audio.pcm(&item).map_err(|e| e.to_string())
+                        decoder(&audio, &item)
                     }))
                     .unwrap_or_else(|_| Err("the decoder stopped".into()))
                     {
                         Ok(pcm) => {
                             let pcm = Arc::new(pcm);
                             if let Ok(mut d) = decoded.lock() {
-                                *d = Some(pcm.clone());
+                                *d = Some(Ok(pcm.clone()));
                             }
                             pcm
                         }
                         Err(err) => {
+                            // the view takes the failure from here, without decoding again
+                            if let Ok(mut d) = decoded.lock() {
+                                *d = Some(Err(err.clone()));
+                            }
                             if let Ok(mut s) = slot.lock() {
                                 *s = Some(Err(format!("the audio does not decode: {err}")));
                             }
@@ -798,6 +850,7 @@ impl AudioPane {
                 cancel,
                 slot,
                 decoded,
+                decodes,
                 textures: None,
             });
         }
@@ -1138,8 +1191,11 @@ pub struct SpectrumRun {
     pub selected: usize,
     pub cancel: Arc<AtomicBool>,
     slot: Arc<Mutex<Option<Spectra>>>,
-    /// The samples the worker decoded, when none were cached; taken by [`AudioPane::pcm`].
-    decoded: Arc<Mutex<Option<Samples>>>,
+    /// The samples the worker decoded (or why it could not), when none were cached; taken by
+    /// [`AudioPane::pcm`].
+    decoded: Arc<Mutex<Option<Result<Samples, String>>>>,
+    /// True when the worker decodes the item itself.
+    decodes: bool,
     /// The result drawn: on a log scale or not, on which background, one texture per channel.
     pub textures: Option<(bool, Color32, Vec<egui::TextureHandle>)>,
 }
@@ -1641,6 +1697,87 @@ mod tests {
         std::fs::write(dir.path().join(stream), b"CSTM").unwrap();
         pane.start_spectrum(false);
         assert!(matches!(pane.spectra(), Some(Some(Err(_)))));
+    }
+
+    #[test]
+    fn the_ui_waits_for_the_workers_decode() {
+        use std::sync::atomic::AtomicUsize;
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static OPEN: AtomicBool = AtomicBool::new(false);
+        fn gated(a: &AudioProject, i: &AudioItem) -> Result<Vec<Vec<i16>>, String> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            for _ in 0..2000 {
+                if OPEN.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            a.pcm(i).map_err(|e| e.to_string())
+        }
+        let dir = citrustool_audio::testing::sample_project();
+        let mut pane = AudioPane::open(dir.path()).unwrap();
+        pane.choose(citrustool_audio::testing::STREAM);
+        pane.decoder = gated;
+        pane.start_spectrum_with(true, |pcm, _, _| Some(vec![spectrum_of(pcm)]));
+        // while the worker decodes, the view waits instead of decoding too
+        assert!(pane.decoding());
+        assert!(pane.pcm().is_none());
+        assert!(pane.peaks().is_none());
+        let out = dir.path().join("saved.wav");
+        pane.save_wav(&out);
+        assert!(!out.exists());
+        OPEN.store(true, Ordering::SeqCst);
+        for _ in 0..500 {
+            if !pane.decoding() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(pane.pcm().is_some());
+        assert!(
+            out.exists(),
+            "the waiting save is written once the samples come"
+        );
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1, "decoded once");
+    }
+
+    #[test]
+    fn a_failed_worker_decode_is_remembered() {
+        use std::sync::atomic::AtomicUsize;
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn failing(_: &AudioProject, _: &AudioItem) -> Result<Vec<Vec<i16>>, String> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Err("broken".into())
+        }
+        let dir = citrustool_audio::testing::sample_project();
+        let mut pane = AudioPane::open(dir.path()).unwrap();
+        pane.choose(citrustool_audio::testing::STREAM);
+        pane.decoder = failing;
+        pane.start_spectrum_with(false, |_, _, _| panic!("nothing to work out"));
+        assert!(matches!(pane.spectra(), Some(Some(Err(_)))));
+        assert!(pane.pcm().is_none());
+        assert!(pane.pcm().is_none());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1, "not decoded again");
+        assert!(pane.status.is_some());
+        assert_eq!(pane.open.as_ref().unwrap().pcm_failed, Some(0));
+    }
+
+    #[test]
+    fn a_decoder_panic_is_a_failed_decode() {
+        use std::sync::atomic::AtomicUsize;
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn panicking(_: &AudioProject, _: &AudioItem) -> Result<Vec<Vec<i16>>, String> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            panic!("a decoder bug");
+        }
+        let dir = citrustool_audio::testing::sample_project();
+        let mut pane = AudioPane::open(dir.path()).unwrap();
+        pane.choose(citrustool_audio::testing::STREAM);
+        pane.decoder = panicking;
+        assert!(pane.pcm().is_none());
+        assert!(pane.pcm().is_none());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert!(pane.status.is_some());
     }
 
     #[test]

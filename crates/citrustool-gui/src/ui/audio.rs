@@ -492,6 +492,20 @@ pub(super) fn item_list(ui: &mut Ui, pane: &mut AudioPane, height: f32) -> Optio
     chosen
 }
 
+/// "Decoding…" while the spectrum's worker decodes the item (the view waits for its samples
+/// rather than decoding them twice), repainting until they come.
+pub(super) fn decoding_line(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
+    if pane.decoding() {
+        ui.label(
+            RichText::new("Decoding…")
+                .small()
+                .color(p.on_surface_variant),
+        );
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
+    }
+}
+
 /// The height of every line of a virtualised list: the controls' height or the button text's,
 /// whichever is taller, so the drawn range and the scroll offsets stay true.
 pub(super) fn line_height(ui: &Ui) -> f32 {
@@ -786,6 +800,7 @@ fn simple_column(
     let playhead = at.flatten();
     let cursor = pane.open.as_ref().and_then(|o| o.cursor);
     let peaks = pane.peaks().unwrap_or_default();
+    decoding_line(ui, p, pane);
     let len = pane
         .pcm()
         .map_or(item.samples as usize, |c| c.first().map_or(0, Vec::len));

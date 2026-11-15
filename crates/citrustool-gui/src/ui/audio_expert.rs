@@ -6,8 +6,8 @@
 use eframe::egui::{self, FontFamily, RichText, Ui};
 
 use super::audio::{
-    Marks, apply_buttons, choose_item, fixed_line, item_list, keep_arrows, keep_in_view,
-    line_height, others_question, status_line, toggle, up_down, used_by, waveform,
+    Marks, apply_buttons, choose_item, decoding_line, fixed_line, item_list, keep_arrows,
+    keep_in_view, line_height, others_question, status_line, toggle, up_down, used_by, waveform,
 };
 use super::editor::primary_button;
 use super::expert::tab_bar;
@@ -882,6 +882,7 @@ fn expert_detail(
     };
     ui.label(RichText::new(&item.name).family(FontFamily::Name(MEDIUM.into())));
     ui.label(RichText::new(item.facts_list()).color(p.on_surface_variant));
+    decoding_line(ui, p, pane);
     if let Some(users) = used_by(&item) {
         ui.add(egui::Label::new(RichText::new(users).small().color(p.on_surface_variant)).wrap());
     }
