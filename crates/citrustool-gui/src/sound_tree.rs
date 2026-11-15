@@ -115,8 +115,8 @@ pub struct SoundTree {
     /// Each wave archive's label (as its waves are named) and size.
     labels: Vec<String>,
     archive_sizes: Vec<usize>,
-    /// Each sound's first wave.
-    sound_wave: Vec<Option<(usize, usize)>>,
+    /// The waves each sound plays (a wave sound: one per note), as `used_by` counts them.
+    sound_wave: Vec<Vec<(usize, usize)>>,
     /// The wave sounds that play each wave.
     users: HashMap<(usize, usize), Vec<usize>>,
     waves: HashMap<(usize, usize), WaveBytes>,
@@ -137,8 +137,9 @@ pub struct SoundTree {
     pub builds: usize,
     /// The chosen row takes the keyboard focus when next drawn.
     pub focus_chosen: bool,
-    /// The lines last drawn, to scroll a row chosen by key into view.
-    pub drawn: std::ops::Range<usize>,
+    /// The tree's scroll offset and visible height last drawn, to scroll a row chosen by key
+    /// into view.
+    pub view: (f32, f32),
 }
 
 /// "14,336".
@@ -198,7 +199,7 @@ pub fn sound_tree(holder: Holder, bytes: &[u8], items: &[AudioItem]) -> Option<S
         detail: None,
         builds: 0,
         focus_chosen: false,
-        drawn: 0..0,
+        view: (0.0, 0.0),
     };
     match holder {
         Holder::WaveArchive => {
@@ -263,10 +264,15 @@ fn archive_rows(tree: &mut SoundTree, bytes: &[u8], items: &[AudioItem]) -> Opti
     tree.sound_wave = a
         .sounds
         .iter()
-        .map(|s| a.sound_waves(bytes, s).first().copied())
+        .map(|s| {
+            let mut waves = a.sound_waves(bytes, s);
+            let mut seen = std::collections::HashSet::new();
+            waves.retain(|w| seen.insert(*w));
+            waves
+        })
         .collect();
-    for (n, w) in tree.sound_wave.iter().enumerate() {
-        if let Some(w) = w {
+    for (n, waves) in tree.sound_wave.iter().enumerate() {
+        for w in waves {
             tree.users.entry(*w).or_default().push(n);
         }
     }
@@ -500,15 +506,20 @@ impl SoundTree {
     }
 
     /// The facts and the bytes of wave `w`, its item and the groups of its wave archive.
-    fn wave_part(&self, w: (usize, usize), items: &[AudioItem], d: &mut Detail) {
-        let caption = match self.holder {
+    /// "CWAV, SE_A #3".
+    fn caption(&self, w: (usize, usize)) -> String {
+        match self.holder {
             Holder::WaveArchive => format!("CWAV, #{}", w.1),
             _ => format!(
                 "CWAV, {} #{}",
                 self.labels.get(w.0).map_or("?", String::as_str),
                 w.1
             ),
-        };
+        }
+    }
+
+    fn wave_part(&self, w: (usize, usize), items: &[AudioItem], d: &mut Detail) {
+        let caption = self.caption(w);
         d.facts.push(("Wave", caption.clone()));
         d.item = self.item_of.get(&w).copied();
         if let Some(item) = d.item.and_then(|i| items.get(i)) {
@@ -525,19 +536,19 @@ impl SoundTree {
         }
     }
 
-    /// The wave sounds that play wave `w`, but `not`.
-    fn users_of(&self, w: (usize, usize), not: Option<usize>, d: &mut Detail) {
+    /// The wave sounds that play any of `waves`, each once, but `not`.
+    fn users_of(&self, waves: &[(usize, usize)], not: Option<usize>, d: &mut Detail) {
         let Some(a) = &self.archive else {
             return;
         };
-        let list: Vec<usize> = self
-            .users
-            .get(&w)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&n| Some(n) != not)
-            .collect();
+        let mut list: Vec<usize> = Vec::new();
+        for w in waves {
+            for &n in self.users.get(w).into_iter().flatten() {
+                if Some(n) != not && !list.contains(&n) {
+                    list.push(n);
+                }
+            }
+        }
         d.same_more = list.len().saturating_sub(SAME_SHOWN);
         d.same = list
             .iter()
@@ -600,10 +611,19 @@ impl SoundTree {
                     SoundKind::Wave => {
                         d.same_title = "Uses the same wave";
                         d.same_none = Some("No other sound plays this wave.");
-                        match self.sound_wave.get(n).copied().flatten() {
-                            Some(w) => {
+                        let waves = self.sound_wave.get(n).cloned().unwrap_or_default();
+                        match waves.first() {
+                            Some(&w) => {
+                                // Play, Replace and the bytes act on its first wave
                                 self.wave_part(w, items, &mut d);
-                                self.users_of(w, Some(n), &mut d);
+                                for &other in &waves[1..] {
+                                    d.facts.push(("Also plays", self.caption(other)));
+                                    if let Some(warc) = a.wave_archives.get(other.0) {
+                                        d.groups =
+                                            merge_groups(&d.groups, &self.groups_of(warc.file));
+                                    }
+                                }
+                                self.users_of(&waves, Some(n), &mut d);
                             }
                             None => {
                                 d.facts.push(("Wave", "not found".into()));
@@ -688,7 +708,7 @@ impl SoundTree {
                 self.wave_part((i, n), items, &mut d);
                 d.same_title = "Sounds that play it";
                 d.same_none = Some("No sound plays this wave.");
-                self.users_of((i, n), None, &mut d);
+                self.users_of(&[(i, n)], None, &mut d);
                 if let Some(item) = d.item.and_then(|i| items.get(i))
                     && !item.used_by.is_empty()
                 {
@@ -820,6 +840,26 @@ mod tests {
         assert_eq!(d.item, None);
         assert!(d.facts.contains(&("Wave", "not found".into())));
         assert!(d.note.unwrap().contains("cannot be played or replaced"));
+    }
+
+    #[test]
+    fn a_sound_counts_for_every_wave_it_plays() {
+        let b = archive();
+        let mut t = sound_tree(Holder::Archive, &b, &[]).unwrap();
+        // wave 0 of wave archive 1: SE_WAVE, SE_WAVE_LOUD and, by its second note, SE_WAVE_B
+        t.chosen = t.rows.iter().position(|r| r.source == Source::Wave(1, 0));
+        let users: Vec<String> = t
+            .detail(&[])
+            .unwrap()
+            .same
+            .iter()
+            .map(|s| s.0.clone())
+            .collect();
+        assert_eq!(users, ["SE_WAVE", "SE_WAVE_LOUD", "SE_WAVE_B"]);
+        // as the library's used_by says
+        let a = citrustool_audio::csar::read(&b).unwrap();
+        let w = &a.waves(&b).unwrap()[2];
+        assert_eq!(w.used_by, users);
     }
 
     #[test]

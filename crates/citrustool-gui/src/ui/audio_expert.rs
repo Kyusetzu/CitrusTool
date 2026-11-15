@@ -447,29 +447,45 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
         .id_salt(("audio-sound-tree", &open.path))
         .max_height((height - 40.0).max(120.0))
         .auto_shrink([false, true]);
-    // a row chosen by key out of view: scrolled to, a few rows from the top
+    // a row chosen by key not wholly in view: scrolled just far enough, in this very frame
+    // (every line is exactly `step_h` apart)
     if tree.focus_chosen
         && let Some(line) = tree.chosen.and_then(|c| tree.line_of(c))
-        && !tree.drawn.contains(&line)
     {
-        area = area.vertical_scroll_offset(line.saturating_sub(4) as f32 * step_h);
+        let top = line as f32 * step_h;
+        let (offset, seen) = tree.view;
+        let to = if top < offset {
+            Some(top)
+        } else if top + row_h > offset + seen {
+            Some(top + row_h - seen)
+        } else {
+            None
+        };
+        if let Some(to) = to {
+            area = area.vertical_scroll_offset(to.max(0.0));
+        }
     }
     let (mut clicked, mut fold, mut focused, mut focus_given) = (None, None, false, false);
-    let mut drawn = 0..0;
     let t = &*tree;
-    area.show_rows(ui, row_h, t.shown().len(), |ui, range| {
-        drawn = range.clone();
+    let out = area.show_rows(ui, row_h, t.shown().len(), |ui, range| {
         for line in &t.shown()[range] {
             let (rect, _) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width(), row_h),
                 egui::Sense::hover(),
             );
+            // ids that stay with the line, however far the view scrolled (the focus keeps them)
+            let salt = match *line {
+                TreeLine::Kind(kind, _) => ("sound-tree-kind", kind as usize),
+                TreeLine::Row(i) => ("sound-tree-row", i),
+            };
             let mut row_ui = ui.new_child(
                 egui::UiBuilder::new()
+                    .id_salt(salt)
                     .max_rect(rect)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
-            row_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+            let view = ui.clip_rect();
+            row_ui.set_clip_rect(rect.intersect(view));
             {
                 let ui = &mut row_ui;
                 match *line {
@@ -525,7 +541,7 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
             }
         }
     });
-    tree.drawn = drawn;
+    tree.view = (out.state.clamped_offset().y, out.inner_rect.height());
     if focus_given {
         tree.focus_chosen = false;
     }
@@ -571,9 +587,10 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
     let total = tree.rows.len();
     ui.label(
         RichText::new(format!(
-            "{} of {}",
+            "{} of {} {}",
             grouped(shown),
-            count(total, "row", "rows")
+            grouped(total),
+            if total == 1 { "row" } else { "rows" }
         ))
         .small(),
     );
@@ -2547,8 +2564,11 @@ mod tests {
         assert_eq!(chosen_item(&h).wave, Some((1, 1)));
         h.get_all_by_label("SE_WAVE_B").next().unwrap().click();
         h.run();
+        // two notes: its first wave, then the other one; the sounds sharing either are listed
         h.get_by_label("CWAV, SE_WAVE #1");
-        h.get_by_label("No other sound plays this wave.");
+        h.get_by_label("CWAV, SE_WAVE #0");
+        h.get_by_label("96");
+        h.get_by_label("110");
         assert_eq!(chosen_item(&h).wave, Some((1, 1)));
         // a wave nothing plays says so
         h.get_by_label("WARC_2, 2 waves").click();
@@ -2612,6 +2632,40 @@ mod tests {
         assert_eq!(chosen_item(&h).wave, Some((1, 0)));
         h.get_by_label("CWAV, SE_WAVE #0");
         h.get_by_label_contains("Replaced SE_WAVE/000");
+    }
+
+    #[test]
+    fn tree_rows_keep_their_height_with_large_text() {
+        use egui_kittest::kittest::NodeT;
+        let f = fixture();
+        let mut h = archive_expert(&f, 1000);
+        // text taller than the controls' usual height
+        h.ctx.all_styles_mut(|s| {
+            s.text_styles
+                .insert(egui::TextStyle::Button, egui::FontId::proportional(30.0));
+        });
+        h.run();
+        h.get_all_by_label("SE_WAVE").next().unwrap().click();
+        h.run();
+        h.get_all_by_label("SE_WAVE").next().unwrap().focus();
+        h.run();
+        for _ in 0..60 {
+            h.key_press(egui::Key::ArrowDown);
+            h.run();
+        }
+        h.run();
+        let top = h.get_by_label("Filter").rect().max.y;
+        let bottom = h.get_by_label_contains(" of 1,").rect().min.y;
+        // 60 rows on: SE_EXTRA_0057, in view and focused
+        let row = h.get_all_by_label("SE_EXTRA_0057").next().unwrap();
+        let r = row.rect();
+        assert!(
+            r.min.y >= top && r.max.y <= bottom,
+            "row at {}..{}, tree {top}..{bottom}",
+            r.min.y,
+            r.max.y
+        );
+        assert!(row.accesskit_node().is_focused());
     }
 
     #[test]

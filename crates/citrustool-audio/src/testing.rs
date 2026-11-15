@@ -283,8 +283,8 @@ pub fn cgrp_links(files: &[u32]) -> Vec<u8> {
 }
 
 /// A CWSD whose wave table names `waves` (wave archive ID, index), holding one wave sound per
-/// entry of `sounds`, each with one note playing that entry of the wave table.
-pub fn cwsd_bytes(waves: &[(u32, u32)], sounds: &[u32]) -> Vec<u8> {
+/// entry of `sounds`, each with a note per listed entry of the wave table.
+pub fn cwsd_bytes(waves: &[(u32, u32)], sounds: &[&[u32]]) -> Vec<u8> {
     let mut ids = (waves.len() as u32).to_le_bytes().to_vec();
     for (w, i) in waves {
         ids.extend_from_slice(&w.to_le_bytes());
@@ -293,7 +293,7 @@ pub fn cwsd_bytes(waves: &[(u32, u32)], sounds: &[u32]) -> Vec<u8> {
     // a wave sound's data: its info, its track table (empty) and its note table
     let data: Vec<(u16, Vec<u8>)> = sounds
         .iter()
-        .map(|&wave| {
+        .map(|&notes| {
             let mut d = vec![0u8; 0x18];
             d[..2].copy_from_slice(&0x4901u16.to_le_bytes());
             put_u32(&mut d, 4, 0x18);
@@ -303,7 +303,11 @@ pub fn cwsd_bytes(waves: &[(u32, u32)], sounds: &[u32]) -> Vec<u8> {
             d.extend_from_slice(&0u32.to_le_bytes());
             d[0x10..0x12].copy_from_slice(&0x0101u16.to_le_bytes());
             put_u32(&mut d, 0x14, 0x24);
-            d.extend(ref_table(&[(0x4902, wave.to_le_bytes().to_vec())]));
+            let notes: Vec<(u16, Vec<u8>)> = notes
+                .iter()
+                .map(|w| (0x4902, w.to_le_bytes().to_vec()))
+                .collect();
+            d.extend(ref_table(&notes));
             (0x4900, d)
         })
         .collect();
@@ -355,7 +359,8 @@ pub struct ArchiveSpec {
 
 /// A sound archive: a sequence "SE_SEQ" playing bank "BANK_A" (wave archive 0), a wave sound
 /// "SE_WAVE" playing wave 0 of wave archive 1, a stream sound "STRM_X" naming `stream/x.bcstm`,
-/// wave sounds "SE_WAVE_LOUD" (wave 0 again) and "SE_WAVE_B" (wave 1) of the same CWSD, group "GROUP_A" embedding wave archives 0
+/// wave sounds "SE_WAVE_LOUD" (wave 0 again) and "SE_WAVE_B" (waves 1 and 0) of the same CWSD,
+/// group "GROUP_A" embedding wave archives 0
 /// and 1, group "GROUP_B" linking wave archive 1 and the CWSD, and players "PLAYER_SE" (4 voices)
 /// and "PLAYER_BGM" (1 voice).
 pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
@@ -378,8 +383,11 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
     assert!(w.len() >= 2);
     // file IDs: 0 = warc 0, 1 = warc 1, 2 = CWSD, 3 = bank, 4 = group, 5 = stream, 6.. = warcs
     // 2.., then group B
-    // wave sounds 0 and 2 play wave 0, wave sound 1 plays wave 1
-    let cwsd = cwsd_bytes(&[(0x0500_0001, 0), (0x0500_0001, 1)], &[0, 1, 0]);
+    // wave sounds 0 and 2 play wave 0, wave sound 1 plays wave 1, then wave 0 (two notes)
+    let cwsd = cwsd_bytes(
+        &[(0x0500_0001, 0), (0x0500_0001, 1)],
+        &[&[0], &[1, 0], &[0]],
+    );
     let wave_sound = |index: u32| [index.to_le_bytes(), 1u32.to_le_bytes()].concat();
     let bank = cbnk_bytes(&[(0x0500_0000, 0), (0x0500_0000, 1)]);
     // wave archive 1 comes first, so resizing it moves wave archive 0 inside the group

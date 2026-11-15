@@ -904,7 +904,7 @@ mod tests {
         // the wave sounds and the wave each plays
         assert_eq!(a.sound_waves(&b, wave), [(1, 0)]);
         assert_eq!(a.sound_waves(&b, &a.sounds[3]), [(1, 0)]);
-        assert_eq!(a.sound_waves(&b, &a.sounds[4]), [(1, 1)]);
+        assert_eq!(a.sound_waves(&b, &a.sounds[4]), [(1, 1), (1, 0)]);
         assert!(a.sound_waves(&b, stream).is_empty());
     }
 
@@ -915,7 +915,7 @@ mod tests {
         let waves = a.waves(&b).unwrap();
         // the names stay as before; each wave is used by its own sounds only
         assert_eq!(waves[2].name, "SE_WAVE/000");
-        assert_eq!(waves[2].used_by, ["SE_WAVE", "SE_WAVE_LOUD"]);
+        assert_eq!(waves[2].used_by, ["SE_WAVE", "SE_WAVE_LOUD", "SE_WAVE_B"]);
         assert_eq!(waves[3].name, "SE_WAVE/001");
         assert_eq!(waves[3].used_by, ["SE_WAVE_B"]);
     }
