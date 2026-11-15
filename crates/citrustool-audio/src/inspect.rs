@@ -183,6 +183,15 @@ fn adpcm_at(b: &[u8], at: usize) -> Option<AdpcmChannel> {
     })
 }
 
+/// Every channel's DSP-ADPCM info at `offsets`, or none at all when one does not read (so the
+/// list's indices always match the channels).
+fn adpcm_all(b: &[u8], offsets: impl Iterator<Item = Option<usize>>) -> Vec<AdpcmChannel> {
+    offsets
+        .map(|d| adpcm_at(b, d?))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
 /// The layout and DSP-ADPCM state of a stream (CSTM) or a wave (CWAV); `None` for anything
 /// else or a file that does not read. A stream's seek entries are those its SEEK block holds,
 /// at most one per block.
@@ -192,10 +201,7 @@ pub fn stream_facts(bytes: &[u8]) -> Option<StreamFacts> {
             let l = cstm::layout(bytes).ok()?;
             let s = &l.stream;
             let adpcm = if s.codec == 2 {
-                l.dsp
-                    .iter()
-                    .map(|d| adpcm_at(bytes, (*d)?))
-                    .collect::<Option<Vec<_>>>()?
+                adpcm_all(bytes, l.dsp.iter().copied())
             } else {
                 Vec::new()
             };
@@ -208,20 +214,17 @@ pub fn stream_facts(bytes: &[u8]) -> Option<StreamFacts> {
                 rate: s.rate,
                 samples: s.samples,
                 loop_range: s.looping.then_some((s.loop_start, s.samples)),
-                block_size: l.block_size as u32,
-                blocks: l.blocks as u32,
-                last_block: l.last_size as u32,
-                seek_entries: seek.min(l.blocks) as u32,
+                block_size: u32::try_from(l.block_size).ok()?,
+                blocks: u32::try_from(l.blocks).ok()?,
+                last_block: u32::try_from(l.last_size).ok()?,
+                seek_entries: u32::try_from(seek.min(l.blocks)).ok()?,
                 adpcm,
             })
         }
         b"CWAV" => {
             let (w, channels) = cwav::layout(bytes).ok()?;
             let adpcm = if w.codec == 2 {
-                channels
-                    .iter()
-                    .map(|c| adpcm_at(bytes, c.dsp?))
-                    .collect::<Option<Vec<_>>>()?
+                adpcm_all(bytes, channels.iter().map(|c| c.dsp))
             } else {
                 Vec::new()
             };
@@ -374,7 +377,14 @@ mod tests {
                 size: other.len()
             }]
         );
-        assert!(sections(&[]).is_empty() || sections(&[])[0].size == 0);
+        assert_eq!(
+            sections(&[]),
+            [Section {
+                name: "File".into(),
+                offset: 0,
+                size: 0
+            }]
+        );
     }
 
     #[test]
@@ -451,6 +461,17 @@ mod tests {
         let total = out.len() as u32;
         out[0x0C..0x10].copy_from_slice(&total.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn an_unreadable_adpcm_info_empties_the_list() {
+        let w = wave(None);
+        let (_, channels) = cwav::layout(&w).unwrap();
+        let d = channels[0].dsp.unwrap();
+        assert_eq!(adpcm_all(&w, [Some(d)].into_iter()).len(), 1);
+        for bad in [[Some(d), None], [Some(d), Some(w.len() - 0x10)]] {
+            assert!(adpcm_all(&w, bad.into_iter()).is_empty());
+        }
     }
 
     #[test]

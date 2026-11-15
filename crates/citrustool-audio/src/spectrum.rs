@@ -6,6 +6,9 @@ use std::f64::consts::PI;
 /// The quietest level a spectrogram cell reports, in dB below full scale.
 pub const FLOOR_DB: f32 = -120.0;
 
+/// The largest window [`spectrogram`] takes.
+pub const MAX_WINDOW: usize = 1 << 20;
+
 /// A spectrogram: `frames` columns of `bins` levels (DC up to half the rate), in dB relative to a
 /// full-scale sine, stored frame by frame (`db[frame * bins + bin]`). Frame `f` starts at sample
 /// `f * hop`.
@@ -18,7 +21,7 @@ pub struct Spectrogram {
     pub hop: usize,
 }
 
-/// The twiddle factors (cos, -sin) for an FFT of length `n`: `n / 2` of them.
+/// The twiddle factors e^(-2πik/n) for an FFT of length `n`, as (re, im) for k in 0..n/2.
 fn twiddles(n: usize) -> Vec<(f32, f32)> {
     (0..n / 2)
         .map(|k| {
@@ -72,7 +75,8 @@ pub fn fft(re: &mut [f32], im: &mut [f32]) {
 /// The spectrogram of `channel` at `rate`: Hann windows of `window` samples (rounded up to a power
 /// of two, at least 2) every `hop` samples (at least 1); a channel shorter than one window gives
 /// one zero-padded frame, an empty one none. `cancel` is asked before every frame; `None` when it
-/// said yes.
+/// said yes, or when `window` is above [`MAX_WINDOW`]. The caller picks `hop`: the result holds
+/// frames × bins levels (4 bytes each), so memory grows with the channel's length over `hop`.
 pub fn spectrogram(
     channel: &[i16],
     rate: u32,
@@ -80,7 +84,10 @@ pub fn spectrogram(
     hop: usize,
     cancel: &dyn Fn() -> bool,
 ) -> Option<Spectrogram> {
-    let window = window.max(2).checked_next_power_of_two()?;
+    if window > MAX_WINDOW {
+        return None;
+    }
+    let window = window.max(2).next_power_of_two();
     let hop = hop.max(1);
     let bins = window / 2 + 1;
     let frames = match channel.len() {
@@ -221,5 +228,6 @@ mod tests {
             "asked once per frame, stopping at the first yes"
         );
         assert!(spectrogram(&pcm, 16_000, 256, 128, &|| true).is_none());
+        assert!(spectrogram(&pcm, 16_000, MAX_WINDOW + 1, 128, &|| false).is_none());
     }
 }
