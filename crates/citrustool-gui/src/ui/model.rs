@@ -774,6 +774,9 @@ fn simple_keys(ui: &mut Ui, pane: &mut ModelPane) -> bool {
             let at = walk.iter().position(|&c| c == player.chosen);
             let line = match at {
                 Some(at) => (at as isize + by).clamp(0, walk.len() as isize - 1) as usize,
+                // a choice not listed (filtered out, past the cap): Down starts at the first
+                // animation, Up at the still pose
+                None if by > 0 => 1.min(walk.len() - 1),
                 None => 0,
             };
             next = walk.get(line).copied().filter(|&c| c != player.chosen);
@@ -2702,6 +2705,21 @@ mod tests {
             player(&h).chosen,
             Some(super::LISTED - 1),
             "the last line listed"
+        );
+    }
+
+    #[test]
+    fn down_from_a_choice_not_listed_starts_at_the_first_animation() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        many(&mut h, 205);
+        h.state_mut().model_panes[0].choose_animation(Some(204));
+        h.run();
+        h.key_press(eframe::egui::Key::ArrowDown);
+        h.run();
+        assert!(
+            player(&h).chosen.is_some(),
+            "an animation, not the still pose"
         );
     }
 
