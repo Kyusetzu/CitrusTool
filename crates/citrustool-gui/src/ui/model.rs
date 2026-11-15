@@ -934,7 +934,10 @@ fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
                 crate::model::FRAMES_PER_SECOND as u32
             ),
         ),
-        None => (model.name.clone(), facts(model)),
+        None => (
+            model.name.clone(),
+            super::model_expert::commas(facts(model)),
+        ),
     };
     let (changed, has_status) = (open.changed, open.status.is_some());
     let has_choices = !open.player.choices.is_empty();
@@ -1279,6 +1282,20 @@ pub(super) mod tests {
         let open = state.model_panes[0].open.as_ref().unwrap();
         assert_eq!(open.models[0].name, "thing");
         assert!(open.picture.is_some(), "the picture is on screen");
+    }
+
+    #[test]
+    fn the_simple_header_uses_commas() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_file(&mut harness);
+        assert!(
+            harness
+                .query_all_by_label_contains("3 meshes, ")
+                .next()
+                .is_some()
+        );
+        assert!(harness.query_all_by_label_contains(" · ").next().is_none());
     }
 
     #[test]

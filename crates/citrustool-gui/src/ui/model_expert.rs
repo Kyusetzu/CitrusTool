@@ -215,27 +215,54 @@ fn tree(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model, act: &mut
         );
     }
     branch(ui, "meshes", "Meshes", model.meshes.len(), true, |ui| {
+        let waiting = open.pending.is_some();
+        let editable = !joined && !waiting;
+        let why = if joined {
+            "All models is only a view: choose one model to change it"
+        } else {
+            crate::model::PENDING
+        };
         for (i, mesh) in model.meshes.iter().enumerate() {
             ui.horizontal(|ui| {
-                let mut shown = mesh.visible;
-                let response = ui
-                    .add_enabled(!joined, egui::Checkbox::without_text(&mut shown))
-                    .on_hover_text("Whether the game shows this mesh; kept with Save to project")
-                    .on_disabled_hover_text(
-                        "All models is only a view: choose one model to change it",
-                    );
-                let label = format!("Show {}", mesh.name);
-                response.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::Role::CheckBox, !joined, shown, &label)
-                });
-                if response.changed() {
-                    act.edits.shown.push((mesh.name.clone(), shown));
+                // a change is by name: the first mesh of a name carries it for all of them
+                let first = model.meshes.iter().position(|m| m.name == mesh.name) == Some(i);
+                if first {
+                    let mut shown = mesh.visible;
+                    let sharing = model
+                        .meshes
+                        .iter()
+                        .filter(|m| m.name == mesh.name)
+                        .count();
+                    let hover = if sharing > 1 {
+                        format!(
+                            "Whether the game shows the {sharing} meshes named {}; kept with Save to project",
+                            mesh.name
+                        )
+                    } else {
+                        "Whether the game shows this mesh; kept with Save to project".to_string()
+                    };
+                    let response = ui
+                        .add_enabled(editable, egui::Checkbox::without_text(&mut shown))
+                        .on_hover_text(hover)
+                        .on_disabled_hover_text(why);
+                    let label = format!("Show {}", mesh.name);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::CheckBox, editable, shown, &label)
+                    });
+                    if response.changed() {
+                        act.edits.shown.push((mesh.name.clone(), shown));
+                    }
+                } else {
+                    ui.add_space(ui.spacing().icon_width);
                 }
                 let material = model
                     .materials
                     .get(mesh.material)
                     .map_or("", |m| m.name.as_str());
-                let text = format!("{}, {material} ({})", mesh.name, mesh.triangles());
+                let mut text = format!("{}, {material} ({})", mesh.name, mesh.triangles());
+                if open.settings.hidden.contains(&i) {
+                    text.push_str(", hidden in the view");
+                }
                 let chosen = open.chosen == Some(Part::Mesh(i));
                 if ui.selectable_label(chosen, text).clicked() {
                     act.part = Some((!chosen).then_some(Part::Mesh(i)));
@@ -248,7 +275,6 @@ fn tree(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model, act: &mut
                 act.discard = ui.add(outlined(p, "Discard")).clicked();
             });
         }
-        status_line(ui, p, &open.status);
     });
     branch(
         ui,
@@ -261,7 +287,7 @@ fn tree(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model, act: &mut
                 let chosen = open.chosen == Some(Part::Material(i));
                 if ui
                     .selectable_label(chosen, &m.name)
-                    .on_hover_text(material_line(m))
+                    .on_hover_text(commas(material_line(m)))
                     .clicked()
                 {
                     act.part = Some((!chosen).then_some(Part::Material(i)));
@@ -432,6 +458,11 @@ fn bone_button(ui: &mut Ui, open: &OpenModel, model: &Model, i: usize, act: &mut
     }
 }
 
+/// A line of the shared front, written with commas for the GUI (the CLI keeps its dots).
+pub(super) fn commas(line: String) -> String {
+    line.replace(" · ", ", ")
+}
+
 /// Three numbers, by commas (a zero shows without its sign: adding 0.0 turns -0.0 into 0.0).
 fn three(v: [f32; 3], digits: usize, unit: &str) -> String {
     v.iter()
@@ -583,7 +614,7 @@ fn inspector(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
             heading(ui, &format!("Material {}", material.name));
             ui.add(
                 egui::Label::new(
-                    RichText::new(material_line(material))
+                    RichText::new(commas(material_line(material)))
                         .small()
                         .color(p.on_surface_variant),
                 )
@@ -711,11 +742,12 @@ fn switches(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
             .on_hover_text("The surfaces; off leaves only the wireframe")
             .clicked()
         {
-            s.shading = if shaded {
-                Shading::Wireframe
+            if shaded {
+                open.shaded = s.shading;
+                s.shading = Shading::Wireframe;
             } else {
-                Shading::Material
-            };
+                s.shading = open.shaded;
+            }
         }
         if chip(ui, p, s.wireframe, "Wire")
             .on_hover_text("The wireframe over the model")
@@ -728,6 +760,7 @@ fn switches(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
             .clicked()
         {
             s.skeleton = !s.skeleton;
+            open.skeleton_by_focus = false;
         }
         if chip(ui, p, s.normals, "Normals")
             .on_hover_text("Each vertex's normal as a short line")
@@ -885,6 +918,18 @@ fn material_edits(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model)
         )
         .wrap(),
     );
+    let waiting = open.pending.is_some();
+    if waiting {
+        ui.label(RichText::new(crate::model::PENDING).color(p.warn));
+    }
+    ui.add_enabled_ui(!waiting, |ui| material_fields(ui, model, &mut out));
+    ui.add_space(8.0);
+    save_row(ui, p, open, &mut out);
+    out
+}
+
+/// Each material's colours and texture transforms.
+fn material_fields(ui: &mut Ui, model: &Model, out: &mut EditAction) {
     for m in &model.materials {
         group(ui, &m.name);
         let slots = [
@@ -944,23 +989,22 @@ fn material_edits(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model)
             }
         }
     }
-    ui.add_space(8.0);
-    save_row(ui, p, open, &mut out);
-    out
 }
 
 /// Save to project, Discard and Restore original, and what the last did.
 fn save_row(ui: &mut Ui, p: &Palette, open: &OpenModel, out: &mut EditAction) {
     let unsaved = !open.edits.is_empty();
-    ui.horizontal_wrapped(|ui| {
-        out.save = ui
-            .add_enabled(unsaved, filled(p, "Save to project"))
-            .clicked();
-        out.discard = ui.add_enabled(unsaved, outlined(p, "Discard")).clicked();
-        out.restore = ui
-            .add(outlined(p, "Restore original"))
-            .on_hover_text("Puts the file back as it was before its first change here")
-            .clicked();
+    ui.add_enabled_ui(open.pending.is_none(), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            out.save = ui
+                .add_enabled(unsaved, filled(p, "Save to project"))
+                .clicked();
+            out.discard = ui.add_enabled(unsaved, outlined(p, "Discard")).clicked();
+            out.restore = ui
+                .add(outlined(p, "Restore original"))
+                .on_hover_text("Puts the file back as it was before its first change here")
+                .clicked();
+        })
     });
     status_line(ui, p, &open.status);
 }
@@ -1419,7 +1463,7 @@ fn maps_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
     for (i, m) in model.materials.iter().enumerate() {
         group(ui, &m.name);
         ui.label(
-            RichText::new(material_line(m))
+            RichText::new(commas(material_line(m)))
                 .small()
                 .color(p.on_surface_variant),
         );
@@ -1427,7 +1471,7 @@ fn maps_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
             let Some(map) = map else { continue };
             let selected = open.map == Some((i, u));
             let found = !missing.contains(&map.texture);
-            let mut text = RichText::new(map_line(map)).small();
+            let mut text = RichText::new(commas(map_line(map))).small();
             if !found {
                 text = text.color(p.warn);
             }
@@ -1450,7 +1494,7 @@ fn maps_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
                 for (n, s) in m.stages.iter().enumerate() {
                     if stage_does_something(s) {
                         ui.label(
-                            RichText::new(stage_line(n, s))
+                            RichText::new(commas(stage_line(n, s)))
                                 .small()
                                 .family(egui::FontFamily::Monospace),
                         );
@@ -1647,8 +1691,18 @@ fn export_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> bool {
     ui.add(egui::TextEdit::singleline(&mut open.folder).desired_width(f32::INFINITY))
         .labelled_by(label.id);
     ui.add_space(8.0);
+    let hidden = open.settings.hidden.len();
+    if hidden > 0 {
+        ui.label(
+            RichText::new(format!(
+                "{} in the view stays out",
+                count(hidden, "mesh hidden", "meshes hidden")
+            ))
+            .color(p.on_surface_variant),
+        );
+    }
     ui.add(filled(p, "Export"))
-        .on_hover_text("Meshes hidden on the left stay out")
+        .on_hover_text("Meshes hidden in the view (Scene tab) stay out")
         .clicked()
 }
 
@@ -2076,6 +2130,221 @@ mod tests {
         let o = pane.open.as_ref().unwrap();
         assert_eq!(o.chosen, None);
         assert_eq!(o.settings.focus, None);
+    }
+
+    /// `thing.glb` exported from the model shown, then started as an import, not yet saved.
+    fn pending_import(h: &mut H, f: &super::super::tests::Fixture) {
+        use citrustool_model::export::{Format, Options, files};
+        let glb = f.dir.path().join("back.glb");
+        let pane = &mut h.state_mut().model_panes[0];
+        let open = pane.open.as_ref().unwrap();
+        let options = Options {
+            format: Format::Glb,
+            textures: false,
+            ..Options::default()
+        };
+        let (out, _) = files(&open.models[0], &open.textures, &options, &[]).unwrap();
+        std::fs::write(&glb, &out[0].bytes).unwrap();
+        pane.start_import(&glb);
+        assert!(pane.open.as_ref().unwrap().pending.is_some());
+        h.run();
+    }
+
+    #[test]
+    fn no_edit_while_an_import_waits() {
+        let f = fixture();
+        let mut h = scene(&f);
+        pending_import(&mut h, &f);
+        assert!(h.get_by_label("Show arm").accesskit_node().is_disabled());
+        h.state_mut().model_panes[0].open.as_mut().unwrap().tab = Tab::Materials;
+        h.run();
+        assert!(
+            h.query_all_by_label_contains("Save or let go of the mesh import first")
+                .next()
+                .is_some()
+        );
+        let pane = &mut h.state_mut().model_panes[0];
+        pane.change(|e| e.shown.push(("arm".into(), false)));
+        let open = pane.open.as_ref().unwrap();
+        assert!(open.edits.is_empty(), "the change is refused");
+        assert!(open.pending.is_some(), "the import still waits");
+        assert!(matches!(open.status, Some(crate::state::Status::Error(_))));
+    }
+
+    #[test]
+    fn meshes_hidden_in_the_view_say_so_in_the_tree_and_the_export() {
+        let f = fixture();
+        let mut h = scene(&f);
+        h.state_mut().model_panes[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .settings
+            .hidden
+            .insert(0);
+        h.run();
+        assert!(
+            h.query_by_label("arm, skin_material (1), hidden in the view")
+                .is_some()
+        );
+        h.get_by_label("File").click();
+        h.run();
+        assert!(
+            h.query_all_by_label_contains("1 mesh hidden in the view stays out")
+                .next()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn material_lines_use_commas() {
+        let f = fixture();
+        let mut h = scene(&f);
+        h.get_by_label("skin_material").click();
+        h.run();
+        assert!(h.query_by_label("Material skin_material").is_some());
+        assert!(h.query_all_by_label_contains(" · ").next().is_none());
+        h.get_by_label("Materials").click();
+        h.run();
+        assert!(h.query_all_by_label_contains(" · ").next().is_none());
+    }
+
+    #[test]
+    fn the_status_shows_once() {
+        let f = fixture();
+        let mut h = scene(&f);
+        h.state_mut().model_panes[0].open.as_mut().unwrap().status =
+            Some(crate::state::Status::Info("Saved just now".into()));
+        h.run();
+        assert_eq!(h.query_all_by_label("Saved just now").count(), 1);
+    }
+
+    #[test]
+    fn saved_pictures_leave_the_focus_out() {
+        let f = fixture();
+        let mut h = scene(&f);
+        h.get_by_label("arm").click_accesskit();
+        h.run();
+        let open = open(&h);
+        assert!(open.settings.focus.is_some());
+        let still = open.still_settings();
+        assert_eq!(still.focus, None);
+        assert_eq!(still.skeleton, open.settings.skeleton);
+    }
+
+    #[test]
+    fn the_skeleton_a_bone_turned_on_goes_off_with_it() {
+        let f = fixture();
+        let mut h = scene(&f);
+        assert!(!open(&h).settings.skeleton);
+        // the tree's bone, before the inspector's mesh of that name
+        h.get_all_by_label("arm").next().unwrap().click_accesskit();
+        h.run();
+        assert!(open(&h).settings.skeleton);
+        // the tree's bone, before the inspector's mesh of that name
+        h.get_all_by_label("arm").next().unwrap().click_accesskit();
+        h.run();
+        assert!(!open(&h).settings.skeleton, "back as it was");
+        // turned on by hand, it stays
+        h.get_by_label("Bones").click();
+        h.run();
+        // the tree's bone, before the inspector's mesh of that name
+        h.get_all_by_label("arm").next().unwrap().click_accesskit();
+        h.run();
+        h.get_by_label("skin_material").click();
+        h.run();
+        assert!(open(&h).settings.skeleton);
+    }
+
+    #[test]
+    fn shaded_on_again_gives_back_the_shading() {
+        use citrustool_model::render::Shading;
+        let f = fixture();
+        let mut h = scene(&f);
+        h.state_mut().model_panes[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .settings
+            .shading = Shading::Normals;
+        h.run();
+        h.get_by_label("Shaded").click();
+        h.run();
+        assert_eq!(open(&h).settings.shading, Shading::Wireframe);
+        h.get_by_label("Shaded").click();
+        h.run();
+        assert_eq!(open(&h).settings.shading, Shading::Normals);
+    }
+
+    #[test]
+    fn meshes_of_one_name_share_one_checkbox() {
+        let f = fixture();
+        let mut h = scene(&f);
+        {
+            let open = h.state_mut().model_panes[0].open.as_mut().unwrap();
+            std::sync::Arc::make_mut(&mut open.models[0]).meshes[1].name = "arm".into();
+        }
+        h.run();
+        assert_eq!(h.query_all_by_label("Show arm").count(), 1);
+        assert!(h.query_by_label("arm, skin_material (3)").is_some());
+    }
+
+    #[test]
+    fn discard_and_another_file_let_go_of_the_edits() {
+        let f = fixture();
+        let other = f.dir.path().join("project/0000/romfs/Model/other.bcres");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, cgfx_model()).unwrap();
+        let mut h = scene(&f);
+        let path = f.dir.path().join("project").join(FILE);
+        let before = std::fs::read(&path).unwrap();
+        h.get_by_label("Show arm").click();
+        h.run();
+        h.get_by_label("Discard").click();
+        h.run();
+        let o = open(&h);
+        assert!(o.edits.is_empty());
+        assert!(o.models[0].meshes[0].visible, "shown again");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // a change left when another file is chosen goes, and the file stays as it was
+        h.get_by_label("Show arm").click();
+        h.run();
+        assert!(!open(&h).edits.is_empty());
+        h.state_mut()
+            .open_files(Some("0000/romfs/Model/other.bcres".into()));
+        h.run();
+        let o = open(&h);
+        assert_eq!(o.path, "0000/romfs/Model/other.bcres");
+        assert!(o.edits.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn rotation_shows_in_degrees() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let degrees = [FRAC_PI_2, 0.0, PI].map(f32::to_degrees);
+        assert_eq!(super::three(degrees, 1, "°"), "90.0°, 0.0°, 180.0°");
+    }
+
+    #[test]
+    fn reading_again_finds_the_chosen_part_by_name() {
+        let f = fixture();
+        let mut h = scene(&f);
+        h.get_by_label("arm").click_accesskit();
+        h.run();
+        let open = h.state_mut().model_panes[0].open.as_mut().unwrap();
+        let name = open.part_name();
+        // the file came back with its bones the other way round
+        let model = std::sync::Arc::make_mut(&mut open.models[0]);
+        model.bones.reverse();
+        open.find_part(name);
+        assert_eq!(open.chosen, Some(Part::Bone(0)));
+        assert_eq!(open.settings.focus, Some(Focus::Bone(0)));
+        let name = open.part_name();
+        std::sync::Arc::make_mut(&mut open.models[0]).bones[0].name = "gone".into();
+        open.find_part(name);
+        assert_eq!(open.chosen, None);
+        assert_eq!(open.settings.focus, None);
     }
 
     /// The Scene tab at 1440 × 900 dark, the arm bone chosen, to `$CITRUSTOOL_PNG_DIR` (needs a

@@ -149,6 +149,9 @@ impl Painter {
     }
 }
 
+/// Why nothing changes while an import waits.
+pub const PENDING: &str = "Save or let go of the mesh import first.";
+
 /// The tabs of the expert view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
@@ -408,6 +411,10 @@ pub struct OpenModel {
     pub influences: Option<(usize, usize, Influences)>,
     /// The Scene tab's view settings are folded out.
     pub view_settings: bool,
+    /// The skeleton shows because a bone was chosen, not because it was turned on.
+    pub skeleton_by_focus: bool,
+    /// The shading to go back to when Shaded is turned on again.
+    pub shaded: Shading,
 }
 
 impl OpenModel {
@@ -415,14 +422,23 @@ impl OpenModel {
     /// shown, where its mark is drawn) or a material; a mesh or nothing points at nothing.
     pub fn choose_part(&mut self, part: Option<Part>) {
         self.chosen = part;
+        // turned off by hand since, it is the person's again
+        self.skeleton_by_focus &= self.settings.skeleton;
         self.settings.focus = match part {
             Some(Part::Bone(b)) => {
-                self.settings.skeleton = true;
+                if !self.settings.skeleton {
+                    self.settings.skeleton = true;
+                    self.skeleton_by_focus = true;
+                }
                 Some(Focus::Bone(b))
             }
             Some(Part::Material(m)) => Some(Focus::Material(m)),
             _ => None,
         };
+        if !matches!(part, Some(Part::Bone(_))) && self.skeleton_by_focus {
+            self.settings.skeleton = false;
+            self.skeleton_by_focus = false;
+        }
         if let Some(Part::Material(m)) = part
             && let Some(material) = self
                 .models
@@ -435,20 +451,54 @@ impl OpenModel {
         }
     }
 
-    /// Lets go of a chosen part the model no longer has.
-    fn keep_part(&mut self) {
-        let Some(model) = self.models.get(self.selected) else {
+    /// The settings a saved picture, animation or frame is drawn with: what is pointed at in the
+    /// view stays out of it.
+    pub fn still_settings(&self) -> Settings {
+        Settings {
+            focus: None,
+            ..self.settings.clone()
+        }
+    }
+
+    /// The chosen part with its name, to find it again in the file read anew.
+    pub fn part_name(&self) -> Option<(Part, String)> {
+        let model = self.models.get(self.selected)?;
+        let part = self.chosen?;
+        let name = match part {
+            Part::Bone(b) => &model.bones.get(b)?.name,
+            Part::Mesh(m) => &model.meshes.get(m)?.name,
+            Part::Material(m) => &model.materials.get(m)?.name,
+        };
+        Some((part, name.clone()))
+    }
+
+    /// Chooses again the part of this kind and name, or lets go when the model has none.
+    pub fn find_part(&mut self, name: Option<(Part, String)>) {
+        let Some((part, name)) = name else {
             return self.choose_part(None);
         };
-        let there = match self.chosen {
-            Some(Part::Bone(b)) => b < model.bones.len(),
-            Some(Part::Mesh(m)) => m < model.meshes.len(),
-            Some(Part::Material(m)) => m < model.materials.len(),
-            None => true,
-        };
-        if !there {
-            self.chosen = None;
-            self.settings.focus = None;
+        let found = self.models.get(self.selected).and_then(|model| match part {
+            Part::Bone(_) => model
+                .bones
+                .iter()
+                .position(|b| b.name == name)
+                .map(Part::Bone),
+            Part::Mesh(_) => model
+                .meshes
+                .iter()
+                .position(|m| m.name == name)
+                .map(Part::Mesh),
+            Part::Material(_) => model
+                .materials
+                .iter()
+                .position(|m| m.name == name)
+                .map(Part::Material),
+        });
+        let map = self.map;
+        self.choose_part(found);
+        // the Materials tab's map is not the reader's to change
+        if matches!(found, Some(Part::Material(_))) {
+            self.map = map;
         }
     }
 
@@ -746,6 +796,7 @@ impl ModelPane {
                 .file_camera
                 .and_then(|c| open.cameras.get(c))
                 .map(|c| (c.file.clone(), c.name.clone()));
+            let part = open.part_name();
             open.selected = open.selected.min(loaded.models.len() - 1);
             open.pristine = None;
             open.pending = None;
@@ -767,7 +818,7 @@ impl ModelPane {
             open.shaders = loaded.shaders;
             open.changed = changed;
             open.influences = None;
-            open.keep_part();
+            open.find_part(part);
             let again = playing.and_then(|(file, name)| {
                 open.player
                     .choices
@@ -802,6 +853,9 @@ impl ModelPane {
                 let mut settings = o.settings;
                 settings.hidden.clear();
                 settings.focus = None;
+                if o.skeleton_by_focus {
+                    settings.skeleton = false;
+                }
                 if let Some(own) = o.own_projection {
                     settings.projection = own;
                 }
@@ -886,6 +940,8 @@ impl ModelPane {
             chosen: None,
             influences: None,
             view_settings: false,
+            skeleton_by_focus: false,
+            shaded: Shading::Material,
         });
     }
 
@@ -930,6 +986,10 @@ impl ModelPane {
         let Some(open) = self.open.as_mut() else {
             return;
         };
+        if open.pending.is_some() {
+            open.status = Some(Status::Error(PENDING.to_string()));
+            return;
+        }
         change(&mut open.edits);
         if open.pristine.is_none()
             && let Some(model) = open.models.get(open.selected)
@@ -1238,7 +1298,7 @@ impl ModelPane {
         };
         let animations = open.player.animations.clone();
         let textures = open.textures.clone();
-        let (camera, settings) = (open.camera, open.settings.clone());
+        let (camera, settings) = (open.camera, open.still_settings());
         let turn = open.turntable.filter(|s| s.abs() > 1e-3);
         let count = if animations.is_empty() {
             match turn {
@@ -1431,7 +1491,7 @@ impl ModelPane {
             &open.player.posed(model),
             &open.textures,
             &open.camera,
-            &open.settings,
+            &open.still_settings(),
             size.0 * 2,
             size.1 * 2,
         );
