@@ -419,9 +419,6 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
     let find_count = pane.find_count();
     let can_undo_replace = pane.can_undo_replace();
     let epoch = pane.undo_epoch(true);
-    if pane.settling() {
-        ui.ctx().request_repaint_after(pane.idle);
-    }
     let open = pane.open.as_mut()?;
     if !open.has_message() {
         ui.label(RichText::new("This part has no messages.").color(p.on_surface_variant));
@@ -3178,5 +3175,39 @@ mod gui_tests {
         harness.run();
         // Undo in expert does not jump back over the simple edit
         assert_eq!(draft(&harness).as_deref(), Some("Hello there!?"));
+    }
+
+    #[test]
+    fn a_pending_size_check_draws_again_on_the_limits_tab() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        let pane = &mut harness.state_mut().texts[0];
+        pane.view.tab = ExpertTab::Limits;
+        harness.run();
+        let pane = &mut harness.state_mut().texts[0];
+        pane.idle = std::time::Duration::from_secs(3600);
+        let text = pane.text.clone();
+        pane.open
+            .as_mut()
+            .unwrap()
+            .edit(&text, "Hello again".into());
+        harness.step();
+        assert!(harness.state().texts[0].settling());
+        assert!(
+            harness.ctx.has_requested_repaint(),
+            "the pending size check draws again without new input"
+        );
+    }
+
+    #[test]
+    fn opening_a_file_drops_the_revert_all_question() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        let pane = &mut harness.state_mut().texts[0];
+        pane.view.revert_all = true;
+        pane.load(TALK);
+        assert!(!pane.view.revert_all);
     }
 }

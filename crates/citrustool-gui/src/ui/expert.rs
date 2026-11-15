@@ -55,6 +55,15 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         ExpertTab::Format => super::text_info_tabs::format_tab(ui, p, pane, height),
     }
     buttons(ui, p, pane);
+    // a file-wide check waiting for the edits to rest draws again then, whatever the tab
+    if pane.settling() {
+        // once rested, they run here, so a tab that does not show them stops asking
+        pane.size_report();
+        pane.violations();
+        if pane.settling() {
+            ui.ctx().request_repaint_after(pane.idle);
+        }
+    }
 }
 
 /// Ctrl Tab and Ctrl Shift Tab change the tab; Ctrl F and Ctrl H open the find bar (with the

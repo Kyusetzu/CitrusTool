@@ -1034,6 +1034,7 @@ impl TextPane {
         self.format_info = None;
         self.view.raw_text = None;
         self.view.complete = None;
+        self.view.revert_all = false;
         if !self.entry(path).is_some_and(TextEntry::editable) {
             self.open = None;
             return;
