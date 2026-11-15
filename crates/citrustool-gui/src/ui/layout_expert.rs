@@ -1209,6 +1209,35 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                 .max_height(height)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
+                    heading(ui, "Writing back");
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Layout changes are written as patches in place: the layout, \
+                                 its members and the archive keep their sizes. A replaced image \
+                                 keeps its format, size and number of sizes.",
+                            )
+                            .color(p.on_surface_variant),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    heading(ui, "Where used");
+                    if file.uses.is_empty() {
+                        ui.label(
+                            RichText::new("This archive holds no images.")
+                                .color(p.on_surface_variant),
+                        );
+                    }
+                    for (image, layouts) in &file.uses {
+                        let line = if layouts.is_empty() {
+                            format!("{image}: no layout of this archive shows it")
+                        } else {
+                            format!("{image}: {}", layouts.join(", "))
+                        };
+                        ui.add(egui::Label::new(RichText::new(line).small()).wrap());
+                    }
+                    ui.add_space(8.0);
                     header_facts(ui, p, &open.bytes);
                     ui.add_space(8.0);
                     (again, show) = layout_facts(ui, p, open);
@@ -1759,6 +1788,18 @@ mod tests {
     }
 
     #[test]
+    fn file_tab_says_how_writing_back_works_and_where_used() {
+        let f = fixture();
+        let mut h = expert(&f);
+        tab_button(&mut h, "File").click();
+        h.run();
+        h.get_by_label("Writing back");
+        h.get_by_label_contains("patches in place");
+        h.get_by_label("Where used");
+        h.get_by_label("button.bclim: no layout of this archive shows it");
+    }
+
+    #[test]
     fn file_tab_lists_members() {
         let f = fixture();
         let mut h = expert(&f);
@@ -1799,6 +1840,9 @@ mod tests {
         pane(&mut h).expert = true;
         h.run();
         tab_button(&mut h, "File").click();
+        h.run();
+        // below "Writing back" and "Where used"
+        h.get_by_label("Show").scroll_to_me();
         h.run();
         h.get_by_label("Show").click();
         h.run();

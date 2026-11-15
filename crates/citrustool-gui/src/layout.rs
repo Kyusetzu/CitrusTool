@@ -258,6 +258,8 @@ pub struct FileFacts {
     pub members: Result<Vec<DarcFile>, String>,
     /// The chosen layout's sections.
     pub sections: Vec<Section>,
+    /// Each image of the archive (file name) and the layouts of the archive that show it.
+    pub uses: Vec<(String, Vec<String>)>,
 }
 
 /// What shows behind the layout.
@@ -1266,7 +1268,36 @@ impl LayoutPane {
     pub fn file_facts(&mut self) -> Option<&FileFacts> {
         let open = self.open.as_mut()?;
         if open.file.is_none() {
+            // which layout names which image, every layout read once
+            let shows: Vec<(String, Vec<String>)> = open
+                .layouts
+                .iter()
+                .map(|l| {
+                    let images = self
+                        .textures
+                        .layout_bytes(&open.path, l)
+                        .and_then(|bytes| layout::read(&bytes))
+                        .map(|layout| layout.images)
+                        .unwrap_or_default();
+                    (l.rsplit('/').next().unwrap_or(l).to_string(), images)
+                })
+                .collect();
+            let uses = open
+                .images
+                .iter()
+                .filter_map(|e| e.inner.as_deref())
+                .map(|inner| {
+                    let name = inner.rsplit('/').next().unwrap_or(inner).to_string();
+                    let by = shows
+                        .iter()
+                        .filter(|(_, images)| images.iter().any(|i| i.eq_ignore_ascii_case(&name)))
+                        .map(|(l, _)| l.clone())
+                        .collect();
+                    (name, by)
+                })
+                .collect();
             open.file = Some(FileFacts {
+                uses,
                 members: self
                     .textures
                     .layout_members(&open.path)

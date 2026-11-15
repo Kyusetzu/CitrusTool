@@ -283,41 +283,7 @@ fn side(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
         );
     }
     ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Used by").color(p.on_surface_variant));
-        match pane.used_by.as_ref() {
-            Some(index) => match index.get(&entry.name) {
-                Some(files) => {
-                    for file in files {
-                        ui.label(
-                            RichText::new(file.rsplit('/').next().unwrap_or(file))
-                                .small()
-                                .monospace(),
-                        )
-                        .on_hover_text(file);
-                    }
-                }
-                None => {
-                    ui.label(
-                        RichText::new("no model names it")
-                            .small()
-                            .color(p.on_surface_variant),
-                    );
-                }
-            },
-            None => {
-                if ui
-                    .add(outlined(p, "Find models"))
-                    .on_hover_text(
-                        "Read every model file for the textures its materials name (takes a moment)",
-                    )
-                    .clicked()
-                {
-                    pane.used_by = Some(pane.textures.references());
-                }
-            }
-        }
-    });
+    used_by(ui, p, pane, &entry.name);
     ui.add_space(8.0);
     transfer(ui, p, pane);
 }
@@ -1021,9 +987,73 @@ fn pinned_pixel(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, x: usize, y: u
 }
 
 /// File: the file's sections, its header facts and the bytes of its start.
+/// "Used by" and the model files whose materials name `name`, once "Find models" read them.
+fn used_by(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, name: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Used by").color(p.on_surface_variant));
+        match pane.used_by.as_ref() {
+            Some(index) => match index.get(name) {
+                Some(files) => {
+                    for file in files {
+                        ui.label(
+                            RichText::new(file.rsplit('/').next().unwrap_or(file))
+                                .small()
+                                .monospace(),
+                        )
+                        .on_hover_text(file);
+                    }
+                }
+                None => {
+                    ui.label(
+                        RichText::new("no model names it")
+                            .small()
+                            .color(p.on_surface_variant),
+                    );
+                }
+            },
+            None => {
+                if ui
+                    .add(outlined(p, "Find models"))
+                    .on_hover_text(
+                        "Read every model file for the textures its materials name (takes a moment)",
+                    )
+                    .clicked()
+                {
+                    pane.used_by = Some(pane.textures.references());
+                }
+            }
+        }
+    });
+}
+
 fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
     let selected = pane.open.as_ref().map_or(0, |o| o.selected);
     let holder = pane.open.as_ref().and_then(|o| o.holder);
+    heading(ui, "Writing back");
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "A replaced image keeps its format, size and number of sizes; only its own \
+                 bytes change, the rest of the file stays as it is.",
+            )
+            .color(p.on_surface_variant),
+        )
+        .wrap(),
+    );
+    ui.add_space(8.0);
+    heading(ui, "Where used");
+    match (selected_entry(pane), pane.used_by.as_ref()) {
+        // the facts beside hold the one "Find models" button
+        (Some(_), None) => {
+            ui.label(
+                RichText::new("Not looked up yet: Find models, beside, reads every model file.")
+                    .color(p.on_surface_variant),
+            );
+        }
+        (Some(entry), Some(_)) => used_by(ui, p, pane, &entry.name),
+        (None, _) => {}
+    }
+    ui.add_space(10.0);
     if pane.sections().is_none() {
         let why = pane.stored_error().unwrap_or("unknown").to_string();
         ui.label(RichText::new(format!("This file cannot be read: {why}")).color(p.warn));
@@ -1570,6 +1600,27 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn file_tab_says_how_writing_back_works_and_where_used() {
+        let (_f, mut h) = expert_on_model();
+        h.state_mut().texture_panes[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .selected = 1;
+        h.get_by_label("File").click();
+        h.run();
+        h.get_by_label("Writing back");
+        h.get_by_label_contains("keeps its format, size and number of sizes");
+        h.get_by_label("Where used");
+        h.get_by_label_contains("Not looked up yet");
+        let before = h.query_all_by_label("tree.bcres").count();
+        h.get_by_label("Find models").click();
+        h.run();
+        // the leaf texture is named by the model file's materials: here and in the facts beside
+        assert_eq!(h.query_all_by_label("tree.bcres").count(), before + 2);
     }
 
     #[test]
