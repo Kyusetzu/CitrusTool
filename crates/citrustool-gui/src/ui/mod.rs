@@ -15,6 +15,7 @@ pub use hex::OpenHex;
 mod flow;
 mod ground;
 mod layout;
+mod layout_expert;
 pub(crate) mod list;
 mod menu;
 mod model;

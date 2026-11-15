@@ -2,13 +2,10 @@
 
 use eframe::egui::{self, Color32, FontFamily, RichText, Ui};
 
-use crate::layout::{
-    Background, FRAMES_PER_SECOND, LayoutPane, OpenLayout, Screen, Tab, panes_showing,
-};
+use crate::layout::{Background, FRAMES_PER_SECOND, LayoutPane, OpenLayout, Screen, panes_showing};
 use crate::state::{GuiState, Status};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::text::count;
-use citrustool_texture::layout::PaneKind;
 
 use super::{outlined, segmented};
 
@@ -482,7 +479,7 @@ fn stem_of(name: &str) -> String {
         .to_string()
 }
 
-fn status(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
+pub(super) fn status(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
     pane.poll_saving();
     if let Some(job) = &pane.saving {
         let done = job.done.load(std::sync::atomic::Ordering::Relaxed);
@@ -507,11 +504,11 @@ fn status(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
         }
     }
     if pane.open.as_ref().is_some_and(OpenLayout::unsaved) {
-        ui.label(RichText::new("Changes not saved: Expert view, Edit").color(p.warn));
+        ui.label(RichText::new("Changes not saved: Expert view, Layout").color(p.warn));
     }
 }
 
-fn save_buttons(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
+pub(super) fn save_buttons(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
     let Some(open) = pane.open.as_ref() else {
         return;
     };
@@ -548,7 +545,7 @@ fn save_buttons(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
 }
 
 /// The layouts of the archive to choose from, when there are several.
-fn layout_choice(ui: &mut Ui, pane: &mut LayoutPane) {
+pub(super) fn layout_choice(ui: &mut Ui, pane: &mut LayoutPane) {
     let Some(open) = pane.open.as_ref() else {
         return;
     };
@@ -578,7 +575,7 @@ fn layout_choice(ui: &mut Ui, pane: &mut LayoutPane) {
     ui.add_space(4.0);
 }
 
-fn fill_background(ui: &Ui, p: &Palette, rect: egui::Rect, background: Background) {
+pub(super) fn fill_background(ui: &Ui, p: &Palette, rect: egui::Rect, background: Background) {
     match background {
         Background::Checkers => super::texture::checkerboard(ui, p, rect),
         Background::Black => {
@@ -586,64 +583,6 @@ fn fill_background(ui: &Ui, p: &Palette, rect: egui::Rect, background: Backgroun
         }
         Background::White => {
             ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
-        }
-    }
-}
-
-/// The picture, fitted to `max`; a click chooses the pane under it.
-fn picture(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, max: egui::Vec2, scale: f32) {
-    let Some(texture) = open.texture(ui.ctx()) else {
-        return;
-    };
-    let [w, h] = texture.size().map(|v| v as f32);
-    let fit = (max.x / w).min(max.y / h).min(scale).max(0.01);
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(w * fit, h * fit), egui::Sense::click());
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "The layout's picture"));
-    fill_background(ui, p, rect, open.background);
-    ui.painter().image(
-        texture.id(),
-        rect,
-        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-        Color32::WHITE,
-    );
-    let to_screen = |c: [f32; 2]| rect.min + egui::vec2(c[0], c[1]) * fit;
-    let painter = ui.painter_at(rect);
-    let outline = |i: usize, color: Color32, width: f32| {
-        if let Some(c) = open.corners.get(i) {
-            let [a, b, c_, d] = c.map(to_screen);
-            painter.add(egui::Shape::closed_line(
-                vec![a, b, d, c_],
-                egui::Stroke::new(width, color),
-            ));
-        }
-    };
-    for (i, pane) in open.base.panes.iter().enumerate() {
-        let show = match pane.kind {
-            PaneKind::Bounding => open.bounding,
-            PaneKind::Null => false,
-            _ => open.outlines,
-        };
-        if show {
-            outline(i, p.outline_variant, 1.0);
-        }
-    }
-    if let Some(i) = open.pane {
-        outline(i, p.primary, 2.0);
-    }
-    let under = |pos: egui::Pos2, drawing: &citrustool_texture::layout_draw::Drawing| {
-        let at = (pos - rect.min) / fit;
-        drawing.pane_at(at.x.max(0.0) as usize, at.y.max(0.0) as usize)
-    };
-    if let (Some(pos), Some(drawing)) = (response.hover_pos(), open.drawing.clone())
-        && let Some(i) = under(pos, &drawing)
-    {
-        if let Some(name) = open.base.panes.get(i).map(|n| n.name.clone()) {
-            response.clone().on_hover_text_at_pointer(name);
-        }
-        if response.clicked() {
-            open.pane = Some(i);
         }
     }
 }
@@ -750,410 +689,8 @@ fn animations(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
     });
 }
 
-/// The expert view's content, drawn in the file view's middle.
-pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
-    let Some(open) = pane.open.as_mut() else {
-        return;
-    };
-    let name = open
-        .path
-        .rsplit('/')
-        .next()
-        .unwrap_or(&open.path)
-        .to_string();
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(&name)
-                .family(FontFamily::Name(MEDIUM.into()))
-                .size(18.0),
-        );
-    });
-    ui.add_space(6.0);
-    layout_choice(ui, pane);
-    let Some(open) = pane.open.as_mut() else {
-        return;
-    };
-    open.refresh(ui.ctx());
-    let height = ui.available_height() - 8.0;
-    let width = ui.available_width();
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(width * 0.62, height),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                // a short window still reaches the animations and Save
-                egui::ScrollArea::vertical()
-                    .id_salt("layout-expert-left")
-                    .max_height(height)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        if let Some(open) = pane.open.as_mut() {
-                            let max = egui::vec2(ui.available_width(), (height - 220.0).max(120.0));
-                            picture(ui, p, open, max, open.zoom);
-                        }
-                        ui.add_space(6.0);
-                        animations(ui, p, pane, 120.0);
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| save_buttons(ui, p, pane));
-                        status(ui, p, pane);
-                    });
-            },
-        );
-        ui.separator();
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), height),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| side(ui, p, pane),
-        );
-    });
-}
-
-fn side(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
-    let Some(open) = pane.open.as_mut() else {
-        return;
-    };
-    let tabs = [
-        (Tab::View, "View"),
-        (Tab::Tree, "Tree"),
-        (Tab::Edit, "Edit"),
-        (Tab::Info, "Info"),
-    ];
-    if let Some(t) = segmented(ui, p, &tabs, Some(open.tab)) {
-        open.tab = t;
-    }
-    ui.add_space(8.0);
-    match open.tab {
-        Tab::View => view_tab(ui, open),
-        Tab::Tree => tree_tab(ui, p, open),
-        Tab::Edit => edit_tab(ui, p, pane),
-        Tab::Info => info_tab(ui, p, pane),
-    }
-}
-
-fn view_tab(ui: &mut Ui, open: &mut OpenLayout) {
-    ui.checkbox(&mut open.outlines, "Outlines of the panes");
-    ui.checkbox(&mut open.bounding, "Bounding panes")
-        .on_hover_text("Panes the game uses as touch areas; they draw nothing");
-    ui.add(
-        egui::Slider::new(&mut open.zoom, 1.0..=8.0)
-            .text("Zoom")
-            .step_by(1.0),
-    );
-    ui.horizontal(|ui| {
-        ui.label("Background");
-        ui.selectable_value(&mut open.background, Background::Checkers, "Checkers");
-        ui.selectable_value(&mut open.background, Background::Black, "Black");
-        ui.selectable_value(&mut open.background, Background::White, "White");
-    });
-}
-
-fn tree_tab(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
-    ui.label(RichText::new("Click a pane here or in the picture.").color(p.on_surface_variant));
-    let mut depth = vec![0usize; open.base.panes.len()];
-    let mut chosen = None;
-    egui::ScrollArea::vertical()
-        .id_salt("layout-tree")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for (i, pane) in open.base.panes.iter().enumerate() {
-                depth[i] = pane.parent.filter(|&q| q < i).map_or(0, |q| depth[q] + 1);
-                ui.horizontal(|ui| {
-                    ui.add_space(depth[i] as f32 * 14.0);
-                    let text = format!("{}  {}", pane.name, pane.kind.word());
-                    let mut text = RichText::new(text);
-                    if !pane.visible {
-                        text = text.color(p.on_surface_variant);
-                    }
-                    if ui.selectable_label(open.pane == Some(i), text).clicked() {
-                        chosen = Some(i);
-                    }
-                });
-            }
-        });
-    if let Some(i) = chosen {
-        open.pane = Some(i);
-    }
-}
-
-fn color_row(ui: &mut Ui, label: &str, color: [u8; 4]) -> Option<[u8; 4]> {
-    let mut rgba = color;
-    let mut out = None;
-    ui.horizontal(|ui| {
-        if ui.color_edit_button_srgba_unmultiplied(&mut rgba).changed() {
-            out = Some(rgba);
-        }
-        ui.label(label);
-    });
-    out
-}
-
-fn number(ui: &mut Ui, label: &str, value: f32, speed: f64) -> Option<f32> {
-    let mut v = value;
-    let mut out = None;
-    ui.horizontal(|ui| {
-        let name = ui.label(label);
-        if ui
-            .add(egui::DragValue::new(&mut v).speed(speed))
-            .labelled_by(name.id)
-            .changed()
-        {
-            out = Some(v);
-        }
-    });
-    out
-}
-
-fn edit_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
-    let mut save = false;
-    let mut restore = false;
-    if let Some(open) = pane.open.as_mut() {
-        edit_fields(ui, p, open);
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(open.unsaved(), outlined(p, "Save to project"))
-                .on_hover_text("Write the changes into the file; its original is kept")
-                .on_disabled_hover_text("Nothing has changed")
-                .clicked()
-            {
-                save = true;
-            }
-            if ui
-                .add_enabled(open.unsaved(), outlined(p, "Discard"))
-                .on_hover_text("Forget what is not saved")
-                .clicked()
-            {
-                open.discard();
-            }
-            if open.changed
-                && ui
-                    .add(outlined(p, "Restore original"))
-                    .on_hover_text("Put this file back as unpacked")
-                    .clicked()
-            {
-                restore = true;
-            }
-        });
-    }
-    if save {
-        pane.save();
-    }
-    if restore {
-        pane.restore();
-    }
-}
-
-fn edit_fields(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
-    let Some(pane) = open.pane.and_then(|i| open.base.panes.get(i)).cloned() else {
-        ui.label(
-            RichText::new("Click a pane in the picture or the Tree to change it.")
-                .color(p.on_surface_variant),
-        );
-        return;
-    };
-    ui.label(RichText::new(&pane.name).family(FontFamily::Name(MEDIUM.into())));
-    ui.label(RichText::new(pane.kind.word()).color(p.on_surface_variant));
-    if open
-        .base
-        .panes
-        .iter()
-        .filter(|q| q.name == pane.name)
-        .count()
-        > 1
-    {
-        ui.label(
-            RichText::new("Another pane has this name, so it cannot be changed by name.")
-                .color(p.warn),
-        );
-        return;
-    }
-    if open.driven(&pane.name) {
-        ui.label(
-            RichText::new(
-                "The chosen animation drives this pane: while it plays, it overrides these values.",
-            )
-            .color(p.warn),
-        );
-    }
-    ui.add_space(4.0);
-    egui::ScrollArea::vertical()
-        .id_salt("layout-edit")
-        .max_height(ui.available_height() - 40.0)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            let name = pane.name.clone();
-            if let Some(v) = number(ui, "Across", pane.translate[0], 1.0) {
-                open.edit_pane(&name, |e| e.x = Some(v));
-            }
-            if let Some(v) = number(ui, "Up", pane.translate[1], 1.0) {
-                open.edit_pane(&name, |e| e.y = Some(v));
-            }
-            if let Some(v) = number(ui, "Turn", pane.rotate[2], 1.0) {
-                open.edit_pane(&name, |e| e.turn = Some(v));
-            }
-            if let Some(v) = number(ui, "Scale across", pane.scale[0], 0.01) {
-                open.edit_pane(&name, |e| e.scale_x = Some(v));
-            }
-            if let Some(v) = number(ui, "Scale up", pane.scale[1], 0.01) {
-                open.edit_pane(&name, |e| e.scale_y = Some(v));
-            }
-            if let Some(v) = number(ui, "Width", pane.size[0], 1.0) {
-                open.edit_pane(&name, |e| e.width = Some(v));
-            }
-            if let Some(v) = number(ui, "Height", pane.size[1], 1.0) {
-                open.edit_pane(&name, |e| e.height = Some(v));
-            }
-            let mut alpha = pane.alpha;
-            if ui
-                .add(egui::Slider::new(&mut alpha, 0..=255).text("Opacity"))
-                .changed()
-            {
-                open.edit_pane(&name, |e| e.alpha = Some(alpha));
-            }
-            let mut visible = pane.visible;
-            if ui.checkbox(&mut visible, "Visible").changed() {
-                open.edit_pane(&name, |e| e.visible = Some(visible));
-            }
-            let (corners, material): ([[u8; 4]; 4], Option<usize>) = match &pane.kind {
-                PaneKind::Picture(s) => (s.colors, Some(s.material)),
-                PaneKind::Window(w) => (w.content.colors, Some(w.content.material)),
-                PaneKind::Text(t) => ([t.top, t.top, t.bottom, t.bottom], Some(t.material)),
-                _ => return,
-            };
-            ui.add_space(6.0);
-            ui.label(RichText::new("Colours").family(FontFamily::Name(MEDIUM.into())));
-            let labels: &[(&str, &[usize])] = if matches!(pane.kind, PaneKind::Text(_)) {
-                &[("Upper", &[0, 1]), ("Lower", &[2, 3])]
-            } else {
-                &[
-                    ("Top left", &[0]),
-                    ("Top right", &[1]),
-                    ("Bottom left", &[2]),
-                    ("Bottom right", &[3]),
-                ]
-            };
-            for (label, slots) in labels {
-                if let Some(c) = color_row(ui, label, corners[slots[0]]) {
-                    open.edit_pane(&name, |e| {
-                        for &s in *slots {
-                            e.colors[s] = Some(c);
-                        }
-                    });
-                }
-            }
-            let Some(m) = material.and_then(|m| open.base.materials.get(m)).cloned() else {
-                return;
-            };
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!("Material {}", m.name))
-                    .family(FontFamily::Name(MEDIUM.into())),
-            );
-            if open
-                .base
-                .materials
-                .iter()
-                .filter(|x| x.name == m.name)
-                .count()
-                > 1
-            {
-                ui.label(
-                    RichText::new("Another material has this name, so it cannot be changed.")
-                        .color(p.warn),
-                );
-                return;
-            }
-            if m.stages.is_empty() {
-                if let Some(c) = color_row(ui, "Black", m.black) {
-                    open.edit_material(&m.name, 0, c);
-                }
-                if let Some(c) = color_row(ui, "White", m.colors[0]) {
-                    open.edit_material(&m.name, 1, c);
-                }
-            } else {
-                for i in 0..6 {
-                    if let Some(c) = color_row(ui, &format!("Constant {}", i + 1), m.colors[i]) {
-                        open.edit_material(&m.name, i + 1, c);
-                    }
-                }
-            }
-        });
-}
-
-fn info_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
-    let mut again = false;
-    if let Some(open) = pane.open.as_mut() {
-        ui.label(format!("Canvas {}×{}", open.base.width, open.base.height));
-        ui.label(count(open.base.panes.len(), "pane", "panes"));
-        ui.label(count(open.base.materials.len(), "material", "materials"));
-        ui.add_space(6.0);
-        let mut lines = open.base.approximations(&open.assets);
-        if open.drawing.as_ref().is_some_and(|d| d.cut_short) {
-            lines.push("It takes too much work to draw it all".to_string());
-        }
-        if !lines.is_empty() {
-            ui.label(RichText::new("Drawn approximately").family(FontFamily::Name(MEDIUM.into())));
-            for line in lines {
-                ui.label(RichText::new(line).color(p.on_surface_variant));
-            }
-            ui.add_space(6.0);
-        }
-        if !open.base.fonts.is_empty() {
-            ui.label(RichText::new("Fonts").family(FontFamily::Name(MEDIUM.into())));
-            for f in &open.base.fonts {
-                let there = open.assets.fonts.contains_key(&f.to_ascii_lowercase());
-                ui.label(if there {
-                    f.clone()
-                } else {
-                    format!("{f} (not in the project)")
-                });
-            }
-            ui.add_space(6.0);
-        }
-        ui.label(RichText::new("Images").family(FontFamily::Name(MEDIUM.into())));
-        let names = open.base.images.clone();
-        egui::ScrollArea::vertical()
-            .id_salt("layout-images")
-            .max_height(ui.available_height() - 48.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for name in names {
-                    ui.horizontal(|ui| {
-                        let facts = open
-                            .assets
-                            .images
-                            .get(&name.to_ascii_lowercase())
-                            .map_or("missing".to_string(), |i| {
-                                format!("{}×{}", i.width, i.height)
-                            });
-                        ui.label(format!("{name}  {facts}"));
-                        if ui
-                            .small_button("Show")
-                            .on_hover_text("Show this image in the Files view's Images tab")
-                            .clicked()
-                        {
-                            open.show_images = true;
-                            open.go_to_image = Some(name.clone());
-                        }
-                    });
-                }
-            });
-        ui.add_space(6.0);
-        if ui
-            .add(outlined(p, "Read again"))
-            .on_hover_text("Read the file again: changed images show on the layout")
-            .clicked()
-        {
-            again = true;
-        }
-    }
-    if again {
-        pane.read_again();
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use egui_kittest::kittest::Queryable;
 
     use super::super::tests::{Fixture, fixture, harness, state_at};
@@ -1164,7 +701,7 @@ mod tests {
         layout_bytes,
     };
 
-    const ARCHIVE: &str = "0000/romfs/Layout/menu.arc";
+    pub(crate) const ARCHIVE: &str = "0000/romfs/Layout/menu.arc";
     const ALONE: &str = "0000/romfs/Layout/plain.arc";
 
     fn screen(name: &'static str) -> Vec<u8> {
@@ -1173,7 +710,7 @@ mod tests {
         layout_bytes([40.0, 20.0], &[], &[], &[TestMaterial::plain("mat")], &root)
     }
 
-    fn with_layouts(f: &Fixture) {
+    pub(crate) fn with_layouts(f: &Fixture) {
         let project = f.dir.path().join("project");
         let fade: TestCurve = (0, 16, 2, vec![(0.0, 255.0, 0.0), (10.0, 0.0, 0.0)]);
         let anim = anim_bytes(
@@ -1200,7 +737,7 @@ mod tests {
         }
     }
 
-    fn opened(f: &Fixture) -> egui_kittest::Harness<'static, GuiState> {
+    pub(crate) fn opened(f: &Fixture) -> egui_kittest::Harness<'static, GuiState> {
         with_layouts(f);
         let mut harness = harness(state_at(f, "project/"));
         harness.get_by_label("Files (F)").click();
@@ -1211,7 +748,7 @@ mod tests {
     }
 
     /// Whether the node labelled `label`, scrolled into view, lies above the bottom bar.
-    fn reachable(h: &mut egui_kittest::Harness<'static, GuiState>, label: &str) -> bool {
+    pub(crate) fn reachable(h: &mut egui_kittest::Harness<'static, GuiState>, label: &str) -> bool {
         h.get_by_label(label).scroll_to_me();
         h.run();
         let bar = h
@@ -1221,35 +758,13 @@ mod tests {
         h.get_by_label(label).rect().bottom() <= bar
     }
 
-    #[test]
-    fn the_expert_view_reaches_save_in_a_small_window() {
-        let f = fixture();
-        with_layouts(&f);
-        let mut h = super::super::tests::harness_sized(
-            state_at(&f, "project/"),
-            0.25,
-            eframe::egui::vec2(1024.0, 700.0),
-        );
-        h.get_by_label("Files (F)").click();
-        h.run();
-        h.get_by_label("menu.arc").click();
-        h.run();
-        h.get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        h.run();
-        assert!(h.state().open.as_ref().unwrap().expert);
-        h.get_by_label("Edit").click();
-        h.run();
-        assert!(reachable(&mut h, "Save to project"));
-    }
-
-    fn pane<'a>(
+    pub(crate) fn pane<'a>(
         h: &'a mut egui_kittest::Harness<'static, GuiState>,
     ) -> &'a mut crate::layout::LayoutPane {
         &mut h.state_mut().layout_panes[0]
     }
 
-    fn file(f: &Fixture, rel: &str) -> Vec<u8> {
+    pub(crate) fn file(f: &Fixture, rel: &str) -> Vec<u8> {
         std::fs::read(f.dir.path().join("project").join(rel)).unwrap()
     }
 
@@ -1282,18 +797,6 @@ mod tests {
         h.run();
         assert!(h.query_by_label("Layout part").is_none());
         h.get_by_label("1 texture, Layout images");
-    }
-
-    #[test]
-    fn a_click_in_the_expert_picture_chooses_the_pane() {
-        let f = fixture();
-        let mut h = opened(&f);
-        h.get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        h.run();
-        h.get_by_label("The layout's picture").click();
-        h.run();
-        assert_eq!(pane(&mut h).open.as_ref().unwrap().pane, Some(1));
     }
 
     #[test]
@@ -1330,45 +833,6 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_written_before_saving_and_restore_brings_it_back() {
-        let f = fixture();
-        let mut h = opened(&f);
-        let before = file(&f, ARCHIVE);
-        {
-            let p = pane(&mut h);
-            p.expert = true;
-            let open = p.open.as_mut().unwrap();
-            open.tab = crate::layout::Tab::Edit;
-            open.pane = Some(1);
-            open.edit_pane("back", |e| e.alpha = Some(0));
-        }
-        h.run();
-        assert_eq!(file(&f, ARCHIVE), before);
-        let open = pane(&mut h).open.as_ref().unwrap();
-        assert_eq!(
-            open.drawing.as_ref().unwrap().image.get(5, 5)[3],
-            0,
-            "it shows"
-        );
-        h.get_by_label("Save to project").click();
-        h.run();
-        assert_ne!(file(&f, ARCHIVE), before);
-        let open = pane(&mut h).open.as_ref().unwrap();
-        assert!(!open.unsaved() && open.changed);
-        assert_eq!(open.base.panes[1].alpha, 0, "as saved");
-        assert_eq!(open.pane, Some(1), "the pane stays chosen");
-        h.get_all_by_label("Restore original")
-            .last()
-            .unwrap()
-            .click();
-        h.run();
-        assert_eq!(file(&f, ARCHIVE), before);
-        let open = pane(&mut h).open.as_ref().unwrap();
-        assert_eq!(open.base.panes[1].alpha, 255);
-        assert!(matches!(open.status, Some(Status::Info(_))));
-    }
-
-    #[test]
     fn discard_forgets_what_is_not_saved() {
         let f = fixture();
         let mut h = opened(&f);
@@ -1402,40 +866,6 @@ mod tests {
         assert_eq!(open.chosen, 1);
         assert_eq!(open.base.panes[1].alpha, 9);
         assert!(!open.unsaved());
-    }
-
-    #[test]
-    fn every_expert_tab_draws() {
-        let f = fixture();
-        let mut h = opened(&f);
-        pane(&mut h).expert = true;
-        h.run();
-        for (tab, shows) in [
-            ("Tree", "back  picture"),
-            (
-                "Edit",
-                "Click a pane in the picture or the Tree to change it.",
-            ),
-            ("Info", "Canvas 40×20"),
-            ("View", "Outlines of the panes"),
-        ] {
-            h.get_all_by_label(tab).last().unwrap().click();
-            h.run();
-            h.get_by_label(shows);
-        }
-    }
-
-    #[test]
-    fn show_in_the_info_tab_goes_to_the_images() {
-        let f = fixture();
-        let mut h = opened(&f);
-        {
-            let open = pane(&mut h).open.as_mut().unwrap();
-            open.show_images = true;
-            open.go_to_image = Some("button.bclim".into());
-        }
-        h.run();
-        h.get_by_label("1 texture, Layout images");
     }
 
     #[test]
@@ -1696,7 +1126,7 @@ mod tests {
         assert!(h.query_by_label("plain.arc").is_none(), "no images in it");
     }
 
-    const SCREENS: &str = "0000/romfs/Layout/screens.arc";
+    pub(crate) const SCREENS: &str = "0000/romfs/Layout/screens.arc";
 
     /// A layout of `size` with one picture pane `pane` in the middle showing `image`.
     fn one_picture(size: [f32; 2], pane: &'static str, image: &str, half: [f32; 2]) -> Vec<u8> {
@@ -1741,7 +1171,7 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
     }
 
-    fn screens(f: &Fixture) -> egui_kittest::Harness<'static, GuiState> {
+    pub(crate) fn screens(f: &Fixture) -> egui_kittest::Harness<'static, GuiState> {
         with_screens(f);
         let mut h = super::super::tests::harness_sized(
             state_at(f, "project/"),
@@ -1755,7 +1185,10 @@ mod tests {
         h
     }
 
-    fn click_at(h: &mut egui_kittest::Harness<'static, GuiState>, pos: eframe::egui::Pos2) {
+    pub(crate) fn click_at(
+        h: &mut egui_kittest::Harness<'static, GuiState>,
+        pos: eframe::egui::Pos2,
+    ) {
         h.hover_at(pos);
         for pressed in [true, false] {
             h.event(eframe::egui::Event::PointerButton {

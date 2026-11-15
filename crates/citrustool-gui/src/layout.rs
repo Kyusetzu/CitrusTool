@@ -10,9 +10,14 @@ use std::time::{Instant, SystemTime};
 
 use citrus_core::output::{WriteOptions, lies_inside, write_file_atomic};
 use citrustool_texture::apng::{encode_apng, encode_png};
+use citrustool_texture::darc::DarcFile;
+use citrustool_texture::inspect::Section;
+use citrustool_texture::layout::Blend;
 use citrustool_texture::layout::{self, Layout, PaneKind};
-use citrustool_texture::layout_anim::{LayoutAnim, Tag};
-use citrustool_texture::layout_draw::{Assets, Drawing, draw, pane_corners};
+use citrustool_texture::layout_anim::{Curve, CurveKind, LayoutAnim, Tag};
+use citrustool_texture::layout_draw::{
+    Assets, Drawing, MaterialRow, PaneRow, draw, pane_corners, tables,
+};
 use citrustool_texture::layout_patch::{self, LayoutEdit, MaterialEdit, PaneEdit};
 use citrustool_texture::layout_project::AnimEntry;
 use citrustool_texture::pica::Rgba;
@@ -30,10 +35,227 @@ pub const FRAMES_PER_SECOND: f32 = 60.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
     #[default]
-    View,
-    Tree,
-    Edit,
-    Info,
+    Layout,
+    Animations,
+    Tables,
+    File,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 4] = [Tab::Layout, Tab::Animations, Tab::Tables, Tab::File];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Layout => "Layout",
+            Tab::Animations => "Animations",
+            Tab::Tables => "Tables",
+            Tab::File => "File",
+        }
+    }
+
+    /// The tab `step` places on, round the end.
+    pub fn step(self, step: isize) -> Tab {
+        let at = Tab::ALL.iter().position(|t| *t == self).unwrap_or(0) as isize;
+        let n = Tab::ALL.len() as isize;
+        Tab::ALL[(at + step).rem_euclid(n) as usize]
+    }
+}
+
+/// One curve of the chosen animation: what it moves, and how.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Track {
+    /// The pane or material it moves.
+    pub owner: String,
+    pub is_material: bool,
+    pub tag: Tag,
+    pub curve: Curve,
+}
+
+const CORNERS: [&str; 4] = ["top left", "top right", "bottom left", "bottom right"];
+const CHANNELS: [&str; 4] = ["red", "green", "blue", "alpha"];
+
+impl Track {
+    /// The tag's magic, as in the file.
+    pub fn code(&self) -> &'static str {
+        match self.tag {
+            Tag::Pane => "CLPA",
+            Tag::Visible => "CLVI",
+            Tag::VertexColor => "CLVC",
+            Tag::MaterialColor => "CLMC",
+            Tag::MapTransform => "CLTS",
+            Tag::MapImage => "CLTP",
+        }
+    }
+
+    /// The field the curve moves, in words.
+    pub fn target(&self) -> String {
+        let t = usize::from(self.curve.target);
+        let map = self.curve.index;
+        let indexed = |names: &[&str]| names.get(t).map_or(format!("field {t}"), |n| n.to_string());
+        match self.tag {
+            Tag::Pane => indexed(&[
+                "x", "y", "z", "turn x", "turn y", "turn z", "scale x", "scale y", "width",
+                "height",
+            ]),
+            Tag::Visible => "visible".to_string(),
+            Tag::VertexColor if t == 16 => "alpha".to_string(),
+            Tag::VertexColor => match (CORNERS.get(t / 4), CHANNELS.get(t % 4)) {
+                (Some(corner), Some(channel)) => format!("{corner} {channel}"),
+                _ => format!("field {t}"),
+            },
+            Tag::MaterialColor => {
+                let slot = if t / 4 == 0 {
+                    "black".to_string()
+                } else {
+                    format!("colour {}", t / 4)
+                };
+                format!("{slot} {}", CHANNELS[t % 4])
+            }
+            Tag::MapTransform => format!(
+                "map {map} {}",
+                indexed(&["move x", "move y", "turn", "scale x", "scale y"])
+            ),
+            Tag::MapImage => format!("map {map} image"),
+        }
+    }
+
+    /// "Hermite, 2 keys".
+    pub fn kind_and_keys(&self) -> String {
+        let kind = match self.curve.kind {
+            CurveKind::Step => "Step",
+            CurveKind::Hermite => "Hermite",
+        };
+        let keys = self.curve.keys.len();
+        format!("{kind}, {keys} {}", if keys == 1 { "key" } else { "keys" })
+    }
+
+    /// A value of this curve in words: an image's name, yes or no, or the number.
+    pub fn value_text(&self, value: f32, images: &[String]) -> String {
+        match self.tag {
+            Tag::MapImage => images
+                .get(value as usize)
+                .cloned()
+                .unwrap_or_else(|| format!("image {value}")),
+            Tag::Visible => if value != 0.0 { "yes" } else { "no" }.to_string(),
+            _ => number_text(value),
+        }
+    }
+}
+
+/// A number with at most two decimals, trailing zeros left out.
+pub fn number_text(value: f32) -> String {
+    let text = format!("{value:.2}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" {
+        "0".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Every curve of `anim`, pane by pane and material by material, as in the file.
+pub fn tracks(anim: &LayoutAnim) -> Vec<Track> {
+    anim.contents
+        .iter()
+        .flat_map(|c| {
+            c.tags.iter().flat_map(move |(tag, curves)| {
+                curves.iter().map(move |curve| Track {
+                    owner: c.name.clone(),
+                    is_material: c.is_material,
+                    tag: *tag,
+                    curve: curve.clone(),
+                })
+            })
+        })
+        .collect()
+}
+
+/// The panes' table's columns.
+pub const PANE_COLUMNS: [&str; 8] = [
+    "Name", "Kind", "Parent", "Position", "Size", "Alpha", "Visible", "Material",
+];
+/// The materials' table's columns.
+pub const MATERIAL_COLUMNS: [&str; 6] = ["Name", "Images", "Colours", "Blend", "Stages", "Panes"];
+
+/// How a table is sorted: by a column, ascending or not; None keeps the file's order.
+pub type Sort = Option<(usize, bool)>;
+
+fn text_order(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_lowercase()
+        .cmp(&b.to_lowercase())
+        .then_with(|| a.cmp(b))
+}
+
+fn number_order(a: &[f32], b: &[f32]) -> std::cmp::Ordering {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x.total_cmp(y))
+        .find(|o| o.is_ne())
+        .unwrap_or(std::cmp::Ordering::Equal)
+}
+
+/// Sorts `rows` (stably, so equal ones keep the file's order).
+pub fn sort_panes(rows: &mut [PaneRow], sort: Sort) {
+    let Some((column, ascending)) = sort else {
+        return;
+    };
+    rows.sort_by(|a, b| {
+        let o = match column {
+            0 => text_order(&a.name, &b.name),
+            1 => text_order(a.kind, b.kind),
+            2 => text_order(
+                a.parent.as_deref().unwrap_or(""),
+                b.parent.as_deref().unwrap_or(""),
+            ),
+            3 => number_order(&a.position, &b.position),
+            4 => number_order(&a.size, &b.size),
+            5 => a.alpha.cmp(&b.alpha),
+            6 => a.visible.cmp(&b.visible),
+            _ => text_order(
+                a.material.as_deref().unwrap_or(""),
+                b.material.as_deref().unwrap_or(""),
+            ),
+        };
+        if ascending { o } else { o.reverse() }
+    });
+}
+
+/// A blend in words.
+pub fn blend_word(blend: Option<Blend>) -> &'static str {
+    match blend.map(|b| b.op) {
+        None => "none",
+        Some(0) => "off",
+        Some(1) => "add",
+        Some(2) => "subtract",
+        Some(3) => "reverse subtract",
+        Some(_) => "other",
+    }
+}
+
+/// Sorts `rows` (stably).
+pub fn sort_materials(rows: &mut [MaterialRow], sort: Sort) {
+    let Some((column, ascending)) = sort else {
+        return;
+    };
+    rows.sort_by(|a, b| {
+        let o = match column {
+            0 => text_order(&a.name, &b.name),
+            1 => text_order(&a.textures.join(", "), &b.textures.join(", ")),
+            2 => a.black.cmp(&b.black).then(a.colors.cmp(&b.colors)),
+            3 => blend_word(a.blend).cmp(blend_word(b.blend)),
+            4 => a.stages.cmp(&b.stages),
+            _ => a.panes.cmp(&b.panes),
+        };
+        if ascending { o } else { o.reverse() }
+    });
+}
+
+/// What the File tab shows, read once when first shown.
+pub struct FileFacts {
+    /// The archive's members (or why they cannot be listed).
+    pub members: Result<Vec<DarcFile>, String>,
+    /// The chosen layout's sections.
+    pub sections: Vec<Section>,
 }
 
 /// What shows behind the layout.
@@ -229,6 +451,16 @@ pub struct OpenLayout {
     pub thumbs: Vec<Option<egui::TextureHandle>>,
     /// The images of the layouts shown, made again when they change.
     listed: Option<Vec<(String, Vec<Screen>)>>,
+    /// The chosen animation's curves, made when it is chosen, and the one looked at.
+    pub tracks: Vec<Track>,
+    pub track: Option<usize>,
+    /// The panes and materials as sorted table rows, made again when the layout or a sort
+    /// changes.
+    rows: Option<(Vec<PaneRow>, Vec<MaterialRow>)>,
+    pub pane_sort: Sort,
+    pub material_sort: Sort,
+    /// What the File tab shows, read when first shown.
+    pub file: Option<FileFacts>,
 }
 
 /// One project's layouts.
@@ -276,6 +508,7 @@ impl OpenLayout {
             .and_then(|bytes| layout::read(&bytes));
         self.dirty = true;
         self.listed = None;
+        self.rows = None;
         match result {
             Ok(base) => {
                 self.base = base;
@@ -346,6 +579,8 @@ impl OpenLayout {
     /// Plays nothing, or the animation at `index` from its start.
     pub fn choose_anim(&mut self, textures: &TextureProject, index: Option<usize>) {
         self.anim = None;
+        self.tracks.clear();
+        self.track = None;
         self.frame = 0.0;
         self.playing = false;
         self.last_tick = None;
@@ -357,6 +592,7 @@ impl OpenLayout {
         match textures.layout_anim(&self.path, &entry.member) {
             Ok(anim) => {
                 self.looped = anim.looped;
+                self.tracks = tracks(&anim);
                 self.anim = Some((index, Arc::new(anim)));
             }
             Err(err) => {
@@ -442,6 +678,38 @@ impl OpenLayout {
             self.listed = Some(out);
         }
         self.listed.as_deref().unwrap_or_default()
+    }
+
+    /// The panes and materials as table rows, sorted as chosen; made again only on a change.
+    pub fn tables(&mut self) -> &(Vec<PaneRow>, Vec<MaterialRow>) {
+        if self.rows.is_none() {
+            let (mut panes, mut materials) = tables(&self.base);
+            sort_panes(&mut panes, self.pane_sort);
+            sort_materials(&mut materials, self.material_sort);
+            self.rows = Some((panes, materials));
+        }
+        self.rows.get_or_insert_default()
+    }
+
+    /// Sorts a table by `column`: ascending first, then descending, then ascending again.
+    pub fn sort_by(&mut self, materials: bool, column: usize) {
+        let sort = if materials {
+            &mut self.material_sort
+        } else {
+            &mut self.pane_sort
+        };
+        *sort = match *sort {
+            Some((c, true)) if c == column => Some((c, false)),
+            _ => Some((column, true)),
+        };
+        self.rows = None;
+    }
+
+    /// One frame on (or back), from the whole frame shown; playing stops.
+    pub fn step_frame(&mut self, by: f32) {
+        self.play(false);
+        let frame = self.frame.floor() + by;
+        self.set_frame(frame);
     }
 
     /// The layout as shown now, the animation applied.
@@ -688,7 +956,7 @@ impl LayoutPane {
             dirty: true,
             worker: None,
             pane: None,
-            tab: Tab::View,
+            tab: Tab::Layout,
             outlines: false,
             bounding: false,
             background: Background::Checkers,
@@ -703,6 +971,12 @@ impl LayoutPane {
             images: self.textures.images(path).unwrap_or_default(),
             thumbs: Vec::new(),
             listed: None,
+            tracks: Vec::new(),
+            track: None,
+            rows: None,
+            pane_sort: None,
+            material_sort: None,
+            file: None,
         };
         open.thumbs = open.images.iter().map(|_| None).collect();
         open.screens = sizes
@@ -732,6 +1006,7 @@ impl LayoutPane {
             );
             open.show_images = old.show_images;
             open.filter = old.filter.clone();
+            (open.pane_sort, open.material_sort) = (old.pane_sort, old.material_sort);
             if open.status.is_none() {
                 open.status = old.status.clone();
             }
@@ -744,6 +1019,7 @@ impl LayoutPane {
                 if at.is_some() {
                     open.choose_anim(&self.textures, at);
                     open.frame = old.frame.min(open.frames());
+                    open.track = old.track.filter(|&t| t < open.tracks.len());
                 }
             }
         }
@@ -814,6 +1090,10 @@ impl LayoutPane {
                 (open.bytes, open.base, open.anims) = (bytes, base, anims);
                 open.chosen = chosen;
                 open.anim = None;
+                open.tracks.clear();
+                open.track = None;
+                open.rows = None;
+                open.file = None;
                 open.frame = 0.0;
                 open.playing = false;
                 open.pane = None;
@@ -902,6 +1182,21 @@ impl LayoutPane {
             Ok(()) => Status::Info(format!("Saved {}", target.display())),
             Err(err) => Status::Error(format!("Not saved: {err}")),
         });
+    }
+
+    /// What the File tab shows, read once per file read.
+    pub fn file_facts(&mut self) -> Option<&FileFacts> {
+        let open = self.open.as_mut()?;
+        if open.file.is_none() {
+            open.file = Some(FileFacts {
+                members: self
+                    .textures
+                    .layout_members(&open.path)
+                    .map_err(|e| e.to_string()),
+                sections: citrustool_texture::inspect::sections(&open.bytes),
+            });
+        }
+        open.file.as_ref()
     }
 
     /// Picks the animation at `index`.

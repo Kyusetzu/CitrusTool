@@ -229,7 +229,7 @@ fn level_combo(
 }
 
 /// "1,234 B".
-fn bytes_text(n: usize) -> String {
+pub(super) fn bytes_text(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -242,7 +242,7 @@ fn bytes_text(n: usize) -> String {
 }
 
 /// A two-column grid of facts.
-fn facts(ui: &mut Ui, p: &Palette, id: &str, rows: &[(&str, String)]) {
+pub(super) fn facts(ui: &mut Ui, p: &Palette, id: &str, rows: &[(&str, String)]) {
     egui::Grid::new(id)
         .num_columns(2)
         .spacing([12.0, 4.0])
@@ -255,7 +255,7 @@ fn facts(ui: &mut Ui, p: &Palette, id: &str, rows: &[(&str, String)]) {
         });
 }
 
-fn heading(ui: &mut Ui, text: &str) {
+pub(super) fn heading(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).family(FontFamily::Name(MEDIUM.into())));
 }
 

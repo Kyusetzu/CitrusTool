@@ -162,13 +162,15 @@ fn section(name: impl Into<String>, offset: usize, size: usize) -> Section {
 
 /// The parts of a texture file, by offset: a BCLIM's pixels, CLIM header and `imag` block; a
 /// CGFX's header, blocks, texture dictionary, texture objects and each texture's pixels; a DARC's
-/// header, table, names and files. Any other file is one section, `file`; an empty one has none.
+/// header, table, names and files; a BCLYT's or BCLAN's header and sections. Any other file is one section, `file`; an empty one has none.
 /// Sections stay inside the file; a CGFX's dictionary and textures lie inside its blocks.
 pub fn sections(bytes: &[u8]) -> Vec<Section> {
     let mut out = if bytes.starts_with(b"darc") {
         darc_sections(bytes)
     } else if bytes.starts_with(b"CGFX") {
         cgfx_sections(bytes)
+    } else if bytes.starts_with(b"CLYT") || bytes.starts_with(b"CLAN") {
+        block_sections(bytes)
     } else if let (Ok(_), Some(footer)) = (clim::read(bytes), bytes.len().checked_sub(0x28)) {
         vec![
             section("pixels", 0, footer),
@@ -187,6 +189,27 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
         out.push(section("file", 0, bytes.len()));
     }
     out.sort_by_key(|s| (s.offset, std::cmp::Reverse(s.size)));
+    out
+}
+
+/// A BCLYT's or BCLAN's header and its sections, each named by its magic, as far as they fit.
+fn block_sections(b: &[u8]) -> Vec<Section> {
+    let header = b
+        .get(6..8)
+        .map_or(0, |h| usize::from(u16::from_le_bytes([h[0], h[1]])));
+    let mut out = vec![section("header", 0, header)];
+    let count = u32_at(b, 0x10).unwrap_or(0);
+    let mut at = header;
+    for _ in 0..count.min(b.len() / 8) {
+        let (Some(magic), Some(size)) = (b.get(at..at + 4), u32_at(b, at + 4)) else {
+            break;
+        };
+        if size < 8 || at.checked_add(size).is_none_or(|end| end > b.len()) {
+            break;
+        }
+        out.push(section(String::from_utf8_lossy(magic), at, size));
+        at += size;
+    }
     out
 }
 
@@ -353,6 +376,47 @@ mod tests {
             }
         }
         i
+    }
+
+    #[test]
+    fn layout_and_animation_sections_follow_their_headers() {
+        use crate::testing::{TestKind, TestMaterial, TestPane, anim_bytes, layout_bytes};
+        let mut root = TestPane::new("root", TestKind::Null, [20.0, 20.0]);
+        root.children.push(TestPane::picture("pic", [4.0, 4.0]));
+        let lyt = layout_bytes([20.0, 20.0], &[], &[], &[TestMaterial::plain("m")], &root);
+        let s = sections(&lyt);
+        let names: Vec<&str> = s.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names[0], "header");
+        assert_eq!(s[0].offset, 0);
+        assert!(
+            names.contains(&"lyt1") && names.contains(&"mat1"),
+            "{names:?}"
+        );
+        assert_eq!(
+            names.iter().filter(|n| **n == "pan1").count(),
+            1,
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&"pic1") && names.contains(&"pas1"),
+            "{names:?}"
+        );
+        let last = s.last().unwrap();
+        assert_eq!(
+            last.offset + last.size,
+            lyt.len(),
+            "the sections reach the end"
+        );
+        let anim = sections(&anim_bytes(5, false, &[], &[]));
+        assert!(anim.iter().any(|s| s.name == "pai1"), "{anim:?}");
+        // a section count that runs past the end keeps what fits
+        let mut cut = lyt.clone();
+        cut.truncate(lyt.len() - 4);
+        assert!(
+            sections(&cut)
+                .iter()
+                .all(|s| s.offset + s.size <= cut.len())
+        );
     }
 
     #[test]

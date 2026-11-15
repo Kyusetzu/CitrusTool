@@ -658,7 +658,7 @@ fn inline(
                 return false;
             };
             pane.choose(path);
-            super::layout::expert(ui, p, pane);
+            super::layout_expert::expert(ui, p, pane);
         }
         View::Texture => {
             let Some(pane) = state.texture_pane() else {

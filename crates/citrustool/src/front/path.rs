@@ -349,7 +349,7 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
         ),
         (View::Layout, true) => (
             "Layouts, expert",
-            "The expert view has the tabs View, Tree, Edit and Info. Edit changes position, size, opacity, visibility and colours of a pane, and Save to project writes the file. Whether the game shows a change is decided by the game.",
+            "The expert view has the tabs Layout, Animations, Tables and File. Layout holds the pane tree, the picture and the inspector, which changes position, size, opacity, visibility and colours of a pane until Save to project writes the file. Animations shows the keys on a timeline (Space plays), Tables lists every pane and material, and File shows the archive's members, the sections and the first bytes.",
         ),
         (View::Audio, false) => (
             "Audio",

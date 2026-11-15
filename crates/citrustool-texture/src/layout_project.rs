@@ -144,6 +144,12 @@ impl TextureProject {
             .ok_or_else(|| TextureError::NotTexture(format!("{path}::{inner}")))
     }
 
+    /// The archive's members, in its table's order; a packed archive's as unpacked.
+    pub fn layout_members(&self, path: &str) -> Result<Vec<darc::DarcFile>, TextureError> {
+        let (_, _, archive) = self.darc_of(path)?;
+        darc::files(&archive)
+    }
+
     /// The bytes of a member of the archive.
     pub fn layout_member(&self, path: &str, inner: &str) -> Result<Vec<u8>, TextureError> {
         let (_, _, archive) = self.darc_of(path)?;
@@ -329,6 +335,26 @@ mod tests {
             x: Some(x),
             ..PaneEdit::default()
         })
+    }
+
+    #[test]
+    fn layout_members_lists_the_unpacked_archive() {
+        let dir = sample();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let plain = p.layout_members(PLAIN).unwrap();
+        let packed = p.layout_members(PACKED).unwrap();
+        assert_eq!(plain, packed, "a packed archive lists what it holds");
+        let paths: Vec<&str> = plain.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"blyt/menu.bclyt"), "{paths:?}");
+        let archive = archive();
+        for f in &plain {
+            assert!(f.offset + f.size <= archive.len());
+        }
+        let layout = plain.iter().find(|f| f.path == "blyt/menu.bclyt").unwrap();
+        assert_eq!(
+            p.layout_member(PLAIN, "blyt/menu.bclyt").unwrap(),
+            archive[layout.offset..layout.offset + layout.size]
+        );
     }
 
     #[test]
