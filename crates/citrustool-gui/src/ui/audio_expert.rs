@@ -843,7 +843,7 @@ fn archive_file_facts(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
 }
 
 /// Up to `rows` lines of `per` bytes as hex and ASCII.
-fn hex_lines(ui: &mut Ui, bytes: &[u8], per: usize, rows: usize) {
+pub(super) fn hex_lines(ui: &mut Ui, bytes: &[u8], per: usize, rows: usize) {
     for (n, line) in bytes.chunks(per).take(rows).enumerate() {
         let hex: Vec<String> = line.iter().map(|b| format!("{b:02X}")).collect();
         let text: String = line

@@ -3,14 +3,15 @@
 //! Materials: each material's combiner, colours, maps, lighting and drawing, the colours and
 //! texture transforms editable, beside the view pointed at it and the chosen map's UV layout.
 //! Animation curves: the animations and their tracks by target, the chosen tracks' curves with
-//! the playhead and one track's keys, the animation's facts and the view at the frame. File: a
-//! mesh from an editor, the export for each model editor, and what the model is made of.
+//! the playhead and one track's keys, the animation's facts and the view at the frame. File: the
+//! file's sections and header, writing back with a mesh from an editor, the exports, the files
+//! that use it and the bytes it starts with.
 
 use eframe::egui::{self, FontFamily, RichText, TextureOptions, Ui};
 
 use super::expert::tab_bar;
 use super::model::{bytes, chip, combo, fit, group, status_line, target_box, transport, view};
-use super::texture_expert::{facts, heading};
+use super::texture_expert::{bytes_text, facts, heading};
 use super::{filled, outlined, segmented};
 use crate::model::{
     ALL_MODELS, AnimationExport, CURVE_POINTS, LISTED, ModelPane, OpenModel, Part, Tab,
@@ -75,40 +76,6 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bo
         Tab::Curves => curves(ui, p, pane, threads),
         Tab::File => file(ui, p, pane, &model, threads),
     }
-}
-
-/// Columns side by side, each `width` wide (the last takes what is left) and `height` high,
-/// each scrolling on its own.
-fn columns(
-    ui: &mut Ui,
-    salt: &str,
-    widths: &[f32],
-    height: f32,
-    mut draw: impl FnMut(usize, &mut Ui),
-) {
-    let gap = ui.spacing().item_spacing.x;
-    ui.horizontal_top(|ui| {
-        for (i, w) in widths.iter().enumerate() {
-            let w = if i + 1 == widths.len() {
-                ui.available_width()
-            } else {
-                w.min(ui.available_width() - gap)
-            }
-            .max(60.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(w, height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(w);
-                    egui::ScrollArea::vertical()
-                        .id_salt((salt, i))
-                        .max_height(height)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| draw(i, ui));
-                },
-            );
-        }
-    });
 }
 
 /// What the Scene tab asks for, done once it is drawn.
@@ -2447,27 +2414,42 @@ fn animation_facts(ui: &mut Ui, p: &Palette, open: &OpenModel) {
     );
 }
 
-/// Until the File tab of its own: a mesh from an editor, the export and what the model is made
-/// of.
+/// The file: its sections and header, writing back (with a mesh from an editor), the exports,
+/// the files that use it and the bytes it starts with.
 fn file(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads: bool) {
-    let height = ui.available_height() - 8.0;
-    let third = ui.available_width() / 3.0;
     let mut out = EditAction::default();
     let (mut export, mut again) = (false, false);
     let Some(open) = pane.open.as_mut() else {
         return;
     };
-    columns(
-        ui,
-        "model-file",
-        &[third, third, third],
-        height,
-        |i, ui| match i {
-            0 => out = mesh_import(ui, p, open, model),
-            1 => export = export_tab(ui, p, open),
-            _ => again = info_tab(ui, p, open, model),
-        },
-    );
+    egui::ScrollArea::vertical()
+        .id_salt("model-file")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.columns(2, |c| {
+                sections_table(&mut c[0], p, open);
+                again = header_facts(&mut c[1], p, open, model);
+            });
+            ui.add_space(12.0);
+            ui.columns(2, |c| {
+                heading(&mut c[0], "Writing back");
+                for line in [
+                    "Colour edits are patches, in the bytes they were read from.",
+                    "Meshes from glTF: same buffers or appended at the end of the file.",
+                    "Original kept for Restore, from the first change on.",
+                ] {
+                    c[0].add(egui::Label::new(line).wrap());
+                }
+                out = mesh_import(&mut c[0], p, open, model);
+                heading(&mut c[1], "Exports");
+                export = export_tab(&mut c[1], p, open);
+            });
+            ui.add_space(12.0);
+            used_by(ui, p, open);
+            ui.add_space(12.0);
+            heading(ui, "Bytes, start of file");
+            super::audio_expert::hex_lines(ui, &open.head, 16, 8);
+        });
     if export {
         pane.export_model();
     }
@@ -2475,6 +2457,131 @@ fn file(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads: 
         pane.again(threads);
     }
     apply(pane, out, threads);
+}
+
+/// The file's blocks and dictionaries: where each starts, its size and what it holds.
+fn sections_table(ui: &mut Ui, p: &Palette, open: &OpenModel) {
+    heading(ui, "Sections");
+    let dictionaries = open.sections.iter().filter(|s| s.count.is_some()).count();
+    let header = {
+        let head = &open.head;
+        let magic = head
+            .get(..4)
+            .filter(|m| m.iter().all(u8::is_ascii_graphic))
+            .map_or("no magic".into(), |m| {
+                String::from_utf8_lossy(m).into_owned()
+            });
+        match head.get(8..12) {
+            Some(v) => format!(
+                "{magic}, v0x{:08X}",
+                u32::from_le_bytes([v[0], v[1], v[2], v[3]])
+            ),
+            None => magic,
+        }
+    };
+    egui::Grid::new("model-file-sections")
+        .num_columns(4)
+        .spacing([16.0, 4.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for title in ["Block", "Offset", "Size", "Holds"] {
+                ui.label(RichText::new(title).color(p.on_surface_variant));
+            }
+            ui.end_row();
+            for s in &open.sections {
+                ui.label(RichText::new(&s.name).monospace());
+                ui.label(RichText::new(format!("0x{:X}", s.offset)).monospace());
+                ui.label(match s.size {
+                    Some(n) => format!("0x{n:X}, {}", bytes_text(n)),
+                    None => "not stated".into(),
+                });
+                let holds = match (s.name.as_str(), s.count) {
+                    (_, Some(n)) => n.to_string(),
+                    ("CGFX header", _) => header.clone(),
+                    ("DATA", _) => count(dictionaries, "dictionary", "dictionaries"),
+                    ("IMAG", _) => "texture data".into(),
+                    _ => "not a CGFX file this reads".into(),
+                };
+                ui.label(holds);
+                ui.end_row();
+            }
+        });
+}
+
+/// What the model is made of; whether "Read again" was pressed.
+fn header_facts(ui: &mut Ui, p: &Palette, open: &OpenModel, model: &Model) -> bool {
+    heading(ui, "Header");
+    let vertices: usize = model.meshes.iter().map(|m| m.positions.len()).sum();
+    let triangles: usize = model.meshes.iter().map(|m| m.triangles()).sum();
+    let mut pixels = 0usize;
+    for t in open.textures.map.values() {
+        pixels += t.levels.iter().map(|l| l.pixels.len() * 4).sum::<usize>();
+    }
+    let mut rows = vec![
+        ("Model", model.name.clone()),
+        ("Meshes", model.meshes.len().to_string()),
+        ("Vertices", vertices.to_string()),
+        ("Triangles", triangles.to_string()),
+        ("Bones", model.bones.len().to_string()),
+        ("Materials", model.materials.len().to_string()),
+        ("Shaders", open.shaders.to_string()),
+    ];
+    if let Some((lo, hi)) = model.bounds() {
+        rows.push((
+            "Bounds",
+            format!(
+                "{:.2} × {:.2} × {:.2}",
+                hi[0] - lo[0],
+                hi[1] - lo[1],
+                hi[2] - lo[2]
+            ),
+        ));
+    }
+    rows.push((
+        "Textures",
+        format!(
+            "{} loaded, {} KiB as RGBA",
+            open.textures.map.len(),
+            pixels / 1024
+        ),
+    ));
+    facts(ui, p, "model-file-header", &rows);
+    let missing = missing_textures(model, &open.textures);
+    if !missing.is_empty() {
+        group(ui, "Textures found nowhere");
+        for m in missing {
+            ui.label(RichText::new(format!("Missing: {m}")).color(p.warn));
+        }
+    }
+    ui.add_space(8.0);
+    ui.add(outlined(p, "Read again"))
+        .on_hover_text("Read the file and its textures from disk: after editing a texture, say")
+        .clicked()
+}
+
+/// The other files of the project that use this model: whose animations fit it, and which hold
+/// its textures.
+fn used_by(ui: &mut Ui, p: &Palette, open: &OpenModel) {
+    heading(ui, "Used by");
+    let mut lines: Vec<String> = Vec::new();
+    for info in open.animations.get(open.selected).into_iter().flatten() {
+        let line = format!("{}, animations", info.file);
+        if info.file != open.path && !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    for file in open.texture_files.get(open.selected).into_iter().flatten() {
+        lines.push(format!("{file}, textures"));
+    }
+    if lines.is_empty() {
+        ui.label(
+            RichText::new("No other file of this project is known to use this model.")
+                .color(p.on_surface_variant),
+        );
+    }
+    for line in lines {
+        ui.label(RichText::new(line).monospace());
+    }
 }
 
 /// A mesh from an editor: its options, the import shown before it is saved.
@@ -2997,62 +3104,6 @@ fn export_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> bool {
         .clicked()
 }
 
-/// What the model is made of; whether "Read again" was pressed.
-fn info_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) -> bool {
-    group(ui, &model.name);
-    let vertices: usize = model.meshes.iter().map(|m| m.positions.len()).sum();
-    let triangles: usize = model.meshes.iter().map(|m| m.triangles()).sum();
-    let mut lines = vec![
-        count(model.meshes.len(), "mesh", "meshes"),
-        count(vertices, "vertex", "vertices"),
-        count(triangles, "triangle", "triangles"),
-        count(model.bones.len(), "bone", "bones"),
-        count(model.materials.len(), "material", "materials"),
-    ];
-    if let Some((lo, hi)) = model.bounds() {
-        lines.push(format!(
-            "Size {:.2} × {:.2} × {:.2}",
-            hi[0] - lo[0],
-            hi[1] - lo[1],
-            hi[2] - lo[2]
-        ));
-    }
-    let mut pixels = 0usize;
-    for t in open.textures.map.values() {
-        pixels += t.levels.iter().map(|l| l.pixels.len() * 4).sum::<usize>();
-    }
-    lines.push(format!(
-        "{} loaded, {} KiB as RGBA",
-        count(open.textures.map.len(), "texture", "textures"),
-        pixels / 1024
-    ));
-    for line in lines {
-        ui.label(line);
-    }
-    let missing = missing_textures(model, &open.textures);
-    if !missing.is_empty() {
-        group(ui, "Textures found nowhere");
-        for m in missing {
-            ui.label(RichText::new(m).color(p.warn));
-        }
-    }
-    if !model.bones.is_empty() {
-        group(ui, "Bones");
-        for b in &model.bones {
-            let parent = b.parent.and_then(|p| model.bones.get(p));
-            let line = match parent {
-                Some(parent) => format!("{}, on {}", b.name, parent.name),
-                None => b.name.clone(),
-            };
-            ui.label(RichText::new(line).small());
-        }
-    }
-    ui.add_space(8.0);
-    ui.add(outlined(p, "Read again"))
-        .on_hover_text("Read the file and its textures from disk: after editing a texture, say")
-        .clicked()
-}
-
 #[cfg(test)]
 mod tests {
     use eframe::egui;
@@ -3277,7 +3328,7 @@ mod tests {
     }
 
     #[test]
-    fn the_expert_exports_for_the_chosen_editor() {
+    fn export_from_file_tab() {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_file(&mut harness);
@@ -3290,6 +3341,10 @@ mod tests {
         expert(&mut harness);
         harness.get_by_label("File").click();
         harness.run();
+        // under Exports, beside the target, format, options, moves and folder
+        for label in ["Exports", "Format", "Moves", "Folder"] {
+            harness.get_by_label(label);
+        }
         harness
             .get_all_by_label("Export")
             .last()
@@ -4551,5 +4606,150 @@ mod tests {
             .unwrap()
             .save(dir.join("stage7-model-curves.png"))
             .unwrap();
+    }
+
+    /// The model file open in the expert's File tab.
+    fn file_tab(f: &super::super::tests::Fixture) -> H {
+        let mut h = scene(f);
+        h.get_by_label("File").click();
+        h.run();
+        h
+    }
+
+    #[test]
+    fn file_tab_sections() {
+        let f = fixture();
+        let h = file_tab(&f);
+        for label in [
+            "Sections",
+            "Block",
+            "Offset",
+            "Size",
+            "Holds",
+            "CGFX header",
+            "DATA",
+            "Models",
+            "Textures",
+            "Materials",
+            "Header",
+            "Vertices",
+            "Triangles",
+            "Bones",
+            "Shaders",
+            "Writing back",
+            "Exports",
+            "Used by",
+        ] {
+            // a dictionary and a header row can share a name
+            assert!(h.query_all_by_label(label).next().is_some(), "{label}");
+        }
+        // the header's magic and revision, as the file states them
+        assert!(h.query_all_by_label_contains("CGFX, v0x").next().is_some());
+        // the sections are worked out once a read, not each frame
+        let open = open(&h);
+        assert_eq!(
+            open.sections,
+            citrustool_model::inspect::sections(&cgfx_model())
+        );
+        // what writing back does, said in words
+        for line in [
+            "Colour edits are patches",
+            "Meshes from glTF: same buffers or appended",
+            "Original kept for Restore",
+        ] {
+            assert!(
+                h.query_all_by_label_contains(line).next().is_some(),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn info_moved_to_the_file_tab() {
+        let f = fixture();
+        let h = file_tab(&f);
+        assert!(h.query_by_label("Read again").is_some());
+        assert!(h.query_all_by_label_contains("as RGBA").next().is_some());
+    }
+
+    #[test]
+    fn import_flow_moved() {
+        let f = fixture();
+        let mut h = file_tab(&f);
+        let path = f
+            .dir
+            .path()
+            .join("project")
+            .join(super::super::model::tests::FILE);
+        let before = std::fs::read(&path).unwrap();
+        // the options and the button before a mesh is chosen
+        for label in ["Up in the file", "Exported at scale", "Import mesh…"] {
+            assert!(h.query_by_label(label).is_some(), "{label}");
+        }
+        pending_import(&mut h, &f);
+        let (summary, bytes) = {
+            let pending = open(&h).pending.as_ref().unwrap();
+            (pending.summary.clone(), pending.bytes.clone())
+        };
+        assert!(h.query_by_label(&summary).is_some(), "the report shows");
+        h.get_by_label("Let go").click_accesskit();
+        h.run();
+        assert!(open(&h).pending.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        pending_import(&mut h, &f);
+        h.get_by_label("Save to project").click_accesskit();
+        h.run();
+        assert!(open(&h).pending.is_none(), "{:?}", open(&h).status);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the import's bytes");
+    }
+
+    #[test]
+    fn used_by_lists_animation_and_texture_files() {
+        use super::super::model::tests::{FILE, OTHER};
+        use citrustool_model::testing::{cgfx_animated, cgfx_textures_only};
+        let f = fixture();
+        let project = f.dir.path().join("project");
+        let skins = "0000/romfs/Model/skins.bcres";
+        for (file, bytes) in [
+            (FILE, cgfx_animated()),
+            (OTHER, cgfx_animated()),
+            (skins, cgfx_textures_only()),
+        ] {
+            let path = project.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let mut h = super::super::tests::harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        open_file(&mut h);
+        expert(&mut h);
+        h.get_by_label("File").click();
+        h.run();
+        assert!(
+            h.query_by_label(&format!("{OTHER}, animations")).is_some(),
+            "a file whose animations fit"
+        );
+        assert!(
+            h.query_by_label(&format!("{skins}, textures")).is_some(),
+            "a file holding its textures"
+        );
+        // the file itself is not listed
+        for kind in ["animations", "textures"] {
+            assert!(h.query_by_label(&format!("{FILE}, {kind}")).is_none());
+        }
+    }
+
+    #[test]
+    fn start_bytes_shown() {
+        let f = fixture();
+        let h = file_tab(&f);
+        assert!(h.query_by_label("Bytes, start of file").is_some());
+        assert!(
+            h.query_all_by_label_contains("0000  43 47 46 58 FF FE 14 00")
+                .next()
+                .is_some()
+        );
+        assert!(h.query_all_by_label_contains("CGFX").next().is_some());
     }
 }

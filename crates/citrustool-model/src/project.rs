@@ -45,6 +45,11 @@ pub struct TextureIndex {
 }
 
 impl TextureIndex {
+    /// The files holding the texture of this name, by path from the project's root.
+    pub fn files(&self, name: &str) -> &[String] {
+        self.by_name.get(name).map_or(&[], Vec::as_slice)
+    }
+
     /// The texture of the project whose name is most like this one, and a file that holds it; for a
     /// name found nowhere. At least half of it must match, from its start.
     pub fn similar(&self, name: &str) -> Option<(String, String)> {

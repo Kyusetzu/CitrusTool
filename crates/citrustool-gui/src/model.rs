@@ -261,7 +261,16 @@ pub struct Loaded {
     pub similar: Vec<(String, String, String)>,
     /// How many shader programs the file holds.
     pub shaders: usize,
+    /// The file's blocks and dictionaries.
+    pub sections: Vec<citrustool_model::inspect::Section>,
+    /// The start of the file's bytes.
+    pub head: Vec<u8>,
+    /// Per model, the other files of the project holding its textures.
+    pub texture_files: Vec<Vec<String>>,
 }
+
+/// How many bytes of the file's start the File tab shows.
+pub const HEAD: usize = 128;
 
 /// The most frames a turn of the turntable is written in; a slow one takes bigger steps.
 pub const MAX_TURN_FRAMES: usize = 1800;
@@ -469,6 +478,12 @@ pub struct OpenModel {
     /// textures and light tables read before is stale once it grows.
     pub reads: u64,
     pub shaders: usize,
+    /// The file's blocks and dictionaries, as last read.
+    pub sections: Vec<citrustool_model::inspect::Section>,
+    /// The start of the file's bytes, as last read.
+    pub head: Vec<u8>,
+    /// Per model, the other files of the project holding its textures.
+    pub texture_files: Vec<Vec<String>>,
     /// The part shown in the Scene tab's inspector.
     pub chosen: Option<Part>,
     /// The meshes the chosen bone moves, worked out once: the model (by its place in memory),
@@ -757,9 +772,28 @@ fn load(
         list.push(Model::joined(ALL_MODELS, &list));
     }
     let animations = list.iter().map(|m| known.for_model(m, path)).collect();
+    let texture_files = list
+        .iter()
+        .map(|m| {
+            let mut files: Vec<String> = Vec::new();
+            for name in m.texture_names() {
+                for file in found.files(&name) {
+                    if file != path && !files.contains(file) {
+                        files.push(file.clone());
+                    }
+                }
+            }
+            files.sort();
+            files
+        })
+        .collect();
     let shaders = models
         .shader_bytes(path)
         .map_or(0, |b| citrustool_model::shader::programs(&b).len());
+    // read once a read: the File tab shows them each frame
+    let bytes = models.read(path).unwrap_or_default();
+    let sections = citrustool_model::inspect::sections(&bytes);
+    let head = bytes[..bytes.len().min(HEAD)].to_vec();
     Ok(Loaded {
         models: list.into_iter().map(Arc::new).collect(),
         textures: Arc::new(textures),
@@ -768,6 +802,9 @@ fn load(
         cameras: known.cameras(path),
         similar,
         shaders,
+        sections,
+        head,
+        texture_files,
     })
 }
 
@@ -904,6 +941,9 @@ impl ModelPane {
             open.cameras = loaded.cameras;
             open.similar = loaded.similar;
             open.shaders = loaded.shaders;
+            open.sections = loaded.sections;
+            open.head = loaded.head;
+            open.texture_files = loaded.texture_files;
             open.changed = changed;
             open.influences = None;
             open.find_part(part);
@@ -1029,6 +1069,9 @@ impl ModelPane {
             sampled: 0,
             reads: 0,
             shaders: loaded.shaders,
+            sections: loaded.sections,
+            head: loaded.head,
+            texture_files: loaded.texture_files,
             chosen: None,
             influences: None,
             view_settings: false,
