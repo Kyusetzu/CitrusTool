@@ -4,9 +4,9 @@
 
 use std::cell::Cell;
 
+use crate::ModelError;
 use crate::bin::Reader;
 use crate::cgfx::{bad, data_block};
-use crate::ModelError;
 
 /// More keys or frames than any real curve: a broken count must not ask for all memory.
 const MAX_KEYS: usize = 1 << 20;
