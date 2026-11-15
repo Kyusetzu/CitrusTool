@@ -269,7 +269,7 @@ fn simple(
             }
         }
         Some(node) if !node.dir && is_texture(&node.path) => {
-            super::texture::pane(ui, p, state, &node.path)
+            super::texture::image_pane(ui, p, state, &node.path)
         }
         Some(node) if !node.dir && is_audio(&node.path) => {
             super::audio::pane(ui, p, state, &node.path)

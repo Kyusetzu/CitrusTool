@@ -441,6 +441,290 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     true
 }
 
+/// An image file's simple view: its stored sizes side by side, colour or alpha only, and
+/// Replace, Save, Save all sizes, Put the original back; a file of several images lists them on
+/// the left. Icons, fonts, particle images and banners keep [`pane`]. Returns false when the
+/// pane cannot open.
+pub(super) fn image_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
+    let Some(pane) = state.texture_pane() else {
+        return false;
+    };
+    pane.choose(path);
+    let holder = pane
+        .open
+        .as_ref()
+        .filter(|o| o.path == path)
+        .and_then(|o| o.holder);
+    if matches!(
+        holder,
+        Some(Holder::Font | Holder::Icon | Holder::PackedIcon | Holder::Ptcl | Holder::Banner)
+    ) {
+        return self::pane(ui, p, state, path);
+    }
+    if let Some((_, why)) = pane.load_error.clone().filter(|(f, _)| f == path) {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
+        ui.label(RichText::new(format!("These images cannot be read: {why}")).color(p.warn));
+        return true;
+    }
+    let Some(total) = pane.open.as_ref().map(|o| o.images.len()) else {
+        return true;
+    };
+    if total == 0 {
+        ui.label(RichText::new("This file has no images.").color(p.on_surface_variant));
+        return true;
+    }
+    if total > 1 {
+        let width = (ui.available_width() * 0.3).clamp(160.0, 260.0);
+        let height = ui.available_height();
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| image_list(ui, p, pane),
+            );
+            ui.separator();
+            ui.vertical(|ui| sizes_view(ui, p, pane));
+        });
+    } else {
+        sizes_view(ui, p, pane);
+    }
+    true
+}
+
+/// The list of a file's images: name, size, format.
+fn image_list(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
+    let Some(open) = pane.open.as_mut() else {
+        return;
+    };
+    let mut facts = vec![count(open.images.len(), "texture", "textures")];
+    if let Some(holder) = open.holder {
+        facts.push(holder_word(holder).to_string());
+    }
+    ui.label(RichText::new(facts.join(", ")).color(p.on_surface_variant));
+    ui.add_space(4.0);
+    let row = ui.spacing().interact_size.y;
+    let mut chosen = None;
+    egui::ScrollArea::vertical()
+        .id_salt(("texture-image-list", &open.path))
+        .auto_shrink([false, true])
+        .show_rows(ui, row, open.images.len(), |ui, range| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            for i in range {
+                let (entry, _) = &open.images[i];
+                let line = format!(
+                    "{}, {}×{}, {}",
+                    entry.name,
+                    entry.width,
+                    entry.height,
+                    entry.format.name()
+                );
+                if ui.selectable_label(open.selected == i, line).clicked() {
+                    chosen = Some(i);
+                }
+            }
+        });
+    if let Some(i) = chosen {
+        open.selected = i;
+        open.level = 0;
+    }
+}
+
+/// The selected image's GPU textures, one per stored size, made when the image or the switch
+/// changes.
+fn size_textures(ui: &Ui, pane: &mut TexturePane) -> Vec<egui::TextureHandle> {
+    let Some(key) = pane.open.as_ref().map(|o| (o.selected, o.alpha_only)) else {
+        return Vec::new();
+    };
+    let stale = pane
+        .open
+        .as_ref()
+        .is_some_and(|o| o.sizes.as_ref().is_none_or(|(k, _)| *k != key));
+    if stale {
+        let levels = pane.selected_levels();
+        let Some(open) = pane.open.as_mut() else {
+            return Vec::new();
+        };
+        let made = levels
+            .iter()
+            .enumerate()
+            .map(|(n, image)| {
+                ui.ctx().load_texture(
+                    format!("texture-size-{}-{key:?}-{n}", open.path),
+                    crate::texture::simple_view(image, key.1),
+                    egui::TextureOptions::NEAREST,
+                )
+            })
+            .collect();
+        open.sizes = Some((key, made));
+    }
+    pane.open
+        .as_ref()
+        .and_then(|o| o.sizes.as_ref())
+        .map(|(_, t)| t.clone())
+        .unwrap_or_default()
+}
+
+/// The chosen image: its sizes side by side, the switch, the note and the actions.
+fn sizes_view(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
+    let textures = size_textures(ui, pane);
+    let Some(open) = pane.open.as_mut() else {
+        return;
+    };
+    let Some((entry, _)) = open.images.get(open.selected) else {
+        return;
+    };
+    let entry = entry.clone();
+    let changed = open.changed;
+    let several = textures.len() > 1;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(&entry.name)
+                .family(FontFamily::Name(MEDIUM.into()))
+                .size(16.0),
+        );
+        let mut facts = format!("{}×{}, {}", entry.width, entry.height, entry.format.name());
+        if several {
+            facts.push_str(&format!(", {}", count(textures.len(), "size", "sizes")));
+        }
+        ui.label(RichText::new(facts).color(p.on_surface_variant));
+    });
+    ui.add_space(6.0);
+    let choices = [(false, "Colour"), (true, "Alpha only")];
+    if let Some(choice) = segmented(ui, p, &choices, Some(open.alpha_only)) {
+        open.alpha_only = choice;
+    }
+    ui.add_space(10.0);
+    if let Some(first) = textures.first() {
+        let gap = 20.0;
+        let h0 = first.size()[1] as f32;
+        let total: f32 = textures.iter().map(|t| t.size()[0] as f32).sum();
+        let room = ui.available_width() - gap * (textures.len() - 1) as f32;
+        // a small size's column is as wide as its label
+        let label = 96.0;
+        let first_try = room / total;
+        let extra: f32 = textures
+            .iter()
+            .map(|t| (label - t.size()[0] as f32 * first_try).max(0.0))
+            .sum();
+        let scale = ((room - extra) / total).min(300.0 / h0).clamp(0.01, 8.0);
+        let tallest = h0 * scale;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (n, texture) in textures.iter().enumerate() {
+                let [w, h] = texture.size().map(|v| v as f32 * scale);
+                ui.vertical(|ui| {
+                    // the pictures stand on one line, their labels under them
+                    let (rect, _) = ui
+                        .allocate_exact_size(egui::vec2(w.max(1.0), tallest), egui::Sense::hover());
+                    let picture = egui::Rect::from_min_size(
+                        egui::pos2(rect.left(), rect.bottom() - h),
+                        egui::vec2(w, h),
+                    );
+                    checkerboard(ui, p, picture);
+                    ui.painter().image(
+                        texture.id(),
+                        picture,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    ui.painter().rect_stroke(
+                        picture,
+                        0.0,
+                        egui::Stroke::new(1.0, p.outline_variant),
+                        egui::StrokeKind::Outside,
+                    );
+                    let [tw, th] = texture.size();
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Level {}, {tw}×{th}", n + 1))
+                                .small()
+                                .color(p.on_surface_variant),
+                        )
+                        .extend(),
+                    );
+                });
+            }
+        });
+    }
+    if several {
+        ui.add_space(8.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "The game keeps smaller copies for things far away. When you replace the \
+                     image, the smaller copies are made again from yours.",
+                )
+                .color(p.on_surface_variant),
+            )
+            .wrap(),
+        );
+    }
+    ui.add_space(10.0);
+    let (mut replace, mut save, mut save_all, mut restore) = (false, false, false, false);
+    ui.horizontal_wrapped(|ui| {
+        replace = ui
+            .add(filled(p, "Replace with a PNG"))
+            .on_hover_text(format!(
+                "Choose a PNG of {}×{}: it is stored as {}{}; the original is kept",
+                entry.width,
+                entry.height,
+                entry.format.name(),
+                if several {
+                    ", the smaller sizes made again from it"
+                } else {
+                    ""
+                }
+            ))
+            .clicked();
+        save = ui
+            .add(outlined(p, "Save as PNG"))
+            .on_hover_text("Write this image, full size, as a PNG file of your choice")
+            .clicked();
+        if several {
+            save_all = ui
+                .add(outlined(p, "Save all sizes"))
+                .on_hover_text("Write every size as its own PNG into a folder of your choice")
+                .clicked();
+        }
+        restore = ui
+            .add_enabled(changed, outlined(p, "Put the original back"))
+            .on_hover_text("Put this file back as unpacked")
+            .on_disabled_hover_text("Nothing in this file has changed yet")
+            .clicked();
+    });
+    let stem = entry.name.replace(['/', '\\'], "_");
+    if replace
+        && let Some(png) = rfd::FileDialog::new()
+            .add_filter("PNG", &["png"])
+            .pick_file()
+    {
+        pane.replace_png(&png);
+    }
+    if save
+        && let Some(out) = rfd::FileDialog::new()
+            .add_filter("PNG", &["png"])
+            .set_file_name(format!("{stem}.png"))
+            .save_file()
+    {
+        pane.save_png(&out);
+    }
+    if save_all && let Some(out) = rfd::FileDialog::new().pick_folder() {
+        pane.save_sizes(&out);
+    }
+    if restore {
+        pane.restore();
+    }
+    if let Some(result) = &pane.exported {
+        let (line, tone) = match result {
+            Status::Info(line) => (line, p.on_surface_variant),
+            Status::Error(line) => (line, p.warn),
+        };
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(line).color(tone)).wrap());
+    }
+}
+
 /// A font's characters: finding one, its widths, adding one.
 fn font_section(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, path: &str) {
     ui.add_space(6.0);
@@ -766,7 +1050,7 @@ fn level_name(entry: &citrustool_texture::project::TextureEntry, level: u32) -> 
 
 #[cfg(test)]
 mod tests {
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::super::tests::{Fixture, fixture, harness, state_at};
     use citrustool_texture::pica::Format;
@@ -822,10 +1106,11 @@ mod tests {
         harness.get_by_label("tree.bcres").click();
         harness.run();
         harness.get_by_label("2 textures, Model textures");
-        // the thumbnail's name and the selected texture's heading
-        assert_eq!(harness.query_all_by_label("bark").count(), 2);
-        harness.get_by_label("16×8, RGB565, 2 levels");
-        harness.get_by_label("Alpha");
+        // the list's row and the chosen image's heading
+        harness.get_by_label("bark, 16×8, RGB565");
+        harness.get_by_label("bark");
+        harness.get_by_label("16×8, RGB565, 2 sizes");
+        harness.get_by_label("Alpha only");
     }
 
     /// Whether the node labelled `label`, scrolled into view, lies above the bottom bar.
@@ -895,10 +1180,263 @@ mod tests {
         harness.run();
     }
 
+    fn open_expert(harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
+        harness.run();
+    }
+
     fn pane<'a>(
         harness: &'a egui_kittest::Harness<'static, crate::state::GuiState>,
     ) -> &'a crate::texture::TexturePane {
         &harness.state().texture_panes[0]
+    }
+
+    fn pane_mut<'a>(
+        harness: &'a mut egui_kittest::Harness<'static, crate::state::GuiState>,
+    ) -> &'a mut crate::texture::TexturePane {
+        &mut harness.state_mut().texture_panes[0]
+    }
+
+    /// A white PNG of `w`×`h` in the fixture's folder.
+    fn white_png(f: &Fixture, w: usize, h: usize) -> std::path::PathBuf {
+        let png = f.dir.path().join(format!("white-{w}x{h}.png"));
+        let image = citrustool_texture::pica::Rgba {
+            width: w,
+            height: h,
+            pixels: vec![[255, 255, 255, 255]; w * h],
+        };
+        citrustool_texture::folder::write_png(&png, &image).unwrap();
+        png
+    }
+
+    fn textures(f: &Fixture) -> citrustool_texture::project::TextureProject {
+        citrustool_texture::project::TextureProject::open(&f.dir.path().join("project")).unwrap()
+    }
+
+    fn size_ids(
+        harness: &egui_kittest::Harness<'static, crate::state::GuiState>,
+    ) -> Vec<eframe::egui::TextureId> {
+        let open = pane(harness).open.as_ref().unwrap();
+        open.sizes
+            .as_ref()
+            .unwrap()
+            .1
+            .iter()
+            .map(|t| t.id())
+            .collect()
+    }
+
+    #[test]
+    fn sizes_side_by_side_with_labels() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_model(&mut harness);
+        let one = harness.get_by_label("Level 1, 16×8").rect();
+        let two = harness.get_by_label("Level 2, 8×8").rect();
+        // side by side, the largest first, their labels on one line under the pictures
+        assert!(two.left() >= one.right());
+        assert!((two.bottom() - one.bottom()).abs() < 2.0);
+        harness.get_by_label("16×8, RGB565, 2 sizes");
+        harness.get_by_label_contains("made again from yours");
+        // uploaded once, not per frame
+        let ids = size_ids(&harness);
+        assert_eq!(ids.len(), 2);
+        harness.run();
+        harness.run();
+        assert_eq!(size_ids(&harness), ids);
+    }
+
+    #[test]
+    fn alpha_only_shows_alpha() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_model(&mut harness);
+        let before = size_ids(&harness);
+        harness.get_by_label("Alpha only").click();
+        harness.run();
+        assert!(pane(&harness).open.as_ref().unwrap().alpha_only);
+        assert_ne!(size_ids(&harness), before);
+        let image = citrustool_texture::pica::Rgba {
+            width: 2,
+            height: 1,
+            pixels: vec![[10, 20, 30, 40], [50, 60, 70, 200]],
+        };
+        let alpha = crate::texture::simple_view(&image, true);
+        assert_eq!(alpha.pixels[0], eframe::egui::Color32::from_gray(40));
+        assert_eq!(alpha.pixels[1], eframe::egui::Color32::from_gray(200));
+        let colour = crate::texture::simple_view(&image, false);
+        assert_eq!(
+            colour.pixels[1],
+            eframe::egui::Color32::from_rgba_unmultiplied(50, 60, 70, 200)
+        );
+        harness.get_by_label("Colour").click();
+        harness.run();
+        assert!(!pane(&harness).open.as_ref().unwrap().alpha_only);
+    }
+
+    #[test]
+    fn replace_keeps_format_size_and_levels() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_model(&mut harness);
+        // nothing is written before a click
+        assert!(!textures(&f).changed(MODEL));
+        let before = std::fs::read(f.dir.path().join("project").join(MODEL)).unwrap();
+        // a PNG of another size is refused, and says why
+        let wrong = white_png(&f, 8, 8);
+        pane_mut(&mut harness).replace_png(&wrong);
+        harness.run();
+        harness.get_by_label_contains("Not replaced");
+        harness.get_by_label_contains("scale it to 16×8");
+        assert_eq!(
+            std::fs::read(f.dir.path().join("project").join(MODEL)).unwrap(),
+            before
+        );
+        let png = white_png(&f, 16, 8);
+        pane_mut(&mut harness).replace_png(&png);
+        harness.run();
+        harness.get_by_label_contains("Replaced bark");
+        let textures = textures(&f);
+        let bark = textures
+            .entries(MODEL)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "bark")
+            .unwrap();
+        assert_eq!(
+            (bark.width, bark.height, bark.format, bark.levels),
+            (16, 8, Format::Rgb565, 2)
+        );
+        let levels = textures.levels(MODEL, "bark").unwrap();
+        assert_eq!(levels.len(), 2);
+        assert!(levels[1].pixels.iter().all(|p| *p == [255, 255, 255, 255]));
+        assert!(pane(&harness).open.as_ref().unwrap().changed);
+    }
+
+    #[test]
+    fn save_all_sizes_writes_one_png_per_level() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_model(&mut harness);
+        let out = f.dir.path().join("sizes");
+        pane_mut(&mut harness).save_sizes(&out);
+        harness.run();
+        let sizes: Vec<(usize, usize)> = ["bark_level1.png", "bark_level2.png"]
+            .iter()
+            .map(|n| {
+                let image = citrustool_texture::folder::read_png(&out.join(n)).unwrap();
+                (image.width, image.height)
+            })
+            .collect();
+        assert_eq!(sizes, [(16, 8), (8, 8)]);
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+        harness.get_by_label_contains("Saved 2 sizes");
+        // a second save leaves the PNGs there alone
+        pane_mut(&mut harness).save_sizes(&out);
+        harness.run();
+        harness.get_by_label_contains("already there");
+        let one = f.dir.path().join("bark.png");
+        pane_mut(&mut harness).save_png(&one);
+        let image = citrustool_texture::folder::read_png(&one).unwrap();
+        assert_eq!((image.width, image.height), (16, 8));
+        // saving writes nothing into the project
+        assert!(!textures(&f).changed(MODEL));
+    }
+
+    #[test]
+    fn put_the_original_back() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_model(&mut harness);
+        // offered, but not before there is something to put back
+        assert!(
+            harness
+                .get_by_label("Put the original back")
+                .accesskit_node()
+                .is_disabled()
+        );
+        let png = white_png(&f, 16, 8);
+        pane_mut(&mut harness).replace_png(&png);
+        harness.run();
+        assert!(textures(&f).changed(MODEL));
+        harness.get_by_label("Put the original back").click();
+        harness.run();
+        assert!(!textures(&f).changed(MODEL));
+        assert!(!pane(&harness).open.as_ref().unwrap().changed);
+    }
+
+    #[test]
+    fn several_images_list_and_choose() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_model(&mut harness);
+        harness.get_by_label("bark, 16×8, RGB565");
+        harness.get_by_label("leaf, 8×8, ETC1A4").click();
+        harness.run();
+        assert_eq!(pane(&harness).open.as_ref().unwrap().selected, 1);
+        harness.get_by_label("leaf");
+        harness.get_by_label("8×8, ETC1A4");
+        // a file of one image has no list
+        harness.get_by_label("menu.arc").click();
+        harness.run();
+        harness.get_by_label("button");
+        assert!(harness.query_by_label_contains("button,").is_none());
+        harness.get_by_label("Level 1, 8×8");
+    }
+
+    /// The simple image view at 1440 × 900 dark, one synthetic image of four sizes, to
+    /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_simple_image_view() {
+        use eframe::egui;
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let f = fixture();
+        with_textures(&f);
+        const SKY: &str = "0000/romfs/Texture/sky.bcres";
+        let file = f.dir.path().join("project").join(SKY);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            cgfx_bytes(&[("sky", 128, 64, Format::Rgba8, 4)], &[]),
+        )
+        .unwrap();
+        let textures = textures(&f);
+        let (entry, mut image) = textures.images(SKY).unwrap().remove(0);
+        for (i, px) in image.pixels.iter_mut().enumerate() {
+            let (x, y) = (i % 128, i / 128);
+            let sun = (x as i32 - 92).pow(2) + (y as i32 - 20).pow(2) < 150;
+            *px = if sun {
+                [250, 214, 120, 255]
+            } else {
+                [60 + y as u8, 120 + y as u8, 200, 255 - (x as u8)]
+            };
+        }
+        textures.replace(SKY, &[(entry, image)]).unwrap();
+        let mut state = super::super::tests::state_at(&f, "project/");
+        state.theme = egui::ThemePreference::Dark;
+        state.sync_form();
+        state.open_files(Some(SKY.into()));
+        state.tick();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
+            })
+            .build_ui_state(
+                |ui, state: &mut crate::state::GuiState| super::super::draw(ui, state),
+                state,
+            );
+        h.run();
+        h.render()
+            .unwrap()
+            .save(dir.join("stage5-image-simple.png"))
+            .unwrap();
     }
 
     #[test]
@@ -961,10 +1499,11 @@ mod tests {
     }
 
     #[test]
-    fn the_pane_exports_and_imports_this_file() {
+    fn the_expert_exports_and_imports_this_file() {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_model(&mut harness);
+        open_expert(&mut harness);
         harness.get_by_label("Export").click();
         harness.run();
         let folder = f.dir.path().join("project textures/tree.bcres");
@@ -992,7 +1531,9 @@ mod tests {
             super::super::tests::STALE
         );
         super::super::tests::make_stale(&mut harness);
-        harness.get_by_label("Restore original").click();
+        harness.get_by_label("Simple").click();
+        harness.run();
+        harness.get_by_label("Put the original back").click();
         harness.run();
         assert_ne!(
             super::super::tests::changed_files(&mut harness),
@@ -1005,22 +1546,21 @@ mod tests {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_model(&mut harness);
+        open_expert(&mut harness);
         harness.get_by_label("Import").click();
         harness.run();
         harness.get_by_label_contains("Export this file first");
     }
 
     #[test]
-    fn the_expert_view_exports_and_imports_too() {
+    fn the_file_export_and_import_live_in_the_expert_view() {
         let f = fixture();
         let mut harness = files_harness(&f);
         open_model(&mut harness);
-        assert_eq!(harness.query_all_by_label("Export").count(), 1);
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        harness.run();
-        // the expert view has its own, in place of the simple view's
+        // the simple image view has Save as PNG and Save all sizes instead
+        assert_eq!(harness.query_all_by_label("Export").count(), 0);
+        assert_eq!(harness.query_all_by_label("Import").count(), 0);
+        open_expert(&mut harness);
         assert!(harness.query_all_by_label("Zoom").next().is_some());
         assert_eq!(harness.query_all_by_label("Export").count(), 1);
         assert_eq!(harness.query_all_by_label("Import").count(), 1);
@@ -1045,7 +1585,7 @@ mod tests {
             pane(&harness).open.as_ref().unwrap().images[0].1.pixels[0],
             [255, 255, 255, 255]
         );
-        harness.get_by_label("Restore original").click();
+        harness.get_by_label("Put the original back").click();
         harness.run();
         assert!(
             !textures

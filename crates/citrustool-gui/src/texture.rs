@@ -68,6 +68,25 @@ pub fn view(image: &Rgba, channel: Channel) -> egui::ColorImage {
     egui::ColorImage::new([image.width, image.height], pixels)
 }
 
+/// `image` as the simple image view shows it: its colour with alpha (drawn on a checkerboard),
+/// or with `alpha_only` its alpha as grey.
+pub fn simple_view(image: &Rgba, alpha_only: bool) -> egui::ColorImage {
+    if alpha_only {
+        let alpha = citrustool_texture::inspect::channel(
+            image,
+            citrustool_texture::inspect::Channel::Alpha,
+        );
+        view(&alpha, Channel::Rgb)
+    } else {
+        view(image, Channel::Rgba)
+    }
+}
+
+/// `name` as a file name: no folders.
+fn file_stem(name: &str) -> String {
+    name.replace(['/', '\\'], "_")
+}
+
 /// The file whose textures the pane shows.
 pub struct OpenTextures {
     pub path: String,
@@ -80,6 +99,11 @@ pub struct OpenTextures {
     /// `channel` and `level`).
     pub pane_alpha: bool,
     pub pane_big: Option<((usize, bool), egui::TextureHandle)>,
+    /// The simple image view's switch: alpha as grey in place of the colour.
+    pub alpha_only: bool,
+    /// The simple image view's GPU textures, one per stored size, and what they show
+    /// (image, alpha only); made when that changes, not per frame.
+    pub sizes: Option<((usize, bool), Vec<egui::TextureHandle>)>,
     pub images: Vec<(TextureEntry, Rgba)>,
     pub selected: usize,
     pub channel: Channel,
@@ -182,6 +206,8 @@ impl TexturePane {
                     changed: self.textures.changed(path),
                     pane_alpha: true,
                     pane_big: None,
+                    alpha_only: false,
+                    sizes: None,
                     thumbs: images.iter().map(|_| None).collect(),
                     images,
                     selected: 0,
@@ -195,6 +221,7 @@ impl TexturePane {
                     open.selected = old.selected.min(open.images.len().saturating_sub(1));
                     (open.channel, open.zoom, open.level, open.pane_alpha) =
                         (old.channel, old.zoom, old.level, old.pane_alpha);
+                    open.alpha_only = old.alpha_only;
                 }
                 self.open = Some(open);
             }
@@ -223,6 +250,138 @@ impl TexturePane {
         }
         let levels = &open.levels.as_ref()?.1;
         levels.get(open.level as usize).or(levels.first()).cloned()
+    }
+
+    /// Every stored size of the selected image, the largest first.
+    pub fn selected_levels(&mut self) -> Vec<Rgba> {
+        let textures = &self.textures;
+        let Some(open) = self.open.as_mut() else {
+            return Vec::new();
+        };
+        let Some((entry, image)) = open.images.get(open.selected) else {
+            return Vec::new();
+        };
+        if entry.levels <= 1 {
+            return vec![image.clone()];
+        }
+        if open
+            .levels
+            .as_ref()
+            .is_none_or(|(i, _)| *i != open.selected)
+        {
+            let levels = textures.levels(&open.path, &entry.name).unwrap_or_default();
+            open.levels = Some((open.selected, levels));
+        }
+        match open.levels.as_ref() {
+            Some((_, levels)) if !levels.is_empty() => levels.clone(),
+            _ => vec![image.clone()],
+        }
+    }
+
+    /// Replaces the selected image with the PNG at `png`, which must have its size: the file
+    /// keeps the image's format and its number of sizes, the smaller ones made again from it.
+    pub fn replace_png(&mut self, png: &std::path::Path) {
+        let Some((path, entry)) = self.open.as_ref().and_then(|o| {
+            o.images
+                .get(o.selected)
+                .map(|(e, _)| (o.path.clone(), e.clone()))
+        }) else {
+            return;
+        };
+        let result = folder::read_png(png)
+            .map_err(|e| e.to_string())
+            .and_then(|image| {
+                if (image.width, image.height) != (entry.width, entry.height) {
+                    return Err(format!(
+                        "the PNG is {}×{}, {} is {}×{}: scale it to {}×{} first",
+                        image.width,
+                        image.height,
+                        entry.name,
+                        entry.width,
+                        entry.height,
+                        entry.width,
+                        entry.height
+                    ));
+                }
+                self.textures
+                    .replace(&path, &[(entry.clone(), image)])
+                    .map_err(|e| e.to_string())
+            });
+        self.exported = Some(match result {
+            Ok(()) => {
+                self.wrote = true;
+                if let Some(open) = self.open.as_mut() {
+                    open.stamp = None;
+                }
+                self.choose(&path);
+                let again = if entry.levels > 1 {
+                    ", its smaller sizes made again"
+                } else {
+                    ""
+                };
+                Status::Info(format!(
+                    "Replaced {} as {}{again}; Put the original back brings the file back",
+                    entry.name,
+                    entry.format.name()
+                ))
+            }
+            Err(err) => Status::Error(format!("Not replaced: {err}")),
+        });
+    }
+
+    /// Writes the selected image, full size, as the PNG at `out`.
+    pub fn save_png(&mut self, out: &std::path::Path) {
+        let Some(image) = self
+            .open
+            .as_ref()
+            .and_then(|o| o.images.get(o.selected).map(|(_, i)| i.clone()))
+        else {
+            return;
+        };
+        self.exported = Some(match folder::write_png(out, &image) {
+            Ok(()) => Status::Info(format!("Saved {}", out.display())),
+            Err(err) => Status::Error(format!("Not saved: {err}")),
+        });
+    }
+
+    /// Writes every stored size of the selected image into the folder `out`, one PNG each
+    /// ("bark_level1.png", …); PNGs of those names already there are left alone.
+    pub fn save_sizes(&mut self, out: &std::path::Path) {
+        let Some(name) = self
+            .open
+            .as_ref()
+            .and_then(|o| o.images.get(o.selected).map(|(e, _)| file_stem(&e.name)))
+        else {
+            return;
+        };
+        let levels = self.selected_levels();
+        let files: Vec<PathBuf> = (1..=levels.len())
+            .map(|n| out.join(format!("{name}_level{n}.png")))
+            .collect();
+        if let Some(there) = files.iter().find(|f| f.exists()) {
+            self.exported = Some(Status::Error(format!(
+                "Not saved: {} is already there; choose another folder",
+                there.display()
+            )));
+            return;
+        }
+        let result = std::fs::create_dir_all(out)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                files
+                    .iter()
+                    .zip(&levels)
+                    .try_for_each(|(file, image)| folder::write_png(file, image))
+                    .map_err(|e| e.to_string())
+            });
+        self.exported = Some(match result {
+            Ok(()) => Status::Info(format!(
+                "Saved {} to {}",
+                count(levels.len(), "size", "sizes"),
+                out.display()
+            )),
+            Err(err) => Status::Error(format!("Not saved: {err}")),
+        });
     }
 
     /// Puts the open file back as unpacked and shows it again.
