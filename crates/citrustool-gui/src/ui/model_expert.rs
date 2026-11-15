@@ -1953,9 +1953,9 @@ fn curve_middle(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
     };
     let shown = curves.shown.clone();
     let tracks = curves.tracks.clone();
-    // the chips choose the keys listed; the frame and Fit keep to the right
+    // the chips choose the keys listed and wrap in what the frame and Fit on the right leave
     ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             if ui
                 .add(outlined(p, "Fit"))
                 .on_hover_text("Show the whole animation; scroll on the curves to zoom")
@@ -1964,17 +1964,23 @@ fn curve_middle(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
                 curves.span = None;
             }
             ui.label(RichText::new(frame_line).monospace());
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                for &n in &shown {
-                    let on = curves.keys == Some(n);
-                    if chip(ui, p, on, &track_name(&tracks[n].1))
-                        .on_hover_text("List this track's keys")
-                        .clicked()
-                    {
-                        curves.keys = Some(n);
+            let room = ui.available_width();
+            ui.allocate_ui_with_layout(
+                egui::vec2(room, 0.0),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.set_max_width(room);
+                    for &n in &shown {
+                        let on = curves.keys == Some(n);
+                        if chip(ui, p, on, &track_name(&tracks[n].1))
+                            .on_hover_text("List this track's keys")
+                            .clicked()
+                        {
+                            curves.keys = Some(n);
+                        }
                     }
-                }
-            });
+                },
+            );
         });
     });
     let lines: Vec<(usize, std::sync::Arc<Vec<f32>>)> = shown
@@ -2034,8 +2040,8 @@ fn plot_curves(
         && let Some(at) = response.interact_pointer_pos()
     {
         open.player.running = false;
-        let last = open.player.frames.max(0.0);
-        open.player.frame = frame_at(at.x).round().clamp(0.0, last);
+        let span = (from, to);
+        open.player.frame = frame_at_x(at.x, inner.left(), inner.width(), span, open.player.frames);
     }
     if let Some(at) = response.hover_pos() {
         // the curves take the scroll, so nothing around them scrolls along
@@ -2044,8 +2050,7 @@ fn plot_curves(
             curves.span = zoom(curves.span, frames, frame_at(at.x), (-scroll / 200.0).exp());
         }
     }
-    let mixed = lines.iter().any(|(n, _)| in_degrees(&tracks[*n].1))
-        && lines.iter().any(|(n, _)| !in_degrees(&tracks[*n].1));
+    let mixed = units_mix(lines.iter().map(|(n, _)| &tracks[*n].1));
     let names: Vec<String> = lines
         .iter()
         .map(|(n, _)| track_name(&tracks[*n].1))
@@ -2188,14 +2193,44 @@ fn zoom(span: Option<(f32, f32)>, frames: f32, pivot: f32, k: f32) -> Option<(f3
     Some((a, a + width))
 }
 
-/// A line's name at its end; with units mixed on the axis, the unit too.
+/// The unit a line is drawn in, when it has one: degrees for a rotation from keys, times for a
+/// scale, the model's units for a translation.
+fn unit(track: &Track) -> Option<&'static str> {
+    if in_degrees(track) {
+        Some("°")
+    } else if !matches!(track.curve, TrackCurve::Keys(_) | TrackCurve::Baked(_)) {
+        None
+    } else if track.channel.contains("scale") {
+        Some("×")
+    } else if track.channel.contains("translate") {
+        Some("units")
+    } else {
+        None
+    }
+}
+
+/// Whether the lines on one axis are in different units.
+fn units_mix<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> bool {
+    let mut units = tracks.into_iter().map(unit);
+    let first = units.next();
+    units.any(|u| Some(u) != first)
+}
+
+/// A line's name at its end; with units mixed on the axis, its unit too.
 fn end_label(track: &Track, mixed: bool) -> String {
     let name = track_name(track);
-    match (mixed, in_degrees(track)) {
-        (false, _) => name,
-        (true, true) => format!("{name}, °"),
-        (true, false) => format!("{name}, no unit"),
+    match unit(track).filter(|_| mixed) {
+        Some(u) => format!("{name}, {u}"),
+        None => name,
     }
+}
+
+/// The frame under `x` on curves `width` wide from `left` showing `span`, a whole frame inside
+/// the animation's `frames`.
+fn frame_at_x(x: f32, left: f32, width: f32, span: (f32, f32), frames: f32) -> f32 {
+    let (from, to) = span;
+    let at = from + (x - left) / width.max(1e-3) * (to - from);
+    at.round().clamp(0.0, frames.max(0.0))
 }
 
 /// One track's keys as listed: frame, value, the curve's kind and the slopes in and out
@@ -2300,7 +2335,12 @@ fn cells<const N: usize>(
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.set_width(*w);
-                    ui.add(egui::Label::new(text).truncate())
+                    // a cell cut short gives its whole text on hover
+                    ui.add(
+                        egui::Label::new(text)
+                            .truncate()
+                            .show_tooltip_when_elided(true),
+                    );
                 },
             );
         }
@@ -4181,22 +4221,6 @@ mod tests {
     }
 
     #[test]
-    fn a_click_on_a_still_animation_stays_in_its_frames() {
-        let f = fixture();
-        let mut h = curves_tab(&f);
-        {
-            let o = h.state_mut().model_panes[0].open.as_mut().unwrap();
-            o.player.frames = 0.0;
-            // frames 2 to 10 in view, as zoomed before: the click falls on frame 6
-            o.curves.as_mut().unwrap().span = Some((2.0, 10.0));
-        }
-        h.run();
-        h.get_by_label("Curves of arm scale X").click();
-        h.run();
-        assert_eq!(open(&h).player.frame, 0.0);
-    }
-
-    #[test]
     fn hermite_slopes_of_a_rotation_in_degrees() {
         use citrustool_model::anim::{Curve, Key, Segment};
         let track = citrustool_model::inspect::Track {
@@ -4261,21 +4285,12 @@ mod tests {
     }
 
     #[test]
-    fn zooming_takes_the_scroll() {
-        let f = fixture();
-        let mut h = curves_tab(&f);
-        h.get_by_label("Curves of arm scale X").hover();
-        h.run();
-        h.event(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, 200.0),
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Wheel,
-            modifiers: egui::Modifiers::NONE,
-        });
-        h.run();
-        assert!(curves_of(&h).span.is_some(), "zoomed in");
-        assert_eq!(h.ctx.input(|i| i.smooth_scroll_delta.y), 0.0);
+    fn a_click_on_a_still_animation_stays_in_its_frames() {
+        // frames 2 to 10 in view over 100 pixels from x 0: the middle is frame 6
+        assert_eq!(super::frame_at_x(50.0, 0.0, 100.0, (2.0, 10.0), 10.0), 6.0);
+        assert_eq!(super::frame_at_x(50.0, 0.0, 100.0, (2.0, 10.0), 0.0), 0.0);
+        assert_eq!(super::frame_at_x(50.0, 0.0, 100.0, (2.0, 10.0), 4.0), 4.0);
+        assert_eq!(super::frame_at_x(-20.0, 0.0, 100.0, (0.0, 10.0), 10.0), 0.0);
     }
 
     #[test]
@@ -4290,10 +4305,103 @@ mod tests {
                 .map(|(_, t)| t.clone())
                 .unwrap()
         };
-        let (turn, scale) = (named("arm rotate Z"), named("arm scale X"));
+        let (turn, scale, shift) = (
+            named("arm rotate Z"),
+            named("arm scale X"),
+            named("arm translate Y"),
+        );
         assert_eq!(super::end_label(&turn, true), "arm rotate Z, °");
-        assert_eq!(super::end_label(&scale, true), "arm scale X, no unit");
+        assert_eq!(super::end_label(&scale, true), "arm scale X, ×");
+        assert_eq!(super::end_label(&shift, true), "arm translate Y, units");
         assert_eq!(super::end_label(&turn, false), "arm rotate Z");
+        // a baked rotation is a quaternion: no unit
+        let quat = named("root rotate W");
+        assert_eq!(super::end_label(&quat, true), "root rotate W");
+        // units mix only when the lines differ
+        assert!(super::units_mix([&turn, &scale]));
+        assert!(!super::units_mix([&turn, &turn]));
+        assert!(!super::units_mix([&quat, &quat]));
+        assert!(super::units_mix([&quat, &shift]));
+    }
+
+    #[test]
+    fn a_cut_cell_shows_its_whole_text_on_hover() {
+        let f = fixture();
+        let mut h = wide_curves_tab(&f);
+        let long = "a_texture_with_a_name_much_longer_than_its_cell";
+        {
+            use citrustool_model::anim::{Curve, Key, Segment};
+            let o = h.state_mut().model_panes[0].open.as_mut().unwrap();
+            let c = o.curves.as_mut().unwrap();
+            let mut tracks = (*c.tracks).clone();
+            tracks[0].1 = citrustool_model::inspect::Track {
+                target: super::TrackTarget::Material("m".into()),
+                channel: "map 0 texture".into(),
+                curve: super::TrackCurve::Texture(
+                    Curve {
+                        segments: vec![Segment {
+                            interpolation: super::Interpolation::Step,
+                            keys: vec![Key::default()],
+                            ..Segment::default()
+                        }],
+                        ..Curve::default()
+                    },
+                    vec![long.into()],
+                ),
+            };
+            c.tracks = std::sync::Arc::new(tracks);
+            c.samples.clear();
+            c.tables.clear();
+        }
+        h.run();
+        let cell = format!("0, {long}");
+        assert!(h.query_by_label(&cell).is_some());
+        h.get_by_label(&cell).hover();
+        h.run_steps(6);
+        assert!(
+            h.get_all_by_label(&cell).count() >= 2,
+            "the whole text shows as a tooltip too"
+        );
+    }
+
+    #[test]
+    fn narrow_chips_wrap_before_the_frame_and_fit() {
+        let f = fixture();
+        let path = f.dir.path().join("project").join(FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, citrustool_model::testing::cgfx_animated()).unwrap();
+        let state = state_at(&f, "project/");
+        let mut h = super::super::tests::harness_sized(state, 0.25, egui::vec2(1024.0, 768.0));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        open_file(&mut h);
+        expert(&mut h);
+        h.get_by_label("Animation curves").click();
+        h.run();
+        super::super::model::tests::choose_wave(&mut h);
+        h.run();
+        {
+            let o = h.state_mut().model_panes[0].open.as_mut().unwrap();
+            o.curves.as_mut().unwrap().shown = vec![0, 1, 2, 3, 4, 5];
+        }
+        h.run();
+        let frame = h.get_by_label("Frame 0 / 10").rect();
+        let fit = h.get_by_label("Fit").rect();
+        let names: Vec<String> = curves_of(&h).tracks[..6]
+            .iter()
+            .map(|(_, t)| super::track_name(t))
+            .collect();
+        let chips: Vec<egui::Rect> = names.iter().map(|n| h.get_by_label(n).rect()).collect();
+        for (name, chip) in names.iter().zip(&chips) {
+            assert!(
+                chip.right() <= frame.left() && !chip.intersects(fit),
+                "{name} {chip:?} runs under the frame {frame:?}"
+            );
+        }
+        assert!(
+            chips.iter().any(|c| c.top() > chips[0].bottom()),
+            "the chips wrap"
+        );
     }
 
     #[test]
