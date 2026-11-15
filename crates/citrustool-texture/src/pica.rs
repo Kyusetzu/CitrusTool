@@ -621,6 +621,81 @@ mod tests {
     }
 
     #[test]
+    fn tiles_run_left_to_right_then_down() {
+        // 16×16 L8, byte k = k: tiles 0 1 / 2 3 of 64 bytes each, Z order inside
+        let data: Vec<u8> = (0..=255).collect();
+        let image = decode(Format::L8, &data, 16, 16).unwrap();
+        let stored = |x: usize, y: usize| image.get(x, y)[0];
+        // (8,0) opens tile 1; (0,8) tile 2; (9,8) is tile 3 + 1; (15,15) the last byte
+        assert_eq!(
+            [stored(8, 0), stored(0, 8), stored(9, 8), stored(15, 15)],
+            [64, 128, 193, 255]
+        );
+        // (3,5): x bits 1,1,0 → positions 0,2; y bits 1,0,1 → 1,5: 1+4+2+32 = 39
+        assert_eq!(stored(3, 5), 39);
+        // (10,1): tile 1 + (2,1) → x bit 1 at position 2, y bit 0 at 1: 64 + 6
+        assert_eq!(stored(10, 1), 70);
+    }
+
+    /// A differential ETC1 word of one grey (5 bits each), table 0, every index 0: v·8+v/4 + 2.
+    fn flat_word(v: u64) -> u64 {
+        ((v << 27 | v << 19 | v << 11 | 0b10) << 32).to_le()
+    }
+
+    #[test]
+    fn etc1_blocks_follow_the_z_order_in_a_tile() {
+        // greys 4, 8, 16, 31 → 35, 68, 134, 255 for blocks (0,0) (4,0) (0,4) (4,4)
+        let data: Vec<u8> = [4, 8, 16, 31]
+            .iter()
+            .flat_map(|&v| flat_word(v).to_le_bytes())
+            .collect();
+        let image = decode(Format::Etc1, &data, 8, 8).unwrap();
+        let at = |x: usize, y: usize| image.get(x, y);
+        assert_eq!(at(0, 0), [35, 35, 35, 255]);
+        assert_eq!(at(7, 3), [68, 68, 68, 255]);
+        assert_eq!(at(3, 4), [134, 134, 134, 255]);
+        assert_eq!(at(4, 7), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn etc1a4_puts_each_alpha_word_before_its_colour_word() {
+        // alpha nibbles 1, 5, 10, 15 → 17, 85, 170, 255
+        let data: Vec<u8> = [(1u64, 4), (5, 8), (10, 16), (15, 31)]
+            .iter()
+            .flat_map(|&(a, v)| {
+                let alpha = (0..16).fold(0u64, |w, k| w | a << (4 * k));
+                [alpha.to_le_bytes(), flat_word(v).to_le_bytes()].concat()
+            })
+            .collect();
+        let image = decode(Format::Etc1A4, &data, 8, 8).unwrap();
+        let at = |x: usize, y: usize| image.get(x, y);
+        assert_eq!(at(1, 2), [35, 35, 35, 17]);
+        assert_eq!(at(5, 0), [68, 68, 68, 85]);
+        assert_eq!(at(0, 6), [134, 134, 134, 170]);
+        assert_eq!(at(6, 5), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn four_bit_pixels_take_the_low_nibble_first() {
+        // byte 0 = 0x21: pixel 0 (0,0) low nibble 1 → 17, pixel 1 (1,0) high nibble 2 → 34;
+        // byte 1 = 0xF3: pixel 2 (0,1) → 51, pixel 3 (1,1) → 255
+        let mut data = vec![0u8; 32];
+        data[0] = 0x21;
+        data[1] = 0xF3;
+        let l4 = decode(Format::L4, &data, 8, 8).unwrap();
+        assert_eq!(
+            [l4.get(0, 0), l4.get(1, 0)],
+            [[17, 17, 17, 255], [34, 34, 34, 255]]
+        );
+        assert_eq!([l4.get(0, 1)[0], l4.get(1, 1)[0]], [51, 255]);
+        let a4 = decode(Format::A4, &data, 8, 8).unwrap();
+        assert_eq!(
+            [a4.get(0, 0), a4.get(1, 0)],
+            [[255, 255, 255, 17], [255, 255, 255, 34]]
+        );
+    }
+
+    #[test]
     fn levels_and_sizes() {
         assert_eq!(
             data_size(Format::Rgba8, 64, 32, 3),

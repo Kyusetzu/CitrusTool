@@ -169,8 +169,7 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
         darc_sections(bytes)
     } else if bytes.starts_with(b"CGFX") {
         cgfx_sections(bytes)
-    } else if clim::read(bytes).is_ok() {
-        let footer = bytes.len() - 0x28;
+    } else if let (Ok(_), Some(footer)) = (clim::read(bytes), bytes.len().checked_sub(0x28)) {
         vec![
             section("pixels", 0, footer),
             section("CLIM header", footer, 0x14),
@@ -244,7 +243,11 @@ fn cgfx_sections(b: &[u8]) -> Vec<Section> {
         let end = cgfx::relative(b, at + 0x38)
             .filter(|&image| image > *at)
             .map_or(at + 0x3C, |image| image + 0x10);
-        out.push(section(format!("TXOB {name}"), *at, end - at));
+        out.push(section(
+            format!("TXOB {name}"),
+            *at,
+            end.saturating_sub(*at),
+        ));
     }
     if let Ok(textures) = cgfx::textures(b) {
         for t in textures {
@@ -262,16 +265,33 @@ pub struct Candidate {
     pub bytes: usize,
     /// The mean difference per channel after encoding and decoding, 0 to 255.
     pub mean_error: f32,
+    /// The size the error was measured on: the image's own, or shrunk to fit `COMPARE_LIMIT`.
+    pub compared: [usize; 2],
 }
+
+/// The largest side `compare_encodings` encodes, so a comparison stays quick.
+pub const COMPARE_LIMIT: usize = 1024;
 
 /// `image` encoded in each of `formats` and read back: the cost and the loss, least loss first
 /// (then fewest bytes). An image that is not whole tiles is padded with its edge pixels; only the
-/// visible part counts. An empty image gives nothing.
+/// visible part counts. An image over `COMPARE_LIMIT` on a side is shrunk to fit first (the error
+/// is the shrunk image's, `compared` says its size; `bytes` stay the whole image's). An empty
+/// image gives nothing.
 pub fn compare_encodings(image: &Rgba, formats: &[Format]) -> Vec<Candidate> {
     let (w, h) = (image.width, image.height);
     if w == 0 || h == 0 || image.pixels.len() != w * h || w > 4096 || h > 4096 {
         return Vec::new();
     }
+    let full = |format: Format| w.div_ceil(8) * 8 * h.div_ceil(8) * 8 * format.bits() / 8;
+    let shrunk;
+    let image = if w.max(h) > COMPARE_LIMIT {
+        let fit = |v: usize| (v * COMPARE_LIMIT).div_ceil(w.max(h)).max(1);
+        shrunk = pica::shrink(image, fit(w), fit(h));
+        &shrunk
+    } else {
+        image
+    };
+    let (w, h) = (image.width, image.height);
     let (pw, ph) = (w.div_ceil(8) * 8, h.div_ceil(8) * 8);
     let mut padded = Rgba::new(pw, ph);
     for y in 0..ph {
@@ -293,8 +313,9 @@ pub fn compare_encodings(image: &Rgba, formats: &[Format]) -> Vec<Candidate> {
             }
             Some(Candidate {
                 format,
-                bytes: data.len(),
+                bytes: full(format),
                 mean_error: total as f32 / (4 * w * h) as f32,
+                compared: [w, h],
             })
         })
         .collect();
@@ -480,6 +501,22 @@ mod tests {
         let mut cut = darc.clone();
         cut.truncate(40);
         assert!(!sections(&cut).is_empty());
+    }
+
+    #[test]
+    fn compare_encodings_shrinks_big_images_and_says_so() {
+        let big = picture(1032, 16);
+        let c = compare_encodings(&big, &[Format::Rgba8, Format::Etc1]);
+        assert_eq!(c.len(), 2);
+        for x in &c {
+            assert_eq!(x.compared, [1024, 16], "{}", x.format.name());
+        }
+        // the cost is the whole image's, padded to tiles
+        assert_eq!(c[0].format, Format::Rgba8);
+        assert_eq!(c[0].bytes, 1032 * 16 * 4);
+        assert_eq!(c[1].bytes, 1032 * 16 / 2);
+        let small = compare_encodings(&picture(12, 10), &[Format::Rgba8]);
+        assert_eq!(small[0].compared, [12, 10]);
     }
 
     #[test]

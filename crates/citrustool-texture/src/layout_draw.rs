@@ -42,8 +42,9 @@ impl Drawing {
 
 impl Drawing {
     /// The image of the topmost shown picture pane whose quad covers pixel (`x`, `y`): the first
-    /// map of its material. None outside the canvas, where no picture is, or when that picture
-    /// has no image. Transparent parts of a picture count: this is about where it stands.
+    /// map of its material. Text boxes, windows and fully clear panes are passed over. None
+    /// outside the canvas, where no picture is, or when that picture has no image. Transparent
+    /// parts of a picture's image count: this is about where it stands.
     pub fn image_at(&self, layout: &Layout, x: usize, y: usize) -> Option<String> {
         if x >= self.image.width || y >= self.image.height {
             return None;
@@ -67,14 +68,25 @@ impl Drawing {
     }
 }
 
-/// Whether each pane is drawn: it and all its parents are visible.
+/// Whether each pane shows: it and all its parents are visible, and its alpha (with its
+/// parent's, when it takes it, as `draw` reckons it) is above 0.
 fn shown_panes(layout: &Layout) -> Vec<bool> {
-    let mut shown = vec![true; layout.panes.len()];
+    let mut visible = vec![true; layout.panes.len()];
+    let mut alphas = vec![1.0f32; layout.panes.len()];
     for (i, p) in layout.panes.iter().enumerate() {
         let parent = p.parent.filter(|&q| q < i);
-        shown[i] = p.visible && parent.is_none_or(|q| shown[q]);
+        visible[i] = p.visible && parent.is_none_or(|q| visible[q]);
+        let own = f32::from(p.alpha) / 255.0;
+        alphas[i] = match parent {
+            Some(q) if p.alpha_from_parent => own * alphas[q],
+            _ => own,
+        };
     }
-    shown
+    visible
+        .iter()
+        .zip(&alphas)
+        .map(|(&v, &a)| v && a > 0.0)
+        .collect()
 }
 
 /// Whether `point` lies in the quad of corners top left, top right, bottom left, bottom right
@@ -1427,6 +1439,68 @@ mod tests {
             ..l.clone()
         };
         assert_eq!(d.image_at(&empty, 10, 10), None);
+    }
+
+    #[test]
+    fn image_at_skips_clear_pictures_and_other_panes() {
+        let materials = [
+            TestMaterial::with_image("ma", 0),
+            TestMaterial::with_image("mb", 1),
+        ];
+        let mut r = root();
+        r.children.push(TestPane::picture("under", [20.0, 20.0]));
+        let mut clear = TestPane::new(
+            "clear",
+            TestKind::Picture {
+                material: 1,
+                colors: [[255; 4]; 4],
+            },
+            [20.0, 20.0],
+        );
+        clear.alpha = 0;
+        r.children.push(clear);
+        // a clear parent makes its child clear when the child takes its alpha
+        let mut parent = TestPane::new("n", TestKind::Null, [1.0, 1.0]);
+        parent.alpha = 0;
+        let mut child = TestPane::new(
+            "child",
+            TestKind::Picture {
+                material: 1,
+                colors: [[255; 4]; 4],
+            },
+            [20.0, 20.0],
+        );
+        child.flags = 3;
+        parent.children.push(child);
+        r.children.push(parent);
+        r.children.push(TestPane::new(
+            "window",
+            TestKind::Window {
+                material: 1,
+                frames: Vec::new(),
+            },
+            [20.0, 20.0],
+        ));
+        r.children.push(TestPane::new(
+            "text",
+            TestKind::Text {
+                material: 1,
+                font: 0,
+                string: vec![u16::from(b'A')],
+                size: [4.0, 4.0],
+            },
+            [20.0, 20.0],
+        ));
+        let bytes = layout_bytes(
+            [20.0, 20.0],
+            &["a.bclim", "b.bclim"],
+            &["f.bcfnt"],
+            &materials,
+            &r,
+        );
+        let l = layout::read(&bytes).unwrap();
+        let d = draw(&l, &Assets::default());
+        assert_eq!(d.image_at(&l, 10, 10).as_deref(), Some("a.bclim"));
     }
 
     #[test]
