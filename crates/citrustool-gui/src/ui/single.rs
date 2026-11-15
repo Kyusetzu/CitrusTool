@@ -1363,7 +1363,7 @@ mod tests {
             );
         h.run();
         if let Some(open) = h.state_mut().text_pane().and_then(|t| t.open.as_mut()) {
-            open.drafts.insert(
+            open.set_draft(
                 (0, 0),
                 "Hello there, {player_nickname}!\nHow are you today?".into(),
             );
@@ -1407,7 +1407,7 @@ mod tests {
         h.run();
         if let Some(pane) = h.state_mut().text_pane() {
             if let Some(open) = pane.open.as_mut() {
-                open.drafts.insert(
+                open.set_draft(
                     (0, 0),
                     "Hello there, {player_nickname}!\nHow are you {color:2}today{color:65535}?{page}\nSee you soon."
                         .into(),
@@ -1473,13 +1473,13 @@ mod tests {
         ] {
             if let Some(pane) = h.state_mut().text_pane() {
                 if let Some(open) = pane.open.as_mut() {
-                    open.drafts.insert(
+                    open.set_draft(
                         (0, 0),
                         "Hello there, {player_nickname}!\nHow are you {color:2}today{color:65535}?"
                             .into(),
                     );
                     // a line too wide and a page too long, for the Limits tab
-                    open.drafts.insert(
+                    open.set_draft(
                         (1, 1),
                         "Adios, adios, adios, adios, adios, adios, adios\na\nb\nc".into(),
                     );

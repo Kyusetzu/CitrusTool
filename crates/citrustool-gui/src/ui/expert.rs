@@ -117,16 +117,38 @@ fn tab_bar(ui: &mut Ui, p: &Palette, current: ExpertTab) -> Option<ExpertTab> {
     chosen
 }
 
-/// Save, Revert, Restore original file, and what the last one did.
+/// Save, Revert, Revert all (after a question), Restore original file, and what the last one
+/// did.
 fn buttons(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
+    // the question goes once nothing is left to drop
+    pane.view.revert_all &= open.unsaved() > 0;
+    let asked = pane.view.revert_all;
     let (part, index) = (open.part, open.index);
     let mut save = false;
     let mut revert = false;
     let mut restore = false;
+    let mut revert_all = None;
     ui.add_space(6.0);
+    if asked {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Drop all {} of this file?",
+                    citrustool::front::text::count(open.unsaved(), "unsaved edit", "unsaved edits")
+                ))
+                .color(p.warn),
+            );
+            if ui.add(filled(p, "Drop all edits")).clicked() {
+                revert_all = Some(true);
+            }
+            if ui.add(outlined(p, "Keep them")).clicked() {
+                revert_all = Some(false);
+            }
+        });
+    }
     ui.horizontal(|ui| {
         if ui
             .add_enabled(open.unsaved() > 0, filled(p, "Save"))
@@ -136,14 +158,18 @@ fn buttons(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             save = true;
         }
         if ui
-            .add_enabled(
-                open.drafts.contains_key(&(part, index)),
-                outlined(p, "Revert"),
-            )
+            .add_enabled(open.has_edit((part, index)), outlined(p, "Revert"))
             .on_hover_text("Drop the unsaved edit of this message")
             .clicked()
         {
             revert = true;
+        }
+        if ui
+            .add_enabled(open.unsaved() > 0 && !asked, outlined(p, "Revert all"))
+            .on_hover_text("Drop every unsaved edit of this file (asks first)")
+            .clicked()
+        {
+            pane.view.revert_all = true;
         }
         if ui
             .add_enabled(
@@ -170,10 +196,16 @@ fn buttons(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         ))
     });
     if revert {
-        open.drafts.remove(&(part, index));
+        open.remove_draft((part, index));
         pane.view.raw_text = None;
     }
-    if save && open.unsaved() > 0 {
+    let save = save && open.unsaved() > 0;
+    match revert_all {
+        Some(true) => pane.revert_all(),
+        Some(false) => pane.view.revert_all = false,
+        None => {}
+    }
+    if save {
         pane.save();
     }
     if restore {

@@ -74,7 +74,7 @@ pub(super) fn editor_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
 /// text, and by All, Changed, Problems or a tag.
 fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
     let text = pane.text.clone();
-    let font = pane.font().cloned();
+    let font = pane.font();
     let problems: std::collections::BTreeMap<usize, usize> = {
         let part = pane.open.as_ref().map_or(0, |o| o.part);
         let mut counts = std::collections::BTreeMap::new();
@@ -411,12 +411,17 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
     let text = pane.text.clone();
     let colors = pane.colors().to_vec();
     let file_tags = pane.file_tags().to_vec();
-    let (from_msbp, offers) = offers(text.profile, pane.catalogue());
+    let (from_msbp, offers) = offers(text.profile, pane.catalogue().as_deref());
     let fit = pane.fit();
     let font_ok = pane.font().is_some();
     let lines_per_page = pane.box_lines();
     let size = pane.size_report();
     let find_count = pane.find_count();
+    let can_undo_replace = pane.can_undo_replace();
+    let epoch = pane.undo_epoch(true);
+    if pane.settling() {
+        ui.ctx().request_repaint_after(pane.idle);
+    }
     let open = pane.open.as_mut()?;
     if !open.has_message() {
         ui.label(RichText::new("This part has no messages.").color(p.on_surface_variant));
@@ -425,7 +430,9 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
     let (part, index) = (open.part, open.index);
     let path = open.path.clone();
     let view = &mut pane.view;
-    let raw = view.raw;
+    // raw text that does not parse is shown as typed, in Raw, until it is fixed or reverted
+    let broken = open.broken((part, index)).cloned();
+    let raw = view.raw || broken.is_some();
     // "English, greeting_morning, markup", then the languages
     let label = open.file.parts[part].labels[index]
         .clone()
@@ -465,8 +472,9 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
     }
     let markup_now = open.markup(&text, part, index);
     // the raw text of this message: kept while it does not parse, else made from the markup
-    let raw_text = match &view.raw_text {
-        Some((key, raw_text, _)) if *key == (part, index) => Some(raw_text.clone()),
+    let raw_text = match (&broken, &view.raw_text) {
+        (Some((raw_text, _)), _) => Some(raw_text.clone()),
+        (None, Some((key, raw_text))) if *key == (part, index) => Some(raw_text.clone()),
         _ => citrustool_text::markup::parse(&markup_now, text.profile)
             .ok()
             .map(|tokens| citrustool_text::markup::print_raw(&tokens)),
@@ -485,6 +493,10 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
             if chosen && raw_text.is_none() {
                 open.result = Some(Status::Error(
                     "The markup does not parse, so it has no raw form yet.".into(),
+                ));
+            } else if !chosen && broken.is_some() {
+                open.result = Some(Status::Error(
+                    "The raw text does not parse: fix it or revert the message first.".into(),
                 ));
             } else {
                 view.raw = chosen;
@@ -512,9 +524,17 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
             };
         }
     });
-    let mut replace: Option<bool> = None;
+    // Some(Some(all)): Replace or Replace all; Some(None): Undo replace all
+    let mut replace: Option<Option<bool>> = None;
     if let Some(find) = view.find.as_mut() {
-        find_bar(ui, p, find, find_count.as_ref(), &mut replace);
+        find_bar(
+            ui,
+            p,
+            find,
+            find_count.as_ref(),
+            can_undo_replace,
+            &mut replace,
+        );
     }
     ui.add_space(4.0);
     // the tag list takes `{` (chips) or `[` (raw), then the keys it needs, before the editor
@@ -542,10 +562,7 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
     } else {
         markup_now.clone()
     };
-    let mut raw_error = match &view.raw_text {
-        Some((key, _, error)) if *key == (part, index) => error.clone(),
-        _ => None,
-    };
+    let mut raw_error = broken.map(|(_, why)| why);
     // under the toolbar: the editor, the diff and the preview scroll, with a bar that shows
     // there is more
     let (caret, shown) = egui::ScrollArea::vertical()
@@ -584,16 +601,17 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
                                                 ),
                                             );
                                             view.raw_text =
-                                                Some(((part, index), shown_text.clone(), None));
+                                                Some(((part, index), shown_text.clone()));
                                             raw_error = None;
                                         }
                                         Err(err) => {
-                                            // the draft stays as it was; the raw text waits to be fixed
-                                            view.raw_text = Some((
+                                            // an unsaved edit of its own, which Save refuses
+                                            // until it is fixed
+                                            open.set_broken(
                                                 (part, index),
                                                 shown_text.clone(),
-                                                Some(err.to_string()),
-                                            ));
+                                                err.to_string(),
+                                            );
                                             raw_error = Some(err.to_string());
                                         }
                                     }
@@ -612,6 +630,7 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
                                     rows: 8,
                                     whole_tags: true,
                                     size: 15.0,
+                                    epoch,
                                 };
                                 let out = super::text_editor::chip_editor(
                                     ui,
@@ -662,7 +681,10 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
                 }
             }
             if let Some(error) = &raw_error {
-                ui.label(RichText::new(format!("Not taken: {error}")).color(p.warn));
+                ui.label(
+                    RichText::new(format!("Does not parse yet, so Save waits: {error}"))
+                        .color(p.warn),
+                );
             } else if let Err(err) = &tokens {
                 ui.label(RichText::new(err.to_string()).color(p.warn));
             }
@@ -701,11 +723,10 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
                     match citrustool_text::markup::parse_raw(&edited) {
                         Ok(tokens) => {
                             open.edit(&text, citrustool_text::markup::print(&tokens, text.profile));
-                            view.raw_text = Some(((part, index), edited.clone(), None));
+                            view.raw_text = Some(((part, index), edited.clone()));
                         }
                         Err(err) => {
-                            view.raw_text =
-                                Some(((part, index), edited.clone(), Some(err.to_string())));
+                            open.set_broken((part, index), edited.clone(), err.to_string());
                         }
                     }
                 } else {
@@ -743,10 +764,18 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
                             sel,
                             &citrustool_text::markup::print_raw(&tokens),
                         );
-                        if let Ok(tokens) = citrustool_text::markup::parse_raw(&edited) {
-                            open.edit(&text, citrustool_text::markup::print(&tokens, text.profile));
+                        match citrustool_text::markup::parse_raw(&edited) {
+                            Ok(tokens) => {
+                                open.edit(
+                                    &text,
+                                    citrustool_text::markup::print(&tokens, text.profile),
+                                );
+                                view.raw_text = Some(((part, index), edited));
+                            }
+                            Err(err) => {
+                                open.set_broken((part, index), edited, err.to_string());
+                            }
                         }
-                        view.raw_text = Some(((part, index), edited, None));
                         set_caret(ui.ctx(), id, caret);
                     }
                 } else {
@@ -768,25 +797,33 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
             );
             let caret = selection(ui.ctx(), id);
             let shown = if raw {
-                view.raw_text
-                    .as_ref()
-                    .filter(|(k, _, _)| *k == (part, index))
-                    .map_or_else(|| raw_text.unwrap_or_default(), |(_, t, _)| t.clone())
+                match (open.broken((part, index)), &view.raw_text) {
+                    (Some((t, _)), _) => t.clone(),
+                    (None, Some((k, t))) if *k == (part, index) => t.clone(),
+                    _ => raw_text.unwrap_or_default(),
+                }
             } else {
                 open.markup(&text, part, index)
             };
             (caret, shown)
         })
         .inner;
-    if let Some(all) = replace {
+    if replace == Some(None) {
+        pane.undo_replace();
+    } else if let Some(Some(all)) = replace {
         let result = pane.replace(all);
         if let Some(open) = pane.open.as_mut() {
             open.result = Some(match result {
                 Ok((0, _)) => Status::Info("Nothing to replace".into()),
                 Ok((n, m)) => Status::Info(format!(
-                    "Replaced {n} {} in {m} {}, not saved yet",
+                    "Replaced {n} {} in {m} {}, not saved yet{}",
                     if n == 1 { "match" } else { "matches" },
-                    if m == 1 { "message" } else { "messages" }
+                    if m == 1 { "message" } else { "messages" },
+                    if all {
+                        "; Undo replace all takes it back"
+                    } else {
+                        ""
+                    }
                 )),
                 Err(err) => Status::Error(format!("Not replaced: {err}")),
             });
@@ -1120,7 +1157,8 @@ fn find_bar(
     p: &Palette,
     find: &mut crate::text::FindBar,
     count: Option<&Result<(usize, usize), String>>,
-    replace: &mut Option<bool>,
+    can_undo: bool,
+    replace: &mut Option<Option<bool>>,
 ) {
     egui::Frame::new()
         .fill(p.container_low)
@@ -1188,14 +1226,21 @@ fn find_bar(
                     .on_hover_text("In this message, not saved yet")
                     .clicked()
                 {
-                    *replace = Some(false);
+                    *replace = Some(Some(false));
                 }
                 if ui
                     .add_enabled(can, outlined(p, "Replace all"))
                     .on_hover_text("Everywhere in the scope, not saved yet")
                     .clicked()
                 {
-                    *replace = Some(true);
+                    *replace = Some(Some(true));
+                }
+                if ui
+                    .add_enabled(can_undo, outlined(p, "Undo replace all"))
+                    .on_hover_text("Put back what the last Replace all changed")
+                    .clicked()
+                {
+                    *replace = Some(None);
                 }
             });
             ui.label(
@@ -1404,7 +1449,7 @@ pub(super) fn heading(ui: &mut Ui, text: &str) {
 /// attributes, its label, the original and Restore this message.
 pub(super) fn inspector(ui: &mut Ui, p: &Palette, pane: &mut TextPane, caret: Option<Caret>) {
     let text = pane.text.clone();
-    let catalogue = pane.catalogue().cloned();
+    let catalogue = pane.catalogue();
     let Some(open) = pane.open.as_ref().filter(|o| o.has_message()) else {
         return;
     };
@@ -1424,7 +1469,7 @@ pub(super) fn inspector(ui: &mut Ui, p: &Palette, pane: &mut TextPane, caret: Op
                     Token::End { group, kind } => (*group, *kind, Vec::new(), true),
                     Token::Text(_) => return,
                 };
-                let info = catalogue.as_ref().and_then(|c| {
+                let info = catalogue.as_deref().and_then(|c| {
                     c.groups
                         .iter()
                         .find(|g| g.index == group)
@@ -2001,7 +2046,7 @@ mod gui_tests {
 
     use super::super::tests::{fixture, state_at};
     use super::super::text::tests::{
-        draft, files_harness, open_talk, saved_text, type_into, with_text,
+        draft, editor_node, files_harness, open_talk, saved_text, type_into, with_text,
     };
     use crate::state::GuiState;
     use crate::text::ExpertTab;
@@ -2236,7 +2281,7 @@ mod gui_tests {
         harness.get_by_label_contains("would break the markup");
         // a draft that does not parse (from before the gate) still blocks saving
         let open = harness.state_mut().texts[0].open.as_mut().unwrap();
-        open.drafts.insert((0, 0), "Hello there{page".into());
+        open.set_draft((0, 0), "Hello there{page".into());
         harness.run();
         assert!(
             harness
@@ -2330,7 +2375,7 @@ mod gui_tests {
         // the raw text keeps what was typed, the draft stays as it was, the error shows
         assert_eq!(value(&harness, RAW_EDITOR), "Hello there[0.4][0.3");
         assert_eq!(draft(&harness).as_deref(), Some("Hello there{page}"));
-        harness.get_by_label_contains("Not taken: ");
+        harness.get_by_label_contains("Save waits");
         harness.get_by_label_contains("not closed with ]");
         // fixing it takes it
         type_into(&mut harness, Some(RAW_EDITOR), ":0200]");
@@ -2338,7 +2383,7 @@ mod gui_tests {
             draft(&harness).as_deref(),
             Some("Hello there{page}{color:2}")
         );
-        assert!(harness.query_by_label_contains("Not taken: ").is_none());
+        assert!(harness.query_by_label_contains("Save waits").is_none());
     }
 
     #[test]
@@ -2396,7 +2441,7 @@ mod gui_tests {
         harness.run();
         let open = harness.state().texts[0].open.as_ref().unwrap();
         assert_eq!(
-            open.drafts.values().cloned().collect::<Vec<_>>(),
+            open.drafts().values().cloned().collect::<Vec<_>>(),
             vec!["Hell0 there", "H0la", "Adi0s"]
         );
         // drafts only: nothing is written before Save
@@ -2573,8 +2618,7 @@ mod gui_tests {
             .open
             .as_mut()
             .unwrap()
-            .drafts
-            .insert((0, 1), "Bye{page}".into());
+            .set_draft((0, 1), "Bye{page}".into());
         assert_eq!(harness.state_mut().texts[0].tag_messages("page"), &[0, 1]);
         assert!(harness.state().texts[0].tag_scans > scans);
     }
@@ -2668,11 +2712,10 @@ mod gui_tests {
             ..Default::default()
         });
         assert_eq!(pane.find_count(), Some(Ok((3, 3))));
-        let key = pane.view.find.as_ref().unwrap().counted.as_ref().unwrap().0;
+        let counted = pane.counted_messages;
         pane.open.as_mut().unwrap().index = 1;
         assert_eq!(pane.find_count(), Some(Ok((3, 3))));
-        let again = pane.view.find.as_ref().unwrap().counted.as_ref().unwrap().0;
-        assert_eq!(key, again, "counted once");
+        assert_eq!(pane.counted_messages, counted, "counted once");
         // this message's scope follows the selection
         pane.view.find.as_mut().unwrap().scope = crate::text::FindScope::Message;
         assert_eq!(pane.find_count(), Some(Ok((0, 0))));
@@ -2795,5 +2838,345 @@ mod gui_tests {
         harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
         harness.run();
         assert_eq!(draft(&harness).as_deref(), Some("Hello there!"));
+    }
+
+    /// Letters for `n`, so the synthetic text has no character the test font lacks.
+    fn letters(mut n: usize) -> String {
+        let mut out = String::new();
+        loop {
+            out.push(char::from(b'a' + (n % 26) as u8));
+            n /= 26;
+            if n == 0 {
+                return out;
+            }
+        }
+    }
+
+    /// The talk file replaced by `count` messages in each of three languages, open in expert.
+    fn large_file(count: usize) -> (super::super::tests::Fixture, Harness<'static, GuiState>) {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        let labels: Vec<String> = (0..count).map(|i| format!("m{}", letters(i))).collect();
+        let parts: Vec<Vec<u8>> = ["first", "second", "third"]
+            .iter()
+            .map(|lang| {
+                let texts: Vec<String> = (0..count)
+                    .map(|i| format!("Sample {lang} text {}", letters(i)))
+                    .collect();
+                let messages: Vec<(&str, &str)> = labels
+                    .iter()
+                    .zip(&texts)
+                    .map(|(l, t)| (l.as_str(), t.as_str()))
+                    .collect();
+                citrustool_text::testing::msbt_bytes(&messages)
+            })
+            .collect();
+        std::fs::write(
+            f.dir.path().join("project").join(TALK),
+            citrustool_text::testing::umsbt_bytes(&parts),
+        )
+        .unwrap();
+        open_expert(&mut harness);
+        (f, harness)
+    }
+
+    #[test]
+    fn a_keystroke_in_a_large_file_checks_only_the_edited_message() {
+        let (_f, mut harness) = large_file(3000);
+        let pane = &mut harness.state_mut().texts[0];
+        assert_eq!(pane.open.as_ref().unwrap().file.parts.len(), 3);
+        pane.violations();
+        let before = pane.checked_messages;
+        assert!(before >= 9000, "the saved file is checked once: {before}");
+        // typing as a user does: the file size waits for a pause
+        pane.idle = std::time::Duration::from_secs(3600);
+        let text = pane.text.clone();
+        pane.open
+            .as_mut()
+            .unwrap()
+            .edit(&text, "Sample first text aa!".into());
+        pane.violations();
+        assert_eq!(pane.checked_messages, before + 1, "only the edited message");
+        // the next keystroke's frame stays quick
+        let node = editor_node(&harness);
+        node.click();
+        harness.run();
+        let start = std::time::Instant::now();
+        editor_node(&harness).type_text("x");
+        harness.step();
+        let took = start.elapsed();
+        assert!(
+            took < std::time::Duration::from_millis(250),
+            "a keystroke took {took:?}"
+        );
+        let pane = &mut harness.state_mut().texts[0];
+        assert!(pane.checked_messages <= before + 3);
+    }
+
+    #[test]
+    fn incremental_checks_agree_with_the_whole_file_check() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        let pane = &mut harness.state_mut().texts[0];
+        pane.violations();
+        let text = pane.text.clone();
+        let open = pane.open.as_mut().unwrap();
+        // a glyph the font lacks, a line too wide, then one back as saved
+        open.edit_at(&text, 0, 0, "Hello \u{e9}".into());
+        open.edit_at(&text, 1, 1, "w".repeat(60));
+        open.edit_at(&text, 1, 0, "Hola".into());
+        let incremental = pane.violations().to_vec();
+        let open = pane.open.as_ref().unwrap();
+        let mut file = open.file.clone();
+        for (&(part, i), draft) in open.drafts() {
+            file.parts[part].messages[i]
+                .set_tokens(citrustool_text::markup::parse(draft, text.profile).unwrap());
+        }
+        let font = pane.font();
+        let catalogue = pane.catalogue();
+        let open = pane.open.as_ref().unwrap();
+        let whole = citrustool_text::checks::check(
+            &file,
+            &open.path,
+            text.profile,
+            font.as_deref(),
+            catalogue.as_deref(),
+            open.class.and_then(|c| c.heap_limit),
+        );
+        assert!(!whole.is_empty());
+        assert_eq!(incremental, whole);
+    }
+
+    #[test]
+    fn the_file_size_waits_until_the_edits_rest() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        let pane = &mut harness.state_mut().texts[0];
+        let before = pane.size_report().unwrap().unwrap().size;
+        pane.idle = std::time::Duration::from_secs(3600);
+        let text = pane.text.clone();
+        pane.open
+            .as_mut()
+            .unwrap()
+            .edit(&text, "Hello there, a longer line".into());
+        assert_eq!(pane.size_report().unwrap().unwrap().size, before, "lags");
+        assert!(pane.settling());
+        pane.idle = std::time::Duration::ZERO;
+        assert!(pane.size_report().unwrap().unwrap().size > before);
+        pane.violations();
+        assert!(!pane.settling());
+    }
+
+    #[test]
+    fn the_find_count_counts_only_changed_messages_again() {
+        let (_f, mut harness) = large_file(3000);
+        let pane = &mut harness.state_mut().texts[0];
+        pane.view.find = Some(crate::text::FindBar {
+            replace: citrustool_text::search::Replace {
+                pattern: "sample".into(),
+                ..Default::default()
+            },
+            scope: crate::text::FindScope::All,
+            ..Default::default()
+        });
+        assert_eq!(pane.find_count(), Some(Ok((9000, 9000))));
+        let counted = pane.counted_messages;
+        assert_eq!(counted, 9000);
+        let text = pane.text.clone();
+        pane.open.as_mut().unwrap().edit(&text, "No match".into());
+        assert_eq!(pane.find_count(), Some(Ok((8999, 8999))));
+        assert_eq!(
+            pane.counted_messages,
+            counted + 1,
+            "only the edited message"
+        );
+        // a new pattern counts everything again, once
+        pane.view.find.as_mut().unwrap().replace.pattern = "text".into();
+        assert_eq!(pane.find_count(), Some(Ok((8999, 8999))));
+        assert_eq!(pane.find_count(), Some(Ok((8999, 8999))));
+        assert_eq!(pane.counted_messages, counted + 1 + 9000);
+        // a pattern that is no regex says why
+        let find = pane.view.find.as_mut().unwrap();
+        find.replace.regex = true;
+        find.replace.pattern = "(".into();
+        assert!(matches!(pane.find_count(), Some(Err(_))));
+    }
+
+    #[test]
+    fn revert_all_asks_then_drops_every_edit() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        let pane = &mut harness.state_mut().texts[0];
+        let text = pane.text.clone();
+        let open = pane.open.as_mut().unwrap();
+        open.edit_at(&text, 0, 0, "One".into());
+        open.edit_at(&text, 1, 1, "Two".into());
+        harness.run();
+        harness.get_by_label("Revert all").click();
+        harness.run();
+        // nothing goes before the answer
+        assert_eq!(harness.state().texts[0].unsaved(), 2);
+        harness.get_by_label("Drop all 2 unsaved edits of this file?");
+        harness.get_by_label("Keep them").click();
+        harness.run();
+        assert_eq!(harness.state().texts[0].unsaved(), 2);
+        assert!(
+            harness
+                .query_by_label("Drop all 2 unsaved edits of this file?")
+                .is_none()
+        );
+        harness.get_by_label("Revert all").click();
+        harness.run();
+        harness.get_by_label("Drop all edits").click();
+        harness.run();
+        assert_eq!(harness.state().texts[0].unsaved(), 0);
+        assert_eq!(saved_text(&f, TALK, 0, 0), "Hello there");
+    }
+
+    #[test]
+    fn undo_replace_all_takes_back_one_step_and_keeps_later_edits() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        let pane = &mut harness.state_mut().texts[0];
+        pane.view.find = Some(crate::text::FindBar {
+            replace: citrustool_text::search::Replace {
+                pattern: "o".into(),
+                with: "0".into(),
+                ..Default::default()
+            },
+            scope: crate::text::FindScope::All,
+            ..Default::default()
+        });
+        assert!(!pane.can_undo_replace());
+        assert_eq!(pane.replace(true), Ok((3, 3)));
+        assert!(pane.can_undo_replace());
+        // an edit after the replace stays
+        let text = pane.text.clone();
+        pane.open
+            .as_mut()
+            .unwrap()
+            .edit_at(&text, 1, 0, "Mine".into());
+        harness.run();
+        harness.get_by_label("Undo replace all").click();
+        harness.run();
+        let pane = &harness.state().texts[0];
+        assert_eq!(
+            pane.open
+                .as_ref()
+                .unwrap()
+                .drafts()
+                .values()
+                .collect::<Vec<_>>(),
+            vec!["Mine"]
+        );
+        assert!(!pane.can_undo_replace());
+        harness.get_by_label_contains("Took the replace back in 2 messages");
+    }
+
+    #[test]
+    fn broken_raw_text_stays_a_draft_and_blocks_save() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        harness.get_by_label("Raw").click();
+        harness.run();
+        type_into(&mut harness, Some(RAW_EDITOR), "[0.3");
+        harness.get_by_label_contains("Save waits");
+        assert_eq!(harness.state().texts[0].unsaved(), 1, "an unsaved edit");
+        // another message and back: the broken text is still there
+        harness.state_mut().texts[0].open.as_mut().unwrap().index = 1;
+        harness.run();
+        harness.state_mut().texts[0].open.as_mut().unwrap().index = 0;
+        harness.run();
+        assert_eq!(value(&harness, RAW_EDITOR), "Hello there[0.3");
+        // Save is refused, nothing is written
+        assert!(!harness.state_mut().texts[0].save());
+        assert_eq!(saved_text(&f, TALK, 0, 0), "Hello there");
+        harness.run();
+        harness.get_by_label_contains("the raw text does not parse");
+        // leaving asks
+        assert!(!harness.state_mut().may_leave(crate::state::Exit::Path));
+    }
+
+    #[test]
+    fn limits_say_how_many_messages_do_not_parse() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        harness.state_mut().texts[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .set_draft((0, 1), "Bye{page".into());
+        harness.state_mut().texts[0].view.tab = ExpertTab::Limits;
+        harness.run();
+        harness.get_by_label("1 message does not parse, so the checks skip it.");
+        assert!(harness.query_by_label("No rule is broken.").is_none());
+    }
+
+    #[test]
+    fn show_in_editor_opens_a_language_that_uses_the_tag() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        let pane = &mut harness.state_mut().texts[0];
+        let text = pane.text.clone();
+        pane.open
+            .as_mut()
+            .unwrap()
+            .edit_at(&text, 1, 1, "Adios{page}".into());
+        pane.show_tag("page");
+        let open = pane.open.as_ref().unwrap();
+        assert_eq!((open.part, open.index), (1, 1));
+        assert_eq!(pane.view.tab, ExpertTab::Editor);
+        harness.run();
+        assert!(harness.query_by_label("No message matches.").is_none());
+    }
+
+    #[test]
+    fn esc_leaves_a_find_bar_alone_on_another_tab() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+        harness.run();
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Tab);
+        harness.run();
+        assert_eq!(harness.state().texts[0].view.tab, ExpertTab::Messages);
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        // the Esc left the expert view instead of closing a bar not on screen
+        assert!(!harness.state().texts[0].expert);
+    }
+
+    #[test]
+    fn a_mode_switch_starts_the_undo_history_again() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_expert(&mut harness);
+        // an edit in expert, then simple, an edit there, back to expert
+        type_into(&mut harness, None, "!");
+        assert_eq!(draft(&harness).as_deref(), Some("Hello there!"));
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        assert!(!harness.state().texts[0].expert);
+        type_into(&mut harness, None, "?");
+        assert_eq!(draft(&harness).as_deref(), Some("Hello there!?"));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Expert")
+            .click();
+        harness.run();
+        editor_node(&harness).click();
+        harness.run();
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        harness.run();
+        // Undo in expert does not jump back over the simple edit
+        assert_eq!(draft(&harness).as_deref(), Some("Hello there!?"));
     }
 }

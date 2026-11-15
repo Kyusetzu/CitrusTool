@@ -743,8 +743,7 @@ mod gui_tests {
             .open
             .as_mut()
             .unwrap()
-            .drafts
-            .insert((0, 0), "Hello there!".into());
+            .set_draft((0, 0), "Hello there!".into());
         open_tab(&mut harness, "Messages");
         assert_eq!(order(&mut harness), [0, 1]);
         // the state in words, the size in bytes (UTF-16, with the end mark)
@@ -936,8 +935,7 @@ mod gui_tests {
             .open
             .as_mut()
             .unwrap()
-            .drafts
-            .insert((0, 0), "né{page}ü!".into());
+            .set_draft((0, 0), "né{page}ü!".into());
         open_tab(&mut harness, "Source");
         let id = super::source_id(TALK, 0, 0);
         let ctx = harness.ctx.clone();

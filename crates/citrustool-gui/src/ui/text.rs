@@ -702,6 +702,7 @@ const PAPER_WARN: Color32 = Color32::from_rgb(0x9A, 0x4A, 0x00);
 /// buttons.
 fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     let text = pane.text.clone();
+    let epoch = pane.undo_epoch(false);
     let fit = pane.fit();
     let lines = pane.box_lines();
     let colors = pane.colors().to_vec();
@@ -743,6 +744,7 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         rows: 4,
         whole_tags: false,
         size: 16.0,
+        epoch,
     };
     let out = super::text_editor::chip_editor(ui, p, &mut markup_text, options, &gate);
     if out.changed {
@@ -812,10 +814,7 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
                 save = true;
             }
             if ui
-                .add_enabled(
-                    open.drafts.contains_key(&(part, index)),
-                    outlined(p, "Revert"),
-                )
+                .add_enabled(open.has_edit((part, index)), outlined(p, "Revert"))
                 .on_hover_text("Drop the unsaved edit of this message")
                 .clicked()
             {
@@ -831,7 +830,7 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         });
     });
     if revert {
-        open.drafts.remove(&(part, index));
+        open.remove_draft((part, index));
     }
     if save && open.unsaved() > 0 {
         pane.save();
@@ -1098,7 +1097,7 @@ pub(super) mod tests {
         harness: &egui_kittest::Harness<'static, crate::state::GuiState>,
     ) -> Option<String> {
         let open = harness.state().texts[0].open.as_ref().unwrap();
-        open.drafts.get(&(open.part, open.index)).cloned()
+        open.drafts().get(&(open.part, open.index)).cloned()
     }
 
     pub(crate) fn editor_node<'a>(
@@ -2083,7 +2082,7 @@ mod preview_tests {
             let pane = h.state_mut().text_pane().unwrap();
             let open = pane.open.as_mut().unwrap();
             let (part, index) = (open.part, open.index);
-            open.drafts.insert((part, index), "Changed".into());
+            open.set_draft((part, index), "Changed".into());
         }
         // another file of the project is shown when Back is pressed
         h.get_by_label("Z.bin").click();
@@ -2116,7 +2115,7 @@ mod preview_tests {
             let pane = h.state_mut().text_pane().unwrap();
             let open = pane.open.as_mut().unwrap();
             let (part, index) = (open.part, open.index);
-            open.drafts.insert((part, index), "Changed".into());
+            open.set_draft((part, index), "Changed".into());
         }
         h.get_by_label("two_LZ.bin").click();
         h.run();

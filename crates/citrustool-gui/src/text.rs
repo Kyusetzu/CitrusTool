@@ -36,15 +36,112 @@ pub struct OpenFile {
     pub index: usize,
     /// The message list's filter.
     pub filter: String,
-    /// Unsaved markup per (part, message).
-    pub drafts: BTreeMap<(usize, usize), String>,
+    /// Unsaved markup per (part, message); changed only through the methods, which count
+    /// [`OpenFile::generation`] up.
+    drafts: BTreeMap<(usize, usize), String>,
+    /// Raw text that does not parse per (part, message), and why: an unsaved edit that Save
+    /// refuses until it is fixed.
+    broken: BTreeMap<(usize, usize), (String, String)>,
     /// What the last save or restore did.
     pub result: Option<Status>,
     /// The filtered message indices, for (filter, part).
     filtered: Option<(String, usize, Vec<usize>)>,
+    /// Counts up on every change of the drafts, unique across files: the caches' key.
+    generation: u64,
+    /// When the drafts last changed: the file-wide checks wait for a pause in typing.
+    changed_at: std::time::Instant,
+}
+
+/// The next draft generation; never the same twice, so a file opened again starts fresh.
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl OpenFile {
+    /// The file at `path` as saved, without edits.
+    fn new(
+        path: &str,
+        class: Option<&'static FileClass>,
+        file: TextFile,
+        original: Option<TextFile>,
+    ) -> OpenFile {
+        OpenFile {
+            path: path.to_string(),
+            class,
+            file,
+            original,
+            part: 0,
+            index: 0,
+            filter: String::new(),
+            drafts: BTreeMap::new(),
+            broken: BTreeMap::new(),
+            result: None,
+            filtered: None,
+            generation: next_generation(),
+            changed_at: std::time::Instant::now(),
+        }
+    }
+
+    /// Counts up on every change of the drafts.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn touch(&mut self) {
+        self.generation = next_generation();
+        self.changed_at = std::time::Instant::now();
+        self.filtered = None;
+    }
+
+    /// The unsaved markup per (part, message).
+    pub fn drafts(&self) -> &BTreeMap<(usize, usize), String> {
+        &self.drafts
+    }
+
+    /// Sets the unsaved markup of (part, message) as it is (see [`OpenFile::edit_at`] for an
+    /// edit that may be the saved text again).
+    pub fn set_draft(&mut self, key: (usize, usize), markup: String) {
+        self.drafts.insert(key, markup);
+        self.broken.remove(&key);
+        self.touch();
+    }
+
+    /// Drops the unsaved edit of (part, message), broken raw text included.
+    pub fn remove_draft(&mut self, key: (usize, usize)) {
+        if self.drafts.remove(&key).is_some() | self.broken.remove(&key).is_some() {
+            self.touch();
+        }
+    }
+
+    /// Drops every unsaved edit.
+    pub fn clear_drafts(&mut self) {
+        self.drafts.clear();
+        self.broken.clear();
+        self.touch();
+    }
+
+    /// Keeps raw text of (part, message) that does not parse, and why.
+    pub fn set_broken(&mut self, key: (usize, usize), raw: String, why: String) {
+        self.broken.insert(key, (raw, why));
+        self.touch();
+    }
+
+    /// The raw text of (part, message) that does not parse, and why.
+    pub fn broken(&self, key: (usize, usize)) -> Option<&(String, String)> {
+        self.broken.get(&key)
+    }
+
+    /// Whether (part, message) has an unsaved edit.
+    pub fn has_edit(&self, key: (usize, usize)) -> bool {
+        self.drafts.contains_key(&key) || self.broken.contains_key(&key)
+    }
+
+    /// Every message whose raw text does not parse.
+    pub fn broken_all(&self) -> &BTreeMap<(usize, usize), (String, String)> {
+        &self.broken
+    }
+
     /// The markup of a message: its unsaved edit, or as saved.
     pub fn markup(&self, project: &TextProject, part: usize, index: usize) -> String {
         if let Some(draft) = self.drafts.get(&(part, index)) {
@@ -90,16 +187,26 @@ impl OpenFile {
         let key = (part, index);
         let saved = markup::print(message.tokens(), project.profile);
         if text == saved {
-            self.drafts.remove(&key);
+            if self.drafts.remove(&key).is_none() && !self.broken.contains_key(&key) {
+                return;
+            }
+        } else if self.drafts.get(&key) == Some(&text) && !self.broken.contains_key(&key) {
+            return;
         } else {
             self.drafts.insert(key, text);
         }
-        self.filtered = None;
+        self.broken.remove(&key);
+        self.touch();
     }
 
-    /// The messages with unsaved edits.
+    /// The messages with unsaved edits (raw text that does not parse included).
     pub fn unsaved(&self) -> usize {
         self.drafts.len()
+            + self
+                .broken
+                .keys()
+                .filter(|k| !self.drafts.contains_key(k))
+                .count()
     }
 
     /// The selected message's tokens, or why its markup does not parse.
@@ -115,7 +222,8 @@ impl OpenFile {
 
     /// Whether message `index` of the selected part differs from the original.
     pub fn changed(&self, index: usize) -> bool {
-        if self.drafts.contains_key(&(self.part, index)) {
+        let key = (self.part, index);
+        if self.drafts.contains_key(&key) || self.broken.contains_key(&key) {
             return true;
         }
         let now = self.file.parts[self.part].messages[index].tokens();
@@ -258,14 +366,25 @@ pub struct TextPane {
     pub colors: Option<Vec<citrustool_text::msbp::NamedColor>>,
     file_tags: Option<((String, usize), Vec<TagUses>)>,
     size_check: Option<(u64, Result<citrustool_text::project::SaveReport, String>)>,
-    fonts: BTreeMap<String, Option<FontWidths>>,
-    /// The project's MSBP catalogue (read once; `None` inside when there is none).
-    catalogue: Option<Option<citrustool_text::msbp::Catalogue>>,
+    fonts: BTreeMap<String, Option<Arc<FontWidths>>>,
+    /// The project's MSBP catalogue (read once, and again once the archives are indexed;
+    /// `None` inside when there is none).
+    catalogue: Option<Option<Arc<citrustool_text::msbp::Catalogue>>>,
     /// Why the project's MSBP cannot be read (found once; `None` inside when it can or there is
     /// none).
     msbp_problem: Option<Option<String>>,
-    /// The rules the open file breaks with its edits, for (path, edits).
-    violations: Option<(u64, Vec<citrustool_text::checks::Violation>)>,
+    /// The rules the open file breaks with its edits, checked per message.
+    checks: Option<Checks>,
+    /// The find bar's compiled pattern and its counts per message.
+    find_cache: Option<FindCache>,
+    /// What the last Replace all changed: (message, markup before, markup after).
+    replace_undo: Option<Vec<ReplaceStep>>,
+    /// How long the drafts stay unchanged before the file-wide checks (size) run again.
+    pub idle: std::time::Duration,
+    /// The mode (expert or not) the editors last drew in, and the undo epoch: a switch counts
+    /// it up, and an editor starts its undo history again in a new epoch.
+    drawn_expert: Option<bool>,
+    undo_epoch: u64,
     /// What the expert view shows: its tab and the Editor tab's switches.
     pub view: ExpertView,
     /// The messages of the open part using a tag, for (tag, part, edits).
@@ -285,6 +404,59 @@ pub struct TextPane {
     /// How often [`TextPane::tag_messages`] went through the part (tests check the cache).
     #[cfg(test)]
     pub tag_scans: usize,
+    /// How many messages the checks and the find bar went through (tests check they are
+    /// incremental).
+    #[cfg(test)]
+    pub checked_messages: usize,
+    #[cfg(test)]
+    pub counted_messages: usize,
+}
+
+/// How long the drafts stay unchanged before the file-wide checks run (none in tests).
+const IDLE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::ZERO
+} else {
+    std::time::Duration::from_millis(300)
+};
+
+/// One message Replace all changed: (part, message), its markup before and after.
+type ReplaceStep = ((usize, usize), String, String);
+type Violations = Vec<citrustool_text::checks::Violation>;
+
+/// The checks of the open file: each message's results kept, so an edit checks only itself.
+struct Checks {
+    /// The drafts' generation [`Checks::all`] was put together for.
+    generation: u64,
+    /// The saved file's rules per part and message, and its label rules per part.
+    saved: Vec<Vec<Vec<citrustool_text::checks::Violation>>>,
+    labels: Vec<Vec<citrustool_text::checks::Violation>>,
+    /// The drafted messages': (hash of the draft, its rules or `None` when it does not parse).
+    drafted: std::collections::HashMap<(usize, usize), (u64, Option<Violations>)>,
+    /// The file size rule, and the generation it was found for.
+    size: Option<citrustool_text::checks::Violation>,
+    size_generation: u64,
+    /// Everything, in the order `checks::check` gives.
+    all: Vec<citrustool_text::checks::Violation>,
+    /// The messages the checks skip because they do not parse.
+    unparsed: usize,
+}
+
+/// The find bar's pattern compiled for (pattern, regex, case, file), and the matches per
+/// message for its markup (`None`: as saved, else a hash of the draft).
+struct FindCache {
+    query: (String, bool, bool, String),
+    matcher: Result<citrustool_text::search::Replacer, String>,
+    counts: std::collections::HashMap<(usize, usize), (Option<u64>, usize)>,
+    /// (generation, scope, part, index) of the last total.
+    key: (u64, FindScope, usize, usize),
+    total: Counted,
+}
+
+fn hash_of(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The expert view's tabs, in the order Ctrl Tab goes through them.
@@ -363,8 +535,6 @@ pub struct FindBar {
     pub scope: FindScope,
     /// The field to focus next frame: false the pattern, true the replacement.
     pub focus: Option<bool>,
-    /// (key, matches, messages) for the pattern and the edits as they were counted.
-    pub counted: Option<(u64, Counted)>,
 }
 
 /// The tag list after `{` (chips) or `[` (raw).
@@ -382,8 +552,9 @@ pub struct ExpertView {
     pub tab: ExpertTab,
     /// The editor shows the raw form (`[group.type:hex]`).
     pub raw: bool,
-    /// The raw text of (part, message) while it is edited, and why it does not parse.
-    pub raw_text: Option<((usize, usize), String, Option<String>)>,
+    /// The raw text of (part, message) as typed while it is edited (raw text that does not
+    /// parse is a draft of its own: [`OpenFile::broken`]).
+    pub raw_text: Option<((usize, usize), String)>,
     /// The editor shows the message against its original.
     pub diff: bool,
     pub list: ListFilter,
@@ -397,6 +568,8 @@ pub struct ExpertView {
     /// `None` until chosen: All for the MSBP's tags, Used for the profile's (hundreds).
     pub tag_filter: Option<TagFilter>,
     pub tag_selected: Option<(u16, u16)>,
+    /// Revert all was pressed: its question is shown.
+    pub revert_all: bool,
 }
 
 /// Which rows the Tags tab shows.
@@ -570,8 +743,12 @@ pub struct CsvBox {
 }
 
 impl ExpertView {
-    /// Closes the topmost overlay (the tag list, then the find bar); false when none was open.
+    /// Closes the topmost overlay on screen (the tag list, then the find bar, both in the
+    /// Editor tab only); false when none was shown.
     pub fn close_overlay(&mut self) -> bool {
+        if self.tab != ExpertTab::Editor {
+            return false;
+        }
         if self.complete.take().is_some() {
             return true;
         }
@@ -608,7 +785,12 @@ impl TextPane {
             archive_text: false,
             catalogue: None,
             msbp_problem: None,
-            violations: None,
+            checks: None,
+            find_cache: None,
+            replace_undo: None,
+            idle: IDLE,
+            drawn_expert: None,
+            undo_epoch: 0,
             view: ExpertView::default(),
             tag_index: None,
             message_rows: None,
@@ -619,6 +801,10 @@ impl TextPane {
             format_info: None,
             #[cfg(test)]
             tag_scans: 0,
+            #[cfg(test)]
+            checked_messages: 0,
+            #[cfg(test)]
+            counted_messages: 0,
         };
         pane.text.index_in_background();
         pane.refresh_entries();
@@ -642,8 +828,14 @@ impl TextPane {
         }
         if self.text.index_ready() {
             self.refresh_entries();
-            // the project's colours may be inside an archive
+            // the project's colours and MSBP may be inside an archive
             self.colors = None;
+            self.catalogue = None;
+            self.msbp_problem = None;
+            self.checks = None;
+            self.tag_table = None;
+            self.limit_groups = None;
+            self.message_rows = None;
             return false;
         }
         true
@@ -831,7 +1023,9 @@ impl TextPane {
         // what the expert view computed from the file as it was
         self.file_tags = None;
         self.size_check = None;
-        self.violations = None;
+        self.checks = None;
+        self.find_cache = None;
+        self.replace_undo = None;
         self.message_rows = None;
         self.language_rows = None;
         self.sections = None;
@@ -854,18 +1048,12 @@ impl TextPane {
         };
         self.load_error = None;
         let original = self.text.original(path).ok().flatten();
-        self.open = Some(OpenFile {
-            path: path.to_string(),
-            class: self.text.class_of(path),
+        self.open = Some(OpenFile::new(
+            path,
+            self.text.class_of(path),
             file,
             original,
-            part: 0,
-            index: 0,
-            filter: String::new(),
-            drafts: BTreeMap::new(),
-            result: None,
-            filtered: None,
-        });
+        ));
         if let Some((_, part, index)) = self.pending_message.take_if(|(p, _, _)| p == path)
             && let Some(open) = self.open.as_mut()
         {
@@ -875,13 +1063,13 @@ impl TextPane {
     }
 
     /// The font the open file's text box is measured with.
-    pub fn font(&mut self) -> Option<&FontWidths> {
+    pub fn font(&mut self) -> Option<Arc<FontWidths>> {
         let class = self.open.as_ref()?.class?;
         let text = &self.text;
         self.fonts
             .entry(class.id.clone())
-            .or_insert_with(|| text.font(class))
-            .as_ref()
+            .or_insert_with(|| text.font(class).map(Arc::new))
+            .clone()
     }
 
     /// The lines per page of the open file's text box, when the box counts them.
@@ -895,7 +1083,7 @@ impl TextPane {
         let text_box = open.class?.text_box.clone()?;
         let tokens = open.parsed(&self.text);
         let profile = self.text.profile;
-        let font = self.font()?.clone();
+        let font = self.font()?;
         Some(tokens.map(|tokens| measure(&tokens, profile, &text_box, &font)))
     }
 
@@ -904,6 +1092,15 @@ impl TextPane {
         let Some(open) = self.open.as_mut() else {
             return false;
         };
+        if let Some((&(part, index), (_, why))) = open.broken.iter().next() {
+            open.result = Some(Status::Error(format!(
+                "{} #{index}: the raw text does not parse ({why}). Nothing was saved.",
+                self.text.profile.part_name(part)
+            )));
+            open.part = part;
+            open.index = index;
+            return false;
+        }
         let mut file = open.file.clone();
         for (&(part, index), draft) in &open.drafts {
             match markup::parse(draft, self.text.profile) {
@@ -964,14 +1161,13 @@ impl TextPane {
     }
 
     /// What saving now would give: sizes against the original and the class's limit. Computed
-    /// again only when the edits change.
+    /// again once the edits change and then rest for [`TextPane::idle`].
     pub fn size_report(&mut self) -> Option<Result<citrustool_text::project::SaveReport, String>> {
-        use std::hash::{Hash, Hasher};
         let open = self.open.as_ref()?;
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (&open.path, &open.drafts).hash(&mut hasher);
-        let key = hasher.finish();
-        if self.size_check.as_ref().is_none_or(|(k, _)| *k != key) {
+        let key = open.generation;
+        let rested = open.changed_at.elapsed() >= self.idle;
+        let stale = self.size_check.as_ref().is_none_or(|(k, _)| *k != key);
+        if stale && (rested || self.size_check.is_none()) {
             let path = open.path.clone();
             let report = self
                 .edited_file()?
@@ -1025,11 +1221,11 @@ impl TextPane {
     }
 
     /// The project's MSBP catalogue, read once (`None` without a readable MSBP).
-    pub fn catalogue(&mut self) -> Option<&citrustool_text::msbp::Catalogue> {
+    pub fn catalogue(&mut self) -> Option<Arc<citrustool_text::msbp::Catalogue>> {
         let text = &self.text;
         self.catalogue
-            .get_or_insert_with(|| text.catalogue())
-            .as_ref()
+            .get_or_insert_with(|| text.catalogue().map(Arc::new))
+            .clone()
     }
 
     /// Why the project's MSBP cannot be read, found once; `None` when it can or there is none.
@@ -1040,29 +1236,165 @@ impl TextPane {
             .as_deref()
     }
 
-    /// The rules the open file breaks with its unsaved edits (none while an edit does not
-    /// parse). Checked again only when the edits change.
+    /// The undo epoch for editors drawn in `expert` (or simple) mode: a switch between the two
+    /// starts a new one, so the editors start their undo history from the current text.
+    pub fn undo_epoch(&mut self, expert: bool) -> u64 {
+        if self.drawn_expert.is_some_and(|e| e != expert) {
+            self.undo_epoch += 1;
+        }
+        self.drawn_expert = Some(expert);
+        self.undo_epoch
+    }
+
+    /// Whether a file-wide result (size) waits for the edits to rest; the view draws again
+    /// after [`TextPane::idle`] then.
+    pub fn settling(&self) -> bool {
+        let Some(open) = self.open.as_ref() else {
+            return false;
+        };
+        let behind = |k: u64| k != open.generation;
+        self.size_check.as_ref().is_some_and(|(k, _)| behind(*k))
+            || self.checks.as_ref().is_some_and(|c| {
+                open.class.and_then(|c| c.heap_limit).is_some() && behind(c.size_generation)
+            })
+    }
+
+    /// The rules the open file breaks with its unsaved edits, in the order `checks::check`
+    /// gives. Each message is checked once for its text: an edit checks only that message
+    /// again; the file size waits until the edits rest. Messages that do not parse are left
+    /// out ([`TextPane::unparsed`] counts them).
     pub fn violations(&mut self) -> &[citrustool_text::checks::Violation] {
-        let Some(key) = self.open.as_ref().map(edits_key) else {
+        use citrustool_text::checks::{Checker, label_violations, order, size_violation};
+        let Some(generation) = self.open.as_ref().map(OpenFile::generation) else {
             return &[];
         };
-        if self.violations.as_ref().is_none_or(|(k, _)| *k != key) {
-            let font = self.font().cloned();
-            let catalogue = self.catalogue().cloned();
-            let found = match (self.edited_file(), self.open.as_ref()) {
-                (Some(Ok(file)), Some(open)) => citrustool_text::checks::check(
-                    &file,
-                    &open.path,
-                    self.text.profile,
-                    font.as_ref(),
-                    catalogue.as_ref(),
-                    open.class.and_then(|c| c.heap_limit),
-                ),
-                _ => Vec::new(),
-            };
-            self.violations = Some((key, found));
+        let font = self.font();
+        let catalogue = self.catalogue();
+        let Some(open) = self.open.as_ref() else {
+            return &[];
+        };
+        let profile = self.text.profile;
+        let checker = Checker::new(&open.path, profile, font.as_deref(), catalogue.as_deref());
+        #[cfg(test)]
+        let mut checked = 0;
+        let checks = self.checks.get_or_insert_with(|| {
+            let saved = open
+                .file
+                .parts
+                .iter()
+                .enumerate()
+                .map(|(part, msbt)| {
+                    msbt.messages
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| {
+                            #[cfg(test)]
+                            {
+                                checked += 1;
+                            }
+                            checker.message(part, i, m.tokens())
+                        })
+                        .collect()
+                })
+                .collect();
+            let labels = open
+                .file
+                .parts
+                .iter()
+                .enumerate()
+                .map(|(part, msbt)| label_violations(&msbt.labels, part))
+                .collect();
+            Checks {
+                generation: 0,
+                saved,
+                labels,
+                drafted: Default::default(),
+                size: None,
+                size_generation: 0,
+                all: Vec::new(),
+                unparsed: 0,
+            }
+        });
+        let limit = open.class.and_then(|c| c.heap_limit);
+        let size_due = limit.is_some()
+            && checks.size_generation != generation
+            && (open.changed_at.elapsed() >= self.idle || checks.size_generation == 0);
+        if checks.generation != generation || size_due {
+            if checks.generation != generation {
+                checks
+                    .drafted
+                    .retain(|key, _| open.drafts.contains_key(key));
+                for (&(part, i), draft) in &open.drafts {
+                    let hash = hash_of(draft);
+                    if checks
+                        .drafted
+                        .get(&(part, i))
+                        .is_some_and(|(h, _)| *h == hash)
+                    {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    {
+                        checked += 1;
+                    }
+                    let found = markup::parse(draft, profile)
+                        .ok()
+                        .map(|tokens| checker.message(part, i, &tokens));
+                    checks.drafted.insert((part, i), (hash, found));
+                }
+            }
+            let mut unparsed = 0;
+            let mut all = Vec::new();
+            for (part, messages) in checks.saved.iter().enumerate() {
+                let mut found = Vec::new();
+                for (i, saved) in messages.iter().enumerate() {
+                    if open.broken.contains_key(&(part, i)) {
+                        unparsed += 1;
+                        continue;
+                    }
+                    match checks.drafted.get(&(part, i)) {
+                        Some((_, Some(drafted))) => found.extend(drafted.iter().cloned()),
+                        Some((_, None)) => unparsed += 1,
+                        None => found.extend(saved.iter().cloned()),
+                    }
+                }
+                found.extend(checks.labels[part].iter().cloned());
+                order(&mut found);
+                all.extend(found);
+            }
+            if size_due {
+                checks.size = match (unparsed, limit) {
+                    (0, Some(limit)) => {
+                        let mut file = open.file.clone();
+                        for (&(part, i), draft) in &open.drafts {
+                            if let Ok(tokens) = markup::parse(draft, profile) {
+                                file.parts[part].messages[i].set_tokens(tokens);
+                            }
+                        }
+                        size_violation(file.to_bytes().len(), limit)
+                    }
+                    _ => None,
+                };
+                checks.size_generation = generation;
+            }
+            if let Some(size) = &checks.size {
+                all.insert(0, size.clone());
+            }
+            checks.all = all;
+            checks.unparsed = unparsed;
+            checks.generation = generation;
         }
-        self.violations.as_ref().map_or(&[], |(_, v)| v.as_slice())
+        #[cfg(test)]
+        {
+            self.checked_messages += checked;
+        }
+        self.checks.as_ref().map_or(&[], |c| c.all.as_slice())
+    }
+
+    /// How many messages the checks skip because their edit does not parse.
+    pub fn unparsed(&mut self) -> usize {
+        self.violations();
+        self.checks.as_ref().map_or(0, |c| c.unparsed)
     }
 
     /// The messages of the open part that use the tag `name`; looked for again only when the
@@ -1073,31 +1405,40 @@ impl TextPane {
             return &[];
         };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (name, open.part, edits_key(open)).hash(&mut hasher);
+        (name, open.part, open.generation).hash(&mut hasher);
         let key = hasher.finish();
         if self.tag_index.as_ref().is_none_or(|(k, _)| *k != key) {
             #[cfg(test)]
             {
                 self.tag_scans += 1;
             }
-            let count = open
-                .file
-                .parts
-                .get(open.part)
-                .map_or(0, |p| p.messages.len());
-            let found = (0..count)
-                .filter(|&i| {
-                    markup::tags(&open.markup(&self.text, open.part, i))
-                        .iter()
-                        .any(|t| tag_name(t) == name)
-                })
-                .collect();
+            let found = with_tag(open, &self.text, open.part, name);
             self.tag_index = Some((key, found));
         }
         self.tag_index.as_ref().map_or(&[], |(_, v)| v.as_slice())
     }
 
-    /// The messages (part, index) find and replace go through in `scope`.
+    /// Shows the messages using the tag `name` in the Editor: in the open language when it
+    /// uses the tag, else in the first that does.
+    pub fn show_tag(&mut self, name: &str) {
+        self.view.list = ListFilter::Tag(name.to_string());
+        self.view.tab = ExpertTab::Editor;
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let parts = open.file.parts.len();
+        let found = std::iter::once(open.part)
+            .chain(0..parts)
+            .map(|part| (part, with_tag(open, &self.text, part, name)))
+            .find(|(_, found)| !found.is_empty());
+        if let Some((part, found)) = found {
+            if part != open.part || !found.contains(&open.index) {
+                open.index = found[0];
+            }
+            open.part = part;
+        }
+    }
+
     /// The Messages tab's rows: the open part's messages in the view's order. Built again only
     /// when the edits, the part or the order change.
     pub fn messages_table(&mut self) -> Arc<[MessageRow]> {
@@ -1107,7 +1448,7 @@ impl TextPane {
             return Arc::from([]);
         };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (edits_key(open), open.part, self.view.sort).hash(&mut hasher);
+        (open.generation, open.part, self.view.sort).hash(&mut hasher);
         let key = hasher.finish();
         if self.message_rows.as_ref().is_none_or(|(k, _)| *k != key) {
             let violations = self.violations().to_vec();
@@ -1165,11 +1506,11 @@ impl TextPane {
     /// The Languages tab's rows: each message in every part, with its widest line when the
     /// class has a text box and its font is there. Built again only when the edits change.
     pub fn language_rows(&mut self) -> Arc<[LanguageRow]> {
-        let Some(key) = self.open.as_ref().map(edits_key) else {
+        let Some(key) = self.open.as_ref().map(OpenFile::generation) else {
             return Arc::from([]);
         };
         if self.language_rows.as_ref().is_none_or(|(k, _)| *k != key) {
-            let font = self.font().cloned();
+            let font = self.font();
             let Some(open) = self.open.as_ref() else {
                 return Arc::from([]);
             };
@@ -1221,7 +1562,7 @@ impl TextPane {
     /// Each part's sections as Save would write them (as saved while an edit does not parse).
     /// Found again only when the edits change.
     pub fn sections(&mut self) -> Arc<[Vec<SectionInfo>]> {
-        let Some(key) = self.open.as_ref().map(edits_key) else {
+        let Some(key) = self.open.as_ref().map(OpenFile::generation) else {
             return Arc::from([]);
         };
         if self.sections.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -1257,9 +1598,9 @@ impl TextPane {
     /// edits change.
     pub fn tag_table(&mut self) -> Arc<TagTable> {
         use std::collections::{BTreeMap, HashSet};
-        let key = self.open.as_ref().map_or(0, edits_key);
+        let key = self.open.as_ref().map_or(0, OpenFile::generation);
         if self.tag_table.as_ref().is_none_or(|(k, _)| *k != key) {
-            let catalogue = self.catalogue().cloned();
+            let catalogue = self.catalogue();
             let uses: BTreeMap<(u16, u16), usize> = self
                 .file_now()
                 .map(|f| citrustool_text::checks::tag_uses(&f))
@@ -1356,7 +1697,7 @@ impl TextPane {
     /// (each message once, with every detail). Built again only when the edits change.
     pub fn limit_groups(&mut self) -> Arc<[LimitGroup]> {
         use std::collections::BTreeMap;
-        let Some(key) = self.open.as_ref().map(edits_key) else {
+        let Some(key) = self.open.as_ref().map(OpenFile::generation) else {
             return Arc::from([]);
         };
         if self.limit_groups.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -1410,7 +1751,7 @@ impl TextPane {
         use std::hash::{Hash, Hasher};
         let open = self.open.as_ref()?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (edits_key(open), open.part, open.index).hash(&mut hasher);
+        (open.generation, open.part, open.index).hash(&mut hasher);
         let key = hasher.finish();
         if self.format_info.as_ref().is_none_or(|(k, _)| *k != key) {
             let (part, index) = (open.part, open.index);
@@ -1468,9 +1809,14 @@ impl TextPane {
         csv.result = Some(
             match csv_io::export(&self.text, &scope, &out, csv.replace) {
                 Ok(report) => Status::Info(format!(
-                    "Exported {} to {}",
+                    "Exported {} to {}{}",
                     count(report.rows, "message", "messages"),
-                    out.display()
+                    out.display(),
+                    if open.unsaved() > 0 {
+                        " as saved: the unsaved edits are not in it"
+                    } else {
+                        ""
+                    }
                 )),
                 Err(err) => Status::Error(format!("Not exported: {err}")),
             },
@@ -1503,6 +1849,9 @@ impl TextPane {
         };
         if *path != csv.path.trim() {
             return Some("Check this CSV first.");
+        }
+        if !report.errors.is_empty() {
+            return Some("A row has an error: fix the CSV and check it again.");
         }
         if report.changed.is_empty() {
             return Some("Nothing would change.");
@@ -1557,6 +1906,7 @@ impl TextPane {
         self.view.csv.result = Some(result);
     }
 
+    /// The messages (part, index) find and replace go through in `scope`.
     fn scope_messages(&self, scope: FindScope) -> Vec<(usize, usize)> {
         let Some(open) = self.open.as_ref() else {
             return Vec::new();
@@ -1573,83 +1923,131 @@ impl TextPane {
         }
     }
 
-    /// How many matches the find bar has in its scope, and in how many messages (counted again
-    /// only when the pattern, the scope or the edits change).
+    /// How many matches the find bar has in its scope, and in how many messages. The pattern
+    /// is compiled once; each message is counted once for its text, so an edit counts only
+    /// that message again.
     pub fn find_count(&mut self) -> Option<Result<(usize, usize), String>> {
-        use std::hash::{Hash, Hasher};
         let find = self.view.find.as_ref()?;
         let open = self.open.as_ref()?;
-        // the query and what the scope holds: its messages and their edits
-        let scope = self.scope_messages(find.scope);
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (
-            &find.replace.pattern,
-            find.replace.regex,
-            find.replace.case,
-            &open.path,
-            &scope,
-        )
-            .hash(&mut hasher);
-        for at in &scope {
-            open.drafts.get(at).hash(&mut hasher);
+        let r = &find.replace;
+        if r.pattern.is_empty() {
+            return Some(Ok((0, 0)));
         }
-        let key = hasher.finish();
-        if find.counted.as_ref().is_none_or(|(k, _)| *k != key) {
-            let counted = if find.replace.pattern.is_empty() {
-                Ok((0, 0))
-            } else {
+        let query = (r.pattern.clone(), r.regex, r.case, open.path.clone());
+        let key = (open.generation, find.scope, open.part, open.index);
+        if self.find_cache.as_ref().is_none_or(|c| c.query != query) {
+            self.find_cache = Some(FindCache {
+                matcher: r.compile(),
+                query,
+                counts: Default::default(),
+                key: (0, find.scope, 0, 0),
+                total: Ok((0, 0)),
+            });
+        } else if self.find_cache.as_ref().is_some_and(|c| c.key == key) {
+            return self.find_cache.as_ref().map(|c| c.total.clone());
+        }
+        let scope = self.scope_messages(find.scope);
+        let cache = self.find_cache.as_mut()?;
+        cache.key = key;
+        cache.total = match &cache.matcher {
+            Err(err) => Err(err.clone()),
+            Ok(matcher) => {
                 let mut total = (0, 0);
-                let mut failed = None;
-                for (part, index) in scope {
-                    match citrustool_text::search::replace_in(
-                        &open.markup(&self.text, part, index),
-                        &find.replace,
-                    ) {
-                        Ok((_, 0)) => {}
-                        Ok((_, n)) => total = (total.0 + n, total.1 + 1),
-                        Err(err) => {
-                            failed = Some(err);
-                            break;
+                for at in scope {
+                    let draft = open.drafts.get(&at).map(|d| hash_of(d));
+                    let n = match cache.counts.get(&at) {
+                        Some(&(h, n)) if h == draft => n,
+                        _ => {
+                            #[cfg(test)]
+                            {
+                                self.counted_messages += 1;
+                            }
+                            let n = matcher.count(&open.markup(&self.text, at.0, at.1));
+                            cache.counts.insert(at, (draft, n));
+                            n
                         }
+                    };
+                    if n > 0 {
+                        total = (total.0 + n, total.1 + 1);
                     }
                 }
-                failed.map_or(Ok(total), Err)
-            };
-            if let Some(find) = self.view.find.as_mut() {
-                find.counted = Some((key, counted));
+                Ok(total)
             }
-        }
-        self.view
-            .find
-            .as_ref()?
-            .counted
-            .as_ref()
-            .map(|(_, c)| c.clone())
+        };
+        Some(cache.total.clone())
     }
 
     /// Replaces the find bar's matches in the selected message, or with `all` in its whole
-    /// scope; the results are unsaved edits. Gives the matches and messages replaced.
+    /// scope; the results are unsaved edits. Gives the matches and messages replaced. Replace
+    /// all can be taken back as one step ([`TextPane::undo_replace`]).
     pub fn replace(&mut self, all: bool) -> Result<(usize, usize), String> {
         let Some(find) = self.view.find.clone() else {
             return Ok((0, 0));
         };
+        let replacer = find.replace.compile()?;
         let targets = self.scope_messages(if all { find.scope } else { FindScope::Message });
         let Some(open) = self.open.as_mut() else {
             return Ok((0, 0));
         };
         let mut done = (0, 0);
+        let mut undo = Vec::new();
         for (part, index) in targets {
-            let (now, n) = citrustool_text::search::replace_in(
-                &open.markup(&self.text, part, index),
-                &find.replace,
-            )?;
+            let before = open.markup(&self.text, part, index);
+            let (now, n) = replacer.replace_in(&before);
             if n > 0 {
-                open.edit_at(&self.text, part, index, now);
+                open.edit_at(&self.text, part, index, now.clone());
+                undo.push(((part, index), before, now));
                 done = (done.0 + n, done.1 + 1);
             }
         }
+        if all && !undo.is_empty() {
+            self.replace_undo = Some(undo);
+        }
         self.view.raw_text = None;
         Ok(done)
+    }
+
+    /// Whether the last Replace all can be taken back.
+    pub fn can_undo_replace(&self) -> bool {
+        self.replace_undo.is_some()
+    }
+
+    /// Takes the last Replace all back: each message it changed gets its markup from before,
+    /// unless it was edited since. Gives how many messages went back.
+    pub fn undo_replace(&mut self) -> usize {
+        let (Some(undo), Some(open)) = (self.replace_undo.take(), self.open.as_mut()) else {
+            return 0;
+        };
+        let mut back = 0;
+        for ((part, index), before, after) in undo {
+            if open.markup(&self.text, part, index) == after && open.broken((part, index)).is_none()
+            {
+                open.edit_at(&self.text, part, index, before);
+                back += 1;
+            }
+        }
+        self.view.raw_text = None;
+        open.result = Some(Status::Info(format!(
+            "Took the replace back in {}",
+            count(back, "message", "messages")
+        )));
+        back
+    }
+
+    /// Drops every unsaved edit of the open file (Revert all, after its question).
+    pub fn revert_all(&mut self) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let dropped = open.unsaved();
+        open.clear_drafts();
+        open.result = Some(Status::Info(format!(
+            "Dropped {}",
+            count(dropped, "unsaved edit", "unsaved edits")
+        )));
+        self.view.raw_text = None;
+        self.view.revert_all = false;
+        self.replace_undo = None;
     }
 
     /// Puts the whole open file back as unpacked, dropping its unsaved edits.
@@ -1683,8 +2081,7 @@ impl TextPane {
     /// Drops the unsaved edits of the open file.
     pub fn discard(&mut self) {
         if let Some(open) = self.open.as_mut() {
-            open.drafts.clear();
-            open.filtered = None;
+            open.clear_drafts();
         }
     }
 
@@ -1715,11 +2112,12 @@ impl TextPane {
         };
         let (path, part, index) = (open.path.clone(), open.part, open.index);
         let result = self.text.restore_message(&path, part, index);
-        let drafts = open.drafts.clone();
+        let (drafts, broken) = (open.drafts.clone(), open.broken.clone());
         self.load(&path);
         if let Some(open) = self.open.as_mut() {
             open.drafts = drafts;
-            open.drafts.remove(&(part, index));
+            open.broken = broken;
+            open.remove_draft((part, index));
             (open.part, open.index) = (part, index);
             open.result = Some(match result {
                 Ok(report) => Status::Info(format!("Restored: {}", save_summary(&report))),
@@ -1730,12 +2128,16 @@ impl TextPane {
     }
 }
 
-/// A hash of the open file's path and its edits, for the caches that follow them.
-fn edits_key(open: &OpenFile) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (&open.path, &open.drafts).hash(&mut hasher);
-    hasher.finish()
+/// The messages of `part` whose markup uses the tag `name`.
+fn with_tag(open: &OpenFile, text: &TextProject, part: usize, name: &str) -> Vec<usize> {
+    let count = open.file.parts.get(part).map_or(0, |p| p.messages.len());
+    (0..count)
+        .filter(|&i| {
+            markup::tags(&open.markup(text, part, i))
+                .iter()
+                .any(|t| tag_name(t) == name)
+        })
+        .collect()
 }
 
 /// The answer to "the open file has unsaved edits".
@@ -2241,5 +2643,125 @@ mod tests {
         state.text_done();
         let pane = state.texts.iter().find(|t| t.project == project).unwrap();
         assert_eq!(pane.unsaved(), 1);
+    }
+
+    /// A pane on the fixture's project with one talk file of two messages.
+    fn talk_pane() -> (citrustool::front::testing::Fixture, TextPane, &'static str) {
+        let f = citrustool::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let talk = "0000/romfs/Script/Talk/T.umsbt";
+        let path = project.join(talk);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            citrustool_text::testing::umsbt_bytes(&[citrustool_text::testing::msbt_bytes(&[
+                ("001", "Hi"),
+                ("002", "Yo"),
+            ])]),
+        )
+        .unwrap();
+        let mut pane = TextPane::open(&project).unwrap();
+        pane.load(talk);
+        (f, pane, talk)
+    }
+
+    #[test]
+    fn every_draft_change_counts_the_generation_up() {
+        let (_f, mut pane, _) = talk_pane();
+        let text = pane.text.clone();
+        let open = pane.open.as_mut().unwrap();
+        let mut last = open.generation();
+        let mut step = |open: &mut OpenFile, change: &dyn Fn(&mut OpenFile)| {
+            change(open);
+            assert_ne!(open.generation(), last);
+            last = open.generation();
+        };
+        step(open, &|o| o.edit(&text, "Hey".into()));
+        step(open, &|o| o.set_draft((0, 1), "There".into()));
+        step(open, &|o| o.remove_draft((0, 1)));
+        step(open, &|o| o.set_broken((0, 1), "[0.3".into(), "why".into()));
+        step(open, &|o| o.clear_drafts());
+        // the same text again is no change
+        open.edit(&text, "Hi".into());
+        assert_eq!(open.generation(), last);
+    }
+
+    #[test]
+    fn the_catalogue_is_read_again_once_the_archives_are_indexed() {
+        let (f, pane, talk) = talk_pane();
+        let archive = citrustool_texture::testing::darc_bytes(&[(
+            "message/x.msbp",
+            citrustool_text::testing::msbp_bytes(&[("Red", [210, 60, 60, 255])], true),
+        )]);
+        let dir = f.dir.path().join("project/0000/romfs/layout");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("msg_LZ.bin"),
+            citrustool_texture::lz11::compress(&archive),
+        )
+        .unwrap();
+        let mut pane = TextPane::open(&pane.project).unwrap();
+        pane.load(talk);
+        // as if read before the index found the MSBP inside the archive
+        pane.catalogue = Some(None);
+        pane.index_shown = false;
+        for _ in 0..1000 {
+            if pane.text.index_ready() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!pane.poll_index());
+        assert!(pane.catalogue().is_some(), "found inside the archive");
+    }
+
+    #[test]
+    fn a_checked_import_with_row_errors_cannot_be_applied() {
+        let (f, mut pane, _) = talk_pane();
+        let csv = f.dir.path().join("t.csv");
+        pane.view.csv.path = csv.display().to_string();
+        pane.csv_export();
+        let written = std::fs::read_to_string(&csv).unwrap();
+        // one row changed, one row naming a message that is not there
+        let mut lines: Vec<String> = written.lines().map(str::to_string).collect();
+        let row = lines.iter().position(|l| l.contains("Hi")).unwrap();
+        lines[row] = lines[row].replace("Hi", "Hello");
+        lines.push(lines[row].replace("001", "999"));
+        std::fs::write(&csv, lines.join("\n") + "\n").unwrap();
+        pane.csv_check();
+        let (_, report) = pane.view.csv.checked.as_ref().unwrap();
+        assert!(!report.errors.is_empty(), "{report:?}");
+        assert_eq!(
+            pane.csv_blocked(),
+            Some("A row has an error: fix the CSV and check it again.")
+        );
+    }
+
+    #[test]
+    fn a_csv_export_says_unsaved_edits_are_not_in_it() {
+        let (f, mut pane, _) = talk_pane();
+        let text = pane.text.clone();
+        pane.open.as_mut().unwrap().edit(&text, "Hey".into());
+        pane.view.csv.path = f.dir.path().join("t.csv").display().to_string();
+        pane.csv_export();
+        assert!(
+            matches!(&pane.view.csv.result, Some(Status::Info(s)) if s.contains("the unsaved edits are not in it")),
+            "{:?}",
+            pane.view.csv.result
+        );
+    }
+
+    #[test]
+    fn esc_closes_only_an_overlay_on_screen() {
+        let mut view = ExpertView {
+            find: Some(FindBar::default()),
+            tab: ExpertTab::Messages,
+            ..Default::default()
+        };
+        assert!(!view.close_overlay(), "the find bar is not on screen");
+        assert!(view.find.is_some());
+        view.tab = ExpertTab::Editor;
+        assert!(view.close_overlay());
+        assert!(view.find.is_none());
     }
 }

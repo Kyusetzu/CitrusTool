@@ -153,17 +153,17 @@ fn tag_summary(table: &TagTable, catalogue: Option<&Catalogue>) -> String {
 /// click shows the tag's details), the chosen tag and the MSBP's colour table on the right.
 pub(super) fn tags_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
     let table = pane.tag_table();
-    let catalogue = pane.catalogue().cloned();
+    let catalogue = pane.catalogue();
     split(
         ui,
         height,
         0.62,
         "text-expert-tags",
         pane,
-        |ui, pane| tag_list(ui, p, pane, &table, catalogue.as_ref()),
+        |ui, pane| tag_list(ui, p, pane, &table, catalogue.as_deref()),
         |ui, pane| {
             tag_details(ui, p, pane, &table);
-            colour_table(ui, p, catalogue.as_ref(), &table.source);
+            colour_table(ui, p, catalogue.as_deref(), &table.source);
         },
     );
 }
@@ -300,8 +300,8 @@ fn tag_details(ui: &mut Ui, p: &Palette, pane: &mut TextPane, table: &TagTable) 
             .profile
             .tag(row.group, row.kind)
             .map_or_else(|| format!("{}.{}", row.group, row.kind), |t| t.name.clone());
-        pane.view.list = ListFilter::Tag(name);
-        pane.view.tab = ExpertTab::Editor;
+        // in a language that uses it
+        pane.show_tag(&name);
     }
 }
 
@@ -364,6 +364,7 @@ fn rule_name(rule: Rule) -> &'static str {
 /// opens the message in Editor), beside the limits the profile states.
 pub(super) fn limits_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
     let groups = pane.limit_groups();
+    let unparsed = pane.unparsed();
     split(
         ui,
         height,
@@ -371,7 +372,20 @@ pub(super) fn limits_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
         "text-expert-limits",
         pane,
         |ui, pane| {
-            if groups.is_empty() {
+            if unparsed > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "{} not parse, so the checks skip {}.",
+                        if unparsed == 1 {
+                            "1 message does".to_string()
+                        } else {
+                            format!("{unparsed} messages do")
+                        },
+                        if unparsed == 1 { "it" } else { "them" }
+                    ))
+                    .color(p.warn),
+                );
+            } else if groups.is_empty() {
                 muted(ui, p, "No rule is broken.");
             }
             let w = ui.available_width() - 8.0;
@@ -503,7 +517,7 @@ pub(super) fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
     let Some(info) = pane.format_info() else {
         return;
     };
-    let catalogue = pane.catalogue().cloned();
+    let catalogue = pane.catalogue();
     let problem = pane.msbp_problem().map(str::to_string);
     let heap = pane
         .open
@@ -544,9 +558,9 @@ pub(super) fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
         },
         |ui, _| {
             label_table(ui, p, &info);
-            attributes(ui, p, &info, catalogue.as_ref());
-            styles(ui, p, &info, catalogue.as_ref());
-            msbp_contents(ui, p, catalogue.as_ref(), problem.as_deref());
+            attributes(ui, p, &info, catalogue.as_deref());
+            styles(ui, p, &info, catalogue.as_deref());
+            msbp_contents(ui, p, catalogue.as_deref(), problem.as_deref());
         },
     );
 }
@@ -794,7 +808,7 @@ mod gui_tests {
         open_talk(harness);
         let open = harness.state_mut().texts[0].open.as_mut().unwrap();
         for (part, index, markup) in drafts {
-            open.drafts.insert((*part, *index), (*markup).into());
+            open.set_draft((*part, *index), (*markup).into());
         }
         harness
             .get_by_role_and_label(egui::accesskit::Role::Button, "Expert")
@@ -850,8 +864,7 @@ mod gui_tests {
             .open
             .as_mut()
             .unwrap()
-            .drafts
-            .remove(&(1, 0));
+            .remove_draft((1, 0));
         harness.run();
         harness.get_by_label("0.3, Colour, System, index (u16), 2");
     }
@@ -1004,11 +1017,7 @@ mod gui_tests {
             &format,
             &pane.format_info().unwrap()
         ));
-        pane.open
-            .as_mut()
-            .unwrap()
-            .drafts
-            .insert((0, 0), "Hi".into());
+        pane.open.as_mut().unwrap().set_draft((0, 0), "Hi".into());
         assert!(
             !std::sync::Arc::ptr_eq(&tags, &pane.tag_table()),
             "an edit builds it again"

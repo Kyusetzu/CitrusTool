@@ -27,6 +27,9 @@ pub(crate) struct ChipOptions {
     pub whole_tags: bool,
     /// The text size in points; tags draw a little smaller in monospace.
     pub size: f32,
+    /// The undo epoch ([`crate::text::TextPane::undo_epoch`]): in a new one the field's undo
+    /// history starts again from the text it shows.
+    pub epoch: u64,
 }
 
 /// What the editor did this frame.
@@ -189,6 +192,14 @@ pub(crate) fn chip_editor(
     let ctx = ui.ctx().clone();
     let id = opts.id;
     let before = markup.clone();
+    let epoch_key = id.with("undo-epoch");
+    if ctx.data(|d| d.get_temp::<u64>(epoch_key)) != Some(opts.epoch) {
+        ctx.data_mut(|d| d.insert_temp(epoch_key, opts.epoch));
+        if let Some(mut state) = TextEditState::load(&ctx, id) {
+            state.set_undoer(Default::default());
+            state.store(&ctx, id);
+        }
+    }
     let before_state = TextEditState::load(&ctx, id);
     let before_range = before_state.as_ref().and_then(|s| s.cursor.char_range());
     // expert: the first Backspace or Delete beside a tag selects it, the second removes it
@@ -338,6 +349,7 @@ mod tests {
                         rows: 3,
                         whole_tags: f.whole_tags,
                         size: 16.0,
+                        epoch: 0,
                     };
                     let gate = |a: &str, b: &str| {
                         f.whole_tags || citrustool_text::markup::protected_edit(a, b)
