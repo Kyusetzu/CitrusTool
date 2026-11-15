@@ -1,6 +1,7 @@
 //! The expert view of a model file, in four tabs. Scene: the file's contents as a tree, the view
 //! with its switches and view settings, and the inspector of the bone, mesh or material chosen.
-//! Materials: the maps with their UV layouts and the colour and texture transform edits.
+//! Materials: each material's combiner, colours, maps, lighting and drawing, the colours and
+//! texture transforms editable, beside the view pointed at it and the chosen map's UV layout.
 //! Animation curves: the player beside the view. File: a mesh from an editor, the export for
 //! each model editor, and what the model is made of.
 
@@ -19,7 +20,7 @@ use citrustool_model::patch::{ColorEdit, ColorSlot, Edits, MapEdit};
 use citrustool_model::render::{
     AlphaMode, Background, Channel, Culling, Filter, Projection, Shading, Viewpoint, uv_layout,
 };
-use citrustool_model::scene::{AlphaTest, Combine, Model, Source};
+use citrustool_model::scene::{AlphaTest, Combine, Cull, LightTable, Material, Model, Source};
 
 /// The tree's width in the Scene tab.
 const TREE: f32 = 250.0;
@@ -882,84 +883,466 @@ fn apply(pane: &mut ModelPane, out: EditAction, threads: bool) {
     }
 }
 
-/// Until the Materials tab of its own: the maps with their layouts beside the colour and texture
-/// transform edits.
+/// The Materials tab's list of materials, its width.
+const LIST: f32 = 220.0;
+/// The Materials tab's preview, its width.
+const PREVIEW: f32 = 340.0;
+
+/// The model's materials on the left, the chosen one's combiner, colours, maps, lighting and
+/// drawing in the middle, the view pointed at it and the map chosen on the right.
 fn materials(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads: bool) {
     let height = ui.available_height() - 8.0;
-    let half = ui.available_width() / 2.0;
+    let total = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let (left, right) = (LIST.min(total * 0.2), PREVIEW.min(total * 0.3));
+    let middle = (total - left - right - gap * 2.0).max(120.0);
     let mut out = EditAction::default();
-    let Some(open) = pane.open.as_mut() else {
-        return;
-    };
-    columns(ui, "model-materials", &[half, half], height, |i, ui| {
-        if i == 0 {
-            maps_tab(ui, p, open, model);
-        } else {
-            out = material_edits(ui, p, open, model);
-        }
+    let mut choose = None;
+    ui.horizontal_top(|ui| {
+        let column = egui::Layout::top_down(egui::Align::Min);
+        ui.allocate_ui_with_layout(egui::vec2(left, height), column, |ui| {
+            ui.set_width(left);
+            egui::ScrollArea::vertical()
+                .id_salt("model-material-list")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if let Some(open) = pane.open.as_ref() {
+                        choose = material_list(ui, p, open, model);
+                    }
+                });
+        });
+        ui.allocate_ui_with_layout(egui::vec2(middle, height), column, |ui| {
+            ui.set_width(middle);
+            egui::ScrollArea::vertical()
+                .id_salt("model-material")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if let Some(open) = pane.open.as_mut() {
+                        out = material_middle(ui, p, open, model);
+                    }
+                });
+        });
+        ui.allocate_ui_with_layout(egui::vec2(right, height), column, |ui| {
+            ui.set_width(right);
+            view(ui, p, pane, threads, (height * 0.45).max(120.0));
+            egui::ScrollArea::vertical()
+                .id_salt("model-material-map")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if let Some(open) = pane.open.as_mut() {
+                        map_picture(ui, p, open, model);
+                    }
+                });
+        });
     });
+    if let Some(m) = choose
+        && let Some(open) = pane.open.as_mut()
+    {
+        open.choose_part(Some(Part::Material(m)));
+    }
     apply(pane, out, threads);
 }
 
-/// Each material's colours and texture transforms, and saving them.
-fn material_edits(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) -> EditAction {
-    let mut out = EditAction::default();
-    if model.name == ALL_MODELS {
-        ui.label("All models is only a view: choose one model to change it.");
-        return out;
+/// The chosen material, by its place among the model's.
+fn chosen_material(open: &OpenModel, model: &Model) -> Option<usize> {
+    match open.chosen {
+        Some(Part::Material(m)) if m < model.materials.len() => Some(m),
+        _ => None,
     }
+}
+
+/// Each material with how many of its stages do something; the one clicked.
+fn material_list(ui: &mut Ui, p: &Palette, open: &OpenModel, model: &Model) -> Option<usize> {
+    let mut choose = None;
+    heading(ui, &format!("Materials of {}", model.name));
+    let chosen = chosen_material(open, model);
+    for (i, m) in model.materials.iter().enumerate() {
+        let used = m.stages.iter().filter(|s| stage_does_something(s)).count();
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(chosen == Some(i), &m.name)
+                .on_hover_text("Show this material and point the view at its meshes")
+                .clicked()
+            {
+                choose = Some(i);
+            }
+            ui.label(
+                RichText::new(count(used, "stage", "stages"))
+                    .small()
+                    .color(p.on_surface_variant),
+            );
+        });
+    }
+    choose
+}
+
+/// The chosen material's values, the colours and transforms editable; what was asked for.
+fn material_middle(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) -> EditAction {
+    let mut out = EditAction::default();
+    let joined = model.name == ALL_MODELS;
+    let waiting = open.pending.is_some();
+    if joined {
+        ui.label(
+            RichText::new("All models is only a view: choose one model to change it.")
+                .color(p.warn),
+        );
+    } else if waiting {
+        ui.label(RichText::new(crate::model::PENDING).color(p.warn));
+    }
+    let Some(i) = chosen_material(open, model) else {
+        ui.label(
+            RichText::new("Choose a material on the left to see and change its values here.")
+                .color(p.on_surface_variant),
+        );
+        if !joined {
+            save_row(ui, p, open, &mut out);
+        }
+        return out;
+    };
+    let m = &model.materials[i];
+    heading(ui, &format!("Material {}", m.name));
     ui.add(
         egui::Label::new(
-            RichText::new(
-                "Changes show at once and stay out of the project until saved. A material animation overrides them while it plays.",
-            )
-            .small()
-            .color(p.on_surface_variant),
+            RichText::new(commas(material_line(m)))
+                .small()
+                .color(p.on_surface_variant),
         )
         .wrap(),
     );
-    let waiting = open.pending.is_some();
-    if waiting {
-        ui.label(RichText::new(crate::model::PENDING).color(p.warn));
+    if !joined && !waiting {
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Changes show at once and stay out of the project until saved. A material animation overrides them while it plays.",
+                )
+                .small()
+                .color(p.on_surface_variant),
+            )
+            .wrap(),
+        );
     }
-    ui.add_enabled_ui(!waiting, |ui| material_fields(ui, model, &mut out));
+    let editable = !joined && !waiting;
+    group(ui, &format!("Texture combiner, {}", m.name));
+    combiner_table(ui, p, m);
+    group(ui, "Colours");
+    ui.add_enabled_ui(editable, |ui| colours(ui, m, &mut out));
+    group(ui, "Texture maps");
+    texture_maps(ui, p, open, model, i, editable, &mut out);
+    group(ui, "Fragment lighting");
+    lighting(ui, p, open, m);
+    group(ui, "Drawing");
+    let blend = if m.blend.enabled {
+        format!("{:?} + {:?}", m.blend.src, m.blend.dst)
+    } else {
+        "opaque, no blending".to_string()
+    };
+    facts(
+        ui,
+        p,
+        "model-material-drawing",
+        &[
+            ("Blend", blend),
+            ("Alpha test", alpha_word(m.alpha_test)),
+            ("Cull", cull_word(m.cull).to_string()),
+            (
+                "Depth",
+                format!("test {}, write {}", yes(m.depth_test), yes(m.depth_write)),
+            ),
+            (
+                "Shader",
+                format!(
+                    "not named in the material, {} in this file",
+                    count(open.shaders, "program", "programs")
+                ),
+            ),
+        ],
+    );
     ui.add_space(8.0);
-    save_row(ui, p, open, &mut out);
+    if !joined {
+        save_row(ui, p, open, &mut out);
+    }
     out
 }
 
-/// Each material's colours and texture transforms.
-fn material_fields(ui: &mut Ui, model: &Model, out: &mut EditAction) {
-    for m in &model.materials {
-        group(ui, &m.name);
-        let slots = [
-            ("Emission", ColorSlot::Emission, m.emission),
-            ("Ambient", ColorSlot::Ambient, m.ambient),
-            ("Diffuse", ColorSlot::Diffuse, m.diffuse),
-            ("Specular", ColorSlot::Specular0, m.specular),
-        ];
-        for (label, slot, mut rgba) in slots {
-            ui.horizontal(|ui| {
+fn yes(on: bool) -> &'static str {
+    if on { "yes" } else { "no" }
+}
+
+fn cull_word(cull: Cull) -> &'static str {
+    match cull {
+        Cull::Never => "none, both sides drawn",
+        Cull::Front => "front faces",
+        Cull::Back => "back faces",
+        Cull::Always => "all faces",
+    }
+}
+
+/// A combiner operation, with its scale when it is not 1.
+fn combine_word(c: Combine, scale: f32) -> String {
+    let word = match c {
+        Combine::Replace => "Replace",
+        Combine::Modulate => "Modulate",
+        Combine::Add => "Add",
+        Combine::AddSigned => "Add signed",
+        Combine::Interpolate => "Interpolate",
+        Combine::Subtract => "Subtract",
+        Combine::Dot3Rgb => "Dot3 RGB",
+        Combine::Dot3Rgba => "Dot3 RGBA",
+        Combine::MultAdd => "Multiply add",
+        Combine::AddMult => "Add multiply",
+    };
+    if scale == 1.0 {
+        word.to_string()
+    } else {
+        format!("{word} ×{scale}")
+    }
+}
+
+/// Where a stage takes a value from; a constant by the material's colour it is.
+fn source_word(s: Source, constant: usize) -> String {
+    match s {
+        Source::Primary => "Primary colour".into(),
+        Source::FragmentPrimary => "Fragment light".into(),
+        Source::FragmentSecondary => "Fragment specular".into(),
+        Source::Texture(n) => format!("Texture {n}"),
+        Source::PreviousBuffer => "Buffer".into(),
+        Source::Constant => match constant {
+            0..=5 => format!("Constant {constant}"),
+            6 => "Emission".into(),
+            7 => "Ambient".into(),
+            8 => "Diffuse".into(),
+            9 => "Specular 0".into(),
+            _ => "Specular 1".into(),
+        },
+        Source::Previous => "Previous".into(),
+    }
+}
+
+/// The combiner table's rows: stage, sources A to C (of the colour), colour op and alpha op; a
+/// stage that hands on what it gets is "pass".
+fn combiner_rows(m: &Material) -> Vec<[String; 6]> {
+    m.stages
+        .iter()
+        .enumerate()
+        .map(|(n, s)| {
+            if !stage_does_something(s) {
+                let none = || "-".to_string();
+                return [
+                    n.to_string(),
+                    none(),
+                    none(),
+                    none(),
+                    "pass".into(),
+                    "pass".into(),
+                ];
+            }
+            let used = match s.color_combine {
+                Combine::Replace => 1,
+                Combine::Interpolate | Combine::MultAdd | Combine::AddMult => 3,
+                _ => 2,
+            };
+            let source = |i: usize| {
+                if i < used {
+                    source_word(s.color_sources[i], s.constant_source)
+                } else {
+                    "-".to_string()
+                }
+            };
+            [
+                n.to_string(),
+                source(0),
+                source(1),
+                source(2),
+                combine_word(s.color_combine, s.color_scale),
+                combine_word(s.alpha_combine, s.alpha_scale),
+            ]
+        })
+        .collect()
+}
+
+fn combiner_table(ui: &mut Ui, p: &Palette, m: &Material) {
+    egui::Grid::new("model-combiner")
+        .num_columns(6)
+        .spacing([12.0, 4.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for head in [
+                "Stage",
+                "Source A",
+                "Source B",
+                "Source C",
+                "Colour op",
+                "Alpha op",
+            ] {
+                ui.label(RichText::new(head).color(p.on_surface_variant));
+            }
+            ui.end_row();
+            for (n, row) in combiner_rows(m).into_iter().enumerate() {
+                let idle = row[4] == "pass";
+                for (c, cell) in row.into_iter().enumerate() {
+                    let text = if idle {
+                        RichText::new(cell).color(p.on_surface_variant)
+                    } else {
+                        RichText::new(cell)
+                    };
+                    let response = ui.label(text);
+                    if c == 0 && !idle {
+                        response.on_hover_text(commas(stage_line(n, &m.stages[n])));
+                    }
+                }
+                ui.end_row();
+            }
+        });
+}
+
+/// A colour as hex: six digits, eight when it is not opaque.
+fn hex(rgba: [f32; 4]) -> String {
+    let b = rgba.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    if b[3] == 255 {
+        format!("#{:02X}{:02X}{:02X}", b[0], b[1], b[2])
+    } else {
+        format!("#{:02X}{:02X}{:02X}{:02X}", b[0], b[1], b[2], b[3])
+    }
+}
+
+/// Hex as typed, with or without "#": six digits keep `alpha`, eight bring their own.
+fn parse_hex(text: &str, alpha: f32) -> Option<[f32; 4]> {
+    let digits = text.trim().trim_start_matches('#');
+    if !(digits.len() == 6 || digits.len() == 8) || !digits.is_ascii() {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&digits[i..i + 2], 16).ok();
+    let v = |i: usize| byte(i).map(|b| f32::from(b) / 255.0);
+    Some([
+        v(0)?,
+        v(2)?,
+        v(4)?,
+        if digits.len() == 8 { v(6)? } else { alpha },
+    ])
+}
+
+/// The material's colours, each a swatch with its hex beside it, both editable.
+fn colours(ui: &mut Ui, m: &Material, out: &mut EditAction) {
+    let mut slots = vec![
+        ("Diffuse".to_string(), ColorSlot::Diffuse, m.diffuse),
+        ("Ambient".to_string(), ColorSlot::Ambient, m.ambient),
+        ("Specular 0".to_string(), ColorSlot::Specular0, m.specular),
+        ("Specular 1".to_string(), ColorSlot::Specular1, m.specular2),
+    ];
+    let mut constants: Vec<(usize, [f32; 4])> = Vec::new();
+    for s in &m.stages {
+        if s.constant_source < 6 && !constants.iter().any(|(n, _)| *n == s.constant_source) {
+            constants.push((s.constant_source, s.constant));
+        }
+    }
+    constants.sort_by_key(|(n, _)| *n);
+    for (n, rgba) in constants {
+        slots.push((format!("Constant {n}"), ColorSlot::Constant(n as u8), rgba));
+    }
+    slots.push(("Emission".to_string(), ColorSlot::Emission, m.emission));
+    let enabled = ui.is_enabled();
+    egui::Grid::new("model-colours")
+        .num_columns(3)
+        .spacing([8.0, 4.0])
+        .show(ui, |ui| {
+            for (label, slot, rgba) in slots {
+                let mut picked = rgba;
+                let mut new = None;
                 if ui
-                    .color_edit_button_rgba_unmultiplied(&mut rgba)
-                    .on_hover_text(label)
+                    .color_edit_button_rgba_unmultiplied(&mut picked)
+                    .on_hover_text(&label)
                     .changed()
                 {
+                    new = Some(picked);
+                }
+                let id = egui::Id::unique(("model-hex", &m.name, &label));
+                let shown = hex(rgba);
+                let mut text = ui
+                    .data(|d| d.get_temp::<String>(id))
+                    .unwrap_or_else(|| shown.clone());
+                let name = format!("{label}, hex");
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(90.0),
+                );
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, enabled, &name)
+                });
+                if response.changed() {
+                    if let Some(c) = parse_hex(&text, rgba[3]) {
+                        new = Some(c);
+                    }
+                    ui.data_mut(|d| d.insert_temp(id, text));
+                } else if !response.has_focus() {
+                    ui.data_mut(|d| d.remove::<String>(id));
+                }
+                ui.label(label);
+                ui.end_row();
+                if let Some(rgba) = new {
                     out.edits.colors.push(ColorEdit {
                         material: m.name.clone(),
                         slot,
                         rgba,
                     });
                 }
-                ui.label(label);
-            });
+            }
+        });
+}
+
+/// Each texture unit's map: chosen for the picture on the right, its transform editable.
+fn texture_maps(
+    ui: &mut Ui,
+    p: &Palette,
+    open: &mut OpenModel,
+    model: &Model,
+    i: usize,
+    editable: bool,
+    out: &mut EditAction,
+) {
+    let m = &model.materials[i];
+    let missing = missing_textures(model, &open.textures);
+    if m.maps.iter().all(Option::is_none) {
+        ui.label(RichText::new("No texture maps.").color(p.on_surface_variant));
+        return;
+    }
+    for (u, map) in m.maps.iter().enumerate() {
+        let Some(map) = map else { continue };
+        let selected = open.map == Some((i, u));
+        let found = !missing.contains(&map.texture);
+        let mut line = format!("Unit {u}: {}", commas(map_line(map)));
+        if !found {
+            line.push_str(", not in the project");
         }
-        for (unit, map) in m.maps.iter().enumerate() {
-            let Some(map) = map else { continue };
-            let (mut scale, mut rotation, mut translation) =
-                (map.scale, map.rotation, map.translation);
-            ui.label(RichText::new(format!("Map {}: {}", unit + 1, map.texture)).small());
-            let mut changed = false;
+        let mut text = RichText::new(line).small();
+        if !found {
+            text = text.color(p.warn);
+        }
+        let response = ui.selectable_label(selected, text);
+        let response = if found {
+            response.on_hover_text("Show this map with its UV layout")
+        } else {
+            response.on_hover_text("Found nowhere in the project: the game may fill it at runtime")
+        };
+        if response.clicked() {
+            open.map = Some((i, u));
+            open.map_picture = None;
+        }
+        if !found
+            && let Some((_, other, file)) = open.similar.iter().find(|(n, _, _)| *n == map.texture)
+        {
+            ui.label(
+                RichText::new(format!(
+                    "Nearest name: {other}, in {}.",
+                    file.rsplit('/').next().unwrap_or(file)
+                ))
+                .small()
+                .color(p.warn),
+            );
+        }
+        let (mut scale, mut rotation, mut translation) = (map.scale, map.rotation, map.translation);
+        let mut changed = false;
+        ui.add_enabled_ui(editable, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let [scale_u, scale_v] = &mut scale;
                 let [move_u, move_v] = &mut translation;
@@ -978,16 +1361,216 @@ fn material_fields(ui: &mut Ui, model: &Model, out: &mut EditAction) {
                         .changed();
                 }
             });
-            if changed {
-                out.edits.maps.push(MapEdit {
-                    material: m.name.clone(),
-                    unit,
-                    scale,
-                    rotation,
-                    translation,
-                });
+        });
+        if changed {
+            out.edits.maps.push(MapEdit {
+                material: m.name.clone(),
+                unit: u,
+                scale,
+                rotation,
+                translation,
+            });
+        }
+    }
+}
+
+/// The material's fragment light tables by the names the game's tools give them.
+fn light_tables(m: &Material) -> Vec<(&'static str, &LightTable)> {
+    let t = &m.tables;
+    let named = [
+        ("D0", &t.distribution0),
+        ("D1", &t.distribution1),
+        ("RR", &t.reflection[0]),
+        ("RG", &t.reflection[1]),
+        ("RB", &t.reflection[2]),
+        ("FR", &t.fresnel),
+    ];
+    named
+        .into_iter()
+        .filter_map(|(n, t)| t.as_ref().map(|t| (n, t)))
+        .collect()
+}
+
+fn input_word(input: u8) -> &'static str {
+    match input {
+        0 => "N·H",
+        1 => "V·H",
+        2 => "N·V",
+        3 => "L·N",
+        4 => "the spotlight's angle",
+        _ => "phi",
+    }
+}
+
+/// Whether the fragment light is on, its tables, layer and Fresnel, each table plotted.
+fn lighting(ui: &mut Ui, p: &Palette, open: &OpenModel, m: &Material) {
+    let tables = light_tables(m);
+    let names: Vec<&str> = tables.iter().map(|(n, _)| *n).collect();
+    let layer = match m.layer {
+        0 => "opaque",
+        1 => "translucent",
+        2 => "additive",
+        _ => "subtractive",
+    };
+    let fresnel = match (m.tables.fresnel.is_some(), m.tables.fresnel_selector) {
+        (false, _) | (_, 0) => "off",
+        (_, 1) => "primary alpha",
+        (_, 2) => "secondary alpha",
+        _ => "both alphas",
+    };
+    facts(
+        ui,
+        p,
+        "model-material-lighting",
+        &[
+            ("Enabled", yes(m.fragment_lighting).to_string()),
+            (
+                "Tables",
+                if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.join(", ")
+                },
+            ),
+            ("Layer", format!("{}, {layer}", m.layer)),
+            ("Fresnel", fresnel.to_string()),
+        ],
+    );
+    for (name, table) in tables {
+        let caption = format!("Light table {name}, {}", table.key);
+        ui.add_space(4.0);
+        ui.label(RichText::new(&caption).small());
+        match open.textures.luts.get(&table.key) {
+            Some(lut) => {
+                plot(ui, p, &lut.values, &caption);
+                ui.label(
+                    RichText::new(format!(
+                        "{}, by {}{}",
+                        count(lut.values.len(), "entry", "entries"),
+                        input_word(table.input),
+                        if lut.absolute {
+                            ", without its sign"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .small()
+                    .color(p.on_surface_variant),
+                );
+            }
+            None => {
+                ui.label(
+                    RichText::new("Not found in this project.")
+                        .small()
+                        .color(p.warn),
+                );
             }
         }
+    }
+}
+
+/// A table's values as a line, 0 at the bottom and 1 at the top.
+fn plot(ui: &mut Ui, p: &Palette, values: &[f32], name: &str) {
+    let width = ui.available_width().clamp(120.0, 360.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 90.0), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Image, true, name));
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, p.container_low);
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, p.outline_variant),
+        egui::StrokeKind::Inside,
+    );
+    let inner = rect.shrink(4.0);
+    let middle = inner.center().y;
+    painter.line_segment(
+        [
+            egui::pos2(inner.left(), middle),
+            egui::pos2(inner.right(), middle),
+        ],
+        egui::Stroke::new(1.0, p.outline_variant),
+    );
+    if values.len() < 2 {
+        return;
+    }
+    let last = (values.len() - 1) as f32;
+    let points: Vec<egui::Pos2> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            egui::pos2(
+                inner.left() + inner.width() * i as f32 / last,
+                inner.bottom() - inner.height() * v.clamp(0.0, 1.0),
+            )
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, p.primary)));
+}
+
+/// The map chosen in the middle with its UV layout, by channel.
+fn map_picture(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
+    let Some((i, u)) = open.map else {
+        return;
+    };
+    let Some(map) = model
+        .materials
+        .get(i)
+        .and_then(|m| m.maps.get(u))
+        .and_then(|m| m.as_ref())
+    else {
+        return;
+    };
+    ui.add_space(6.0);
+    ui.label(RichText::new(&map.texture).family(FontFamily::Name(MEDIUM.into())));
+    let channels = [
+        (Channel::Rgb, "RGB"),
+        (Channel::Red, "R"),
+        (Channel::Green, "G"),
+        (Channel::Blue, "B"),
+        (Channel::Alpha, "A"),
+    ];
+    if let Some(c) = segmented(ui, p, &channels, Some(open.channel)) {
+        open.channel = c;
+    }
+    let key = (i, u, open.channel);
+    if open.map_picture.as_ref().is_none_or(|(_, k)| *k != key) {
+        let image = open
+            .textures
+            .map
+            .get(&map.texture)
+            .and_then(|t| t.levels.first());
+        let layout = uv_layout(model, &map.texture, image, 320, open.channel);
+        let picture = egui::ColorImage::from_rgba_unmultiplied(
+            [layout.width, layout.height],
+            bytes(&layout.pixels),
+        );
+        let handle = ui
+            .ctx()
+            .load_texture("model-map", picture, TextureOptions::NEAREST);
+        open.map_picture = Some((handle, key));
+    }
+    if let Some((handle, _)) = &open.map_picture {
+        let size = handle.size_vec2();
+        let shown = size * (ui.available_width() / size.x).min(1.0);
+        ui.add(
+            egui::Image::new((handle.id(), size))
+                .fit_to_exact_size(shown)
+                .alt_text("The map with its UV layout"),
+        );
+    }
+    if let Some(t) = open.textures.map.get(&map.texture) {
+        let first = &t.levels[0];
+        ui.label(
+            RichText::new(format!(
+                "{} × {}, {}",
+                first.width,
+                first.height,
+                count(t.levels.len(), "mip level", "mip levels")
+            ))
+            .small()
+            .color(p.on_surface_variant),
+        );
     }
 }
 
@@ -1444,130 +2027,6 @@ fn light_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> Option<Option<us
         .wrap(),
     );
     chosen
-}
-
-fn maps_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
-    let missing = missing_textures(model, &open.textures);
-    for name in &missing {
-        if let Some((_, other, file)) = open.similar.iter().find(|(n, _, _)| n == name) {
-            ui.label(
-                RichText::new(format!(
-                    "{name} is nowhere in this project. Nearest name: {other}, in {}.",
-                    file.rsplit('/').next().unwrap_or(file)
-                ))
-                .small()
-                .color(p.warn),
-            );
-        }
-    }
-    for (i, m) in model.materials.iter().enumerate() {
-        group(ui, &m.name);
-        ui.label(
-            RichText::new(commas(material_line(m)))
-                .small()
-                .color(p.on_surface_variant),
-        );
-        for (u, map) in m.maps.iter().enumerate() {
-            let Some(map) = map else { continue };
-            let selected = open.map == Some((i, u));
-            let found = !missing.contains(&map.texture);
-            let mut text = RichText::new(commas(map_line(map))).small();
-            if !found {
-                text = text.color(p.warn);
-            }
-            let response = ui.selectable_label(selected, text);
-            let response = if found {
-                response.on_hover_text("Show this map with its UV layout")
-            } else {
-                response
-                    .on_hover_text("Found nowhere in the project: the game may fill it at runtime")
-            };
-            if response.clicked() {
-                open.map = Some((i, u));
-                open.map_picture = None;
-            }
-        }
-        let used = m.stages.iter().filter(|s| stage_does_something(s)).count();
-        egui::CollapsingHeader::new(format!("Combiner stages ({used})"))
-            .id_salt(("model-stages", i))
-            .show(ui, |ui| {
-                for (n, s) in m.stages.iter().enumerate() {
-                    if stage_does_something(s) {
-                        ui.label(
-                            RichText::new(commas(stage_line(n, s)))
-                                .small()
-                                .family(egui::FontFamily::Monospace),
-                        );
-                    }
-                }
-                ui.label(RichText::new(alpha_word(m.alpha_test)).small());
-                let blend = if m.blend.enabled {
-                    format!("Blend {:?} + {:?}", m.blend.src, m.blend.dst)
-                } else {
-                    "No blending".to_string()
-                };
-                ui.label(RichText::new(blend).small());
-            });
-    }
-    let Some((i, u)) = open.map else { return };
-    let Some(map) = model
-        .materials
-        .get(i)
-        .and_then(|m| m.maps.get(u))
-        .and_then(|m| m.as_ref())
-    else {
-        return;
-    };
-    ui.add_space(10.0);
-    ui.label(RichText::new(&map.texture).family(FontFamily::Name(MEDIUM.into())));
-    let channels = [
-        (Channel::Rgb, "RGB"),
-        (Channel::Red, "R"),
-        (Channel::Green, "G"),
-        (Channel::Blue, "B"),
-        (Channel::Alpha, "A"),
-    ];
-    if let Some(c) = segmented(ui, p, &channels, Some(open.channel)) {
-        open.channel = c;
-    }
-    let key = (i, u, open.channel);
-    if open.map_picture.as_ref().is_none_or(|(_, k)| *k != key) {
-        let image = open
-            .textures
-            .map
-            .get(&map.texture)
-            .and_then(|t| t.levels.first());
-        let layout = uv_layout(model, &map.texture, image, 320, open.channel);
-        let picture = egui::ColorImage::from_rgba_unmultiplied(
-            [layout.width, layout.height],
-            bytes(&layout.pixels),
-        );
-        let handle = ui
-            .ctx()
-            .load_texture("model-map", picture, TextureOptions::NEAREST);
-        open.map_picture = Some((handle, key));
-    }
-    if let Some((handle, _)) = &open.map_picture {
-        let size = handle.size_vec2();
-        ui.add(
-            egui::Image::new((handle.id(), size))
-                .fit_to_exact_size(size)
-                .alt_text("The map with its UV layout"),
-        );
-    }
-    if let Some(t) = open.textures.map.get(&map.texture) {
-        let first = &t.levels[0];
-        ui.label(
-            RichText::new(format!(
-                "{} × {}, {}",
-                first.width,
-                first.height,
-                count(t.levels.len(), "mip level", "mip levels")
-            ))
-            .small()
-            .color(p.on_surface_variant),
-        );
-    }
 }
 
 fn stage_does_something(s: &citrustool_model::scene::Stage) -> bool {
@@ -2352,6 +2811,166 @@ mod tests {
         open.find_part(name);
         assert_eq!(open.chosen, None);
         assert_eq!(open.settings.focus, None);
+    }
+
+    /// The model file open in the Materials tab with skin_material chosen there.
+    fn material(f: &super::super::tests::Fixture) -> H {
+        let mut h = scene(f);
+        h.get_by_label("Materials").click();
+        h.run();
+        h.get_by_label("skin_material").click();
+        h.run();
+        assert_eq!(open(&h).chosen, Some(Part::Material(0)));
+        h
+    }
+
+    #[test]
+    fn combiner_table_rows() {
+        let f = fixture();
+        let h = material(&f);
+        let rows = super::combiner_rows(&open(&h).models[0].materials[0]);
+        let words = |r: &[&str; 6]| r.map(str::to_string);
+        assert_eq!(
+            rows[0],
+            words(&[
+                "0",
+                "Texture 0",
+                "Constant 0",
+                "-",
+                "Modulate ×2",
+                "Replace"
+            ])
+        );
+        for (n, row) in rows.iter().enumerate().skip(1) {
+            let n = n.to_string();
+            assert_eq!(*row, words(&[&n, "-", "-", "-", "pass", "pass"]));
+        }
+        for cell in [
+            "Texture combiner, skin_material",
+            "Source A",
+            "Colour op",
+            "Alpha op",
+            "Texture 0",
+            "Modulate ×2",
+        ] {
+            assert!(h.query_all_by_label(cell).next().is_some(), "{cell}");
+        }
+        assert_eq!(h.query_all_by_label("pass").count(), 10);
+        assert!(h.query_by_label("1 stage").is_some(), "the list counts it");
+    }
+
+    #[test]
+    fn colour_edit_and_save_to_project() {
+        use citrustool_model::patch::{ColorEdit, ColorSlot, Edits, edit};
+        let f = fixture();
+        let mut h = material(&f);
+        let path = f.dir.path().join("project").join(FILE);
+        let before = std::fs::read(&path).unwrap();
+        // the swatch always with its hex
+        assert!(h.query_by_label("Diffuse").is_some());
+        let node = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Diffuse, hex");
+        assert_eq!(node.value().as_deref(), Some("#8040BF"));
+        node.set_text_value_accesskit("#FF0000");
+        h.run();
+        let o = open(&h);
+        let name = o.models[0].name.clone();
+        let expect = Edits {
+            colors: vec![ColorEdit {
+                material: "skin_material".into(),
+                slot: ColorSlot::Diffuse,
+                rgba: [1.0, 0.0, 0.0, 1.0],
+            }],
+            ..Edits::default()
+        };
+        assert_eq!(o.edits, expect);
+        assert_eq!(o.models[0].materials[0].diffuse, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "not yet saved");
+        h.get_by_label("Save to project").click_accesskit();
+        h.run();
+        assert!(open(&h).edits.is_empty(), "{:?}", open(&h).status);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            edit(&before, &name, &expect).unwrap(),
+            "the same bytes as the patch"
+        );
+        h.get_by_label("Restore original").click_accesskit();
+        h.run();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(super::hex([0.5, 0.25, 0.75, 0.5]), "#8040BF80");
+        assert_eq!(super::parse_hex("00ff00", 0.5), Some([0.0, 1.0, 0.0, 0.5]));
+        assert_eq!(super::parse_hex("#00ff0", 1.0), None);
+    }
+
+    #[test]
+    fn texture_transform_edit() {
+        let f = fixture();
+        let mut h = material(&f);
+        h.get_all_by_role_and_label(egui::accesskit::Role::SpinButton, "Scale U")
+            .next()
+            .unwrap()
+            .set_value_accesskit(3.0);
+        h.run();
+        let o = open(&h);
+        assert_eq!(o.edits.maps.len(), 1);
+        let e = &o.edits.maps[0];
+        assert_eq!((e.material.as_str(), e.unit), ("skin_material", 0));
+        assert_eq!(e.scale, [3.0, 1.0]);
+        assert_eq!(
+            o.models[0].materials[0].maps[0].as_ref().unwrap().scale,
+            [3.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn light_table_plotted() {
+        let f = fixture();
+        let h = material(&f);
+        let name = "Light table D0, Lut_set/glow";
+        assert!(
+            h.query_by_role_and_label(egui::accesskit::Role::Image, name)
+                .is_some()
+        );
+        for line in ["D0", "256 entries, by N·V, without its sign", "yes"] {
+            assert!(
+                h.query_all_by_label_contains(line).next().is_some(),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn material_focus_reaches_the_painter() {
+        let f = fixture();
+        let h = material(&f);
+        let o = open(&h);
+        assert_eq!(o.settings.focus, Some(Focus::Material(0)));
+        assert_eq!(o.asked.as_ref().unwrap().1.focus, Some(Focus::Material(0)));
+        assert_eq!(o.map, Some((0, 0)), "its first map on the right");
+        assert!(o.map_picture.is_some());
+        assert_eq!(o.still_settings().focus, None);
+        assert_eq!(h.query_all_by_label("Model view").count(), 1);
+    }
+
+    #[test]
+    fn all_models_refuses_edits() {
+        let f = fixture();
+        let mut h = material(&f);
+        let o = h.state_mut().model_panes[0].open.as_mut().unwrap();
+        std::sync::Arc::make_mut(&mut o.models[0]).name = crate::model::ALL_MODELS.into();
+        h.run();
+        assert!(
+            h.query_all_by_label_contains("All models is only a view")
+                .next()
+                .is_some()
+        );
+        let hex = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Diffuse, hex");
+        assert!(hex.accesskit_node().is_disabled());
+        assert!(h.query_by_label("Save to project").is_none());
+        let spin = h
+            .get_all_by_role_and_label(egui::accesskit::Role::SpinButton, "Scale U")
+            .next()
+            .unwrap();
+        assert!(spin.accesskit_node().is_disabled());
     }
 
     /// The Scene tab at 1440 × 900 dark, the arm bone chosen, to `$CITRUSTOOL_PNG_DIR` (needs a
