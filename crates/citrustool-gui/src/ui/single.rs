@@ -676,7 +676,7 @@ fn inline(
             let Some(pane) = state.audio_panes.iter_mut().find(|t| ours(&t.project)) else {
                 return false;
             };
-            super::audio::expert(ui, p, pane, player);
+            super::audio_expert::expert(ui, p, pane, player, threads);
             if player.playing().is_some() {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(40));

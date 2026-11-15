@@ -3,13 +3,17 @@
 //! and import jobs.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use eframe::egui::{self, Color32};
 
 use citrustool::front::text::count;
 use citrustool_audio::edit::{self, Edit, LoopChoice};
 use citrustool_audio::folder::{self, Filter, ImportReport};
-use citrustool_audio::inspect::StreamFacts;
+use citrustool_audio::inspect::{Levels, Section, StreamFacts};
 use citrustool_audio::project::{AudioItem, AudioProject, Holder, Others, Placement, Target};
+use citrustool_audio::spectrum::Spectrogram;
 use citrustool_audio::wav::Audio;
 
 use crate::state::{GuiState, Status};
@@ -150,16 +154,52 @@ pub struct OpenAudio {
     pub view: Option<(usize, usize)>,
     /// The expert waveform's samples, kept between frames.
     pub source_wave: Option<SourceWave>,
-    /// A stream's layout as its header holds it (read once per read of the file).
+    /// A stream's or a wave's layout as its header holds it (read once per read of the file).
     pub facts: Option<StreamFacts>,
+    /// A stream's or a wave's sections, regions and first bytes (read with `facts`).
+    pub file: Option<FileFacts>,
+    /// The expert's "Snap to block": a loop start moved by hand lands on a block.
+    pub snap: bool,
+    /// The spectrogram of the selected item, running or done.
+    pub spectrum: Option<SpectrumRun>,
 }
+
+/// What the File tab shows of a stream or a wave, read once per read of the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileFacts {
+    /// The file's size in bytes.
+    pub size: usize,
+    /// Its first bytes.
+    pub head: Vec<u8>,
+    pub sections: Vec<Section>,
+    /// A stream's region entries, raw; `None` when it has no REGN block (or is a wave).
+    pub regions: Option<Vec<Vec<u8>>>,
+}
+
+impl FileFacts {
+    /// The facts of `bytes`.
+    pub fn of(bytes: &[u8]) -> FileFacts {
+        FileFacts {
+            size: bytes.len(),
+            head: bytes[..bytes.len().min(HEAD)].to_vec(),
+            sections: citrustool_audio::inspect::sections(bytes),
+            regions: citrustool_audio::inspect::regions(bytes),
+        }
+    }
+}
+
+/// Bytes of a file's start the File tab shows.
+pub const HEAD: usize = 128;
 
 /// The selected item's source mixed as listened to, and the peaks of the part last drawn.
 pub struct SourceWave {
     selected: usize,
     tracks: Vec<bool>,
     pcm: Vec<Vec<i16>>,
-    peaks: Option<((usize, usize), Peaks)>,
+    /// The peaks of each channel of the part last drawn.
+    peaks: Option<((usize, usize), Vec<Peaks>)>,
+    /// Each channel's peak and RMS level.
+    levels: Vec<Levels>,
 }
 
 /// A waveform's lowest and highest sample per column.
@@ -180,6 +220,13 @@ pub struct AudioPane {
     pub status: Option<Status>,
     /// A checked import of the file's folder, waiting for Apply.
     pub checked: Option<(String, ImportReport)>,
+    /// The expert tab of a stream or a wave.
+    pub tab: StreamTab,
+    /// The spectrogram's frequencies on a log scale (else linear).
+    pub log_scale: bool,
+    /// The streams the project's sound archives name: (path the archive names, "archive,
+    /// sound"), read once when first asked.
+    stream_users: Option<Vec<(String, String)>>,
 }
 
 impl AudioPane {
@@ -193,6 +240,9 @@ impl AudioPane {
             expert: false,
             status: None,
             checked: None,
+            tab: StreamTab::default(),
+            log_scale: true,
+            stream_users: None,
         })
     }
 
@@ -221,10 +271,13 @@ impl AudioPane {
         match read {
             Ok((holder, items)) => {
                 self.load_error = None;
-                let facts = (holder == Holder::Stream)
+                let bytes = matches!(holder, Holder::Stream | Holder::Wave)
                     .then(|| std::fs::read(self.project.join(path)).ok())
-                    .flatten()
-                    .and_then(|b| citrustool_audio::inspect::stream_facts(&b));
+                    .flatten();
+                let facts = bytes
+                    .as_deref()
+                    .and_then(citrustool_audio::inspect::stream_facts);
+                let file = bytes.as_deref().map(FileFacts::of);
                 let mut open = OpenAudio {
                     path: path.to_string(),
                     holder,
@@ -244,10 +297,14 @@ impl AudioPane {
                     view: None,
                     source_wave: None,
                     facts,
+                    file,
+                    snap: false,
+                    spectrum: None,
                 };
                 if let Some(old) = kept {
                     open.selected = old.selected.min(open.items.len().saturating_sub(1));
                     open.filter = old.filter;
+                    open.snap = old.snap;
                 }
                 self.open = Some(open);
             }
@@ -281,6 +338,8 @@ impl AudioPane {
             open.listen_tracks.clear();
             open.import_target = Target::Whole;
             open.pending_file = None;
+            // a spectrogram of the item before is dropped, which cancels it
+            open.spectrum = None;
         }
     }
 
@@ -424,12 +483,9 @@ impl AudioPane {
         self.open.as_mut()?.form.as_mut()
     }
 
-    /// The expert waveform: the length of the selected item's source and the peaks of its part
-    /// `view` (all of it when `None`), mixed as listened to.
-    pub fn source_peaks(
-        &mut self,
-        view: Option<(usize, usize)>,
-    ) -> Option<(usize, Vec<(f32, f32)>)> {
+    /// The expert waveforms: the length of the selected item's source and the peaks of each
+    /// channel of its part `view` (all of it when `None`), mixed as listened to.
+    pub fn source_peaks(&mut self, view: Option<(usize, usize)>) -> Option<(usize, Vec<Peaks>)> {
         let open = self.open.as_ref()?;
         let (selected, tracks) = (open.selected, open.listen_tracks.clone());
         let fresh = open
@@ -444,20 +500,40 @@ impl AudioPane {
                 .map(|c| c.iter().map(|&v| (v * 32767.0) as i16).collect())
                 .collect();
             let pcm = self.mixed(&pcm);
+            let levels = pcm
+                .iter()
+                .map(|c| citrustool_audio::inspect::levels(c))
+                .collect();
             self.open.as_mut()?.source_wave = Some(SourceWave {
                 selected,
                 tracks,
                 pcm,
                 peaks: None,
+                levels,
             });
         }
         let wave = self.open.as_mut()?.source_wave.as_mut()?;
         let len = wave.pcm.first().map_or(0, Vec::len);
         let view = view.unwrap_or((0, len));
         if wave.peaks.as_ref().is_none_or(|(v, _)| *v != view) {
-            wave.peaks = Some((view, peaks_of(&wave.pcm, view, PEAKS)));
+            let each = wave
+                .pcm
+                .iter()
+                .map(|c| peaks_of(std::slice::from_ref(c), view, PEAKS))
+                .collect();
+            wave.peaks = Some((view, each));
         }
         Some((len, wave.peaks.as_ref()?.1.clone()))
+    }
+
+    /// Each channel's level of the expert waveforms (after [`AudioPane::source_peaks`]).
+    pub fn source_levels(&self) -> Option<&[Levels]> {
+        let open = self.open.as_ref()?;
+        let wave = open
+            .source_wave
+            .as_ref()
+            .filter(|w| w.selected == open.selected)?;
+        Some(&wave.levels)
     }
 
     /// A click on a waveform at sample `at`: the next play starts there, and what plays of the
@@ -584,6 +660,138 @@ impl AudioPane {
         });
     }
 
+    /// Starts the spectrogram of the selected item, as the file holds it now, unless one ran or
+    /// runs for it. With `threads`, off the UI thread.
+    pub fn start_spectrum(&mut self, threads: bool) {
+        self.start_spectrum_with(threads, spectrograms);
+    }
+
+    /// [`AudioPane::start_spectrum`] with `work` (the channels, the rate, whether to go on; None
+    /// once told to stop). A panic in it ends the run with an error, so the view never waits.
+    pub fn start_spectrum_with(
+        &mut self,
+        threads: bool,
+        work: impl FnOnce(&[Vec<i16>], u32, &dyn Fn() -> bool) -> Option<Vec<Spectrogram>>
+        + Send
+        + 'static,
+    ) {
+        let Some(selected) = self.open.as_ref().map(|o| o.selected) else {
+            return;
+        };
+        if self
+            .open
+            .as_ref()
+            .and_then(|o| o.spectrum.as_ref())
+            .is_some_and(|s| s.selected == selected)
+        {
+            return;
+        }
+        let (Some(rate), Some(pcm)) = (self.item().map(|i| i.rate), self.pcm()) else {
+            return;
+        };
+        let slot = Arc::new(Mutex::new(None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let run = {
+            let (slot, cancel) = (slot.clone(), cancel.clone());
+            move || {
+                let go_on = || !cancel.load(Ordering::Relaxed);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    work(&pcm, rate, &go_on)
+                }));
+                let result = match result {
+                    Ok(Some(s)) => Ok(Arc::new(s)),
+                    // cancelled: nobody waits for it
+                    Ok(None) => return,
+                    Err(_) => Err("the spectrum could not be worked out".to_string()),
+                };
+                if let Ok(mut s) = slot.lock() {
+                    *s = Some(result);
+                }
+            }
+        };
+        if let Some(open) = self.open.as_mut() {
+            open.spectrum = Some(SpectrumRun {
+                selected,
+                cancel,
+                slot,
+                textures: None,
+            });
+        }
+        if threads {
+            std::thread::spawn(run);
+        } else {
+            run();
+        }
+    }
+
+    /// The selected item's spectrogram: None while none runs for it, Some(None) while it runs.
+    pub fn spectra(&self) -> Option<Option<Spectra>> {
+        let open = self.open.as_ref()?;
+        let run = open
+            .spectrum
+            .as_ref()
+            .filter(|s| s.selected == open.selected)?;
+        Some(match run.slot.lock() {
+            Ok(s) => s.clone(),
+            Err(_) => Some(Err("the spectrum could not be worked out".into())),
+        })
+    }
+
+    /// Drops a spectrogram still running (another tab, the view left); one done is kept.
+    pub fn cancel_spectrum(&mut self) {
+        if self.spectra() == Some(None)
+            && let Some(open) = self.open.as_mut()
+        {
+            open.spectrum = None;
+        }
+    }
+
+    /// What plays the open file: for a stream the sounds of the project's sound archives that
+    /// name it ("game.bcsar, BGM_TOWN"), for a wave in an archive the sounds and banks that use
+    /// it. Empty when none is known.
+    pub fn played_by(&mut self) -> Vec<String> {
+        let Some((path, holder)) = self.open.as_ref().map(|o| (o.path.clone(), o.holder)) else {
+            return Vec::new();
+        };
+        if holder != Holder::Stream {
+            return self.item().map(|i| i.used_by.clone()).unwrap_or_default();
+        }
+        let users = self.stream_users.get_or_insert_with(|| {
+            let mut out = Vec::new();
+            for file in self.audio.files() {
+                if file.holder != Holder::Archive {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(self.project.join(&file.path)) else {
+                    continue;
+                };
+                let Ok(archive) = citrustool_audio::csar::read(&bytes) else {
+                    continue;
+                };
+                let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+                for (n, sound) in archive.sounds.iter().enumerate() {
+                    let entry = archive.files.get((sound.file & 0x00FF_FFFF) as usize);
+                    if let Some(citrustool_audio::csar::FileData::External(named)) =
+                        entry.map(|e| &e.data)
+                    {
+                        let who = sound.name.clone().unwrap_or_else(|| format!("sound {n}"));
+                        out.push((named.clone(), format!("{name}, {who}")));
+                    }
+                }
+            }
+            out
+        });
+        let lower = path.to_ascii_lowercase();
+        users
+            .iter()
+            .filter(|(named, _)| {
+                let named = named.trim_start_matches("./").trim_start_matches('/');
+                !named.is_empty() && lower.ends_with(&format!("/{}", named.to_ascii_lowercase()))
+            })
+            .map(|(_, who)| who.clone())
+            .collect()
+    }
+
     /// Puts the open file back as unpacked.
     pub fn restore(&mut self) {
         let Some(path) = self.open.as_ref().map(|o| o.path.clone()) else {
@@ -701,6 +909,152 @@ impl AudioPane {
             self.checked = Some((path, report));
         }
     }
+}
+
+/// The expert tabs of a stream or a single wave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamTab {
+    #[default]
+    Wave,
+    Spectrum,
+    File,
+}
+
+impl StreamTab {
+    pub const ALL: [StreamTab; 3] = [StreamTab::Wave, StreamTab::Spectrum, StreamTab::File];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StreamTab::Wave => "Wave and stream",
+            StreamTab::Spectrum => "Spectrum and regions",
+            StreamTab::File => "File",
+        }
+    }
+
+    /// The tab `step` places on (Ctrl Tab is 1, Ctrl Shift Tab -1), going round.
+    pub fn step(self, step: isize) -> StreamTab {
+        let at = StreamTab::ALL.iter().position(|t| *t == self).unwrap_or(0) as isize;
+        let n = StreamTab::ALL.len() as isize;
+        StreamTab::ALL[(at + step).rem_euclid(n) as usize]
+    }
+}
+
+/// `at` moved onto the nearest start of a block of `block` samples.
+pub fn snap_to_block(at: usize, block: usize) -> usize {
+    if block == 0 {
+        return at;
+    }
+    (at + block / 2) / block * block
+}
+
+/// Where the writer puts a loop start of `at`: the next start of a block of `block` samples.
+pub fn written_loop_start(at: usize, block: usize) -> usize {
+    if block == 0 {
+        return at;
+    }
+    at.div_ceil(block) * block
+}
+
+/// A spectrogram run's result: one spectrogram per channel, or why there is none.
+pub type Spectra = Result<Arc<Vec<Spectrogram>>, String>;
+
+/// A spectrogram run on one item; dropping it (another item, another file, a write) cancels it
+/// between two frames.
+pub struct SpectrumRun {
+    /// For which item.
+    pub selected: usize,
+    pub cancel: Arc<AtomicBool>,
+    slot: Arc<Mutex<Option<Spectra>>>,
+    /// The result drawn: on a log scale or not, on which background, one texture per channel.
+    pub textures: Option<(bool, Color32, Vec<egui::TextureHandle>)>,
+}
+
+impl Drop for SpectrumRun {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The spectrogram's window, in samples.
+pub const SPECTRUM_WINDOW: usize = 1024;
+/// The most columns a spectrogram has: memory stays under 4 MiB a channel however long it is.
+pub const SPECTRUM_FRAMES: usize = 2048;
+/// Rows of a spectrogram's picture.
+pub const SPECTRUM_ROWS: usize = 256;
+/// The levels a spectrogram's picture spans, in dB below full scale.
+pub const SPECTRUM_RANGE_DB: f32 = 96.0;
+/// The lowest frequency the log scale shows, in Hz.
+pub const LOG_FLOOR_HZ: f32 = 20.0;
+
+/// The hop between spectrogram columns for a channel of `len` samples.
+pub fn spectrum_hop(len: usize) -> usize {
+    (len / SPECTRUM_FRAMES).max(SPECTRUM_WINDOW / 4)
+}
+
+/// The spectrogram of each channel of `pcm`; None once `go_on` says no.
+pub fn spectrograms(
+    pcm: &[Vec<i16>],
+    rate: u32,
+    go_on: &dyn Fn() -> bool,
+) -> Option<Vec<Spectrogram>> {
+    let hop = spectrum_hop(pcm.first().map_or(0, Vec::len));
+    let stop = || !go_on();
+    pcm.iter()
+        .map(|c| citrustool_audio::spectrum::spectrogram(c, rate, SPECTRUM_WINDOW, hop, &stop))
+        .collect()
+}
+
+/// The frequency at height `frac` (0 at the bottom, 1 at the top) of a spectrogram up to
+/// `nyquist` Hz, on a log scale from [`LOG_FLOOR_HZ`] or linear from 0.
+pub fn frequency_at(frac: f32, nyquist: f32, log: bool) -> f32 {
+    let frac = frac.clamp(0.0, 1.0);
+    if log && nyquist > LOG_FLOOR_HZ {
+        LOG_FLOOR_HZ * (nyquist / LOG_FLOOR_HZ).powf(frac)
+    } else {
+        frac * nyquist
+    }
+}
+
+/// The colour of a level `db` (dB below full scale) between `quiet` and `loud`: the loudest
+/// [`SPECTRUM_RANGE_DB`] go from one to the other through `middle`.
+pub fn level_colour(db: f32, ramp: [Color32; 3]) -> Color32 {
+    let t = ((db + SPECTRUM_RANGE_DB) / SPECTRUM_RANGE_DB).clamp(0.0, 1.0);
+    let (a, b, u) = if t < 0.5 {
+        (ramp[0], ramp[1], t * 2.0)
+    } else {
+        (ramp[1], ramp[2], t * 2.0 - 1.0)
+    };
+    // premultiplied colours mix linearly, a veil of the dark look included
+    let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * u).round() as u8;
+    Color32::from_rgba_premultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+/// `s` as a picture of [`SPECTRUM_ROWS`] rows (high frequencies at the top), one column per
+/// frame, coloured by [`level_colour`].
+pub fn spectrum_image(s: &Spectrogram, log: bool, ramp: [Color32; 3]) -> egui::ColorImage {
+    let width = s.frames.max(1);
+    let nyquist = s.rate as f32 / 2.0;
+    let bins: Vec<usize> = (0..SPECTRUM_ROWS)
+        .map(|row| {
+            let frac = 1.0 - (row as f32 + 0.5) / SPECTRUM_ROWS as f32;
+            let f = frequency_at(frac, nyquist, log);
+            ((f / nyquist.max(1.0)) * s.bins.saturating_sub(1) as f32).round() as usize
+        })
+        .collect();
+    let mut pixels = vec![ramp[0]; width * SPECTRUM_ROWS];
+    for (row, &bin) in bins.iter().enumerate() {
+        for frame in 0..s.frames {
+            if let Some(&db) = s.db.get(frame * s.bins + bin.min(s.bins.saturating_sub(1))) {
+                pixels[row * width + frame] = level_colour(db, ramp);
+            }
+        }
+    }
+    egui::ColorImage::new([width, SPECTRUM_ROWS], pixels)
 }
 
 /// What to listen to.
@@ -977,6 +1331,82 @@ mod tests {
         let pcm = vec![vec![0i16, 16_384, -16_384, 0]];
         assert_eq!(peaks(&pcm, 2), vec![(0.0, 0.5), (-0.5, 0.0)]);
         assert!(peaks(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn loops_snap_to_the_nearest_block_and_are_written_on_the_next() {
+        assert_eq!(snap_to_block(20_000, 14_336), 14_336);
+        assert_eq!(snap_to_block(22_000, 14_336), 28_672);
+        assert_eq!(snap_to_block(3_000, 14_336), 0);
+        assert_eq!(written_loop_start(20_000, 14_336), 28_672);
+        assert_eq!(written_loop_start(14_336, 14_336), 14_336);
+        assert_eq!((snap_to_block(5, 0), written_loop_start(5, 0)), (5, 5));
+    }
+
+    #[test]
+    fn tabs_step_round() {
+        assert_eq!(StreamTab::Wave.step(1), StreamTab::Spectrum);
+        assert_eq!(StreamTab::Wave.step(-1), StreamTab::File);
+        assert_eq!(StreamTab::File.step(1), StreamTab::Wave);
+    }
+
+    #[test]
+    fn frequencies_on_both_scales() {
+        assert_eq!(frequency_at(0.0, 16_000.0, false), 0.0);
+        assert_eq!(frequency_at(0.5, 16_000.0, false), 8_000.0);
+        assert_eq!(frequency_at(0.0, 16_000.0, true), LOG_FLOOR_HZ);
+        assert!((frequency_at(1.0, 16_000.0, true) - 16_000.0).abs() < 1.0);
+        // the middle of the log scale is the geometric mean
+        assert!((frequency_at(0.5, 16_000.0, true) - (20.0f32 * 16_000.0).sqrt()).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_tone_lights_its_row_of_the_picture() {
+        let rate = 32_000;
+        let tone = citrustool_audio::testing::tone(8_192, rate, 4_000.0, 16_000.0);
+        let s = spectrograms(&[tone], rate, &|| true).unwrap().remove(0);
+        assert!(s.frames <= SPECTRUM_FRAMES);
+        let ramp = [Color32::BLACK, Color32::GRAY, Color32::WHITE];
+        let image = spectrum_image(&s, false, ramp);
+        assert_eq!(image.size, [s.frames, SPECTRUM_ROWS]);
+        // 4 kHz of 16 kHz: a quarter of the way up
+        let row = SPECTRUM_ROWS - SPECTRUM_ROWS / 4;
+        let bright = |r: usize| image.pixels[r * s.frames + s.frames / 2].r();
+        assert!(bright(row) > 200, "{}", bright(row));
+        assert!(bright(10) < 60, "{}", bright(10));
+        assert_eq!(level_colour(0.0, ramp), Color32::WHITE);
+        assert_eq!(level_colour(-200.0, ramp), Color32::BLACK);
+        // told to stop: no spectrogram
+        assert!(spectrograms(&[vec![0; 4096]], rate, &|| false).is_none());
+        // a long stream stays at most SPECTRUM_FRAMES columns
+        assert!(10 * 60 * 32_000 / spectrum_hop(10 * 60 * 32_000) <= SPECTRUM_FRAMES);
+    }
+
+    #[test]
+    fn another_item_cancels_the_spectrum() {
+        let dir = citrustool_audio::testing::sample_project();
+        let mut pane = AudioPane::open(dir.path()).unwrap();
+        pane.choose(citrustool_audio::testing::ARCHIVE);
+        pane.start_spectrum_with(false, |pcm, _, _| Some(vec![spectrum_of(pcm)]));
+        let cancel = pane
+            .open
+            .as_ref()
+            .unwrap()
+            .spectrum
+            .as_ref()
+            .unwrap()
+            .cancel
+            .clone();
+        assert!(matches!(pane.spectra(), Some(Some(Ok(_)))));
+        // done for this item: not again
+        pane.start_spectrum_with(false, |_, _, _| panic!("worked out twice"));
+        pane.select(1);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(pane.spectra().is_none());
+    }
+
+    fn spectrum_of(pcm: &[Vec<i16>]) -> Spectrogram {
+        citrustool_audio::spectrum::spectrogram(&pcm[0], 16_000, 64, 64, &|| false).unwrap()
     }
 
     #[test]

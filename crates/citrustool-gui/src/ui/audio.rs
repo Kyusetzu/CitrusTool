@@ -1,7 +1,6 @@
-//! CitrusTool-Audio in the GUI: the Audio card (export and import a WAV folder), the basic view of
-//! an audio file in the Files view (its items, a waveform, listening, export and import), and the
-//! expert view (loop and trim markers on the waveform, gain, listening to the edits, importing
-//! a file for the item).
+//! CitrusTool-Audio in the GUI: the Audio card (export and import a WAV folder), the simple view
+//! of an audio file in the Files view (its items, play, a waveform, replace, save as WAV,
+//! restore), and the waveform and list both views share. The expert view is in `audio_expert`.
 
 use eframe::egui::{self, Color32, FontFamily, RichText, Sense, Stroke, Ui};
 
@@ -11,9 +10,7 @@ use crate::audio::{AudioPane, AudioTask, EditForm, Listen, listen};
 use crate::player::Player;
 use crate::state::{GuiState, Status};
 use crate::theme::{MEDIUM, Palette};
-use citrustool::front::audio::{
-    holder_word, kind_word, length, loop_block_note, replace_line, time,
-};
+use citrustool::front::audio::{holder_word, kind_word, length, replace_line, time};
 use citrustool::front::text::count;
 use citrustool_audio::project::{AudioItem, Holder};
 use citrustool_audio::project::{Others, Placement, Target};
@@ -172,7 +169,12 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
 
 /// Apply, or for whole pieces of streams with several tracks one Apply per choice of what happens
 /// to the other tracks; returns the choice clicked.
-fn apply_buttons(ui: &mut Ui, p: &Palette, enabled: bool, ask: bool) -> Option<Option<Others>> {
+pub(super) fn apply_buttons(
+    ui: &mut Ui,
+    p: &Palette,
+    enabled: bool,
+    ask: bool,
+) -> Option<Option<Others>> {
     if !ask {
         return ui
             .add_enabled(enabled, filled(p, "Apply"))
@@ -207,42 +209,14 @@ fn apply_buttons(ui: &mut Ui, p: &Palette, enabled: bool, ask: bool) -> Option<O
     out
 }
 
-/// Checkboxes for the tracks to listen to and draw; true when one changed.
-fn track_row(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, item: &AudioItem) -> bool {
-    if item.tracks.len() < 2 {
-        return false;
-    }
-    let mut changed = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Listen to").color(p.on_surface_variant));
-        for t in 0..item.tracks.len() {
-            let mut on = pane.listens_to(t);
-            let ch: Vec<String> = item.tracks[t].iter().map(u8::to_string).collect();
-            let volume = item.track_volumes.get(t).copied().unwrap_or(127);
-            if ui
-                .checkbox(&mut on, format!("Track {}", t + 1))
-                .on_hover_text(format!(
-                    "Channels {} at volume {volume} of 127; the game mixes the tracks it plays",
-                    ch.join(", ")
-                ))
-                .changed()
-            {
-                pane.set_listen(t, on);
-                changed = true;
-            }
-        }
-    });
-    changed
-}
-
 /// Markers drawn on a waveform, in samples.
 #[derive(Clone, Copy, Default)]
-struct Marks {
-    looping: Option<(usize, usize)>,
-    trim: Option<(usize, usize)>,
-    playhead: Option<usize>,
+pub(super) struct Marks {
+    pub(super) looping: Option<(usize, usize)>,
+    pub(super) trim: Option<(usize, usize)>,
+    pub(super) playhead: Option<usize>,
     /// Draw what is left of the playhead brighter than the rest.
-    played: bool,
+    pub(super) played: bool,
 }
 
 /// Which marker a drag moves.
@@ -257,8 +231,9 @@ enum Marker {
 /// A waveform of `len` samples drawn from `peaks` (of the part `view` shows, else of all); a
 /// click returns the sample clicked. With `view`, Ctrl and the wheel zoom, the sideways wheel
 /// and a drag beside the markers move it; with `form`, its trim and loop markers can be dragged.
+/// `label` names it for a screen reader.
 #[allow(clippy::too_many_arguments)]
-fn waveform(
+pub(super) fn waveform(
     ui: &mut Ui,
     p: &Palette,
     peaks: &[(f32, f32)],
@@ -267,6 +242,7 @@ fn waveform(
     height: f32,
     marks: Marks,
     form: Option<&mut EditForm>,
+    label: &str,
 ) -> (egui::Response, Option<usize>) {
     let width = ui.available_width().max(100.0);
     let (rect, response) =
@@ -280,7 +256,6 @@ fn waveform(
     let s_of = |x: f32| {
         (va as f32 + ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) * span).round() as usize
     };
-    let editing = form.is_some();
     let clicked = response
         .clicked()
         .then(|| response.interact_pointer_pos())
@@ -420,17 +395,12 @@ fn waveform(
             ui.data_mut(|d| d.remove::<Option<Marker>>(id));
         }
     }
-    let label = if editing {
-        "Waveform with the edits"
-    } else {
-        "Waveform"
-    };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, label));
     (response, clicked)
 }
 
 /// The archive's items, filtered; returns the item clicked.
-fn item_list(ui: &mut Ui, pane: &mut AudioPane, height: f32) -> Option<usize> {
+pub(super) fn item_list(ui: &mut Ui, pane: &mut AudioPane, height: f32) -> Option<usize> {
     let open = pane.open.as_mut()?;
     let stream = open.holder == Holder::Stream;
     ui.horizontal(|ui| {
@@ -487,7 +457,7 @@ fn item_list(ui: &mut Ui, pane: &mut AudioPane, height: f32) -> Option<usize> {
 }
 
 /// "Used by SE_A, SE_B and 3 more".
-fn used_by(item: &AudioItem) -> Option<String> {
+pub(super) fn used_by(item: &AudioItem) -> Option<String> {
     if item.used_by.is_empty() {
         return None;
     }
@@ -501,7 +471,7 @@ fn used_by(item: &AudioItem) -> Option<String> {
 }
 
 /// The status line of a pane.
-fn status_line(ui: &mut Ui, p: &Palette, status: &Option<Status>) {
+pub(super) fn status_line(ui: &mut Ui, p: &Palette, status: &Option<Status>) {
     if let Some(result) = status {
         let (line, tone) = match result {
             Status::Info(line) => (line, p.ok),
@@ -509,31 +479,6 @@ fn status_line(ui: &mut Ui, p: &Palette, status: &Option<Status>) {
         };
         ui.add(egui::Label::new(RichText::new(line).color(tone)).wrap());
     }
-}
-
-/// Play/Stop for `how`; returns what was asked.
-fn listen_button(
-    ui: &mut Ui,
-    p: &Palette,
-    player: &Player,
-    key: &str,
-    how: Listen,
-    label: &str,
-    hint: &str,
-) -> Option<Option<Listen>> {
-    let suffix = match how {
-        Listen::Now => "",
-        Listen::Original => "#original",
-        Listen::Preview => "#preview",
-    };
-    let playing = player
-        .playing()
-        .is_some_and(|(k, _)| k == format!("{key}{suffix}"));
-    let text = if playing { "Stop" } else { label };
-    ui.add(outlined(p, text))
-        .on_hover_text(hint)
-        .clicked()
-        .then_some(if playing { None } else { Some(how) })
 }
 
 /// The simple view of an audio file in the Files view: for a file of several items their list
@@ -549,6 +494,8 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         return false;
     };
     let pane = &mut state.audio_panes[i];
+    // the simple view shows no spectrum: one still running is dropped
+    pane.cancel_spectrum();
     let player = &mut state.player;
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     if let Some((_, why)) = pane.load_error.clone().filter(|(f, _)| f == path) {
@@ -602,7 +549,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
 }
 
 /// Shows item `i`; what played of another item stops (nothing on screen would stop it).
-fn choose_item(pane: &mut AudioPane, player: &mut Player, i: usize) {
+pub(super) fn choose_item(pane: &mut AudioPane, player: &mut Player, i: usize) {
     if pane.open.as_ref().is_some_and(|o| o.selected != i) {
         player.stop();
         pane.select(i);
@@ -753,6 +700,7 @@ fn simple_column(
                     ..Marks::default()
                 },
                 None,
+                "Waveform",
             );
             clicked = c;
             let now = playhead.or(cursor).unwrap_or(0);
@@ -870,7 +818,7 @@ fn simple_column(
 
 /// A file picked for the whole piece of a stream with several tracks waits here for the choice
 /// of what happens to the other tracks; the simple and the expert view both ask it.
-fn others_question(
+pub(super) fn others_question(
     ui: &mut Ui,
     p: &Palette,
     pane: &mut AudioPane,
@@ -932,442 +880,15 @@ fn others_question(
     }
 }
 
-/// Export and Import of the open file's own WAV folder, with Apply after a check and the last
-/// result line; the pane and the expert view both show it.
-fn transfer(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
-    let folder = pane
-        .file_folder()
-        .map(|f| f.display().to_string())
-        .unwrap_or_default();
-    let path = pane.open.as_ref().map(|o| o.path.clone());
-    let ready = pane
-        .checked
-        .as_ref()
-        .is_some_and(|(checked, _)| Some(checked) == path.as_ref());
-    let ask = pane
-        .checked
-        .as_ref()
-        .is_some_and(|(_, report)| !report.ask_others.is_empty());
-    let mut job = None;
-    ui.horizontal(|ui| {
-        if ui
-            .add(outlined(p, "Export"))
-            .on_hover_text(format!(
-                "Write this file's audio as WAV files to {folder}, to edit or replace in any audio program"
-            ))
-            .clicked()
-        {
-            job = Some(0);
-        }
-        if ui
-            .add(outlined(p, "Import"))
-            .on_hover_text(format!(
-                "Check which changed WAVs (or FLAC, OGG, MP3 of the same name) in {folder} replace an item; Apply writes them"
-            ))
-            .clicked()
-        {
-            job = Some(1);
-        }
-        if ready && !ask && primary_button(ui, p, "Apply", "Write the checked audio into the file", true) {
-            job = Some(2);
-        }
-    });
-    let mut others = None;
-    if ready
-        && ask
-        && let Some(choice) = apply_buttons(ui, p, true, true)
-    {
-        job = Some(2);
-        others = choice;
-    }
-    match job {
-        Some(0) => pane.export_file(),
-        Some(1) => pane.import_file(false, None),
-        Some(2) => pane.import_file(true, others),
-        _ => {}
-    }
-    status_line(ui, p, &pane.status);
-}
-
-/// Zooming the expert waveform: in and out around the playhead (else the middle), back to all
-/// of it, and which part is shown.
-fn zoom_row(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &mut (usize, usize),
-    len: usize,
-    around: Option<usize>,
-    rate: u32,
-) {
-    let around = around
-        .filter(|a| (view.0..=view.1).contains(a))
-        .unwrap_or(view.0 + (view.1 - view.0) / 2);
-    ui.horizontal(|ui| {
-        if ui
-            .add(outlined(p, "Zoom in"))
-            .on_hover_text("Show a quarter as much, around the playhead (or Ctrl and the wheel)")
-            .clicked()
-        {
-            *view = crate::audio::zoom(*view, len, around, 0.25);
-        }
-        if ui
-            .add_enabled(*view != (0, len), outlined(p, "Zoom out"))
-            .clicked()
-        {
-            *view = crate::audio::zoom(*view, len, around, 4.0);
-        }
-        if ui
-            .add_enabled(*view != (0, len), outlined(p, "Show all"))
-            .clicked()
-        {
-            *view = (0, len);
-        }
-        if *view != (0, len) {
-            ui.label(
-                RichText::new(format!("{} – {}", time(view.0, rate), time(view.1, rate)))
-                    .color(p.on_surface_variant),
-            );
-        }
-    });
-}
-
-/// A sample position named `name`, as a draggable number with its time beside it.
-fn sample_field(ui: &mut Ui, name: &str, value: &mut usize, max: usize, rate: u32) {
-    let label = ui.label(name);
-    ui.add(
-        egui::DragValue::new(value)
-            .range(0..=max)
-            .speed(f64::from(rate) / 200.0),
-    )
-    .labelled_by(label.id);
-    ui.label(RichText::new(time(*value, rate)).small());
-}
-
-/// The expert view's content, drawn in the file view's middle.
-pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Player) {
-    let Some((path, holder, changed)) = pane
-        .open
-        .as_ref()
-        .map(|o| (o.path.clone(), o.holder, o.changed))
-    else {
-        return;
-    };
-    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(&name)
-                .family(FontFamily::Name(MEDIUM.into()))
-                .size(18.0),
-        );
-        ui.label(RichText::new(holder_word(holder)).color(p.on_surface_variant));
-    });
-    ui.add_space(8.0);
-    let height = ui.available_height() - 8.0;
-    let width = ui.available_width();
-    ui.horizontal_top(|ui| {
-        if holder == Holder::Archive {
-            ui.allocate_ui_with_layout(
-                egui::vec2(width * 0.28, height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    if let Some(i) = item_list(ui, pane, height - 60.0) {
-                        choose_item(pane, player, i);
-                    }
-                },
-            );
-            ui.separator();
-        }
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), height),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                // the middle of the window may be lower than the markers and the import
-                egui::ScrollArea::vertical()
-                    .id_salt("audio-expert-detail")
-                    .max_height(height)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| expert_detail(ui, p, pane, player, changed));
-            },
-        );
-    });
-}
-
-fn expert_detail(
-    ui: &mut Ui,
-    p: &Palette,
-    pane: &mut AudioPane,
-    player: &mut Player,
-    changed: bool,
-) {
-    let Some(item) = pane.item().cloned() else {
-        return;
-    };
-    ui.label(RichText::new(&item.name).family(FontFamily::Name(MEDIUM.into())));
-    ui.label(RichText::new(item.facts_list()).color(p.on_surface_variant));
-    if let Some(users) = used_by(&item) {
-        ui.add(egui::Label::new(RichText::new(users).small().color(p.on_surface_variant)).wrap());
-    }
-    let mut relisten = false;
-    if track_row(ui, p, pane, &item) {
-        relisten = player
-            .playing()
-            .is_some_and(|(k, _)| k.starts_with(&item.key()));
-    }
-    if item.tracks.len() > 1
-        && let Some(open) = pane.open.as_mut()
-    {
-        let mut targets = vec![(Target::Whole, "Whole piece".to_string())];
-        targets
-            .extend((0..item.tracks.len()).map(|t| (Target::Track(t), format!("Track {}", t + 1))));
-        let labels: Vec<(Target, &str)> = targets.iter().map(|(t, l)| (*t, l.as_str())).collect();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Import into").color(p.on_surface_variant));
-            if let Some(t) = segmented(ui, p, &labels, Some(open.import_target)) {
-                open.import_target = t;
-            }
-        });
-    }
-    ui.add_space(6.0);
-    // the waveform of the audio before edits, with the edit markers
-    let view = pane.open.as_ref().and_then(|o| o.view);
-    let (len, peaks) = pane
-        .source_peaks(view)
-        .unwrap_or((item.samples as usize, Vec::new()));
-    let playhead = player.playing().and_then(|(k, at)| {
-        if k == format!("{}#preview", item.key()) {
-            // the preview starts at the trim start
-            let start = pane.open.as_ref()?.form.as_ref()?.trim.0;
-            at.map(|a| a + start)
-        } else if k == item.key() || k == format!("{}#original", item.key()) {
-            at
-        } else {
-            None
-        }
-    });
-    let cursor = pane.open.as_ref().and_then(|o| o.cursor);
-    let mut shown = view.unwrap_or((0, len));
-    zoom_row(ui, p, &mut shown, len, playhead.or(cursor), item.rate);
-    let Some(form) = pane.form() else {
-        return;
-    };
-    let marks = Marks {
-        looping: form.looping.then_some(form.loop_range),
-        trim: Some(form.trim),
-        playhead: playhead.or(cursor),
-        played: false,
-    };
-    let (response, clicked) = waveform(
-        ui,
-        p,
-        &peaks,
-        len,
-        Some(&mut shown),
-        180.0,
-        marks,
-        Some(form),
-    );
-    response.on_hover_text(
-        "Click to move the playhead; drag the white lines to trim, the coloured ones to move the loop; Ctrl and the wheel zoom, a drag beside the lines moves along",
-    );
-    if let Some(open) = pane.open.as_mut() {
-        open.view = (shown != (0, len)).then_some(shown);
-    }
-    if let Some(at) = clicked
-        && let Some(at) = pane.click_at(at, player.playing().map(|(k, _)| k).as_deref())
-    {
-        player.seek(at);
-    }
-    let Some(form) = pane.form() else {
-        return;
-    };
-    ui.add_space(8.0);
-    let rate = item.rate;
-    egui::Grid::new("audio-edits")
-        .num_columns(2)
-        .spacing([16.0, 8.0])
-        .show(ui, |ui| {
-            ui.label("Keep");
-            ui.horizontal(|ui| {
-                let end = form.trim.1;
-                sample_field(ui, "from", &mut form.trim.0, end.saturating_sub(1), rate);
-                sample_field(ui, "to", &mut form.trim.1, len, rate);
-                form.trim.1 = form.trim.1.max(form.trim.0 + 1);
-            });
-            ui.end_row();
-            ui.checkbox(&mut form.looping, "Loop");
-            ui.add_enabled_ui(form.looping, |ui| {
-                ui.horizontal(|ui| {
-                    let end = form.loop_range.1;
-                    sample_field(
-                        ui,
-                        "from",
-                        &mut form.loop_range.0,
-                        end.saturating_sub(1),
-                        rate,
-                    );
-                    sample_field(ui, "to", &mut form.loop_range.1, len, rate);
-                    form.loop_range.1 = form.loop_range.1.max(form.loop_range.0 + 1);
-                });
-            });
-            ui.end_row();
-            let gain = ui.label("Gain");
-            ui.horizontal(|ui| {
-                ui.add_enabled(
-                    !form.normalise,
-                    egui::Slider::new(&mut form.gain_db, -24.0..=12.0).show_value(false),
-                )
-                .labelled_by(gain.id);
-                ui.label(format!("{:+.1} dB", form.gain_db));
-                ui.checkbox(&mut form.normalise, "Normalise")
-                    .on_hover_text("Bring the loudest sample just below full scale");
-            });
-            ui.end_row();
-        });
-    ui.label(
-        RichText::new(loop_block_note(pane.block_samples()))
-            .small()
-            .color(p.on_surface_variant),
-    );
-    ui.add_space(8.0);
-    let key = item.key();
-    let mut ask: Option<Option<Listen>> = None;
-    let mut apply = false;
-    let mut reset = false;
-    let mut import = false;
-    let mut restore = false;
-    ui.horizontal(|ui| {
-        if let Some(a) = listen_button(
-            ui,
-            p,
-            player,
-            &key,
-            Listen::Preview,
-            "Play edited",
-            "Listen with the edits before writing them",
-        ) {
-            ask = Some(a);
-        }
-        if let Some(a) = listen_button(
-            ui,
-            p,
-            player,
-            &key,
-            Listen::Now,
-            "Play file",
-            "Listen to it as the file holds it now",
-        ) {
-            ask = Some(a);
-        }
-        if changed
-            && let Some(a) = listen_button(
-                ui,
-                p,
-                player,
-                &key,
-                Listen::Original,
-                "Play original",
-                "Listen to it as unpacked",
-            )
-        {
-            ask = Some(a);
-        }
-        reset = ui
-            .add(outlined(p, "Reset edits"))
-            .on_hover_text("Forget the markers and gain you set here")
-            .clicked();
-        import = ui
-            .add(outlined(p, "Import file…"))
-            .on_hover_text(
-                "Replace the item with a WAV, FLAC, OGG or MP3: converted to its rate and channels",
-            )
-            .clicked();
-        if changed {
-            restore = ui
-                .add(outlined(p, "Restore original"))
-                .on_hover_text("Put the whole file back as unpacked")
-                .clicked();
-        }
-    });
-    others_question(ui, p, pane, player, &item);
-    ui.add_space(6.0);
-    if primary_button(
-        ui,
-        p,
-        "Apply edits",
-        "Write the trim, loop and gain into the file",
-        true,
-    ) {
-        apply = true;
-    }
-    if let Some(err) = &player.error {
-        ui.label(RichText::new(format!("Cannot play: {err}")).color(p.warn));
-    }
-    ui.add_space(6.0);
-    transfer(ui, p, pane);
-    if reset && let Some(open) = pane.open.as_mut() {
-        open.form = None;
-    }
-    if apply {
-        player.stop();
-        pane.apply_edits();
-    }
-    if import {
-        let start = pane.project.parent().map(std::path::Path::to_path_buf);
-        let mut dialog =
-            rfd::FileDialog::new().add_filter("Audio", &citrustool_audio::decode::EXTENSIONS);
-        if let Some(dir) = start {
-            dialog = dialog.set_directory(dir);
-        }
-        if let Some(file) = dialog.pick_file() {
-            let target = pane
-                .open
-                .as_ref()
-                .map_or(Target::Whole, |o| o.import_target);
-            if target == Target::Whole && item.tracks.len() > 1 {
-                // the other tracks: asked below before anything is written
-                if let Some(open) = pane.open.as_mut() {
-                    open.pending_file = Some(file);
-                }
-            } else {
-                player.stop();
-                pane.import_source(
-                    &file,
-                    Placement {
-                        target,
-                        others: None,
-                    },
-                );
-            }
-        }
-    }
-    if relisten && ask.is_none() {
-        let how = match player.playing().map(|(k, _)| k) {
-            Some(k) if k.ends_with("#preview") => Listen::Preview,
-            Some(k) if k.ends_with("#original") => Listen::Original,
-            _ => Listen::Now,
-        };
-        ask = Some(Some(how));
-    }
-    if restore {
-        player.stop();
-        pane.restore();
-    }
-    match ask {
-        Some(Some(how)) => listen(pane, player, how),
-        Some(None) => player.stop(),
-        None => {}
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::super::tests::{Fixture, fixture, harness, state_at};
     use citrustool_audio::testing::{ARCHIVE, STREAM, sample_project};
 
     /// The fixture's project with the audio sample's files in it.
-    fn with_audio(f: &Fixture) {
+    pub(in crate::ui) fn with_audio(f: &Fixture) {
         let sample = sample_project();
         for rel in [STREAM, ARCHIVE] {
             let to = f.dir.path().join("project").join(rel);
@@ -1376,7 +897,9 @@ mod tests {
         }
     }
 
-    fn files_harness(f: &Fixture) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+    pub(in crate::ui) fn files_harness(
+        f: &Fixture,
+    ) -> egui_kittest::Harness<'static, crate::state::GuiState> {
         with_audio(f);
         let mut harness = harness(state_at(f, "project/"));
         harness.get_by_label("Files (F)").click();
@@ -1428,49 +951,6 @@ mod tests {
         harness.get_by_label("Filter").type_text("bank");
         harness.run();
         harness.get_by_label("2 of 6 items");
-    }
-
-    #[test]
-    fn the_pane_exports_and_imports_this_file() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        harness.set_size(eframe::egui::vec2(1440.0, 900.0));
-        harness.run();
-        harness.get_by_label("town.bcstm").click();
-        harness.run();
-        // the folder transfer is in the expert view
-        assert!(harness.query_by_label("Export").is_none());
-        expert(&mut harness);
-        harness.get_by_label("Export").click();
-        harness.run();
-        let wav = f
-            .dir
-            .path()
-            .join("project audio/town.bcstm/0000/romfs/Sound/stream/town.wav");
-        assert!(wav.is_file());
-        let c = citrustool_audio::testing::tone(20_000, 22_050, 500.0, 8000.0);
-        std::fs::write(&wav, citrustool_audio::wav::write(22_050, &[c], None)).unwrap();
-        harness.get_by_label("Import").click();
-        harness.run();
-        harness.get_by_label_contains("1 change ready");
-        super::super::tests::make_stale(&mut harness);
-        harness.get_by_label("Apply").click();
-        harness.run();
-        let pane = &harness.state().audio_panes[0];
-        assert!(pane.open.as_ref().unwrap().changed);
-        harness.get_by_label("Play original");
-        // the explorer reads the files again after a write, without a Refresh
-        assert_ne!(
-            super::super::tests::changed_files(&mut harness),
-            super::super::tests::STALE
-        );
-        super::super::tests::make_stale(&mut harness);
-        harness.get_by_label("Restore original").click();
-        harness.run();
-        assert_ne!(
-            super::super::tests::changed_files(&mut harness),
-            super::super::tests::STALE
-        );
     }
 
     /// Waits for the player to start and says where it plays.
@@ -1538,81 +1018,6 @@ mod tests {
     }
 
     #[test]
-    fn the_expert_waveform_zooms_in_and_out() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        harness.get_by_label("town.bcstm").click();
-        harness.run();
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        harness.run();
-        let view = |h: &egui_kittest::Harness<'static, crate::state::GuiState>| {
-            h.state().audio_panes[0].open.as_ref().unwrap().view
-        };
-        assert_eq!(view(&harness), None);
-        harness.get_by_label("Zoom in").click();
-        harness.run();
-        let (a, b) = view(&harness).expect("zoomed in");
-        let len = harness.state_mut().audio_panes[0].source().unwrap().len();
-        assert_eq!(b - a, (len as f32 * 0.25).round() as usize);
-        assert!((a..b).contains(&(len / 2)));
-        // a click in the zoomed waveform lands inside the part shown
-        harness.get_by_label("Waveform with the edits").click();
-        harness.run();
-        let cursor = harness.state().audio_panes[0]
-            .open
-            .as_ref()
-            .unwrap()
-            .cursor
-            .unwrap();
-        assert!(cursor.abs_diff(a + (b - a) / 2) < (b - a) / 50);
-        harness.get_by_label("Show all").click();
-        harness.run();
-        assert_eq!(view(&harness), None);
-    }
-
-    #[test]
-    fn the_expert_view_applies_edits() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        // the expert view in the middle of a full window, as it opened in its own
-        harness.set_size(eframe::egui::vec2(1440.0, 900.0));
-        harness.run();
-        harness.get_by_label("town.bcstm").click();
-        harness.run();
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        harness.run();
-        harness.get_by_label("Play edited").click();
-        harness.run();
-        assert!(
-            harness
-                .state()
-                .player
-                .playing()
-                .is_some_and(|(k, _)| k.ends_with("#preview"))
-        );
-        {
-            let state = harness.state_mut();
-            let pane = &mut state.audio_panes[0];
-            let form = pane.form().unwrap();
-            form.trim = (0, 20_000);
-            form.looping = false;
-        }
-        harness.run();
-        harness.get_by_label("Apply edits").click();
-        harness.run();
-        let pane = &harness.state().audio_panes[0];
-        let item = &pane.open.as_ref().unwrap().items[0];
-        assert_eq!((item.samples, item.looping), (20_000, None));
-        harness.get_by_label("Simple").click();
-        harness.run();
-        assert!(!harness.state().audio_panes[0].expert);
-    }
-
-    #[test]
     fn the_card_exports_the_music_and_checks_an_import() {
         let f = fixture();
         with_audio(&f);
@@ -1640,9 +1045,9 @@ mod tests {
         harness.get_by_label_contains("0 items change, 0 refused, 1 unchanged");
     }
 
-    const SHOP: &str = "0000/romfs/Sound/stream/shop.bcstm";
+    pub(in crate::ui) const SHOP: &str = "0000/romfs/Sound/stream/shop.bcstm";
 
-    fn with_shop(f: &Fixture) {
+    pub(in crate::ui) fn with_shop(f: &Fixture) {
         use citrustool_audio::testing::{cstm_bytes, tone};
         let (a, b) = (
             tone(40_000, 32_728, 300.0, 9000.0),
@@ -1659,112 +1064,19 @@ mod tests {
         std::fs::write(to, bytes).unwrap();
     }
 
-    #[test]
-    fn tracks_can_be_chosen_for_listening() {
-        let f = fixture();
-        with_shop(&f);
-        let mut harness = files_harness(&f);
-        harness.set_size(eframe::egui::vec2(1440.0, 900.0));
-        harness.run();
-        harness.get_by_label("shop.bcstm").click();
-        harness.run();
-        // the tracks are in the expert view
-        assert!(harness.query_by_label("Track 2").is_none());
-        expert(&mut harness);
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::CheckBox, "Track 2")
-            .click();
-        harness.run();
-        assert!(!harness.state().audio_panes[0].listens_to(1));
-        harness.get_by_label("Play file").click();
-        harness.run();
-        // the player gets stereo: track 1 alone
-        let pane = &harness.state().audio_panes[0];
-        let pcm = pane.open.as_ref().unwrap().pcm.as_ref().unwrap().1.clone();
-        let mixed = pane.mixed(&pcm);
-        assert_eq!(mixed.len(), 2);
-        let alone: Vec<i16> = pcm[0]
-            .iter()
-            .map(|&v| ((f32::from(v) * 100.0 / 127.0).round()) as i16)
-            .collect();
-        assert_eq!(mixed[0], alone);
-    }
-
-    #[test]
-    fn a_whole_piece_asks_before_apply() {
-        let f = fixture();
-        with_shop(&f);
-        let mut harness = files_harness(&f);
-        // tall enough for the expert view's folder transfer at its foot
-        harness.set_size(eframe::egui::vec2(1440.0, 1400.0));
-        harness.run();
-        harness.get_by_label("shop.bcstm").click();
-        harness.run();
-        expert(&mut harness);
-        harness.get_by_label("Export").click();
-        harness.run();
-        let dir = f
-            .dir
-            .path()
-            .join("project audio/shop.bcstm/0000/romfs/Sound/stream");
-        assert!(dir.join("shop.track2.wav").is_file());
-        let c = citrustool_audio::testing::tone(20_000, 22_050, 500.0, 8000.0);
-        std::fs::write(
-            dir.join("shop.wav"),
-            citrustool_audio::wav::write(22_050, &[c.clone(), c], None),
-        )
-        .unwrap();
-        harness.get_by_label("Import").click();
-        harness.run();
-        harness.get_by_label("Apply, mute the others").click();
-        harness.run();
-        let pane = &harness.state().audio_panes[0];
-        assert!(pane.open.as_ref().unwrap().changed, "{:?}", pane.status);
-        let item = pane.item().unwrap().clone();
-        let pcm = pane.audio.pcm(&item).unwrap();
-        assert!(pcm[2].iter().all(|&v| v == 0));
-    }
-
-    #[test]
-    fn the_expert_asks_about_the_other_tracks_for_a_picked_file() {
-        let f = fixture();
-        with_shop(&f);
-        let mut harness = files_harness(&f);
-        // the expert view in the middle of a full window, as it opened in its own
-        harness.set_size(eframe::egui::vec2(1440.0, 900.0));
-        harness.run();
-        harness.get_by_label("shop.bcstm").click();
-        harness.run();
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        harness.run();
-        harness.get_by_label("Whole piece");
-        let file = f.dir.path().join("piece.wav");
-        let c = citrustool_audio::testing::tone(20_000, 22_050, 500.0, 8000.0);
-        std::fs::write(&file, citrustool_audio::wav::write(22_050, &[c], None)).unwrap();
-        harness.state_mut().audio_panes[0]
-            .open
-            .as_mut()
-            .unwrap()
-            .pending_file = Some(file);
-        harness.run();
-        harness.get_by_label("Keep them").click();
-        harness.run();
-        let pane = &harness.state().audio_panes[0];
-        assert!(pane.open.as_ref().unwrap().pending_file.is_none());
-        assert!(pane.open.as_ref().unwrap().changed);
-    }
-
     /// Switches the file view to Expert.
-    fn expert(harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
+    pub(in crate::ui) fn expert(
+        harness: &mut egui_kittest::Harness<'static, crate::state::GuiState>,
+    ) {
         harness
             .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
             .click();
         harness.run();
     }
 
-    fn open_town(f: &Fixture) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+    pub(in crate::ui) fn open_town(
+        f: &Fixture,
+    ) -> egui_kittest::Harness<'static, crate::state::GuiState> {
         let mut harness = files_harness(f);
         harness.set_size(eframe::egui::vec2(1440.0, 900.0));
         harness.run();

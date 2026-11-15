@@ -4,6 +4,7 @@
 //! running action at the bottom.
 
 mod audio;
+mod audio_expert;
 mod editor;
 mod expert;
 mod explain;
