@@ -186,7 +186,10 @@ pub fn turn_frames(speed: f32) -> usize {
 pub const ALL_MODELS: &str = "All models";
 
 /// The game's frames a second.
-const FRAMES_PER_SECOND: f32 = 30.0;
+pub const FRAMES_PER_SECOND: f32 = 30.0;
+
+/// The speed of the simple view's Slow switch.
+pub const SLOW: f32 = 0.25;
 
 /// What goes along with an export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -300,6 +303,10 @@ pub struct OpenModel {
     pub asked: Option<PictureKey>,
     /// The picture on screen.
     pub picture: Option<eframe::egui::TextureHandle>,
+    /// The view's size in pixels as last drawn: a video is written at it.
+    pub view_size: (usize, usize),
+    /// Whether the file differs from its original here, as last read.
+    pub changed: bool,
     /// The Maps tab's picture and what it shows.
     pub map_picture: Option<(eframe::egui::TextureHandle, (usize, usize, Channel))>,
 }
@@ -562,6 +569,7 @@ impl ModelPane {
             self.load_error = Some((path, "this file holds no model".into()));
             return;
         };
+        let changed = self.models.is_changed(&path);
         // the same file read again: all stays but what was read
         if let Some(open) = self.open.as_mut().filter(|o| o.path == path) {
             // the lists can have changed: what is in use is found again by name, or let go
@@ -592,6 +600,7 @@ impl ModelPane {
             open.light_sets = loaded.light_sets;
             open.cameras = loaded.cameras;
             open.similar = loaded.similar;
+            open.changed = changed;
             let again = playing.and_then(|(file, name)| {
                 open.player
                     .choices
@@ -702,6 +711,8 @@ impl ModelPane {
             similar: loaded.similar,
             asked: None,
             picture: None,
+            view_size: (640, 480),
+            changed,
             map_picture: None,
         });
     }
@@ -1023,6 +1034,14 @@ impl ModelPane {
         self.save_moving(target, size, threads, false);
     }
 
+    /// The animation chosen as an animated PNG at the view's size.
+    pub fn save_video(&mut self, target: &Path, threads: bool) {
+        let Some(size) = self.open.as_ref().map(|o| o.view_size) else {
+            return;
+        };
+        self.save_animation(target, size, threads);
+    }
+
     /// The same as a folder of PNG files, one a frame.
     pub fn save_frames(&mut self, folder: &Path, size: (usize, usize), threads: bool) {
         self.save_moving(folder, size, threads, true);
@@ -1204,6 +1223,22 @@ impl ModelPane {
             Ok(report) => Status::Info(export_summary(&report, &folder).trim().to_string()),
             Err(e) => Status::Error(format!("Cannot export: {e}")),
         });
+    }
+
+    /// Exports the model shown for Blender with the chosen animation moving, into the export
+    /// folder; what the expert's Export tab is set to stays as it is.
+    pub fn save_for_blender(&mut self) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let kept = (open.target, open.options.clone(), open.animation_export);
+        open.target = Some(Target::Blender);
+        open.options = Target::Blender.options();
+        open.animation_export = AnimationExport::Chosen;
+        self.export_model();
+        if let Some(open) = self.open.as_mut() {
+            (open.target, open.options, open.animation_export) = kept;
+        }
     }
 
     /// Writes a picture as PNG, at twice the view's size.

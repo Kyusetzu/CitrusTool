@@ -361,7 +361,7 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
         ),
         (View::Model, false) => (
             "Models",
-            "The simple view draws the model in Material, Clay or Wireframe shading. Choose a target and press Export to write the model with its textures to disk. Animations, cameras, saved pictures, edits and Restore original are in the expert view.",
+            "The simple view lists the animations that fit the model, from this file and from other files, and plays the one you choose: Space plays and pauses, Left and Right step a frame, Loop and Slow change how it runs. Save as video writes it as an animated PNG, and Save for Blender writes the model with that animation as glTF. Restore original appears once the file has changed. Shading, export targets, cameras, pictures and edits are in the expert view.",
         ),
         (View::Model, true) => (
             "Models, expert",

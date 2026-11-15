@@ -681,12 +681,22 @@ pub(super) fn choose_item(pane: &mut AudioPane, player: &mut Player, i: usize) {
 
 /// The large round play and pause button.
 fn play_button(ui: &mut Ui, p: &Palette, playing: bool) -> egui::Response {
-    let size = 72.0;
+    round_play(ui, p, playing, 72.0).on_hover_text(if playing {
+        "Pause (Space); Play goes on from here"
+    } else {
+        "Listen to it as the file holds it now, looping when it loops (Space)"
+    })
+}
+
+/// A round play and pause button `size` points across, named Play or Pause.
+pub(super) fn round_play(ui: &mut Ui, p: &Palette, playing: bool, size: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
     let label = if playing { "Pause" } else { "Play" };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let painter = ui.painter();
     let c = rect.center();
+    // drawn for 72 points, scaled
+    let k = size / 72.0;
     painter.circle_filled(c, size / 2.0, p.primary);
     let pressed = response.is_pointer_button_down_on();
     if let Some(layer) = super::state_layer(p.on_primary, response.hovered(), pressed) {
@@ -698,7 +708,10 @@ fn play_button(ui: &mut Ui, p: &Palette, playing: bool) -> egui::Response {
     if playing {
         for dx in [-5.0, 5.0] {
             painter.rect_filled(
-                egui::Rect::from_center_size(c + egui::vec2(dx, 0.0), egui::vec2(6.0, 22.0)),
+                egui::Rect::from_center_size(
+                    c + egui::vec2(dx * k, 0.0),
+                    egui::vec2(6.0 * k, 22.0 * k),
+                ),
                 egui::CornerRadius::same(1),
                 p.on_primary,
             );
@@ -706,19 +719,15 @@ fn play_button(ui: &mut Ui, p: &Palette, playing: bool) -> egui::Response {
     } else {
         painter.add(egui::Shape::convex_polygon(
             vec![
-                c + egui::vec2(-7.0, -12.0),
-                c + egui::vec2(12.0, 0.0),
-                c + egui::vec2(-7.0, 12.0),
+                c + egui::vec2(-7.0, -12.0) * k,
+                c + egui::vec2(12.0, 0.0) * k,
+                c + egui::vec2(-7.0, 12.0) * k,
             ],
             p.on_primary,
             Stroke::NONE,
         ));
     }
-    response.on_hover_text(if playing {
-        "Pause (Space); Play goes on from here"
-    } else {
-        "Listen to it as the file holds it now, looping when it loops (Space)"
-    })
+    response
 }
 
 /// Plays the selected item, or pauses it where it is: the next play goes on from there.
