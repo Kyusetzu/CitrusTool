@@ -231,16 +231,18 @@ pub struct Baked {
     pub translation: Vec<[f32; 3]>,
 }
 
-fn sample<const N: usize>(list: &[[f32; N]], frame: f32) -> Option<[f32; N]> {
-    let last = list.len().checked_sub(1)?;
-    let frame = if frame.is_finite() {
-        frame.max(0.0)
-    } else {
-        0.0
-    };
+/// Where a frame falls in a list of `len` baked values: the value at, the next and how far between.
+/// A frame before the start (or not a number) plays the first; one past the end holds the last.
+fn place(len: usize, frame: f32) -> Option<(usize, usize, f32)> {
+    let last = len.checked_sub(1)?;
+    let frame = if frame.is_nan() { 0.0 } else { frame.max(0.0) };
     let at = (frame as usize).min(last);
     let next = (at + 1).min(last);
-    let t = (frame - at as f32).clamp(0.0, 1.0);
+    Some((at, next, (frame - at as f32).clamp(0.0, 1.0)))
+}
+
+fn sample<const N: usize>(list: &[[f32; N]], frame: f32) -> Option<[f32; N]> {
+    let (at, next, t) = place(list.len(), frame)?;
     let mut out = list[at];
     for (o, b) in out.iter_mut().zip(&list[next]) {
         *o += (*b - *o) * t;
@@ -250,8 +252,25 @@ fn sample<const N: usize>(list: &[[f32; N]], frame: f32) -> Option<[f32; N]> {
 
 /// One baked channel at a frame, as the pose plays it; nothing is 0.
 pub(crate) fn sample_one(values: &[f32], frame: f32) -> f32 {
-    let list: Vec<[f32; 1]> = values.iter().map(|&v| [v]).collect();
-    sample(&list, frame).map_or(0.0, |[v]| v)
+    place(values.len(), frame).map_or(0.0, |(at, next, t)| {
+        values[at] + (values[next] - values[at]) * t
+    })
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+
+    #[test]
+    fn baked_frames_outside_hold_their_end() {
+        let values = [1.0, 2.0, 4.0];
+        assert_eq!(sample_one(&values, f32::NAN), 1.0);
+        assert_eq!(sample_one(&values, -3.0), 1.0);
+        assert_eq!(sample_one(&values, 1.5), 3.0);
+        assert_eq!(sample_one(&values, f32::INFINITY), 4.0);
+        assert_eq!(sample(&[[1.0f32], [2.0], [4.0]], f32::INFINITY), Some([4.0]));
+        assert_eq!(sample_one(&[], 1.0), 0.0);
+    }
 }
 
 impl Baked {
