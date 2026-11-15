@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use citrustool_audio::folder::{ExportReport, ImportReport};
-use citrustool_audio::project::{AudioProject, Holder, Others};
+use citrustool_audio::project::{AudioItem, AudioProject, Holder, Others};
 
 use crate::front::text::count;
 
@@ -22,6 +22,40 @@ pub fn holder_word(holder: Holder) -> &'static str {
         Holder::Wave => "Sound",
         Holder::WaveArchive => "Wave archive",
     }
+}
+
+/// What an item is, over its name in the simple view: a stream is music, anything else a sound.
+pub fn kind_word(stream: bool, loops: bool) -> &'static str {
+    match (stream, loops) {
+        (true, true) => "Music, loops",
+        (true, false) => "Music",
+        (false, true) => "Sound, loops",
+        (false, false) => "Sound effect",
+    }
+}
+
+/// How a replacement for `item` (of a stream when `stream`) is made to fit: its rate, channels
+/// and tracks, and what becomes of the loop.
+pub fn replace_line(item: &AudioItem, stream: bool) -> String {
+    let mut fit = vec![
+        format!("{} Hz", item.rate),
+        count(item.channels, "channel", "channels"),
+    ];
+    if item.tracks.len() > 1 {
+        fit.push(count(item.tracks.len(), "track", "tracks"));
+    }
+    let looping = match (item.looping.is_some(), stream) {
+        (true, true) => {
+            "It loops like the original, over your file's own loop or else all of it, the loop \
+             start moved onto a block of 14,336 samples."
+        }
+        (true, false) => "It loops like the original, over your file's own loop or else all of it.",
+        (false, _) => "It plays once, like the original, unless your file has a loop.",
+    };
+    format!(
+        "Any WAV, FLAC, OGG or MP3 works. It is made to fit the game: {}. {looping}",
+        fit.join(", ")
+    )
 }
 
 /// What happens to a stream's other tracks, as typed: "mute" or "keep".
@@ -159,5 +193,42 @@ mod tests {
             "tracks 1: channels 0, 1 at 118 · 2: channel 2 at 58"
         );
         assert_eq!(tracks_line(&[vec![0, 1]], &[127]), None);
+    }
+
+    fn item(channels: usize, tracks: usize, looping: bool) -> AudioItem {
+        AudioItem {
+            file: "a.bcstm".into(),
+            wave: None,
+            name: "a".into(),
+            rate: 32_728,
+            channels,
+            samples: 40_000,
+            looping: looping.then_some((0, 40_000)),
+            tracks: (0..tracks)
+                .map(|t| vec![2 * t as u8, 2 * t as u8 + 1])
+                .collect(),
+            track_volumes: vec![127; tracks],
+            used_by: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn kinds_and_the_replace_line() {
+        assert_eq!(kind_word(true, true), "Music, loops");
+        assert_eq!(kind_word(true, false), "Music");
+        assert_eq!(kind_word(false, true), "Sound, loops");
+        assert_eq!(kind_word(false, false), "Sound effect");
+        assert_eq!(
+            replace_line(&item(2, 1, true), true),
+            "Any WAV, FLAC, OGG or MP3 works. It is made to fit the game: 32728 Hz, 2 channels. \
+             It loops like the original, over your file's own loop or else all of it, the loop \
+             start moved onto a block of 14,336 samples."
+        );
+        assert_eq!(
+            replace_line(&item(4, 2, false), false),
+            "Any WAV, FLAC, OGG or MP3 works. It is made to fit the game: 32728 Hz, 4 channels, \
+             2 tracks. It plays once, like the original, unless your file has a loop."
+        );
+        assert!(replace_line(&item(1, 0, true), false).contains("1 channel. It loops"));
     }
 }

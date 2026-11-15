@@ -8,6 +8,7 @@ use std::sync::Arc;
 use citrustool::front::text::count;
 use citrustool_audio::edit::{self, Edit, LoopChoice};
 use citrustool_audio::folder::{self, Filter, ImportReport};
+use citrustool_audio::inspect::StreamFacts;
 use citrustool_audio::project::{AudioItem, AudioProject, Holder, Others, Placement, Target};
 use citrustool_audio::wav::Audio;
 
@@ -149,6 +150,8 @@ pub struct OpenAudio {
     pub view: Option<(usize, usize)>,
     /// The expert waveform's samples, kept between frames.
     pub source_wave: Option<SourceWave>,
+    /// A stream's layout as its header holds it (read once per read of the file).
+    pub facts: Option<StreamFacts>,
 }
 
 /// The selected item's source mixed as listened to, and the peaks of the part last drawn.
@@ -218,6 +221,10 @@ impl AudioPane {
         match read {
             Ok((holder, items)) => {
                 self.load_error = None;
+                let facts = (holder == Holder::Stream)
+                    .then(|| std::fs::read(self.project.join(path)).ok())
+                    .flatten()
+                    .and_then(|b| citrustool_audio::inspect::stream_facts(&b));
                 let mut open = OpenAudio {
                     path: path.to_string(),
                     holder,
@@ -236,6 +243,7 @@ impl AudioPane {
                     cursor: None,
                     view: None,
                     source_wave: None,
+                    facts,
                 };
                 if let Some(old) = kept {
                     open.selected = old.selected.min(open.items.len().saturating_sub(1));
@@ -274,6 +282,17 @@ impl AudioPane {
             open.import_target = Target::Whole;
             open.pending_file = None;
         }
+    }
+
+    /// Whether the selected item loops: a stream as its header says, a wave as its info says.
+    pub fn loops(&self) -> bool {
+        let Some(item) = self.item() else {
+            return false;
+        };
+        self.open
+            .as_ref()
+            .and_then(|o| o.facts.as_ref())
+            .map_or(item.looping.is_some(), |f| f.loop_range.is_some())
     }
 
     /// Whether track `t` of the selected item is listened to.
@@ -534,6 +553,37 @@ impl AudioPane {
             Err(err) => Status::Error(format!("Not replaced: {err}")),
         });
         self.reload();
+    }
+
+    /// The simple view's replace: the selected item becomes the audio file at `file`, converted
+    /// to its rate, channels and loop. A stream of several tracks first asks what happens to the
+    /// other tracks (`pending_file`).
+    pub fn replace_with(&mut self, file: &std::path::Path) {
+        let several = self.item().is_some_and(|i| i.tracks.len() > 1);
+        if several {
+            if let Some(open) = self.open.as_mut() {
+                open.pending_file = Some(file.to_path_buf());
+            }
+        } else {
+            self.import_source(file, Placement::default());
+        }
+    }
+
+    /// Writes the selected item, decoded as the file holds it now, as a WAV at `out` (its loop
+    /// in the WAV's sampler chunk).
+    pub fn save_wav(&mut self, out: &std::path::Path) {
+        let (Some(item), Some(pcm)) = (self.item().cloned(), self.pcm()) else {
+            return;
+        };
+        let looping = item.looping.map(|(a, b)| (a as usize, b as usize));
+        let bytes = citrustool_audio::wav::write(item.rate, &pcm, looping);
+        let file = out
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        self.status = Some(match std::fs::write(out, bytes) {
+            Ok(()) => Status::Info(format!("Saved {} as {file}", item.name)),
+            Err(err) => Status::Error(format!("Not saved: {err}")),
+        });
     }
 
     /// Puts the open file back as unpacked.
