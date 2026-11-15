@@ -524,9 +524,13 @@ fn image_list(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
                 }
             }
         });
-    if let Some(i) = chosen {
+    if let Some(i) = chosen
+        && i != open.selected
+    {
         open.selected = i;
         open.level = 0;
+        // the last line was about the other image
+        pane.exported = None;
     }
 }
 
@@ -693,7 +697,7 @@ fn sizes_view(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
             .on_disabled_hover_text("Nothing in this file has changed yet")
             .clicked();
     });
-    let stem = entry.name.replace(['/', '\\'], "_");
+    let stem = crate::texture::file_stem(&entry.name);
     if replace
         && let Some(png) = rfd::FileDialog::new()
             .add_filter("PNG", &["png"])
@@ -903,9 +907,13 @@ fn texture_list(ui: &mut Ui, pane: &mut TexturePane) {
                 }
             }
         });
-    if let Some(i) = chosen {
+    if let Some(i) = chosen
+        && i != open.selected
+    {
         open.selected = i;
         open.level = 0;
+        // the last line was about the other image
+        pane.exported = None;
     }
 }
 
@@ -1343,6 +1351,64 @@ mod tests {
         assert_eq!((image.width, image.height), (16, 8));
         // saving writes nothing into the project
         assert!(!textures(&f).changed(MODEL));
+    }
+
+    #[test]
+    fn choosing_another_image_or_file_clears_the_last_line() {
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_model(&mut harness);
+        let wrong = white_png(&f, 8, 8);
+        pane_mut(&mut harness).replace_png(&wrong);
+        harness.run();
+        harness.get_by_label_contains("Not replaced");
+        harness.get_by_label("leaf, 8×8, ETC1A4").click();
+        harness.run();
+        assert!(pane(&harness).exported.is_none());
+        assert!(harness.query_by_label_contains("Not replaced").is_none());
+        let wrong = white_png(&f, 4, 4);
+        pane_mut(&mut harness).replace_png(&wrong);
+        harness.run();
+        harness.get_by_label_contains("Not replaced");
+        harness.get_by_label("menu.arc").click();
+        harness.run();
+        assert!(pane(&harness).exported.is_none());
+        assert!(harness.query_by_label_contains("Not replaced").is_none());
+    }
+
+    #[test]
+    fn a_failed_save_of_all_sizes_leaves_nothing_behind() {
+        let f = fixture();
+        let out = f.dir.path().join("sizes");
+        let good = citrustool_texture::pica::Rgba {
+            width: 2,
+            height: 2,
+            pixels: vec![[1, 2, 3, 4]; 4],
+        };
+        // pixels that do not fill the size: the PNG cannot be written
+        let bad = citrustool_texture::pica::Rgba {
+            width: 2,
+            height: 2,
+            pixels: Vec::new(),
+        };
+        let set = [
+            ("a_level1.png".to_string(), good.clone()),
+            ("a_level2.png".to_string(), bad),
+        ];
+        assert!(crate::texture::save_set(&out, &set).is_err());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+        let set = [
+            ("a_level1.png".to_string(), good.clone()),
+            ("a_level2.png".to_string(), good),
+        ];
+        crate::texture::save_set(&out, &set).unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a_level1.png", "a_level2.png"]);
+        assert_eq!(crate::texture::file_stem("timg/a\\b"), "timg_a_b");
     }
 
     #[test]

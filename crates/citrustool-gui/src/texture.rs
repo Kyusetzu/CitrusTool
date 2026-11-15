@@ -83,8 +83,36 @@ pub fn simple_view(image: &Rgba, alpha_only: bool) -> egui::ColorImage {
 }
 
 /// `name` as a file name: no folders.
-fn file_stem(name: &str) -> String {
+pub(crate) fn file_stem(name: &str) -> String {
     name.replace(['/', '\\'], "_")
+}
+
+/// Writes the PNGs `set` (file name, image) into the folder `out`: all of them or none. They are
+/// written into a folder beside them first and moved in once all are written.
+pub(crate) fn save_set(out: &std::path::Path, set: &[(String, Rgba)]) -> Result<(), String> {
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let temp = out.join(format!(".citrustool-sizes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    let written = set
+        .iter()
+        .try_for_each(|(file, image)| folder::write_png(&temp.join(file), image))
+        .map_err(|e| e.to_string());
+    let mut moved = Vec::new();
+    let result = written.and_then(|()| {
+        set.iter().try_for_each(|(file, _)| {
+            let to = out.join(file);
+            std::fs::rename(temp.join(file), &to)
+                .map(|()| moved.push(to))
+                .map_err(|e| format!("{}: {e}", out.join(file).display()))
+        })
+    });
+    if result.is_err() {
+        for file in &moved {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&temp);
+    result
 }
 
 /// The file whose textures the pane shows.
@@ -192,6 +220,9 @@ impl TexturePane {
         // the same file read again keeps what the user chose
         let kept = self.open.take().filter(|o| o.path == path);
         if kept.is_none() {
+            // the last line was about another file
+            self.exported = None;
+            self.checked = None;
             self.font_char.clear();
             self.font_widths = None;
             self.font_status = None;
@@ -365,15 +396,11 @@ impl TexturePane {
             )));
             return;
         }
-        let result = std::fs::create_dir_all(out)
-            .map_err(|e| e.to_string())
-            .and_then(|()| {
-                files
-                    .iter()
-                    .zip(&levels)
-                    .try_for_each(|(file, image)| folder::write_png(file, image))
-                    .map_err(|e| e.to_string())
-            });
+        let set: Vec<(String, Rgba)> = (1..=levels.len())
+            .map(|n| format!("{name}_level{n}.png"))
+            .zip(levels.iter().cloned())
+            .collect();
+        let result = save_set(out, &set);
         self.exported = Some(match result {
             Ok(()) => Status::Info(format!(
                 "Saved {} to {}",
