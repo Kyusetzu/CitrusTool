@@ -345,7 +345,7 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
         ),
         (View::Layout, false) => (
             "Layouts",
-            "The simple view draws the screen stored in the file and plays its animations, with Play and Loop. Save picture and Save animation write images to disk, and Restore original brings the first version back. The background, outlines and edits are in the expert view.",
+            "The simple view draws the layout on its screen, top and bottom together when the file has both, and plays its animations with Play and Loop. Click an image to choose it: Images on this screen lists the images these layouts show, with Replace with a PNG and Save as PNG, and All images lists every image in the file. Save picture, Save animation and Restore original stay below the screens, and the background, outlines and edits are in the expert view.",
         ),
         (View::Layout, true) => (
             "Layouts, expert",

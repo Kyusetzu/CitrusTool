@@ -13,6 +13,9 @@ use crate::project::{
 };
 use crate::{TextureError, clim};
 
+/// A layout of an archive and its size (None when its header does not read).
+pub type LayoutSize = (String, Option<[f32; 2]>);
+
 /// An archive of the project with layouts in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutFile {
@@ -115,6 +118,22 @@ impl TextureProject {
             .into_iter()
             .filter(|f| has_end(&f.path, ".bclyt"))
             .map(|f| f.path)
+            .collect())
+    }
+
+    /// The layouts of the archive with their sizes, read from each layout's header only (None
+    /// for one whose header does not read). The archive is read once.
+    pub fn layout_sizes(&self, path: &str) -> Result<Vec<LayoutSize>, TextureError> {
+        let (_, _, archive) = self.darc_of(path)?;
+        Ok(darc::files(&archive)?
+            .into_iter()
+            .filter(|f| has_end(&f.path, ".bclyt"))
+            .map(|f| {
+                let size = archive
+                    .get(f.offset..f.offset + f.size)
+                    .and_then(|b| layout::size(b).ok());
+                (f.path, size)
+            })
             .collect())
     }
 
@@ -465,5 +484,18 @@ mod tests {
         let p = TextureProject::open(dir.path()).unwrap();
         assert_eq!(p.layout_anims(PLAIN, "a/menu.bclyt").unwrap().len(), 1);
         assert_eq!(p.layout_anims(PLAIN, "b/menu.bclyt").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn layout_sizes_lists_each_layout_with_its_size() {
+        let dir = sample();
+        let project = TextureProject::open(dir.path()).unwrap();
+        assert_eq!(
+            project.layout_sizes(PLAIN).unwrap(),
+            vec![
+                ("blyt/menu.bclyt".to_string(), Some([20.0, 20.0])),
+                ("blyt/menu_sub.bclyt".to_string(), Some([20.0, 20.0])),
+            ]
+        );
     }
 }

@@ -522,6 +522,30 @@ fn pane(
 }
 
 /// Reads a BCLYT.
+/// A layout's size from its header and size section alone, without reading the rest.
+pub fn size(b: &[u8]) -> Result<[f32; 2], TextureError> {
+    if b.get(..4) != Some(b"CLYT".as_slice()) {
+        return Err(bad("no CLYT header"));
+    }
+    if u16_at(b, 4)? != 0xFEFF {
+        return Err(bad("not little-endian"));
+    }
+    let mut at = usize::from(u16_at(b, 6)?);
+    for _ in 0..u32_at(b, 0x10)? {
+        let len = u32_at(b, at + 4)? as usize;
+        if b.get(at..at + 4) == Some(b"lyt1".as_slice()) {
+            return Ok([f32_at(b, at + 0xC)?, f32_at(b, at + 0x10)?]);
+        }
+        if len < 8 {
+            break;
+        }
+        at = at
+            .checked_add(len)
+            .ok_or_else(|| bad("a section runs past the end"))?;
+    }
+    Err(bad("no size section"))
+}
+
 pub fn read(b: &[u8]) -> Result<Layout, TextureError> {
     if b.get(..4) != Some(b"CLYT".as_slice()) {
         return Err(bad("no CLYT header"));
@@ -795,5 +819,18 @@ mod tests {
             let b = layout_bytes(size, &[], &[], &[], &root);
             assert!(read(&b).is_err(), "{size:?}");
         }
+    }
+
+    #[test]
+    fn size_reads_only_the_header() {
+        let bytes = sample();
+        assert_eq!(size(&bytes).unwrap(), [400.0, 240.0]);
+        // the header and the size section alone: enough for the size, not for the layout
+        let header = usize::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let lyt1 = u32::from_le_bytes(bytes[header + 4..header + 8].try_into().unwrap()) as usize;
+        let cut = &bytes[..header + lyt1];
+        assert!(read(cut).is_err());
+        assert_eq!(size(cut).unwrap(), [400.0, 240.0]);
+        assert!(size(b"nothing at all").is_err());
     }
 }

@@ -53,14 +53,14 @@ pub enum Screen {
 }
 
 impl Screen {
-    /// The top screen is 400 × 240 and the bottom one 320 × 240, and a layout is made at its
-    /// screen's size: one wider than 360 (half way between the two) is the top screen's, any
-    /// other the bottom screen's (narrow parts such as buttons included).
-    pub fn of(width: f32) -> Screen {
-        if width > 360.0 {
-            Screen::Top
-        } else {
-            Screen::Bottom
+    /// The top screen is 400 × 240 and the bottom one 320 × 240, and a whole-screen layout is
+    /// made at exactly its screen's size. Any other size is a part (a button, a window, a
+    /// piece put on a screen by the game's code): None, no screen and no pairing.
+    pub fn of(width: f32, height: f32) -> Option<Screen> {
+        match (width, height) {
+            (400.0, 240.0) => Some(Screen::Top),
+            (320.0, 240.0) => Some(Screen::Bottom),
+            _ => None,
         }
     }
 
@@ -227,6 +227,8 @@ pub struct OpenLayout {
     /// The archive's images and their thumbnails' GPU textures (made when first drawn).
     pub images: Vec<(TextureEntry, Rgba)>,
     pub thumbs: Vec<Option<egui::TextureHandle>>,
+    /// The images of the layouts shown, made again when they change.
+    listed: Option<Vec<(String, Vec<Screen>)>>,
 }
 
 /// One project's layouts.
@@ -273,6 +275,7 @@ impl OpenLayout {
         let result = layout_patch::apply(&self.bytes, &self.all_edits())
             .and_then(|bytes| layout::read(&bytes));
         self.dirty = true;
+        self.listed = None;
         match result {
             Ok(base) => {
                 self.base = base;
@@ -397,9 +400,9 @@ impl OpenLayout {
         })
     }
 
-    /// The screen of the chosen layout.
-    pub fn screen(&self) -> Screen {
-        Screen::of(self.base.width)
+    /// The screen of the chosen layout; None for a part.
+    pub fn screen(&self) -> Option<Screen> {
+        Screen::of(self.base.width, self.base.height)
     }
 
     /// Which of `images` is the image file `name`.
@@ -412,25 +415,33 @@ impl OpenLayout {
         })
     }
 
-    /// The images of the screens shown, each with the screens it is on.
-    pub fn screen_images(&self) -> Vec<(String, Vec<Screen>)> {
-        let mut out: Vec<(String, Vec<Screen>)> = Vec::new();
-        let here = (self.screen(), &self.base);
-        let there = self
-            .other
-            .as_ref()
-            .map(|o| (self.screen().other(), &o.layout));
-        let mut shown = [Some(here), there];
-        shown.sort_by_key(|s| s.map(|(screen, _)| screen.index()));
-        for (screen, layout) in shown.into_iter().flatten() {
-            for name in used_images(layout) {
-                match out.iter_mut().find(|(n, _)| *n == name) {
-                    Some((_, on)) => on.push(screen),
-                    None => out.push((name, vec![screen])),
+    /// The images of the layouts shown, each with the screens it is on (none for a part's),
+    /// found once per change of what is shown.
+    pub fn screen_images(&mut self) -> &[(String, Vec<Screen>)] {
+        if self.listed.is_none() {
+            let mut out: Vec<(String, Vec<Screen>)> = Vec::new();
+            let here = (self.screen(), &self.base);
+            let there = self
+                .other
+                .as_ref()
+                .map(|o| (self.screen().map(Screen::other), &o.layout));
+            let mut shown = [Some(here), there];
+            shown.sort_by_key(|s| s.and_then(|(screen, _)| screen.map(Screen::index)));
+            for (screen, layout) in shown.into_iter().flatten() {
+                for name in used_images(layout) {
+                    let at = match out.iter().position(|(n, _)| *n == name) {
+                        Some(at) => at,
+                        None => {
+                            out.push((name, Vec::new()));
+                            out.len() - 1
+                        }
+                    };
+                    out[at].1.extend(screen);
                 }
             }
+            self.listed = Some(out);
         }
-        out
+        self.listed.as_deref().unwrap_or_default()
     }
 
     /// The layout as shown now, the animation applied.
@@ -604,7 +615,8 @@ impl LayoutPane {
         kept: Option<OpenLayout>,
     ) -> Result<OpenLayout, String> {
         let text = |e: citrustool_texture::TextureError| e.to_string();
-        let layouts = self.textures.layouts(path).map_err(text)?;
+        let sizes = self.textures.layout_sizes(path).map_err(text)?;
+        let layouts: Vec<String> = sizes.iter().map(|(l, _)| l.clone()).collect();
         if layouts.is_empty() {
             return Err("it holds no layout".to_string());
         }
@@ -690,15 +702,12 @@ impl LayoutPane {
             image: None,
             images: self.textures.images(path).unwrap_or_default(),
             thumbs: Vec::new(),
+            listed: None,
         };
         open.thumbs = open.images.iter().map(|_| None).collect();
-        open.screens = open
-            .layouts
+        open.screens = sizes
             .iter()
-            .map(|l| {
-                let bytes = self.textures.layout_bytes(path, l).ok()?;
-                Some(Screen::of(layout::read(&bytes).ok()?.width))
-            })
+            .map(|(_, size)| size.and_then(|[w, h]| Screen::of(w, h)))
             .collect();
         if !gone.is_empty() {
             open.status = Some(Status::Error(format!(
@@ -739,15 +748,17 @@ impl LayoutPane {
             }
         }
         self.take_draft(&mut open);
-        open.picked[open.screen().index()] = Some(open.chosen);
+        if let Some(screen) = open.screen() {
+            open.picked[screen.index()] = Some(open.chosen);
+        }
         open.other = self.other_screen(&open);
         Ok(open)
     }
 
     /// The other screen's layout for `open`: the one last shown there, else the first made for
-    /// it; None when the archive has none.
+    /// it; None when the archive has none, or `open` shows a part.
     fn other_screen(&self, open: &OpenLayout) -> Option<OtherScreen> {
-        let there = open.screen().other();
+        let there = open.screen()?.other();
         let index = open.picked[there.index()]
             .filter(|&i| open.screens.get(i) == Some(&Some(there)))
             .or_else(|| open.screens.iter().position(|s| *s == Some(there)))?;
@@ -810,8 +821,11 @@ impl LayoutPane {
                 open.dirty = true;
                 open.status = None;
                 self.take_draft(&mut open);
-                open.picked[open.screen().index()] = Some(chosen);
+                if let Some(screen) = open.screen() {
+                    open.picked[screen.index()] = Some(chosen);
+                }
                 open.other = self.other_screen(&open);
+                open.listed = None;
             }
             Err(err) => {
                 open.status = Some(Status::Error(format!("This layout cannot be read: {err}")));

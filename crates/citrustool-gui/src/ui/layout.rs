@@ -12,8 +12,9 @@ use citrustool_texture::layout::PaneKind;
 
 use super::{outlined, segmented};
 
-/// The height the animations and buttons take below the Files pane's picture.
-const ROOM_BELOW: f32 = 190.0;
+/// What the animations, buttons and status below the screens are guessed to take before they
+/// were first drawn; after that their measured height counts.
+const FIRST_GUESS_BELOW: f32 = 120.0;
 
 /// The archive's layouts in the Files view's right column. `images`: it has images to show too.
 /// Returns false when the pane cannot open.
@@ -44,7 +45,7 @@ pub(super) fn pane(
         return true;
     };
     if images {
-        let tabs = [(false, "Layout"), (true, "Images")];
+        let tabs = [(false, "Layout"), (true, "All images")];
         if let Some(choice) = segmented(ui, p, &tabs, Some(open.show_images)) {
             open.show_images = choice;
         }
@@ -83,35 +84,49 @@ pub(super) fn pane(
     };
     open.refresh(ui.ctx());
     let width = ui.available_width();
-    let side = (width * 0.3).clamp(200.0, 280.0);
+    let side = (width * 0.2).clamp(190.0, 260.0);
     let height = ui.available_height();
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(
             egui::vec2(width - side - 16.0, height),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                // what follows the screens has to stay on screen
-                let room = (ui.available_height() - ROOM_BELOW).clamp(160.0, 620.0);
+                // the screens take what the controls below them, as last drawn, leave
+                let below_id = ui.scope_id().with("layout-below");
+                let below = ui
+                    .data(|d| d.get_temp::<f32>(below_id))
+                    .unwrap_or(FIRST_GUESS_BELOW);
+                let room = (ui.available_height() - below - 8.0).max(120.0);
                 screens(ui, p, pane, egui::vec2(ui.available_width(), room));
-                ui.add_space(4.0);
-                animations(ui, p, pane, 96.0);
-                ui.add_space(6.0);
-                let mut restore = false;
-                ui.horizontal_wrapped(|ui| {
-                    save_buttons(ui, p, pane);
-                    if pane.open.as_ref().is_some_and(|o| o.changed)
-                        && ui
-                            .add(outlined(p, "Restore original"))
-                            .on_hover_text("Put this file back as unpacked")
-                            .clicked()
-                    {
-                        restore = true;
-                    }
-                });
-                if restore {
-                    pane.restore();
+                let drawn = ui
+                    .scope(|ui| {
+                        ui.add_space(4.0);
+                        animations(ui, p, pane, 96.0);
+                        ui.add_space(6.0);
+                        let mut restore = false;
+                        ui.horizontal_wrapped(|ui| {
+                            save_buttons(ui, p, pane);
+                            if pane.open.as_ref().is_some_and(|o| o.changed)
+                                && ui
+                                    .add(outlined(p, "Restore original"))
+                                    .on_hover_text("Put this file back as unpacked")
+                                    .clicked()
+                            {
+                                restore = true;
+                            }
+                        });
+                        if restore {
+                            pane.restore();
+                        }
+                        status(ui, p, pane);
+                    })
+                    .response
+                    .rect
+                    .height();
+                if (drawn - below).abs() > 0.5 {
+                    ui.data_mut(|d| d.insert_temp(below_id, drawn));
+                    ui.ctx().request_repaint();
                 }
-                status(ui, p, pane);
             },
         );
         ui.separator();
@@ -125,17 +140,17 @@ pub(super) fn pane(
 }
 
 /// Draws a layout's picture `texture` fitted into a screen frame of `frame` points, labelled
-/// `screen`; returns the response, where the picture lies and its scale.
+/// `label`; returns the response, where the picture lies and its scale.
 fn screen_frame(
     ui: &mut Ui,
     p: &Palette,
-    screen: Screen,
+    label: &str,
     frame: egui::Vec2,
     texture: &egui::TextureHandle,
     background: Background,
 ) -> (egui::Response, egui::Rect, f32) {
     let (rect, response) = ui.allocate_exact_size(frame, egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, screen.name()));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, label));
     fill_background(ui, p, rect, background);
     let [w, h] = texture.size().map(|v| v.max(1) as f32);
     let fit = (frame.x / w).min(frame.y / h);
@@ -183,8 +198,10 @@ fn pixel_at(pos: egui::Pos2, image: egui::Rect, fit: f32) -> Option<(usize, usiz
     })
 }
 
-/// Both screens, top above bottom as on the console, or the one the archive has layouts for.
-/// A click chooses the image under it; on the other screen it also shows that layout.
+/// Both screens at one scale, side by side when that draws them larger, else top above bottom
+/// as on the console; or the one screen the archive has layouts for; or a part, alone in a
+/// plain frame at its own size (up to twice). A click chooses the image under it; on the other
+/// screen it also shows that layout.
 fn screens(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, max: egui::Vec2) {
     let Some(open) = pane.open.as_mut() else {
         return;
@@ -199,25 +216,51 @@ fn screens(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, max: egui::Vec2) {
         .other
         .as_mut()
         .map(|o| (o.index, o.texture(&ctx, &path)));
-    let caption = 22.0;
-    let scale = if other.is_some() {
-        (max.x / 400.0).min((max.y - 2.0 * caption) / 480.0)
-    } else {
-        let [w, h] = here.size();
-        (max.x / w).min((max.y - caption) / h)
-    }
-    .clamp(0.25, 3.0);
+    let (caption, gap) = (22.0, 16.0);
+    let room = egui::vec2(max.x, max.y - 20.0);
+    let (scale, side_by_side) = match here {
+        Some(_) if other.is_some() => {
+            let beside = ((room.x - gap) / 720.0).min((room.y - caption) / 240.0);
+            let stacked = (room.x / 400.0).min((room.y - 2.0 * caption) / 480.0);
+            (beside.max(stacked), beside >= stacked)
+        }
+        Some(screen) => {
+            let [w, h] = screen.size();
+            ((room.x / w).min((room.y - caption) / h), false)
+        }
+        None => {
+            let [w, h] = [open.base.width.max(1.0), open.base.height.max(1.0)];
+            ((room.x / w).min((room.y - caption) / h).min(2.0), false)
+        }
+    };
+    let scale = scale.max(0.05);
     let short = |l: &str| l.rsplit('/').next().unwrap_or(l).to_string();
     ui.label(RichText::new("Click an image to choose it").color(p.on_surface_variant));
     let mut switch = None;
-    for screen in [Screen::Top, Screen::Bottom] {
-        let [w, h] = screen.size();
-        let frame = egui::vec2(w, h) * scale;
-        if screen == here {
+    let mut draw_one = |ui: &mut Ui, slot: Option<Screen>| {
+        if slot == here {
             let layout = short(&open.layouts[open.chosen]);
-            ui.vertical_centered(|ui| {
+            let (frame, label, caption) = match slot {
+                Some(screen) => {
+                    let [w, h] = screen.size();
+                    (
+                        egui::vec2(w, h) * scale,
+                        screen.name().to_string(),
+                        format!("{}, {layout}, shown", screen.name()),
+                    )
+                }
+                None => {
+                    let (w, h) = (open.base.width, open.base.height);
+                    (
+                        egui::vec2(w.max(1.0), h.max(1.0)) * scale,
+                        "Layout part".to_string(),
+                        format!("Layout part, {w} × {h}, {layout}, not a whole screen"),
+                    )
+                }
+            };
+            ui.vertical(|ui| {
                 let (response, image, fit) =
-                    screen_frame(ui, p, screen, frame, &texture, open.background);
+                    screen_frame(ui, p, &label, frame, &texture, open.background);
                 if let Some(chosen) = &open.image {
                     let panes = panes_showing(&open.base, chosen);
                     outline_panes(ui, p, response.rect, image, fit, &open.corners, &panes);
@@ -233,17 +276,22 @@ fn screens(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, max: egui::Vec2) {
                         .and_then(|(x, y)| drawing.image_at(&open.posed(), x, y))
                         .map(|n| n.to_ascii_lowercase());
                 }
-                ui.label(
-                    RichText::new(format!("{}, {layout}, shown", screen.name()))
-                        .small()
-                        .color(p.on_surface_variant),
-                );
+                ui.label(RichText::new(caption).small().color(p.on_surface_variant));
             });
-        } else if let (Some((index, texture)), Some(o)) = (&other, open.other.as_ref()) {
+        } else if let (Some(screen), Some((index, texture)), Some(o)) =
+            (slot, &other, open.other.as_ref())
+        {
             let layout = short(&open.layouts[*index]);
-            ui.vertical_centered(|ui| {
-                let (response, image, fit) =
-                    screen_frame(ui, p, screen, frame, texture, open.background);
+            let [w, h] = screen.size();
+            ui.vertical(|ui| {
+                let (response, image, fit) = screen_frame(
+                    ui,
+                    p,
+                    screen.name(),
+                    egui::vec2(w, h) * scale,
+                    texture,
+                    open.background,
+                );
                 if let Some(chosen) = &open.image {
                     let panes = panes_showing(&o.layout, chosen);
                     outline_panes(ui, p, response.rect, image, fit, &o.corners, &panes);
@@ -265,6 +313,23 @@ fn screens(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, max: egui::Vec2) {
                 );
             });
         }
+    };
+    let slots: &[Option<Screen>] = if here.is_none() {
+        &[None]
+    } else {
+        &[Some(Screen::Top), Some(Screen::Bottom)]
+    };
+    if side_by_side {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for &slot in slots {
+                draw_one(ui, slot);
+            }
+        });
+    } else {
+        for &slot in slots {
+            draw_one(ui, slot);
+        }
     }
     if let Some((index, image)) = switch {
         pane.choose_layout(index);
@@ -283,7 +348,7 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
     };
     ui.label(RichText::new("Images on this screen").family(FontFamily::Name(MEDIUM.into())));
     ui.add_space(4.0);
-    let listed = open.screen_images();
+    let listed = open.screen_images().to_vec();
     if listed.is_empty() {
         ui.label(RichText::new("These layouts show no images.").color(p.on_surface_variant));
     }
@@ -296,7 +361,8 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
         .show(ui, |ui| {
             for (name, on) in &listed {
                 let entry = open.entry_of(name);
-                let stem = name.strip_suffix(".bclim").unwrap_or(name).to_string();
+                let stem = stem_of(name);
+                let is = open.image.as_deref() == Some(name.as_str());
                 ui.horizontal(|ui| {
                     let size = egui::vec2(40.0, 40.0);
                     match entry {
@@ -315,9 +381,10 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
                             let (rect, response) =
                                 ui.allocate_exact_size(size, egui::Sense::click());
                             response.widget_info(|| {
-                                egui::WidgetInfo::labeled(
+                                egui::WidgetInfo::selected(
                                     egui::Role::Image,
                                     true,
+                                    is,
                                     format!("Thumbnail of {stem}"),
                                 )
                             });
@@ -331,6 +398,14 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
                                 ),
                                 Color32::WHITE,
                             );
+                            if is {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    0.0,
+                                    egui::Stroke::new(2.0, p.primary),
+                                    egui::StrokeKind::Outside,
+                                );
+                            }
                             if response.clicked() {
                                 chosen = Some(name.clone());
                             }
@@ -340,7 +415,6 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
                         }
                     }
                     ui.vertical(|ui| {
-                        let is = open.image.as_deref() == Some(name.as_str());
                         if ui.selectable_label(is, &stem).clicked() {
                             chosen = Some(name.clone());
                         }
@@ -361,7 +435,7 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
         );
         return;
     };
-    let stem = name.strip_suffix(".bclim").unwrap_or(&name).to_string();
+    let stem = stem_of(&name);
     ui.label(
         RichText::new(format!("Chosen image: {stem}")).family(FontFamily::Name(MEDIUM.into())),
     );
@@ -369,7 +443,7 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
         ui.label(RichText::new("This image is not in this file.").color(p.on_surface_variant));
         return;
     };
-    ui.label(RichText::new(open.images[i].0.facts()).color(p.on_surface_variant));
+    ui.label(RichText::new(open.images[i].0.facts_list()).color(p.on_surface_variant));
     let mut replace = None;
     let mut save = None;
     ui.horizontal_wrapped(|ui| {
@@ -399,6 +473,13 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
     if let Some(target) = save {
         pane.save_image(&target);
     }
+}
+
+/// An image file's name without its extension (".bclim", ".bflim", …).
+fn stem_of(name: &str) -> String {
+    name.rsplit_once('.')
+        .map_or(name, |(stem, _)| stem)
+        .to_string()
 }
 
 fn status(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
@@ -1178,7 +1259,7 @@ mod tests {
         let mut h = opened(&f);
         assert!(!h.get_all_by_label("Layout").collect::<Vec<_>>().is_empty());
         h.get_by_label("2 layouts, 1 animation");
-        h.get_by_label("Bottom screen");
+        h.get_by_label("Layout part");
         let open = pane(&mut h).open.as_ref().unwrap();
         assert_eq!(open.drawing.as_ref().unwrap().image.get(5, 5), [255; 4]);
     }
@@ -1197,9 +1278,9 @@ mod tests {
     fn the_images_tab_shows_the_archives_textures() {
         let f = fixture();
         let mut h = opened(&f);
-        h.get_by_label("Images").click();
+        h.get_by_label("All images").click();
         h.run();
-        assert!(h.query_by_label("Bottom screen").is_none());
+        assert!(h.query_by_label("Layout part").is_none());
         h.get_by_label("1 texture, Layout images");
     }
 
@@ -1583,7 +1664,7 @@ mod tests {
         h.run();
         h.get_by_label("menu.arc").click();
         h.run();
-        h.get_by_label("Bottom screen");
+        h.get_by_label("Layout part");
         let open = pane(&mut h).open.as_ref().unwrap();
         assert_eq!(open.chosen, 1);
         assert!(matches!(open.status, Some(Status::Error(_))));
@@ -1650,6 +1731,10 @@ mod tests {
                 "blyt/top.bclyt",
                 one_picture([400.0, 240.0], "logo_pane", "logo.bclim", [50.0, 30.0]),
             ),
+            (
+                "blyt/part.bclyt",
+                one_picture([128.0, 64.0], "part_pane", "logo.bclim", [10.0, 10.0]),
+            ),
             ("timg/button.bclim", clim_bytes(8, 8, Format::Rgba8)),
             ("timg/logo.bclim", clim_bytes(8, 8, Format::Rgba8)),
         ]);
@@ -1693,8 +1778,8 @@ mod tests {
         let mut h = screens(&f);
         let top = h.get_by_label("Top screen").rect();
         let bottom = h.get_by_label("Bottom screen").rect();
-        // the top screen sits above the bottom one, wider by 400 to 320
-        assert!(top.bottom() <= bottom.top());
+        // the top screen comes first, above or left of the bottom one, wider by 400 to 320
+        assert!(top.bottom() <= bottom.top() || top.right() <= bottom.left());
         let ratio = top.width() / bottom.width();
         assert!((ratio - 400.0 / 320.0).abs() < 0.05, "{ratio}");
         let open = pane(&mut h).open.as_ref().unwrap();
@@ -1705,12 +1790,88 @@ mod tests {
             (other.drawing.image.width, other.drawing.image.height),
             (400, 240)
         );
-        // an archive with one screen's layouts shows that one alone
-        h.get_by_label("plain.arc").click();
-        h.run();
-        h.get_by_label("Bottom screen");
+    }
+
+    #[test]
+    fn the_screen_rule_takes_exact_sizes() {
+        use crate::layout::Screen;
+        assert_eq!(Screen::of(400.0, 240.0), Some(Screen::Top));
+        assert_eq!(Screen::of(320.0, 240.0), Some(Screen::Bottom));
+        for part in [[40.0, 20.0], [400.0, 200.0], [128.0, 64.0], [320.0, 480.0]] {
+            assert_eq!(Screen::of(part[0], part[1]), None, "{part:?}");
+        }
+    }
+
+    #[test]
+    fn a_part_is_drawn_alone_at_its_own_size() {
+        let f = fixture();
+        let mut h = opened(&f);
+        let part = h.get_by_label("Layout part").rect();
         assert!(h.query_by_label("Top screen").is_none());
+        assert!(h.query_by_label("Bottom screen").is_none());
+        assert!((part.width() / part.height() - 2.0).abs() < 0.05, "40 × 20");
+        let open = pane(&mut h).open.as_ref().unwrap();
+        assert!(open.other.is_none(), "a part has no other screen");
+        assert_eq!(open.screens, vec![None, None]);
+    }
+
+    #[test]
+    fn a_part_is_never_paired_with_a_screen() {
+        let f = fixture();
+        let mut h = screens(&f);
+        let at = |h: &mut egui_kittest::Harness<'static, GuiState>, name: &str| {
+            let open = pane(h).open.as_ref().unwrap();
+            open.layouts.iter().position(|l| l == name).unwrap()
+        };
+        let part = at(&mut h, "blyt/part.bclyt");
+        pane(&mut h).choose_layout(part);
+        h.run();
         assert!(pane(&mut h).open.as_ref().unwrap().other.is_none());
+        h.get_by_label("Layout part");
+        let top = at(&mut h, "blyt/top.bclyt");
+        pane(&mut h).choose_layout(top);
+        h.run();
+        let open = pane(&mut h).open.as_ref().unwrap();
+        let other = open.other.as_ref().unwrap();
+        assert_eq!(open.layouts[other.index], "blyt/bottom.bclyt");
+    }
+
+    #[test]
+    fn the_screens_use_the_room() {
+        let f = fixture();
+        let h = screens(&f);
+        let top = h.get_by_label("Top screen").rect();
+        let bottom = h.get_by_label("Bottom screen").rect();
+        if (top.top() - bottom.top()).abs() < 1.0 {
+            assert!(
+                bottom.right() - top.left() >= 800.0,
+                "side by side: {top:?} {bottom:?}"
+            );
+        } else {
+            assert!(top.width() >= 800.0, "stacked: {top:?}");
+        }
+        assert!((top.height() - bottom.height()).abs() < 0.5, "one scale");
+        // what follows the screens stays in the window
+        assert!(h.get_by_label("Save picture…").rect().bottom() <= 900.0);
+    }
+
+    #[test]
+    fn the_chosen_image_shows_its_facts_with_commas_and_its_thumbnail_marked() {
+        use egui_kittest::kittest::NodeT;
+        let f = fixture();
+        let mut h = screens(&f);
+        h.get_by_label("logo").click();
+        h.run();
+        h.get_by_label("8×8, RGBA8");
+        let selected = |h: &egui_kittest::Harness<'static, GuiState>, name: &str| {
+            h.get_by_label(&format!("Thumbnail of {name}"))
+                .accesskit_node()
+                .toggled()
+        };
+        // egui gives a selected widget's state as toggled
+        use eframe::egui::accesskit::Toggled;
+        assert_eq!(selected(&h, "logo"), Some(Toggled::True));
+        assert_eq!(selected(&h, "button"), Some(Toggled::False));
     }
 
     #[test]
