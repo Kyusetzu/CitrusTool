@@ -40,6 +40,162 @@ impl Drawing {
     }
 }
 
+impl Drawing {
+    /// The image of the topmost shown picture pane whose quad covers pixel (`x`, `y`): the first
+    /// map of its material. None outside the canvas, where no picture is, or when that picture
+    /// has no image. Transparent parts of a picture count: this is about where it stands.
+    pub fn image_at(&self, layout: &Layout, x: usize, y: usize) -> Option<String> {
+        if x >= self.image.width || y >= self.image.height {
+            return None;
+        }
+        let point = [x as f32 + 0.5, y as f32 + 0.5];
+        let shown = shown_panes(layout);
+        let corners = pane_corners(layout);
+        let (_, surface) = layout
+            .panes
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|&(i, _)| shown[i])
+            .filter_map(|(i, p)| match &p.kind {
+                PaneKind::Picture(s) => Some((i, s)),
+                _ => None,
+            })
+            .find(|&(i, _)| inside(corners[i], point))?;
+        let material = layout.materials.get(surface.material)?;
+        material.maps.first().map(|m| m.image.clone())
+    }
+}
+
+/// Whether each pane is drawn: it and all its parents are visible.
+fn shown_panes(layout: &Layout) -> Vec<bool> {
+    let mut shown = vec![true; layout.panes.len()];
+    for (i, p) in layout.panes.iter().enumerate() {
+        let parent = p.parent.filter(|&q| q < i);
+        shown[i] = p.visible && parent.is_none_or(|q| shown[q]);
+    }
+    shown
+}
+
+/// Whether `point` lies in the quad of corners top left, top right, bottom left, bottom right
+/// (a parallelogram, as panes are drawn): on the same side of all four edges.
+fn inside(c: [[f32; 2]; 4], point: [f32; 2]) -> bool {
+    let ring = [c[0], c[1], c[3], c[2]];
+    let mut sign = 0.0f32;
+    for k in 0..4 {
+        let (a, b) = (ring[k], ring[(k + 1) % 4]);
+        let cross = (b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0]);
+        if !cross.is_finite() {
+            return false;
+        }
+        if cross != 0.0 {
+            if sign != 0.0 && cross.signum() != sign {
+                return false;
+            }
+            sign = cross.signum();
+        }
+    }
+    // a quad of no area holds nothing
+    sign != 0.0
+}
+
+/// One pane for a table: what it is and where it stands, as the file says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaneRow {
+    pub name: String,
+    /// `PaneKind::word`: null, bounding, picture, text, window.
+    pub kind: &'static str,
+    pub parent: Option<String>,
+    /// How many parents it has: 0 for the root.
+    pub depth: usize,
+    /// Its translation (x, y, z), relative to its parent, y upwards.
+    pub position: [f32; 3],
+    /// In degrees.
+    pub rotate: [f32; 3],
+    pub scale: [f32; 2],
+    pub size: [f32; 2],
+    pub alpha: u8,
+    pub visible: bool,
+    /// The material of a picture, text box or window's middle.
+    pub material: Option<String>,
+}
+
+/// One material for a table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaterialRow {
+    pub name: String,
+    /// Its maps' images, in order.
+    pub textures: Vec<String>,
+    /// What an image's darkest shows as (or the buffer's start, with stages).
+    pub black: [u8; 4],
+    /// The six constants.
+    pub colors: [[u8; 4]; 6],
+    pub blend: Option<Blend>,
+    /// Combiner stages; 0 for the fixed black-to-white mix.
+    pub stages: usize,
+    /// How many panes use it (window frames included).
+    pub panes: usize,
+}
+
+/// The layout's panes (in file order, parents first) and materials as table rows.
+pub fn tables(layout: &Layout) -> (Vec<PaneRow>, Vec<MaterialRow>) {
+    let mut uses = vec![0usize; layout.materials.len()];
+    let mut depths: Vec<usize> = Vec::with_capacity(layout.panes.len());
+    let mut panes = Vec::with_capacity(layout.panes.len());
+    for (i, p) in layout.panes.iter().enumerate() {
+        let parent = p.parent.filter(|&q| q < i);
+        let depth = parent.map_or(0, |q| depths[q] + 1);
+        depths.push(depth);
+        let (material, frames): (Option<usize>, Vec<usize>) = match &p.kind {
+            PaneKind::Picture(s) => (Some(s.material), Vec::new()),
+            PaneKind::Text(t) => (Some(t.material), Vec::new()),
+            PaneKind::Window(w) => (
+                Some(w.content.material),
+                w.frames.iter().map(|&(m, _)| m).collect(),
+            ),
+            PaneKind::Null | PaneKind::Bounding => (None, Vec::new()),
+        };
+        let mut used: Vec<usize> = material.into_iter().chain(frames).collect();
+        used.sort_unstable();
+        used.dedup();
+        for m in used {
+            if let Some(n) = uses.get_mut(m) {
+                *n += 1;
+            }
+        }
+        panes.push(PaneRow {
+            name: p.name.clone(),
+            kind: p.kind.word(),
+            parent: parent.map(|q| layout.panes[q].name.clone()),
+            depth,
+            position: p.translate,
+            rotate: p.rotate,
+            scale: p.scale,
+            size: p.size,
+            alpha: p.alpha,
+            visible: p.visible,
+            material: material
+                .and_then(|m| layout.materials.get(m))
+                .map(|m| m.name.clone()),
+        });
+    }
+    let materials = layout
+        .materials
+        .iter()
+        .zip(uses)
+        .map(|(m, panes)| MaterialRow {
+            name: m.name.clone(),
+            textures: m.maps.iter().map(|map| map.image.clone()).collect(),
+            black: m.black,
+            colors: m.colors,
+            blend: m.blend,
+            stages: m.stages.len(),
+            panes,
+        })
+        .collect();
+    (panes, materials)
+}
+
 /// Pixels a picture may touch: far above any game's layout, and a few seconds at most.
 const BUDGET: u64 = 1 << 28;
 
@@ -1212,5 +1368,127 @@ mod tests {
         assert_eq!(d.pane_at(10, 10), Some(1), "the first got through");
         assert!(d.cut_short);
         assert!(!draw(&l, &Assets::default()).cut_short);
+    }
+
+    #[test]
+    fn image_at_picks_topmost_and_handles_rotation() {
+        let materials = [
+            TestMaterial::with_image("ma", 0),
+            TestMaterial::with_image("mb", 1),
+            TestMaterial::plain("plain"),
+        ];
+        let picture = |name, material: u16, size| {
+            TestPane::new(
+                name,
+                TestKind::Picture {
+                    material,
+                    colors: [[255; 4]; 4],
+                },
+                size,
+            )
+        };
+        let mut r = root();
+        r.children.push(picture("under", 0, [20.0, 20.0]));
+        // a thin bar turned upright: 2 wide, 12 tall on the canvas
+        let mut bar = picture("bar", 1, [12.0, 2.0]);
+        bar.rotate = [0.0, 0.0, 90.0];
+        r.children.push(bar);
+        let mut hidden = picture("hidden", 1, [20.0, 20.0]);
+        hidden.translate = [-8.0, 8.0, 0.0];
+        hidden.size = [4.0, 4.0];
+        hidden.flags = 0;
+        r.children.push(hidden);
+        let mut blank = picture("blank", 2, [4.0, 4.0]);
+        blank.translate = [8.0, -8.0, 0.0];
+        r.children.push(blank);
+        let bytes = layout_bytes([20.0, 20.0], &["a.bclim", "b.bclim"], &[], &materials, &r);
+        let l = layout::read(&bytes).unwrap();
+        let d = draw(&l, &Assets::default());
+        assert_eq!(
+            d.image_at(&l, 10, 5).as_deref(),
+            Some("b.bclim"),
+            "on the bar"
+        );
+        assert_eq!(
+            d.image_at(&l, 5, 10).as_deref(),
+            Some("a.bclim"),
+            "beside the bar"
+        );
+        assert_eq!(
+            d.image_at(&l, 1, 1).as_deref(),
+            Some("a.bclim"),
+            "hidden is skipped"
+        );
+        assert_eq!(d.image_at(&l, 18, 18), None, "a picture without an image");
+        assert_eq!(d.image_at(&l, 20, 3), None, "outside");
+        assert_eq!(d.image_at(&l, usize::MAX, usize::MAX), None);
+        let empty = Layout {
+            panes: Vec::new(),
+            ..l.clone()
+        };
+        assert_eq!(d.image_at(&empty, 10, 10), None);
+    }
+
+    #[test]
+    fn tables_list_panes_and_materials() {
+        let mut m = TestMaterial::with_image("ma", 1);
+        m.colors[0] = [1, 2, 3, 4];
+        m.blend = Some([1, 2, 3, 0]);
+        m.stages.push([0; 12]);
+        let mut r = root();
+        let mut p = TestPane::picture("pic", [4.0, 6.0]);
+        p.translate = [1.0, 2.0, 0.0];
+        p.alpha = 128;
+        p.children
+            .push(TestPane::new("inner", TestKind::Bounding, [1.0, 1.0]));
+        r.children.push(p);
+        let bytes = layout_bytes(
+            [20.0, 20.0],
+            &["a.bclim", "b.bclim"],
+            &[],
+            &[m, TestMaterial::plain("unused")],
+            &r,
+        );
+        let l = layout::read(&bytes).unwrap();
+        let (panes, materials) = tables(&l);
+        assert_eq!(panes.len(), 3);
+        assert_eq!(panes[0].name, "root");
+        assert_eq!(panes[0].parent, None);
+        assert_eq!(panes[0].depth, 0);
+        let pic = &panes[1];
+        assert_eq!((pic.kind, pic.parent.as_deref()), ("picture", Some("root")));
+        assert_eq!(
+            (pic.depth, pic.position, pic.size),
+            (1, [1.0, 2.0, 0.0], [4.0, 6.0])
+        );
+        assert_eq!((pic.alpha, pic.visible), (128, true));
+        assert_eq!(pic.material.as_deref(), Some("ma"));
+        let inner = &panes[2];
+        assert_eq!(
+            (inner.kind, inner.depth, inner.material.as_deref()),
+            ("bounding", 2, None)
+        );
+        assert_eq!(inner.parent.as_deref(), Some("pic"));
+
+        assert_eq!(materials.len(), 2);
+        let ma = &materials[0];
+        assert_eq!(ma.name, "ma");
+        assert_eq!(ma.textures, ["b.bclim"]);
+        assert_eq!(ma.colors[0], [1, 2, 3, 4]);
+        assert_eq!(ma.stages, 1);
+        assert_eq!(ma.blend.map(|b| b.op), Some(1));
+        assert_eq!(ma.panes, 1);
+        assert_eq!((materials[1].panes, materials[1].stages), (0, 0));
+        assert!(materials[1].textures.is_empty());
+
+        let (p, m) = tables(&Layout {
+            width: 0.0,
+            height: 0.0,
+            images: Vec::new(),
+            fonts: Vec::new(),
+            materials: Vec::new(),
+            panes: Vec::new(),
+        });
+        assert!(p.is_empty() && m.is_empty());
     }
 }

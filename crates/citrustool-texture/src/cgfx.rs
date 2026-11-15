@@ -32,7 +32,7 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
 }
 
 /// The position a self-relative pointer at `at` points to.
-fn relative(b: &[u8], at: usize) -> Option<usize> {
+pub(crate) fn relative(b: &[u8], at: usize) -> Option<usize> {
     let offset = i64::from(i32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?));
     usize::try_from(at as i64 + offset)
         .ok()
@@ -46,7 +46,7 @@ fn c_string(b: &[u8], at: usize) -> Option<String> {
 }
 
 /// The textures' dictionary: (name, content offset) per entry.
-fn texture_dictionary(b: &[u8]) -> Result<Vec<(String, usize)>, TextureError> {
+pub(crate) fn texture_dictionary(b: &[u8]) -> Result<Vec<(String, usize)>, TextureError> {
     let bad = |why: &str| TextureError::format(WHAT, why);
     if b.get(..4) != Some(b"CGFX".as_slice()) {
         return Err(bad("no CGFX header"));

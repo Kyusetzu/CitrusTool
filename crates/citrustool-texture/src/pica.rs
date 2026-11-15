@@ -168,12 +168,35 @@ fn unmorton(k: usize) -> (usize, usize) {
     (x, y)
 }
 
+/// Z order position of (x, y) inside a tile.
+fn morton(x: usize, y: usize) -> usize {
+    (0..3).fold(0, |k, b| {
+        k | (((x >> b) & 1) << (2 * b)) | (((y >> b) & 1) << (2 * b + 1))
+    })
+}
+
+/// The stored position of pixel (`x`, `y`) of a non-ETC level `width` wide.
+pub(crate) fn pixel_index(width: usize, x: usize, y: usize) -> usize {
+    ((y / 8) * (width / 8) + x / 8) * 64 + morton(x % 8, y % 8)
+}
+
+/// The stored position of the ETC block holding pixel (`x`, `y`) of a level `width` wide: four
+/// blocks per tile, in Z order.
+pub(crate) fn block_index(width: usize, x: usize, y: usize) -> usize {
+    ((y / 8) * (width / 8) + x / 8) * 4 + ((y % 8) / 4) * 2 + (x % 8) / 4
+}
+
+/// The bytes of one ETC block: the colour word, after the alpha word for ETC1A4.
+pub(crate) fn etc_block_bytes(format: Format) -> usize {
+    if format == Format::Etc1A4 { 16 } else { 8 }
+}
+
 fn grey(l: u8, a: u8) -> [u8; 4] {
     [l, l, l, a]
 }
 
 /// The luminance of a colour (Rec. 601).
-fn luma(p: [u8; 4]) -> u8 {
+pub(crate) fn luma(p: [u8; 4]) -> u8 {
     ((u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114 + 500) / 1000) as u8
 }
 
@@ -188,7 +211,7 @@ fn unscale(v: u32, bits: u32) -> u8 {
 }
 
 /// Pixel `i` (in stored order) of a non-ETC format.
-fn read_pixel(format: Format, data: &[u8], i: usize) -> [u8; 4] {
+pub(crate) fn read_pixel(format: Format, data: &[u8], i: usize) -> [u8; 4] {
     let byte = |at: usize| data.get(at).copied().unwrap_or(0);
     let half = || u16::from_le_bytes([byte(2 * i), byte(2 * i + 1)]) as u32;
     match format {
@@ -316,39 +339,26 @@ pub fn decode(
     }
     let mut stored = Rgba::new(width, height);
     if format.lossy() {
-        let mut at = 0;
-        for ty in (0..height).step_by(8) {
-            for tx in (0..width).step_by(8) {
-                for (bx, by) in BLOCKS {
-                    let alpha = if format == Format::Etc1A4 {
-                        let a = u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
-                        at += 8;
-                        Some(etc1::decode_alpha(a))
-                    } else {
-                        None
-                    };
-                    let word = u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
-                    at += 8;
-                    let colours = etc1::decode_block(word);
-                    for y in 0..4 {
-                        for x in 0..4 {
-                            let [r, g, b] = colours[y][x];
-                            let a = alpha.map_or(255, |a| a[y][x]);
-                            stored.set(tx + bx + x, ty + by + y, [r, g, b, a]);
-                        }
+        let size = etc_block_bytes(format);
+        let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
+        for by in (0..height).step_by(4) {
+            for bx in (0..width).step_by(4) {
+                let at = block_index(width, bx, by) * size;
+                let alpha = (format == Format::Etc1A4).then(|| etc1::decode_alpha(word(at)));
+                let colours = etc1::decode_block(word(at + size - 8));
+                for y in 0..4 {
+                    for x in 0..4 {
+                        let [r, g, b] = colours[y][x];
+                        let a = alpha.map_or(255, |a| a[y][x]);
+                        stored.set(bx + x, by + y, [r, g, b, a]);
                     }
                 }
             }
         }
     } else {
-        let mut i = 0;
-        for ty in (0..height).step_by(8) {
-            for tx in (0..width).step_by(8) {
-                for k in 0..64 {
-                    let (x, y) = unmorton(k);
-                    stored.set(tx + x, ty + y, read_pixel(format, data, i));
-                    i += 1;
-                }
+        for y in 0..height {
+            for x in 0..width {
+                stored.set(x, y, read_pixel(format, data, pixel_index(width, x, y)));
             }
         }
     }

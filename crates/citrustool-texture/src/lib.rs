@@ -13,6 +13,7 @@ pub mod combine;
 pub mod darc;
 pub mod etc1;
 pub mod folder;
+pub mod inspect;
 pub mod layout;
 pub mod layout_anim;
 pub mod layout_draw;
