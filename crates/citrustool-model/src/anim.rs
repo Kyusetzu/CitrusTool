@@ -4,9 +4,9 @@
 
 use std::cell::Cell;
 
-use crate::ModelError;
 use crate::bin::Reader;
 use crate::cgfx::{bad, data_block};
+use crate::ModelError;
 
 /// More keys or frames than any real curve: a broken count must not ask for all memory.
 const MAX_KEYS: usize = 1 << 20;
@@ -268,7 +268,10 @@ mod place_tests {
         assert_eq!(sample_one(&values, -3.0), 1.0);
         assert_eq!(sample_one(&values, 1.5), 3.0);
         assert_eq!(sample_one(&values, f32::INFINITY), 4.0);
-        assert_eq!(sample(&[[1.0f32], [2.0], [4.0]], f32::INFINITY), Some([4.0]));
+        assert_eq!(
+            sample(&[[1.0f32], [2.0], [4.0]], f32::INFINITY),
+            Some([4.0])
+        );
         assert_eq!(sample_one(&[], 1.0), 0.0);
     }
 }
