@@ -6,8 +6,8 @@
 use eframe::egui::{self, FontFamily, RichText, Ui};
 
 use super::audio::{
-    Marks, apply_buttons, choose_item, item_list, others_question, status_line, toggle, used_by,
-    waveform,
+    Marks, apply_buttons, choose_item, fixed_line, item_list, keep_arrows, keep_in_view,
+    line_height, others_question, status_line, toggle, up_down, used_by, waveform,
 };
 use super::editor::primary_button;
 use super::expert::tab_bar;
@@ -437,11 +437,7 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
     });
     let filter = tree.filter.clone();
     tree.refresh(&filter);
-    // every line exactly this high, so the drawn range and the scroll offsets stay true
-    let row_h =
-        ui.spacing().interact_size.y.max(
-            ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y,
-        );
+    let row_h = line_height(ui);
     let step_h = row_h + ui.spacing().item_spacing.y;
     let mut area = egui::ScrollArea::vertical()
         .id_salt(("audio-sound-tree", &open.path))
@@ -452,40 +448,17 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
     if tree.focus_chosen
         && let Some(line) = tree.chosen.and_then(|c| tree.line_of(c))
     {
-        let top = line as f32 * step_h;
-        let (offset, seen) = tree.view;
-        let to = if top < offset {
-            Some(top)
-        } else if top + row_h > offset + seen {
-            Some(top + row_h - seen)
-        } else {
-            None
-        };
-        if let Some(to) = to {
-            area = area.vertical_scroll_offset(to.max(0.0));
-        }
+        area = keep_in_view(area, line, row_h, step_h, tree.view);
     }
     let (mut clicked, mut fold, mut focused, mut focus_given) = (None, None, false, false);
     let t = &*tree;
     let out = area.show_rows(ui, row_h, t.shown().len(), |ui, range| {
         for line in &t.shown()[range] {
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), row_h),
-                egui::Sense::hover(),
-            );
-            // ids that stay with the line, however far the view scrolled (the focus keeps them)
             let salt = match *line {
                 TreeLine::Kind(kind, _) => ("sound-tree-kind", kind as usize),
                 TreeLine::Row(i) => ("sound-tree-row", i),
             };
-            let mut row_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt(salt)
-                    .max_rect(rect)
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            );
-            let view = ui.clip_rect();
-            row_ui.set_clip_rect(rect.intersect(view));
+            let mut row_ui = fixed_line(ui, row_h, salt);
             {
                 let ui = &mut row_ui;
                 match *line {
@@ -521,17 +494,7 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
                         }
                         if r.has_focus() {
                             focused = true;
-                            // the arrows walk the tree, not the focus
-                            ui.memory_mut(|m| {
-                                m.set_focus_lock_filter(
-                                    r.id,
-                                    egui::EventFilter {
-                                        horizontal_arrows: true,
-                                        vertical_arrows: true,
-                                        ..Default::default()
-                                    },
-                                );
-                            });
+                            keep_arrows(ui, r.id);
                         }
                         if r.clicked() {
                             clicked = Some(i);
@@ -559,14 +522,8 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
         }
     }
     if focused {
+        let by = up_down(ui);
         let key = |k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
-        let by = if key(egui::Key::ArrowDown) {
-            1
-        } else if key(egui::Key::ArrowUp) {
-            -1
-        } else {
-            0
-        };
         if by != 0
             && let Some(next) = tree.step(by)
             && tree.chosen != Some(next)
@@ -1442,10 +1399,11 @@ fn spectrum_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
     ui.add_space(4.0);
     pane.start_spectrum(threads);
     match pane.spectra() {
+        // no run for this item: only before it starts (a failed decode comes as an error)
         None => {
             ui.label(
-                RichText::new("The spectrum cannot be worked out: the audio does not decode.")
-                    .color(p.warn),
+                RichText::new("The spectrum has not started for this item yet.")
+                    .color(p.on_surface_variant),
             );
         }
         Some(None) => {
@@ -2385,12 +2343,13 @@ mod tests {
         use citrustool_audio::testing::{ARCHIVE, ArchiveSpec, csar_bytes, cwar_bytes};
         super::super::audio::tests::with_audio(f);
         let project = f.dir.path().join("project");
+        // waves that loop from sample 50 to their end
         let wave = |len| {
             citrustool_audio::cwav::write(
                 0x0201_0000,
                 16_000,
                 &[citrustool_audio::testing::tone(len, 16_000, 300.0, 9000.0)],
-                None,
+                Some((50, len)),
             )
             .unwrap()
         };
@@ -2628,8 +2587,9 @@ mod tests {
             w[at..at + size].to_vec()
         };
         assert_eq!(second(&old), second(&new));
-        // the view stays on the sound
+        // the view stays on the sound, and the wave still loops
         assert_eq!(chosen_item(&h).wave, Some((1, 0)));
+        assert!(chosen_item(&h).looping.is_some(), "the loop is kept");
         h.get_by_label("CWAV, SE_WAVE #0");
         h.get_by_label_contains("Replaced SE_WAVE/000");
     }

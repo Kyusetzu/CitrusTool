@@ -418,34 +418,35 @@ impl Archive {
     /// entries of the CWSD's wave table, as (wave archive index, wave index). Empty for other
     /// sounds, or when the entry does not read (nothing is guessed).
     pub fn sound_waves(&self, b: &[u8], sound: &Sound) -> Vec<(usize, usize)> {
-        self.own_waves(b, sound)
-            .into_iter()
-            .map(|(warc, i)| (index(warc), i as usize))
+        let cwsd = (sound.kind == SoundKind::Wave)
+            .then(|| self.file(b, sound.file).and_then(read_cwsd))
+            .flatten();
+        as_indices(own_waves(sound, cwsd.as_ref()))
+    }
+
+    /// [`Archive::sound_waves`] of every sound, in order, each CWSD read once.
+    pub fn all_sound_waves(&self, b: &[u8]) -> Vec<Vec<(usize, usize)>> {
+        let cwsds = self.cwsds(b);
+        self.sounds
+            .iter()
+            .map(|s| as_indices(own_waves(s, cwsds.get(&s.file).and_then(Option::as_ref))))
             .collect()
     }
 
-    fn own_waves(&self, b: &[u8], sound: &Sound) -> Vec<(u32, u32)> {
-        let (SoundKind::Wave, Some(at)) = (sound.kind, sound.wave_index) else {
-            return Vec::new();
-        };
-        self.file(b, sound.file)
-            .and_then(|f| cwsd_sound_waves(f, at as usize))
-            .unwrap_or_default()
-    }
-
-    /// Every wave the CWSD of a wave sound names, whichever of its sounds plays it.
-    fn cwsd_waves(&self, b: &[u8], sound: &Sound) -> Vec<(u32, u32)> {
-        if sound.kind != SoundKind::Wave {
-            return Vec::new();
+    /// The CWSDs of the wave sounds, each read once, by file ID.
+    fn cwsds(&self, b: &[u8]) -> HashMap<u32, Option<Cwsd>> {
+        let mut out = HashMap::new();
+        for s in self.sounds.iter().filter(|s| s.kind == SoundKind::Wave) {
+            out.entry(s.file)
+                .or_insert_with(|| self.file(b, s.file).and_then(read_cwsd));
         }
-        self.file(b, sound.file)
-            .and_then(|f| wave_table(f, b"CWSD", 0x6800).ok())
-            .unwrap_or_default()
+        out
     }
 
     /// Every wave of every wave archive, named for what plays it: the banks whose CBNK lists the
     /// wave, the sequences that play those banks, and the wave sounds whose CWSD lists it.
     pub fn waves(&self, b: &[u8]) -> Result<Vec<WaveRef>, AudioError> {
+        let cwsds = self.cwsds(b);
         let mut users: HashMap<(usize, usize), Vec<String>> = HashMap::new();
         // the labels as they always were: a wave sound counted for every wave of its CWSD, so
         // the waves' names (and the folders exported under them) stay the same
@@ -490,10 +491,11 @@ impl Archive {
                     }
                 }
                 SoundKind::Wave => {
-                    for w in self.cwsd_waves(b, s) {
+                    let cwsd = cwsds.get(&s.file).and_then(Option::as_ref);
+                    for &w in cwsd.map(|c| c.table.as_slice()).unwrap_or_default() {
                         add_to(&mut label_users, w, s.name.as_ref());
                     }
-                    for w in self.own_waves(b, s) {
+                    for w in own_waves(s, cwsd) {
                         add_to(&mut users, w, s.name.as_ref());
                     }
                 }
@@ -548,22 +550,62 @@ fn info_base(r: &Reader, magic: &[u8; 4], kind: u16) -> Result<usize, AudioError
     Ok(info + 8)
 }
 
-/// The waves (wave archive ID, index) the notes of wave sound `at` of a CWSD play; `None` when
-/// the entry or one of its notes does not read.
-fn cwsd_sound_waves(b: &[u8], at: usize) -> Option<Vec<(u32, u32)>> {
+#[cfg(test)]
+thread_local! {
+    /// CWSDs read, for the tests.
+    static CWSD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A CWSD as read once: its wave table (wave archive ID, index), and for each of its wave sounds
+/// the waves its notes play (`None` when the entry or one of its notes does not read).
+struct Cwsd {
+    table: Vec<(u32, u32)>,
+    sounds: Vec<Option<Vec<(u32, u32)>>>,
+}
+
+fn read_cwsd(b: &[u8]) -> Option<Cwsd> {
+    #[cfg(test)]
+    CWSD_READS.with(|c| c.set(c.get() + 1));
     let table = wave_table(b, b"CWSD", 0x6800).ok()?;
     let r = Reader::new("CWSD", b);
-    let base = info_base(&r, b"CWSD", 0x6800).ok()?;
-    let (_, data) = r.reference(base + 8, base).ok()??;
-    let entry = *r.table_up_to(data, 100_000).ok()?.get(at)?;
-    let (_, notes) = r.reference(entry + 0x10, entry).ok()??;
-    let notes = r.table_up_to(notes, 4096).ok()?;
-    if notes.is_empty() {
-        return None;
-    }
-    notes
+    let entries = info_base(&r, b"CWSD", 0x6800)
+        .ok()
+        .and_then(|base| r.reference(base + 8, base).ok().flatten())
+        .and_then(|(_, data)| r.table_up_to(data, 100_000).ok())
+        .unwrap_or_default();
+    let sounds = entries
         .iter()
-        .map(|&n| table.get(r.usize(n).ok()?).copied())
+        .map(|&entry| {
+            let (_, notes) = r.reference(entry + 0x10, entry).ok()??;
+            let notes = r.table_up_to(notes, 4096).ok()?;
+            if notes.is_empty() {
+                return None;
+            }
+            notes
+                .iter()
+                .map(|&n| table.get(r.usize(n).ok()?).copied())
+                .collect()
+        })
+        .collect();
+    Some(Cwsd { table, sounds })
+}
+
+/// The waves wave sound `sound` plays in `cwsd`, its CWSD; empty when unknown.
+fn own_waves(sound: &Sound, cwsd: Option<&Cwsd>) -> Vec<(u32, u32)> {
+    let (SoundKind::Wave, Some(at), Some(cwsd)) = (sound.kind, sound.wave_index, cwsd) else {
+        return Vec::new();
+    };
+    cwsd.sounds
+        .get(at as usize)
+        .cloned()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn as_indices(waves: Vec<(u32, u32)>) -> Vec<(usize, usize)> {
+    waves
+        .into_iter()
+        .map(|(warc, i)| (index(warc), i as usize))
         .collect()
 }
 
@@ -918,6 +960,25 @@ mod tests {
         assert_eq!(waves[2].used_by, ["SE_WAVE", "SE_WAVE_LOUD", "SE_WAVE_B"]);
         assert_eq!(waves[3].name, "SE_WAVE/001");
         assert_eq!(waves[3].used_by, ["SE_WAVE_B"]);
+    }
+
+    #[test]
+    fn a_shared_cwsd_is_read_once() {
+        let mut s = spec();
+        s.extra_sounds = 200;
+        let b = csar_bytes(&s);
+        let a = read(&b).unwrap();
+        let before = CWSD_READS.with(std::cell::Cell::get);
+        let all = a.all_sound_waves(&b);
+        assert_eq!(CWSD_READS.with(std::cell::Cell::get) - before, 1);
+        assert_eq!(all.len(), a.sounds.len());
+        assert_eq!(all[4], [(1, 1), (1, 0)]);
+        for (sound, waves) in a.sounds.iter().zip(&all) {
+            assert_eq!(&a.sound_waves(&b, sound), waves);
+        }
+        let before = CWSD_READS.with(std::cell::Cell::get);
+        a.waves(&b).unwrap();
+        assert_eq!(CWSD_READS.with(std::cell::Cell::get) - before, 1);
     }
 
     #[test]

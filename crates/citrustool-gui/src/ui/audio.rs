@@ -426,25 +426,61 @@ pub(super) fn item_list(ui: &mut Ui, pane: &mut AudioPane, height: f32) -> Optio
         })
         .collect();
     let mut chosen = None;
-    let row = ui.spacing().interact_size.y;
-    egui::ScrollArea::vertical()
+    let row_h = line_height(ui);
+    let step_h = row_h + ui.spacing().item_spacing.y;
+    let mut area = egui::ScrollArea::vertical()
         .id_salt(("audio-items", &open.path))
         .max_height(height)
-        .auto_shrink([false, true])
-        .show_rows(ui, row, shown.len(), |ui, range| {
-            for &i in &shown[range] {
-                let it = &open.items[i];
-                let label = format!(
-                    "{}, {}, {}",
-                    it.name,
-                    kind_word(stream, it.looping.is_some()),
-                    length(it.samples, it.rate)
-                );
-                if ui.selectable_label(i == open.selected, label).clicked() {
-                    chosen = Some(i);
-                }
+        .auto_shrink([false, true]);
+    // an item chosen by key: scrolled just into view
+    if open.list_focus
+        && let Some(line) = shown.iter().position(|&i| i == open.selected)
+    {
+        area = keep_in_view(area, line, row_h, step_h, open.list_view);
+    }
+    let (mut focused, mut focus_given) = (false, false);
+    let o = &*open;
+    let out = area.show_rows(ui, row_h, shown.len(), |ui, range| {
+        for &i in &shown[range] {
+            let it = &o.items[i];
+            let label = format!(
+                "{}, {}, {}",
+                it.name,
+                kind_word(stream, it.looping.is_some()),
+                length(it.samples, it.rate)
+            );
+            let mut line = fixed_line(ui, row_h, ("audio-item", i));
+            let r = line.add(egui::Button::selectable(i == o.selected, label).truncate());
+            if o.list_focus && i == o.selected {
+                r.request_focus();
+                focus_given = true;
             }
-        });
+            if r.has_focus() {
+                focused = true;
+                keep_arrows(&line, r.id);
+            }
+            if r.clicked() {
+                chosen = Some(i);
+            }
+        }
+    });
+    open.list_view = (out.state.clamped_offset().y, out.inner_rect.height());
+    if focus_given {
+        open.list_focus = false;
+    }
+    if focused {
+        let by = up_down(ui);
+        let at = shown.iter().position(|&i| i == open.selected);
+        if by != 0
+            && let Some(at) = at
+        {
+            let next = (at as isize + by).clamp(0, shown.len() as isize - 1) as usize;
+            if shown[next] != open.selected {
+                chosen = Some(shown[next]);
+                open.list_focus = true;
+            }
+        }
+    }
     ui.label(
         RichText::new(format!(
             "{} of {}",
@@ -454,6 +490,79 @@ pub(super) fn item_list(ui: &mut Ui, pane: &mut AudioPane, height: f32) -> Optio
         .small(),
     );
     chosen
+}
+
+/// The height of every line of a virtualised list: the controls' height or the button text's,
+/// whichever is taller, so the drawn range and the scroll offsets stay true.
+pub(super) fn line_height(ui: &Ui) -> f32 {
+    ui.spacing()
+        .interact_size
+        .y
+        .max(ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y)
+}
+
+/// `area` scrolled just far enough that line `line` (lines `step_h` apart, each `row_h` high)
+/// is wholly in view, given the offset and height last drawn (`view`), in this very frame.
+pub(super) fn keep_in_view(
+    area: egui::ScrollArea,
+    line: usize,
+    row_h: f32,
+    step_h: f32,
+    view: (f32, f32),
+) -> egui::ScrollArea {
+    let top = line as f32 * step_h;
+    let (offset, seen) = view;
+    if top < offset {
+        area.vertical_scroll_offset(top)
+    } else if top + row_h > offset + seen {
+        area.vertical_scroll_offset((top + row_h - seen).max(0.0))
+    } else {
+        area
+    }
+}
+
+/// A line of a virtualised list: exactly `row_h` high, left to right, clipped to itself, its ids
+/// from `salt` so they stay with the line however far the view scrolled (the focus keeps them).
+pub(super) fn fixed_line(
+    ui: &mut Ui,
+    row_h: f32,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+) -> Ui {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), Sense::hover());
+    let mut line = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(salt)
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    line.set_clip_rect(rect.intersect(ui.clip_rect()));
+    line
+}
+
+/// While `id` has the focus, the arrows walk the list instead of moving the focus.
+pub(super) fn keep_arrows(ui: &Ui, id: egui::Id) {
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            },
+        );
+    });
+}
+
+/// Down (1) or Up (-1) pressed this frame, consumed; 0 for neither.
+pub(super) fn up_down(ui: &mut Ui) -> isize {
+    let key = |k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+    if key(egui::Key::ArrowDown) {
+        1
+    } else if key(egui::Key::ArrowUp) {
+        -1
+    } else {
+        0
+    }
 }
 
 /// "Used by SE_A, SE_B and 3 more".
@@ -1205,11 +1314,21 @@ pub(super) mod tests {
         let f = fixture();
         let mut harness = open_town(&f);
         let before = open_item(&harness);
+        let path = f.dir.path().join("project").join(STREAM);
+        let facts =
+            || citrustool_audio::inspect::stream_facts(&std::fs::read(&path).unwrap()).unwrap();
+        let old = facts();
         let file = my_sound(&f);
         harness.state_mut().audio_panes[0].replace_with(&file);
         harness.run();
         harness.get_by_label_contains("Replaced town with mine.wav");
         let after = open_item(&harness);
+        // the layout stays, and the loop starts on a block
+        let new = facts();
+        assert_eq!(new.block_size, old.block_size);
+        let block = citrustool::front::audio::block_samples(&new).unwrap();
+        let (start, _) = new.loop_range.expect("still looping");
+        assert_eq!(start % block, 0, "loop start {start} on a block of {block}");
         assert_eq!(
             (after.rate, after.channels, &after.tracks),
             (before.rate, before.channels, &before.tracks)
@@ -1279,6 +1398,74 @@ pub(super) mod tests {
                 .get_by_label("Restore original")
                 .accesskit_node()
                 .is_disabled()
+        );
+    }
+
+    #[test]
+    fn the_arrows_walk_a_long_list_and_keep_the_item_in_view() {
+        use citrustool_audio::testing::{ArchiveSpec, csar_bytes, cwar_bytes, tone};
+        let f = fixture();
+        with_audio(&f);
+        let wave = citrustool_audio::cwav::write(
+            0x0201_0000,
+            16_000,
+            &[tone(64, 16_000, 300.0, 9000.0)],
+            None,
+        )
+        .unwrap();
+        let small = cwar_bytes(&[wave.clone(), wave.clone()]);
+        let big = cwar_bytes(&vec![wave; 1000]);
+        let bytes = csar_bytes(&ArchiveSpec {
+            wave_archives: vec![small.clone(), small, big],
+            extra_sounds: 0,
+        });
+        std::fs::write(f.dir.path().join("project").join(ARCHIVE), bytes).unwrap();
+        let mut harness = harness(state_at(&f, "project/"));
+        harness.get_by_label("Files (F)").click();
+        harness.run();
+        harness.set_size(eframe::egui::vec2(1440.0, 900.0));
+        harness.run();
+        harness.get_by_label("game.bcsar").click();
+        harness.run();
+        harness.get_by_label("1004 of 1004 items");
+        let drawn = harness.query_all_by_label_contains("WARC_2/").count();
+        assert!(drawn < 60, "{drawn} rows drawn");
+        let first = harness.get_by_label_contains("BANK_A/000, ");
+        first.click();
+        harness.run();
+        harness.get_by_label_contains("BANK_A/000, ").focus();
+        harness.run();
+        for _ in 0..40 {
+            harness.key_press(eframe::egui::Key::ArrowDown);
+            harness.run();
+        }
+        harness.run();
+        assert_eq!(
+            harness.state().audio_panes[0]
+                .open
+                .as_ref()
+                .unwrap()
+                .selected,
+            40
+        );
+        let top = harness.get_by_label("Filter").rect().max.y;
+        let bottom = harness.get_by_label("1004 of 1004 items").rect().min.y;
+        let row = harness.get_by_label_contains("WARC_2/036, ");
+        let r = row.rect();
+        assert!(
+            r.min.y >= top && r.max.y <= bottom,
+            "row {r:?}, list {top}..{bottom}"
+        );
+        assert!(row.accesskit_node().is_focused());
+        harness.key_press(eframe::egui::Key::ArrowUp);
+        harness.run();
+        assert_eq!(
+            harness.state().audio_panes[0]
+                .open
+                .as_ref()
+                .unwrap()
+                .selected,
+            39
         );
     }
 

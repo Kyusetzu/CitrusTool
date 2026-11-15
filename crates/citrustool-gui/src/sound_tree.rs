@@ -261,11 +261,11 @@ fn archive_rows(tree: &mut SoundTree, bytes: &[u8], items: &[AudioItem]) -> Opti
             .unwrap_or_else(|| format!("WARC_{i}"));
         tree.labels.push(label);
     }
+    // each CWSD read once, however many sounds it holds
     tree.sound_wave = a
-        .sounds
-        .iter()
-        .map(|s| {
-            let mut waves = a.sound_waves(bytes, s);
+        .all_sound_waves(bytes)
+        .into_iter()
+        .map(|mut waves| {
             let mut seen = std::collections::HashSet::new();
             waves.retain(|w| seen.insert(*w));
             waves

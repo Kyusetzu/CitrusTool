@@ -225,7 +225,20 @@ fn io(path: &Path) -> impl Fn(std::io::Error) -> AudioError + '_ {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whole files this thread read so far, for the tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn file_reads() -> usize {
+    FILE_READS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>, AudioError> {
+    #[cfg(any(test, feature = "test-support"))]
+    FILE_READS.with(|c| c.set(c.get() + 1));
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -413,6 +426,13 @@ impl AudioProject {
     pub fn items(&self, path: &str) -> Result<Vec<AudioItem>, AudioError> {
         let (holder, bytes) = self.read(path)?;
         items_of(path, holder, &bytes)
+    }
+
+    /// The file at `path` read once: what holds it, its bytes and its items.
+    pub fn read_items(&self, path: &str) -> Result<(Holder, Vec<u8>, Vec<AudioItem>), AudioError> {
+        let (holder, bytes) = self.read(path)?;
+        let items = items_of(path, holder, &bytes)?;
+        Ok((holder, bytes, items))
     }
 
     /// The item's samples as the file holds them now.

@@ -134,8 +134,14 @@ pub struct OpenAudio {
     pub selected: usize,
     /// The archive list's filter.
     pub filter: String,
+    /// The list's scroll offset and height last drawn, and whether the item chosen by key takes
+    /// the focus when next drawn.
+    pub list_view: (f32, f32),
+    pub list_focus: bool,
     /// The selected item's samples as the file holds them now, and as unpacked.
     pub pcm: Option<(usize, Arc<Vec<Vec<i16>>>)>,
+    /// The item whose samples did not decode (not tried again every frame).
+    pub pcm_failed: Option<usize>,
     pub original: Option<(usize, Arc<Vec<Vec<i16>>>)>,
     /// The selected item's waveform.
     pub peaks: Option<(usize, Vec<(f32, f32)>)>,
@@ -272,16 +278,11 @@ impl AudioPane {
             return;
         }
         let kept = self.open.take().filter(|o| o.path == path);
-        let read = self
-            .audio
-            .holder(path)
-            .and_then(|h| Ok((h, self.audio.items(path)?)));
-        match read {
-            Ok((holder, items)) => {
+        // the file is read once for its items, facts, sections and tree
+        match self.audio.read_items(path) {
+            Ok((holder, bytes, items)) => {
                 self.load_error = None;
-                let bytes = (holder != Holder::Banner)
-                    .then(|| std::fs::read(self.project.join(path)).ok())
-                    .flatten();
+                let bytes = (holder != Holder::Banner).then_some(bytes);
                 let tree = bytes
                     .as_deref()
                     .and_then(|b| crate::sound_tree::sound_tree(holder, b, &items));
@@ -297,7 +298,10 @@ impl AudioPane {
                     items,
                     selected: 0,
                     filter: String::new(),
+                    list_view: (0.0, 0.0),
+                    list_focus: false,
                     pcm: None,
+                    pcm_failed: None,
                     original: None,
                     peaks: None,
                     form: None,
@@ -345,6 +349,7 @@ impl AudioPane {
         {
             open.selected = i;
             open.pcm = None;
+            open.pcm_failed = None;
             open.original = None;
             open.peaks = None;
             open.form = None;
@@ -415,6 +420,19 @@ impl AudioPane {
         {
             return Some(pcm.clone());
         }
+        if open.pcm_failed == Some(open.selected) {
+            return None;
+        }
+        // the samples the spectrum's worker decoded for this item
+        let decoded = open
+            .spectrum
+            .as_ref()
+            .filter(|r| r.selected == open.selected)
+            .and_then(|r| r.decoded.lock().ok()?.clone());
+        if let Some(pcm) = decoded {
+            open.pcm = Some((open.selected, pcm.clone()));
+            return Some(pcm);
+        }
         match self.audio.pcm(&item) {
             Ok(pcm) => {
                 let pcm = Arc::new(pcm);
@@ -422,6 +440,7 @@ impl AudioPane {
                 Some(pcm)
             }
             Err(err) => {
+                open.pcm_failed = Some(open.selected);
                 self.status = Some(Status::Error(format!("Cannot decode {}: {err}", item.name)));
                 None
             }
@@ -704,26 +723,60 @@ impl AudioPane {
         {
             return;
         }
-        let Some(rate) = self.item().map(|i| i.rate) else {
+        let Some(item) = self.item().cloned() else {
             return;
         };
+        let rate = item.rate;
         let cancel = Arc::new(AtomicBool::new(false));
-        let Some(pcm) = self.pcm() else {
-            // kept, so the decode is not tried again every frame
-            if let Some(open) = self.open.as_mut() {
-                open.spectrum = Some(SpectrumRun {
-                    selected,
-                    cancel,
-                    slot: Arc::new(Mutex::new(Some(Err("the audio does not decode".into())))),
-                    textures: None,
-                });
-            }
+        let decoded = Arc::new(Mutex::new(None));
+        let Some(open) = self.open.as_mut() else {
             return;
         };
+        if open.pcm_failed == Some(selected) {
+            // kept, so the decode is not tried again every frame
+            open.spectrum = Some(SpectrumRun {
+                selected,
+                cancel,
+                slot: Arc::new(Mutex::new(Some(Err("the audio does not decode".into())))),
+                decoded,
+                textures: None,
+            });
+            return;
+        }
+        // samples not decoded yet are decoded by the worker too, off the UI thread
+        let cached = open
+            .pcm
+            .as_ref()
+            .filter(|(i, _)| *i == selected)
+            .map(|(_, p)| p.clone());
+        let audio = self.audio.clone();
         let slot = Arc::new(Mutex::new(None));
         let run = {
-            let (slot, cancel) = (slot.clone(), cancel.clone());
+            let (slot, cancel, decoded) = (slot.clone(), cancel.clone(), decoded.clone());
             move || {
+                let pcm = match cached {
+                    Some(pcm) => pcm,
+                    // a panic is a failed decode, not a view waiting for ever
+                    None => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        audio.pcm(&item).map_err(|e| e.to_string())
+                    }))
+                    .unwrap_or_else(|_| Err("the decoder stopped".into()))
+                    {
+                        Ok(pcm) => {
+                            let pcm = Arc::new(pcm);
+                            if let Ok(mut d) = decoded.lock() {
+                                *d = Some(pcm.clone());
+                            }
+                            pcm
+                        }
+                        Err(err) => {
+                            if let Ok(mut s) = slot.lock() {
+                                *s = Some(Err(format!("the audio does not decode: {err}")));
+                            }
+                            return;
+                        }
+                    },
+                };
                 let go_on = || !cancel.load(Ordering::Relaxed);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     work(&pcm, rate, &go_on)
@@ -744,6 +797,7 @@ impl AudioPane {
                 selected,
                 cancel,
                 slot,
+                decoded,
                 textures: None,
             });
         }
@@ -1071,6 +1125,9 @@ pub fn written_loop_start(at: usize, block: usize) -> usize {
     at.div_ceil(block) * block
 }
 
+/// An item's samples, channel by channel.
+pub type Samples = Arc<Vec<Vec<i16>>>;
+
 /// A spectrogram run's result: one spectrogram per channel, or why there is none.
 pub type Spectra = Result<Arc<Vec<Spectrogram>>, String>;
 
@@ -1081,6 +1138,8 @@ pub struct SpectrumRun {
     pub selected: usize,
     pub cancel: Arc<AtomicBool>,
     slot: Arc<Mutex<Option<Spectra>>>,
+    /// The samples the worker decoded, when none were cached; taken by [`AudioPane::pcm`].
+    decoded: Arc<Mutex<Option<Samples>>>,
     /// The result drawn: on a log scale or not, on which background, one texture per channel.
     pub textures: Option<(bool, Color32, Vec<egui::TextureHandle>)>,
 }
@@ -1567,11 +1626,75 @@ mod tests {
         std::fs::write(&path, &bytes[..0x200]).unwrap();
         pane.start_spectrum(false);
         assert!(matches!(pane.spectra(), Some(Some(Err(_)))));
+        // the run is kept: starting again neither decodes nor works anything out
+        pane.start_spectrum_with(false, |_, _, _| panic!("worked out again"));
+        assert!(matches!(pane.spectra(), Some(Some(Err(_)))));
+    }
+
+    #[test]
+    fn no_spectrum_means_none_started_and_a_failed_decode_is_an_error() {
+        let dir = citrustool_audio::testing::sample_project();
+        let mut pane = AudioPane::open(dir.path()).unwrap();
+        let stream = citrustool_audio::testing::STREAM;
+        pane.choose(stream);
+        assert!(pane.spectra().is_none(), "nothing started");
+        std::fs::write(dir.path().join(stream), b"CSTM").unwrap();
+        pane.start_spectrum(false);
+        assert!(matches!(pane.spectra(), Some(Some(Err(_)))));
+    }
+
+    #[test]
+    fn a_failed_decode_is_remembered_for_the_item() {
+        let dir = citrustool_audio::testing::sample_project();
+        let mut pane = AudioPane::open(dir.path()).unwrap();
+        let stream = citrustool_audio::testing::STREAM;
+        pane.choose(stream);
+        let path = dir.path().join(stream);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..0x200]).unwrap();
+        assert!(pane.pcm().is_none());
         assert!(pane.status.is_some());
         pane.status = None;
-        pane.start_spectrum(false);
+        // the next frames neither decode again nor write the status again
+        assert!(pane.pcm().is_none());
         assert!(pane.status.is_none(), "decoded again");
-        assert!(matches!(pane.spectra(), Some(Some(Err(_)))));
+    }
+
+    #[test]
+    fn the_spectrum_decodes_off_the_ui_thread_and_hands_the_samples_back() {
+        let dir = citrustool_audio::testing::sample_project();
+        let mut pane = AudioPane::open(dir.path()).unwrap();
+        let stream = citrustool_audio::testing::STREAM;
+        pane.choose(stream);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        pane.start_spectrum_with(true, move |pcm, _, _| {
+            rx.recv().ok();
+            Some(vec![spectrum_of(pcm)])
+        });
+        // nothing was decoded on this thread
+        assert!(pane.open.as_ref().unwrap().pcm.is_none());
+        tx.send(()).unwrap();
+        for _ in 0..500 {
+            if matches!(pane.spectra(), Some(Some(_))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(matches!(pane.spectra(), Some(Some(Ok(_)))));
+        // the worker's samples are taken, not decoded again: the file is gone by now
+        std::fs::remove_file(dir.path().join(stream)).unwrap();
+        let pcm = pane.pcm().expect("the samples the worker decoded");
+        assert_eq!(pcm[0].len(), 30_000);
+    }
+
+    #[test]
+    fn opening_reads_the_file_once() {
+        let dir = citrustool_audio::testing::sample_project();
+        let mut pane = AudioPane::open(dir.path()).unwrap();
+        let reads = citrustool_audio::project::file_reads();
+        pane.choose(citrustool_audio::testing::ARCHIVE);
+        assert_eq!(citrustool_audio::project::file_reads() - reads, 1);
+        assert!(pane.open.as_ref().unwrap().tree.is_some());
     }
 
     fn spectrum_of(pcm: &[Vec<i16>]) -> Spectrogram {
