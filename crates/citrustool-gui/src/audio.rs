@@ -162,8 +162,11 @@ pub struct OpenAudio {
     pub snap: bool,
     /// The spectrogram of the selected item, running or done.
     pub spectrum: Option<SpectrumRun>,
-    /// What plays the file, once known ([`AudioPane::played_by`]).
-    pub played: Option<Vec<String>>,
+    /// What plays the file, once known ([`AudioPane::played_by`]); an error when the lookup
+    /// failed.
+    pub played: Option<Result<Vec<String>, String>>,
+    /// A sound archive's or a wave archive's tree of sounds (read with `file`).
+    pub tree: Option<crate::sound_tree::SoundTree>,
 }
 
 /// What the File tab shows of a stream or a wave, read once per read of the file.
@@ -224,6 +227,8 @@ pub struct AudioPane {
     pub checked: Option<(String, ImportReport)>,
     /// The expert tab of a stream or a wave.
     pub tab: StreamTab,
+    /// The expert tab of a sound archive or a wave archive.
+    pub archive_tab: ArchiveTab,
     /// The spectrogram's frequencies on a log scale (else linear).
     pub log_scale: bool,
     /// The streams the project's sound archives name, read once when first asked (see
@@ -243,6 +248,7 @@ impl AudioPane {
             status: None,
             checked: None,
             tab: StreamTab::default(),
+            archive_tab: ArchiveTab::default(),
             log_scale: true,
             stream_users: None,
         })
@@ -273,9 +279,12 @@ impl AudioPane {
         match read {
             Ok((holder, items)) => {
                 self.load_error = None;
-                let bytes = matches!(holder, Holder::Stream | Holder::Wave)
+                let bytes = (holder != Holder::Banner)
                     .then(|| std::fs::read(self.project.join(path)).ok())
                     .flatten();
+                let tree = bytes
+                    .as_deref()
+                    .and_then(|b| crate::sound_tree::sound_tree(holder, b, &items));
                 let facts = bytes
                     .as_deref()
                     .and_then(citrustool_audio::inspect::stream_facts);
@@ -303,11 +312,15 @@ impl AudioPane {
                     snap: false,
                     spectrum: None,
                     played: None,
+                    tree,
                 };
                 if let Some(old) = kept {
                     open.selected = old.selected.min(open.items.len().saturating_sub(1));
                     open.filter = old.filter;
                     open.snap = old.snap;
+                    if let (Some(new), Some(old)) = (open.tree.as_mut(), old.tree.as_ref()) {
+                        new.keep_from(old);
+                    }
                 }
                 self.open = Some(open);
             }
@@ -343,6 +356,8 @@ impl AudioPane {
             open.pending_file = None;
             // a spectrogram of the item before is dropped, which cancels it
             open.spectrum = None;
+            // what plays a wave is the item's own
+            open.played = None;
         }
     }
 
@@ -791,9 +806,10 @@ impl AudioPane {
 
     /// What plays the open file, once known: for a stream the sounds of the project's sound
     /// archives that name it ("game.bcsar, BGM_TOWN"), for a wave in an archive the sounds and
-    /// banks that use it; empty when none is known. `None` while the archives are read (started
-    /// here, off the UI thread with `threads`).
-    pub fn played_by(&mut self, threads: bool) -> Option<&[String]> {
+    /// banks that use the selected wave; empty when none is known, an error when the lookup
+    /// failed. `None` while the archives are read (started here, off the UI thread with
+    /// `threads`).
+    pub fn played_by(&mut self, threads: bool) -> Option<Result<&[String], &str>> {
         let (path, holder, known) = self
             .open
             .as_ref()
@@ -801,19 +817,29 @@ impl AudioPane {
         if !known {
             let played = if holder == Holder::Stream {
                 self.scan_players_with(threads, stream_users);
-                let found = self.stream_users.as_ref()?.lock().ok()?.clone()?;
-                let lower = path.to_ascii_lowercase();
-                found
-                    .into_iter()
-                    .filter(|(named, _)| lower.ends_with(named.as_str()))
-                    .map(|(_, who)| who)
-                    .collect()
+                match self.stream_users.as_ref()?.lock() {
+                    Ok(slot) => {
+                        let found = slot.clone()?;
+                        let lower = path.to_ascii_lowercase();
+                        Ok(found
+                            .into_iter()
+                            .filter(|(named, _)| lower.ends_with(named.as_str()))
+                            .map(|(_, who)| who)
+                            .collect())
+                    }
+                    // the reading broke off: said once, not waited for
+                    Err(_) => Err("The sound archives could not be read.".to_string()),
+                }
             } else {
-                self.item().map(|i| i.used_by.clone()).unwrap_or_default()
+                Ok(self.item().map(|i| i.used_by.clone()).unwrap_or_default())
             };
             self.open.as_mut()?.played = Some(played);
         }
-        self.open.as_ref()?.played.as_deref()
+        self.open
+            .as_ref()?
+            .played
+            .as_ref()
+            .map(|r| r.as_deref().map_err(String::as_str))
     }
 
     /// Puts the open file back as unpacked.
@@ -973,6 +999,32 @@ pub fn stream_users(project: &std::path::Path) -> StreamUsers {
         }
     }
     out
+}
+
+/// The expert tabs of a sound archive or a wave archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArchiveTab {
+    #[default]
+    Sounds,
+    File,
+}
+
+impl ArchiveTab {
+    pub const ALL: [ArchiveTab; 2] = [ArchiveTab::Sounds, ArchiveTab::File];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ArchiveTab::Sounds => "Sounds",
+            ArchiveTab::File => "File",
+        }
+    }
+
+    /// The tab `step` places on, going round.
+    pub fn step(self, step: isize) -> ArchiveTab {
+        let at = ArchiveTab::ALL.iter().position(|t| *t == self).unwrap_or(0) as isize;
+        let n = ArchiveTab::ALL.len() as isize;
+        ArchiveTab::ALL[(at + step).rem_euclid(n) as usize]
+    }
 }
 
 /// The expert tabs of a stream or a single wave.
@@ -1468,6 +1520,39 @@ mod tests {
         pane.select(1);
         assert!(cancel.load(Ordering::Relaxed));
         assert!(pane.spectra().is_none());
+    }
+
+    #[test]
+    fn played_by_follows_the_selected_wave() {
+        let dir = citrustool_audio::testing::sample_project();
+        let mut pane = AudioPane::open(dir.path()).unwrap();
+        pane.choose(citrustool_audio::testing::ARCHIVE);
+        let first = pane.item().unwrap().used_by.clone();
+        assert_eq!(pane.played_by(false), Some(Ok(first.as_slice())));
+        pane.select(2);
+        let third = pane.item().unwrap().used_by.clone();
+        assert_ne!(first, third);
+        assert_eq!(pane.played_by(false), Some(Ok(third.as_slice())));
+    }
+
+    #[test]
+    fn a_broken_lookup_says_so_and_waits_no_more() {
+        let dir = citrustool_audio::testing::sample_project();
+        let mut pane = AudioPane::open(dir.path()).unwrap();
+        pane.choose(citrustool_audio::testing::STREAM);
+        let slot: Arc<Mutex<Option<StreamUsers>>> = Arc::new(Mutex::new(None));
+        let held = slot.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            panic!("poisons the slot");
+        })
+        .join();
+        assert!(slot.is_poisoned());
+        pane.stream_users = Some(slot);
+        assert_eq!(
+            pane.played_by(false),
+            Some(Err("The sound archives could not be read."))
+        );
     }
 
     #[test]

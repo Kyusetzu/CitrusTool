@@ -362,6 +362,7 @@ mod tests {
 
         let csar = testing::csar_bytes(&ArchiveSpec {
             wave_archives: vec![warc.clone(), warc],
+            extra_sounds: 0,
         });
         let got = sections(&csar);
         assert_eq!(names(&got), ["Header", "STRG", "INFO", "FILE"]);
@@ -497,6 +498,7 @@ mod tests {
         let warc = testing::cwar_bytes(std::slice::from_ref(&w));
         let csar = testing::csar_bytes(&ArchiveSpec {
             wave_archives: vec![warc.clone(), warc.clone()],
+            extra_sounds: 0,
         });
         let regn = with_regn(&stream(), 1);
         for file in [stream(), w, warc, csar, regn] {

@@ -31,6 +31,20 @@ pub struct Sound {
     pub file: u32,
     /// The banks a sequence plays with.
     pub banks: Vec<u32>,
+    /// The player's ID (`u32::MAX` when it does not read).
+    pub player: u32,
+    /// Of 127.
+    pub volume: Option<u8>,
+    /// The player priority and the actor player, when the sound's flags carry them.
+    pub priority: Option<u8>,
+    pub actor: Option<u8>,
+}
+
+/// A player: how many sounds it plays at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Player {
+    pub name: Option<String>,
+    pub voices: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +89,8 @@ pub struct Group {
     pub name: Option<String>,
     pub file: u32,
     embedded: Vec<Embedded>,
+    /// The files the group lists without a copy of them.
+    linked: Vec<u32>,
 }
 
 /// A wave in one of the archive's wave archives, named for what plays it.
@@ -98,6 +114,7 @@ pub struct Archive {
     pub banks: Vec<Bank>,
     pub wave_archives: Vec<WaveArchive>,
     pub groups: Vec<Group>,
+    pub players: Vec<Player>,
     pub files: Vec<FileEntry>,
     /// (offset, size) of the FILE block, and where the header records its size.
     file_block: (usize, usize),
@@ -183,11 +200,22 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
             },
             _ => Vec::new(),
         };
+        let flags = r.u32(s + 0x14)?;
+        // the flags' values follow in the order of their bits, one word each
+        let value = |bit: u32| {
+            (flags & (1 << bit) != 0)
+                .then(|| s + 0x18 + 4 * (flags & ((1 << bit) - 1)).count_ones() as usize)
+        };
+        let priority = value(2).and_then(|at| r.get::<2>(at).ok());
         sounds.push(Sound {
-            name: name(r.u32(s + 0x14)?, s + 0x18)?,
+            name: name(flags, s + 0x18)?,
             kind,
             file: r.u32(s)?,
             banks,
+            player: r.u32(s + 4).unwrap_or(u32::MAX),
+            volume: r.get::<1>(s + 8).ok().map(|v| v[0]),
+            priority: priority.map(|p| p[0]),
+            actor: priority.map(|p| p[1]),
         });
     }
     let mut banks = Vec::new();
@@ -208,6 +236,17 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
             file: r.u32(e)?,
         });
     }
+    // read only to be shown: a table that does not read leaves the list empty
+    let players = list(0x2102)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|e| {
+            Some(Player {
+                name: name(r.u32(e + 4).ok()?, e + 8).ok()?,
+                voices: r.u32(e).ok()?,
+            })
+        })
+        .collect();
     let payload = file.0 + 8;
     let mut files = Vec::new();
     for e in list(0x2106)? {
@@ -247,14 +286,15 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
     let mut groups = Vec::new();
     for e in list(0x2105)? {
         let file_id = r.u32(e)?;
-        let embedded = match files.get(file_id as usize).map(|f| &f.data) {
+        let (embedded, linked) = match files.get(file_id as usize).map(|f| &f.data) {
             Some(FileData::Internal(Some((at, size)))) => group_files(b, *at, *size)?,
-            _ => Vec::new(),
+            _ => (Vec::new(), Vec::new()),
         };
         groups.push(Group {
             name: name(r.u32(e + 4)?, e + 8)?,
             file: file_id,
             embedded,
+            linked,
         });
     }
     Ok(Archive {
@@ -263,6 +303,7 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
         banks,
         wave_archives,
         groups,
+        players,
         files,
         file_block: (file.0, file.1),
         file_record: file.2,
@@ -273,8 +314,8 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
     })
 }
 
-/// The files a CGRP at `at` embeds.
-fn group_files(b: &[u8], at: usize, size: usize) -> Result<Vec<Embedded>, AudioError> {
+/// The files a CGRP at `at` embeds, and the IDs of those it lists without a copy.
+fn group_files(b: &[u8], at: usize, size: usize) -> Result<(Vec<Embedded>, Vec<u32>), AudioError> {
     let g = &b[at..at + size];
     let r = Reader::new("CGRP", g);
     if r.get::<4>(0)? != *b"CGRP" {
@@ -293,10 +334,11 @@ fn group_files(b: &[u8], at: usize, size: usize) -> Result<Vec<Embedded>, AudioE
     let (Some(info), Some(file)) = (info, file) else {
         return Err(r.bad("missing its INFO or FILE block"));
     };
-    let mut out = Vec::new();
+    let (mut out, mut linked) = (Vec::new(), Vec::new());
     for e in r.table_up_to(info + 8, 100_000)? {
         let offset = r.u32(e + 8)?;
         if offset == u32::MAX {
+            linked.push(r.u32(e)?);
             continue;
         }
         let size = r.usize(e + 12)?;
@@ -313,13 +355,26 @@ fn group_files(b: &[u8], at: usize, size: usize) -> Result<Vec<Embedded>, AudioE
             record: at + e + 8,
         });
     }
-    Ok(out)
+    Ok((out, linked))
 }
 
 impl Group {
     /// True if the group holds a copy of file `id`.
     pub fn embeds(&self, id: u32) -> bool {
         self.embedded.iter().any(|e| e.file == id)
+    }
+
+    /// True if the group lists file `id` without a copy of it.
+    pub fn links(&self, id: u32) -> bool {
+        self.linked.contains(&id)
+    }
+
+    pub fn embedded_count(&self) -> usize {
+        self.embedded.len()
+    }
+
+    pub fn linked_count(&self) -> usize {
+        self.linked.len()
     }
 }
 
@@ -347,6 +402,24 @@ impl Archive {
                 FileData::Internal(_) => None,
             })
             .collect()
+    }
+
+    /// The waves a wave sound plays, as its CWSD names them: (wave archive index, wave index);
+    /// empty for other sounds or a CWSD that does not read.
+    pub fn sound_waves(&self, b: &[u8], sound: &Sound) -> Vec<(usize, usize)> {
+        self.cwsd_waves(b, sound)
+            .into_iter()
+            .map(|(warc, i)| (index(warc), i as usize))
+            .collect()
+    }
+
+    fn cwsd_waves(&self, b: &[u8], sound: &Sound) -> Vec<(u32, u32)> {
+        if sound.kind != SoundKind::Wave {
+            return Vec::new();
+        }
+        self.file(b, sound.file)
+            .and_then(|f| wave_table(f, b"CWSD", 0x6800).ok())
+            .unwrap_or_default()
     }
 
     /// Every wave of every wave archive, named for what plays it: the banks whose CBNK lists the
@@ -385,11 +458,7 @@ impl Archive {
                     }
                 }
                 SoundKind::Wave => {
-                    let waves = self
-                        .file(b, s.file)
-                        .and_then(|f| wave_table(f, b"CWSD", 0x6800).ok())
-                        .unwrap_or_default();
-                    for w in waves {
+                    for w in self.cwsd_waves(b, s) {
                         add(w, s.name.as_ref());
                     }
                 }
@@ -691,6 +760,7 @@ fn rebuild_group(
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_group_offsets(g: &[u8]) -> Vec<usize> {
     group_files(g, 0, g.len())
+        .map(|(e, _)| e)
         .expect("a valid group")
         .iter()
         .map(|e| e.at)
@@ -717,6 +787,7 @@ mod tests {
     fn spec() -> ArchiveSpec {
         ArchiveSpec {
             wave_archives: vec![warc(300, 200.0), warc(400, 300.0), warc(500, 400.0)],
+            extra_sounds: 0,
         }
     }
 
@@ -725,7 +796,7 @@ mod tests {
         let s = spec();
         let b = csar_bytes(&s);
         let a = read(&b).unwrap();
-        assert_eq!(a.sounds.len(), 3);
+        assert_eq!(a.sounds.len(), 4);
         assert_eq!(a.sounds[0].name.as_deref(), Some("SE_SEQ"));
         assert_eq!(a.sounds[0].kind, SoundKind::Sequence);
         assert_eq!(a.banks[0].name.as_deref(), Some("BANK_A"));
@@ -752,6 +823,56 @@ mod tests {
         );
         assert_eq!(waves[0].used_by, ["BANK_A", "SE_SEQ"]);
         assert!(waves[4].used_by.is_empty());
+    }
+
+    #[test]
+    fn sound_players_volumes_and_priorities() {
+        let b = csar_bytes(&spec());
+        let a = read(&b).unwrap();
+        let names: Vec<&str> = a.players.iter().filter_map(|p| p.name.as_deref()).collect();
+        assert_eq!(names, ["PLAYER_SE", "PLAYER_BGM"]);
+        assert_eq!(a.players[0].voices, 4);
+        let wave = &a.sounds[1];
+        assert_eq!(wave.name.as_deref(), Some("SE_WAVE"));
+        assert_eq!(index(wave.player), 0);
+        assert_eq!(wave.volume, Some(96));
+        assert_eq!(wave.priority, Some(64));
+        assert_eq!(wave.actor, Some(0));
+        let stream = &a.sounds[2];
+        assert_eq!(index(stream.player), 1);
+        assert_eq!((stream.volume, stream.priority), (Some(127), Some(32)));
+        // the wave sounds and the wave each plays
+        assert_eq!(a.sound_waves(&b, wave), [(1, 0)]);
+        assert_eq!(a.sound_waves(&b, &a.sounds[3]), [(1, 0)]);
+        assert!(a.sound_waves(&b, stream).is_empty());
+    }
+
+    #[test]
+    fn groups_embed_or_link_files() {
+        let b = csar_bytes(&spec());
+        let a = read(&b).unwrap();
+        let g: Vec<&str> = a.groups.iter().filter_map(|g| g.name.as_deref()).collect();
+        assert_eq!(g, ["GROUP_A", "GROUP_B"]);
+        assert!(a.groups[0].embeds(1) && !a.groups[0].links(1));
+        assert!(a.groups[1].links(1) && !a.groups[1].embeds(1));
+        assert_eq!(
+            (a.groups[0].embedded_count(), a.groups[0].linked_count()),
+            (2, 0)
+        );
+        assert_eq!(
+            (a.groups[1].embedded_count(), a.groups[1].linked_count()),
+            (0, 2)
+        );
+    }
+
+    #[test]
+    fn many_sounds_read() {
+        let mut s = spec();
+        s.extra_sounds = 1000;
+        let b = csar_bytes(&s);
+        let a = read(&b).unwrap();
+        assert_eq!(a.sounds.len(), 1004);
+        assert_eq!(a.sounds[1003].name.as_deref(), Some("SE_EXTRA_0999"));
     }
 
     fn check_replace(id: u32, new: &[u8]) {

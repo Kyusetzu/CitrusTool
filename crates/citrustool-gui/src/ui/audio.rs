@@ -599,7 +599,7 @@ fn play_button(ui: &mut Ui, p: &Palette, playing: bool) -> egui::Response {
 }
 
 /// Plays the selected item, or pauses it where it is: the next play goes on from there.
-fn toggle(pane: &mut AudioPane, player: &mut Player) {
+pub(super) fn toggle(pane: &mut AudioPane, player: &mut Player) {
     let Some(key) = pane.item().map(AudioItem::key) else {
         return;
     };

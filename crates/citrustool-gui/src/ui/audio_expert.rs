@@ -1,18 +1,21 @@
 //! The expert view of an audio file, in the file view's middle. A stream or a single wave has
-//! three tabs (Wave and stream, Spectrum and regions, File), which Ctrl Tab and Ctrl Shift Tab go
-//! through; a sound archive keeps its list of waves beside the chosen one.
+//! three tabs (Wave and stream, Spectrum and regions, File), a sound archive or a wave archive
+//! two (Sounds, File), which Ctrl Tab and Ctrl Shift Tab go through; the banner keeps its single
+//! view.
 
 use eframe::egui::{self, FontFamily, RichText, Ui};
 
 use super::audio::{
-    Marks, apply_buttons, choose_item, item_list, others_question, status_line, used_by, waveform,
+    Marks, apply_buttons, choose_item, item_list, others_question, status_line, toggle, used_by,
+    waveform,
 };
 use super::editor::primary_button;
 use super::expert::tab_bar;
 use super::texture_expert::{bytes_text, facts, heading};
-use super::{outlined, segmented};
-use crate::audio::{AudioPane, Listen, StreamTab, frequency_at, level_colour, listen};
+use super::{filled, not_yet, outlined, segmented};
+use crate::audio::{ArchiveTab, AudioPane, Listen, StreamTab, frequency_at, level_colour, listen};
 use crate::player::Player;
+use crate::sound_tree::{Detail, TreeLine, grouped};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::audio::{holder_word, loop_block_note, time};
 use citrustool::front::text::count;
@@ -204,8 +207,11 @@ pub(super) fn expert(
         return;
     };
     let tabbed = matches!(holder, Holder::Stream | Holder::Wave);
+    let archive = pane.open.as_ref().is_some_and(|o| o.tree.is_some());
     if tabbed {
         keys(ui, pane);
+    } else if archive && let Some(step) = super::expert::tab_step(ui) {
+        pane.archive_tab = pane.archive_tab.step(step);
     }
     let name = path.rsplit('/').next().unwrap_or(&path).to_string();
     ui.horizontal(|ui| {
@@ -218,8 +224,12 @@ pub(super) fn expert(
     });
     if !tabbed {
         pane.cancel_spectrum();
-        ui.add_space(8.0);
-        archive_view(ui, p, pane, player, changed);
+        if archive {
+            archive_tabs(ui, p, pane, player, changed);
+        } else {
+            ui.add_space(8.0);
+            archive_view(ui, p, pane, player, changed);
+        }
         return;
     }
     ui.add_space(4.0);
@@ -243,7 +253,7 @@ pub(super) fn expert(
                             .id_salt("audio-expert-detail")
                             .max_height(height)
                             .auto_shrink([false, true])
-                            .show(ui, |ui| expert_detail(ui, p, pane, player, changed));
+                            .show(ui, |ui| expert_detail(ui, p, pane, player, changed, true));
                     },
                 );
                 ui.separator();
@@ -288,8 +298,8 @@ fn keys(ui: &mut Ui, pane: &mut AudioPane) {
     }
 }
 
-/// A sound archive (its waves on the left, the chosen one on the right), a wave archive or the
-/// banner: today's expert view, until their own tabs come.
+/// The banner, or an archive whose tree does not read (its waves on the left, the chosen one on
+/// the right): the expert view of one wave.
 fn archive_view(
     ui: &mut Ui,
     p: &Palette,
@@ -325,10 +335,542 @@ fn archive_view(
                     .id_salt("audio-expert-detail")
                     .max_height(height)
                     .auto_shrink([false, true])
-                    .show(ui, |ui| expert_detail(ui, p, pane, player, changed));
+                    .show(ui, |ui| expert_detail(ui, p, pane, player, changed, true));
             },
         );
     });
+}
+
+/// The tree column's width in the Sounds tab.
+const TREE: f32 = 300.0;
+
+/// A sound archive's or a wave archive's tabs: Sounds and File.
+fn archive_tabs(
+    ui: &mut Ui,
+    p: &Palette,
+    pane: &mut AudioPane,
+    player: &mut Player,
+    changed: bool,
+) {
+    ui.add_space(4.0);
+    let tabs = ArchiveTab::ALL.map(|t| (t, t.label()));
+    if let Some(tab) = tab_bar(ui, p, &tabs, pane.archive_tab) {
+        pane.archive_tab = tab;
+    }
+    ui.add_space(6.0);
+    let height = ui.available_height() - 8.0;
+    match pane.archive_tab {
+        ArchiveTab::Sounds => {
+            let width = ui.available_width();
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(TREE.min(width * 0.4), height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| tree_column(ui, p, pane, player, height),
+                );
+                ui.separator();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("audio-sound-detail")
+                            .max_height(height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| sound_detail(ui, p, pane, player, changed));
+                    },
+                );
+            });
+        }
+        ArchiveTab::File => {
+            egui::ScrollArea::vertical()
+                .id_salt("audio-archive-file")
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| archive_file_tab(ui, p, pane));
+        }
+    }
+}
+
+/// A small triangle: pointing right when `folded`, down when not (the state in shape).
+fn fold_mark(ui: &mut Ui, p: &Palette, folded: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    let c = rect.center();
+    let points = if folded {
+        vec![
+            c + egui::vec2(-3.0, -4.0),
+            c + egui::vec2(3.0, 0.0),
+            c + egui::vec2(-3.0, 4.0),
+        ]
+    } else {
+        vec![
+            c + egui::vec2(-4.0, -2.0),
+            c + egui::vec2(4.0, -2.0),
+            c + egui::vec2(0.0, 3.0),
+        ]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(
+        points,
+        p.on_surface_variant,
+        egui::Stroke::NONE,
+    ));
+}
+
+/// The filter and the tree by kind: only the lines in view are drawn, the lines are worked out
+/// when the filter or a fold changes. Up and Down walk the rows, Right and Left open and close a
+/// wave archive.
+fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Player, height: f32) {
+    let Some(open) = pane.open.as_mut() else {
+        return;
+    };
+    ui.horizontal(|ui| {
+        let label = ui.label("Filter");
+        ui.add(
+            egui::TextEdit::singleline(&mut open.filter)
+                .hint_text("name")
+                .desired_width(f32::INFINITY),
+        )
+        .labelled_by(label.id);
+    });
+    let Some(tree) = open.tree.as_mut() else {
+        return;
+    };
+    tree.refresh(&open.filter);
+    let row_h = ui.spacing().interact_size.y;
+    let step_h = row_h + ui.spacing().item_spacing.y;
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(("audio-sound-tree", &open.path))
+        .max_height((height - 40.0).max(120.0))
+        .auto_shrink([false, true]);
+    // a row chosen by key out of view: scrolled to, a few rows from the top
+    if tree.focus_chosen
+        && let Some(line) = tree.chosen.and_then(|c| tree.line_of(c))
+        && !tree.drawn.contains(&line)
+    {
+        area = area.vertical_scroll_offset(line.saturating_sub(4) as f32 * step_h);
+    }
+    let (mut clicked, mut fold, mut focused, mut focus_given) = (None, None, false, false);
+    let mut drawn = 0..0;
+    let t = &*tree;
+    area.show_rows(ui, row_h, t.shown().len(), |ui, range| {
+        drawn = range.clone();
+        for line in &t.shown()[range] {
+            ui.horizontal(|ui| {
+                ui.set_height(row_h);
+                match *line {
+                    TreeLine::Kind(kind, n) => {
+                        let folded = t.folded(kind);
+                        fold_mark(ui, p, folded);
+                        let text = RichText::new(format!("{}, {}", kind.label(), grouped(n)))
+                            .family(FontFamily::Name(MEDIUM.into()));
+                        let r = ui
+                            .add(egui::Button::new(text).frame_when_inactive(false))
+                            .on_hover_text(if folded { "Show them" } else { "Fold them" });
+                        if r.clicked() {
+                            fold = Some(kind);
+                        }
+                    }
+                    TreeLine::Row(i) => {
+                        let row = &t.rows[i];
+                        ui.add_space(if row.child { 30.0 } else { 14.0 });
+                        if row.children > 0 {
+                            fold_mark(ui, p, !t.is_open(i));
+                        }
+                        let r = ui.selectable_label(t.chosen == Some(i), &row.name);
+                        if t.focus_chosen && t.chosen == Some(i) {
+                            r.request_focus();
+                            focus_given = true;
+                        }
+                        if r.has_focus() {
+                            focused = true;
+                            // the arrows walk the tree, not the focus
+                            ui.memory_mut(|m| {
+                                m.set_focus_lock_filter(
+                                    r.id,
+                                    egui::EventFilter {
+                                        horizontal_arrows: true,
+                                        vertical_arrows: true,
+                                        ..Default::default()
+                                    },
+                                );
+                            });
+                        }
+                        if r.clicked() {
+                            clicked = Some(i);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    tree.drawn = drawn;
+    if focus_given {
+        tree.focus_chosen = false;
+    }
+    if let Some(kind) = fold {
+        tree.fold(kind);
+    }
+    let mut chosen = None;
+    if let Some(i) = clicked {
+        if tree.chosen == Some(i) {
+            let open_now = tree.is_open(i);
+            tree.set_open(i, !open_now);
+        } else {
+            tree.set_open(i, true);
+            chosen = Some(i);
+        }
+    }
+    if focused {
+        let key = |k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+        let by = if key(egui::Key::ArrowDown) {
+            1
+        } else if key(egui::Key::ArrowUp) {
+            -1
+        } else {
+            0
+        };
+        if by != 0
+            && let Some(next) = tree.step(by)
+            && tree.chosen != Some(next)
+        {
+            chosen = Some(next);
+            tree.focus_chosen = true;
+        }
+        if let Some(c) = tree.chosen {
+            if key(egui::Key::ArrowRight) {
+                tree.set_open(c, true);
+            }
+            if key(egui::Key::ArrowLeft) {
+                tree.set_open(c, false);
+            }
+        }
+    }
+    let shown = tree.shown_rows();
+    let total = tree.rows.len();
+    ui.label(
+        RichText::new(format!(
+            "{} of {}",
+            grouped(shown),
+            count(total, "row", "rows")
+        ))
+        .small(),
+    );
+    let Some(c) = chosen else {
+        return;
+    };
+    tree.chosen = Some(c);
+    let item = tree.detail(&open.items).and_then(|d| d.item);
+    match item {
+        Some(i) => choose_item(pane, player, i),
+        // nothing on screen would stop what played
+        None => player.stop(),
+    }
+}
+
+/// The chosen row: its facts, groups and the sounds that play the same wave, with Play,
+/// Replace the wave, Save as WAV and Restore original for a wave, and the wave's edits.
+fn sound_detail(
+    ui: &mut Ui,
+    p: &Palette,
+    pane: &mut AudioPane,
+    player: &mut Player,
+    changed: bool,
+) {
+    let Some(open) = pane.open.as_mut() else {
+        return;
+    };
+    let Some(tree) = open.tree.as_mut() else {
+        return;
+    };
+    let Some(chosen) = tree.chosen else {
+        ui.label(
+            RichText::new("Choose a sound, a wave or a group on the left.")
+                .color(p.on_surface_variant),
+        );
+        return;
+    };
+    let name = tree
+        .rows
+        .get(chosen)
+        .map(|r| r.name.clone())
+        .unwrap_or_default();
+    let selected = open.selected;
+    let Some(d) = tree.detail(&open.items).cloned() else {
+        return;
+    };
+    ui.add(
+        egui::Label::new(
+            RichText::new(&name)
+                .family(FontFamily::Name(MEDIUM.into()))
+                .size(18.0),
+        )
+        .truncate(),
+    );
+    ui.add_space(4.0);
+    if ui.available_width() > 640.0 {
+        ui.columns(2, |c| {
+            sound_facts(&mut c[0], p, &d);
+            relations(&mut c[1], p, &d);
+        });
+    } else {
+        sound_facts(ui, p, &d);
+        ui.add_space(10.0);
+        relations(ui, p, &d);
+    }
+    let wave = d.item.filter(|&i| i == selected);
+    if wave.is_some() {
+        ui.add_space(8.0);
+        let key = pane.item().map(AudioItem::key);
+        let playing = player.playing().is_some_and(|(k, _)| Some(k) == key);
+        let (mut play, mut replace, mut save, mut restore) = (false, false, false, false);
+        ui.horizontal(|ui| {
+            play = ui
+                .add(filled(p, if playing { "Pause" } else { "Play" }))
+                .on_hover_text("Listen to the wave as the file holds it now")
+                .clicked();
+            replace = ui
+                .add(outlined(p, "Replace the wave"))
+                .on_hover_text(
+                    "Choose a WAV, FLAC, OGG or MP3: it keeps the wave's slot and ID, and the groups that embed it are rebuilt",
+                )
+                .clicked();
+            save = ui
+                .add(outlined(p, "Save as WAV"))
+                .on_hover_text("Write the wave as the file holds it now as a WAV file of your choice")
+                .clicked();
+            restore = ui
+                .add_enabled(changed, outlined(p, "Restore original"))
+                .on_hover_text("Put the whole file back as unpacked")
+                .on_disabled_hover_text("Nothing in this file has changed yet")
+                .clicked();
+        });
+        if play {
+            toggle(pane, player);
+        }
+        if replace {
+            let mut dialog =
+                rfd::FileDialog::new().add_filter("Audio", &citrustool_audio::decode::EXTENSIONS);
+            if let Some(dir) = pane.project.parent() {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(file) = dialog.pick_file() {
+                player.stop();
+                pane.replace_with(&file);
+            }
+        }
+        if save {
+            let stem = name.rsplit('/').next().unwrap_or(&name).to_string();
+            if let Some(out) = rfd::FileDialog::new()
+                .add_filter("WAV", &["wav"])
+                .set_file_name(format!("{stem}.wav"))
+                .save_file()
+            {
+                pane.save_wav(&out);
+            }
+        }
+        if restore {
+            player.stop();
+            pane.restore();
+        }
+        if let Some(err) = &player.error {
+            ui.label(RichText::new(format!("Cannot play: {err}")).color(p.warn));
+        }
+        status_line(ui, p, &pane.status);
+    }
+    if wave.is_some() {
+        ui.add_space(10.0);
+        egui::CollapsingHeader::new("Edit the wave")
+            .id_salt("audio-sound-edit")
+            .show(ui, |ui| expert_detail(ui, p, pane, player, changed, false));
+    }
+}
+
+/// A chosen row's facts, the pan as not read yet, and its note.
+fn sound_facts(ui: &mut Ui, p: &Palette, d: &Detail) {
+    egui::Grid::new("audio-sound-facts")
+        .num_columns(2)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            for (key, value) in &d.facts {
+                ui.label(RichText::new(*key).color(p.on_surface_variant));
+                ui.label(value);
+                ui.end_row();
+                if *key == "Volume" && d.pan {
+                    ui.label(RichText::new("Pan").color(p.on_surface_variant));
+                    not_yet(ui, p, "Not read yet");
+                    ui.end_row();
+                }
+            }
+        });
+    if let Some(note) = d.note {
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(note).color(p.on_surface_variant)).wrap());
+    }
+}
+
+/// A chosen row's groups, the sounds that play the same wave, and the wave's first bytes.
+fn relations(ui: &mut Ui, p: &Palette, d: &Detail) {
+    heading(ui, "In groups");
+    if d.groups.is_empty() {
+        ui.label(RichText::new("No group holds it.").color(p.on_surface_variant));
+    } else {
+        egui::Grid::new("audio-sound-groups")
+            .num_columns(2)
+            .spacing([16.0, 4.0])
+            .striped(true)
+            .show(ui, |ui| {
+                ui.label(RichText::new("Group").color(p.on_surface_variant));
+                ui.label(RichText::new("Load").color(p.on_surface_variant));
+                ui.end_row();
+                for (group, load) in &d.groups {
+                    ui.label(group);
+                    ui.label(*load);
+                    ui.end_row();
+                }
+            });
+    }
+    if !d.same_title.is_empty() {
+        ui.add_space(10.0);
+        heading(ui, d.same_title);
+        if d.same.is_empty() {
+            if let Some(none) = d.same_none {
+                ui.label(RichText::new(none).color(p.on_surface_variant));
+            }
+        } else {
+            egui::Grid::new("audio-sound-same")
+                .num_columns(2)
+                .spacing([16.0, 4.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Sound").color(p.on_surface_variant));
+                    ui.label(RichText::new("Volume").color(p.on_surface_variant));
+                    ui.end_row();
+                    for (sound, volume) in &d.same {
+                        ui.label(sound);
+                        ui.label(volume);
+                        ui.end_row();
+                    }
+                });
+            if d.same_more > 0 {
+                ui.label(
+                    RichText::new(format!("and {} more", grouped(d.same_more)))
+                        .small()
+                        .color(p.on_surface_variant),
+                );
+            }
+        }
+    }
+    if let Some((_, head)) = &d.wave {
+        ui.add_space(10.0);
+        heading(ui, "Bytes, start of the wave");
+        hex_lines(ui, head, 8, 4);
+    }
+}
+
+/// The File tab of a sound archive or a wave archive: sections and what they hold, the counts
+/// per kind, what writing back keeps, and the first bytes.
+fn archive_file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
+    archive_file_facts(ui, p, pane);
+    ui.add_space(10.0);
+    heading(ui, "WAV folder");
+    transfer(ui, p, pane);
+}
+
+fn archive_file_facts(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
+    let Some(open) = pane.open.as_ref() else {
+        return;
+    };
+    let Some(file) = open.file.as_ref() else {
+        ui.label(RichText::new("This file cannot be read.").color(p.warn));
+        return;
+    };
+    let tree = open.tree.as_ref();
+    let head = &file.head;
+    let header = {
+        let magic = head
+            .get(..4)
+            .filter(|m| m.iter().all(u8::is_ascii_graphic))
+            .map_or("no magic".into(), |m| {
+                String::from_utf8_lossy(m).into_owned()
+            });
+        match head.get(8..12) {
+            Some(v) => format!(
+                "{magic}, v0x{:08X}",
+                u32::from_le_bytes([v[0], v[1], v[2], v[3]])
+            ),
+            None => magic,
+        }
+    };
+    heading(ui, "Sections");
+    egui::Grid::new("audio-archive-sections")
+        .num_columns(4)
+        .spacing([16.0, 4.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for title in ["Section", "Offset", "Size", "Holds"] {
+                ui.label(RichText::new(title).color(p.on_surface_variant));
+            }
+            ui.end_row();
+            for s in &file.sections {
+                ui.label(RichText::new(&s.name).monospace());
+                ui.label(format!("0x{:X}", s.offset));
+                ui.label(format!("0x{:X}, {}", s.size, bytes_text(s.size)));
+                let holds = if s.name == "Header" {
+                    Some(header.clone())
+                } else {
+                    tree.and_then(|t| t.holds(&s.name))
+                };
+                ui.label(holds.unwrap_or_default());
+                ui.end_row();
+            }
+        });
+    ui.add_space(10.0);
+    heading(ui, "Counts");
+    let counts: Vec<(&str, String)> = tree
+        .map(|t| t.file_counts())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(what, n)| (what, grouped(n)))
+        .collect();
+    facts(ui, p, "audio-archive-counts", &counts);
+    ui.add_space(10.0);
+    heading(ui, "Writing back");
+    let line = if open.holder == Holder::Archive {
+        "IDs never change; a replaced wave keeps its slot; groups that embed it are rebuilt."
+    } else {
+        "IDs never change; a replaced wave keeps its slot."
+    };
+    ui.add(egui::Label::new(line).wrap());
+    ui.add_space(10.0);
+    heading(ui, "Bytes, start of file");
+    hex_lines(ui, head, 16, 8);
+}
+
+/// Up to `rows` lines of `per` bytes as hex and ASCII.
+fn hex_lines(ui: &mut Ui, bytes: &[u8], per: usize, rows: usize) {
+    for (n, line) in bytes.chunks(per).take(rows).enumerate() {
+        let hex: Vec<String> = line.iter().map(|b| format!("{b:02X}")).collect();
+        let text: String = line
+            .iter()
+            .map(|&b| {
+                if b.is_ascii_graphic() || b == b' ' {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        ui.label(
+            RichText::new(format!(
+                "{:04X}  {:<w$}  {text}",
+                n * per,
+                hex.join(" "),
+                w = per * 3 - 1
+            ))
+            .monospace()
+            .size(11.0),
+        );
+    }
 }
 
 fn expert_detail(
@@ -337,6 +879,7 @@ fn expert_detail(
     pane: &mut AudioPane,
     player: &mut Player,
     changed: bool,
+    whole_file: bool,
 ) {
     let Some(item) = pane.item().cloned() else {
         return;
@@ -574,7 +1117,7 @@ fn expert_detail(
                 "Replace the item with a WAV, FLAC, OGG or MP3: converted to its rate and channels",
             )
             .clicked();
-        if changed {
+        if changed && whole_file {
             restore = ui
                 .add(outlined(p, "Restore original"))
                 .on_hover_text("Put the whole file back as unpacked")
@@ -595,8 +1138,10 @@ fn expert_detail(
     if let Some(err) = &player.error {
         ui.label(RichText::new(format!("Cannot play: {err}")).color(p.warn));
     }
-    ui.add_space(6.0);
-    transfer(ui, p, pane);
+    if whole_file {
+        ui.add_space(6.0);
+        transfer(ui, p, pane);
+    }
     if reset && let Some(open) = pane.open.as_mut() {
         open.form = None;
     }
@@ -690,19 +1235,6 @@ fn level_line(name: &str, l: &Levels) -> String {
         db_text(l.peak_db),
         db_text(l.rms_db)
     )
-}
-
-/// "14,336".
-fn grouped(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// Whether a loop start written at `start` (counted from the trim start) lies on a block of
@@ -1111,7 +1643,10 @@ fn writing_back(stream: bool) -> &'static str {
 /// The File tab: sections, blocks and seek table, header, what writing back keeps, what plays
 /// the file, and its first bytes.
 fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
-    let looking = pane.played_by(threads).is_none();
+    let played = pane
+        .played_by(threads)
+        .map(|r| r.map(<[String]>::to_vec).map_err(str::to_string));
+    let looking = played.is_none();
     if looking {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(50));
@@ -1210,41 +1745,30 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
     ui.add(egui::Label::new(writing_back(stream)).wrap());
     ui.add_space(10.0);
     heading(ui, "Played by");
-    let played = open.played.as_deref().unwrap_or_default();
-    if looking {
-        ui.label(RichText::new("Looking for what plays it…").color(p.on_surface_variant));
-    } else if played.is_empty() {
-        let line = if stream {
-            "No sound archive in this project names this stream."
-        } else {
-            "Nothing in this project is known to play this wave."
-        };
-        ui.label(RichText::new(line).color(p.on_surface_variant));
-    } else {
-        for who in played {
-            ui.label(who);
+    match &played {
+        None => {
+            ui.label(RichText::new("Looking for what plays it…").color(p.on_surface_variant));
+        }
+        Some(Err(why)) => {
+            ui.label(RichText::new(why).color(p.warn));
+        }
+        Some(Ok(list)) if list.is_empty() => {
+            let line = if stream {
+                "No sound archive in this project names this stream."
+            } else {
+                "Nothing in this project is known to play this wave."
+            };
+            ui.label(RichText::new(line).color(p.on_surface_variant));
+        }
+        Some(Ok(list)) => {
+            for who in list {
+                ui.label(who);
+            }
         }
     }
     ui.add_space(10.0);
     heading(ui, "Bytes, start of file");
-    for (n, line) in head.chunks(16).take(8).enumerate() {
-        let hex: Vec<String> = line.iter().map(|b| format!("{b:02X}")).collect();
-        let text: String = line
-            .iter()
-            .map(|&b| {
-                if b.is_ascii_graphic() || b == b' ' {
-                    b as char
-                } else {
-                    '.'
-                }
-            })
-            .collect();
-        ui.label(
-            RichText::new(format!("{:04X}  {:<47}  {text}", n * 16, hex.join(" ")))
-                .monospace()
-                .size(11.0),
-        );
-    }
+    hex_lines(ui, head, 16, 8);
 }
 
 #[cfg(test)]
@@ -1299,14 +1823,15 @@ mod tests {
         h.get_by_label("Wave and stream").click();
         h.run();
         assert_eq!(tab(&h), StreamTab::Wave);
-        // a sound archive keeps its list and has no stream tabs
+        // a sound archive has its own tabs
         h.get_by_label("Simple").click();
         h.run();
         h.get_by_label("game.bcsar").click();
         h.run();
         expert(&mut h);
         assert!(h.query_by_label("Spectrum and regions").is_none());
-        h.get_by_label("6 of 6 items");
+        h.get_by_label("Sounds");
+        h.get_by_label("Waves, 2");
     }
 
     #[test]
@@ -1816,6 +2341,328 @@ mod tests {
         assert!(h.query_by_label_contains("stored channels").is_none());
     }
 
+    /// game.bcsar (with `extra` more wave sounds) in the expert view of a 1440 × 900 window.
+    fn archive_expert(f: &Fixture, extra: usize) -> H {
+        use citrustool_audio::testing::{ARCHIVE, ArchiveSpec, csar_bytes, cwar_bytes};
+        super::super::audio::tests::with_audio(f);
+        let project = f.dir.path().join("project");
+        let wave = |len| {
+            citrustool_audio::cwav::write(
+                0x0201_0000,
+                16_000,
+                &[citrustool_audio::testing::tone(len, 16_000, 300.0, 9000.0)],
+                None,
+            )
+            .unwrap()
+        };
+        let warc = |len| cwar_bytes(&[wave(len), wave(len + 100)]);
+        let bytes = csar_bytes(&ArchiveSpec {
+            wave_archives: vec![warc(300), warc(400), warc(500)],
+            extra_sounds: extra,
+        });
+        std::fs::write(project.join(ARCHIVE), bytes).unwrap();
+        std::fs::write(project.join(WAR), warc(200)).unwrap();
+        let mut h = super::super::tests::harness(super::super::tests::state_at(f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        // tall enough for the whole small tree
+        h.set_size(egui::vec2(1440.0, 1200.0));
+        h.run();
+        h.get_by_label("game.bcsar").click();
+        h.run();
+        expert(&mut h);
+        h
+    }
+
+    const WAR: &str = "0000/romfs/Sound/menu.bcwar";
+
+    fn chosen_item(h: &H) -> citrustool_audio::project::AudioItem {
+        h.state().audio_panes[0].item().unwrap().clone()
+    }
+
+    #[test]
+    fn tree_by_kind_with_counts() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        h.get_by_label("Sounds");
+        h.get_by_label("File");
+        assert!(h.query_by_label("Spectrum and regions").is_none());
+        for heading in [
+            "Streams, 1",
+            "Waves, 2",
+            "Sequences, 1",
+            "Banks, 1",
+            "Wave archives, 3",
+            "Groups, 2",
+            "Players, 2",
+        ] {
+            h.get_by_label(heading);
+        }
+        for row in [
+            "STRM_X",
+            "SE_WAVE",
+            "SE_WAVE_LOUD",
+            "SE_SEQ",
+            "BANK_A",
+            "BANK_A, 2 waves",
+            "SE_WAVE, 2 waves",
+            "WARC_2, 2 waves",
+            "GROUP_A, 2 items",
+            "GROUP_B, 2 items",
+            "PLAYER_SE",
+            "PLAYER_BGM",
+        ] {
+            h.get_by_label(row);
+        }
+        // a kind folds and unfolds
+        h.get_by_label("Waves, 2").click();
+        h.run();
+        assert!(h.query_by_label("SE_WAVE_LOUD").is_none());
+        h.get_by_label("Waves, 2").click();
+        h.run();
+        h.get_by_label("SE_WAVE_LOUD");
+        // a wave archive opens on its waves
+        assert!(h.query_by_label("SE_WAVE/001").is_none());
+        h.get_by_label("SE_WAVE, 2 waves").click();
+        h.run();
+        h.get_by_label("SE_WAVE/001");
+        // the filter shows what matches, with its count
+        h.get_by_label("Filter").focus();
+        h.run();
+        h.get_by_label("Filter").type_text("loud");
+        h.run();
+        h.get_by_label("Waves, 1");
+        h.get_by_label("SE_WAVE_LOUD");
+        assert!(h.query_by_label("STRM_X").is_none());
+        assert!(h.query_by_label("Streams, 1").is_none());
+    }
+
+    #[test]
+    fn sound_details_and_groups() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        h.get_by_label("SE_WAVE").click();
+        h.run();
+        for fact in [
+            "0x01000001",
+            "wave sound",
+            "PLAYER_SE, 4 voices",
+            "96 / 127",
+            "CWAV, SE_WAVE #0",
+            "In groups",
+            "GROUP_A",
+            "embedded",
+            "GROUP_B",
+            "link",
+        ] {
+            h.get_by_label(fact);
+        }
+        h.get_by_label("Priority");
+        h.get_by_label("Pan");
+        h.get_by_label("Not read yet");
+        // Play, Replace and Save act on the wave the sound plays
+        assert_eq!(chosen_item(&h).wave, Some((1, 0)));
+        h.get_by_label("Replace the wave");
+        h.get_by_label("Save as WAV");
+        h.get_by_label("Play").click();
+        h.run();
+        assert_eq!(
+            h.state().player.playing().map(|(k, _)| k),
+            Some(chosen_item(&h).key())
+        );
+        // a stream sound names its stream and plays nothing here
+        h.get_by_label("STRM_X").click();
+        h.run();
+        assert!(h.state().player.playing().is_none());
+        h.get_by_label("stream sound");
+        h.get_by_label("PLAYER_BGM, 1 voice");
+        h.get_by_label("stream/x.bcstm");
+        h.get_by_label_contains("a file of its own");
+        assert!(h.query_by_label("Replace the wave").is_none());
+        // a player, a group
+        h.get_by_label("PLAYER_SE").click();
+        h.run();
+        h.get_by_label("0x04000000");
+        h.get_by_label("GROUP_B, 2 items").click();
+        h.run();
+        h.get_by_label("0x06000001");
+        h.get_by_label("2 files");
+    }
+
+    #[test]
+    fn same_wave_list() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        h.get_by_label("SE_WAVE").click();
+        h.run();
+        h.get_by_label("Uses the same wave");
+        h.get_by_label("110");
+        // the tree's row comes first
+        h.get_all_by_label("SE_WAVE_LOUD").next().unwrap().click();
+        h.run();
+        h.get_by_label("Uses the same wave");
+        h.get_by_label("96");
+        // a wave in a wave archive lists the sounds that play it
+        h.get_by_label("SE_WAVE, 2 waves").click();
+        h.run();
+        h.get_by_label("SE_WAVE/000").click();
+        h.run();
+        h.get_by_label("Sounds that play it");
+        h.get_by_label("96");
+        h.get_by_label("110");
+        assert_eq!(chosen_item(&h).wave, Some((1, 0)));
+        // a wave nothing plays says so
+        h.get_by_label("SE_WAVE/001").click();
+        h.run();
+        h.get_by_label("No sound plays this wave.");
+    }
+
+    #[test]
+    fn replace_wave_keeps_id_and_slot() {
+        use citrustool_audio::csar;
+        use citrustool_audio::testing::ARCHIVE;
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        let path = f.dir.path().join("project").join(ARCHIVE);
+        let before = std::fs::read(&path).unwrap();
+        h.get_by_label("SE_WAVE").click();
+        h.run();
+        h.get_by_label("Edit the wave").click();
+        h.run();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "nothing written before the click"
+        );
+        let wav = f.dir.path().join("new.wav");
+        let c = citrustool_audio::testing::tone(9000, 22_050, 500.0, 8000.0);
+        std::fs::write(&wav, citrustool_audio::wav::write(22_050, &[c], None)).unwrap();
+        // what the button does once the file is picked
+        h.state_mut().audio_panes[0].replace_with(&wav);
+        h.run();
+        let after = std::fs::read(&path).unwrap();
+        assert_ne!(after, before);
+        let (a, b) = (csar::read(&before).unwrap(), csar::read(&after).unwrap());
+        let names = |x: &csar::Archive| -> Vec<Option<String>> {
+            x.sounds.iter().map(|s| s.name.clone()).collect()
+        };
+        // every ID (its place in the tables) and the sound's wave stay
+        assert_eq!(names(&a), names(&b));
+        assert_eq!(b.sound_waves(&after, &b.sounds[1]), [(1, 0)]);
+        // the wave archive changed in the group that embeds it, the other files kept their bytes
+        let warc = |x: &csar::Archive, bytes: &[u8]| {
+            x.file(bytes, x.wave_archives[1].file).unwrap().to_vec()
+        };
+        assert_ne!(warc(&a, &before), warc(&b, &after));
+        for id in [0u32, 2, 3, 6] {
+            assert_eq!(a.file(&before, id), b.file(&after, id), "file {id}");
+        }
+        // the wave keeps its slot: wave 0 of the archive, the second one untouched
+        let waves_of = |bytes: &[u8]| citrustool_audio::cwar::waves(bytes).unwrap();
+        let (old, new) = (warc(&a, &before), warc(&b, &after));
+        assert_eq!(waves_of(&old).len(), waves_of(&new).len());
+        let second = |w: &[u8]| {
+            let (at, size) = waves_of(w)[1];
+            w[at..at + size].to_vec()
+        };
+        assert_eq!(second(&old), second(&new));
+        // the view stays on the sound
+        assert_eq!(chosen_item(&h).wave, Some((1, 0)));
+        h.get_by_label("CWAV, SE_WAVE #0");
+        h.get_by_label_contains("Replaced SE_WAVE/000");
+    }
+
+    #[test]
+    fn file_tab_sections() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        ctrl_tab(&mut h, false);
+        for label in [
+            "Sections",
+            "Header",
+            "STRG",
+            "INFO",
+            "FILE",
+            "names",
+            "sounds, banks, players, groups",
+            "3 wave archives, 1 bank",
+            "Counts",
+            "IDs never change; a replaced wave keeps its slot; groups that embed it are rebuilt.",
+            "Bytes, start of file",
+        ] {
+            h.get_by_label(label);
+        }
+        h.get_by_label("CSAR, v0x02030000");
+        // the counts per kind
+        h.get_by_label("Wave sounds");
+        h.get_by_label("Players");
+        // Ctrl Tab goes back
+        ctrl_tab(&mut h, false);
+        h.get_by_label("Waves, 2");
+        // a wave archive of its own
+        h.get_by_label("Simple").click();
+        h.run();
+        h.get_by_label("menu.bcwar").click();
+        h.run();
+        expert(&mut h);
+        h.get_by_label("Waves, 2");
+        h.get_by_label("menu/001").click();
+        h.run();
+        h.get_by_label("CWAV, #1");
+        ctrl_tab(&mut h, true);
+        h.get_by_label("IDs never change; a replaced wave keeps its slot.");
+        h.get_by_label("2 waves");
+    }
+
+    #[test]
+    fn tree_keyboard_and_large_archive_smooth() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 1000);
+        h.get_by_label("Waves, 1,002");
+        // the rows are drawn as far as they show, not all 1,002
+        let drawn = h.query_all_by_label_contains("SE_EXTRA_").count();
+        assert!(drawn > 5 && drawn < 80, "{drawn} rows drawn");
+        let builds = |h: &H| {
+            h.state().audio_panes[0]
+                .open
+                .as_ref()
+                .unwrap()
+                .tree
+                .as_ref()
+                .unwrap()
+                .builds
+        };
+        let at_start = builds(&h);
+        for _ in 0..5 {
+            h.run();
+        }
+        assert_eq!(
+            builds(&h),
+            at_start,
+            "the tree is not worked out every frame"
+        );
+        // the keys walk the rows, and the view follows
+        h.get_by_label("SE_WAVE").click();
+        h.run();
+        h.get_all_by_label("SE_WAVE").next().unwrap().focus();
+        h.run();
+        for _ in 0..30 {
+            h.key_press(egui::Key::ArrowDown);
+            h.run();
+        }
+        h.run();
+        use egui_kittest::kittest::NodeT;
+        let row = h.get_all_by_label("SE_EXTRA_0028").next().unwrap();
+        assert!(row.accesskit_node().is_focused(), "the row has the focus");
+        // sound 32: SE_SEQ, SE_WAVE, STRM_X and SE_WAVE_LOUD come first
+        h.get_by_label("0x01000020");
+        h.key_press(egui::Key::ArrowUp);
+        h.run();
+        h.run();
+        h.get_by_label("0x0100001F");
+        assert_eq!(builds(&h), at_start, "moving does not work it out again");
+    }
+
     #[test]
     #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
     fn renders_the_stream_expert_tabs() {
@@ -1855,6 +2702,46 @@ mod tests {
         h.render()
             .unwrap()
             .save(dir.join("stage6-audio-expert-spectrum-light.png"))
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_sound_archive_tabs() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let f = fixture();
+        super::super::audio::tests::with_audio(&f);
+        let mut state = super::super::tests::state_at(&f, "project/");
+        state.theme = egui::ThemePreference::Dark;
+        state.sync_form();
+        state.open_files(Some(citrustool_audio::testing::ARCHIVE.into()));
+        state.tick();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
+            })
+            .build_ui_state(
+                |ui, state: &mut crate::state::GuiState| super::super::draw(ui, state),
+                state,
+            );
+        h.run();
+        expert(&mut h);
+        h.get_by_label("SE_WAVE").click();
+        h.run();
+        h.run();
+        h.render()
+            .unwrap()
+            .save(dir.join("stage6-archive-expert-sounds.png"))
+            .unwrap();
+        ctrl_tab(&mut h, false);
+        h.run();
+        h.render()
+            .unwrap()
+            .save(dir.join("stage6-archive-expert-file.png"))
             .unwrap();
     }
 

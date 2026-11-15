@@ -260,6 +260,28 @@ pub fn cgrp_bytes(files: &[(u32, &[u8])]) -> Vec<u8> {
     )
 }
 
+/// A group (CGRP) that lists `files` (IDs) without embedding them.
+pub fn cgrp_links(files: &[u32]) -> Vec<u8> {
+    let entries: Vec<(u16, Vec<u8>)> = files
+        .iter()
+        .map(|id| {
+            let mut e = vec![0u8; 16];
+            put_u32(&mut e, 0, *id);
+            e[4..6].copy_from_slice(&0x1F00u16.to_le_bytes());
+            put_u32(&mut e, 8, u32::MAX);
+            (0x7900, e)
+        })
+        .collect();
+    let info = named_block(b"INFO", 8, &ref_table(&entries));
+    let file = named_block(b"FILE", 8, &[0u8; 8]);
+    let ex = named_block(b"INFX", 8, &[0u8; 8]);
+    container(
+        b"CGRP",
+        0x0101_0000,
+        &[(0x7800, info), (0x7801, file), (0x7802, ex)],
+    )
+}
+
 /// A CWSD whose wave table names `waves` (wave archive ID, index).
 pub fn cwsd_bytes(waves: &[(u32, u32)]) -> Vec<u8> {
     wave_table_file(b"CWSD", 0x6800, waves)
@@ -292,24 +314,44 @@ pub struct ArchiveSpec {
     /// Wave archives' CWARs: the first is embedded in the group and its own file entry points
     /// into the group (as in ACNL); the second lives only in the group; the rest stand alone.
     pub wave_archives: Vec<Vec<u8>>,
+    /// More wave sounds ("SE_EXTRA_0000", …) playing SE_WAVE's CWSD, for large archives.
+    pub extra_sounds: usize,
 }
 
 /// A sound archive: a sequence "SE_SEQ" playing bank "BANK_A" (wave archive 0), a wave sound
-/// "SE_WAVE" whose CWSD plays wave archive 1, a stream sound naming `stream/x.bcstm`, and group
-/// "GROUP_A" embedding wave archives 0 and 1.
+/// "SE_WAVE" whose CWSD plays wave archive 1, a stream sound "STRM_X" naming `stream/x.bcstm`, a
+/// wave sound "SE_WAVE_LOUD" playing the same CWSD, group "GROUP_A" embedding wave archives 0
+/// and 1, group "GROUP_B" linking wave archive 1 and the CWSD, and players "PLAYER_SE" (4 voices)
+/// and "PLAYER_BGM" (1 voice).
 pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
-    let names = ["SE_SEQ", "BANK_A", "SE_WAVE", "GROUP_A", "STRM_X"];
+    let mut names: Vec<String> = [
+        "SE_SEQ",
+        "BANK_A",
+        "SE_WAVE",
+        "GROUP_A",
+        "STRM_X",
+        "PLAYER_SE",
+        "PLAYER_BGM",
+        "SE_WAVE_LOUD",
+        "GROUP_B",
+    ]
+    .map(String::from)
+    .to_vec();
+    names.extend((0..spec.extra_sounds).map(|i| format!("SE_EXTRA_{i:04}")));
     let w = &spec.wave_archives;
     assert!(w.len() >= 2);
-    // file IDs: 0 = warc 0, 1 = warc 1, 2 = CWSD, 3 = bank, 4 = group, 5 = stream, 6.. = warcs 2..
+    // file IDs: 0 = warc 0, 1 = warc 1, 2 = CWSD, 3 = bank, 4 = group, 5 = stream, 6.. = warcs
+    // 2.., then group B
     let cwsd = cwsd_bytes(&[(0x0500_0001, 0)]);
     let bank = cbnk_bytes(&[(0x0500_0000, 0), (0x0500_0000, 1)]);
     // wave archive 1 comes first, so resizing it moves wave archive 0 inside the group
     let group = cgrp_bytes(&[(1, &w[1]), (0, &w[0])]);
+    let group_b = cgrp_links(&[1, 2]);
     let mut top: Vec<&[u8]> = vec![&cwsd, &bank, &group];
     for extra in &w[2..] {
         top.push(extra);
     }
+    top.push(&group_b);
     let (payload, at) = pack(&top);
     // where warc 0 lies inside the group, from FILE + 8
     let inner = crate::csar::test_group_offsets(&group);
@@ -340,13 +382,22 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
     for (i, extra) in w[2..].iter().enumerate() {
         files.push(file_entry(Some((at[3 + i], extra.len()))));
     }
-    let sound = |file: u32, kind: u16, name: u32, detail: Vec<u8>| -> (u16, Vec<u8>) {
-        let mut e = vec![0u8; 0x1C];
+    let group_b_file = files.len() as u32;
+    files.push(file_entry(Some((at[top.len() - 1], group_b.len()))));
+    // file, kind, name, player, volume, priority; flags: name, pan, priority and actor player
+    let sound = |(file, kind, name, player, volume, priority): (u32, u16, u32, u32, u8, u8),
+                 detail: Vec<u8>|
+     -> (u16, Vec<u8>) {
+        let mut e = vec![0u8; 0x24];
         put_u32(&mut e, 0, file);
+        put_u32(&mut e, 4, 0x0400_0000 | player);
+        e[8] = volume;
         e[0xC..0xE].copy_from_slice(&kind.to_le_bytes());
-        put_u32(&mut e, 0x10, 0x1C);
-        put_u32(&mut e, 0x14, 1);
+        put_u32(&mut e, 0x10, 0x24);
+        put_u32(&mut e, 0x14, 0b111);
         put_u32(&mut e, 0x18, name);
+        put_u32(&mut e, 0x1C, 1);
+        e[0x20] = priority;
         e.extend(detail);
         (0x2200, e)
     };
@@ -358,11 +409,23 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
         d.extend_from_slice(&0x0300_0000u32.to_le_bytes());
         d
     };
-    let sounds = ref_table(&[
-        sound(0x0400_0000, 0x2203, 0, seq_detail),
-        sound(2, 0x2202, 2, vec![0u8; 8]),
-        sound(5, 0x2201, 4, vec![0u8; 8]),
-    ]);
+    let mut sounds = vec![
+        sound((0x0400_0000, 0x2203, 0, 0, 100, 64), seq_detail),
+        sound((2, 0x2202, 2, 0, 96, 64), vec![0u8; 8]),
+        sound((5, 0x2201, 4, 1, 127, 32), vec![0u8; 8]),
+        sound((2, 0x2202, 7, 0, 110, 70), vec![0u8; 8]),
+    ];
+    for i in 0..spec.extra_sounds {
+        sounds.push(sound((2, 0x2202, 9 + i as u32, 0, 80, 64), vec![0u8; 8]));
+    }
+    let sounds = ref_table(&sounds);
+    let players = ref_table(&[(4u32, 5u32), (1, 6)].map(|(voices, name)| {
+        let mut e = vec![0u8; 0xC];
+        put_u32(&mut e, 0, voices);
+        put_u32(&mut e, 4, 1);
+        put_u32(&mut e, 8, name);
+        (0x2209, e)
+    }));
     let banks = {
         let mut e = vec![0u8; 0x14];
         put_u32(&mut e, 0, 3);
@@ -388,13 +451,13 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
             })
             .collect::<Vec<_>>(),
     );
-    let groups = {
+    let groups = ref_table(&[(4, 3), (group_b_file, 8)].map(|(file, name)| {
         let mut e = vec![0u8; 0xC];
-        put_u32(&mut e, 0, 4);
+        put_u32(&mut e, 0, file);
         put_u32(&mut e, 4, 1);
-        put_u32(&mut e, 8, 3);
-        ref_table(&[(0x2208, e)])
-    };
+        put_u32(&mut e, 8, name);
+        (0x2208, e)
+    }));
     let files = ref_table(&files);
     let empty = ref_table(&[]);
     let tables: [(u16, &Vec<u8>); 8] = [
@@ -403,7 +466,7 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
         (0x2101, &banks),
         (0x2103, &warcs),
         (0x2105, &groups),
-        (0x2102, &empty),
+        (0x2102, &players),
         (0x2106, &files),
         (0x220B, &empty),
     ];
@@ -478,6 +541,7 @@ pub fn sample_project() -> tempfile::TempDir {
         ARCHIVE,
         &csar_bytes(&ArchiveSpec {
             wave_archives: vec![sample_warc(300), sample_warc(400), sample_warc(500)],
+            extra_sounds: 0,
         }),
     );
     write("0000/romfs/notes.txt", b"x");
