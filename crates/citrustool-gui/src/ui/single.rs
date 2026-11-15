@@ -1467,6 +1467,9 @@ mod tests {
                 crate::text::ExpertTab::Languages,
                 "stage4-text-languages.png",
             ),
+            (crate::text::ExpertTab::Tags, "stage4-text-tags.png"),
+            (crate::text::ExpertTab::Limits, "stage4-text-limits.png"),
+            (crate::text::ExpertTab::Format, "stage4-text-format.png"),
         ] {
             if let Some(pane) = h.state_mut().text_pane() {
                 if let Some(open) = pane.open.as_mut() {
@@ -1475,9 +1478,15 @@ mod tests {
                         "Hello there, {player_nickname}!\nHow are you {color:2}today{color:65535}?"
                             .into(),
                     );
+                    // a line too wide and a page too long, for the Limits tab
+                    open.drafts.insert(
+                        (1, 1),
+                        "Adios, adios, adios, adios, adios, adios, adios\na\nb\nc".into(),
+                    );
                 }
                 pane.view.tab = tab;
                 pane.view.sort = (crate::text::Column::Size, true);
+                pane.view.tag_selected = Some((0, 3));
             }
             h.run();
             h.render().unwrap().save(dir.join(png)).unwrap();

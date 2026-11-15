@@ -192,7 +192,8 @@ impl Profile {
         number.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
     }
 
-    fn all_tags(&self) -> impl Iterator<Item = &TagName> {
+    /// The profile's tag names, then the generic ones (a game's own first where both name one).
+    pub fn all_tags(&self) -> impl Iterator<Item = &TagName> {
         let generic = if self.is_generic() {
             None
         } else {

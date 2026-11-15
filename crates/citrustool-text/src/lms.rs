@@ -244,6 +244,27 @@ struct Section {
     padded: bool,
 }
 
+/// An MSBT's header: magic, byte order mark, encoding byte (0 UTF-8 or one byte per
+/// character, 1 UTF-16), version, section count and the file size it states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderInfo {
+    pub magic: [u8; 8],
+    pub bom: [u8; 2],
+    pub encoding: u8,
+    pub version: u8,
+    pub section_count: u16,
+    pub file_size: u32,
+}
+
+/// The slot of `label` in a label hash table of `slots` slots, as LibMessageStudio finds it:
+/// `h = h * 0x492 + byte` over the label's bytes (wrapping), then `h mod slots` (0 without slots).
+pub fn label_hash(label: &str, slots: u32) -> u32 {
+    let h = label.bytes().fold(0u32, |h, b| {
+        h.wrapping_mul(0x492).wrapping_add(u32::from(b))
+    });
+    h.checked_rem(slots).unwrap_or(0)
+}
+
 /// One MSBT.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Msbt {
@@ -295,6 +316,34 @@ impl Msbt {
             }
         }
         out
+    }
+
+    /// The header as [`Msbt::to_bytes`] writes it (the file size with the edits).
+    pub fn header_info(&self) -> HeaderInfo {
+        let mut magic = [0u8; 8];
+        magic.copy_from_slice(&self.header[..8]);
+        let bytes = self.to_bytes();
+        HeaderInfo {
+            magic,
+            bom: [self.header[8], self.header[9]],
+            encoding: self.header[0x0C],
+            version: self.header[0x0D],
+            section_count: read_u16(&self.header, 0x0E).unwrap_or(0),
+            file_size: read_u32(&bytes, 0x12).unwrap_or(0),
+        }
+    }
+
+    /// The data of the first section `magic`, as read.
+    pub fn section_data(&self, magic: &[u8; 4]) -> Option<&[u8]> {
+        self.sections
+            .iter()
+            .find(|s| &s.magic == magic)
+            .map(|s| s.data.as_slice())
+    }
+
+    /// The number of slots of the label hash table (LBL1), if the file has one.
+    pub fn label_slots(&self) -> Option<u32> {
+        read_u32(self.section_data(b"LBL1")?, 0)
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Msbt, TextError> {

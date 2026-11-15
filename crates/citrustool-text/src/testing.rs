@@ -40,11 +40,7 @@ pub fn text(text: &str) -> Vec<u8> {
 }
 
 /// The LMS label hash, as the games compute it.
-pub fn label_hash(name: &str, slots: u32) -> u32 {
-    name.bytes().fold(0u32, |h, b| {
-        h.wrapping_mul(0x492).wrapping_add(u32::from(b))
-    }) % slots
-}
+pub use crate::lms::label_hash;
 
 fn section(out: &mut Vec<u8>, magic: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(magic);

@@ -262,3 +262,45 @@ fn sections_say_where_each_section_lies_as_written() {
         assert_eq!(sections[3].size, 5);
     }
 }
+
+#[test]
+fn header_says_what_the_file_holds_as_written() {
+    let mut msbt = Msbt::parse(&sample()).unwrap();
+    for edited in [false, true] {
+        if edited {
+            msbt.messages[0].set_tokens(vec![Token::Text("a longer first message".into())]);
+        }
+        let bytes = msbt.to_bytes();
+        let head = msbt.header_info();
+        assert_eq!(&head.magic, b"MsgStdBn");
+        assert_eq!(head.bom, [0xFF, 0xFE]);
+        assert_eq!(head.encoding, 1, "UTF-16");
+        assert_eq!(head.version, 3);
+        assert_eq!(head.section_count, 4);
+        assert_eq!(
+            head.file_size,
+            read_u32(&bytes, 0x12).unwrap(),
+            "edited: {edited}"
+        );
+    }
+}
+
+#[test]
+fn label_table_slots_and_libms_hash() {
+    let msbt = Msbt::parse(&sample()).unwrap();
+    assert_eq!(msbt.label_slots(), Some(7), "the test writer uses 7 slots");
+    // h = h * 0x492 + byte, over the label's bytes
+    assert_eq!(label_hash("ab", u32::MAX), 0x61 * 0x492 + 0x62);
+    assert_eq!(label_hash("ab", 7), (0x61 * 0x492 + 0x62) % 7);
+    assert_eq!(label_hash("x", 0), 0, "no slots, no panic");
+    let without = Msbt::parse(&msbt_raw(None, &[text("x")], &[])).unwrap();
+    assert_eq!(without.label_slots(), None);
+}
+
+#[test]
+fn section_data_by_magic() {
+    let msbt = Msbt::parse(&sample()).unwrap();
+    let atr = msbt.section_data(b"ATR1").unwrap();
+    assert_eq!(read_u32(atr, 0), Some(msbt.messages.len() as u32));
+    assert!(msbt.section_data(b"TSY1").is_none());
+}

@@ -50,26 +50,11 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         ExpertTab::Messages => super::text_tabs::messages_tab(ui, p, pane, height),
         ExpertTab::Source => super::text_tabs::source_tab(ui, p, pane, height),
         ExpertTab::Languages => super::text_tabs::languages_tab(ui, p, pane, height),
-        tab => {
-            ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
-                ui.set_min_height(height);
-                ui.label(RichText::new(not_yet(tab)).color(p.on_surface_variant));
-            });
-        }
+        ExpertTab::Tags => super::text_info_tabs::tags_tab(ui, p, pane, height),
+        ExpertTab::Limits => super::text_info_tabs::limits_tab(ui, p, pane, height),
+        ExpertTab::Format => super::text_info_tabs::format_tab(ui, p, pane, height),
     }
     buttons(ui, p, pane);
-}
-
-/// What a tab that is not built yet will show, in one line.
-pub(super) fn not_yet(tab: ExpertTab) -> &'static str {
-    match tab {
-        ExpertTab::Editor | ExpertTab::Messages | ExpertTab::Source | ExpertTab::Languages => "",
-        ExpertTab::Tags => "Not yet: every tag of the MSBP and the profile, and where it is used.",
-        ExpertTab::Limits => {
-            "Not yet: the limits from the game profile and the messages that break one."
-        }
-        ExpertTab::Format => "Not yet: the file's sections, header, attributes and styles.",
-    }
 }
 
 /// Ctrl Tab and Ctrl Shift Tab change the tab; Ctrl F and Ctrl H open the find bar (with the

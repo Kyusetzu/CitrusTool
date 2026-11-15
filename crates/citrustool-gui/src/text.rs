@@ -273,6 +273,12 @@ pub struct TextPane {
     language_rows: Option<(u64, Arc<[LanguageRow]>)>,
     /// Each part's sections as saving would write them, for the edits.
     sections: Option<(u64, Arc<[Vec<SectionInfo>]>)>,
+    /// The Tags tab's table, for the edits.
+    tag_table: Option<(u64, Arc<TagTable>)>,
+    /// The Limits tab's groups, for the edits.
+    limit_groups: Option<(u64, Arc<[LimitGroup]>)>,
+    /// The Format tab's facts, for (edits, part, message).
+    format_info: Option<(u64, Arc<FormatInfo>)>,
     /// How often [`TextPane::tag_messages`] went through the part (tests check the cache).
     #[cfg(test)]
     pub tag_scans: usize,
@@ -384,6 +390,101 @@ pub struct ExpertView {
     pub sort: (Column, bool),
     /// The Languages tab's CSV out and in.
     pub csv: CsvBox,
+    /// Which rows the Tags tab shows, and the tag (group, type) it shows the details of.
+    pub tag_filter: TagFilter,
+    pub tag_selected: Option<(u16, u16)>,
+}
+
+/// Which rows the Tags tab shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TagFilter {
+    #[default]
+    All,
+    Used,
+    Unknown,
+}
+
+/// Where the Tags tab's names come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagSource {
+    /// The MSBP's tag tables.
+    Catalogue,
+    /// An MSBP without tag tables (as the shipped 3DS games have): the game profile's names.
+    NoTagList,
+    /// No MSBP that can be read: the game profile's names.
+    NoMsbp,
+}
+
+/// Where a row of the Tags tab is known from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagKnown {
+    Catalogue,
+    Profile,
+    /// Used in the file but in neither: kept as bytes.
+    Unknown,
+}
+
+/// One row of the Tags tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagRow {
+    pub group: u16,
+    pub kind: u16,
+    pub name: String,
+    /// The MSBP's name of its group.
+    pub group_name: Option<String>,
+    pub params: Vec<citrustool_text::msbp::ParamInfo>,
+    /// Openings over every part of the file, with its edits.
+    pub used: usize,
+    pub known: TagKnown,
+}
+
+/// The Tags tab: its rows by group and type, where the names come from, and the counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagTable {
+    pub source: TagSource,
+    pub rows: Vec<TagRow>,
+    pub groups: usize,
+}
+
+impl TagTable {
+    pub fn unknown(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| r.known == TagKnown::Unknown)
+            .count()
+    }
+}
+
+/// The messages that break one rule, in message order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitGroup {
+    pub rule: citrustool_text::checks::Rule,
+    pub rows: Vec<LimitRow>,
+}
+
+/// One message (or the file, without a part) breaking a rule, with what it breaks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitRow {
+    pub part: Option<usize>,
+    pub message: Option<usize>,
+    pub label: String,
+    pub details: Vec<String>,
+}
+
+/// What the Format tab shows of the open part (with its edits).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatInfo {
+    pub header: citrustool_text::lms::HeaderInfo,
+    pub sections: Vec<SectionInfo>,
+    pub messages: usize,
+    /// ATR1's entry count and bytes per message.
+    pub attributes: Option<(u32, u32)>,
+    /// The open message's attribute bytes.
+    pub attribute: Option<Vec<u8>>,
+    /// TSY1's entries, and each style index with its uses (by index).
+    pub styles: Option<(usize, Vec<(u32, usize)>)>,
+    pub label_slots: Option<u32>,
+    pub labels: usize,
 }
 
 /// A column of the Messages tab to order by.
@@ -504,6 +605,9 @@ impl TextPane {
             message_rows: None,
             language_rows: None,
             sections: None,
+            tag_table: None,
+            limit_groups: None,
+            format_info: None,
             #[cfg(test)]
             tag_scans: 0,
         };
@@ -722,6 +826,9 @@ impl TextPane {
         self.message_rows = None;
         self.language_rows = None;
         self.sections = None;
+        self.tag_table = None;
+        self.limit_groups = None;
+        self.format_info = None;
         self.view.raw_text = None;
         self.view.complete = None;
         if !self.entry(path).is_some_and(TextEntry::editable) {
@@ -1118,6 +1225,202 @@ impl TextPane {
         self.sections
             .as_ref()
             .map_or_else(|| Arc::from([]), |(_, r)| r.clone())
+    }
+
+    /// The open file with its edits, or as saved while an edit does not parse.
+    fn file_now(&self) -> Option<TextFile> {
+        match self.edited_file() {
+            Some(Ok(file)) => Some(file),
+            _ => self.open.as_ref().map(|o| o.file.clone()),
+        }
+    }
+
+    /// The Tags tab's rows: the MSBP's tags (or the profile's names when it lists none), then
+    /// the tags the file uses that neither knows, with their uses. Built again only when the
+    /// edits change.
+    pub fn tag_table(&mut self) -> Arc<TagTable> {
+        use std::collections::{BTreeMap, HashSet};
+        let key = self.open.as_ref().map_or(0, edits_key);
+        if self.tag_table.as_ref().is_none_or(|(k, _)| *k != key) {
+            let catalogue = self.catalogue().cloned();
+            let uses: BTreeMap<(u16, u16), usize> = self
+                .file_now()
+                .map(|f| citrustool_text::checks::tag_uses(&f))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|u| ((u.group, u.kind), u.count))
+                .collect();
+            let used = |g: u16, k: u16| uses.get(&(g, k)).copied().unwrap_or(0);
+            let profile = self.text.profile;
+            let source = match &catalogue {
+                None => TagSource::NoMsbp,
+                Some(c) if c.groups.is_empty() => TagSource::NoTagList,
+                Some(_) => TagSource::Catalogue,
+            };
+            let mut rows = Vec::new();
+            let mut seen = HashSet::new();
+            let mut groups = 0;
+            match (&catalogue, source) {
+                (Some(c), TagSource::Catalogue) => {
+                    groups = c.groups.len();
+                    for g in &c.groups {
+                        for t in &g.tags {
+                            if seen.insert((g.index, t.index)) {
+                                rows.push(TagRow {
+                                    group: g.index,
+                                    kind: t.index,
+                                    name: t.name.clone(),
+                                    group_name: Some(g.name.clone()),
+                                    params: t.params.clone(),
+                                    used: used(g.index, t.index),
+                                    known: TagKnown::Catalogue,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    for t in profile.all_tags() {
+                        if seen.insert((t.group, t.kind)) {
+                            rows.push(TagRow {
+                                group: t.group,
+                                kind: t.kind,
+                                name: t.name.clone(),
+                                group_name: None,
+                                params: Vec::new(),
+                                used: used(t.group, t.kind),
+                                known: TagKnown::Profile,
+                            });
+                        }
+                    }
+                }
+            }
+            for (&(group, kind), &count) in &uses {
+                if seen.insert((group, kind)) {
+                    rows.push(TagRow {
+                        group,
+                        kind,
+                        name: profile
+                            .tag(group, kind)
+                            .map_or_else(|| format!("{group}.{kind}"), |t| t.name.clone()),
+                        group_name: None,
+                        params: Vec::new(),
+                        used: count,
+                        known: TagKnown::Unknown,
+                    });
+                }
+            }
+            rows.sort_by_key(|r| (r.group, r.kind));
+            let table = TagTable {
+                source,
+                rows,
+                groups,
+            };
+            self.tag_table = Some((key, Arc::new(table)));
+        }
+        self.tag_table
+            .as_ref()
+            .map(|(_, t)| t.clone())
+            .expect("just built")
+    }
+
+    /// The Limits tab's groups: the rules the open file breaks, by rule and then by message
+    /// (each message once, with every detail). Built again only when the edits change.
+    pub fn limit_groups(&mut self) -> Arc<[LimitGroup]> {
+        use std::collections::BTreeMap;
+        let Some(key) = self.open.as_ref().map(edits_key) else {
+            return Arc::from([]);
+        };
+        if self.limit_groups.as_ref().is_none_or(|(k, _)| *k != key) {
+            let violations = self.violations().to_vec();
+            let Some(open) = self.open.as_ref() else {
+                return Arc::from([]);
+            };
+            type ByMessage = BTreeMap<(Option<usize>, Option<usize>), Vec<String>>;
+            let mut by_rule: BTreeMap<citrustool_text::checks::Rule, ByMessage> = BTreeMap::new();
+            for v in violations {
+                by_rule
+                    .entry(v.rule)
+                    .or_default()
+                    .entry((v.message, v.part))
+                    .or_default()
+                    .push(v.detail);
+            }
+            let groups: Vec<LimitGroup> = by_rule
+                .into_iter()
+                .map(|(rule, messages)| LimitGroup {
+                    rule,
+                    rows: messages
+                        .into_iter()
+                        .map(|((message, part), details)| LimitRow {
+                            part,
+                            message,
+                            label: match (part, message) {
+                                (Some(p), Some(i)) => open
+                                    .file
+                                    .parts
+                                    .get(p)
+                                    .and_then(|m| m.labels.get(i).cloned().flatten())
+                                    .unwrap_or_else(|| format!("#{i}")),
+                                _ => "File".into(),
+                            },
+                            details,
+                        })
+                        .collect(),
+                })
+                .collect();
+            self.limit_groups = Some((key, groups.into()));
+        }
+        self.limit_groups
+            .as_ref()
+            .map_or_else(|| Arc::from([]), |(_, g)| g.clone())
+    }
+
+    /// The Format tab's facts about the open part as Save would write it. Built again only
+    /// when the edits, the part or the message change.
+    pub fn format_info(&mut self) -> Option<Arc<FormatInfo>> {
+        use std::hash::{Hash, Hasher};
+        let open = self.open.as_ref()?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (edits_key(open), open.part, open.index).hash(&mut hasher);
+        let key = hasher.finish();
+        if self.format_info.as_ref().is_none_or(|(k, _)| *k != key) {
+            let (part, index) = (open.part, open.index);
+            let file = self.file_now()?;
+            let msbt = file.parts.get(part)?;
+            let read = |b: &[u8], at: usize| {
+                b.get(at..at + 4)
+                    .map(|v| u32::from_le_bytes(v.try_into().unwrap_or_default()))
+            };
+            let attributes = msbt
+                .section_data(b"ATR1")
+                .and_then(|d| Some((read(d, 0)?, read(d, 4)?)));
+            let styles = msbt.section_data(b"TSY1").map(|d| {
+                let mut uses: std::collections::BTreeMap<u32, usize> = Default::default();
+                let indices: Vec<u32> = d
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
+                    .collect();
+                for i in &indices {
+                    *uses.entry(*i).or_default() += 1;
+                }
+                (indices.len(), uses.into_iter().collect())
+            });
+            let info = FormatInfo {
+                header: msbt.header_info(),
+                sections: msbt.sections(),
+                messages: msbt.messages.len(),
+                attributes,
+                attribute: msbt.attribute(index).map(<[u8]>::to_vec),
+                styles,
+                label_slots: msbt.label_slots(),
+                labels: msbt.labels.iter().filter(|l| l.is_some()).count(),
+            };
+            self.format_info = Some((key, Arc::new(info)));
+        }
+        self.format_info.as_ref().map(|(_, f)| f.clone())
     }
 
     /// Exports the open file's text (every part) to the CSV box's path.

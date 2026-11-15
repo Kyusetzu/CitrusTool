@@ -276,7 +276,7 @@ fn param_size(kind: ParamKind) -> usize {
     }
 }
 
-fn kind_name(kind: ParamKind) -> String {
+pub(super) fn kind_name(kind: ParamKind) -> String {
     match kind {
         ParamKind::U8 => "u8".into(),
         ParamKind::U16 => "u16".into(),
@@ -2290,7 +2290,7 @@ mod gui_tests {
             harness.run();
         }
         assert_eq!(tab(&harness), ExpertTab::Format);
-        harness.get_by_label_contains("Not yet: the file's sections");
+        harness.get_by_label("Writing back");
         // a click goes back
         harness
             .get_by_role_and_label(egui::accesskit::Role::Button, "Editor")

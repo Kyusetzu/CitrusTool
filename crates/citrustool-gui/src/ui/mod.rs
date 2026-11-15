@@ -25,6 +25,7 @@ mod single;
 mod text;
 mod text_editor;
 mod text_editor_tab;
+mod text_info_tabs;
 mod text_tabs;
 mod texture;
 mod topbar;

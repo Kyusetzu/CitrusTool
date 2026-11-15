@@ -49,6 +49,9 @@ pub struct Catalogue {
     pub styles: Vec<Style>,
     /// Every section of the file, in file order, known or not.
     pub sections: Vec<SectionInfo>,
+    /// Per section of [`Catalogue::sections`]: the entries it says it holds (the count its data
+    /// starts with; for a label table, its labels), `None` when the data is too short for one.
+    pub counts: Vec<Option<u32>>,
     /// The sections that could not be read, and why; their part of the catalogue stays empty.
     pub problems: Vec<SectionProblem>,
 }
@@ -157,6 +160,22 @@ fn msbp_sections(bytes: &[u8]) -> Result<Vec<(SectionInfo, &[u8])>, TextError> {
     }
     let count = u16_at(bytes, 0x0E).map_or(0, usize::from);
     sections(bytes, count).map_err(|why| TextError::format(what, why))
+}
+
+/// The entries section `magic` says it holds: the label count of a label table (`…LB1`), the
+/// `u16` count of the tag tables, the leading `u32` of any other section.
+fn entry_count(magic: &[u8; 4], data: &[u8]) -> Option<u32> {
+    if &magic[1..] == b"LB1" {
+        let slots = u32_at(data, 0)? as usize;
+        if slots > data.len() / 8 {
+            return None;
+        }
+        return (0..slots).try_fold(0u32, |n, slot| n.checked_add(u32_at(data, 4 + 8 * slot)?));
+    }
+    if matches!(magic, b"TGG2" | b"TAG2" | b"TGP2" | b"TGL2") {
+        return u16_at(data, 0).map(u32::from);
+    }
+    u32_at(data, 0)
 }
 
 fn find<'a>(all: &[(SectionInfo, &'a [u8])], magic: &[u8; 4]) -> Option<&'a [u8]> {
@@ -568,6 +587,10 @@ fn catalogue_within(bytes: &[u8], budget: usize) -> Result<Catalogue, TextError>
         attributes,
         styles,
         sections: all.iter().map(|(s, _)| *s).collect(),
+        counts: all
+            .iter()
+            .map(|(s, data)| entry_count(&s.magic, data))
+            .collect(),
         problems,
     })
 }
@@ -779,6 +802,35 @@ mod tests {
             b"ZZZ1"
         );
         assert_eq!(cat.sections[0].offset, 0x20);
+    }
+
+    #[test]
+    fn each_section_says_how_many_entries_it_holds() {
+        let cat = catalogue(&full()).unwrap();
+        let count = |magic: &[u8; 4]| {
+            let at = cat.sections.iter().position(|s| &s.magic == magic).unwrap();
+            cat.counts[at]
+        };
+        assert_eq!(cat.counts.len(), cat.sections.len());
+        assert_eq!(count(b"CLR1"), Some(2));
+        assert_eq!(count(b"CLB1"), Some(2), "labels, not slots");
+        assert_eq!(count(b"TGG2"), Some(2), "a u16 count");
+        assert_eq!(count(b"TAG2"), Some(4));
+        assert_eq!(count(b"SYL3"), Some(2));
+        assert_eq!(count(b"SLB1"), Some(2));
+        assert_eq!(count(b"ZZZ1"), None, "3 bytes hold no count");
+        // a section only listed, as CTI1 on the 3DS: its leading count, nothing else
+        let bytes = msbp_catalogue_bytes(&MsbpSpec {
+            extra: &[(*b"CTI1", [5u32.to_le_bytes(), [0; 4]].concat())],
+            ..Default::default()
+        });
+        let cat = catalogue(&bytes).unwrap();
+        let at = cat
+            .sections
+            .iter()
+            .position(|s| &s.magic == b"CTI1")
+            .unwrap();
+        assert_eq!(cat.counts[at], Some(5));
     }
 
     #[test]

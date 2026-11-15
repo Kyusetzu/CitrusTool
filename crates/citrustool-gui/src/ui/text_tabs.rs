@@ -17,7 +17,7 @@ pub(super) fn source_id(path: &str, part: usize, index: usize) -> egui::Id {
 }
 
 /// One cell: its text and, for a state that must show, the warning tone (the words say it too).
-type Cell = (String, bool);
+pub(super) type Cell = (String, bool);
 
 /// The id of row `index` (a message index) of the table `table`.
 fn row_id(table: &str, index: usize) -> egui::Id {
@@ -27,7 +27,7 @@ fn row_id(table: &str, index: usize) -> egui::Id {
 /// A row of `cells` in columns `widths` wide, chosen as one (a click gives it the focus, and
 /// the arrows stay with the table then); the selected row is filled and marked at its left edge
 /// (shape, not only tone).
-fn table_row(
+pub(super) fn table_row(
     ui: &mut Ui,
     p: &Palette,
     widths: &[f32],
