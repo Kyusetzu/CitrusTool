@@ -23,7 +23,7 @@ use citrustool_model::project::{
 use citrustool_model::render::{
     Camera, Channel, Focus, Image, Projection, Settings, Shading, Textures, render,
 };
-use citrustool_model::scene::Model;
+use citrustool_model::scene::{LightTables, Model, Stage};
 
 use crate::state::{GuiState, Status};
 
@@ -191,6 +191,23 @@ pub enum Part {
     Bone(usize),
     Mesh(usize),
     Material(usize),
+}
+
+/// What decides a [`MaterialCache`]: the material by its place, its stages and tables, and the
+/// light tables read (by their place in memory).
+pub type MaterialKey = (usize, [Stage; 6], LightTables, usize);
+
+/// A light table's line by the table's key, x and y from 0 to 1; `None` when the project lacks it.
+pub type TableLine = (String, Option<Vec<[f32; 2]>>);
+
+/// The Materials tab's combiner rows and light table lines for one material.
+#[derive(Clone)]
+pub struct MaterialCache {
+    pub key: MaterialKey,
+    /// Stage, sources A to C, colour op and alpha op.
+    pub rows: Arc<Vec<[String; 6]>>,
+    /// Each of the material's light tables, in the order the tab shows them.
+    pub plots: Arc<Vec<TableLine>>,
 }
 
 /// A file's models as read.
@@ -403,6 +420,8 @@ pub struct OpenModel {
     pub changed: bool,
     /// The Maps tab's picture and what it shows.
     pub map_picture: Option<(eframe::egui::TextureHandle, (usize, usize, Channel))>,
+    /// The Materials tab's combiner rows and light table lines, worked out once a material.
+    pub material_cache: Option<MaterialCache>,
     pub shaders: usize,
     /// The part shown in the Scene tab's inspector.
     pub chosen: Option<Part>,
@@ -936,6 +955,7 @@ impl ModelPane {
             view_size: (640, 480),
             changed,
             map_picture: None,
+            material_cache: None,
             shaders: loaded.shaders,
             chosen: None,
             influences: None,

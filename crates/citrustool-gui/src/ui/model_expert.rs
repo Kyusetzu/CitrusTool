@@ -888,16 +888,35 @@ const LIST: f32 = 220.0;
 /// The Materials tab's preview, its width.
 const PREVIEW: f32 = 340.0;
 
+/// The Materials tab's middle, the least it is given while the others shrink.
+const MIDDLE: f32 = 120.0;
+
+/// The list's, the middle's and the preview's widths in `total`: on a narrow window the preview
+/// gives way first, then the list, so the three never take more than there is.
+fn material_widths(total: f32, gap: f32) -> [f32; 3] {
+    let room = (total - gap * 2.0).max(0.0);
+    let left = LIST.min(total * 0.2);
+    let right = PREVIEW
+        .min(total * 0.3)
+        .min((room - left - MIDDLE).max(0.0));
+    let left = left.min((room - right - MIDDLE).max(0.0));
+    [left, (room - left - right).max(0.0), right]
+}
+
 /// The model's materials on the left, the chosen one's combiner, colours, maps, lighting and
 /// drawing in the middle, the view pointed at it and the map chosen on the right.
 fn materials(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads: bool) {
     let height = ui.available_height() - 8.0;
-    let total = ui.available_width();
-    let gap = ui.spacing().item_spacing.x;
-    let (left, right) = (LIST.min(total * 0.2), PREVIEW.min(total * 0.3));
-    let middle = (total - left - right - gap * 2.0).max(120.0);
+    let [left, middle, right] = material_widths(ui.available_width(), ui.spacing().item_spacing.x);
     let mut out = EditAction::default();
     let mut choose = None;
+    // the tab opens on a material: its values and its map, as the old Maps tab showed them
+    if let Some(open) = pane.open.as_mut()
+        && chosen_material(open, model).is_none()
+        && !model.materials.is_empty()
+    {
+        open.choose_part(Some(Part::Material(0)));
+    }
     ui.horizontal_top(|ui| {
         let column = egui::Layout::top_down(egui::Align::Min);
         ui.allocate_ui_with_layout(egui::vec2(left, height), column, |ui| {
@@ -1023,13 +1042,14 @@ fn material_middle(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model
     }
     let editable = !joined && !waiting;
     group(ui, &format!("Texture combiner, {}", m.name));
-    combiner_table(ui, p, m);
+    let cache = material_cache(open, model, i);
+    combiner_table(ui, p, m, &cache.rows);
     group(ui, "Colours");
     ui.add_enabled_ui(editable, |ui| colours(ui, m, &mut out));
     group(ui, "Texture maps");
     texture_maps(ui, p, open, model, i, editable, &mut out);
     group(ui, "Fragment lighting");
-    lighting(ui, p, open, m);
+    lighting(ui, p, open, m, &cache.plots);
     group(ui, "Drawing");
     let blend = if m.blend.enabled {
         format!("{:?} + {:?}", m.blend.src, m.blend.dst)
@@ -1118,6 +1138,65 @@ fn source_word(s: Source, constant: usize) -> String {
     }
 }
 
+/// The chosen material's combiner rows and light table lines, worked out again only when the
+/// material, its stages or tables, or the light tables read change.
+fn material_cache(open: &mut OpenModel, model: &Model, i: usize) -> crate::model::MaterialCache {
+    let m = &model.materials[i];
+    let key = (
+        i,
+        m.stages,
+        m.tables.clone(),
+        std::sync::Arc::as_ptr(&open.textures) as usize,
+    );
+    if let Some(cache) = open.material_cache.as_ref().filter(|c| c.key == key) {
+        return cache.clone();
+    }
+    let plots = light_tables(m)
+        .into_iter()
+        .map(|(_, t)| {
+            let line = open.textures.luts.get(&t.key).map(|lut| {
+                let last = lut.values.len().saturating_sub(1).max(1) as f32;
+                lut.values
+                    .iter()
+                    .enumerate()
+                    .map(|(x, v)| [x as f32 / last, v.clamp(0.0, 1.0)])
+                    .collect()
+            });
+            (t.key.clone(), line)
+        })
+        .collect();
+    let cache = crate::model::MaterialCache {
+        key,
+        rows: std::sync::Arc::new(combiner_rows(m)),
+        plots: std::sync::Arc::new(plots),
+    };
+    open.material_cache = Some(cache.clone());
+    cache
+}
+
+/// How many of its three sources an operation reads.
+fn used(c: Combine) -> usize {
+    match c {
+        Combine::Replace => 1,
+        Combine::Interpolate | Combine::MultAdd | Combine::AddMult => 3,
+        _ => 2,
+    }
+}
+
+/// The constants (0 to 5) a working stage reads, each with its colour, in order.
+fn constants_read(m: &Material) -> Vec<(usize, [f32; 4])> {
+    let mut out: Vec<(usize, [f32; 4])> = Vec::new();
+    for s in m.stages.iter().filter(|s| stage_does_something(s)) {
+        let reads = s.color_sources[..used(s.color_combine)].contains(&Source::Constant)
+            || s.alpha_sources[..used(s.alpha_combine)].contains(&Source::Constant);
+        if reads && s.constant_source < 6 && !out.iter().any(|(n, _)| *n == s.constant_source) {
+            out.push((s.constant_source, s.constant));
+        }
+    }
+    out.sort_by_key(|(n, _)| *n);
+    out
+}
+
 /// The combiner table's rows: stage, sources A to C (of the colour), colour op and alpha op; a
 /// stage that hands on what it gets is "pass".
 fn combiner_rows(m: &Material) -> Vec<[String; 6]> {
@@ -1136,11 +1215,7 @@ fn combiner_rows(m: &Material) -> Vec<[String; 6]> {
                     "pass".into(),
                 ];
             }
-            let used = match s.color_combine {
-                Combine::Replace => 1,
-                Combine::Interpolate | Combine::MultAdd | Combine::AddMult => 3,
-                _ => 2,
-            };
+            let used = used(s.color_combine);
             let source = |i: usize| {
                 if i < used {
                     source_word(s.color_sources[i], s.constant_source)
@@ -1160,7 +1235,7 @@ fn combiner_rows(m: &Material) -> Vec<[String; 6]> {
         .collect()
 }
 
-fn combiner_table(ui: &mut Ui, p: &Palette, m: &Material) {
+fn combiner_table(ui: &mut Ui, p: &Palette, m: &Material, rows: &[[String; 6]]) {
     egui::Grid::new("model-combiner")
         .num_columns(6)
         .spacing([12.0, 4.0])
@@ -1177,9 +1252,9 @@ fn combiner_table(ui: &mut Ui, p: &Palette, m: &Material) {
                 ui.label(RichText::new(head).color(p.on_surface_variant));
             }
             ui.end_row();
-            for (n, row) in combiner_rows(m).into_iter().enumerate() {
-                let idle = row[4] == "pass";
-                for (c, cell) in row.into_iter().enumerate() {
+            for (n, row) in rows.iter().enumerate() {
+                let idle = !stage_does_something(&m.stages[n]);
+                for (c, cell) in row.iter().enumerate() {
                     let text = if idle {
                         RichText::new(cell).color(p.on_surface_variant)
                     } else {
@@ -1229,14 +1304,7 @@ fn colours(ui: &mut Ui, m: &Material, out: &mut EditAction) {
         ("Specular 0".to_string(), ColorSlot::Specular0, m.specular),
         ("Specular 1".to_string(), ColorSlot::Specular1, m.specular2),
     ];
-    let mut constants: Vec<(usize, [f32; 4])> = Vec::new();
-    for s in &m.stages {
-        if s.constant_source < 6 && !constants.iter().any(|(n, _)| *n == s.constant_source) {
-            constants.push((s.constant_source, s.constant));
-        }
-    }
-    constants.sort_by_key(|(n, _)| *n);
-    for (n, rgba) in constants {
+    for (n, rgba) in constants_read(m) {
         slots.push((format!("Constant {n}"), ColorSlot::Constant(n as u8), rgba));
     }
     slots.push(("Emission".to_string(), ColorSlot::Emission, m.emission));
@@ -1269,15 +1337,24 @@ fn colours(ui: &mut Ui, m: &Material, out: &mut EditAction) {
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, enabled, &name)
                 });
+                let mut wrong = false;
                 if response.changed() {
-                    if let Some(c) = parse_hex(&text, rgba[3]) {
-                        new = Some(c);
+                    match parse_hex(&text, rgba[3]) {
+                        Some(c) => new = Some(c),
+                        None => wrong = true,
                     }
                     ui.data_mut(|d| d.insert_temp(id, text));
-                } else if !response.has_focus() {
+                } else if response.has_focus() {
+                    wrong = parse_hex(&text, rgba[3]).is_none();
+                } else {
                     ui.data_mut(|d| d.remove::<String>(id));
                 }
-                ui.label(label);
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    if wrong {
+                        ui.label(RichText::new("Six or eight hex digits").small());
+                    }
+                });
                 ui.end_row();
                 if let Some(rgba) = new {
                     out.edits.colors.push(ColorEdit {
@@ -1403,7 +1480,13 @@ fn input_word(input: u8) -> &'static str {
 }
 
 /// Whether the fragment light is on, its tables, layer and Fresnel, each table plotted.
-fn lighting(ui: &mut Ui, p: &Palette, open: &OpenModel, m: &Material) {
+fn lighting(
+    ui: &mut Ui,
+    p: &Palette,
+    open: &OpenModel,
+    m: &Material,
+    plots: &[crate::model::TableLine],
+) {
     let tables = light_tables(m);
     let names: Vec<&str> = tables.iter().map(|(n, _)| *n).collect();
     let layer = match m.layer {
@@ -1436,13 +1519,13 @@ fn lighting(ui: &mut Ui, p: &Palette, open: &OpenModel, m: &Material) {
             ("Fresnel", fresnel.to_string()),
         ],
     );
-    for (name, table) in tables {
+    for ((name, table), (_, line)) in tables.into_iter().zip(plots) {
         let caption = format!("Light table {name}, {}", table.key);
         ui.add_space(4.0);
         ui.label(RichText::new(&caption).small());
-        match open.textures.luts.get(&table.key) {
-            Some(lut) => {
-                plot(ui, p, &lut.values, &caption);
+        match (open.textures.luts.get(&table.key), line) {
+            (Some(lut), Some(line)) => {
+                plot(ui, p, line, &caption);
                 ui.label(
                     RichText::new(format!(
                         "{}, by {}{}",
@@ -1458,7 +1541,7 @@ fn lighting(ui: &mut Ui, p: &Palette, open: &OpenModel, m: &Material) {
                     .color(p.on_surface_variant),
                 );
             }
-            None => {
+            _ => {
                 ui.label(
                     RichText::new("Not found in this project.")
                         .small()
@@ -1469,8 +1552,8 @@ fn lighting(ui: &mut Ui, p: &Palette, open: &OpenModel, m: &Material) {
     }
 }
 
-/// A table's values as a line, 0 at the bottom and 1 at the top.
-fn plot(ui: &mut Ui, p: &Palette, values: &[f32], name: &str) {
+/// A table's line, its points from 0 to 1, drawn with 0 at the bottom and 1 at the top.
+fn plot(ui: &mut Ui, p: &Palette, line: &[[f32; 2]], name: &str) {
     let width = ui.available_width().clamp(120.0, 360.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 90.0), egui::Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Image, true, name));
@@ -1491,17 +1574,15 @@ fn plot(ui: &mut Ui, p: &Palette, values: &[f32], name: &str) {
         ],
         egui::Stroke::new(1.0, p.outline_variant),
     );
-    if values.len() < 2 {
+    if line.len() < 2 {
         return;
     }
-    let last = (values.len() - 1) as f32;
-    let points: Vec<egui::Pos2> = values
+    let points: Vec<egui::Pos2> = line
         .iter()
-        .enumerate()
-        .map(|(i, v)| {
+        .map(|[x, y]| {
             egui::pos2(
-                inner.left() + inner.width() * i as f32 / last,
-                inner.bottom() - inner.height() * v.clamp(0.0, 1.0),
+                inner.left() + inner.width() * x,
+                inner.bottom() - inner.height() * y,
             )
         })
         .collect();
@@ -2953,10 +3034,22 @@ mod tests {
 
     #[test]
     fn all_models_refuses_edits() {
+        use citrustool_model::scene::Model;
         let f = fixture();
-        let mut h = material(&f);
+        let mut h = scene(&f);
+        // a file of two models gets the joined entry, as a file read does
         let o = h.state_mut().model_panes[0].open.as_mut().unwrap();
-        std::sync::Arc::make_mut(&mut o.models[0]).name = crate::model::ALL_MODELS.into();
+        let first = (*o.models[0]).clone();
+        let mut second = first.clone();
+        second.name = "second".into();
+        let joined = Model::joined(crate::model::ALL_MODELS, &[first, second.clone()]);
+        o.models.push(std::sync::Arc::new(second));
+        o.models.push(std::sync::Arc::new(joined));
+        h.run();
+        h.get_by_label(crate::model::ALL_MODELS).click();
+        h.run();
+        assert_eq!(open(&h).selected, 2);
+        h.get_by_label("Materials").click();
         h.run();
         assert!(
             h.query_all_by_label_contains("All models is only a view")
@@ -2971,6 +3064,109 @@ mod tests {
             .next()
             .unwrap();
         assert!(spin.accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn only_constants_a_working_stage_reads() {
+        use citrustool_model::scene::Source;
+        let f = fixture();
+        let mut h = material(&f);
+        assert!(h.query_by_label("Constant 0, hex").is_some());
+        let o = h.state_mut().model_panes[0].open.as_mut().unwrap();
+        let model = std::sync::Arc::make_mut(&mut o.models[0]);
+        model.materials[0].stages[0].color_sources[1] = Source::Primary;
+        h.run();
+        // the idle stages hold constant 0 too, but read nothing
+        assert!(h.query_by_label("Constant 0, hex").is_none());
+    }
+
+    #[test]
+    fn rows_and_plots_are_worked_out_once_a_material() {
+        let f = fixture();
+        let mut h = material(&f);
+        let cache = open(&h).material_cache.clone().unwrap();
+        assert_eq!(cache.rows.len(), 6);
+        assert_eq!(cache.plots.len(), 1);
+        assert_eq!(cache.plots[0].1.as_ref().unwrap().len(), 256);
+        h.run();
+        let again = open(&h).material_cache.clone().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&cache.rows, &again.rows));
+        assert!(std::sync::Arc::ptr_eq(&cache.plots, &again.plots));
+        let o = h.state_mut().model_panes[0].open.as_mut().unwrap();
+        std::sync::Arc::make_mut(&mut o.models[0]).materials[0].stages[1].color_scale = 2.0;
+        h.run();
+        let changed = open(&h).material_cache.clone().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&cache.rows, &changed.rows));
+        assert_eq!(changed.rows[1][4], "Replace ×2");
+    }
+
+    #[test]
+    fn a_hex_that_does_not_read_says_so() {
+        let f = fixture();
+        let mut h = material(&f);
+        let node = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Diffuse, hex");
+        node.focus();
+        h.run();
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Diffuse, hex")
+            .set_text_value_accesskit("#12345");
+        h.run();
+        assert!(open(&h).edits.is_empty());
+        assert!(h.query_by_label("Six or eight hex digits").is_some());
+    }
+
+    #[test]
+    fn the_columns_fit_a_narrow_window() {
+        for total in [200.0, 320.0, 480.0, 700.0, 1440.0] {
+            let [left, middle, right] = super::material_widths(total, 8.0);
+            assert!(left + middle + right + 16.0 <= total + 0.01, "{total}");
+            assert!(left >= 0.0 && middle >= 0.0 && right >= 0.0);
+        }
+        let [_, middle, _] = super::material_widths(480.0, 8.0);
+        assert!(middle >= 120.0);
+    }
+
+    #[test]
+    fn constant_edit_and_save_to_project() {
+        use citrustool_model::patch::{ColorEdit, ColorSlot, Edits, edit};
+        let f = fixture();
+        let mut h = material(&f);
+        let path = f.dir.path().join("project").join(FILE);
+        let before = std::fs::read(&path).unwrap();
+        let node = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Constant 0, hex");
+        assert_eq!(node.value().as_deref(), Some("#00FF00"));
+        node.set_text_value_accesskit("#0000FF");
+        h.run();
+        let o = open(&h);
+        let name = o.models[0].name.clone();
+        let expect = Edits {
+            colors: vec![ColorEdit {
+                material: "skin_material".into(),
+                slot: ColorSlot::Constant(0),
+                rgba: [0.0, 0.0, 1.0, 1.0],
+            }],
+            ..Edits::default()
+        };
+        assert_eq!(o.edits, expect);
+        h.get_by_label("Save to project").click_accesskit();
+        h.run();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            edit(&before, &name, &expect).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_tab_opens_on_a_material() {
+        let f = fixture();
+        let mut h = scene(&f);
+        h.get_by_label("arm").click_accesskit();
+        h.run();
+        h.get_by_label("Materials").click();
+        h.run();
+        let o = open(&h);
+        assert_eq!(o.chosen, Some(Part::Material(0)));
+        assert_eq!(o.settings.focus, Some(Focus::Material(0)));
+        assert!(o.map_picture.is_some());
     }
 
     /// The Scene tab at 1440 × 900 dark, the arm bone chosen, to `$CITRUSTOOL_PNG_DIR` (needs a
