@@ -125,6 +125,8 @@ pub struct SoundTree {
     /// Rows per kind (rows under others not counted).
     pub counts: Vec<(TreeKind, usize)>,
     pub chosen: Option<usize>,
+    /// The tree's own filter (the simple view's list keeps its own).
+    pub filter: String,
     folded: HashSet<TreeKind>,
     open_archives: HashSet<usize>,
     lines: Option<(String, Vec<TreeLine>)>,
@@ -188,6 +190,7 @@ pub fn sound_tree(holder: Holder, bytes: &[u8], items: &[AudioItem]) -> Option<S
         rows: Vec::new(),
         counts: Vec::new(),
         chosen: None,
+        filter: String::new(),
         folded: HashSet::new(),
         open_archives: HashSet::new(),
         lines: None,
@@ -201,8 +204,11 @@ pub fn sound_tree(holder: Holder, bytes: &[u8], items: &[AudioItem]) -> Option<S
         Holder::WaveArchive => {
             for (i, &(at, size)) in cwar::waves(bytes).ok()?.iter().enumerate() {
                 tree.waves.insert((0, i), head_of(bytes, at, size));
-                let name = items
-                    .get(*tree.item_of.get(&(0, i))?)
+                // a wave without an item keeps its row, named by its index
+                let name = tree
+                    .item_of
+                    .get(&(0, i))
+                    .and_then(|&it| items.get(it))
                     .map_or_else(|| format!("{i:03}"), |it| it.name.clone());
                 tree.rows
                     .push(row(TreeKind::Waves, name, Source::OwnWave(i)));
@@ -467,6 +473,7 @@ impl SoundTree {
     pub fn keep_from(&mut self, old: &SoundTree) {
         if old.rows.len() == self.rows.len() {
             self.chosen = old.chosen;
+            self.filter = old.filter.clone();
             self.folded = old.folded.clone();
             self.open_archives = old.open_archives.clone();
         }
@@ -575,7 +582,9 @@ impl SoundTree {
                             format!(
                                 "{}, {}",
                                 named(&p.name, "player", (s.player & 0x00FF_FFFF) as usize),
-                                count(p.voices as usize, "voice", "voices")
+                                p.voices.map_or("voices unknown".into(), |v| {
+                                    count(v as usize, "voice", "voices")
+                                })
                             )
                         });
                 d.facts.push(("Player", player));
@@ -596,8 +605,15 @@ impl SoundTree {
                                 self.wave_part(w, items, &mut d);
                                 self.users_of(w, Some(n), &mut d);
                             }
-                            None => d.facts.push(("Wave", "not found".into())),
+                            None => {
+                                d.facts.push(("Wave", "not found".into()));
+                                d.note = Some(
+                                    "The wave of this sound cannot be read, so it cannot be played or replaced here.",
+                                );
+                            }
                         }
+                        // the groups holding the sound's CWSD and those holding its wave
+                        d.groups = merge_groups(&d.groups, &self.groups_of(s.file));
                     }
                     SoundKind::Stream => {
                         let path = match a.files.get(s.file as usize).map(|f| &f.data) {
@@ -692,7 +708,10 @@ impl SoundTree {
                 let p = a.players.get(n)?;
                 d.facts.push(("ID", id(4, n)));
                 d.facts.push(("Kind", "player".into()));
-                d.facts.push(("Voices", p.voices.to_string()));
+                d.facts.push((
+                    "Voices",
+                    p.voices.map_or("unknown".into(), |v| v.to_string()),
+                ));
                 let sounds = a
                     .sounds
                     .iter()
@@ -740,10 +759,94 @@ impl SoundTree {
     }
 }
 
+/// The groups of `a` and of `b`, each once, in order; a group that embeds it in either holds
+/// it embedded.
+pub fn merge_groups(
+    a: &[(String, &'static str)],
+    b: &[(String, &'static str)],
+) -> Vec<(String, &'static str)> {
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    for (name, load) in a.iter().chain(b) {
+        match out.iter_mut().find(|(n, _)| n == name) {
+            Some(seen) if *load == "embedded" => seen.1 = "embedded",
+            Some(_) => {}
+            None => out.push((name.clone(), load)),
+        }
+    }
+    out
+}
+
 fn list_or_none(list: &[String]) -> String {
     if list.is_empty() {
         "none".into()
     } else {
         list.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Source, merge_groups, sound_tree};
+    use citrustool_audio::project::Holder;
+    use citrustool_audio::testing::{ArchiveSpec, csar_bytes, cwar_bytes};
+
+    fn archive() -> Vec<u8> {
+        let w = citrustool_audio::cwav::write(
+            0x0201_0000,
+            16_000,
+            &[citrustool_audio::testing::tone(300, 16_000, 300.0, 9000.0)],
+            None,
+        )
+        .unwrap();
+        let warc = cwar_bytes(&[w.clone(), w]);
+        csar_bytes(&ArchiveSpec {
+            wave_archives: vec![warc.clone(), warc.clone(), warc],
+            extra_sounds: 0,
+        })
+    }
+
+    #[test]
+    fn a_wave_sound_whose_wave_does_not_read_offers_no_replace() {
+        let mut b = archive();
+        // SE_WAVE's entry: file 2, player 0, volume 96; its wave sound index 0x24 further on
+        let at = b
+            .windows(9)
+            .position(|w| w == [2, 0, 0, 0, 0, 0, 0, 4, 96])
+            .unwrap();
+        b[at + 0x24..at + 0x28].copy_from_slice(&7u32.to_le_bytes());
+        let mut t = sound_tree(Holder::Archive, &b, &[]).unwrap();
+        t.chosen = t.rows.iter().position(|r| r.source == Source::Sound(1));
+        let d = t.detail(&[]).unwrap();
+        assert_eq!(d.item, None);
+        assert!(d.facts.contains(&("Wave", "not found".into())));
+        assert!(d.note.unwrap().contains("cannot be played or replaced"));
+    }
+
+    #[test]
+    fn a_wave_archive_wave_without_an_item_keeps_its_row() {
+        let w = citrustool_audio::cwav::write(
+            0x0201_0000,
+            16_000,
+            &[citrustool_audio::testing::tone(300, 16_000, 300.0, 9000.0)],
+            None,
+        )
+        .unwrap();
+        let t = sound_tree(Holder::WaveArchive, &cwar_bytes(&[w.clone(), w]), &[]).unwrap();
+        let names: Vec<&str> = t.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["000", "001"]);
+    }
+
+    #[test]
+    fn groups_merge_once_and_embedded_wins() {
+        let a = [("G1".to_string(), "link"), ("G2".to_string(), "embedded")];
+        let b = [("G1".to_string(), "embedded"), ("G3".to_string(), "link")];
+        assert_eq!(
+            merge_groups(&a, &b),
+            [
+                ("G1".to_string(), "embedded"),
+                ("G2".to_string(), "embedded"),
+                ("G3".to_string(), "link")
+            ]
+        );
     }
 }

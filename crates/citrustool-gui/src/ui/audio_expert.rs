@@ -423,20 +423,25 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
     let Some(open) = pane.open.as_mut() else {
         return;
     };
+    let Some(tree) = open.tree.as_mut() else {
+        return;
+    };
     ui.horizontal(|ui| {
         let label = ui.label("Filter");
         ui.add(
-            egui::TextEdit::singleline(&mut open.filter)
+            egui::TextEdit::singleline(&mut tree.filter)
                 .hint_text("name")
                 .desired_width(f32::INFINITY),
         )
         .labelled_by(label.id);
     });
-    let Some(tree) = open.tree.as_mut() else {
-        return;
-    };
-    tree.refresh(&open.filter);
-    let row_h = ui.spacing().interact_size.y;
+    let filter = tree.filter.clone();
+    tree.refresh(&filter);
+    // every line exactly this high, so the drawn range and the scroll offsets stay true
+    let row_h =
+        ui.spacing().interact_size.y.max(
+            ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y,
+        );
     let step_h = row_h + ui.spacing().item_spacing.y;
     let mut area = egui::ScrollArea::vertical()
         .id_salt(("audio-sound-tree", &open.path))
@@ -455,8 +460,18 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
     area.show_rows(ui, row_h, t.shown().len(), |ui, range| {
         drawn = range.clone();
         for line in &t.shown()[range] {
-            ui.horizontal(|ui| {
-                ui.set_height(row_h);
+            let (rect, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), row_h),
+                egui::Sense::hover(),
+            );
+            let mut row_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            row_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+            {
+                let ui = &mut row_ui;
                 match *line {
                     TreeLine::Kind(kind, n) => {
                         let folded = t.folded(kind);
@@ -464,7 +479,11 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
                         let text = RichText::new(format!("{}, {}", kind.label(), grouped(n)))
                             .family(FontFamily::Name(MEDIUM.into()));
                         let r = ui
-                            .add(egui::Button::new(text).frame_when_inactive(false))
+                            .add(
+                                egui::Button::new(text)
+                                    .frame_when_inactive(false)
+                                    .truncate(),
+                            )
                             .on_hover_text(if folded { "Show them" } else { "Fold them" });
                         if r.clicked() {
                             fold = Some(kind);
@@ -476,7 +495,10 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
                         if row.children > 0 {
                             fold_mark(ui, p, !t.is_open(i));
                         }
-                        let r = ui.selectable_label(t.chosen == Some(i), &row.name);
+                        let r = ui.add(
+                            egui::Button::selectable(t.chosen == Some(i), row.name.as_str())
+                                .truncate(),
+                        );
                         if t.focus_chosen && t.chosen == Some(i) {
                             r.request_focus();
                             focus_given = true;
@@ -500,7 +522,7 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
                         }
                     }
                 }
-            });
+            }
         }
     });
     tree.drawn = drawn;
@@ -1831,7 +1853,7 @@ mod tests {
         expert(&mut h);
         assert!(h.query_by_label("Spectrum and regions").is_none());
         h.get_by_label("Sounds");
-        h.get_by_label("Waves, 2");
+        h.get_by_label("Waves, 3");
     }
 
     #[test]
@@ -2389,7 +2411,7 @@ mod tests {
         assert!(h.query_by_label("Spectrum and regions").is_none());
         for heading in [
             "Streams, 1",
-            "Waves, 2",
+            "Waves, 3",
             "Sequences, 1",
             "Banks, 1",
             "Wave archives, 3",
@@ -2402,6 +2424,7 @@ mod tests {
             "STRM_X",
             "SE_WAVE",
             "SE_WAVE_LOUD",
+            "SE_WAVE_B",
             "SE_SEQ",
             "BANK_A",
             "BANK_A, 2 waves",
@@ -2415,10 +2438,10 @@ mod tests {
             h.get_by_label(row);
         }
         // a kind folds and unfolds
-        h.get_by_label("Waves, 2").click();
+        h.get_by_label("Waves, 3").click();
         h.run();
         assert!(h.query_by_label("SE_WAVE_LOUD").is_none());
-        h.get_by_label("Waves, 2").click();
+        h.get_by_label("Waves, 3").click();
         h.run();
         h.get_by_label("SE_WAVE_LOUD");
         // a wave archive opens on its waves
@@ -2435,6 +2458,10 @@ mod tests {
         h.get_by_label("SE_WAVE_LOUD");
         assert!(h.query_by_label("STRM_X").is_none());
         assert!(h.query_by_label("Streams, 1").is_none());
+        // the simple view's list keeps its own filter
+        let open = h.state().audio_panes[0].open.as_ref().unwrap();
+        assert_eq!(open.filter, "");
+        assert_eq!(open.tree.as_ref().unwrap().filter, "loud");
     }
 
     #[test]
@@ -2511,8 +2538,22 @@ mod tests {
         h.get_by_label("96");
         h.get_by_label("110");
         assert_eq!(chosen_item(&h).wave, Some((1, 0)));
-        // a wave nothing plays says so
+        // a wave sound of the same CWSD plays its own wave
         h.get_by_label("SE_WAVE/001").click();
+        h.run();
+        h.get_by_label("Sounds that play it");
+        h.get_by_label("90");
+        assert!(h.query_by_label("96").is_none());
+        assert_eq!(chosen_item(&h).wave, Some((1, 1)));
+        h.get_all_by_label("SE_WAVE_B").next().unwrap().click();
+        h.run();
+        h.get_by_label("CWAV, SE_WAVE #1");
+        h.get_by_label("No other sound plays this wave.");
+        assert_eq!(chosen_item(&h).wave, Some((1, 1)));
+        // a wave nothing plays says so
+        h.get_by_label("WARC_2, 2 waves").click();
+        h.run();
+        h.get_by_label("WARC_2/000").click();
         h.run();
         h.get_by_label("No sound plays this wave.");
     }
@@ -2554,7 +2595,8 @@ mod tests {
             x.file(bytes, x.wave_archives[1].file).unwrap().to_vec()
         };
         assert_ne!(warc(&a, &before), warc(&b, &after));
-        for id in [0u32, 2, 3, 6] {
+        // 7 is GROUP_B, which only links the wave archive
+        for id in [0u32, 2, 3, 6, 7] {
             assert_eq!(a.file(&before, id), b.file(&after, id), "file {id}");
         }
         // the wave keeps its slot: wave 0 of the archive, the second one untouched
@@ -2598,7 +2640,7 @@ mod tests {
         h.get_by_label("Players");
         // Ctrl Tab goes back
         ctrl_tab(&mut h, false);
-        h.get_by_label("Waves, 2");
+        h.get_by_label("Waves, 3");
         // a wave archive of its own
         h.get_by_label("Simple").click();
         h.run();
@@ -2618,10 +2660,20 @@ mod tests {
     fn tree_keyboard_and_large_archive_smooth() {
         let f = fixture();
         let mut h = archive_expert(&f, 1000);
-        h.get_by_label("Waves, 1,002");
+        h.get_by_label("Waves, 1,003");
         // the rows are drawn as far as they show, not all 1,002
         let drawn = h.query_all_by_label_contains("SE_EXTRA_").count();
         assert!(drawn > 5 && drawn < 80, "{drawn} rows drawn");
+        // every line exactly one row high
+        let tops: Vec<f32> = h
+            .query_all_by_label_contains("SE_EXTRA_")
+            .map(|n| n.rect().min.y)
+            .collect();
+        let steps: Vec<f32> = tops.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            steps.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5),
+            "{steps:?}"
+        );
         let builds = |h: &H| {
             h.state().audio_panes[0]
                 .open
@@ -2652,9 +2704,9 @@ mod tests {
         }
         h.run();
         use egui_kittest::kittest::NodeT;
-        let row = h.get_all_by_label("SE_EXTRA_0028").next().unwrap();
+        let row = h.get_all_by_label("SE_EXTRA_0027").next().unwrap();
         assert!(row.accesskit_node().is_focused(), "the row has the focus");
-        // sound 32: SE_SEQ, SE_WAVE, STRM_X and SE_WAVE_LOUD come first
+        // sound 32: SE_SEQ, SE_WAVE, STRM_X, SE_WAVE_LOUD and SE_WAVE_B come first
         h.get_by_label("0x01000020");
         h.key_press(egui::Key::ArrowUp);
         h.run();

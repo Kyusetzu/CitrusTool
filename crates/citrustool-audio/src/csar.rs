@@ -38,13 +38,16 @@ pub struct Sound {
     /// The player priority and the actor player, when the sound's flags carry them.
     pub priority: Option<u8>,
     pub actor: Option<u8>,
+    /// A wave sound's place among its CWSD's wave sounds.
+    pub wave_index: Option<u32>,
 }
 
 /// A player: how many sounds it plays at once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Player {
     pub name: Option<String>,
-    pub voices: u32,
+    /// `None` when the entry does not read.
+    pub voices: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +219,11 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
             volume: r.get::<1>(s + 8).ok().map(|v| v[0]),
             priority: priority.map(|p| p[0]),
             actor: priority.map(|p| p[1]),
+            // a wave sound's info starts with its index among the CWSD's wave sounds
+            wave_index: match (kind, detail) {
+                (SoundKind::Wave, Some((_, d))) => r.u32(d).ok(),
+                _ => None,
+            },
         });
     }
     let mut banks = Vec::new();
@@ -236,15 +244,17 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
             file: r.u32(e)?,
         });
     }
-    // read only to be shown: a table that does not read leaves the list empty
+    // read only to be shown: a table that does not read leaves the list empty, an entry that
+    // does not read keeps its place (sounds name players by index)
     let players = list(0x2102)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|e| {
-            Some(Player {
-                name: name(r.u32(e + 4).ok()?, e + 8).ok()?,
-                voices: r.u32(e).ok()?,
-            })
+        .map(|e| Player {
+            name: r
+                .u32(e + 4)
+                .ok()
+                .and_then(|flags| name(flags, e + 8).ok().flatten()),
+            voices: r.u32(e).ok(),
         })
         .collect();
     let payload = file.0 + 8;
@@ -404,15 +414,26 @@ impl Archive {
             .collect()
     }
 
-    /// The waves a wave sound plays, as its CWSD names them: (wave archive index, wave index);
-    /// empty for other sounds or a CWSD that does not read.
+    /// The waves a wave sound plays: its own entry among its CWSD's wave sounds, whose notes name
+    /// entries of the CWSD's wave table, as (wave archive index, wave index). Empty for other
+    /// sounds, or when the entry does not read (nothing is guessed).
     pub fn sound_waves(&self, b: &[u8], sound: &Sound) -> Vec<(usize, usize)> {
-        self.cwsd_waves(b, sound)
+        self.own_waves(b, sound)
             .into_iter()
             .map(|(warc, i)| (index(warc), i as usize))
             .collect()
     }
 
+    fn own_waves(&self, b: &[u8], sound: &Sound) -> Vec<(u32, u32)> {
+        let (SoundKind::Wave, Some(at)) = (sound.kind, sound.wave_index) else {
+            return Vec::new();
+        };
+        self.file(b, sound.file)
+            .and_then(|f| cwsd_sound_waves(f, at as usize))
+            .unwrap_or_default()
+    }
+
+    /// Every wave the CWSD of a wave sound names, whichever of its sounds plays it.
     fn cwsd_waves(&self, b: &[u8], sound: &Sound) -> Vec<(u32, u32)> {
         if sound.kind != SoundKind::Wave {
             return Vec::new();
@@ -426,13 +447,24 @@ impl Archive {
     /// wave, the sequences that play those banks, and the wave sounds whose CWSD lists it.
     pub fn waves(&self, b: &[u8]) -> Result<Vec<WaveRef>, AudioError> {
         let mut users: HashMap<(usize, usize), Vec<String>> = HashMap::new();
-        let mut add = |wave: (u32, u32), who: Option<&String>| {
+        // the labels as they always were: a wave sound counted for every wave of its CWSD, so
+        // the waves' names (and the folders exported under them) stay the same
+        let mut label_users: HashMap<(usize, usize), Vec<String>> = HashMap::new();
+        fn add_to(
+            users: &mut HashMap<(usize, usize), Vec<String>>,
+            wave: (u32, u32),
+            who: Option<&String>,
+        ) {
             if let Some(who) = who {
                 let list = users.entry((index(wave.0), wave.1 as usize)).or_default();
                 if !list.contains(who) {
                     list.push(who.clone());
                 }
             }
+        }
+        let add = |users: &mut HashMap<_, _>, labels: &mut HashMap<_, _>, wave, who| {
+            add_to(users, wave, who);
+            add_to(labels, wave, who);
         };
         let bank_waves: Vec<Vec<(u32, u32)>> = self
             .banks
@@ -445,7 +477,7 @@ impl Archive {
             .collect();
         for (bank, waves) in self.banks.iter().zip(&bank_waves) {
             for &w in waves {
-                add(w, bank.name.as_ref());
+                add(&mut users, &mut label_users, w, bank.name.as_ref());
             }
         }
         for s in &self.sounds {
@@ -453,13 +485,16 @@ impl Archive {
                 SoundKind::Sequence => {
                     for &bank in &s.banks {
                         for &w in bank_waves.get(index(bank)).into_iter().flatten() {
-                            add(w, s.name.as_ref());
+                            add(&mut users, &mut label_users, w, s.name.as_ref());
                         }
                     }
                 }
                 SoundKind::Wave => {
                     for w in self.cwsd_waves(b, s) {
-                        add(w, s.name.as_ref());
+                        add_to(&mut label_users, w, s.name.as_ref());
+                    }
+                    for w in self.own_waves(b, s) {
+                        add_to(&mut users, w, s.name.as_ref());
                     }
                 }
                 SoundKind::Stream => {}
@@ -477,7 +512,8 @@ impl Archive {
                 .name
                 .clone()
                 .or_else(|| {
-                    (0..count).find_map(|w| users.get(&(i, w)).and_then(|u| u.first().cloned()))
+                    (0..count)
+                        .find_map(|w| label_users.get(&(i, w)).and_then(|u| u.first().cloned()))
                 })
                 .unwrap_or_else(|| format!("WARC_{i}"));
             let label = if seen.insert(label.clone()) {
@@ -498,9 +534,8 @@ impl Archive {
     }
 }
 
-/// The wave table of a CBNK or CWSD (`magic`, its INFO block `kind`): (wave archive ID, index).
-fn wave_table(b: &[u8], magic: &[u8; 4], kind: u16) -> Result<Vec<(u32, u32)>, AudioError> {
-    let r = Reader::new("CBNK/CWSD", b);
+/// Where the INFO payload of a CBNK or CWSD (`magic`, its INFO block `kind`) starts.
+fn info_base(r: &Reader, magic: &[u8; 4], kind: u16) -> Result<usize, AudioError> {
     if r.get::<4>(0)? != *magic {
         return Err(r.bad("not the expected file"));
     }
@@ -510,7 +545,32 @@ fn wave_table(b: &[u8], magic: &[u8; 4], kind: u16) -> Result<Vec<(u32, u32)>, A
         .map(|e| r.usize(e + 4))
         .transpose()?
         .ok_or_else(|| r.bad("no INFO block"))?;
-    let base = info + 8;
+    Ok(info + 8)
+}
+
+/// The waves (wave archive ID, index) the notes of wave sound `at` of a CWSD play; `None` when
+/// the entry or one of its notes does not read.
+fn cwsd_sound_waves(b: &[u8], at: usize) -> Option<Vec<(u32, u32)>> {
+    let table = wave_table(b, b"CWSD", 0x6800).ok()?;
+    let r = Reader::new("CWSD", b);
+    let base = info_base(&r, b"CWSD", 0x6800).ok()?;
+    let (_, data) = r.reference(base + 8, base).ok()??;
+    let entry = *r.table_up_to(data, 100_000).ok()?.get(at)?;
+    let (_, notes) = r.reference(entry + 0x10, entry).ok()??;
+    let notes = r.table_up_to(notes, 4096).ok()?;
+    if notes.is_empty() {
+        return None;
+    }
+    notes
+        .iter()
+        .map(|&n| table.get(r.usize(n).ok()?).copied())
+        .collect()
+}
+
+/// The wave table of a CBNK or CWSD (`magic`, its INFO block `kind`): (wave archive ID, index).
+fn wave_table(b: &[u8], magic: &[u8; 4], kind: u16) -> Result<Vec<(u32, u32)>, AudioError> {
+    let r = Reader::new("CBNK/CWSD", b);
+    let base = info_base(&r, magic, kind)?;
     let (_, t) = r
         .reference(base, base)?
         .ok_or_else(|| r.bad("no wave table"))?;
@@ -796,7 +856,7 @@ mod tests {
         let s = spec();
         let b = csar_bytes(&s);
         let a = read(&b).unwrap();
-        assert_eq!(a.sounds.len(), 4);
+        assert_eq!(a.sounds.len(), 5);
         assert_eq!(a.sounds[0].name.as_deref(), Some("SE_SEQ"));
         assert_eq!(a.sounds[0].kind, SoundKind::Sequence);
         assert_eq!(a.banks[0].name.as_deref(), Some("BANK_A"));
@@ -831,7 +891,7 @@ mod tests {
         let a = read(&b).unwrap();
         let names: Vec<&str> = a.players.iter().filter_map(|p| p.name.as_deref()).collect();
         assert_eq!(names, ["PLAYER_SE", "PLAYER_BGM"]);
-        assert_eq!(a.players[0].voices, 4);
+        assert_eq!(a.players[0].voices, Some(4));
         let wave = &a.sounds[1];
         assert_eq!(wave.name.as_deref(), Some("SE_WAVE"));
         assert_eq!(index(wave.player), 0);
@@ -844,7 +904,30 @@ mod tests {
         // the wave sounds and the wave each plays
         assert_eq!(a.sound_waves(&b, wave), [(1, 0)]);
         assert_eq!(a.sound_waves(&b, &a.sounds[3]), [(1, 0)]);
+        assert_eq!(a.sound_waves(&b, &a.sounds[4]), [(1, 1)]);
         assert!(a.sound_waves(&b, stream).is_empty());
+    }
+
+    #[test]
+    fn wave_sounds_of_one_cwsd_play_their_own_waves() {
+        let b = csar_bytes(&spec());
+        let a = read(&b).unwrap();
+        let waves = a.waves(&b).unwrap();
+        // the names stay as before; each wave is used by its own sounds only
+        assert_eq!(waves[2].name, "SE_WAVE/000");
+        assert_eq!(waves[2].used_by, ["SE_WAVE", "SE_WAVE_LOUD"]);
+        assert_eq!(waves[3].name, "SE_WAVE/001");
+        assert_eq!(waves[3].used_by, ["SE_WAVE_B"]);
+    }
+
+    #[test]
+    fn a_wave_sound_whose_index_does_not_read_plays_nothing_known() {
+        let b = csar_bytes(&spec());
+        let mut a = read(&b).unwrap();
+        a.sounds[1].wave_index = Some(7);
+        assert!(a.sound_waves(&b, &a.sounds[1]).is_empty());
+        a.sounds[1].wave_index = None;
+        assert!(a.sound_waves(&b, &a.sounds[1]).is_empty());
     }
 
     #[test]
@@ -871,8 +954,8 @@ mod tests {
         s.extra_sounds = 1000;
         let b = csar_bytes(&s);
         let a = read(&b).unwrap();
-        assert_eq!(a.sounds.len(), 1004);
-        assert_eq!(a.sounds[1003].name.as_deref(), Some("SE_EXTRA_0999"));
+        assert_eq!(a.sounds.len(), 1005);
+        assert_eq!(a.sounds[1004].name.as_deref(), Some("SE_EXTRA_0999"));
     }
 
     fn check_replace(id: u32, new: &[u8]) {

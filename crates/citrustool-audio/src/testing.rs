@@ -282,9 +282,44 @@ pub fn cgrp_links(files: &[u32]) -> Vec<u8> {
     )
 }
 
-/// A CWSD whose wave table names `waves` (wave archive ID, index).
-pub fn cwsd_bytes(waves: &[(u32, u32)]) -> Vec<u8> {
-    wave_table_file(b"CWSD", 0x6800, waves)
+/// A CWSD whose wave table names `waves` (wave archive ID, index), holding one wave sound per
+/// entry of `sounds`, each with one note playing that entry of the wave table.
+pub fn cwsd_bytes(waves: &[(u32, u32)], sounds: &[u32]) -> Vec<u8> {
+    let mut ids = (waves.len() as u32).to_le_bytes().to_vec();
+    for (w, i) in waves {
+        ids.extend_from_slice(&w.to_le_bytes());
+        ids.extend_from_slice(&i.to_le_bytes());
+    }
+    // a wave sound's data: its info, its track table (empty) and its note table
+    let data: Vec<(u16, Vec<u8>)> = sounds
+        .iter()
+        .map(|&wave| {
+            let mut d = vec![0u8; 0x18];
+            d[..2].copy_from_slice(&0x4901u16.to_le_bytes());
+            put_u32(&mut d, 4, 0x18);
+            d.extend_from_slice(&[0u8; 8]);
+            d[8..10].copy_from_slice(&0x0101u16.to_le_bytes());
+            put_u32(&mut d, 0xC, 0x20);
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d[0x10..0x12].copy_from_slice(&0x0101u16.to_le_bytes());
+            put_u32(&mut d, 0x14, 0x24);
+            d.extend(ref_table(&[(0x4902, wave.to_le_bytes().to_vec())]));
+            (0x4900, d)
+        })
+        .collect();
+    let mut payload = vec![0u8; 0x10];
+    payload[..2].copy_from_slice(&0x0100u16.to_le_bytes());
+    put_u32(&mut payload, 4, 0x10);
+    payload.extend(ids);
+    let at = payload.len();
+    payload[8..10].copy_from_slice(&0x0101u16.to_le_bytes());
+    put_u32(&mut payload, 0xC, at as u32);
+    payload.extend(ref_table(&data));
+    container(
+        b"CWSD",
+        0x0100_0000,
+        &[(0x6800, named_block(b"INFO", 8, &payload))],
+    )
 }
 
 /// A CBNK whose wave table names `waves` (wave archive ID, index).
@@ -319,8 +354,8 @@ pub struct ArchiveSpec {
 }
 
 /// A sound archive: a sequence "SE_SEQ" playing bank "BANK_A" (wave archive 0), a wave sound
-/// "SE_WAVE" whose CWSD plays wave archive 1, a stream sound "STRM_X" naming `stream/x.bcstm`, a
-/// wave sound "SE_WAVE_LOUD" playing the same CWSD, group "GROUP_A" embedding wave archives 0
+/// "SE_WAVE" playing wave 0 of wave archive 1, a stream sound "STRM_X" naming `stream/x.bcstm`,
+/// wave sounds "SE_WAVE_LOUD" (wave 0 again) and "SE_WAVE_B" (wave 1) of the same CWSD, group "GROUP_A" embedding wave archives 0
 /// and 1, group "GROUP_B" linking wave archive 1 and the CWSD, and players "PLAYER_SE" (4 voices)
 /// and "PLAYER_BGM" (1 voice).
 pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
@@ -334,6 +369,7 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
         "PLAYER_BGM",
         "SE_WAVE_LOUD",
         "GROUP_B",
+        "SE_WAVE_B",
     ]
     .map(String::from)
     .to_vec();
@@ -342,7 +378,9 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
     assert!(w.len() >= 2);
     // file IDs: 0 = warc 0, 1 = warc 1, 2 = CWSD, 3 = bank, 4 = group, 5 = stream, 6.. = warcs
     // 2.., then group B
-    let cwsd = cwsd_bytes(&[(0x0500_0001, 0)]);
+    // wave sounds 0 and 2 play wave 0, wave sound 1 plays wave 1
+    let cwsd = cwsd_bytes(&[(0x0500_0001, 0), (0x0500_0001, 1)], &[0, 1, 0]);
+    let wave_sound = |index: u32| [index.to_le_bytes(), 1u32.to_le_bytes()].concat();
     let bank = cbnk_bytes(&[(0x0500_0000, 0), (0x0500_0000, 1)]);
     // wave archive 1 comes first, so resizing it moves wave archive 0 inside the group
     let group = cgrp_bytes(&[(1, &w[1]), (0, &w[0])]);
@@ -411,12 +449,13 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
     };
     let mut sounds = vec![
         sound((0x0400_0000, 0x2203, 0, 0, 100, 64), seq_detail),
-        sound((2, 0x2202, 2, 0, 96, 64), vec![0u8; 8]),
+        sound((2, 0x2202, 2, 0, 96, 64), wave_sound(0)),
         sound((5, 0x2201, 4, 1, 127, 32), vec![0u8; 8]),
-        sound((2, 0x2202, 7, 0, 110, 70), vec![0u8; 8]),
+        sound((2, 0x2202, 7, 0, 110, 70), wave_sound(2)),
+        sound((2, 0x2202, 9, 0, 90, 64), wave_sound(1)),
     ];
     for i in 0..spec.extra_sounds {
-        sounds.push(sound((2, 0x2202, 9 + i as u32, 0, 80, 64), vec![0u8; 8]));
+        sounds.push(sound((2, 0x2202, 10 + i as u32, 0, 80, 64), wave_sound(0)));
     }
     let sounds = ref_table(&sounds);
     let players = ref_table(&[(4u32, 5u32), (1, 6)].map(|(voices, name)| {
