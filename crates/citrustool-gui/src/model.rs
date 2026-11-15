@@ -210,6 +210,29 @@ pub struct MaterialCache {
     pub plots: Arc<Vec<TableLine>>,
 }
 
+/// The most points a track's curve is sampled at: one a frame up to this.
+pub const CURVE_POINTS: usize = 2000;
+
+/// The Animation curves tab's tracks of the animation playing, the curves sampled from them,
+/// and what is shown. Made anew when another animation is chosen.
+pub struct Curves {
+    /// The animation they were made for, held so its place in memory is not given to another.
+    pub animations: Arc<Vec<Animation>>,
+    /// Every track of the animation, with the place of the animation in the list it is from.
+    pub tracks: Arc<Vec<(usize, citrustool_model::inspect::Track)>>,
+    /// The tracks by what they move, in the order first met: the name, a word on what it is
+    /// (for a bone the parts it moves, T R S) and the tracks' places.
+    pub groups: Arc<Vec<(String, String, Vec<usize>)>>,
+    /// The values of each track sampled so far, by the track's place; rotations in degrees.
+    pub samples: std::collections::HashMap<usize, Arc<Vec<f32>>>,
+    /// The tracks drawn, in the order chosen.
+    pub shown: Vec<usize>,
+    /// The track whose keys are listed.
+    pub keys: Option<usize>,
+    /// The frames in view: from and to.
+    pub span: Option<(f32, f32)>,
+}
+
 /// A file's models as read.
 pub struct Loaded {
     pub models: Vec<Arc<Model>>,
@@ -422,6 +445,10 @@ pub struct OpenModel {
     pub map_picture: Option<(eframe::egui::TextureHandle, (usize, usize, Channel))>,
     /// The Materials tab's combiner rows and light table lines, worked out once a material.
     pub material_cache: Option<MaterialCache>,
+    /// The Animation curves tab's tracks and curves of the animation playing.
+    pub curves: Option<Curves>,
+    /// How many times a track's curve was sampled since the file opened.
+    pub sampled: u64,
     /// How many times the file was read again since it opened: what was worked out from the
     /// textures and light tables read before is stale once it grows.
     pub reads: u64,
@@ -982,6 +1009,8 @@ impl ModelPane {
             changed,
             map_picture: None,
             material_cache: None,
+            curves: None,
+            sampled: 0,
             reads: 0,
             shaders: loaded.shaders,
             chosen: None,

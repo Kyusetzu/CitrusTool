@@ -267,52 +267,57 @@ pub(super) fn transport(ui: &mut Ui, p: &Palette, pane: &mut ModelPane) {
         );
     });
     if player.chosen.is_some() {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add(outlined(p, if player.running { "Pause" } else { "Play" }))
-                .clicked()
-            {
-                if !player.running && player.frame >= player.frames {
-                    player.frame = 0.0;
-                }
-                player.running = !player.running;
-            }
-            let whole = player.frame.floor();
-            if ui
-                .add(outlined(p, "<"))
-                .on_hover_text("One frame back")
-                .clicked()
-            {
-                player.running = false;
-                player.frame = (whole - 1.0).max(0.0);
-            }
-            if ui
-                .add(outlined(p, ">"))
-                .on_hover_text("One frame on")
-                .clicked()
-            {
-                player.running = false;
-                player.frame = (whole + 1.0).min(player.frames);
-            }
-            let frames = player.frames;
-            if ui
-                .add(egui::Slider::new(&mut player.frame, 0.0..=frames).text("Frame"))
-                .changed()
-            {
-                player.running = false;
-            }
-            combo(
-                ui,
-                "Speed",
-                &mut player.speed,
-                &[(0.25, "0.25x"), (0.5, "0.5x"), (1.0, "1x"), (2.0, "2x")],
-            );
-            ui.checkbox(&mut player.looping, "Loop");
-        });
+        play_controls(ui, p, player);
     }
     if let Some(choice) = chosen {
         pane.choose_animation(choice);
     }
+}
+
+/// Play or pause, a frame back or on, the frame slider, the speed and Loop.
+pub(super) fn play_controls(ui: &mut Ui, p: &Palette, player: &mut crate::model::Player) {
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add(outlined(p, if player.running { "Pause" } else { "Play" }))
+            .clicked()
+        {
+            if !player.running && player.frame >= player.frames {
+                player.frame = 0.0;
+            }
+            player.running = !player.running;
+        }
+        let whole = player.frame.floor();
+        if ui
+            .add(outlined(p, "<"))
+            .on_hover_text("One frame back")
+            .clicked()
+        {
+            player.running = false;
+            player.frame = (whole - 1.0).max(0.0);
+        }
+        if ui
+            .add(outlined(p, ">"))
+            .on_hover_text("One frame on")
+            .clicked()
+        {
+            player.running = false;
+            player.frame = (whole + 1.0).min(player.frames);
+        }
+        let frames = player.frames;
+        if ui
+            .add(egui::Slider::new(&mut player.frame, 0.0..=frames).text("Frame"))
+            .changed()
+        {
+            player.running = false;
+        }
+        combo(
+            ui,
+            "Speed",
+            &mut player.speed,
+            &[(0.25, "0.25x"), (0.5, "0.5x"), (1.0, "1x"), (2.0, "2x")],
+        );
+        ui.checkbox(&mut player.looping, "Loop");
+    });
 }
 
 pub(super) fn bytes(pixels: &[[u8; 4]]) -> &[u8] {
@@ -738,7 +743,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
 /// The simple view's keys while no control has the focus (a focused one takes its own): Space
 /// plays and pauses, Left and Right step a frame, Up and Down walk the list's lines, Still
 /// first. True when the list moved, so its line is scrolled into view.
-fn simple_keys(ui: &mut Ui, pane: &mut ModelPane) -> bool {
+pub(super) fn simple_keys(ui: &mut Ui, pane: &mut ModelPane) -> bool {
     if ui.memory(|m| m.focused()).is_some() {
         return false;
     }
@@ -806,7 +811,7 @@ const LINE: f32 = 30.0;
 
 /// The list of animations, Still above its two groups, or why there is none; the line clicked
 /// (`Some(None)` for Still). Only the lines in view are built.
-fn animation_list(
+pub(super) fn animation_list(
     ui: &mut Ui,
     p: &Palette,
     open: &mut OpenModel,

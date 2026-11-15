@@ -2,7 +2,8 @@
 //! with its switches and view settings, and the inspector of the bone, mesh or material chosen.
 //! Materials: each material's combiner, colours, maps, lighting and drawing, the colours and
 //! texture transforms editable, beside the view pointed at it and the chosen map's UV layout.
-//! Animation curves: the player beside the view. File: a mesh from an editor, the export for
+//! Animation curves: the animations and their tracks by target, the chosen tracks' curves with
+//! the playhead and one track's keys, the animation's facts and the view at the frame. File: a mesh from an editor, the export for
 //! each model editor, and what the model is made of.
 
 use eframe::egui::{self, FontFamily, RichText, TextureOptions, Ui};
@@ -11,11 +12,15 @@ use super::expert::tab_bar;
 use super::model::{bytes, chip, combo, fit, group, status_line, target_box, transport, view};
 use super::texture_expert::{facts, heading};
 use super::{filled, outlined, segmented};
-use crate::model::{ALL_MODELS, AnimationExport, LISTED, ModelPane, OpenModel, Part, Tab};
+use crate::model::{
+    ALL_MODELS, AnimationExport, CURVE_POINTS, LISTED, ModelPane, OpenModel, Part, Tab,
+};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::model::{map_line, material_line, missing_textures, stage_line};
 use citrustool::front::text::count;
+use citrustool_model::anim::Interpolation;
 use citrustool_model::export::{AlphaOut, Format, Target, Up};
+use citrustool_model::inspect::{self, Track, TrackCurve, TrackTarget};
 use citrustool_model::patch::{ColorEdit, ColorSlot, Edits, MapEdit};
 use citrustool_model::render::{
     AlphaMode, Background, Channel, Culling, Filter, Projection, Shading, Viewpoint, uv_layout,
@@ -1674,27 +1679,654 @@ fn save_row(ui: &mut Ui, p: &Palette, open: &OpenModel, out: &mut EditAction) {
     status_line(ui, p, &open.status);
 }
 
-/// Until the Animation curves tab of its own: the player beside the view.
+/// The Animation curves tab's left column width: the animations and their tracks.
+const TRACKS: f32 = 260.0;
+/// The Animation curves tab's right column width: the animation's facts and the view.
+const SIDE: f32 = 300.0;
+/// The most tracks drawn at once.
+const SHOWN: usize = 6;
+/// The curves' height.
+const CURVES: f32 = 220.0;
+
+/// The animations and the tracks of the one playing on the left, the chosen tracks' curves and
+/// one track's keys in the middle, the animation's facts and the view at the frame on the right.
 fn curves(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool) {
+    let scroll = super::model::simple_keys(ui, pane);
     let height = ui.available_height() - 8.0;
-    let width = ui.available_width();
-    let top = ui.cursor().top();
-    toolbar(ui, p, pane, width);
-    let room = if pane.open.as_ref().is_some_and(|o| o.status.is_some()) {
-        30.0
-    } else {
-        0.0
+    let total = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let left = TRACKS.min(total * 0.22);
+    let right = SIDE.min(total * 0.28);
+    let middle = (total - left - right - gap * 2.0).max(60.0);
+    let mut choose = None;
+    if let Some(open) = pane.open.as_mut() {
+        fresh_curves(open);
+    }
+    ui.horizontal_top(|ui| {
+        let column = egui::Layout::top_down(egui::Align::Min);
+        ui.allocate_ui_with_layout(egui::vec2(left, height), column, |ui| {
+            ui.set_width(left);
+            let Some(open) = pane.open.as_mut() else {
+                return;
+            };
+            ui.allocate_ui_with_layout(
+                egui::vec2(left, (height * 0.45).max(200.0)),
+                column,
+                |ui| {
+                    choose = super::model::animation_list(ui, p, open, scroll);
+                },
+            );
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("model-curve-tracks")
+                .auto_shrink([false, false])
+                .show(ui, |ui| track_tree(ui, p, open));
+        });
+        ui.allocate_ui_with_layout(egui::vec2(middle, height), column, |ui| {
+            ui.set_width(middle);
+            if let Some(open) = pane.open.as_mut() {
+                curve_middle(ui, p, open);
+            }
+        });
+        ui.allocate_ui_with_layout(egui::vec2(right, height), column, |ui| {
+            ui.set_width(right);
+            let Some(open) = pane.open.as_ref() else {
+                return;
+            };
+            animation_facts(ui, p, open);
+            ui.add_space(4.0);
+            super::not_yet(ui, p, "Edit keys: Not yet");
+            ui.add_space(8.0);
+            let frame = open.player.frame.floor() as usize;
+            let chosen = open.player.chosen.is_some();
+            let room = (ui.available_height() - 24.0).clamp(120.0, 420.0);
+            view(ui, p, pane, threads, room);
+            if chosen {
+                ui.label(
+                    RichText::new(format!("The view at frame {frame}"))
+                        .small()
+                        .color(p.on_surface_variant),
+                );
+            }
+        });
+    });
+    if let Some(choice) = choose {
+        pane.choose_animation(choice);
+    }
+}
+
+/// The tracks of the animation playing, made anew once another is chosen; the first shown.
+fn fresh_curves(open: &mut OpenModel) {
+    let animations = open.player.animations.clone();
+    if open
+        .curves
+        .as_ref()
+        .is_some_and(|c| std::sync::Arc::ptr_eq(&c.animations, &animations))
+    {
+        return;
+    }
+    let tracks: Vec<(usize, Track)> = animations
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| inspect::tracks(a).into_iter().map(move |t| (i, t)))
+        .collect();
+    let mut groups: Vec<(String, String, Vec<usize>)> = Vec::new();
+    let mut at = std::collections::HashMap::new();
+    for (n, (i, t)) in tracks.iter().enumerate() {
+        let (name, word) = match &t.target {
+            TrackTarget::Bone(b) => (b.clone(), String::new()),
+            TrackTarget::Material(m) => (m.clone(), "material".to_string()),
+            TrackTarget::Mesh(m) => (m.clone(), "visibility".to_string()),
+            TrackTarget::Other(o) => (o.clone(), animations[*i].kind.word().to_string()),
+        };
+        let g = *at.entry((name.clone(), word.clone())).or_insert_with(|| {
+            groups.push((name, word, Vec::new()));
+            groups.len() - 1
+        });
+        groups[g].2.push(n);
+    }
+    // a bone's word is the parts it moves
+    for (_, word, list) in groups.iter_mut().filter(|g| g.1.is_empty()) {
+        let parts: Vec<&str> = [("translate", "T"), ("rotate", "R"), ("scale", "S")]
+            .into_iter()
+            .filter(|(part, _)| list.iter().any(|&n| tracks[n].1.channel.starts_with(part)))
+            .map(|(_, mark)| mark)
+            .collect();
+        *word = parts.join(" ");
+    }
+    let shown: Vec<usize> = (!tracks.is_empty()).then_some(0).into_iter().collect();
+    open.curves = Some(crate::model::Curves {
+        animations,
+        tracks: std::sync::Arc::new(tracks),
+        groups: std::sync::Arc::new(groups),
+        samples: std::collections::HashMap::new(),
+        keys: shown.first().copied(),
+        shown,
+        span: None,
+    });
+}
+
+/// A rotation drawn from keys, in radians in the file: shown in degrees.
+fn in_degrees(track: &Track) -> bool {
+    track.channel.contains("rotate") && matches!(track.curve, TrackCurve::Keys(_))
+}
+
+/// A track's name: what it moves and the channel.
+fn track_name(track: &Track) -> String {
+    let target = match &track.target {
+        TrackTarget::Bone(n)
+        | TrackTarget::Material(n)
+        | TrackTarget::Mesh(n)
+        | TrackTarget::Other(n) => n,
     };
-    view(
+    format!("{target} {}", track.channel)
+}
+
+/// The track's values, one a frame up to [`CURVE_POINTS`], sampled the first time they are asked
+/// for; rotations in degrees.
+fn samples(open: &mut OpenModel, n: usize) -> Option<std::sync::Arc<Vec<f32>>> {
+    let curves = open.curves.as_mut()?;
+    if let Some(s) = curves.samples.get(&n) {
+        return Some(s.clone());
+    }
+    let (i, track) = curves.tracks.get(n)?;
+    let frames = curves.animations.get(*i).map_or(0.0, |a| a.frames);
+    let points = ((frames.max(0.0).ceil() as usize) + 1).clamp(2, CURVE_POINTS);
+    let mut values = inspect::sample(track, frames, points);
+    if in_degrees(track) {
+        values.iter_mut().for_each(|v| *v = v.to_degrees());
+    }
+    let values = std::sync::Arc::new(values);
+    curves.samples.insert(n, values.clone());
+    open.sampled += 1;
+    Some(values)
+}
+
+/// How many keys a curve has.
+fn keys_in(curve: &citrustool_model::anim::Curve) -> usize {
+    curve.segments.iter().map(|s| s.keys.len()).sum()
+}
+
+/// A word on a track's data: its keys, or that it is baked.
+fn track_detail(track: &Track) -> String {
+    match &track.curve {
+        TrackCurve::Keys(c) | TrackCurve::Texture(c, _) => count(keys_in(c), "key", "keys"),
+        TrackCurve::Baked(v) => format!("baked, {}", count(v.len(), "frame", "frames")),
+        TrackCurve::Flags(f) => count(f.values.len(), "frame", "frames"),
+    }
+}
+
+/// The tracks by what they move; a checkbox shows a track's curve.
+fn track_tree(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
+    let Some(curves) = open.curves.as_mut() else {
+        return;
+    };
+    if open.player.chosen.is_none() {
+        ui.label(
+            RichText::new("Choose an animation above to see its tracks.")
+                .color(p.on_surface_variant),
+        );
+        return;
+    }
+    let name = open
+        .player
+        .chosen
+        .and_then(|c| open.player.choices.get(c))
+        .map_or(String::new(), |c| c.name.clone());
+    heading(
+        ui,
+        &format!("{name}, {}", count(curves.tracks.len(), "track", "tracks")),
+    );
+    if curves.tracks.is_empty() {
+        ui.label(RichText::new("It moves nothing here.").color(p.on_surface_variant));
+        return;
+    }
+    let (groups, tracks) = (curves.groups.clone(), curves.tracks.clone());
+    for (g, (title, word, list)) in groups.iter().enumerate() {
+        let header = if word.is_empty() {
+            title.clone()
+        } else {
+            format!("{title}, {word}")
+        };
+        let open_now = list.iter().any(|n| curves.shown.contains(n));
+        egui::CollapsingHeader::new(RichText::new(header).family(FontFamily::Name(MEDIUM.into())))
+            .id_salt(("model-curve-group", g))
+            .default_open(open_now || g == 0)
+            .show(ui, |ui| {
+                for &n in list {
+                    let track = &tracks[n].1;
+                    let mut on = curves.shown.contains(&n);
+                    ui.horizontal(|ui| {
+                        let full = curves.shown.len() >= SHOWN && !on;
+                        if ui
+                            .add_enabled(!full, egui::Checkbox::new(&mut on, &track.channel))
+                            .on_disabled_hover_text(format!("At most {SHOWN} curves at once"))
+                            .changed()
+                        {
+                            if on {
+                                curves.shown.push(n);
+                                curves.keys = Some(n);
+                            } else {
+                                curves.shown.retain(|&s| s != n);
+                                if curves.keys == Some(n) {
+                                    curves.keys = curves.shown.last().copied();
+                                }
+                            }
+                        }
+                        ui.label(
+                            RichText::new(track_detail(track))
+                                .small()
+                                .color(p.on_surface_variant),
+                        );
+                    });
+                }
+            });
+    }
+}
+
+/// The player, the chosen tracks' curves with the playhead, and one track's keys.
+fn curve_middle(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
+    if open.player.chosen.is_none() {
+        heading(ui, "Animation curves");
+        ui.label(
+            RichText::new("Choose an animation on the left to see its curves.")
+                .color(p.on_surface_variant),
+        );
+        status_line(ui, p, &open.status);
+        return;
+    }
+    let mut fit_now = false;
+    ui.horizontal_wrapped(|ui| {
+        super::model::play_controls(ui, p, &mut open.player);
+        ui.label(
+            RichText::new(format!(
+                "Frame {} / {}",
+                open.player.frame.floor() as usize,
+                open.player.frames.round() as usize
+            ))
+            .monospace(),
+        );
+        fit_now = ui
+            .add(outlined(p, "Fit"))
+            .on_hover_text("Show the whole animation; scroll on the curves to zoom")
+            .clicked();
+    });
+    let Some(curves) = open.curves.as_mut() else {
+        return;
+    };
+    if fit_now {
+        curves.span = None;
+    }
+    let shown = curves.shown.clone();
+    let tracks = curves.tracks.clone();
+    if !shown.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for &n in &shown {
+                let on = curves.keys == Some(n);
+                if chip(ui, p, on, &track_name(&tracks[n].1))
+                    .on_hover_text("List this track's keys")
+                    .clicked()
+                {
+                    curves.keys = Some(n);
+                }
+            }
+        });
+    }
+    let lines: Vec<(usize, std::sync::Arc<Vec<f32>>)> = shown
+        .iter()
+        .filter_map(|&n| samples(open, n).map(|s| (n, s)))
+        .collect();
+    plot_curves(ui, p, open, &tracks, &lines);
+    ui.add_space(8.0);
+    let keys = open.curves.as_ref().and_then(|c| c.keys);
+    if let Some(n) = keys {
+        keys_table(ui, p, &tracks[n].1, open.player.frame);
+    } else {
+        ui.label(
+            RichText::new("Tick a track on the left to draw its curve.")
+                .color(p.on_surface_variant),
+        );
+    }
+    status_line(ui, p, &open.status);
+}
+
+/// The lines' strokes in turn: tone and, past the first, a dash, so they differ by more than
+/// colour; each is named at its end besides.
+fn line_style(p: &Palette, i: usize) -> (egui::Color32, bool) {
+    let tones = [p.on_surface, p.primary, p.on_surface_variant];
+    (tones[i % tones.len()], i % 2 == 1)
+}
+
+/// The curves over the frames in view, keys as dots, the playhead; a click or drag moves the
+/// player there, scrolling zooms.
+fn plot_curves(
+    ui: &mut Ui,
+    p: &Palette,
+    open: &mut OpenModel,
+    tracks: &[(usize, Track)],
+    lines: &[(usize, std::sync::Arc<Vec<f32>>)],
+) {
+    let frames = open.player.frames.max(1.0);
+    let width = ui.available_width().max(120.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, CURVES), egui::Sense::click_and_drag());
+    let Some(curves) = open.curves.as_mut() else {
+        return;
+    };
+    let (from, to) = curves.span.unwrap_or((0.0, frames));
+    let inner = rect.shrink2(egui::vec2(8.0, 14.0));
+    let x_of = |f: f32| inner.left() + inner.width() * (f - from) / (to - from).max(1e-3);
+    let frame_at = |x: f32| from + (x - inner.left()) / inner.width() * (to - from);
+    if (response.dragged() || response.clicked())
+        && let Some(at) = response.interact_pointer_pos()
+    {
+        open.player.running = false;
+        open.player.frame = frame_at(at.x).round().clamp(0.0, frames);
+    }
+    if response.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll != 0.0
+            && let Some(at) = response.hover_pos()
+        {
+            let pivot = frame_at(at.x);
+            let k = (-scroll / 200.0).exp();
+            let (a, b) = (pivot - (pivot - from) * k, pivot + (to - pivot) * k);
+            curves.span = if b - a >= frames {
+                None
+            } else {
+                Some((a.max(0.0), b.min(frames)))
+            }
+            .filter(|(a, b)| b - a >= 2.0)
+            .or(curves.span);
+        }
+    }
+    let names: Vec<String> = lines
+        .iter()
+        .map(|(n, _)| track_name(&tracks[*n].1))
+        .collect();
+    let playhead = open.player.frame as f64;
+    let label = format!("Curves of {}", names.join(", "));
+    response.widget_info(|| egui::WidgetInfo::slider(true, playhead, &label));
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 8.0, p.container_lowest);
+    for tick in 0..=10 {
+        let x = inner.left() + inner.width() * tick as f32 / 10.0;
+        painter.vline(x, rect.y_range(), egui::Stroke::new(1.0, p.outline_variant));
+    }
+    let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+    for (_, s) in lines {
+        for v in s.iter().filter(|v| v.is_finite()) {
+            low = low.min(*v);
+            high = high.max(*v);
+        }
+    }
+    if !low.is_finite() {
+        (low, high) = (0.0, 1.0);
+    }
+    if high - low < 1e-4 {
+        (low, high) = (low - 1.0, high + 1.0);
+    }
+    let pad = (high - low) * 0.06;
+    let (low, high) = (low - pad, high + pad);
+    let y_of = |v: f32| inner.bottom() - inner.height() * (v - low) / (high - low);
+    if low < 0.0 && high > 0.0 {
+        painter.hline(
+            inner.x_range(),
+            y_of(0.0),
+            egui::Stroke::new(1.0, p.outline),
+        );
+    }
+    let degrees = !lines.is_empty() && lines.iter().all(|(n, _)| in_degrees(&tracks[*n].1));
+    let unit = if degrees { "°" } else { "" };
+    let small = egui::FontId::monospace(11.0);
+    let tone = p.on_surface_variant;
+    painter.text(
+        rect.left_top() + egui::vec2(4.0, 2.0),
+        egui::Align2::LEFT_TOP,
+        format!("{high:.2}{unit}"),
+        small.clone(),
+        tone,
+    );
+    painter.text(
+        rect.left_bottom() + egui::vec2(4.0, -2.0),
+        egui::Align2::LEFT_BOTTOM,
+        format!("{low:.2}{unit}"),
+        small.clone(),
+        tone,
+    );
+    painter.text(
+        rect.right_bottom() + egui::vec2(-4.0, -2.0),
+        egui::Align2::RIGHT_BOTTOM,
+        format!("frames {from:.0} to {to:.0}"),
+        small.clone(),
+        tone,
+    );
+    for (i, ((n, s), name)) in lines.iter().zip(&names).enumerate() {
+        let (colour, dashed) = line_style(p, i);
+        let last = s.len().saturating_sub(1).max(1) as f32;
+        // sampled over the frames of the animation it is from
+        let length = curves
+            .animations
+            .get(tracks[*n].0)
+            .map_or(frames, |a| a.frames.max(0.0));
+        let points: Vec<egui::Pos2> = s
+            .iter()
+            .enumerate()
+            .map(|(k, v)| egui::pos2(x_of(length * k as f32 / last), y_of(*v)))
+            .collect();
+        let stroke = egui::Stroke::new(if i == 0 { 2.0 } else { 1.5 }, colour);
+        if dashed {
+            painter.extend(egui::Shape::dashed_line(&points, stroke, 5.0, 4.0));
+        } else {
+            painter.add(egui::Shape::line(points.clone(), stroke));
+        }
+        let track = &tracks[*n].1;
+        let scale = if in_degrees(track) {
+            f32::to_degrees
+        } else {
+            |v| v
+        };
+        if let TrackCurve::Keys(c) | TrackCurve::Texture(c, _) = &track.curve {
+            for key in c.segments.iter().flat_map(|s| &s.keys) {
+                let at = egui::pos2(x_of(key.frame), y_of(scale(key.value)));
+                painter.circle_filled(at, 3.5, colour);
+            }
+        }
+        // the name at the line's end, stacked, so a line is known without its colour
+        if let Some(end) = points.last() {
+            let y = (end.y - 8.0 - 13.0 * i as f32).clamp(inner.top(), inner.bottom());
+            painter.text(
+                egui::pos2(inner.right() - 2.0, y),
+                egui::Align2::RIGHT_BOTTOM,
+                name,
+                egui::FontId::proportional(11.5),
+                colour,
+            );
+        }
+    }
+    let x = x_of(open.player.frame);
+    if (inner.left()..=inner.right()).contains(&x) {
+        painter.vline(x, rect.y_range(), egui::Stroke::new(2.0, p.ok));
+    }
+}
+
+/// A frame as the table shows it: whole frames without decimals.
+fn frame_text(frame: f32) -> String {
+    if frame.fract() == 0.0 {
+        format!("{frame:.0}")
+    } else {
+        format!("{frame:.2}")
+    }
+}
+
+/// One track's keys: frame, value, the curve's kind and the slopes in and out; a baked track
+/// says so, flags list where they change.
+fn keys_table(ui: &mut Ui, p: &Palette, track: &Track, frame: f32) {
+    heading(ui, &format!("Keys, {}", track_name(track)));
+    let degrees = in_degrees(track);
+    let value = |v: f32| {
+        if degrees {
+            format!("{:.1}°", v.to_degrees())
+        } else {
+            format!("{v:.3}")
+        }
+    };
+    let slope = |v: f32| {
+        if degrees {
+            format!("{:.2}", v.to_degrees())
+        } else {
+            format!("{v:.2}")
+        }
+    };
+    let rows: Vec<[String; 5]> = match &track.curve {
+        TrackCurve::Baked(values) => {
+            ui.label(format!("baked, {}", count(values.len(), "frame", "frames")));
+            return;
+        }
+        TrackCurve::Flags(f) => {
+            let (on, off) = if track.channel == "visible" {
+                ("shown", "hidden")
+            } else {
+                ("on", "off")
+            };
+            let mut rows = Vec::new();
+            let mut last = None;
+            for (k, &v) in f.values.iter().enumerate() {
+                if last != Some(v) {
+                    rows.push([
+                        frame_text(f.start + k as f32),
+                        (if v { on } else { off }).to_string(),
+                    ]);
+                    last = Some(v);
+                }
+            }
+            ui.label(
+                RichText::new(count(rows.len().saturating_sub(1), "change", "changes"))
+                    .small()
+                    .color(p.on_surface_variant),
+            );
+            egui::Grid::new("model-curve-flags")
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Frame").color(p.on_surface_variant));
+                    ui.label(RichText::new("Value").color(p.on_surface_variant));
+                    ui.end_row();
+                    for [f, v] in &rows {
+                        ui.monospace(f);
+                        ui.label(v);
+                        ui.end_row();
+                    }
+                });
+            return;
+        }
+        TrackCurve::Keys(c) | TrackCurve::Texture(c, _) => c
+            .segments
+            .iter()
+            .flat_map(|s| s.keys.iter().map(move |k| (s.interpolation, k)))
+            .map(|(kind, k)| {
+                let hermite = kind == Interpolation::Hermite;
+                let v = match &track.curve {
+                    TrackCurve::Texture(_, names) => {
+                        let i = k.value.max(0.0) as usize;
+                        format!("{i}, {}", names.get(i).map_or("?", String::as_str))
+                    }
+                    _ => value(k.value),
+                };
+                [
+                    frame_text(k.frame),
+                    v,
+                    interpolation_word(kind).to_string(),
+                    if hermite {
+                        slope(k.in_slope)
+                    } else {
+                        "-".into()
+                    },
+                    if hermite {
+                        slope(k.out_slope)
+                    } else {
+                        "-".into()
+                    },
+                ]
+            })
+            .collect(),
+    };
+    let frames: Vec<f32> = match &track.curve {
+        TrackCurve::Keys(c) | TrackCurve::Texture(c, _) => c
+            .segments
+            .iter()
+            .flat_map(|s| s.keys.iter().map(|k| k.frame))
+            .collect(),
+        _ => Vec::new(),
+    };
+    // the key the playhead last passed
+    let at = frames.iter().rposition(|&f| f <= frame + 1e-3);
+    let unit = if degrees { "°/frame" } else { "per frame" };
+    egui::Grid::new("model-curve-keys")
+        .num_columns(5)
+        .spacing([16.0, 4.0])
+        .show(ui, |ui| {
+            for head in ["Frame", "Value", "Curve", "In", "Out"] {
+                let r = ui.label(RichText::new(head).color(p.on_surface_variant));
+                if matches!(head, "In" | "Out") {
+                    r.on_hover_text(format!("The slope, {unit}"));
+                }
+            }
+            ui.end_row();
+            for (r, row) in rows.iter().enumerate() {
+                let strong = at == Some(r);
+                for (c, cell) in row.iter().enumerate() {
+                    let mut text = RichText::new(cell);
+                    if c != 2 {
+                        text = text.monospace();
+                    }
+                    if strong {
+                        text = text.strong();
+                    }
+                    ui.label(text);
+                }
+                ui.end_row();
+            }
+        });
+}
+
+fn interpolation_word(i: Interpolation) -> &'static str {
+    match i {
+        Interpolation::Step => "Step",
+        Interpolation::Linear => "Linear",
+        Interpolation::Hermite => "Hermite",
+    }
+}
+
+/// The animation playing: its frames, rate, loop, kinds, tracks and file.
+fn animation_facts(ui: &mut Ui, p: &Palette, open: &OpenModel) {
+    heading(ui, "Animation");
+    let Some(c) = open.player.chosen.and_then(|c| open.player.choices.get(c)) else {
+        ui.label(RichText::new("None playing").color(p.on_surface_variant));
+        return;
+    };
+    let kinds: Vec<&str> = c.kinds.iter().map(|k| k.word()).collect();
+    let tracks = open.curves.as_ref().map_or(0, |c| c.tracks.len());
+    let file = c.file.rsplit('/').next().unwrap_or(&c.file).to_string();
+    facts(
         ui,
         p,
-        pane,
-        threads,
-        (height - (ui.cursor().top() - top) - room).max(80.0),
+        "model-curve-facts",
+        &[
+            ("Name", c.name.clone()),
+            ("Frames", (open.player.frames.round() as usize).to_string()),
+            (
+                "Rate",
+                format!("{} / s", crate::model::FRAMES_PER_SECOND as u32),
+            ),
+            (
+                "Loop",
+                (if c.looping { "repeat" } else { "once" }).to_string(),
+            ),
+            ("Kind", kinds.join(", ")),
+            ("Tracks", tracks.to_string()),
+            ("File", file),
+        ],
     );
-    if let Some(open) = pane.open.as_ref() {
-        status_line(ui, p, &open.status);
-    }
 }
 
 /// Until the File tab of its own: a mesh from an editor, the export and what the model is made
@@ -3195,6 +3827,188 @@ mod tests {
 
     /// The Scene tab at 1440 × 900 dark, the arm bone chosen, to `$CITRUSTOOL_PNG_DIR` (needs a
     /// GPU; run by hand with `-- --ignored`).
+    /// The animated file in the Animation curves tab with `wave` playing.
+    fn curves_tab(f: &super::super::tests::Fixture) -> H {
+        let mut h = animated_harness(f);
+        expert(&mut h);
+        h.get_by_label("Animation curves").click();
+        h.run();
+        super::super::model::tests::choose_wave(&mut h);
+        h.run();
+        h
+    }
+
+    fn curves_of(h: &H) -> &crate::model::Curves {
+        open(h).curves.as_ref().unwrap()
+    }
+
+    /// Shows only the track `channel` of `target`, its keys listed.
+    fn show_track(h: &mut H, target: &str, channel: &str) {
+        let o = h.state_mut().model_panes[0].open.as_mut().unwrap();
+        let c = o.curves.as_mut().unwrap();
+        let n = c
+            .tracks
+            .iter()
+            .position(|(_, t)| super::track_name(t) == format!("{target} {channel}"))
+            .unwrap_or_else(|| panic!("no {target} {channel}"));
+        c.shown = vec![n];
+        c.keys = Some(n);
+        h.run();
+    }
+
+    #[test]
+    fn tracks_grouped_by_target() {
+        let f = fixture();
+        let mut h = curves_tab(&f);
+        let groups = |h: &H| -> Vec<(String, String, usize)> {
+            curves_of(h)
+                .groups
+                .iter()
+                .map(|(n, w, l)| (n.clone(), w.clone(), l.len()))
+                .collect()
+        };
+        // a bone's word is the parts it moves: arm all three, root (baked) turns and moves
+        assert_eq!(
+            groups(&h),
+            [
+                ("arm".into(), "T R S".into(), 3),
+                ("root".into(), "T R".into(), 7)
+            ]
+        );
+        h.get_by_label("arm, T R S");
+        h.get_by_label("root, T R");
+        assert_eq!(curves_of(&h).shown, [0], "the first track shows");
+        for (line, word) in [("shine 0.1 s", "material"), ("blink 0.1 s", "visibility")] {
+            h.get_by_label(line).click();
+            h.run();
+            let g = groups(&h);
+            assert!(
+                !g.is_empty() && g.iter().all(|(_, w, _)| w == word),
+                "{g:?}"
+            );
+            let (name, _, _) = &g[0];
+            h.get_by_label(&format!("{name}, {word}"));
+        }
+    }
+
+    #[test]
+    fn keys_table_of_a_hermite_track() {
+        let f = fixture();
+        let mut h = curves_tab(&f);
+        show_track(&mut h, "arm", "rotate Z");
+        h.get_by_label("Keys, arm rotate Z");
+        // radians in the file, degrees in the table
+        h.get_by_label("0.0°");
+        h.get_by_label("57.3°");
+        assert_eq!(h.get_all_by_label("Hermite").count(), 2);
+        assert_eq!(h.get_all_by_label("0.00").count(), 4, "slopes in and out");
+        assert!(
+            h.get_all_by_label("10").count() >= 1,
+            "the last key's frame"
+        );
+    }
+
+    #[test]
+    fn baked_track_line() {
+        let f = fixture();
+        let mut h = curves_tab(&f);
+        show_track(&mut h, "root", "rotate X");
+        h.get_by_label("Keys, root rotate X");
+        // the tree's word and the table's line
+        assert!(h.get_all_by_label("baked, 2 frames").count() >= 1);
+        assert!(h.query_by_label("Hermite").is_none());
+    }
+
+    #[test]
+    fn flags_list_their_changes() {
+        let f = fixture();
+        let mut h = curves_tab(&f);
+        h.get_by_label("blink 0.1 s").click();
+        h.run();
+        let c = curves_of(&h);
+        let super::TrackCurve::Flags(flags) = &c.tracks[0].1.curve else {
+            panic!("blink holds flags");
+        };
+        let changes = flags.values.windows(2).filter(|w| w[0] != w[1]).count();
+        h.get_by_label(&citrustool::front::text::count(
+            changes, "change", "changes",
+        ));
+        let first = if flags.values[0] { "shown" } else { "hidden" };
+        assert!(h.get_all_by_label(first).count() >= 1);
+    }
+
+    #[test]
+    fn curves_sampled_once_per_choice() {
+        let f = fixture();
+        let mut h = curves_tab(&f);
+        assert_eq!(open(&h).sampled, 1, "the first track, once");
+        assert_eq!(curves_of(&h).samples[&0].len(), 11, "a point a frame");
+        h.state_mut().model_panes[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .player
+            .running = true;
+        for _ in 0..5 {
+            h.step();
+        }
+        assert_eq!(open(&h).sampled, 1, "playing samples nothing again");
+        h.state_mut().model_panes[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .player
+            .running = false;
+        h.get_by_label("rotate Z").click();
+        h.run();
+        assert_eq!(curves_of(&h).shown, [0, 1]);
+        assert_eq!(open(&h).sampled, 2);
+        h.run();
+        assert_eq!(open(&h).sampled, 2);
+        h.get_by_label("shine 0.1 s").click();
+        h.run();
+        assert_eq!(open(&h).sampled, 3, "another animation, its first track");
+    }
+
+    #[test]
+    fn playhead_follows_the_player() {
+        let f = fixture();
+        let mut h = curves_tab(&f);
+        let at = |h: &H| {
+            h.get_by_label("Curves of arm scale X")
+                .accesskit_node()
+                .numeric_value()
+        };
+        assert_eq!(at(&h), Some(0.0));
+        h.state_mut().model_panes[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .player
+            .frame = 4.0;
+        h.run();
+        assert_eq!(at(&h), Some(4.0));
+        // a click on the curves moves the player there: the middle of 10 frames
+        h.get_by_label("Curves of arm scale X").click();
+        h.run();
+        let player = &open(&h).player;
+        assert_eq!(player.frame, 5.0);
+        assert!(!player.running);
+        h.get_by_label("Frame 5 / 10");
+    }
+
+    #[test]
+    fn edit_keys_is_not_yet() {
+        let f = fixture();
+        let h = curves_tab(&f);
+        h.get_by_label("Edit keys: Not yet");
+        // today's player stays here
+        h.get_by_label("Play");
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Loop");
+        h.get_by_label("Speed");
+        h.get_by_label("Fit");
+    }
+
     #[test]
     #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
     fn renders_the_scene_tab() {
@@ -3227,6 +4041,51 @@ mod tests {
         h.render()
             .unwrap()
             .save(dir.join("stage7-model-scene.png"))
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_curves_tab() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let f = fixture();
+        let path = f.dir.path().join("project").join(FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, citrustool_model::testing::cgfx_animated()).unwrap();
+        let mut state = state_at(&f, "project/");
+        state.theme = egui::ThemePreference::Dark;
+        state.sync_form();
+        state.open_files(Some(FILE.into()));
+        state.tick();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
+            })
+            .build_ui_state(
+                |ui, state: &mut crate::state::GuiState| super::super::draw(ui, state),
+                state,
+            );
+        h.run();
+        expert(&mut h);
+        h.get_by_label("Animation curves").click();
+        h.run();
+        super::super::model::tests::choose_wave(&mut h);
+        h.get_by_label("rotate Z").click();
+        h.run();
+        h.state_mut().model_panes[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .player
+            .frame = 4.0;
+        h.run();
+        h.render()
+            .unwrap()
+            .save(dir.join("stage7-model-curves.png"))
             .unwrap();
     }
 }
