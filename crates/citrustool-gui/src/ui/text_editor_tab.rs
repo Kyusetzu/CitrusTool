@@ -1643,11 +1643,7 @@ pub(super) fn inspector(ui: &mut Ui, p: &Palette, pane: &mut TextPane, caret: Op
         pane.view.raw_text = None;
     }
     ui.add_space(4.0);
-    ui.label(
-        RichText::new("Longer history: Not yet")
-            .small()
-            .color(p.on_surface_variant),
-    );
+    super::not_yet(ui, p, "Longer history: Not yet");
 }
 
 fn encoding_name(encoding: citrustool_text::lms::Encoding) -> &'static str {

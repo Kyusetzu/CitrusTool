@@ -196,7 +196,8 @@ pub(super) fn rail(ui: &mut Ui, state: &mut GuiState) {
                 .corner_radius(egui::CornerRadius::same(6))
                 .inner_margin(egui::Margin::symmetric(4, 1))
                 .show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(word).small()).truncate());
+                    // short names that fit whole: nothing is cut
+                    ui.add(egui::Label::new(RichText::new(word).small()).extend());
                 });
         }
     });
@@ -205,7 +206,21 @@ pub(super) fn rail(ui: &mut Ui, state: &mut GuiState) {
 /// The open file's tag in the rail: the tool that shows it, which fits the rail's 56 px where
 /// the tree's tag ("Dialogue") would not.
 fn tag_of(state: &GuiState, project: &std::path::Path, path: &str) -> String {
-    super::filebar::tool_name(super::single::mode_at(state, project, path).0).to_string()
+    rail_name(super::single::mode_at(state, project, path).0).to_string()
+}
+
+/// The tool's short name for the rail, never wider than it: plain text is Text too.
+fn rail_name(view: citrustool::front::path::View) -> &'static str {
+    use citrustool::front::path::View;
+    match view {
+        View::Text | View::Plain => "Text",
+        View::Texture => "Image",
+        View::Layout => "Layout",
+        View::Audio => "Audio",
+        View::Model => "Model",
+        View::Bytes => "Bytes",
+        View::Code => "Code",
+    }
 }
 
 #[cfg(test)]
@@ -825,5 +840,62 @@ mod tests {
             h.run();
             h.render().unwrap().save(dir.join(png)).unwrap();
         }
+    }
+
+    /// The rail's tag for `view` fits its 56 px whole, in the small font with the tag's margins.
+    fn rail_label_fits(view: citrustool::front::path::View, word: &str) {
+        assert_eq!(super::rail_name(view), word);
+        let width = std::rc::Rc::new(std::cell::Cell::new(0.0));
+        let out = width.clone();
+        let word_owned = word.to_string();
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
+            })
+            .build_ui(move |ui| {
+                let font = egui::TextStyle::Small.resolve(ui.style());
+                let galley =
+                    ui.painter()
+                        .layout_no_wrap(word_owned.clone(), font, egui::Color32::WHITE);
+                out.set(galley.size().x);
+            });
+        h.run();
+        let width = width.get();
+        // the tag's frame: 4 px each side, in the rail's 8 px inset
+        assert!(width <= super::RAIL - 8.0 - 8.0, "{word}: {width}");
+    }
+
+    #[test]
+    fn rail_label_text() {
+        rail_label_fits(citrustool::front::path::View::Text, "Text");
+    }
+    #[test]
+    fn rail_label_texture() {
+        rail_label_fits(citrustool::front::path::View::Texture, "Image");
+    }
+    #[test]
+    fn rail_label_layout() {
+        rail_label_fits(citrustool::front::path::View::Layout, "Layout");
+    }
+    #[test]
+    fn rail_label_audio() {
+        rail_label_fits(citrustool::front::path::View::Audio, "Audio");
+    }
+    #[test]
+    fn rail_label_model() {
+        rail_label_fits(citrustool::front::path::View::Model, "Model");
+    }
+    #[test]
+    fn rail_label_plain() {
+        rail_label_fits(citrustool::front::path::View::Plain, "Text");
+    }
+    #[test]
+    fn rail_label_bytes() {
+        rail_label_fits(citrustool::front::path::View::Bytes, "Bytes");
+    }
+    #[test]
+    fn rail_label_code() {
+        rail_label_fits(citrustool::front::path::View::Code, "Code");
     }
 }

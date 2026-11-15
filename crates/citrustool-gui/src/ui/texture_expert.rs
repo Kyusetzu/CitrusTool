@@ -86,7 +86,7 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: 
             },
         );
     });
-    if pane.comparison().is_some_and(|c| c.is_none()) {
+    if pane.comparing() {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(80));
     }
@@ -108,7 +108,13 @@ fn keys(ui: &mut Ui, pane: &mut TexturePane) {
     } else if shortcut(ui, egui::Modifiers::COMMAND, egui::Key::Tab) {
         pane.tab = pane.tab.step(1);
     }
-    if pane.tab != ImageTab::Pixels || ui.ctx().text_edit_focused() {
+    // the keys belong to the grid only while it has the focus or the pointer: a focused
+    // slider or combo box keeps its own
+    let grid = ui
+        .ctx()
+        .read_response(grid_id())
+        .is_some_and(|r| r.hovered() || r.has_focus());
+    if pane.tab != ImageTab::Pixels || !grid {
         return;
     }
     let size = pane.level_image().map(|i| (i.width, i.height));
@@ -130,6 +136,9 @@ fn keys(ui: &mut Ui, pane: &mut TexturePane) {
     let (Some((x, y)), Some((w, h))) = (open.pinned, size) else {
         return;
     };
+    if w == 0 || h == 0 {
+        return;
+    }
     for (key, dx, dy) in [
         (egui::Key::ArrowLeft, -1, 0),
         (egui::Key::ArrowRight, 1, 0),
@@ -142,6 +151,11 @@ fn keys(ui: &mut Ui, pane: &mut TexturePane) {
             open.pinned = Some((x, y));
         }
     }
+}
+
+/// The Pixels tab's grid, whose focus or hover the keys need.
+fn grid_id() -> egui::Id {
+    egui::Id::unique("texture-expert-pixel-grid")
 }
 
 /// The expert view's list of the file's textures.
@@ -537,9 +551,9 @@ fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: bool) {
     );
     ui.add_space(6.0);
     heading(ui, "Stored sizes");
-    let image = pane
-        .stored()
-        .and_then(|(s, _)| s.images.get(selected).copied().flatten());
+    let (image, packed) = pane.stored().map_or((None, false), |(s, _)| {
+        (s.images.get(selected).copied().flatten(), s.packed)
+    });
     let (sw, sh) = image.map_or((entry.width, entry.height), |i| (i.width, i.height));
     egui::Grid::new("texture-expert-sizes")
         .num_columns(4)
@@ -562,6 +576,22 @@ fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: bool) {
                 at = at.map(|a| a + bytes);
             }
         });
+    let note = if image.is_none() {
+        None
+    } else if packed {
+        Some("Offsets are into the unpacked bytes of this LZ11-packed file.".to_string())
+    } else {
+        entry
+            .inner
+            .as_ref()
+            .filter(|_| image.is_some_and(|i| i.offset > 0))
+            .map(|inner| {
+                format!("Offsets are into the archive file, which holds this image as {inner}.")
+            })
+    };
+    if let Some(note) = note {
+        ui.label(RichText::new(note).small().color(p.on_surface_variant));
+    }
     if (sw, sh) != (entry.width, entry.height) {
         ui.label(
             RichText::new(format!(
@@ -581,7 +611,11 @@ fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: bool) {
     );
     let comparison = pane.comparison();
     let running = comparison.as_ref().is_some_and(Option::is_none);
-    let candidates = comparison.flatten();
+    let (candidates, failed) = match comparison.flatten() {
+        Some(Ok(c)) => (Some(c), None),
+        Some(Err(why)) => (None, Some(why)),
+        None => (None, None),
+    };
     egui::Grid::new("texture-expert-formats")
         .num_columns(6)
         .spacing([16.0, 4.0])
@@ -655,6 +689,9 @@ fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: bool) {
             ui.label(RichText::new("Comparing…").color(p.on_surface_variant));
         }
     });
+    if let Some(why) = failed {
+        ui.label(RichText::new(format!("Compare encodings failed: {why}.")).color(p.warn));
+    }
     ui.add_space(10.0);
     heading(ui, "When replacing");
     let alpha = if keeps_alpha(entry.format) {
@@ -681,12 +718,8 @@ fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: bool) {
     ];
     facts(ui, p, "texture-expert-replace", &rows);
     ui.add_space(4.0);
-    ui.label(
-        RichText::new("Choose another format: Not yet")
-            .small()
-            .color(p.on_surface_variant),
-    )
-    .on_hover_text("Writing another format has not been tried in the emulator yet");
+    super::not_yet(ui, p, "Choose another format: Not yet")
+        .on_hover_text("Writing another format has not been tried in the emulator yet");
     ui.add_space(6.0);
     if ui
         .add(filled(p, "Replace with a PNG"))
@@ -781,7 +814,11 @@ fn pixels_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, height: f32) {
         .auto_shrink([false, true])
         .show(ui, |ui| {
             let size = egui::vec2(w as f32 * zoom, h as f32 * zoom);
-            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            let response = ui.interact(rect, grid_id(), egui::Sense::click());
+            if response.clicked() {
+                response.request_focus();
+            }
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::accesskit::Role::Image, true, "Pixel grid")
             });
@@ -995,12 +1032,17 @@ fn pinned_pixel(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, x: usize, y: u
 fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
     let selected = pane.open.as_ref().map_or(0, |o| o.selected);
     let holder = pane.open.as_ref().and_then(|o| o.holder);
-    if pane.stored().is_none() {
+    if pane.sections().is_none() {
         let why = pane.stored_error().unwrap_or("unknown").to_string();
         ui.label(RichText::new(format!("This file cannot be read: {why}")).color(p.warn));
         return;
     }
-    let Some((stored, disk)) = pane.stored() else {
+    // both read once: borrowed together, not copied
+    let Some(open) = pane.open.as_ref() else {
+        return;
+    };
+    let (Some(Ok((stored, disk))), Some(sections)) = (open.stored.as_ref(), open.sections.as_ref())
+    else {
         return;
     };
     let bytes = &stored.bytes;
@@ -1013,7 +1055,6 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
                 .color(p.on_surface_variant),
         );
     }
-    let sections = citrustool_texture::inspect::sections(bytes);
     egui::Grid::new("texture-expert-sections")
         .num_columns(4)
         .spacing([16.0, 4.0])
@@ -1023,7 +1064,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
                 ui.label(RichText::new(title).color(p.on_surface_variant));
             }
             ui.end_row();
-            for s in &sections {
+            for s in sections {
                 ui.label(RichText::new(&s.name).monospace());
                 ui.label(format!("0x{:X}", s.offset));
                 ui.label(format!("0x{:X}, {}", s.size, bytes_text(s.size)));
@@ -1421,7 +1462,7 @@ mod tests {
         let open = pane(&h).open.as_ref().unwrap();
         let (image, slot) = open.compare.as_ref().unwrap();
         assert_eq!(*image, 0);
-        let candidates = slot.lock().unwrap().clone().unwrap();
+        let candidates = slot.lock().unwrap().clone().unwrap().unwrap();
         assert_eq!(candidates.len(), GPU_FORMATS.len());
         // lossless with every channel: no error
         let rgba8 = candidates
@@ -1625,5 +1666,105 @@ mod tests {
                 .save(dir.join(format!("stage5-image-{png}.png")))
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn format_offsets_say_where_they_count_from() {
+        let f = fixture();
+        with_textures(&f);
+        let packed = f.dir.path().join("project/0000/romfs/Icon/face_LZ.bin");
+        std::fs::create_dir_all(packed.parent().unwrap()).unwrap();
+        std::fs::write(
+            &packed,
+            citrustool_texture::lz11::compress(&citrustool_texture::testing::darc_bytes(&[(
+                "face.bclim",
+                citrustool_texture::testing::clim_bytes(8, 8, Format::La4),
+            )])),
+        )
+        .unwrap();
+        let mut h = files_harness(&f);
+        // an archive: offsets into the archive file
+        h.get_by_label("menu.arc").click();
+        h.run();
+        open_expert(&mut h);
+        h.get_by_label("Format and sizes").click();
+        h.run();
+        h.get_by_label_contains("Offsets are into the archive");
+        // a packed file: offsets into its unpacked bytes
+        h.state_mut().files.as_mut().unwrap().selected = Some("0000/romfs/Icon/face_LZ.bin".into());
+        h.run();
+        h.get_by_label_contains("Offsets are into the unpacked");
+        // a plain file needs no note
+        h.state_mut().files.as_mut().unwrap().selected = Some(MODEL.into());
+        h.run();
+        assert!(h.query_by_label_contains("Offsets are into").is_none());
+    }
+
+    #[test]
+    fn a_failed_compare_ends_with_an_error_line() {
+        let (_f, mut h) = expert_on_model();
+        h.get_by_label("Format and sizes").click();
+        h.run();
+        h.state_mut().texture_panes[0].compare_with(false, |_| panic!("no encoder"));
+        h.run();
+        assert!(!h.state().texture_panes[0].comparing());
+        h.get_by_label_contains("Compare encodings failed");
+        // the button works again
+        h.get_by_label("Compare encodings").scroll_to_me();
+        h.run();
+        h.get_by_label("Compare encodings").click();
+        h.run();
+        assert!(matches!(
+            h.state().texture_panes[0].comparison(),
+            Some(Some(Ok(_)))
+        ));
+    }
+
+    #[test]
+    fn pixel_keys_act_only_on_the_grid() {
+        let (_f, mut h) = expert_on_model();
+        h.get_by_label("Pixels").click();
+        h.run();
+        let at = pixel_at(&h, 3, 2);
+        click_at(&mut h, at);
+        assert_eq!(pane(&h).open.as_ref().unwrap().pinned, Some((3, 2)));
+        // another control has the keys, the pointer is elsewhere
+        h.input_mut()
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(5.0, 5.0)));
+        h.get_by_label("Pixels").focus();
+        h.run();
+        let zoom = pane(&h).open.as_ref().unwrap().pixel_zoom;
+        h.key_press(egui::Key::ArrowRight);
+        h.key_press(egui::Key::Plus);
+        h.run();
+        assert_eq!(pane(&h).open.as_ref().unwrap().pinned, Some((3, 2)));
+        assert_eq!(pane(&h).open.as_ref().unwrap().pixel_zoom, zoom);
+        // hovering the grid gives them back
+        h.input_mut().events.push(egui::Event::PointerMoved(at));
+        h.run();
+        h.key_press(egui::Key::ArrowRight);
+        h.run();
+        assert_eq!(pane(&h).open.as_ref().unwrap().pinned, Some((4, 2)));
+    }
+
+    #[test]
+    fn file_tab_sections_are_read_once() {
+        let (_f, mut h) = expert_on_model();
+        h.get_by_label("File").click();
+        h.run();
+        let at = |h: &egui_kittest::Harness<'static, crate::state::GuiState>| {
+            pane(h)
+                .open
+                .as_ref()
+                .unwrap()
+                .sections
+                .as_ref()
+                .unwrap()
+                .as_ptr() as usize
+        };
+        let first = at(&h);
+        h.run_steps(3);
+        assert_eq!(at(&h), first);
     }
 }

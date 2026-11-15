@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use citrustool::front::text::count;
 use citrustool_texture::folder::{self, Filter, ImportReport};
-use citrustool_texture::inspect::{Candidate, Histogram, PixelSource};
+use citrustool_texture::inspect::{Candidate, Histogram, PixelSource, Section};
 use citrustool_texture::pica::{self, Format, Rgba};
 use citrustool_texture::project::{Holder, StoredFile, TextureEntry, TextureProject};
 use eframe::egui;
@@ -157,8 +157,11 @@ pub struct PinnedPixel {
     pub file_offset: usize,
 }
 
+/// What "Compare encodings" gives: the candidates, or why it failed.
+pub type Compared = Result<Vec<Candidate>, String>;
+
 /// A "Compare encodings" run: the image it compared and, once done, its result.
-pub type Comparison = (usize, Arc<Mutex<Option<Vec<Candidate>>>>);
+pub type Comparison = (usize, Arc<Mutex<Option<Compared>>>);
 
 /// `image` as the preview shows `channel`.
 pub fn view(image: &Rgba, channel: Channel) -> egui::ColorImage {
@@ -255,6 +258,8 @@ pub struct OpenTextures {
     /// The file as stored, read when the Format, Pixels or File tab first needs it, with its
     /// size on disk.
     pub stored: Option<Result<(StoredFile, u64), String>>,
+    /// The stored file's sections, found once.
+    pub sections: Option<Vec<Section>>,
     /// The chosen image level's histogram and counts, and which (image, level) they are of.
     pub histogram: Option<((usize, u32), Box<ImageStats>)>,
     /// The Channels tab's red, green, blue and alpha thumbnails, and which (image, level).
@@ -375,6 +380,7 @@ impl TexturePane {
                     levels: None,
                     big: None,
                     stored: None,
+                    sections: None,
                     histogram: None,
                     channel_thumbs: None,
                     compare: None,
@@ -469,8 +475,29 @@ impl TexturePane {
             .map(|(_, s)| s.as_ref())
     }
 
+    /// The open file's sections (by offset), found once.
+    pub fn sections(&mut self) -> Option<&[Section]> {
+        if self.open.as_ref()?.sections.is_none() {
+            let sections = citrustool_texture::inspect::sections(&self.stored()?.0.bytes);
+            self.open.as_mut()?.sections = Some(sections);
+        }
+        self.open.as_ref()?.sections.as_deref()
+    }
+
     /// Starts "Compare encodings" for the selected image (level 0): on a thread with `threads`.
     pub fn compare(&mut self, threads: bool) {
+        self.compare_with(threads, |image| {
+            citrustool_texture::inspect::compare_encodings(image, &GPU_FORMATS)
+        });
+    }
+
+    /// Runs `work` on the selected image as "Compare encodings" does; a panic in it ends the
+    /// run with an error, so the view never waits for it.
+    pub fn compare_with(
+        &mut self,
+        threads: bool,
+        work: impl FnOnce(&Rgba) -> Vec<Candidate> + Send + 'static,
+    ) {
         let Some(open) = self.open.as_mut() else {
             return;
         };
@@ -480,27 +507,40 @@ impl TexturePane {
         let image = image.clone();
         let slot = Arc::new(Mutex::new(None));
         open.compare = Some((open.selected, slot.clone()));
-        let work = move || {
-            let candidates = citrustool_texture::inspect::compare_encodings(&image, &GPU_FORMATS);
+        let run = move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&image)))
+                .map_err(|_| "the encoder stopped on this image".to_string());
             if let Ok(mut s) = slot.lock() {
-                *s = Some(candidates);
+                *s = Some(result);
             }
         };
         if threads {
-            std::thread::spawn(work);
+            std::thread::spawn(run);
         } else {
-            work();
+            run();
         }
     }
 
     /// The selected image's comparison: None when none ran for it, Some(None) while it runs.
-    pub fn comparison(&self) -> Option<Option<Vec<Candidate>>> {
+    pub fn comparison(&self) -> Option<Option<Compared>> {
         let open = self.open.as_ref()?;
         let (image, slot) = open.compare.as_ref()?;
         if *image != open.selected {
             return None;
         }
-        Some(slot.lock().ok().and_then(|s| s.clone()))
+        // a poisoned lock means the worker died: say so rather than wait
+        Some(match slot.lock() {
+            Ok(s) => s.clone(),
+            Err(_) => Some(Err("the encoder stopped on this image".into())),
+        })
+    }
+
+    /// Whether a comparison of the selected image is still running.
+    pub fn comparing(&self) -> bool {
+        self.open
+            .as_ref()
+            .and_then(|o| o.compare.as_ref().filter(|(i, _)| *i == o.selected))
+            .is_some_and(|(_, slot)| slot.lock().is_ok_and(|s| s.is_none()))
     }
 
     /// Pixel (`x`, `y`) of the chosen level as stored: None when the file keeps its pixels in
