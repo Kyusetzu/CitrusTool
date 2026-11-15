@@ -261,6 +261,9 @@ pub struct TextPane {
     fonts: BTreeMap<String, Option<FontWidths>>,
     /// The project's MSBP catalogue (read once; `None` inside when there is none).
     catalogue: Option<Option<citrustool_text::msbp::Catalogue>>,
+    /// Why the project's MSBP cannot be read (found once; `None` inside when it can or there is
+    /// none).
+    msbp_problem: Option<Option<String>>,
     /// The rules the open file breaks with its edits, for (path, edits).
     violations: Option<(u64, Vec<citrustool_text::checks::Violation>)>,
     /// What the expert view shows: its tab and the Editor tab's switches.
@@ -391,7 +394,8 @@ pub struct ExpertView {
     /// The Languages tab's CSV out and in.
     pub csv: CsvBox,
     /// Which rows the Tags tab shows, and the tag (group, type) it shows the details of.
-    pub tag_filter: TagFilter,
+    /// `None` until chosen: All for the MSBP's tags, Used for the profile's (hundreds).
+    pub tag_filter: Option<TagFilter>,
     pub tag_selected: Option<(u16, u16)>,
 }
 
@@ -405,13 +409,17 @@ pub enum TagFilter {
 }
 
 /// Where the Tags tab's names come from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TagSource {
     /// The MSBP's tag tables.
     Catalogue,
     /// An MSBP without tag tables (as the shipped 3DS games have): the game profile's names.
     NoTagList,
-    /// No MSBP that can be read: the game profile's names.
+    /// An MSBP whose tag sections cannot be read: (section, why), the game profile's names.
+    TagsUnreadable(String, String),
+    /// An MSBP that cannot be read, and why: the game profile's names.
+    Unreadable(String),
+    /// No MSBP: the game profile's names.
     NoMsbp,
 }
 
@@ -599,6 +607,7 @@ impl TextPane {
             member: None,
             archive_text: false,
             catalogue: None,
+            msbp_problem: None,
             violations: None,
             view: ExpertView::default(),
             tag_index: None,
@@ -1023,6 +1032,14 @@ impl TextPane {
             .as_ref()
     }
 
+    /// Why the project's MSBP cannot be read, found once; `None` when it can or there is none.
+    pub fn msbp_problem(&mut self) -> Option<&str> {
+        let text = &self.text;
+        self.msbp_problem
+            .get_or_insert_with(|| text.msbp_problem())
+            .as_deref()
+    }
+
     /// The rules the open file breaks with its unsaved edits (none while an edit does not
     /// parse). Checked again only when the edits change.
     pub fn violations(&mut self) -> &[citrustool_text::checks::Violation] {
@@ -1252,15 +1269,26 @@ impl TextPane {
                 .collect();
             let used = |g: u16, k: u16| uses.get(&(g, k)).copied().unwrap_or(0);
             let profile = self.text.profile;
-            let source = match &catalogue {
-                None => TagSource::NoMsbp,
-                Some(c) if c.groups.is_empty() => TagSource::NoTagList,
-                Some(_) => TagSource::Catalogue,
+            let problem = self.msbp_problem().map(str::to_string);
+            let source = match (&catalogue, problem) {
+                (None, Some(why)) => TagSource::Unreadable(why),
+                (None, None) => TagSource::NoMsbp,
+                (Some(c), _) if c.groups.is_empty() => c
+                    .problems
+                    .iter()
+                    .find(|p| matches!(&p.magic, b"TGG2" | b"TAG2" | b"TGP2" | b"TGL2"))
+                    .map_or(TagSource::NoTagList, |p| {
+                        TagSource::TagsUnreadable(
+                            String::from_utf8_lossy(&p.magic).into_owned(),
+                            p.why.clone(),
+                        )
+                    }),
+                (Some(_), _) => TagSource::Catalogue,
             };
             let mut rows = Vec::new();
             let mut seen = HashSet::new();
             let mut groups = 0;
-            match (&catalogue, source) {
+            match (&catalogue, &source) {
                 (Some(c), TagSource::Catalogue) => {
                     groups = c.groups.len();
                     for g in &c.groups {

@@ -95,7 +95,8 @@ fn tag_cells(row: &TagRow) -> [Cell; 5] {
             },
             false,
         ),
-        TagKnown::Profile => ("from the profile".into(), "not listed".into(), false),
+        // the summary says once that the names are the profile's
+        TagKnown::Profile => (row.group.to_string(), "not listed".into(), false),
         TagKnown::Unknown => ("-".into(), "unknown, kept as bytes".into(), true),
     };
     [
@@ -111,7 +112,13 @@ fn tag_cells(row: &TagRow) -> [Cell; 5] {
 fn tag_summary(table: &TagTable, catalogue: Option<&Catalogue>) -> String {
     let unknown = table.unknown();
     let tags = table.rows.len() - unknown;
-    let mut line = match table.source {
+    let profile = |what: String| {
+        format!(
+            "{what}, so the names come from the game profile: {}",
+            count(tags, "tag", "tags")
+        )
+    };
+    let mut line = match &table.source {
         TagSource::Catalogue => format!(
             "From the project MSBP: {}, {}",
             count(table.groups, "group", "groups"),
@@ -121,16 +128,20 @@ fn tag_summary(table: &TagTable, catalogue: Option<&Catalogue>) -> String {
             let held: Vec<String> = catalogue
                 .map(|c| c.sections.iter().map(|s| s.name()).collect())
                 .unwrap_or_default();
-            format!(
-                "The MSBP has no tag list (it holds {}), so the names come from the game profile: {}",
-                held.join(", "),
-                count(tags, "tag", "tags")
-            )
+            if held.is_empty() {
+                profile("The MSBP has no tag list".into())
+            } else {
+                profile(format!(
+                    "The MSBP has no tag list (it holds {})",
+                    held.join(", ")
+                ))
+            }
         }
-        TagSource::NoMsbp => format!(
-            "This project has no MSBP CitrusTool can read, so the names come from the game profile: {}",
-            count(tags, "tag", "tags")
-        ),
+        TagSource::TagsUnreadable(magic, why) => profile(format!(
+            "The MSBP's tag sections cannot be read ({magic}: {why})"
+        )),
+        TagSource::Unreadable(why) => profile(format!("The MSBP cannot be read: {why}")),
+        TagSource::NoMsbp => profile("This project has no MSBP".into()),
     };
     if unknown > 0 {
         line.push_str(&format!(", {unknown} unknown"));
@@ -152,7 +163,7 @@ pub(super) fn tags_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f3
         |ui, pane| tag_list(ui, p, pane, &table, catalogue.as_ref()),
         |ui, pane| {
             tag_details(ui, p, pane, &table);
-            colour_table(ui, p, catalogue.as_ref());
+            colour_table(ui, p, catalogue.as_ref(), &table.source);
         },
     );
 }
@@ -166,7 +177,10 @@ fn tag_list(
 ) {
     muted(ui, p, tag_summary(table, catalogue));
     ui.add_space(4.0);
-    let filter = pane.view.tag_filter;
+    let filter = pane.view.tag_filter.unwrap_or(match table.source {
+        TagSource::Catalogue => TagFilter::All,
+        _ => TagFilter::Used,
+    });
     if let Some(chosen) = segmented(
         ui,
         p,
@@ -177,7 +191,7 @@ fn tag_list(
         ],
         Some(filter),
     ) {
-        pane.view.tag_filter = chosen;
+        pane.view.tag_filter = Some(chosen);
     }
     ui.add_space(4.0);
     let rows: Vec<&TagRow> = table
@@ -292,10 +306,18 @@ fn tag_details(ui: &mut Ui, p: &Palette, pane: &mut TextPane, table: &TagTable) 
 }
 
 /// The MSBP's colours: a swatch, always with the index, name and value in words.
-fn colour_table(ui: &mut Ui, p: &Palette, catalogue: Option<&Catalogue>) {
+fn colour_table(ui: &mut Ui, p: &Palette, catalogue: Option<&Catalogue>, source: &TagSource) {
     let Some(catalogue) = catalogue else {
         heading(ui, "Colours");
-        muted(ui, p, "No colour table: there is no MSBP.");
+        muted(
+            ui,
+            p,
+            if matches!(source, TagSource::Unreadable(_)) {
+                "No colour table: the MSBP cannot be read."
+            } else {
+                "No colour table: there is no MSBP."
+            },
+        );
         return;
     };
     heading(ui, &format!("Colours, CLR1: {}", catalogue.colors.len()));
@@ -396,6 +418,10 @@ pub(super) fn limits_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
                 open.part = part;
                 open.index = index;
                 pane.view.tab = ExpertTab::Editor;
+                // a list filter could hide it; Problems lists it
+                if pane.view.list != ListFilter::Problems {
+                    pane.view.list = ListFilter::All;
+                }
             }
         },
         |ui, pane| limits_stated(ui, p, pane),
@@ -478,6 +504,7 @@ pub(super) fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
         return;
     };
     let catalogue = pane.catalogue().cloned();
+    let problem = pane.msbp_problem().map(str::to_string);
     let heap = pane
         .open
         .as_ref()
@@ -519,7 +546,7 @@ pub(super) fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
             label_table(ui, p, &info);
             attributes(ui, p, &info, catalogue.as_ref());
             styles(ui, p, &info, catalogue.as_ref());
-            msbp_contents(ui, p, catalogue.as_ref());
+            msbp_contents(ui, p, catalogue.as_ref(), problem.as_deref());
         },
     );
 }
@@ -609,7 +636,9 @@ fn writing_back(ui: &mut Ui, p: &Palette, heap: Option<u64>, size_now: Option<u6
         p,
         "Sections CitrusTool does not change stay byte for byte. Edited messages are encoded again into TXT2, whose size, the offsets after it and the file size are written anew.",
     );
-    let now = size_now.map_or_else(String::new, |s| format!(" Saving now writes {s} B, every language."));
+    let now = size_now.map_or_else(String::new, |s| {
+        format!(" Saving now writes {s} B, every language.")
+    });
     muted(
         ui,
         p,
@@ -685,10 +714,17 @@ fn styles(ui: &mut Ui, p: &Palette, info: &FormatInfo, catalogue: Option<&Catalo
     }
 }
 
-fn msbp_contents(ui: &mut Ui, p: &Palette, catalogue: Option<&Catalogue>) {
+fn msbp_contents(ui: &mut Ui, p: &Palette, catalogue: Option<&Catalogue>, problem: Option<&str>) {
     heading(ui, "Project file, MSBP");
     let Some(c) = catalogue else {
-        muted(ui, p, "This project has no MSBP CitrusTool can read.");
+        muted(
+            ui,
+            p,
+            problem.map_or_else(
+                || "This project has no MSBP.".to_string(),
+                |why| format!("The MSBP cannot be read: {why}"),
+            ),
+        );
         return;
     };
     let w = ui.available_width() - 8.0;
@@ -857,20 +893,60 @@ mod gui_tests {
         harness.get_by_label("0, Red, #D23C3C");
         harness.get_by_label("1, Blue, #2E64C8");
         harness.get_by_label_contains("The MSBP has no tag list");
-        // the profile's names with their counts
-        harness.get_by_label("0.3, color, from the profile, not listed, 1");
+        // the profile's names with their counts and group numbers; only the used ones at first
+        harness.get_by_label("0.3, color, 0, not listed, 1");
+        assert!(
+            harness.query_by_label_contains("0.0, ruby").is_none(),
+            "Used first"
+        );
+        harness.get_by_label("All").click();
+        harness.run();
+        harness.get_by_label("0.0, ruby, 0, not listed, 0");
+        assert!(
+            harness
+                .query_by_label_contains("from the profile, not listed")
+                .is_none()
+        );
         // colours without names say so
         let f = fixture();
         let mut harness = with_msbp(&f, msbp_bytes(&[("Red", [210, 60, 60, 255])], false));
         open_tab(&mut harness, &[], "Tags");
         harness.get_by_label("0, unnamed, #D23C3C");
-        // no MSBP that can be read: the profile's names, and that it is so
+        // an MSBP that cannot be read says so, and why
         let f = fixture();
-        let mut harness = files_harness(&f);
+        let mut harness = with_msbp(&f, vec![0]);
         open_tab(&mut harness, &[], "Tags");
-        harness.get_by_label_contains("This project has no MSBP CitrusTool can read");
-        harness.get_by_label("0.3, color, from the profile, not listed, 0");
+        harness.get_by_label_contains("The MSBP cannot be read: ");
+        harness.get_by_label_contains("No colour table: the MSBP cannot be read.");
+        // tag sections that cannot be read are not "no tag list"
+        let f = fixture();
+        let mut broken = msbp_catalogue_bytes(&MsbpSpec {
+            groups: &[("System", SYSTEM)],
+            ..Default::default()
+        });
+        let tag2 = broken.windows(4).position(|w| w == b"TGG2").unwrap();
+        // a group count far past the section's end
+        broken[tag2 + 16] = 0xFF;
+        broken[tag2 + 17] = 0x7F;
+        let mut harness = with_msbp(&f, broken);
+        open_tab(&mut harness, &[], "Tags");
+        harness.get_by_label_contains("The MSBP's tag sections cannot be read (TGG2");
+        assert!(harness.query_by_label_contains("no tag list").is_none());
+        // no MSBP at all
+        let f = fixture();
+        with_text(&f);
+        std::fs::remove_file(f.dir.path().join(MSBP)).unwrap();
+        let mut harness = harness_without_msbp(&f);
+        open_tab(&mut harness, &[], "Tags");
+        harness.get_by_label_contains("This project has no MSBP");
         harness.get_by_label("No colour table: there is no MSBP.");
+    }
+
+    fn harness_without_msbp(f: &Fixture) -> Harness<'static, GuiState> {
+        let mut harness = harness(state_at(f, "project/"));
+        harness.get_by_label("Files (F)").click();
+        harness.run();
+        harness
     }
 
     #[test]
@@ -898,13 +974,15 @@ mod gui_tests {
             "no profile states a choice width"
         );
         harness.get_by_label("Size limit: 440320 B");
-        // a row opens its message in Editor
+        // a row opens its message in Editor, past a list filter that would hide it
+        harness.state_mut().texts[0].view.list = crate::text::ListFilter::Changed;
         harness.get_by_label_contains("002, Spanish, ").click();
         harness.run();
         let pane = &harness.state().texts[0];
         assert_eq!(pane.view.tab, ExpertTab::Editor);
         let open = pane.open.as_ref().unwrap();
         assert_eq!((open.part, open.index), (1, 1));
+        assert_eq!(pane.view.list, crate::text::ListFilter::All);
     }
 
     #[test]
@@ -1031,7 +1109,13 @@ mod gui_tests {
         let f = fixture();
         let msbp = msbp_catalogue_bytes(&MsbpSpec {
             colors: &[("Red", [255, 0, 0, 255])],
-            extra: &[(*b"CTI1", [3u32.to_le_bytes(), [0; 4]].concat())],
+            extra: &[(
+                *b"CTI1",
+                [3u32, 16, 18, 20, 0x61, 0x62, 0x63]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+            )],
             ..Default::default()
         });
         let mut harness = with_msbp(&f, msbp);

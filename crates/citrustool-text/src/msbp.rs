@@ -50,7 +50,8 @@ pub struct Catalogue {
     /// Every section of the file, in file order, known or not.
     pub sections: Vec<SectionInfo>,
     /// Per section of [`Catalogue::sections`]: the entries it says it holds (the count its data
-    /// starts with; for a label table, its labels), `None` when the data is too short for one.
+    /// starts with; for a label table, its labels), `None` for a section not known to start with
+    /// a count or too short for one.
     pub counts: Vec<Option<u32>>,
     /// The sections that could not be read, and why; their part of the catalogue stays empty.
     pub problems: Vec<SectionProblem>,
@@ -163,7 +164,8 @@ fn msbp_sections(bytes: &[u8]) -> Result<Vec<(SectionInfo, &[u8])>, TextError> {
 }
 
 /// The entries section `magic` says it holds: the label count of a label table (`…LB1`), the
-/// `u16` count of the tag tables, the leading `u32` of any other section.
+/// `u16` count of the tag tables, the leading `u32` of the sections known to start with one
+/// (CTI1 only when its offset table holds to that); `None` for any other section.
 fn entry_count(magic: &[u8; 4], data: &[u8]) -> Option<u32> {
     if &magic[1..] == b"LB1" {
         let slots = u32_at(data, 0)? as usize;
@@ -172,10 +174,19 @@ fn entry_count(magic: &[u8; 4], data: &[u8]) -> Option<u32> {
         }
         return (0..slots).try_fold(0u32, |n, slot| n.checked_add(u32_at(data, 4 + 8 * slot)?));
     }
-    if matches!(magic, b"TGG2" | b"TAG2" | b"TGP2" | b"TGL2") {
-        return u16_at(data, 0).map(u32::from);
+    match magic {
+        b"TGG2" | b"TAG2" | b"TGP2" | b"TGL2" => u16_at(data, 0).map(u32::from),
+        b"CLR1" | b"ATI2" | b"ALI2" | b"SYL3" => u32_at(data, 0),
+        // a u32 count and that many u32 offsets, the first just past them (as the 3DS writes
+        // it); data that does not hold to that has no known count
+        b"CTI1" => {
+            let n = u32_at(data, 0)?;
+            let table = (n as usize).checked_mul(4)?.checked_add(4)?;
+            let fits = table <= data.len() && (n == 0 || u32_at(data, 4)? as usize == table);
+            fits.then_some(n)
+        }
+        _ => None,
     }
-    u32_at(data, 0)
 }
 
 fn find<'a>(all: &[(SectionInfo, &'a [u8])], magic: &[u8; 4]) -> Option<&'a [u8]> {
@@ -819,18 +830,43 @@ mod tests {
         assert_eq!(count(b"SYL3"), Some(2));
         assert_eq!(count(b"SLB1"), Some(2));
         assert_eq!(count(b"ZZZ1"), None, "3 bytes hold no count");
-        // a section only listed, as CTI1 on the 3DS: its leading count, nothing else
+        // CTI1 as the 3DS writes it: a u32 count, then that many u32 offsets, the first just
+        // past the table; anything else is not known to be a count
+        let cti1 = |data: Vec<u8>| {
+            let bytes = msbp_catalogue_bytes(&MsbpSpec {
+                extra: &[(*b"CTI1", data)],
+                ..Default::default()
+            });
+            let cat = catalogue(&bytes).unwrap();
+            let at = cat
+                .sections
+                .iter()
+                .position(|s| &s.magic == b"CTI1")
+                .unwrap();
+            cat.counts[at]
+        };
+        let table: Vec<u8> = [2u32, 12, 14, 0x0061, 0x0062]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(cti1(table), Some(2));
+        assert_eq!(
+            cti1([5u32.to_le_bytes(), [0; 4]].concat()),
+            None,
+            "not a table"
+        );
+        assert_eq!(
+            cti1([1u32.to_le_bytes(), 9u32.to_le_bytes()].concat()),
+            None,
+            "bad offset"
+        );
+        // an unknown section's leading bytes are no count
         let bytes = msbp_catalogue_bytes(&MsbpSpec {
-            extra: &[(*b"CTI1", [5u32.to_le_bytes(), [0; 4]].concat())],
+            extra: &[(*b"QQQ1", 7u32.to_le_bytes().to_vec())],
             ..Default::default()
         });
         let cat = catalogue(&bytes).unwrap();
-        let at = cat
-            .sections
-            .iter()
-            .position(|s| &s.magic == b"CTI1")
-            .unwrap();
-        assert_eq!(cat.counts[at], Some(5));
+        assert_eq!(cat.counts.last(), Some(&None));
     }
 
     #[test]

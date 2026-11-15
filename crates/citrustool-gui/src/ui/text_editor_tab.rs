@@ -2081,11 +2081,11 @@ mod gui_tests {
         harness.get_by_label("Page break").click();
         harness.run();
         assert_eq!(draft(&harness).as_deref(), Some("Hello there{page}"));
-        // without an MSBP the colours are numbers (in the Colour menu); without a selection
-        // only the colour goes in
+        // the MSBP's colours by name (in the Colour menu); without a selection only the colour
+        // goes in
         harness.get_by_label("Colour").click();
         harness.run();
-        harness.get_by_label("2").click();
+        harness.get_by_label("Blue").click();
         harness.run();
         assert!(
             draft(&harness).unwrap().contains("{color:2}"),

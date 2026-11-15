@@ -443,6 +443,23 @@ impl TextProject {
         self.first_msbp(|bytes| crate::msbp::catalogue(bytes).ok())
     }
 
+    /// Why the project's MSBP cannot be read (the first one's reason): `None` when one is read
+    /// or the project has none.
+    pub fn msbp_problem(&self) -> Option<String> {
+        if self.catalogue().is_some() {
+            return None;
+        }
+        let mut files = self.files_so_far();
+        files.sort_by_key(|entry| entry.path.contains(IN_ARCHIVE));
+        files
+            .into_iter()
+            .filter(|entry| entry.path.to_ascii_lowercase().ends_with(".msbp"))
+            .find_map(|entry| match self.bytes_at(&self.root, &entry.path) {
+                Ok(bytes) => crate::msbp::catalogue(&bytes).err().map(|e| e.to_string()),
+                Err(e) => Some(e.to_string()),
+            })
+    }
+
     /// `read` of the first MSBP it reads: loose ones first, then those inside archives found so
     /// far.
     fn first_msbp<T>(&self, read: impl Fn(&[u8]) -> Option<T>) -> Option<T> {

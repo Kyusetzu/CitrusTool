@@ -999,8 +999,8 @@ pub(super) mod tests {
     const TALK: &str = "0000/romfs/Script/Talk/NPC_Test.umsbt";
     const OTHER: &str = "0000/romfs/Script/Talk/NPC_Other.umsbt";
 
-    /// The fixture's project with two dialogue files, the ACNL marker and a font where every
-    /// letter is 10 px.
+    /// The fixture's project with two dialogue files, the ACNL marker (a colours-only MSBP, as the
+    /// shipped games have) and a font where every letter is 10 px.
     pub(crate) fn with_text(f: &Fixture) {
         let project = f.dir.path().join("project");
         let write = |rel: &str, bytes: Vec<u8>| {
@@ -1027,7 +1027,23 @@ pub(super) mod tests {
                 &[],
             )]),
         );
-        write("0000/romfs/Script/CTR_GardenPlus.msbp", vec![0]);
+        // as the shipped games' MSBP: colours, their names and CTI1, no tag list
+        let cti1: Vec<u8> = [1u32, 8, 0x0000_0061]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        write(
+            "0000/romfs/Script/CTR_GardenPlus.msbp",
+            citrustool_text::testing::msbp_catalogue_bytes(&citrustool_text::testing::MsbpSpec {
+                colors: &[
+                    ("Black", [42, 38, 34, 255]),
+                    ("Red", [210, 60, 60, 255]),
+                    ("Blue", [46, 100, 200, 255]),
+                ],
+                extra: &[(*b"CTI1", cti1)],
+                ..Default::default()
+            }),
+        );
         let mut widths = vec![('?', 7u8), (' ', 4)];
         widths.extend(('a'..='z').map(|c| (c, 10)));
         widths.extend(('A'..='Z').map(|c| (c, 12)));
