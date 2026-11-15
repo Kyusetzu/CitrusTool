@@ -1,24 +1,20 @@
-//! The screens of CitrusTool-Model: the Models card, the pane beside a model file in the Files view
-//! (the model turning under the mouse, a quick export), and the expert view with everything a
-//! viewer can set: shading, overlays, projection, light, the maps with their UV layouts, and the
-//! export for each model editor.
+//! The screens of CitrusTool-Model: the Models card and the simple view of a model file in the
+//! Files view (the model turning under the mouse, its animations, a quick export), and the parts
+//! the expert view shares with it: the view, the player and the switches. The expert view is in
+//! `model_expert`.
 
 use eframe::egui::{self, Color32, FontFamily, RichText, Sense, TextureOptions, Ui};
 
 use super::editor::{action_head, card as card_frame, output_row, primary_button};
 use super::{filled, outlined, segmented};
-use crate::model::{AnimationExport, LISTED, ListLine, ModelPane, OpenModel, Tab};
+use crate::model::{LISTED, ListLine, ModelPane, OpenModel};
 use crate::state::{GuiState, Status};
 use crate::theme::{MEDIUM, Palette};
-use citrustool::front::model::{facts, map_line, material_line, missing_textures, stage_line};
+use citrustool::front::model::facts;
 use citrustool::front::text::count;
-use citrustool_model::export::{AlphaOut, Format, Target, Up};
-use citrustool_model::patch::{ColorEdit, ColorSlot, Edits, MapEdit};
-use citrustool_model::render::{
-    AlphaMode, Background, Camera, Channel, Culling, Filter, Projection, Shading, Viewpoint,
-    uv_layout,
-};
-use citrustool_model::scene::{AlphaTest, Combine, Model, Source};
+use citrustool_model::export::Target;
+use citrustool_model::render::Camera;
+use citrustool_model::scene::Model;
 
 /// The Models card.
 pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
@@ -77,7 +73,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     }
 }
 
-fn target_box(ui: &mut Ui, id: &str, target: &mut Target) -> bool {
+pub(super) fn target_box(ui: &mut Ui, id: &str, target: &mut Target) -> bool {
     let mut changed = false;
     egui::ComboBox::new(id, "For")
         .selected_text(target.word())
@@ -89,7 +85,7 @@ fn target_box(ui: &mut Ui, id: &str, target: &mut Target) -> bool {
     changed
 }
 
-fn status_line(ui: &mut Ui, p: &Palette, status: &Option<Status>) {
+pub(super) fn status_line(ui: &mut Ui, p: &Palette, status: &Option<Status>) {
     if let Some(result) = status {
         let (line, tone) = match result {
             Status::Info(line) => (line, p.ok),
@@ -101,7 +97,13 @@ fn status_line(ui: &mut Ui, p: &Palette, status: &Option<Status>) {
 
 /// The model turning under the mouse: a left drag turns it, a middle drag or Shift moves it, the
 /// wheel zooms, a double-click or F fits it back into view.
-fn view(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool, height: f32) -> egui::Rect {
+pub(super) fn view(
+    ui: &mut Ui,
+    p: &Palette,
+    pane: &mut ModelPane,
+    threads: bool,
+    height: f32,
+) -> egui::Rect {
     let width = ui.available_width().max(64.0);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, height.max(64.0)), Sense::click_and_drag());
@@ -203,7 +205,7 @@ fn view(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool, height: f
 }
 
 /// What plays on the model: the list, then how it runs. A model nothing fits shows nothing.
-fn transport(ui: &mut Ui, p: &Palette, pane: &mut ModelPane) {
+pub(super) fn transport(ui: &mut Ui, p: &Palette, pane: &mut ModelPane) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -313,11 +315,11 @@ fn transport(ui: &mut Ui, p: &Palette, pane: &mut ModelPane) {
     }
 }
 
-fn bytes(pixels: &[[u8; 4]]) -> &[u8] {
+pub(super) fn bytes(pixels: &[[u8; 4]]) -> &[u8] {
     pixels.as_flattened()
 }
 
-fn fit(open: &mut OpenModel) {
+pub(super) fn fit(open: &mut OpenModel) {
     if let Some(model) = open.models.get(open.selected) {
         let view = Camera::framing(model);
         open.camera = Camera {
@@ -1068,7 +1070,7 @@ fn playback(ui: &mut Ui, p: &Palette, player: &mut crate::model::Player) {
 
 /// A switch drawn as a pill: on shows by a check mark in front, tone and outline (not by
 /// colour alone); its name stays `text` either way.
-fn chip(ui: &mut Ui, p: &Palette, on: bool, text: &str) -> egui::Response {
+pub(super) fn chip(ui: &mut Ui, p: &Palette, on: bool, text: &str) -> egui::Response {
     let (fill, stroke) = if on {
         (p.container_highest, p.outline)
     } else {
@@ -1190,7 +1192,7 @@ fn frame_bar(ui: &mut Ui, p: &Palette, player: &mut crate::model::Player, width:
 }
 
 /// The choice of model, when the file has several.
-fn model_box(ui: &mut Ui, pane: &mut ModelPane) {
+pub(super) fn model_box(ui: &mut Ui, pane: &mut ModelPane) {
     let Some(open) = pane.open.as_ref() else {
         return;
     };
@@ -1212,492 +1214,18 @@ fn model_box(ui: &mut Ui, pane: &mut ModelPane) {
         pane.select(selected);
     }
 }
-
-/// The expert view: what the model is made of, the model, and every setting.
-pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool) {
-    let Some(open) = pane.open.as_ref() else {
-        return;
-    };
-    let name = open
-        .path
-        .rsplit('/')
-        .next()
-        .unwrap_or(&open.path)
-        .to_string();
-    let Some(model) = open.models.get(open.selected).cloned() else {
-        return;
-    };
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(&name)
-                .family(FontFamily::Name(MEDIUM.into()))
-                .size(18.0),
-        );
-        ui.label(RichText::new(facts(&model)).color(p.on_surface_variant));
-    });
-    ui.add_space(8.0);
-    let height = ui.available_height() - 8.0;
-    let total = ui.available_width();
-    let (left, right) = (250.0f32.min(total * 0.22), 350.0f32.min(total * 0.32));
-    let gap = ui.spacing().item_spacing.x;
-    let middle = (total - left - right - gap * 2.0).max(120.0);
-    ui.horizontal_top(|ui| {
-        let column = egui::Layout::top_down(egui::Align::Min);
-        ui.allocate_ui_with_layout(egui::vec2(left, height), column, |ui| {
-            ui.set_width(left);
-            egui::ScrollArea::vertical()
-                .id_salt("model-parts")
-                .auto_shrink([false, false])
-                .show(ui, |ui| parts(ui, p, pane, &model));
-        });
-        ui.allocate_ui_with_layout(egui::vec2(middle, height), column, |ui| {
-            ui.set_width(middle);
-            ui.vertical(|ui| {
-                let size = toolbar(ui, p, pane, middle);
-                let status_room = if pane.open.as_ref().is_some_and(|o| o.status.is_some()) {
-                    30.0
-                } else {
-                    0.0
-                };
-                let used = view(ui, p, pane, threads, height - size - status_room);
-                if let Some(open) = pane.open.as_ref() {
-                    status_line(ui, p, &open.status);
-                }
-                let _ = used;
-            });
-        });
-        ui.allocate_ui_with_layout(egui::vec2(right, height), column, |ui| {
-            ui.set_width(right);
-            settings(ui, p, pane, &model, height, threads);
-        });
-    });
-}
-
-/// The models, meshes and materials, and which meshes show.
-fn parts(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model) {
-    model_box(ui, pane);
-    let Some(open) = pane.open.as_mut() else {
-        return;
-    };
-    ui.label(RichText::new("Meshes").family(FontFamily::Name(MEDIUM.into())));
-    ui.horizontal(|ui| {
-        if ui
-            .add(outlined(p, "All"))
-            .on_hover_text("Show every mesh")
-            .clicked()
-        {
-            open.settings.hidden.clear();
-        }
-        ui.checkbox(&mut open.settings.show_hidden, "Game's hidden")
-            .on_hover_text("Also the parts the game keeps hidden until it needs them");
-    });
-    for (i, mesh) in model.meshes.iter().enumerate() {
-        let mut shown = !open.settings.hidden.contains(&i);
-        // several meshes often hang on one node: their materials tell them apart
-        let material = model
-            .materials
-            .get(mesh.material)
-            .map_or("", |m| m.name.as_str());
-        let label = format!("{}, {material} ({})", mesh.name, mesh.triangles());
-        ui.horizontal(|ui| {
-            if ui
-                .checkbox(&mut shown, label)
-                .on_hover_text(if mesh.visible {
-                    "Show this mesh; meshes hidden here also stay out of the export"
-                } else {
-                    "The game keeps this part hidden until it needs it"
-                })
-                .changed()
-            {
-                if shown {
-                    open.settings.hidden.remove(&i);
-                } else {
-                    open.settings.hidden.insert(i);
-                }
-            }
-            if model.meshes.len() > 1
-                && ui
-                    .add(outlined(p, "Only"))
-                    .on_hover_text("Show only this mesh")
-                    .clicked()
-            {
-                open.settings.hidden = (0..model.meshes.len()).filter(|&m| m != i).collect();
-            }
-        });
-    }
-    ui.add_space(8.0);
-    ui.label(RichText::new("Materials").family(FontFamily::Name(MEDIUM.into())));
-    for (i, m) in model.materials.iter().enumerate() {
-        let selected = open.map.is_some_and(|(mat, _)| mat == i);
-        if ui
-            .selectable_label(selected, &m.name)
-            .on_hover_text(material_line(m))
-            .clicked()
-        {
-            let unit = m.maps.iter().position(Option::is_some).unwrap_or(0);
-            open.map = Some((i, unit));
-            open.tab = Tab::Maps;
-        }
-    }
-}
-
-/// The views, fitting, the turntable and saving a picture; the height it took.
-fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
-    let top = ui.cursor().top();
-    let mut save = None;
-    let mut save_animation = None;
-    let mut save_frames = None;
-    let saving = pane.saving();
-    ui.set_max_width(width);
-    transport(ui, p, pane);
-    ui.horizontal_wrapped(|ui| cameras_box(ui, pane));
-    if let Some(open) = pane.open.as_mut() {
-        ui.horizontal_wrapped(|ui| {
-            for v in Viewpoint::ALL {
-                if ui.add(outlined(p, v.word())).clicked() {
-                    open.camera = open.camera.from(v);
-                }
-            }
-            if ui
-                .add(outlined(p, "Fit"))
-                .on_hover_text("Bring the whole model into view (double-click or F)")
-                .clicked()
-            {
-                fit(open);
-            }
-            let mut spinning = open.turntable.is_some();
-            if ui
-                .checkbox(&mut spinning, "Turntable")
-                .on_hover_text("Turn the model by itself")
-                .changed()
-            {
-                open.turntable = spinning.then_some(0.6);
-            }
-            if let Some(speed) = open.turntable.as_mut() {
-                ui.add(egui::Slider::new(speed, -3.0..=3.0).text("Speed"));
-            }
-            if ui
-                .add(outlined(p, "Save picture…"))
-                .on_hover_text("Write what is shown as a PNG, twice as large; with a transparent background when it is set")
-                .clicked()
-            {
-                save = rfd::FileDialog::new()
-                    .add_filter("PNG", &["png"])
-                    .set_file_name("model.png")
-                    .save_file();
-            }
-            let movable =
-                (!open.player.animations.is_empty() || open.turntable.is_some()) && !saving;
-            if ui
-                .add_enabled(movable, outlined(p, "Save animation…"))
-                .on_hover_text("Write the animation, or a turn of the turntable, as an animated PNG")
-                .on_disabled_hover_text(if saving {
-                    "One is being written"
-                } else {
-                    "Choose an animation or start the turntable first"
-                })
-                .clicked()
-            {
-                save_animation = rfd::FileDialog::new()
-                    .add_filter("Animated PNG", &["png"])
-                    .set_file_name("model-animation.png")
-                    .save_file();
-            }
-            if ui
-                .add_enabled(movable, outlined(p, "Save frames…"))
-                .on_hover_text("Write each frame as a PNG into a folder")
-                .clicked()
-            {
-                save_frames = rfd::FileDialog::new().pick_folder();
-            }
-        });
-    }
-    if let Some(target) = save {
-        pane.save_picture(&target, (960, 720));
-    }
-    if let Some(target) = save_animation {
-        pane.save_animation(&target, (640, 480), true);
-    }
-    if let Some(folder) = save_frames {
-        pane.save_frames(&folder, (640, 480), true);
-    }
-    ui.add_space(4.0);
-    ui.cursor().top() - top
-}
-
-/// The right side: the tabs and what they hold.
-fn settings(
-    ui: &mut Ui,
-    p: &Palette,
-    pane: &mut ModelPane,
-    model: &Model,
-    height: f32,
-    threads: bool,
-) {
-    let Some(open) = pane.open.as_mut() else {
-        return;
-    };
-    let tabs = [
-        (Tab::View, "View"),
-        (Tab::Light, "Light"),
-        (Tab::Maps, "Maps"),
-        (Tab::Edit, "Edit"),
-        (Tab::Export, "Export"),
-        (Tab::Info, "Info"),
-    ];
-    if let Some(t) = segmented(ui, p, &tabs, Some(open.tab)) {
-        open.tab = t;
-    }
-    ui.add_space(6.0);
-    ui.spacing_mut().slider_width = 150.0;
-    // the sliders' rail shows on this column's background
-    ui.visuals_mut().widgets.inactive.bg_fill = p.outline_variant;
-    let mut export = false;
-    let mut again = false;
-    let mut lights = None;
-    let mut edit_action = EditAction::default();
-    egui::ScrollArea::vertical()
-        .id_salt(("model-settings", open.tab == Tab::View))
-        .max_height(height - 44.0)
-        .auto_shrink([false, false])
-        .show(ui, |ui| match open.tab {
-            Tab::View => view_tab(ui, p, open, model),
-            Tab::Light => lights = light_tab(ui, p, open),
-            Tab::Maps => maps_tab(ui, p, open, model),
-            Tab::Edit => edit_action = edit_tab(ui, p, open, model),
-            Tab::Export => export |= export_tab(ui, p, open),
-            Tab::Info => again = info_tab(ui, p, open, model),
-        });
-    if export {
-        pane.export_model();
-    }
-    if again {
-        pane.again(threads);
-    }
-    if let Some(choice) = lights {
-        pane.choose_lights(choice);
-    }
-    if !edit_action.edits.is_empty() {
-        pane.change(|edits| merge_edits(edits, edit_action.edits));
-    }
-    if edit_action.save {
-        pane.save_edits(threads);
-    }
-    if edit_action.discard {
-        pane.discard_edits(threads);
-    }
-    if edit_action.restore {
-        pane.restore_original(threads);
-    }
-    if let Some(file) = edit_action.import {
-        pane.start_import(&file);
-    }
-    if edit_action.save_import {
-        pane.save_import(threads);
-    }
-    if edit_action.drop_import {
-        pane.drop_import(threads);
-    }
-}
-
-/// What the Edit tab asks for.
-#[derive(Default)]
-struct EditAction {
-    edits: Edits,
-    save: bool,
-    discard: bool,
-    restore: bool,
-    import: Option<std::path::PathBuf>,
-    save_import: bool,
-    drop_import: bool,
-}
-
-/// `new` on top of `edits`: one entry stays per thing changed.
-fn merge_edits(edits: &mut Edits, new: Edits) {
-    for e in new.colors {
-        edits
-            .colors
-            .retain(|c| c.material != e.material || c.slot != e.slot);
-        edits.colors.push(e);
-    }
-    for e in new.maps {
-        edits
-            .maps
-            .retain(|m| m.material != e.material || m.unit != e.unit);
-        edits.maps.push(e);
-    }
-    for e in new.shown {
-        edits.shown.retain(|(name, _)| *name != e.0);
-        edits.shown.push(e);
-    }
-}
-
-fn edit_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) -> EditAction {
-    let mut out = EditAction::default();
-    if model.name == crate::model::ALL_MODELS {
-        ui.label("All models is only a view: choose one model to change it.");
-        return out;
-    }
-    group(ui, "Mesh from an editor");
-    if let Some(pending) = open.pending.as_mut() {
-        ui.add(egui::Label::new(RichText::new(&pending.summary).small()).wrap());
-        if !pending.report.refused.is_empty() {
-            ui.checkbox(
-                &mut pending.without_refused,
-                "Go on without the refused meshes",
-            );
-        }
-        let can = !pending.report.done.is_empty()
-            && (pending.report.refused.is_empty() || pending.without_refused);
-        ui.horizontal_wrapped(|ui| {
-            out.save_import = ui.add_enabled(can, filled(p, "Save to project")).clicked();
-            out.drop_import = ui.add(outlined(p, "Let go")).clicked();
-        });
-        status_line(ui, p, &open.status);
-        return out;
-    }
-    // what the file says wins over nothing: these are for a file an editor has emptied of that
-    let o = &mut open.import_options;
-    combo(
-        ui,
-        "Up in the file",
-        &mut o.up_z,
-        &[
-            (None, "As it says, else Y"),
-            (Some(false), "Y up"),
-            (Some(true), "Z up"),
-        ],
-    );
-    let mut scale = o.scale.unwrap_or(1.0);
-    let label = ui.label("Exported at scale");
-    if ui
-        .add(
-            egui::DragValue::new(&mut scale)
-                .speed(0.01)
-                .range(0.001..=1000.0),
-        )
-        .labelled_by(label.id)
-        .changed()
-    {
-        o.scale = Some(scale);
-    }
-    let mut flipped = o.flip_v.unwrap_or(false);
-    if ui
-        .checkbox(&mut flipped, "Exported with V flipped")
-        .changed()
-    {
-        o.flip_v = Some(flipped);
-    }
-    if ui
-        .add(outlined(p, "Import mesh…"))
-        .on_hover_text("A glTF or GLB with this model's mesh and bone names: shown here before anything is saved")
-        .clicked()
-    {
-        out.import = rfd::FileDialog::new()
-            .add_filter("glTF", &["glb", "gltf"])
-            .pick_file();
-    }
-    ui.add(
-        egui::Label::new(
-            RichText::new(
-                "Changes show at once and stay out of the project until saved. A material animation overrides them while it plays.",
-            )
-            .small()
-            .color(p.on_surface_variant),
-        )
-        .wrap(),
-    );
-    group(ui, "Meshes shown");
-    let mut names: Vec<&str> = model.meshes.iter().map(|m| m.name.as_str()).collect();
-    names.dedup();
-    for name in names {
-        let mut shown = model.meshes.iter().any(|m| m.name == name && m.visible);
-        if ui.checkbox(&mut shown, name).changed() {
-            out.edits.shown.push((name.to_string(), shown));
-        }
-    }
-    for m in &model.materials {
-        group(ui, &m.name);
-        let slots = [
-            ("Emission", ColorSlot::Emission, m.emission),
-            ("Ambient", ColorSlot::Ambient, m.ambient),
-            ("Diffuse", ColorSlot::Diffuse, m.diffuse),
-            ("Specular", ColorSlot::Specular0, m.specular),
-        ];
-        for (label, slot, mut rgba) in slots {
-            ui.horizontal(|ui| {
-                if ui
-                    .color_edit_button_rgba_unmultiplied(&mut rgba)
-                    .on_hover_text(label)
-                    .changed()
-                {
-                    out.edits.colors.push(ColorEdit {
-                        material: m.name.clone(),
-                        slot,
-                        rgba,
-                    });
-                }
-                ui.label(label);
-            });
-        }
-        for (unit, map) in m.maps.iter().enumerate() {
-            let Some(map) = map else { continue };
-            let (mut scale, mut rotation, mut translation) =
-                (map.scale, map.rotation, map.translation);
-            ui.label(RichText::new(format!("Map {}: {}", unit + 1, map.texture)).small());
-            let mut changed = false;
-            ui.horizontal_wrapped(|ui| {
-                let [scale_u, scale_v] = &mut scale;
-                let [move_u, move_v] = &mut translation;
-                let fields = [
-                    ("Scale U", scale_u),
-                    ("Scale V", scale_v),
-                    ("Turn", &mut rotation),
-                    ("Move U", move_u),
-                    ("Move V", move_v),
-                ];
-                for (word, value) in fields {
-                    let label = ui.label(RichText::new(word).small());
-                    changed |= ui
-                        .add(egui::DragValue::new(value).speed(0.01))
-                        .labelled_by(label.id)
-                        .changed();
-                }
-            });
-            if changed {
-                out.edits.maps.push(MapEdit {
-                    material: m.name.clone(),
-                    unit,
-                    scale,
-                    rotation,
-                    translation,
-                });
-            }
-        }
-    }
-    ui.add_space(8.0);
-    let unsaved = !open.edits.is_empty();
-    ui.horizontal_wrapped(|ui| {
-        out.save = ui
-            .add_enabled(unsaved, filled(p, "Save to project"))
-            .clicked();
-        out.discard = ui.add_enabled(unsaved, outlined(p, "Discard")).clicked();
-        out.restore = ui
-            .add(outlined(p, "Restore original"))
-            .on_hover_text("Puts the file back as it was before its first change here")
-            .clicked();
-    });
-    status_line(ui, p, &open.status);
-    out
-}
-
 /// A heading in the settings.
-fn group(ui: &mut Ui, title: &str) {
+pub(super) fn group(ui: &mut Ui, title: &str) {
     ui.add_space(8.0);
     ui.label(RichText::new(title).family(FontFamily::Name(MEDIUM.into())));
 }
 
-fn combo<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, choices: &[(T, &str)]) {
+pub(super) fn combo<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut T,
+    choices: &[(T, &str)],
+) {
     let shown = choices
         .iter()
         .find(|(c, _)| c == value)
@@ -1711,581 +1239,24 @@ fn combo<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, choices: 
         });
 }
 
-fn view_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
-    let s = &mut open.settings;
-    let mut shadings: Vec<(Shading, String)> = Shading::ALL
-        .iter()
-        .map(|&v| (v, v.word().to_string()))
-        .collect();
-    let mut units: Vec<(usize, String)> = Vec::new();
-    for m in &model.materials {
-        for (u, map) in m.maps.iter().enumerate() {
-            if map.is_some() && !units.iter().any(|(x, _)| *x == u) {
-                units.push((u, format!("Map {} only", u + 1)));
-            }
-        }
-    }
-    for (u, word) in units {
-        shadings.push((Shading::Map(u as u8), word));
-    }
-    let list: Vec<(Shading, &str)> = shadings.iter().map(|(a, b)| (*a, b.as_str())).collect();
-    group(ui, "Surface");
-    combo(ui, "Shading", &mut s.shading, &list);
-    if matches!(
-        s.shading,
-        Shading::Textured | Shading::Unlit | Shading::Map(_)
-    ) {
-        combo(
-            ui,
-            "Channel",
-            &mut s.channel,
-            &[
-                (Channel::Rgb, "RGB"),
-                (Channel::Red, "Red"),
-                (Channel::Green, "Green"),
-                (Channel::Blue, "Blue"),
-                (Channel::Alpha, "Alpha"),
-            ],
-        );
-    }
-    if matches!(s.shading, Shading::UvChecker | Shading::UvColors) {
-        combo(ui, "UV set", &mut s.uv_set, &[(0, "0"), (1, "1"), (2, "2")]);
-    }
-    combo(
-        ui,
-        "Alpha",
-        &mut s.alpha,
-        &[
-            (AlphaMode::Material, "As the material"),
-            (AlphaMode::Opaque, "Solid"),
-            (AlphaMode::Cutout(0.5), "Cut out"),
-            (AlphaMode::Blend, "Blend"),
-        ],
-    );
-    combo(
-        ui,
-        "Faces",
-        &mut s.culling,
-        &[
-            (Culling::Material, "As the material"),
-            (Culling::TwoSided, "Both sides"),
-            (Culling::Back, "Hide back faces"),
-            (Culling::Front, "Hide front faces"),
-        ],
-    );
-    group(ui, "Over the model");
-    ui.horizontal_wrapped(|ui| {
-        ui.checkbox(&mut s.wireframe, "Wireframe");
-        ui.checkbox(&mut s.skeleton, "Skeleton");
-        ui.checkbox(&mut s.normals, "Normals");
-        ui.checkbox(&mut s.grid, "Grid");
-        ui.checkbox(&mut s.axes, "Axes");
-        ui.checkbox(&mut s.bounds, "Bounds");
-    });
-    group(ui, "Camera");
-    let mut perspective = matches!(s.projection, Projection::Perspective(_));
-    let choices = [(true, "Perspective"), (false, "Orthographic")];
-    if let Some(v) = segmented(ui, p, &choices, Some(perspective)) {
-        perspective = v;
-        s.projection = if v {
-            Projection::Perspective(35.0)
-        } else {
-            Projection::Orthographic
-        };
-    }
-    if perspective && let Projection::Perspective(fov) = &mut s.projection {
-        ui.add(egui::Slider::new(fov, 5.0..=120.0).text("Field of view"));
-    }
-    group(ui, "Textures");
-    combo(
-        ui,
-        "Filter",
-        &mut s.filter,
-        &[
-            (Filter::Material, "As the material"),
-            (Filter::Nearest, "Nearest (pixels)"),
-            (Filter::Bilinear, "Bilinear"),
-            (Filter::Trilinear, "Trilinear"),
-        ],
-    );
-    ui.add(egui::Slider::new(&mut s.mip_bias, -2.0..=4.0).text("Mip bias"));
-    ui.checkbox(&mut s.apply_uv_transforms, "UV transforms of the material");
-    group(ui, "Picture");
-    ui.add(egui::Slider::new(&mut s.antialias, 1..=4).text("Anti-aliasing"));
-    ui.add(egui::Slider::new(&mut s.exposure, 0.1..=3.0).text("Exposure"));
-    ui.add(egui::Slider::new(&mut s.gamma, 0.5..=2.5).text("Gamma"));
-    let mut solid = match s.background {
-        Background::Solid(c) => c,
-        _ => [0.5, 0.5, 0.5],
-    };
-    combo(
-        ui,
-        "Background",
-        &mut s.background,
-        &[
-            (Background::Gradient, "Gradient"),
-            (Background::Checker, "Checker"),
-            (Background::Transparent, "Transparent"),
-            (Background::Solid(solid), "Solid colour"),
-        ],
-    );
-    if matches!(s.background, Background::Solid(_)) {
-        ui.horizontal(|ui| {
-            ui.label("Colour");
-            if ui.color_edit_button_rgb(&mut solid).changed() {
-                s.background = Background::Solid(solid);
-            }
-        });
-    }
-    ui.add_space(10.0);
-    if ui
-        .add(outlined(p, "Reset"))
-        .on_hover_text("Everything on this tab and Light as it was at the start")
-        .clicked()
-    {
-        let hidden = std::mem::take(&mut s.hidden);
-        *s = Default::default();
-        s.hidden = hidden;
-    }
-}
-
-/// The list of lights; what was chosen, `Some(None)` for the viewer's.
-fn lights_box(ui: &mut Ui, open: &OpenModel) -> Option<Option<usize>> {
-    if open.light_sets.is_empty() {
-        return None;
-    }
-    let current = open.file_light.as_ref().map(|(f, _)| f.clone());
-    let short = |f: &str| f.rsplit('/').next().unwrap_or(f).to_string();
-    let mut choice = None;
-    ui.horizontal(|ui| {
-        let label = ui.label("Lights");
-        egui::ComboBox::from_id_salt("model-lights")
-            .selected_text(current.as_deref().map_or("The viewer's".to_string(), short))
-            .width(200.0)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(current.is_none(), "The viewer's")
-                    .clicked()
-                {
-                    choice = Some(None);
-                }
-                for (i, set) in open.light_sets.iter().enumerate().take(LISTED) {
-                    let on = current.as_deref() == Some(set.file.as_str());
-                    if ui.selectable_label(on, short(&set.file)).clicked() {
-                        choice = Some(Some(i));
-                    }
-                }
-            })
-            .response
-            .labelled_by(label.id);
-    });
-    choice
-}
-
-fn cameras_box(ui: &mut Ui, pane: &mut ModelPane) {
-    let Some(open) = pane.open.as_ref() else {
-        return;
-    };
-    if open.cameras.is_empty() {
-        return;
-    }
-    let mut choice = None;
-    let shown = open
-        .file_camera
-        .and_then(|c| open.cameras.get(c))
-        .map_or("Free", |c| c.name.as_str())
-        .to_string();
-    let label = ui.label("Camera");
-    egui::ComboBox::from_id_salt("model-camera")
-        .selected_text(shown)
-        .width(160.0)
-        .show_ui(ui, |ui| {
-            if ui
-                .selectable_label(open.file_camera.is_none(), "Free")
-                .clicked()
-            {
-                choice = Some(None);
-            }
-            for (i, c) in open.cameras.iter().enumerate().take(LISTED) {
-                let text = format!(
-                    "{}, {}",
-                    c.name,
-                    c.file.rsplit('/').next().unwrap_or(&c.file)
-                );
-                if ui
-                    .selectable_label(open.file_camera == Some(i), text)
-                    .clicked()
-                {
-                    choice = Some(Some(i));
-                }
-            }
-        })
-        .response
-        .labelled_by(label.id);
-    if let Some(choice) = choice {
-        pane.choose_camera(choice);
-    }
-}
-
-fn light_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> Option<Option<usize>> {
-    group(ui, "From a file");
-    let chosen = lights_box(ui, open);
-    let s = &mut open.settings;
-    group(ui, "Light");
-    ui.checkbox(&mut s.game_lighting, "Game lighting")
-        .on_hover_text("Shape the light through the material's own tables, as the game does");
-    ui.checkbox(&mut s.headlight, "From the camera");
-    if !s.headlight {
-        ui.add(egui::Slider::new(&mut s.light_yaw, -3.2..=3.2).text("Direction"));
-        ui.add(egui::Slider::new(&mut s.light_pitch, -1.57..=1.57).text("Height"));
-    }
-    ui.add(egui::Slider::new(&mut s.light_strength, 0.0..=3.0).text("Strength"));
-    ui.add(egui::Slider::new(&mut s.ambient, 0.0..=2.0).text("Ambient"));
-    ui.horizontal(|ui| {
-        ui.label("Colour");
-        ui.color_edit_button_rgb(&mut s.light_color);
-    });
-    group(ui, "What reacts to it");
-    ui.checkbox(&mut s.specular, "Highlights");
-    if s.specular {
-        ui.add(egui::Slider::new(&mut s.highlight, 0.0..=1.5).text("Highlight strength"));
-    }
-    ui.checkbox(&mut s.normal_maps, "Normal maps");
-    ui.checkbox(&mut s.environment_maps, "Reflections");
-    ui.add_space(6.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new("The game picks its lights by scene in its own code; choose a file's lights to come close, or set this one by hand.")
-                .small()
-                .color(p.on_surface_variant),
-        )
-        .wrap(),
-    );
-    chosen
-}
-
-fn maps_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
-    let missing = missing_textures(model, &open.textures);
-    for name in &missing {
-        if let Some((_, other, file)) = open.similar.iter().find(|(n, _, _)| n == name) {
-            ui.label(
-                RichText::new(format!(
-                    "{name} is nowhere in this project. Nearest name: {other}, in {}.",
-                    file.rsplit('/').next().unwrap_or(file)
-                ))
-                .small()
-                .color(p.warn),
-            );
-        }
-    }
-    for (i, m) in model.materials.iter().enumerate() {
-        group(ui, &m.name);
-        ui.label(
-            RichText::new(material_line(m))
-                .small()
-                .color(p.on_surface_variant),
-        );
-        for (u, map) in m.maps.iter().enumerate() {
-            let Some(map) = map else { continue };
-            let selected = open.map == Some((i, u));
-            let found = !missing.contains(&map.texture);
-            let mut text = RichText::new(map_line(map)).small();
-            if !found {
-                text = text.color(p.warn);
-            }
-            let response = ui.selectable_label(selected, text);
-            let response = if found {
-                response.on_hover_text("Show this map with its UV layout")
-            } else {
-                response
-                    .on_hover_text("Found nowhere in the project: the game may fill it at runtime")
-            };
-            if response.clicked() {
-                open.map = Some((i, u));
-                open.map_picture = None;
-            }
-        }
-        let used = m.stages.iter().filter(|s| stage_does_something(s)).count();
-        egui::CollapsingHeader::new(format!("Combiner stages ({used})"))
-            .id_salt(("model-stages", i))
-            .show(ui, |ui| {
-                for (n, s) in m.stages.iter().enumerate() {
-                    if stage_does_something(s) {
-                        ui.label(
-                            RichText::new(stage_line(n, s))
-                                .small()
-                                .family(egui::FontFamily::Monospace),
-                        );
-                    }
-                }
-                ui.label(RichText::new(alpha_word(m.alpha_test)).small());
-                let blend = if m.blend.enabled {
-                    format!("Blend {:?} + {:?}", m.blend.src, m.blend.dst)
-                } else {
-                    "No blending".to_string()
-                };
-                ui.label(RichText::new(blend).small());
-            });
-    }
-    let Some((i, u)) = open.map else { return };
-    let Some(map) = model
-        .materials
-        .get(i)
-        .and_then(|m| m.maps.get(u))
-        .and_then(|m| m.as_ref())
-    else {
-        return;
-    };
-    ui.add_space(10.0);
-    ui.label(RichText::new(&map.texture).family(FontFamily::Name(MEDIUM.into())));
-    let channels = [
-        (Channel::Rgb, "RGB"),
-        (Channel::Red, "R"),
-        (Channel::Green, "G"),
-        (Channel::Blue, "B"),
-        (Channel::Alpha, "A"),
-    ];
-    if let Some(c) = segmented(ui, p, &channels, Some(open.channel)) {
-        open.channel = c;
-    }
-    let key = (i, u, open.channel);
-    if open.map_picture.as_ref().is_none_or(|(_, k)| *k != key) {
-        let image = open
-            .textures
-            .map
-            .get(&map.texture)
-            .and_then(|t| t.levels.first());
-        let layout = uv_layout(model, &map.texture, image, 320, open.channel);
-        let picture = egui::ColorImage::from_rgba_unmultiplied(
-            [layout.width, layout.height],
-            bytes(&layout.pixels),
-        );
-        let handle = ui
-            .ctx()
-            .load_texture("model-map", picture, TextureOptions::NEAREST);
-        open.map_picture = Some((handle, key));
-    }
-    if let Some((handle, _)) = &open.map_picture {
-        let size = handle.size_vec2();
-        ui.add(
-            egui::Image::new((handle.id(), size))
-                .fit_to_exact_size(size)
-                .alt_text("The map with its UV layout"),
-        );
-    }
-    if let Some(t) = open.textures.map.get(&map.texture) {
-        let first = &t.levels[0];
-        ui.label(
-            RichText::new(format!(
-                "{} × {}, {}",
-                first.width,
-                first.height,
-                count(t.levels.len(), "mip level", "mip levels")
-            ))
-            .small()
-            .color(p.on_surface_variant),
-        );
-    }
-}
-
-fn stage_does_something(s: &citrustool_model::scene::Stage) -> bool {
-    !(s.color_combine == Combine::Replace
-        && s.color_sources[0] == Source::Previous
-        && s.alpha_combine == Combine::Replace
-        && s.alpha_sources[0] == Source::Previous
-        && s.color_scale == 1.0
-        && s.alpha_scale == 1.0)
-}
-
-fn alpha_word(test: AlphaTest) -> String {
-    match test {
-        AlphaTest::Off => "No alpha test".into(),
-        AlphaTest::Never => "Alpha test: never".into(),
-        AlphaTest::Always => "Alpha test: always".into(),
-        AlphaTest::Equal(v) => format!("Alpha test: = {v}"),
-        AlphaTest::NotEqual(v) => format!("Alpha test: not {v}"),
-        AlphaTest::Less(v) => format!("Alpha test: < {v}"),
-        AlphaTest::LessEqual(v) => format!("Alpha test: at most {v}"),
-        AlphaTest::Greater(v) => format!("Alpha test: > {v}"),
-        AlphaTest::GreaterEqual(v) => format!("Alpha test: at least {v}"),
-    }
-}
-
-/// The export's settings; whether Export was pressed.
-fn export_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> bool {
-    let mut target = open.target.unwrap_or(Target::Blender);
-    if target_box(ui, "model-expert-target", &mut target) {
-        open.options = target.options();
-    }
-    open.target = Some(target);
-    let o = &mut open.options;
-    group(ui, "File");
-    let formats: Vec<(Format, &str)> = Format::ALL.iter().map(|f| (*f, f.word())).collect();
-    combo(ui, "Format", &mut o.format, &formats);
-    let choices = [(Up::Y, "Y up"), (Up::Z, "Z up")];
-    if o.format == Format::Glb || o.format == Format::Gltf {
-        // glTF is Y up by its definition
-        o.up = Up::Y;
-    }
-    ui.add_enabled_ui(!matches!(o.format, Format::Glb | Format::Gltf), |ui| {
-        if let Some(u) = segmented(ui, p, &choices, Some(o.up)) {
-            o.up = u;
-        }
-    });
-    ui.add(
-        egui::Slider::new(&mut o.scale, 0.001..=1000.0)
-            .logarithmic(true)
-            .text("Scale"),
-    );
-    ui.checkbox(&mut o.flip_v, "Flip V")
-        .on_hover_text("For a tool that shows the textures upside down");
-    group(ui, "What goes in");
-    let skeleton = o.format.holds_skeleton();
-    ui.add_enabled(
-        skeleton,
-        egui::Checkbox::new(&mut o.skeleton, "Skeleton and weights"),
-    )
-    .on_disabled_hover_text("This format holds no skeleton: the model goes in its bind pose");
-    ui.checkbox(&mut o.normals, "Normals");
-    ui.add_enabled(o.normals, egui::Checkbox::new(&mut o.tangents, "Tangents"));
-    ui.add_enabled(
-        o.format.holds_vertex_colors(),
-        egui::Checkbox::new(&mut o.vertex_colors, "Vertex colours"),
-    )
-    .on_disabled_hover_text("This format holds no vertex colours");
-    ui.checkbox(&mut o.hidden_meshes, "The game's hidden meshes");
-    group(ui, "Animation");
-    let moving = o.format.holds_animation() && o.skeleton;
-    let player_has = open.player.chosen.is_some();
-    let mut choices = vec![(AnimationExport::None, "None")];
-    if moving && player_has {
-        choices.push((AnimationExport::Chosen, "The one chosen, moving"));
-    }
-    if moving && !open.player.choices.is_empty() {
-        choices.push((AnimationExport::All, "All that fit, moving"));
-    }
-    if player_has {
-        choices.push((AnimationExport::Held, "Held at this frame"));
-    }
-    if !choices.iter().any(|(c, _)| *c == open.animation_export) {
-        open.animation_export = AnimationExport::None;
-    }
-    combo(ui, "Moves", &mut open.animation_export, &choices);
-    ui.add(
-        egui::Label::new(
-            RichText::new("glTF, FBX, COLLADA and SMD hold a skeleton's moves, SMD without its scale. A material's and what shows when stay behind; hold a frame to keep them.")
-                .small()
-                .color(p.on_surface_variant),
-        )
-        .wrap(),
-    );
-    let o = &mut open.options;
-    group(ui, "Textures");
-    ui.add_enabled(
-        o.format.holds_textures(),
-        egui::Checkbox::new(&mut o.textures, "With its textures as PNG"),
-    )
-    .on_disabled_hover_text("STL holds the shape alone");
-    combo(
-        ui,
-        "Alpha",
-        &mut o.alpha,
-        &[
-            (AlphaOut::Keep, "In the PNG"),
-            (AlphaOut::Strip, "Solid PNG"),
-            (AlphaOut::Split, "Grey PNG beside it"),
-        ],
-    );
-    ui.add(
-        egui::Label::new(
-            RichText::new("Many game textures use alpha as a mask, not as transparency: an editor may show holes when it stays in the PNG.")
-                .small()
-                .color(p.on_surface_variant),
-        )
-        .wrap(),
-    );
-    ui.add_space(8.0);
-    let label = ui.label("Folder");
-    ui.add(egui::TextEdit::singleline(&mut open.folder).desired_width(f32::INFINITY))
-        .labelled_by(label.id);
-    ui.add_space(8.0);
-    ui.add(filled(p, "Export"))
-        .on_hover_text("Meshes hidden on the left stay out")
-        .clicked()
-}
-
-/// What the model is made of; whether "Read again" was pressed.
-fn info_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) -> bool {
-    group(ui, &model.name);
-    let vertices: usize = model.meshes.iter().map(|m| m.positions.len()).sum();
-    let triangles: usize = model.meshes.iter().map(|m| m.triangles()).sum();
-    let mut lines = vec![
-        count(model.meshes.len(), "mesh", "meshes"),
-        count(vertices, "vertex", "vertices"),
-        count(triangles, "triangle", "triangles"),
-        count(model.bones.len(), "bone", "bones"),
-        count(model.materials.len(), "material", "materials"),
-    ];
-    if let Some((lo, hi)) = model.bounds() {
-        lines.push(format!(
-            "Size {:.2} × {:.2} × {:.2}",
-            hi[0] - lo[0],
-            hi[1] - lo[1],
-            hi[2] - lo[2]
-        ));
-    }
-    let mut pixels = 0usize;
-    for t in open.textures.map.values() {
-        pixels += t.levels.iter().map(|l| l.pixels.len() * 4).sum::<usize>();
-    }
-    lines.push(format!(
-        "{} loaded, {} KiB as RGBA",
-        count(open.textures.map.len(), "texture", "textures"),
-        pixels / 1024
-    ));
-    for line in lines {
-        ui.label(line);
-    }
-    let missing = missing_textures(model, &open.textures);
-    if !missing.is_empty() {
-        group(ui, "Textures found nowhere");
-        for m in missing {
-            ui.label(RichText::new(m).color(p.warn));
-        }
-    }
-    if !model.bones.is_empty() {
-        group(ui, "Bones");
-        for b in &model.bones {
-            let parent = b.parent.and_then(|p| model.bones.get(p));
-            let line = match parent {
-                Some(parent) => format!("{}, on {}", b.name, parent.name),
-                None => b.name.clone(),
-            };
-            ui.label(RichText::new(line).small());
-        }
-    }
-    ui.add_space(8.0);
-    ui.add(outlined(p, "Read again"))
-        .on_hover_text("Read the file and its textures from disk: after editing a texture, say")
-        .clicked()
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::super::tests::{Fixture, fixture, harness, harness_sized, state_at};
     use citrustool_model::testing::{cgfx_animated, cgfx_model};
 
-    const FILE: &str = "0000/romfs/Model/thing.bcres";
+    pub(in crate::ui) const FILE: &str = "0000/romfs/Model/thing.bcres";
 
-    fn with_model(f: &Fixture) {
+    pub(in crate::ui) fn with_model(f: &Fixture) {
         let path = f.dir.path().join("project").join(FILE);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, cgfx_model()).unwrap();
     }
 
-    fn files_harness(f: &Fixture) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+    pub(in crate::ui) fn files_harness(
+        f: &Fixture,
+    ) -> egui_kittest::Harness<'static, crate::state::GuiState> {
         with_model(f);
         let mut harness = harness(state_at(f, "project/"));
         harness.get_by_label("Files (F)").click();
@@ -2293,7 +1264,7 @@ mod tests {
         harness
     }
 
-    fn open_file(h: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
+    pub(in crate::ui) fn open_file(h: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
         h.get_by_label("thing.bcres").click();
         h.run();
     }
@@ -2346,109 +1317,6 @@ mod tests {
     }
 
     #[test]
-    fn the_expert_exports_for_the_chosen_editor() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_file(&mut harness);
-        let out = tempfile::tempdir().unwrap();
-        {
-            let pane = &mut harness.state_mut().model_panes[0];
-            pane.open.as_mut().unwrap().folder = out.path().display().to_string();
-        }
-        // the target box and Export moved from the simple view to the expert's Export tab
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        harness.run();
-        harness.get_by_label("Export").click();
-        harness.run();
-        harness
-            .get_all_by_label("Export")
-            .last()
-            .unwrap()
-            .click_accesskit();
-        harness.run();
-        assert!(out.path().join("thing.glb").is_file());
-    }
-
-    #[test]
-    fn the_expert_view_sets_view_and_export() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_file(&mut harness);
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        harness.run();
-        assert!(harness.state().model_panes[0].expert);
-        // the views
-        harness.get_by_label("Top").click();
-        harness.run();
-        let pitch = harness.state().model_panes[0]
-            .open
-            .as_ref()
-            .unwrap()
-            .camera
-            .pitch;
-        assert!(pitch > 1.5);
-        // a mesh left out stays out of the picture's settings
-        harness.get_by_label("arm, skin_material (1)").click();
-        harness.run();
-        assert!(
-            harness.state().model_panes[0]
-                .open
-                .as_ref()
-                .unwrap()
-                .settings
-                .hidden
-                .contains(&0)
-        );
-        // every tab draws
-        for tab in ["Light", "Maps", "Export", "Info", "View"] {
-            harness.get_all_by_label(tab).last().unwrap().click();
-            harness.run();
-        }
-        // below the test window's fold, where a pointer does not land
-        harness.get_by_label("Skeleton").click_accesskit();
-        harness.run();
-        assert!(
-            harness.state().model_panes[0]
-                .open
-                .as_ref()
-                .unwrap()
-                .settings
-                .skeleton
-        );
-        harness.get_by_label("Simple").click();
-        harness.run();
-        assert!(!harness.state().model_panes[0].expert);
-    }
-
-    #[test]
-    fn the_maps_tab_shows_a_map_with_its_layout() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_file(&mut harness);
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        harness.run();
-        harness.get_by_label("Maps").click();
-        harness.run();
-        // the left column's name and the heading on the Maps tab share it
-        harness
-            .get_all_by_label("skin_material")
-            .next()
-            .unwrap()
-            .click();
-        harness.run();
-        let open = harness.state_mut();
-        let open = open.model_panes[0].open.as_ref().unwrap();
-        assert_eq!(open.map, Some((0, 0)));
-        assert!(open.map_picture.is_some());
-    }
-
-    #[test]
     fn the_card_exports_every_model() {
         let f = fixture();
         with_model(&f);
@@ -2496,44 +1364,6 @@ mod tests {
     }
 
     #[test]
-    fn the_expert_view_alone_draws_the_model_while_it_is_open() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_file(&mut harness);
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        harness.run();
-        assert_eq!(harness.query_all_by_label("Model view").count(), 1);
-    }
-
-    #[test]
-    fn reading_again_keeps_the_expert_view_and_the_settings() {
-        let f = fixture();
-        let mut harness = files_harness(&f);
-        open_file(&mut harness);
-        harness
-            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        harness.run();
-        {
-            let open = harness.state_mut().model_panes[0].open.as_mut().unwrap();
-            open.settings.wireframe = true;
-            open.tab = crate::model::Tab::Info;
-            open.camera.yaw = 1.25;
-        }
-        harness.run();
-        harness.get_by_label("Read again").click_accesskit();
-        harness.run();
-        harness.run();
-        let pane = &harness.state().model_panes[0];
-        assert!(pane.expert);
-        let open = pane.open.as_ref().unwrap();
-        assert!(open.settings.wireframe);
-        assert_eq!(open.camera.yaw, 1.25);
-    }
-
-    #[test]
     fn a_picture_from_before_a_change_of_model_is_dropped() {
         let painter = crate::model::Painter::default();
         let model = std::sync::Arc::new(citrustool_model::scene::Model::default());
@@ -2555,7 +1385,9 @@ mod tests {
         assert!(painter.take().is_none());
     }
 
-    fn animated_harness(f: &Fixture) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+    pub(in crate::ui) fn animated_harness(
+        f: &Fixture,
+    ) -> egui_kittest::Harness<'static, crate::state::GuiState> {
         let path = f.dir.path().join("project").join(FILE);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, cgfx_animated()).unwrap();
@@ -2566,7 +1398,7 @@ mod tests {
         h
     }
 
-    const OTHER: &str = "0000/romfs/Model/other.bcres";
+    pub(in crate::ui) const OTHER: &str = "0000/romfs/Model/other.bcres";
 
     /// `thing.bcres` with its own animations, and `other.bcres` with the same ones, which fit it.
     fn two_files_harness(f: &Fixture) -> egui_kittest::Harness<'static, crate::state::GuiState> {
@@ -2589,7 +1421,9 @@ mod tests {
     }
 
     /// Chooses `wave` by its line in the list.
-    fn choose_wave(h: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
+    pub(in crate::ui) fn choose_wave(
+        h: &mut egui_kittest::Harness<'static, crate::state::GuiState>,
+    ) {
         h.get_all_by_label("wave 0.3 s").next().unwrap().click();
         h.run();
     }
@@ -2756,35 +1590,6 @@ mod tests {
     fn the_frame_bar_has_a_tick_at_each_end() {
         assert_eq!(super::TICKS, 10);
         assert_eq!((0..=super::TICKS).filter(|t| t % 5 == 0).count(), 3);
-    }
-
-    #[test]
-    fn the_expert_view_tab_offers_the_shading() {
-        let f = fixture();
-        let mut h = files_harness(&f);
-        open_file(&mut h);
-        h.get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
-            .click();
-        h.run();
-        h.get_all_by_label("View").last().unwrap().click();
-        h.run();
-        // a box "Shading" whose list holds the simple view's former three, and more
-        h.get_by_label("Shading").click_accesskit();
-        h.run();
-        for s in ["Material", "Clay", "Wireframe"] {
-            assert!(h.query_all_by_label(s).next().is_some(), "{s}");
-        }
-        h.get_all_by_label("Clay").last().unwrap().click_accesskit();
-        h.run();
-        assert_eq!(
-            h.state().model_panes[0]
-                .open
-                .as_ref()
-                .unwrap()
-                .settings
-                .shading,
-            citrustool_model::render::Shading::Clay
-        );
     }
 
     #[test]
@@ -3387,25 +2192,6 @@ mod tests {
         assert_ne!(std::fs::read(&path).unwrap(), before);
         pane.restore_original(false);
         assert_eq!(std::fs::read(&path).unwrap(), before);
-    }
-
-    #[test]
-    fn the_edit_tab_shows_and_a_new_change_replaces_the_old() {
-        use crate::model::Tab;
-        let f = fixture();
-        let mut h = animated_harness(&f);
-        h.state_mut().model_panes[0].expert = true;
-        h.state_mut().model_panes[0].open.as_mut().unwrap().tab = Tab::Edit;
-        h.run();
-        assert!(h.query_by_label("Save to project").is_some());
-        h.get_by_label("arm").click();
-        h.run();
-        let open = h.state().model_panes[0].open.as_ref().unwrap();
-        assert_eq!(open.edits.shown, [("arm".to_string(), false)]);
-        h.get_by_label("arm").click();
-        h.run();
-        let open = h.state().model_panes[0].open.as_ref().unwrap();
-        assert_eq!(open.edits.shown, [("arm".to_string(), true)]);
     }
 
     #[test]

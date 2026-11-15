@@ -20,6 +20,7 @@ mod layout_expert;
 pub(crate) mod list;
 mod menu;
 mod model;
+mod model_expert;
 mod path;
 mod report;
 mod sidebar;

@@ -21,7 +21,7 @@ use citrustool_model::project::{
     AnimationIndex, AnimationInfo, FileCamera, LightSet, ModelProject, TextureIndex,
 };
 use citrustool_model::render::{
-    Camera, Channel, Image, Projection, Settings, Shading, Textures, render,
+    Camera, Channel, Focus, Image, Projection, Settings, Shading, Textures, render,
 };
 use citrustool_model::scene::Model;
 
@@ -149,16 +149,45 @@ impl Painter {
     }
 }
 
-/// The right side of the expert view.
+/// The tabs of the expert view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
     #[default]
-    View,
-    Light,
-    Maps,
-    Edit,
-    Export,
-    Info,
+    Scene,
+    Materials,
+    Curves,
+    File,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 4] = [Tab::Scene, Tab::Materials, Tab::Curves, Tab::File];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Scene => "Scene",
+            Tab::Materials => "Materials",
+            Tab::Curves => "Animation curves",
+            Tab::File => "File",
+        }
+    }
+
+    /// The tab `step` places on (Ctrl Tab is 1, Ctrl Shift Tab -1), going round.
+    pub fn step(self, step: isize) -> Tab {
+        let at = Tab::ALL.iter().position(|t| *t == self).unwrap_or(0) as isize;
+        let n = Tab::ALL.len() as isize;
+        Tab::ALL[(at + step).rem_euclid(n) as usize]
+    }
+}
+
+/// Each mesh a bone moves, with how many of its vertices it weighs on.
+pub type Influences = Vec<(usize, usize)>;
+
+/// A part of the model chosen in the Scene tab, for its inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Bone(usize),
+    Mesh(usize),
+    Material(usize),
 }
 
 /// A file's models as read.
@@ -171,6 +200,8 @@ pub struct Loaded {
     pub cameras: Vec<FileCamera>,
     /// Textures found nowhere, each with the name most like it and a file holding that.
     pub similar: Vec<(String, String, String)>,
+    /// How many shader programs the file holds.
+    pub shaders: usize,
 }
 
 /// The most frames a turn of the turntable is written in; a slow one takes bigger steps.
@@ -369,6 +400,74 @@ pub struct OpenModel {
     pub changed: bool,
     /// The Maps tab's picture and what it shows.
     pub map_picture: Option<(eframe::egui::TextureHandle, (usize, usize, Channel))>,
+    pub shaders: usize,
+    /// The part shown in the Scene tab's inspector.
+    pub chosen: Option<Part>,
+    /// The meshes the chosen bone moves, worked out once: the model (by its place in memory),
+    /// the bone, and each mesh with its vertices.
+    pub influences: Option<(usize, usize, Influences)>,
+    /// The Scene tab's view settings are folded out.
+    pub view_settings: bool,
+}
+
+impl OpenModel {
+    /// Chooses a part for the inspector and points the view at it: a bone (with the skeleton
+    /// shown, where its mark is drawn) or a material; a mesh or nothing points at nothing.
+    pub fn choose_part(&mut self, part: Option<Part>) {
+        self.chosen = part;
+        self.settings.focus = match part {
+            Some(Part::Bone(b)) => {
+                self.settings.skeleton = true;
+                Some(Focus::Bone(b))
+            }
+            Some(Part::Material(m)) => Some(Focus::Material(m)),
+            _ => None,
+        };
+        if let Some(Part::Material(m)) = part
+            && let Some(material) = self
+                .models
+                .get(self.selected)
+                .and_then(|o| o.materials.get(m))
+        {
+            let unit = material.maps.iter().position(Option::is_some).unwrap_or(0);
+            self.map = Some((m, unit));
+            self.map_picture = None;
+        }
+    }
+
+    /// Lets go of a chosen part the model no longer has.
+    fn keep_part(&mut self) {
+        let Some(model) = self.models.get(self.selected) else {
+            return self.choose_part(None);
+        };
+        let there = match self.chosen {
+            Some(Part::Bone(b)) => b < model.bones.len(),
+            Some(Part::Mesh(m)) => m < model.meshes.len(),
+            Some(Part::Material(m)) => m < model.materials.len(),
+            None => true,
+        };
+        if !there {
+            self.chosen = None;
+            self.settings.focus = None;
+        }
+    }
+
+    /// The meshes the bone moves, each with its vertices weighted to it; worked out once a bone.
+    pub fn influences(&mut self, bone: usize) -> &[(usize, usize)] {
+        let Some(model) = self.models.get(self.selected) else {
+            return &[];
+        };
+        let key = (Arc::as_ptr(model) as usize, bone);
+        if self
+            .influences
+            .as_ref()
+            .is_none_or(|(m, b, _)| (*m, *b) != key)
+        {
+            let found = citrustool_model::inspect::influences(model, bone);
+            self.influences = Some((key.0, key.1, found));
+        }
+        self.influences.as_ref().map_or(&[], |(_, _, f)| f)
+    }
 }
 
 /// An import read and checked, shown in the view, and not yet in the project.
@@ -521,6 +620,9 @@ fn load(
         list.push(Model::joined(ALL_MODELS, &list));
     }
     let animations = list.iter().map(|m| known.for_model(m, path)).collect();
+    let shaders = models
+        .shader_bytes(path)
+        .map_or(0, |b| citrustool_model::shader::programs(&b).len());
     Ok(Loaded {
         models: list.into_iter().map(Arc::new).collect(),
         textures: Arc::new(textures),
@@ -528,6 +630,7 @@ fn load(
         light_sets: known.light_sets(path),
         cameras: known.cameras(path),
         similar,
+        shaders,
     })
 }
 
@@ -661,7 +764,10 @@ impl ModelPane {
             open.light_sets = loaded.light_sets;
             open.cameras = loaded.cameras;
             open.similar = loaded.similar;
+            open.shaders = loaded.shaders;
             open.changed = changed;
+            open.influences = None;
+            open.keep_part();
             let again = playing.and_then(|(file, name)| {
                 open.player
                     .choices
@@ -695,6 +801,7 @@ impl ModelPane {
                 file_light = o.file_light;
                 let mut settings = o.settings;
                 settings.hidden.clear();
+                settings.focus = None;
                 if let Some(own) = o.own_projection {
                     settings.projection = own;
                 }
@@ -775,6 +882,10 @@ impl ModelPane {
             view_size: (640, 480),
             changed,
             map_picture: None,
+            shaders: loaded.shaders,
+            chosen: None,
+            influences: None,
+            view_settings: false,
         });
     }
 
@@ -806,6 +917,8 @@ impl ModelPane {
         open.settings.hidden.clear();
         open.map = None;
         open.map_picture = None;
+        open.choose_part(None);
+        open.influences = None;
         open.player = Player::new(open.animations.get(i).cloned().unwrap_or_default());
         if let Some(folder) = Path::new(&open.folder).parent() {
             open.folder = folder.join(safe_name(&model.name)).display().to_string();

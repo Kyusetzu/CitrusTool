@@ -702,7 +702,7 @@ fn inline(
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(60));
             }
-            super::model::expert(ui, p, pane, threads);
+            super::model_expert::expert(ui, p, pane, threads);
         }
         View::Plain | View::Bytes | View::Code => return false,
     }
