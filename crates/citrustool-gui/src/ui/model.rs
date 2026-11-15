@@ -1423,7 +1423,9 @@ pub(super) mod tests {
     pub(in crate::ui) const OTHER: &str = "0000/romfs/Model/other.bcres";
 
     /// `thing.bcres` with its own animations, and `other.bcres` with the same ones, which fit it.
-    fn two_files_harness(f: &Fixture) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+    pub(in crate::ui) fn two_files_harness(
+        f: &Fixture,
+    ) -> egui_kittest::Harness<'static, crate::state::GuiState> {
         for file in [FILE, OTHER] {
             let path = f.dir.path().join("project").join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();

@@ -225,12 +225,28 @@ pub struct Curves {
     pub groups: Arc<Vec<(String, String, Vec<usize>)>>,
     /// The values of each track sampled so far, by the track's place; rotations in degrees.
     pub samples: std::collections::HashMap<usize, Arc<Vec<f32>>>,
+    /// The keys table of each track listed so far, by the track's place.
+    pub tables: std::collections::HashMap<usize, Arc<KeyTable>>,
     /// The tracks drawn, in the order chosen.
     pub shown: Vec<usize>,
     /// The track whose keys are listed.
     pub keys: Option<usize>,
     /// The frames in view: from and to.
     pub span: Option<(f32, f32)>,
+}
+
+/// A track's keys as the Animation curves tab lists them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyTable {
+    /// Baked values: how many frames.
+    Baked(usize),
+    /// Flags: the frame and the value where they change, the first included.
+    Flags(Vec<[String; 2]>),
+    /// Frame, value, curve, in and out, and each key's frame.
+    Keys {
+        rows: Vec<[String; 5]>,
+        frames: Vec<f32>,
+    },
 }
 
 /// A file's models as read.
