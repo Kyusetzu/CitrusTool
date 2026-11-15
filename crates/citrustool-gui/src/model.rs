@@ -193,9 +193,9 @@ pub enum Part {
     Material(usize),
 }
 
-/// What decides a [`MaterialCache`]: the material by its place, its stages and tables, and the
-/// light tables read (by their place in memory).
-pub type MaterialKey = (usize, [Stage; 6], LightTables, usize);
+/// What decides a [`MaterialCache`]: the material by its place, its stages and tables, and how
+/// many times the file's light tables were read.
+pub type MaterialKey = (usize, [Stage; 6], LightTables, u64);
 
 /// A light table's line by the table's key, x and y from 0 to 1; `None` when the project lacks it.
 pub type TableLine = (String, Option<Vec<[f32; 2]>>);
@@ -422,6 +422,9 @@ pub struct OpenModel {
     pub map_picture: Option<(eframe::egui::TextureHandle, (usize, usize, Channel))>,
     /// The Materials tab's combiner rows and light table lines, worked out once a material.
     pub material_cache: Option<MaterialCache>,
+    /// How many times the file was read again since it opened: what was worked out from the
+    /// textures and light tables read before is stale once it grows.
+    pub reads: u64,
     pub shaders: usize,
     /// The part shown in the Scene tab's inspector.
     pub chosen: Option<Part>,
@@ -467,6 +470,28 @@ impl OpenModel {
             let unit = material.maps.iter().position(Option::is_some).unwrap_or(0);
             self.map = Some((m, unit));
             self.map_picture = None;
+        }
+    }
+
+    /// The material the Materials tab shows, by its place among the selected model's: the chosen
+    /// material, the chosen mesh's, else the first. Only a click in the tab's list chooses it.
+    pub fn shown_material(&self) -> Option<usize> {
+        let model = self.models.get(self.selected)?;
+        let m = match self.chosen {
+            Some(Part::Material(m)) => m,
+            Some(Part::Mesh(x)) => model.meshes.get(x).map_or(0, |mesh| mesh.material),
+            _ => 0,
+        };
+        (m < model.materials.len()).then_some(m)
+    }
+
+    /// What the live view points at: in the expert's Materials tab the material it shows,
+    /// elsewhere the scene's choice.
+    pub fn view_focus(&self, expert: bool) -> Option<Focus> {
+        if expert && self.tab == Tab::Materials {
+            self.shown_material().map(Focus::Material)
+        } else {
+            self.settings.focus
         }
     }
 
@@ -822,6 +847,7 @@ impl ModelPane {
             open.edits = Edits::default();
             open.models = loaded.models;
             open.textures = loaded.textures;
+            open.reads += 1;
             open.asked = None;
             open.map_picture = None;
             open.player.forget_lines();
@@ -956,6 +982,7 @@ impl ModelPane {
             changed,
             map_picture: None,
             material_cache: None,
+            reads: 0,
             shaders: loaded.shaders,
             chosen: None,
             influences: None,
@@ -1406,6 +1433,7 @@ impl ModelPane {
             return;
         };
         let mut settings = open.settings.clone();
+        settings.focus = open.view_focus(self.expert);
         if moving {
             settings.antialias = 1;
         }

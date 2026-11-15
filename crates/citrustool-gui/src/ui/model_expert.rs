@@ -917,7 +917,9 @@ fn materials(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, thre
     {
         let unit = model.materials[m].maps.iter().position(Option::is_some);
         open.map = unit.map(|u| (m, u));
-        open.map_picture = None;
+        if open.map_picture.is_some() {
+            open.map_picture = None;
+        }
     }
     ui.horizontal_top(|ui| {
         let column = egui::Layout::top_down(egui::Align::Min);
@@ -964,15 +966,9 @@ fn materials(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, thre
     apply(pane, out, threads);
 }
 
-/// The material the tab shows, by its place among the model's: the chosen material, the chosen
-/// mesh's, else the first. Only a click in the tab's list changes the choice.
+/// The material the tab shows (see [`OpenModel::shown_material`]), if `model` has it.
 fn chosen_material(open: &OpenModel, model: &Model) -> Option<usize> {
-    let m = match open.chosen {
-        Some(Part::Material(m)) => m,
-        Some(Part::Mesh(x)) => model.meshes.get(x).map_or(0, |mesh| mesh.material),
-        _ => 0,
-    };
-    (m < model.materials.len()).then_some(m)
+    open.shown_material().filter(|&m| m < model.materials.len())
 }
 
 /// Each material with how many of its stages do something; the one clicked.
@@ -1147,15 +1143,15 @@ fn source_word(s: Source, constant: usize) -> String {
 /// material, its stages or tables, or the light tables read change.
 fn material_cache(open: &mut OpenModel, model: &Model, i: usize) -> crate::model::MaterialCache {
     let m = &model.materials[i];
-    let key = (
-        i,
-        m.stages,
-        m.tables.clone(),
-        std::sync::Arc::as_ptr(&open.textures) as usize,
-    );
-    if let Some(cache) = open.material_cache.as_ref().filter(|c| c.key == key) {
+    let fresh = |c: &&crate::model::MaterialCache| {
+        let (place, stages, tables, reads) = &c.key;
+        (*place, *stages, *reads) == (i, m.stages, open.reads) && *tables == m.tables
+    };
+    if let Some(cache) = open.material_cache.as_ref().filter(fresh) {
         return cache.clone();
     }
+    // only a miss copies the tables into the key
+    let key = (i, m.stages, m.tables.clone(), open.reads);
     let plots = light_tables(m)
         .into_iter()
         .map(|(_, t)| {
@@ -3097,6 +3093,12 @@ mod tests {
         let again = open(&h).material_cache.clone().unwrap();
         assert!(std::sync::Arc::ptr_eq(&cache.rows, &again.rows));
         assert!(std::sync::Arc::ptr_eq(&cache.plots, &again.plots));
+        // the file read again: the light tables may be others at the same place in memory
+        h.state_mut().model_panes[0].again(false);
+        h.run();
+        let read = open(&h).material_cache.clone().unwrap();
+        assert_eq!(read.key.3, 1);
+        assert!(!std::sync::Arc::ptr_eq(&cache.plots, &read.plots));
         let o = h.state_mut().model_panes[0].open.as_mut().unwrap();
         std::sync::Arc::make_mut(&mut o.models[0]).materials[0].stages[1].color_scale = 2.0;
         h.run();
@@ -3172,10 +3174,13 @@ mod tests {
         let o = open(&h);
         assert_eq!(o.chosen, Some(Part::Bone(1)), "the scene's choice stays");
         assert_eq!(o.settings.focus, Some(Focus::Bone(1)));
+        let painted = |h: &H| open(h).asked.as_ref().unwrap().1.focus;
+        assert_eq!(painted(&h), Some(Focus::Material(0)), "the view follows");
         assert!(o.map_picture.is_some());
         h.get_by_label("Scene").click();
         h.run();
         assert!(h.query_by_label("Bone arm").is_some());
+        assert_eq!(painted(&h), Some(Focus::Bone(1)), "the scene's focus again");
         // a mesh shows its own material
         h.state_mut().model_panes[0]
             .open
