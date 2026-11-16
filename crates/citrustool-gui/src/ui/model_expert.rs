@@ -1723,7 +1723,7 @@ fn curves(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool) {
                     choose = super::model::animation_list(ui, p, open, scroll);
                 },
             );
-            ui.separator();
+            super::rule(ui);
             egui::ScrollArea::vertical()
                 .id_salt("model-curve-tracks")
                 .auto_shrink([false, false])

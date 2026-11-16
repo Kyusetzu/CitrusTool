@@ -44,7 +44,7 @@ pub(super) fn editor_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
                 Layout::top_down(Align::Min),
                 |ui| message_list(ui, p, pane, height),
             );
-            ui.separator();
+            super::rule(ui);
             let caret = ui
                 .allocate_ui_with_layout(
                     egui::vec2(width * 0.52, height),
@@ -55,7 +55,7 @@ pub(super) fn editor_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
                     },
                 )
                 .inner;
-            ui.separator();
+            super::rule(ui);
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), height),
                 Layout::top_down(Align::Min),

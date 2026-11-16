@@ -68,7 +68,7 @@ fn menu(button: &egui::Response, p: &Palette, state: &mut GuiState) {
             ui.set_min_width(260.0);
             for sheet in SHEETS {
                 if sheet == Sheet::Shortcuts {
-                    ui.separator();
+                    super::rule(ui);
                 }
                 let value = match sheet {
                     Sheet::Keys => match state.key_status() {

@@ -697,42 +697,59 @@ pub(crate) mod tests {
         assert_eq!(rule_stroke(&light).color, crate::look::Look::LIGHT.rule);
         let dark = theme::style(egui::Theme::Dark).visuals;
         assert_eq!(rule_stroke(&dark), dark.widgets.noninteractive.bg_stroke);
-        for file in [
-            "expert.rs",
-            "text_tabs.rs",
-            "layout.rs",
-            "texture_expert.rs",
-            "text_info_tabs.rs",
-            "text.rs",
-        ] {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("src/ui")
-                .join(file);
-            let source = std::fs::read_to_string(path).unwrap();
-            assert!(
-                !source.contains("ui.separator()"),
-                "{file} draws a bare separator"
-            );
+        // the one separator left is the rule's own
+        let call = [".separ", "ator()"].concat();
+        let mut bare = Vec::new();
+        for path in rust_files("src/ui") {
+            let source = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in source.lines().enumerate() {
+                let code = line.trim_start();
+                if !code.starts_with("//") && code.contains(&call) {
+                    bare.push(format!("{}:{}", path.display(), n + 1));
+                }
+            }
         }
+        assert_eq!(bare.len(), 1, "bare separators: {bare:?}");
+        assert!(bare[0].contains("ui/mod.rs"), "{bare:?}");
+    }
+
+    /// Every `.rs` file under `dir` of this crate, recursively.
+    fn rust_files(dir: &str) -> Vec<std::path::PathBuf> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir),
+            &mut out,
+        );
+        out
     }
 
     #[test]
     fn every_text_input_takes_the_input_selection() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
+        // the text edit constructors (single line, multiline, new), with or without `egui::`
+        let mut bare = Vec::new();
+        for path in rust_files("src") {
             let source = std::fs::read_to_string(&path).unwrap();
-            for kind in ["TextEdit::singleline(", "TextEdit::multiline("] {
-                for (at, _) in source.match_indices(&format!("egui::{kind}")) {
-                    let before = source[..at].trim_end();
-                    assert!(
-                        before.ends_with("text_input("),
-                        "{}: a bare {kind} at byte {at}",
-                        path.display()
-                    );
+            for kind in ["singleline(", "multiline(", "new("] {
+                let call = format!("{}::{kind}", "TextEdit");
+                for (at, _) in source.match_indices(&call) {
+                    let before = source[..at].trim_end_matches("egui::").trim_end();
+                    if !before.ends_with("text_input(") {
+                        bare.push(format!("{}: {call} at byte {at}", path.display()));
+                    }
                 }
             }
         }
+        assert!(bare.is_empty(), "bare text inputs: {bare:?}");
     }
 
     #[test]

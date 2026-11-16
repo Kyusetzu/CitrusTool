@@ -147,7 +147,7 @@ fn layout_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                 tree_list(ui, p, open, height);
             }
         });
-        ui.separator();
+        super::rule(ui);
         let middle = (ui.available_width() - side - 24.0).max(160.0);
         column(ui, middle, height, |ui| {
             if let Some(open) = pane.open.as_mut() {
@@ -159,7 +159,7 @@ fn layout_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
             ui.add_space(6.0);
             ui.horizontal(|ui| save_buttons(ui, p, pane));
         });
-        ui.separator();
+        super::rule(ui);
         column(ui, ui.available_width(), height, |ui| {
             inspector(ui, p, pane, height)
         });
@@ -529,7 +529,7 @@ fn animations_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) 
     let side = SIDE.min(width * 0.25);
     ui.horizontal_top(|ui| {
         column(ui, list, height, |ui| anim_list(ui, p, pane, height));
-        ui.separator();
+        super::rule(ui);
         let middle = (ui.available_width() - side - 24.0).max(200.0);
         column(ui, middle, height, |ui| {
             let Some(open) = pane.open.as_mut() else {
@@ -558,7 +558,7 @@ fn animations_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) 
             let left = ui.available_height();
             track_list(ui, p, open, left);
         });
-        ui.separator();
+        super::rule(ui);
         column(ui, ui.available_width(), height, |ui| {
             if let Some(open) = pane.open.as_mut() {
                 key_side(ui, p, open, height);
@@ -1197,7 +1197,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                 },
             );
         });
-        ui.separator();
+        super::rule(ui);
         column(ui, ui.available_width(), height, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("layout-file-side")

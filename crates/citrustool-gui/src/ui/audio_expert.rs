@@ -257,7 +257,7 @@ pub(super) fn expert(
                             .show(ui, |ui| expert_detail(ui, p, pane, player, changed, true));
                     },
                 );
-                ui.separator();
+                super::rule(ui);
                 ui.allocate_ui_with_layout(
                     egui::vec2(SIDE.min(ui.available_width()), height),
                     egui::Layout::top_down(egui::Align::Min),
@@ -325,7 +325,7 @@ fn archive_view(
                     }
                 },
             );
-            ui.separator();
+            super::rule(ui);
         }
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), height),
@@ -369,7 +369,7 @@ fn archive_tabs(
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| tree_column(ui, p, pane, player, height),
                 );
-                ui.separator();
+                super::rule(ui);
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), height),
                     egui::Layout::top_down(egui::Align::Min),

@@ -750,7 +750,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
                 }
             },
         );
-        ui.separator();
+        super::rule(ui);
         ui.vertical(|ui| stage(ui, p, pane, &model, threads));
     });
     state.remember_model_view();
@@ -1310,15 +1310,19 @@ const PICTURE_HINT: Color32 = crate::look::Look::DARK.muted;
 /// The words of that hint.
 pub(super) const HINT_TEXT: &str = "Drag to turn, scroll to zoom";
 
-/// The plate under the hint, if the picture's background needs one: none on the default dark
-/// gradient (exposure and gamma at most 1 only darken it), an opaque dark plate on any other
-/// background (solid, checker, transparent, or a brightened gradient).
+/// The side of the background probe `hint_plate` draws: wide enough for both checker shades.
+const HINT_PROBE: usize = 48;
+
+/// The plate under the hint, if the picture's background needs one: none where the hint reads on
+/// every pixel of the background the renderer draws (the default gradient among them), else an
+/// opaque plate in the default gradient's darkest tone. A transparent background shows whatever
+/// lies behind, so it always gets one.
 fn hint_plate(settings: &citrustool_model::render::Settings) -> Option<Color32> {
-    use citrustool_model::render::Background;
-    let darkened = settings.exposure <= 1.0 && settings.gamma <= 1.0;
-    // the gradient's own darkest tone
-    (settings.background != Background::Gradient || !darkened)
-        .then_some(Color32::from_rgb(0x1F, 0x21, 0x29))
+    let image = citrustool_model::render::background_image(settings, HINT_PROBE, HINT_PROBE);
+    let reads = image.pixels.iter().all(|&[r, g, b, a]| {
+        a == 255 && crate::look::contrast(PICTURE_HINT, Color32::from_rgb(r, g, b)) >= 4.5
+    });
+    (!reads).then_some(Color32::from_rgb(0x1F, 0x21, 0x29))
 }
 
 #[cfg(test)]
@@ -1330,54 +1334,52 @@ pub(super) mod tests {
 
     #[test]
     fn the_hint_reads_on_every_background() {
-        use citrustool_model::render::{Background, Settings};
-        let default = Settings::default();
-        assert_eq!(
-            super::hint_plate(&default),
-            None,
-            "the default stays as it is"
-        );
-        let mut others = vec![];
-        for background in [
+        use citrustool_model::render::{Background, Settings, background_image};
+        let backgrounds = [
+            Background::Gradient,
             Background::Solid([1.0, 1.0, 1.0]),
             Background::Solid([0.5, 0.5, 0.5]),
+            Background::Solid([0.12, 0.13, 0.16]),
             Background::Solid([0.0, 0.0, 0.0]),
             Background::Checker,
             Background::Transparent,
-        ] {
-            others.push(Settings {
-                background,
-                ..Settings::default()
-            });
-        }
-        others.push(Settings {
-            exposure: 3.0,
-            ..Settings::default()
-        });
-        others.push(Settings {
-            gamma: 2.5,
-            ..Settings::default()
-        });
-        for settings in others {
-            let plate = super::hint_plate(&settings)
-                .unwrap_or_else(|| panic!("no plate on {:?}", settings.background));
-            assert_eq!(plate.a(), 255);
-            let ratio = crate::look::contrast(super::PICTURE_HINT, plate);
-            assert!(ratio >= 4.5, "hint on its plate is {ratio:.2}");
-        }
-    }
-
-    #[test]
-    fn the_hint_reads_on_the_picture_in_both_themes() {
-        // the default background's gradient ends (`render::background`): 0.20/0.21/0.24 at the
-        // top, 0.12/0.13/0.16 at the bottom
-        let ends = [
-            eframe::egui::Color32::from_rgb(0x33, 0x36, 0x3D),
-            eframe::egui::Color32::from_rgb(0x1F, 0x21, 0x29),
         ];
-        for end in ends {
-            let ratio = crate::look::contrast(super::PICTURE_HINT, end);
-            assert!(ratio >= 4.5, "hint on {end:?} is {ratio:.2}");
+        let mut all = vec![];
+        for background in backgrounds {
+            for (exposure, gamma) in [(1.0, 1.0), (3.0, 1.0), (0.5, 1.0), (1.0, 2.5), (1.0, 0.5)] {
+                all.push(Settings {
+                    background,
+                    exposure,
+                    gamma,
+                    ..Settings::default()
+                });
+            }
+        }
+        assert_eq!(
+            super::hint_plate(&Settings::default()),
+            None,
+            "the default stays"
+        );
+        for settings in all {
+            let what = (settings.background, settings.exposure, settings.gamma);
+            // the renderer's own background, as `render` draws it
+            let image = background_image(&settings, super::HINT_PROBE, super::HINT_PROBE);
+            let reads = image.pixels.iter().all(|[r, g, b, a]| {
+                *a == 255
+                    && crate::look::contrast(
+                        super::PICTURE_HINT,
+                        eframe::egui::Color32::from_rgb(*r, *g, *b),
+                    ) >= 4.5
+            });
+            match super::hint_plate(&settings) {
+                None => assert!(reads, "{what:?}: the hint needs a plate"),
+                Some(plate) => {
+                    assert!(!reads, "{what:?}: a plate where the hint reads");
+                    assert_eq!(plate.a(), 255);
+                    let ratio = crate::look::contrast(super::PICTURE_HINT, plate);
+                    assert!(ratio >= 4.5, "hint on its plate is {ratio:.2}");
+                }
+            }
         }
     }
 

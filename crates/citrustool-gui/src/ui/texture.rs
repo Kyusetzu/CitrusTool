@@ -499,7 +499,7 @@ pub(super) fn image_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| image_list(ui, p, pane),
             );
-            ui.separator();
+            super::rule(ui);
             ui.vertical(|ui| sizes_view(ui, p, pane));
         });
     } else {

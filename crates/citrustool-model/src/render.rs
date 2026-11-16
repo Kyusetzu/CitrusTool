@@ -1672,6 +1672,13 @@ fn background(settings: &Settings, w: usize, h: usize, shown_scale: usize) -> Ve
     out
 }
 
+/// The background alone as `render` draws it (exposure and gamma included) at `width`×`height`,
+/// for what lies under marks over the picture.
+pub fn background_image(settings: &Settings, width: usize, height: usize) -> Image {
+    let color = background(settings, width, height, 1);
+    finish(&color, width, width, height, 1, settings)
+}
+
 /// Draws `model` into a picture of `width`×`height`.
 pub fn render(
     model: &Model,
@@ -2261,6 +2268,35 @@ mod tests {
         assert_eq!(wrap_coord(1.25, Wrap::Mirror, 4), Some(2));
         assert_eq!(wrap_coord(1.25, Wrap::ClampToEdge, 4), Some(3));
         assert_eq!(wrap_coord(1.25, Wrap::ClampToBorder, 4), None);
+    }
+
+    #[test]
+    fn background_image_is_what_render_draws_without_a_model() {
+        let m = Model::default();
+        for background in [
+            Background::Gradient,
+            Background::Checker,
+            Background::Solid([0.3, 0.6, 0.9]),
+        ] {
+            let settings = Settings {
+                background,
+                antialias: 1,
+                grid: false,
+                axes: false,
+                exposure: 1.7,
+                gamma: 1.4,
+                ..Settings::default()
+            };
+            let drawn = render(
+                &m,
+                &Textures::default(),
+                &Camera::framing(&m),
+                &settings,
+                48,
+                48,
+            );
+            assert_eq!(background_image(&settings, 48, 48).pixels, drawn.pixels);
+        }
     }
 
     #[test]

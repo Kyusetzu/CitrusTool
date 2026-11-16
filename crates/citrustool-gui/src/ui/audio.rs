@@ -670,7 +670,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
             if let Some(i) = chosen {
                 choose_item(pane, player, i);
             }
-            ui.separator();
+            super::rule(ui);
             ui.vertical(|ui| simple(ui, p, pane, player));
         });
     } else {
