@@ -116,6 +116,38 @@ fn outlined(p: &Palette, text: &str) -> egui::Button<'static> {
         .corner_radius(PILL)
 }
 
+/// A text input whose text selection uses the input selection colours (`theme::input_selection`):
+/// the style's selection is the selected-row tone, which barely shows on a light well.
+pub(crate) struct Input<'t>(egui::TextEdit<'t>);
+
+/// Wraps `edit` so its selection reads on the well.
+pub(crate) fn text_input(edit: egui::TextEdit<'_>) -> Input<'_> {
+    Input(edit)
+}
+
+impl Input<'_> {
+    /// Shows the input, like `TextEdit::show`.
+    pub(crate) fn show(self, ui: &mut Ui) -> egui::text_edit::TextEditOutput {
+        // set and restored on the same `ui`, so ids and layout stay as without the wrapper
+        let theme = if ui.visuals().dark_mode {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        };
+        let saved = ui.visuals().selection;
+        ui.visuals_mut().selection = theme::input_selection(theme);
+        let output = self.0.show(ui);
+        ui.visuals_mut().selection = saved;
+        output
+    }
+}
+
+impl egui::Widget for Input<'_> {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        self.show(ui).response.response
+    }
+}
+
 /// The last part of `path`, for headings (the whole path is shown below them).
 fn file_name(path: &std::path::Path) -> String {
     path.file_name().map_or_else(
@@ -362,7 +394,17 @@ fn top_grain(ui: &Ui, inner: Margin, radius: f32) {
 /// opaque, and translucent glass would let the panel text behind it ghost through.
 pub(super) fn sheet_frame(ui: &Ui) -> Frame {
     let theme = ui.ctx().theme();
-    ground::glass(ground::Glass::Window, theme).fill(crate::look::Look::of(theme).glass_on_ground)
+    ground::glass(ground::Glass::Window, theme).fill(sheet_fill(theme))
+}
+
+/// The opaque fill of a sheet: in light the window glass laid over the panel glass on the ground,
+/// in dark the glass on the ground.
+fn sheet_fill(theme: egui::Theme) -> Color32 {
+    let t = crate::look::Look::of(theme);
+    match theme {
+        egui::Theme::Dark => t.glass_on_ground,
+        egui::Theme::Light => crate::look::over(t.window_glass, t.glass_on_ground),
+    }
 }
 
 /// Dropped files, the folder list's keys and the action letters (X unpack,
@@ -611,15 +653,25 @@ pub(crate) fn selection_box(painter: &egui::Painter, p: &Palette, points: Vec<eg
     ));
 }
 
-/// The line between a bar and the view under it: the glass edge in dark, the lighter rule
-/// between rows in light (the edge reads too hard inside the light glass).
-fn rule(ui: &mut Ui) {
-    ui.scope(|ui| {
-        if !ui.visuals().dark_mode {
-            ui.visuals_mut().widgets.noninteractive.bg_stroke.color = crate::look::Look::LIGHT.rule;
-        }
-        ui.separator();
-    });
+/// The stroke of an in-view separator: the glass edge in dark, the lighter rule between rows in
+/// light (the edge reads too hard inside the light glass).
+fn rule_stroke(visuals: &egui::Visuals) -> Stroke {
+    let stroke = visuals.widgets.noninteractive.bg_stroke;
+    if visuals.dark_mode {
+        stroke
+    } else {
+        Stroke::new(stroke.width, crate::look::Look::LIGHT.rule)
+    }
+}
+
+/// A separator inside a view (`ui.separator()` in the rule's stroke). The stroke is set and
+/// restored on the same `ui`, so the layout is the separator's own.
+pub(super) fn rule(ui: &mut Ui) -> egui::Response {
+    let saved = ui.visuals().widgets.noninteractive.bg_stroke;
+    ui.visuals_mut().widgets.noninteractive.bg_stroke = rule_stroke(ui.visuals());
+    let response = ui.separator();
+    ui.visuals_mut().widgets.noninteractive.bg_stroke = saved;
+    response
 }
 
 #[cfg(test)]
@@ -638,6 +690,79 @@ pub(crate) mod tests {
     use egui_kittest::kittest::Queryable;
 
     pub(crate) use citrustool::front::testing::{Fixture, fixture};
+
+    #[test]
+    fn in_view_separators_use_the_rule() {
+        let light = theme::style(egui::Theme::Light).visuals;
+        assert_eq!(rule_stroke(&light).color, crate::look::Look::LIGHT.rule);
+        let dark = theme::style(egui::Theme::Dark).visuals;
+        assert_eq!(rule_stroke(&dark), dark.widgets.noninteractive.bg_stroke);
+        for file in [
+            "expert.rs",
+            "text_tabs.rs",
+            "layout.rs",
+            "texture_expert.rs",
+            "text_info_tabs.rs",
+            "text.rs",
+        ] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/ui")
+                .join(file);
+            let source = std::fs::read_to_string(path).unwrap();
+            assert!(
+                !source.contains("ui.separator()"),
+                "{file} draws a bare separator"
+            );
+        }
+    }
+
+    #[test]
+    fn every_text_input_takes_the_input_selection() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let source = std::fs::read_to_string(&path).unwrap();
+            for kind in ["TextEdit::singleline(", "TextEdit::multiline("] {
+                for (at, _) in source.match_indices(&format!("egui::{kind}")) {
+                    let before = source[..at].trim_end();
+                    assert!(
+                        before.ends_with("text_input("),
+                        "{}: a bare {kind} at byte {at}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_input_shows_its_selection_and_restores_the_style() {
+        let ctx = egui::Context::default();
+        ctx.set_theme(egui::Theme::Light);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let before = ui.visuals().selection;
+            let mut text = String::from("abc");
+            ui.add(text_input(egui::TextEdit::singleline(&mut text)));
+            assert_eq!(ui.visuals().selection, before);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn windows_and_sheets_draw_the_window_glass_in_light() {
+        use crate::look::{Look, over};
+        use egui::Theme::{Dark, Light};
+        let fill = |theme| ground::glass(ground::Glass::Window, theme).fill;
+        assert_eq!(fill(Light), Look::LIGHT.window_glass);
+        assert_eq!(fill(Dark), Look::DARK.glass);
+        let sheet = sheet_fill(Light);
+        assert_eq!(sheet.a(), 255);
+        assert_eq!(
+            sheet,
+            over(Look::LIGHT.window_glass, Look::LIGHT.glass_on_ground)
+        );
+        assert_eq!(sheet_fill(Dark), Look::DARK.glass_on_ground);
+    }
 
     pub(crate) fn harness(state: GuiState) -> Harness<'static, GuiState> {
         harness_stepping(state, 0.25)
@@ -725,6 +850,8 @@ pub(crate) mod tests {
         fn walk(shape: &Shape, out: &mut Vec<Color32>) {
             match shape {
                 Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                // the model picture's hint keeps one colour for the picture's own dark ground
+                Shape::Text(t) if t.galley.text() == super::model::HINT_TEXT => {}
                 Shape::Rect(r) => out.extend([r.fill, r.stroke.color]),
                 Shape::Circle(c) => out.extend([c.fill, c.stroke.color]),
                 Shape::LineSegment { stroke, .. } => out.push(stroke.color),
@@ -792,9 +919,15 @@ pub(crate) mod tests {
         let colours = painted_colours(&h.output().shapes);
         let light = crate::look::Look::LIGHT;
         assert!(
-            colours
-                .iter()
-                .any(|c| [light.glass, light.window_glass, light.glass_on_ground].contains(c)),
+            colours.iter().any(|c| {
+                [
+                    light.glass,
+                    light.window_glass,
+                    light.glass_on_ground,
+                    sheet_fill(egui::Theme::Light),
+                ]
+                .contains(c)
+            }),
             "no light glass on screen"
         );
         let dark = dark_only();
@@ -1123,7 +1256,7 @@ pub(crate) mod tests {
         let rects = drawn_rects(&h);
         let sheet = rects
             .iter()
-            .find(|(_, fill, _)| *fill == crate::look::Look::LIGHT.glass_on_ground)
+            .find(|(_, fill, _)| *fill == sheet_fill(egui::Theme::Light))
             .expect("the sheet is drawn")
             .0;
         let on_sheet = rects.iter().any(|(r, fill, _)| {
@@ -1183,11 +1316,12 @@ pub(crate) mod tests {
             h.step();
             h.step();
             drop(h);
-            assert_eq!(
-                fill.unwrap(),
-                Look::of(t).glass_on_ground,
-                "{t:?} sheet is see-through"
-            );
+            let fill = fill.unwrap();
+            assert_eq!(fill.a(), 255, "{t:?} sheet is see-through");
+            assert_eq!(fill, sheet_fill(t));
+            if t == egui::Theme::Dark {
+                assert_eq!(fill, Look::DARK.glass_on_ground);
+            }
         }
     }
 

@@ -59,9 +59,9 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 let (_, entered) = output_row(ui, p, &mut card.output, &browse_dir, false);
                 run |= entered;
                 let label = ui.label("Only under");
-                ui.add(
+                ui.add(super::text_input(
                     egui::TextEdit::singleline(&mut card.only).hint_text("Npc/ - empty for all"),
-                )
+                ))
                 .labelled_by(label.id);
                 ui.end_row();
                 ui.label("");
@@ -243,11 +243,11 @@ pub(super) fn transport(ui: &mut Ui, p: &Palette, pane: &mut ModelPane) {
             .selected_text(shown)
             .width(220.0)
             .show_ui(ui, |ui| {
-                ui.add(
+                ui.add(super::text_input(
                     egui::TextEdit::singleline(&mut player.filter)
                         .hint_text("Filter")
                         .desired_width(f32::INFINITY),
-                );
+                ));
                 if ui
                     .selectable_label(player.chosen.is_none(), "Bind pose")
                     .clicked()
@@ -477,11 +477,11 @@ pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: 
         .max_height(height)
         .show(ui, |ui| {
             let name = ui.label("The program");
-            ui.add(
+            ui.add(super::text_input(
                 egui::TextEdit::multiline(&mut open.text)
                     .code_editor()
                     .desired_width(f32::INFINITY),
-            )
+            ))
             .labelled_by(name.id);
         });
     let unsaved = open.unsaved();
@@ -870,11 +870,11 @@ pub(super) fn animation_list(
     }
     ui.label(RichText::new("Animations").family(FontFamily::Name(MEDIUM.into())));
     if player.choices.len() > UNFILTERED {
-        ui.add(
+        ui.add(super::text_input(
             egui::TextEdit::singleline(&mut player.filter)
                 .hint_text("Filter")
                 .desired_width(f32::INFINITY),
-        );
+        ));
     }
     let lines = player.lines(&path);
     let mut clicked = None;
@@ -1019,9 +1019,9 @@ fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
     ui.painter().text(
         rect.left_bottom() + egui::vec2(16.0, -12.0),
         egui::Align2::LEFT_BOTTOM,
-        "Drag to turn, scroll to zoom",
+        HINT_TEXT,
         egui::FontId::proportional(13.0),
-        p.on_surface_variant,
+        PICTURE_HINT,
     );
     ui.add_space(8.0);
     let Some(open) = pane.open.as_mut() else {
@@ -1298,12 +1298,32 @@ pub(super) fn combo<T: Copy + PartialEq>(
         });
 }
 
+/// The hint over the model picture: the dark look's muted grey in both themes, since the
+/// picture keeps its own dark gradient whatever the theme.
+const PICTURE_HINT: Color32 = crate::look::Look::DARK.muted;
+/// The words of that hint.
+pub(super) const HINT_TEXT: &str = "Drag to turn, scroll to zoom";
+
 #[cfg(test)]
 pub(super) mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::super::tests::{Fixture, fixture, harness, harness_sized, state_at};
     use citrustool_model::testing::{cgfx_animated, cgfx_model};
+
+    #[test]
+    fn the_hint_reads_on_the_picture_in_both_themes() {
+        // the default background's gradient ends (`render::background`): 0.20/0.21/0.24 at the
+        // top, 0.12/0.13/0.16 at the bottom
+        let ends = [
+            eframe::egui::Color32::from_rgb(0x33, 0x36, 0x3D),
+            eframe::egui::Color32::from_rgb(0x1F, 0x21, 0x29),
+        ];
+        for end in ends {
+            let ratio = crate::look::contrast(super::PICTURE_HINT, end);
+            assert!(ratio >= 4.5, "hint on {end:?} is {ratio:.2}");
+        }
+    }
 
     pub(in crate::ui) const FILE: &str = "0000/romfs/Model/thing.bcres";
 

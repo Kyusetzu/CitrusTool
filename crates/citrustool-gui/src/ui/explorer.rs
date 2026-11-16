@@ -59,11 +59,11 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
         );
     }
     ui.add_space(6.0);
-    let search = ui.add(
+    let search = ui.add(super::text_input(
         egui::TextEdit::singleline(&mut state.explorer_query)
             .hint_text("Search files")
             .desired_width(f32::INFINITY),
-    );
+    ));
     search.widget_info(|| {
         egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Search files")
     });
@@ -276,6 +276,22 @@ mod tests {
         // the explorer starts at its width
         let search = h.get_by_label("Search files").rect();
         assert!(search.right() < 20.0 + super::WIDTH, "{search:?}");
+    }
+
+    #[test]
+    fn the_file_bar_buttons_have_their_normal_height() {
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let f = fixture();
+            let mut h = browse(&f);
+            h.ctx.set_theme(theme);
+            h.get_by_label("a.txt").click();
+            h.run();
+            let normal = crate::theme::style(theme).spacing.interact_size.y;
+            for name in ["Back to the path", "Explain this view"] {
+                let height = button(&h, name).rect().height();
+                assert!(height >= normal, "{theme:?}: {name} is {height} high");
+            }
+        }
     }
 
     #[test]

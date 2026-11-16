@@ -34,13 +34,13 @@ fn header(ui: &mut Ui, state: &mut GuiState) {
             .data(|d| d.get_temp::<bool>(editing_key))
             .unwrap_or(false);
         if editing {
-            let field = ui.add(
+            let field = ui.add(super::text_input(
                 egui::TextEdit::singleline(&mut state.path_input)
                     .id(id)
                     .font(font)
                     .text_color(p.on_surface_variant)
                     .desired_width(width),
-            );
+            ));
             field.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Folder path")
             });

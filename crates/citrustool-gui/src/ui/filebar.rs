@@ -30,8 +30,10 @@ pub(super) fn bar(ui: &mut Ui, state: &mut GuiState) {
     let mut back = false;
     ui.horizontal(|ui| {
         ui.set_min_height(ui.spacing().interact_size.y);
+        // small text at a button's normal height (small alone drops the vertical padding)
+        let tall = egui::vec2(0.0, ui.spacing().interact_size.y);
         if ui
-            .add(outlined(&p, "Back to the path").small())
+            .add(outlined(&p, "Back to the path").small().min_size(tall))
             .on_hover_text("Esc")
             .clicked()
         {
@@ -56,7 +58,7 @@ pub(super) fn bar(ui: &mut Ui, state: &mut GuiState) {
         ui.add_space(8.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let help = ui
-                .add_enabled(shown.is_some(), outlined(&p, "?").small())
+                .add_enabled(shown.is_some(), outlined(&p, "?").small().min_size(tall))
                 .on_hover_text("What this view does");
             help.widget_info(|| {
                 egui::WidgetInfo::labeled(

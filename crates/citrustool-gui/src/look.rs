@@ -12,8 +12,12 @@ const JUICE_LAYER_LIGHT: f32 = 0.08;
 /// Opacity of the lit pore layer: overlay in dark, multiply in light.
 const PORES: f32 = 0.80;
 const PORES_LIGHT: f32 = 0.45;
-/// The lowest factor of the light pore layer, so the deepest pore stays light enough for text.
-const LIGHT_PORE_FLOOR: f32 = 0.6;
+/// The lowest factor of the light pore layer, so the deepest pore stays light enough for text
+/// even under a segment wall and a neighbouring panel's shadow.
+const LIGHT_PORE_FLOOR: f32 = 0.62;
+/// The highest factor of the light pore layer: just above 1, so the pores read as dark pits
+/// (the mockup's multiply) and the ground shows no white specks.
+const LIGHT_PORE_CEILING: f32 = 1.15;
 /// Opacity of the cell outline (full white) and of the cell fill inside the layer.
 const JUICE_STROKE: f32 = 1.0;
 const JUICE_FILL: f32 = 0.025;
@@ -161,6 +165,25 @@ impl Look {
             Theme::Light => &Self::LIGHT,
         }
     }
+}
+
+/// The colour of the 3 px segment walls: white at 5 % in dark, black at 4 % in light.
+pub fn wall(theme: Theme) -> Color32 {
+    match theme {
+        Theme::Dark => Color32::from_white_alpha(13),
+        Theme::Light => Color32::from_black_alpha(10),
+    }
+}
+
+/// The premultiplied `veil` composited over the opaque `under`.
+pub fn over(veil: Color32, under: Color32) -> Color32 {
+    let k = 1.0 - f32::from(veil.a()) / 255.0;
+    let mix = |v: u8, u: u8| (f32::from(v) + f32::from(u) * k).round().min(255.0) as u8;
+    Color32::from_rgb(
+        mix(veil.r(), under.r()),
+        mix(veil.g(), under.g()),
+        mix(veil.b(), under.b()),
+    )
 }
 
 /// WCAG contrast ratio of two colours (alpha ignored).
@@ -330,9 +353,10 @@ pub fn ground_tile(px: usize, seed: u32, theme: Theme) -> ColorImage {
                 lit + juice * (1.0 - lit)
             } else {
                 // multiplied pores, centred on 1 so they shade the pores and not the whole
-                // ground, and held to a floor of 0.6 so text on the glass keeps AA;
-                // black cells over them
-                let top = (1.0 + (d - mean) * LIGHT_GAIN).clamp(LIGHT_PORE_FLOOR, 1.5);
+                // ground, held to a floor so text on the glass keeps AA and to a ceiling just
+                // above 1 so they do not brighten to white; black cells over them
+                let top =
+                    (1.0 + (d - mean) * LIGHT_GAIN).clamp(LIGHT_PORE_FLOOR, LIGHT_PORE_CEILING);
                 let lit = base + PORES_LIGHT * (base * top - base);
                 lit * (1.0 - juice)
             };
@@ -390,13 +414,7 @@ pub(crate) mod worst_case {
 
     /// A premultiplied veil composited over an opaque colour.
     pub(crate) fn veil_over(veil: Color32, under: Color32) -> Color32 {
-        let k = 1.0 - f32::from(veil.a()) / 255.0;
-        let mix = |v: u8, u: u8| (f32::from(v) + f32::from(u) * k).round().min(255.0) as u8;
-        Color32::from_rgb(
-            mix(veil.r(), under.r()),
-            mix(veil.g(), under.g()),
-            mix(veil.b(), under.b()),
-        )
+        over(veil, under)
     }
 
     /// The tile sizes of densities 0.5, 1 and 2.
@@ -427,14 +445,22 @@ pub(crate) mod worst_case {
         )
     }
 
-    /// The darkest pixel of the shipped light ground tile at `px`, under the glass and the
-    /// darkest pane grain.
+    /// The darkest pixel of the shipped light ground tile at `px`, under a segment wall, a
+    /// neighbouring panel's shadow, the glass and the darkest pane grain.
     pub(crate) fn darkest_under_glass(px: usize) -> Color32 {
         let img = ground_tile(px, GROUND_SEED, Theme::Light);
-        let glass = glass_over(
-            Theme::Light,
-            extreme(Theme::Light, img.pixels.iter().copied()),
+        let ground = extreme(Theme::Light, img.pixels.iter().copied());
+        let wall = veil_over(wall(Theme::Light), ground);
+        // a blurred shadow never exceeds its colour's alpha, so the full panel shadow is the
+        // most a neighbour's shadow can add where it falls under this glass
+        let (.., alpha, colour) = Look::LIGHT.panel_shadow;
+        let shadow = Color32::from_rgba_unmultiplied(
+            colour.r(),
+            colour.g(),
+            colour.b(),
+            (alpha * 255.0).round() as u8,
         );
+        let glass = glass_over(Theme::Light, veil_over(shadow, wall));
         grain_over(Theme::Light, px, glass)
     }
 
@@ -568,6 +594,20 @@ mod tests {
     }
 
     #[test]
+    fn light_pores_are_pits_without_white_specks() {
+        // the pores darken like the mockup's multiply; the brightest pixel stays near the ground
+        let ground = lum(Look::LIGHT.ground);
+        for px in [256, 512, 1024] {
+            let img = ground_tile(px, GROUND_SEED, LIGHT);
+            let brightest = img.pixels.iter().map(|c| lum(*c)).fold(0.0, f32::max);
+            assert!(
+                brightest <= ground + 16.0,
+                "px {px}: {brightest} vs {ground}"
+            );
+        }
+    }
+
+    #[test]
     fn light_ground_is_light_with_visible_pores() {
         let (mean, std) = mean_and_std(LIGHT);
         let ground = lum(Look::LIGHT.ground);
@@ -602,6 +642,7 @@ mod tests {
                     ("muted", l.muted),
                     ("ok", l.ok),
                     ("warn", l.warn),
+                    ("error", p.error),
                 ] {
                     let ratio = contrast(c, under);
                     assert!(ratio >= 4.5, "px {px}: {name} on {surface} is {ratio:.2}");

@@ -202,6 +202,24 @@ pub(crate) fn shadow((x, y, blur, alpha, colour): (f32, f32, f32, f32, Color32))
     }
 }
 
+/// The text selection inside inputs. Dark keeps the style's selection; light inverts it (the
+/// muted grey under near-white text), since the white row tone barely shows on a well.
+pub fn input_selection(theme: Theme) -> egui::style::Selection {
+    match theme {
+        Theme::Dark => {
+            let p = palette(theme);
+            egui::style::Selection {
+                bg_fill: p.container_highest,
+                stroke: Stroke::new(1.0, p.on_surface),
+            }
+        }
+        Theme::Light => egui::style::Selection {
+            bg_fill: Look::LIGHT.muted,
+            stroke: Stroke::new(1.0, Look::LIGHT.on_action),
+        },
+    }
+}
+
 /// The named font family for medium-weight titles and buttons.
 pub const MEDIUM: &str = "medium";
 
@@ -637,6 +655,25 @@ mod tests {
             (Color32::WHITE, Color32::BLACK)
         );
         assert_eq!(m.selection_under, Color32::WHITE);
+    }
+
+    #[test]
+    fn input_selection_reads_on_the_well() {
+        assert_eq!(
+            input_selection(Theme::Dark),
+            style(Theme::Dark).visuals.selection
+        );
+        let l = &Look::LIGHT;
+        let s = input_selection(Theme::Light);
+        assert_eq!(s.bg_fill.a(), 255);
+        let worst = crate::look::worst_case::under_glass(Theme::Light);
+        for under in [l.glass_on_ground, worst] {
+            let well = veil_over(l.well, under);
+            let ratio = contrast(s.bg_fill, well);
+            assert!(ratio >= 3.0, "selection on the well {well:?} is {ratio:.2}");
+        }
+        let ratio = contrast(s.stroke.color, s.bg_fill);
+        assert!(ratio >= 4.5, "selected text is {ratio:.2}");
     }
 
     #[test]

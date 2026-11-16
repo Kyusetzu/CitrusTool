@@ -29,8 +29,13 @@ pub(super) fn glass(kind: Glass, theme: Theme) -> Frame {
         Glass::Bar => (Look::BAR_RADIUS, t.panel_shadow, Margin::symmetric(16, 10)),
         Glass::Window => (Look::PANEL_RADIUS, t.window_shadow, Margin::same(16)),
     };
+    // light windows take the denser window glass; dark keeps the panel glass
+    let fill = match (kind, theme) {
+        (Glass::Window, Theme::Light) => t.window_glass,
+        _ => t.glass,
+    };
     Frame::new()
-        .fill(t.glass)
+        .fill(fill)
         .stroke(Stroke::new(1.0, t.edge))
         .corner_radius(radius)
         .shadow(crate::theme::shadow(shadow))
@@ -112,13 +117,7 @@ pub(super) fn ground_texture(ctx: &Context) -> TextureHandle {
 
 /// The segment walls: 3 px, white at 5 % in dark, black at 4 % in light.
 pub(super) fn wall_stroke(theme: Theme) -> Stroke {
-    Stroke::new(
-        3.0,
-        match theme {
-            Theme::Dark => Color32::from_white_alpha(13),
-            Theme::Light => Color32::from_black_alpha(10),
-        },
-    )
+    Stroke::new(3.0, look::wall(theme))
 }
 
 /// Draws `tile` over `rect` on a grid of `size`-point cells that starts at `origin`, so the tiles

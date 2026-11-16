@@ -246,14 +246,16 @@ pub(crate) fn chip_editor(
         job.wrap.max_width = wrap;
         ui.fonts_mut(|f| f.layout_job(job))
     };
-    let mut output = egui::TextEdit::multiline(markup)
-        .id(id)
-        .desired_rows(opts.rows)
-        .desired_width(f32::INFINITY)
-        .background_color(Color32::TRANSPARENT)
-        .margin(Margin::symmetric(16, 12))
-        .layouter(&mut layouter)
-        .show(ui);
+    let mut output = super::text_input(
+        egui::TextEdit::multiline(markup)
+            .id(id)
+            .desired_rows(opts.rows)
+            .desired_width(f32::INFINITY)
+            .background_color(Color32::TRANSPARENT)
+            .margin(Margin::symmetric(16, 12))
+            .layouter(&mut layouter),
+    )
+    .show(ui);
     let mut changed = output.response.changed();
     let mut refused = false;
     if changed && !accept(&before, markup) {

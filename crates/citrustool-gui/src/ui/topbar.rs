@@ -174,12 +174,12 @@ fn key_pill_width(ui: &Ui, label: &str) -> f32 {
 
 /// The search field with its result list under it.
 fn search(ui: &mut Ui, state: &mut GuiState) {
-    let field = ui.add(
+    let field = ui.add(super::text_input(
         egui::TextEdit::singleline(&mut state.search.text)
             .id(search_id())
             .hint_text("Search (Ctrl K)")
             .desired_width(SEARCH_WIDTH),
-    );
+    ));
     field.widget_info(|| {
         egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Search")
     });

@@ -54,11 +54,11 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     let (_, entered) = output_row(ui, p, &mut card.output, &browse_dir, false);
                     run |= entered;
                     let label = ui.label("Only this RomFS folder");
-                    ui.add(
+                    ui.add(super::text_input(
                         egui::TextEdit::singleline(&mut card.only_folder)
                             .hint_text("e.g. Fish; empty: every folder")
                             .desired_width(f32::INFINITY),
-                    )
+                    ))
                     .labelled_by(label.id);
                     ui.end_row();
                     ui.label("");
@@ -272,11 +272,11 @@ pub(super) fn icon_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &s
         ("Publisher", &mut title.publisher, 1),
     ] {
         let name = ui.label(label);
-        ui.add(
+        ui.add(super::text_input(
             egui::TextEdit::multiline(text)
                 .desired_rows(lines)
                 .desired_width(f32::INFINITY),
-        )
+        ))
         .labelled_by(name.id);
     }
     let unsaved = names.titles != names.saved;
@@ -822,7 +822,9 @@ fn font_section(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, path: &str) {
     ui.horizontal(|ui| {
         let name = ui.label("Character");
         let typed = ui
-            .add(egui::TextEdit::singleline(&mut pane.font_char).desired_width(40.0))
+            .add(super::text_input(
+                egui::TextEdit::singleline(&mut pane.font_char).desired_width(40.0),
+            ))
             .labelled_by(name.id);
         if typed.changed() {
             pane.font_find(path);

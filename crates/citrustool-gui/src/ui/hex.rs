@@ -79,8 +79,10 @@ pub(super) fn pane(
         )
         .labelled_by(name.id);
         let name = ui.label("Bytes");
-        ui.add(egui::TextEdit::singleline(&mut open.input).desired_width(140.0))
-            .labelled_by(name.id);
+        ui.add(super::text_input(
+            egui::TextEdit::singleline(&mut open.input).desired_width(140.0),
+        ))
+        .labelled_by(name.id);
     });
     // on a line of their own: the column can be narrow
     ui.horizontal(|ui| {

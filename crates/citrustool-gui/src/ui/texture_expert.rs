@@ -46,7 +46,7 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: 
             egui::Layout::top_down(egui::Align::Min),
             |ui| texture_list(ui, pane),
         );
-        ui.separator();
+        super::rule(ui);
         let middle =
             (ui.available_width() - SIDE - 2.0 * ui.spacing().item_spacing.x - 8.0).max(160.0);
         ui.allocate_ui_with_layout(
@@ -71,7 +71,7 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: 
                 }
             },
         );
-        ui.separator();
+        super::rule(ui);
         ui.allocate_ui_with_layout(
             egui::vec2(SIDE.min(ui.available_width()), height),
             egui::Layout::top_down(egui::Align::Min),

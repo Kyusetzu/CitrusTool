@@ -206,7 +206,7 @@ pub(super) fn messages_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height
                 Layout::top_down(Align::Min),
                 |ui| messages_table(ui, p, pane, height),
             );
-            ui.separator();
+            super::rule(ui);
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), height),
                 Layout::top_down(Align::Min),
@@ -322,7 +322,7 @@ pub(super) fn source_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
                         .show(ui, |ui| section_tree(ui, p, pane));
                 },
             );
-            ui.separator();
+            super::rule(ui);
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), height),
                 Layout::top_down(Align::Min),
@@ -459,15 +459,17 @@ fn source_body(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         .fill(p.container_lowest)
         .corner_radius(8.0)
         .show(ui, |ui| {
-            let response = egui::TextEdit::multiline(&mut shown)
-                .id(id)
-                .desired_rows(4)
-                .desired_width(f32::INFINITY)
-                .background_color(Color32::TRANSPARENT)
-                .layouter(&mut layouter)
-                .show(ui)
-                .response
-                .response;
+            let response = super::text_input(
+                egui::TextEdit::multiline(&mut shown)
+                    .id(id)
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    .background_color(Color32::TRANSPARENT)
+                    .layouter(&mut layouter),
+            )
+            .show(ui)
+            .response
+            .response;
             response.labelled_by(heading.id);
         });
     ui.add_space(8.0);
@@ -630,17 +632,17 @@ pub(super) fn languages_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, heigh
 /// CSV out and in for the open file: Export writes the CSV; Check import is the dry run (nothing
 /// written); Apply import writes what the check found.
 fn csv_box(ui: &mut Ui, p: &Palette, pane: &mut TextPane, blocked: Option<&'static str>) {
-    ui.separator();
+    super::rule(ui);
     let (mut export, mut check, mut apply) = (false, false, false);
     let csv = &mut pane.view.csv;
     ui.horizontal(|ui| {
         let label = ui.label("CSV file");
-        ui.add(
+        ui.add(super::text_input(
             egui::TextEdit::singleline(&mut csv.path)
                 .id_salt("text-expert-csv")
                 .hint_text("a path outside the project")
                 .desired_width(360.0),
-        )
+        ))
         .labelled_by(label.id);
         ui.checkbox(&mut csv.replace, "Replace a file there");
         let ready = !csv.path.trim().is_empty();

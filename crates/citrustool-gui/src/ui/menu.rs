@@ -255,7 +255,9 @@ fn console_fields(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: bool) {
             let label = ui.label("Address");
             let mut address = state.settings.console.clone().unwrap_or_default();
             let field = ui
-                .add(egui::TextEdit::singleline(&mut address).hint_text("192.168.1.30"))
+                .add(super::text_input(
+                    egui::TextEdit::singleline(&mut address).hint_text("192.168.1.30"),
+                ))
                 .labelled_by(label.id);
             if field.changed() {
                 let address = address.trim();
@@ -266,7 +268,9 @@ fn console_fields(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: bool) {
             let label = ui.label("FTP port");
             let mut port = state.settings.ftp_port.to_string();
             let field = ui
-                .add(egui::TextEdit::singleline(&mut port).desired_width(80.0))
+                .add(super::text_input(
+                    egui::TextEdit::singleline(&mut port).desired_width(80.0),
+                ))
                 .labelled_by(label.id);
             if field.changed()
                 && let Some(port) = citrustool::front::settings::parse_port(&port)
@@ -277,7 +281,9 @@ fn console_fields(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: bool) {
             ui.end_row();
             let label = ui.label("CIA folder");
             let field = ui
-                .add(egui::TextEdit::singleline(&mut state.settings.cia_folder))
+                .add(super::text_input(egui::TextEdit::singleline(
+                    &mut state.settings.cia_folder,
+                )))
                 .labelled_by(label.id);
             changed |= field.changed();
             ui.end_row();

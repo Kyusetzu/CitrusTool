@@ -139,11 +139,11 @@ pub(super) fn plain_pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &s
         .max_height(height)
         .show(ui, |ui| {
             let label = ui.label("The text");
-            ui.add(
+            ui.add(super::text_input(
                 egui::TextEdit::multiline(&mut open.text)
                     .code_editor()
                     .desired_width(f32::INFINITY),
-            )
+            ))
             .labelled_by(label.id);
         });
     let unsaved = open.text != open.saved;

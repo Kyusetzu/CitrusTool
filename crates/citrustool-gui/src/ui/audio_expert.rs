@@ -429,11 +429,11 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
     };
     ui.horizontal(|ui| {
         let label = ui.label("Filter");
-        ui.add(
+        ui.add(super::text_input(
             egui::TextEdit::singleline(&mut tree.filter)
                 .hint_text("name")
                 .desired_width(f32::INFINITY),
-        )
+        ))
         .labelled_by(label.id);
     });
     let filter = tree.filter.clone();

@@ -69,11 +69,11 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     TextTask::Search => {
                         let label = ui.label("Find");
                         let field = ui
-                            .add(
+                            .add(super::text_input(
                                 egui::TextEdit::singleline(&mut card.query)
                                     .hint_text("words or {tags}")
                                     .desired_width(f32::INFINITY),
-                            )
+                            ))
                             .labelled_by(label.id);
                         run |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         ui.end_row();
@@ -86,11 +86,11 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                         ui.checkbox(&mut card.export_replace, "Replace if it exists");
                         ui.end_row();
                         let label = ui.label("Only this file");
-                        ui.add(
+                        ui.add(super::text_input(
                             egui::TextEdit::singleline(&mut card.export_file)
                                 .hint_text("its path in the project; empty: every file")
                                 .desired_width(f32::INFINITY),
-                        )
+                        ))
                         .labelled_by(label.id);
                         ui.end_row();
                     }
@@ -383,7 +383,7 @@ pub(super) fn archive_pane(
     {
         pane.member = Some(member);
     }
-    ui.separator();
+    super::rule(ui);
     let open = state.text_pane().and_then(|pane| pane.member.clone());
     match open.filter(|m| members.contains(m)) {
         Some(member) => self::pane(ui, p, state, &member),
@@ -567,11 +567,11 @@ fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     };
     ui.horizontal(|ui| {
         let label = ui.label(RichText::new("Find").color(p.on_surface_variant));
-        ui.add(
+        ui.add(super::text_input(
             egui::TextEdit::singleline(&mut open.filter)
                 .hint_text("Find a message")
                 .desired_width(f32::INFINITY),
-        )
+        ))
         .labelled_by(label.id);
     });
     let count = open.file.parts[open.part].messages.len();

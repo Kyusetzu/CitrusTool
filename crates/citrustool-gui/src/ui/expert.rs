@@ -139,7 +139,7 @@ pub(super) fn tab_bar<T: Copy + PartialEq>(
             }
         }
     });
-    ui.separator();
+    super::rule(ui);
     chosen
 }
 

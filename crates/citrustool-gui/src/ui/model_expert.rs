@@ -1336,11 +1336,11 @@ fn colours(ui: &mut Ui, place: usize, m: &Material, out: &mut EditAction) {
                     .data(|d| d.get_temp::<String>(id))
                     .unwrap_or_else(|| shown.clone());
                 let name = format!("{label}, hex");
-                let response = ui.add(
+                let response = ui.add(super::text_input(
                     egui::TextEdit::singleline(&mut text)
                         .font(egui::TextStyle::Monospace)
                         .desired_width(90.0),
-                );
+                ));
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, enabled, &name)
                 });
@@ -3108,8 +3108,10 @@ fn export_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> bool {
     );
     ui.add_space(8.0);
     let label = ui.label("Folder");
-    ui.add(egui::TextEdit::singleline(&mut open.folder).desired_width(f32::INFINITY))
-        .labelled_by(label.id);
+    ui.add(super::text_input(
+        egui::TextEdit::singleline(&mut open.folder).desired_width(f32::INFINITY),
+    ))
+    .labelled_by(label.id);
     ui.add_space(8.0);
     let hidden = open.settings.hidden.len();
     if hidden > 0 {

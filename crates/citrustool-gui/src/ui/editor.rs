@@ -458,8 +458,10 @@ pub(super) enum Pick {
 /// A labelled text row of a grid.
 fn text_row(ui: &mut Ui, label: &str, text: &mut String, hint: &str) {
     let label = ui.label(label);
-    ui.add(egui::TextEdit::singleline(text).hint_text(hint))
-        .labelled_by(label.id);
+    ui.add(super::text_input(
+        egui::TextEdit::singleline(text).hint_text(hint),
+    ))
+    .labelled_by(label.id);
     ui.end_row();
 }
 
@@ -475,11 +477,11 @@ pub(super) fn path_row(
 ) {
     let label = ui.label(label);
     ui.horizontal(|ui| {
-        ui.add(
+        ui.add(super::text_input(
             egui::TextEdit::singleline(text)
                 .hint_text(hint)
                 .desired_width(ui.available_width() - BROWSE_WIDTH),
-        )
+        ))
         .labelled_by(label.id);
         if ui.add(outlined(p, "Browse…")).clicked() {
             let picker = rfd::FileDialog::new().set_directory(browse_dir);
@@ -1097,10 +1099,10 @@ pub(super) fn output_row(
     let mut entered = false;
     ui.horizontal(|ui| {
         let field = ui
-            .add(
+            .add(super::text_input(
                 egui::TextEdit::singleline(output)
                     .desired_width(ui.available_width() - BROWSE_WIDTH),
-            )
+            ))
             .labelled_by(label.id);
         changed = field.changed();
         entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

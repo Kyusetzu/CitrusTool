@@ -576,11 +576,11 @@ fn anim_list(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
     let chosen_now = open.anim.as_ref().map(|(i, _)| *i);
     let mut chosen = None;
     if open.anims.len() > 8 {
-        ui.add(
+        ui.add(super::text_input(
             egui::TextEdit::singleline(&mut open.filter)
                 .hint_text("Find an animation")
                 .desired_width(f32::INFINITY),
-        );
+        ));
     }
     let filter = open.filter.to_lowercase();
     egui::ScrollArea::vertical()

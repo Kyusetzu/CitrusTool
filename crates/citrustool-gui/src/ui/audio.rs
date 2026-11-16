@@ -56,11 +56,11 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     });
                     ui.end_row();
                     let label = ui.label("Only this RomFS folder");
-                    ui.add(
+                    ui.add(super::text_input(
                         egui::TextEdit::singleline(&mut card.only_folder)
                             .hint_text("e.g. sound/stream; empty: every folder")
                             .desired_width(f32::INFINITY),
-                    )
+                    ))
                     .labelled_by(label.id);
                     ui.end_row();
                     ui.label("");
@@ -417,11 +417,11 @@ pub(super) fn item_list(ui: &mut Ui, pane: &mut AudioPane, height: f32) -> Optio
     let stream = open.holder == Holder::Stream;
     ui.horizontal(|ui| {
         let label = ui.label("Filter");
-        ui.add(
+        ui.add(super::text_input(
             egui::TextEdit::singleline(&mut open.filter)
                 .hint_text("name or user")
                 .desired_width(f32::INFINITY),
-        )
+        ))
         .labelled_by(label.id);
     });
     let needle = open.filter.to_ascii_lowercase();

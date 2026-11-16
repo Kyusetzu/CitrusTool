@@ -100,12 +100,12 @@ fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
     };
     ui.horizontal(|ui| {
         let label = ui.label("Filter");
-        ui.add(
+        ui.add(super::text_input(
             egui::TextEdit::singleline(&mut open.filter)
                 .id_salt("text-expert-filter")
                 .hint_text("label or text")
                 .desired_width(f32::INFINITY),
-        )
+        ))
         .labelled_by(label.id);
     });
     ui.horizontal_wrapped(|ui| {
@@ -580,12 +580,14 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
                         Layout::top_down(Align::Min),
                         |ui| {
                             if raw {
-                                let output = egui::TextEdit::multiline(&mut shown_text)
-                                    .id(id)
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_rows(8)
-                                    .desired_width(f32::INFINITY)
-                                    .show(ui);
+                                let output = super::text_input(
+                                    egui::TextEdit::multiline(&mut shown_text)
+                                        .id(id)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_rows(8)
+                                        .desired_width(f32::INFINITY),
+                                )
+                                .show(ui);
                                 let response = output.response.response.labelled_by(heading.id);
                                 if response.changed() {
                                     match citrustool_text::markup::parse_raw(&shown_text) {
@@ -898,6 +900,16 @@ fn complete_keys(
     });
 }
 
+/// The frame of the tag list: opaque (the glass on the ground), so the editor text under the
+/// popup cannot show through it.
+fn complete_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(crate::look::Look::of(p.theme).glass_on_ground)
+        .stroke(egui::Stroke::new(1.0, p.outline_variant))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(8))
+}
+
 /// The tag list under the caret.
 #[expect(
     clippy::too_many_arguments,
@@ -917,60 +929,55 @@ fn complete_popup(
         .order(egui::Order::Foreground)
         .fixed_pos(at + egui::vec2(0.0, 4.0))
         .show(ui.ctx(), |ui| {
-            egui::Frame::new()
-                .fill(p.container_high)
-                .stroke(egui::Stroke::new(1.0, p.outline_variant))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_width(320.0);
-                    let source = if from_msbp { "MSBP" } else { "game profile" };
-                    ui.label(
-                        RichText::new(format!("Tags from the {source}, type to filter"))
-                            .small()
-                            .color(p.on_surface_variant),
-                    );
-                    ui.label(RichText::new(format!("{opener}{}", complete.filter)).monospace());
-                    if list.is_empty() {
-                        ui.label(RichText::new("No tag matches.").color(p.on_surface_variant));
-                    }
-                    egui::ScrollArea::vertical()
-                        .max_height(240.0)
-                        .show(ui, |ui| {
-                            for (n, offer) in list.iter().enumerate().take(SHOWN) {
-                                let selected = n == complete.selected;
-                                let mut job = LayoutJob::default();
-                                let muted = p.on_surface_variant;
-                                job.append(
-                                    &format!("{}  ", offer.id),
-                                    0.0,
-                                    TextFormat::simple(FontId::monospace(11.0), muted),
-                                );
-                                job.append(
-                                    &offer.name,
-                                    0.0,
-                                    TextFormat::simple(FontId::proportional(13.0), p.on_surface),
-                                );
-                                job.append(
-                                    &format!(", {}", offer.params),
-                                    0.0,
-                                    TextFormat::simple(FontId::proportional(12.0), muted),
-                                );
-                                let response = ui.selectable_label(selected, job);
-                                if selected {
-                                    response.scroll_to_me(None);
-                                }
-                                if response.clicked() {
-                                    *chosen = Some((*offer).clone());
-                                }
+            complete_frame(p).show(ui, |ui| {
+                ui.set_width(320.0);
+                let source = if from_msbp { "MSBP" } else { "game profile" };
+                ui.label(
+                    RichText::new(format!("Tags from the {source}, type to filter"))
+                        .small()
+                        .color(p.on_surface_variant),
+                );
+                ui.label(RichText::new(format!("{opener}{}", complete.filter)).monospace());
+                if list.is_empty() {
+                    ui.label(RichText::new("No tag matches.").color(p.on_surface_variant));
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        for (n, offer) in list.iter().enumerate().take(SHOWN) {
+                            let selected = n == complete.selected;
+                            let mut job = LayoutJob::default();
+                            let muted = p.on_surface_variant;
+                            job.append(
+                                &format!("{}  ", offer.id),
+                                0.0,
+                                TextFormat::simple(FontId::monospace(11.0), muted),
+                            );
+                            job.append(
+                                &offer.name,
+                                0.0,
+                                TextFormat::simple(FontId::proportional(13.0), p.on_surface),
+                            );
+                            job.append(
+                                &format!(", {}", offer.params),
+                                0.0,
+                                TextFormat::simple(FontId::proportional(12.0), muted),
+                            );
+                            let response = ui.selectable_label(selected, job);
+                            if selected {
+                                response.scroll_to_me(None);
                             }
-                        });
-                    ui.label(
-                        RichText::new("Arrows choose, Enter puts it in, Esc closes")
-                            .small()
-                            .color(p.on_surface_variant),
-                    );
-                });
+                            if response.clicked() {
+                                *chosen = Some((*offer).clone());
+                            }
+                        }
+                    });
+                ui.label(
+                    RichText::new("Arrows choose, Enter puts it in, Esc closes")
+                        .small()
+                        .color(p.on_surface_variant),
+                );
+            });
         });
 }
 
@@ -1166,22 +1173,22 @@ fn find_bar(
                 let focus = find.focus.take();
                 let label = ui.label("Find");
                 let field = ui
-                    .add(
+                    .add(super::text_input(
                         egui::TextEdit::singleline(&mut find.replace.pattern)
                             .id_salt("text-expert-find")
                             .desired_width(140.0),
-                    )
+                    ))
                     .labelled_by(label.id);
                 if focus == Some(false) {
                     field.request_focus();
                 }
                 let label = ui.label("Replace with");
                 let field = ui
-                    .add(
+                    .add(super::text_input(
                         egui::TextEdit::singleline(&mut find.replace.with)
                             .id_salt("text-expert-replace")
                             .desired_width(140.0),
-                    )
+                    ))
                     .labelled_by(label.id);
                 if focus == Some(true) {
                     field.request_focus();
@@ -1902,6 +1909,14 @@ fn tag_list(
 #[cfg(test)]
 mod tests {
     use super::insert_at;
+
+    #[test]
+    fn the_completion_popup_is_opaque() {
+        for theme in [eframe::egui::Theme::Dark, eframe::egui::Theme::Light] {
+            let frame = super::complete_frame(&crate::theme::palette(theme));
+            assert_eq!(frame.fill.a(), 255, "{theme:?}");
+        }
+    }
 
     #[test]
     fn tooltips_come_from_the_profile() {
