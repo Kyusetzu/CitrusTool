@@ -71,6 +71,10 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bo
     // the sliders' rail shows on the columns' background
     ui.visuals_mut().widgets.inactive.bg_fill = p.outline_variant;
     let tab = open.tab;
+    if tab != Tab::Curves {
+        // an arrow walk is read only where its list is: away from it, what plays keeps playing
+        open.player.walk = None;
+    }
     match tab {
         Tab::Scene => scene(ui, p, pane, &model, threads),
         Tab::Materials => materials(ui, p, pane, &model, threads),
@@ -396,6 +400,14 @@ fn skeleton(ui: &mut Ui, open: &OpenModel, model: &Model, act: &mut SceneAction)
         }
         if bone_line(ui, open, model, &children[i], i, depth, act) {
             stack.extend(children[i].iter().rev().map(|&c| (c, depth + 1)));
+        } else {
+            // folded: what hangs on it is reached, only not drawn
+            let mut hidden = children[i].clone();
+            while let Some(c) = hidden.pop() {
+                if !std::mem::replace(&mut reached[c], true) {
+                    hidden.extend_from_slice(&children[c]);
+                }
+            }
         }
     }
     // a parent that loops back is no root: such bones are listed after, flat
@@ -430,7 +442,9 @@ fn bone_line(
         } else {
             let spacing = ui.spacing().item_spacing;
             ui.spacing_mut().item_spacing.x = 0.0;
-            state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+            let toggle = state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+            let name = format!("Fold {}", model.bones[i].name);
+            toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
             ui.spacing_mut().item_spacing = spacing;
         }
         bone_button(ui, open, model, i, act);
@@ -4836,5 +4850,36 @@ mod tests {
             Some(super::hex([0.0, 1.0, 0.0, 1.0]).as_str()),
             "the other material's own hex"
         );
+    }
+
+    #[test]
+    fn a_folded_bone_hides_what_hangs_on_it() {
+        let f = fixture();
+        let mut h = scene(&f);
+        assert!(h.query_by_label("arm").is_some());
+        h.get_by_label("Fold root").click_accesskit();
+        h.run();
+        assert!(h.query_by_label("root").is_some());
+        assert!(h.query_by_label("arm").is_none(), "not drawn anywhere");
+        h.get_by_label("Fold root").click_accesskit();
+        h.run();
+        assert!(h.query_by_label("arm").is_some(), "open again");
+    }
+
+    #[test]
+    fn leaving_the_curves_drops_a_pending_walk() {
+        let f = fixture();
+        let mut h = super::super::model::tests::animated_stepping(&f, 0.02);
+        expert(&mut h);
+        h.get_by_label("Animation curves").click();
+        h.run();
+        h.key_press(egui::Key::ArrowDown);
+        h.run();
+        assert!(open(&h).player.walk.is_some(), "the walk waits");
+        h.get_by_label("Scene").click();
+        h.run();
+        h.run_steps(20);
+        assert!(open(&h).player.walk.is_none(), "dropped with the tab");
+        assert_eq!(open(&h).player.chosen, None, "what played keeps playing");
     }
 }

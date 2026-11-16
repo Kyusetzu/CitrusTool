@@ -1465,7 +1465,7 @@ pub(super) mod tests {
     }
 
     /// The animated model open, with `step_dt` seconds per frame.
-    fn animated_stepping(
+    pub(in crate::ui) fn animated_stepping(
         f: &Fixture,
         step_dt: f32,
     ) -> egui_kittest::Harness<'static, crate::state::GuiState> {
