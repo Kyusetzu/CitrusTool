@@ -12,6 +12,8 @@ use eframe::egui::{
 /// The Material 3 colour roles CitrusTool uses, from the neutral tonal palette.
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
+    /// The look this palette belongs to.
+    pub theme: Theme,
     pub surface: Color32,
     pub container_lowest: Color32,
     pub container_low: Color32,
@@ -53,6 +55,7 @@ pub fn palette(theme: Theme) -> Palette {
         Theme::Light => {
             let l = &Look::LIGHT;
             Palette {
+                theme: Theme::Light,
                 // as in dark: the ground and the glass frames draw the surfaces; wells sink as a
                 // black veil, the steps up are white veils (quiet buttons, selected rows), since
                 // black steps would take muted text below AA over the darkest ground
@@ -83,6 +86,7 @@ pub fn palette(theme: Theme) -> Palette {
             }
         }
         Theme::Dark => Palette {
+            theme: Theme::Dark,
             // the ground and the glass frames draw the surfaces; the steps are white veils
             surface: Color32::TRANSPARENT,
             container_lowest: Color32::from_black_alpha(80),
@@ -143,7 +147,7 @@ pub struct MarkColours {
 impl Palette {
     /// The mark colours of this palette.
     pub fn mark_colours(&self) -> MarkColours {
-        let light = self.on_surface.r() < 128;
+        let light = self.theme == Theme::Light;
         MarkColours {
             playhead: self.on_surface,
             loop_edge: self.on_audio_tag,
@@ -167,7 +171,7 @@ impl Palette {
     pub fn spectrum_ramp(&self) -> [Color32; 3] {
         // light: the tag's pale tone and white would blur the quieter half into the card, so the
         // quiet end is a grey step and the middle lies halfway to the tag's dark tone
-        let light = self.on_surface.r() < 128;
+        let light = self.theme == Theme::Light;
         if light {
             [
                 self.container_high,
@@ -525,6 +529,13 @@ mod tests {
     }
 
     const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
+
+    #[test]
+    fn palettes_report_their_theme() {
+        for theme in THEMES {
+            assert_eq!(palette(theme).theme, theme);
+        }
+    }
 
     /// Whether a line `over` a wider line `under` (if any) reads at 3:1 on `bg`.
     fn line_reads(over: Color32, under: Option<Color32>, bg: Color32) -> f64 {
