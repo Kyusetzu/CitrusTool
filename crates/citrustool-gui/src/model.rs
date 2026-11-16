@@ -265,6 +265,8 @@ pub struct Loaded {
     pub sections: Vec<citrustool_model::inspect::Section>,
     /// The start of the file's bytes.
     pub head: Vec<u8>,
+    /// What each section holds, in words.
+    pub section_holds: Vec<String>,
     /// Per model, the other files of the project holding its textures.
     pub texture_files: Vec<Vec<String>>,
     /// Per model, the other files whose animations fit it.
@@ -484,6 +486,8 @@ pub struct OpenModel {
     pub sections: Vec<citrustool_model::inspect::Section>,
     /// The start of the file's bytes, as last read.
     pub head: Vec<u8>,
+    /// What each section holds, in words, as last read.
+    pub section_holds: Vec<String>,
     /// Per model, the other files of the project holding its textures.
     pub texture_files: Vec<Vec<String>>,
     /// Per model, the other files whose animations fit it.
@@ -799,6 +803,7 @@ fn load(
     let shaders = citrustool_model::shader::programs(&bytes).len();
     let sections = citrustool_model::inspect::sections(&bytes);
     let head = bytes[..bytes.len().min(HEAD)].to_vec();
+    let section_holds = holds(&sections, &head);
     Ok(Loaded {
         models: list.into_iter().map(Arc::new).collect(),
         textures: Arc::new(textures),
@@ -811,7 +816,43 @@ fn load(
         head,
         texture_files,
         animation_files,
+        section_holds,
     })
+}
+
+/// What each section holds, in words: a dictionary its count and the kinds of its entries.
+fn holds(sections: &[citrustool_model::inspect::Section], head: &[u8]) -> Vec<String> {
+    use citrustool_model::inspect::DICTIONARIES;
+    let dictionaries = sections.iter().filter(|s| s.count.is_some()).count();
+    let header = {
+        let magic = head
+            .get(..4)
+            .filter(|m| m.iter().all(u8::is_ascii_graphic))
+            .map_or("no magic".into(), |m| {
+                String::from_utf8_lossy(m).into_owned()
+            });
+        match head.get(8..12) {
+            Some(v) => format!(
+                "{magic}, v0x{:08X}",
+                u32::from_le_bytes([v[0], v[1], v[2], v[3]])
+            ),
+            None => magic,
+        }
+    };
+    sections
+        .iter()
+        .map(|s| match (s.name.as_str(), s.count) {
+            (_, Some(n)) if s.kinds.is_empty() => n.to_string(),
+            (_, Some(n)) => format!("{n} ({})", s.kinds.join(", ")),
+            ("CGFX header", _) => header.clone(),
+            ("DATA", _) => format!(
+                "{dictionaries} of {} dictionaries in use",
+                DICTIONARIES.len()
+            ),
+            ("IMAG", _) => "texture data".into(),
+            _ => "not a CGFX file this reads".into(),
+        })
+        .collect()
 }
 
 /// Per model, the other files whose animations fit it, sorted.
@@ -966,6 +1007,7 @@ impl ModelPane {
             open.shaders = loaded.shaders;
             open.sections = loaded.sections;
             open.head = loaded.head;
+            open.section_holds = loaded.section_holds;
             open.texture_files = loaded.texture_files;
             open.animation_files = loaded.animation_files;
             open.changed = changed;
@@ -1095,6 +1137,7 @@ impl ModelPane {
             shaders: loaded.shaders,
             sections: loaded.sections,
             head: loaded.head,
+            section_holds: loaded.section_holds,
             texture_files: loaded.texture_files,
             animation_files: loaded.animation_files,
             chosen: None,
@@ -1786,6 +1829,20 @@ impl GuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_cannot_be_read_does_not_load() {
+        use citrustool_model::testing::{cgfx_model, project};
+        let path = "0000/romfs/Model/thing.bcres";
+        let dir = project(&std::collections::BTreeMap::from([(path, cgfx_model())]));
+        let models = ModelProject::open(dir.path()).unwrap();
+        // the file is now a folder: reading it fails, and so does the load
+        let full = dir.path().join(path);
+        std::fs::remove_file(&full).unwrap();
+        std::fs::create_dir(&full).unwrap();
+        let loaded = load(&models, &Mutex::default(), &Mutex::default(), path);
+        assert!(loaded.is_err(), "no sections of a file that was not read");
+    }
 
     #[test]
     fn a_panic_in_guarded_work_comes_back_as_an_error() {

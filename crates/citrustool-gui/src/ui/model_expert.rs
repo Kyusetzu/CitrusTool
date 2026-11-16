@@ -2463,23 +2463,6 @@ fn file(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads: 
 /// The file's blocks and dictionaries: where each starts, its size and what it holds.
 fn sections_table(ui: &mut Ui, p: &Palette, open: &OpenModel) {
     heading(ui, "Sections");
-    let dictionaries = open.sections.iter().filter(|s| s.count.is_some()).count();
-    let header = {
-        let head = &open.head;
-        let magic = head
-            .get(..4)
-            .filter(|m| m.iter().all(u8::is_ascii_graphic))
-            .map_or("no magic".into(), |m| {
-                String::from_utf8_lossy(m).into_owned()
-            });
-        match head.get(8..12) {
-            Some(v) => format!(
-                "{magic}, v0x{:08X}",
-                u32::from_le_bytes([v[0], v[1], v[2], v[3]])
-            ),
-            None => magic,
-        }
-    };
     egui::Grid::new("model-file-sections")
         .num_columns(4)
         .spacing([16.0, 4.0])
@@ -2489,24 +2472,13 @@ fn sections_table(ui: &mut Ui, p: &Palette, open: &OpenModel) {
                 ui.label(RichText::new(title).color(p.on_surface_variant));
             }
             ui.end_row();
-            for s in &open.sections {
+            for (s, holds) in open.sections.iter().zip(&open.section_holds) {
                 ui.label(RichText::new(&s.name).monospace());
                 ui.label(RichText::new(format!("0x{:X}", s.offset)).monospace());
                 ui.label(match s.size {
                     Some(n) => format!("0x{n:X}, {}", bytes_text(n)),
                     None => "not stated".into(),
                 });
-                let holds = match (s.name.as_str(), s.count) {
-                    (_, Some(n)) if s.kinds.is_empty() => n.to_string(),
-                    (_, Some(n)) => format!("{n} ({})", s.kinds.join(", ")),
-                    ("CGFX header", _) => header.clone(),
-                    ("DATA", _) => format!(
-                        "{dictionaries} of {} dictionaries in use",
-                        inspect::DICTIONARIES.len()
-                    ),
-                    ("IMAG", _) => "texture data".into(),
-                    _ => "not a CGFX file this reads".into(),
-                };
                 ui.label(holds);
                 ui.end_row();
             }
@@ -4661,8 +4633,10 @@ mod tests {
         assert_eq!(h.query_all_by_label("Textures").count(), 3);
         // the header's magic and revision, as the file states them
         assert!(h.query_all_by_label_contains("CGFX, v0x").next().is_some());
-        // the sections are worked out once a read, not each frame
+        // the sections and their lines are worked out once a read, not each frame
         let open = open(&h);
+        assert_eq!(open.section_holds.len(), open.sections.len());
+        assert_eq!(open.section_holds[2], "2 (CMDL)");
         assert_eq!(
             open.sections,
             citrustool_model::inspect::sections(&cgfx_model())
@@ -4726,7 +4700,8 @@ mod tests {
         let f = fixture();
         let project = f.dir.path().join("project");
         let skins = "0000/romfs/Model/skins.bcres";
-        let first = "0000/romfs/Model/a.bcres";
+        // first by its name, but walked after `Model/`: the list is sorted, not in the walk's order
+        let first = "0000/romfs/Model-a/a.bcres";
         for (file, bytes) in [
             (FILE, cgfx_animated()),
             (OTHER, cgfx_animated()),

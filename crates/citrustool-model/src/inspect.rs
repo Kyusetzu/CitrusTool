@@ -109,11 +109,28 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
     out
 }
 
-/// The magics of a dictionary's entries: the record each points at starts with its type, then
-/// its magic.
+/// The most kinds a dictionary's entries are named with: a file whose entries are all different
+/// stops there.
+pub const MOST_KINDS: usize = 8;
+
+/// The magics of a dictionary's entries, up to `MOST_KINDS`: the record each points at starts
+/// with its type, then its magic.
 fn entry_kinds(r: &Reader, entry: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for (_, at) in r.dict(entry).unwrap_or_default() {
+    let Some(dict) = r.pointer(entry + 4) else {
+        return out;
+    };
+    let entries = r.u32(dict + 8).map_or(0, |n| n as usize);
+    for i in 0..entries {
+        let Some(node) = (16 * i).checked_add(dict + 0x1C) else {
+            break;
+        };
+        if node >= r.len() {
+            break;
+        }
+        let Some(at) = r.pointer(node + 12) else {
+            continue;
+        };
         let Some(magic) = at.checked_add(4).and_then(|m| r.slice(m, 4)) else {
             continue;
         };
@@ -123,6 +140,9 @@ fn entry_kinds(r: &Reader, entry: usize) -> Vec<String> {
         let magic = String::from_utf8_lossy(magic).into_owned();
         if !out.contains(&magic) {
             out.push(magic);
+            if out.len() == MOST_KINDS {
+                break;
+            }
         }
     }
     out
@@ -392,6 +412,39 @@ mod tests {
         assert_eq!(s[4].kinds, ["LUTS"]);
         assert!(s[0].kinds.is_empty() && s[5].kinds.is_empty());
         assert!(s.iter().all(|s| s.offset < bytes.len()));
+    }
+
+    #[test]
+    fn a_dictionary_of_many_kinds_names_a_few() {
+        use std::time::{Duration, Instant};
+        let mut bytes = cgfx_model();
+        // a dictionary that says it holds a great many entries, each pointing at a record of its
+        // own magic
+        let n: usize = 200_000;
+        let start = bytes.len();
+        bytes.resize(start + 0x1C + 16 * n + 16 * n, 0);
+        let records = start + 0x1C + 16 * n;
+        bytes[start..start + 4].copy_from_slice(b"DICT");
+        bytes[start + 4..start + 8].copy_from_slice(&((0x1C + 16 * n) as u32).to_le_bytes());
+        bytes[start + 8..start + 12].copy_from_slice(&(n as u32).to_le_bytes());
+        for i in 0..n {
+            let node = start + 0x1C + 16 * i;
+            let record = records + 16 * i;
+            bytes[node + 12..node + 16]
+                .copy_from_slice(&((record - (node + 12)) as i32).to_le_bytes());
+            let magic = format!("{:04}", i % 10_000);
+            bytes[record + 4..record + 8].copy_from_slice(magic.as_bytes());
+        }
+        // the DATA block's Models entry points at it
+        let entry = 0x14 + 8;
+        bytes[entry..entry + 4].copy_from_slice(&(n as u32).to_le_bytes());
+        bytes[entry + 4..entry + 8].copy_from_slice(&((start - (entry + 4)) as i32).to_le_bytes());
+        let begun = Instant::now();
+        let s = sections(&bytes);
+        assert!(begun.elapsed() < Duration::from_secs(2));
+        let dict = s.iter().find(|s| s.name == "Models").unwrap();
+        assert_eq!(dict.kinds.len(), MOST_KINDS);
+        assert_eq!(dict.kinds[0], "0000");
     }
 
     #[test]
