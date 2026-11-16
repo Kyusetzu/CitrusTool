@@ -1016,13 +1016,19 @@ fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
         + if has_status { 28.0 } else { 0.0 };
     let height = (ui.available_height() - below).clamp(180.0, 900.0);
     let rect = view(ui, p, pane, threads, height);
-    ui.painter().text(
-        rect.left_bottom() + egui::vec2(16.0, -12.0),
-        egui::Align2::LEFT_BOTTOM,
-        HINT_TEXT,
-        egui::FontId::proportional(13.0),
-        PICTURE_HINT,
-    );
+    let at = rect.left_bottom() + egui::vec2(16.0, -12.0);
+    let font = egui::FontId::proportional(13.0);
+    let plate = pane.open.as_ref().and_then(|o| hint_plate(&o.settings));
+    if let Some(plate) = plate {
+        let galley = ui
+            .painter()
+            .layout_no_wrap(HINT_TEXT.into(), font.clone(), PICTURE_HINT);
+        let text = egui::Align2::LEFT_BOTTOM.anchor_size(at, galley.size());
+        ui.painter()
+            .rect_filled(text.expand2(egui::vec2(8.0, 4.0)), 8.0, plate);
+    }
+    ui.painter()
+        .text(at, egui::Align2::LEFT_BOTTOM, HINT_TEXT, font, PICTURE_HINT);
     ui.add_space(8.0);
     let Some(open) = pane.open.as_mut() else {
         return;
@@ -1304,12 +1310,62 @@ const PICTURE_HINT: Color32 = crate::look::Look::DARK.muted;
 /// The words of that hint.
 pub(super) const HINT_TEXT: &str = "Drag to turn, scroll to zoom";
 
+/// The plate under the hint, if the picture's background needs one: none on the default dark
+/// gradient (exposure and gamma at most 1 only darken it), an opaque dark plate on any other
+/// background (solid, checker, transparent, or a brightened gradient).
+fn hint_plate(settings: &citrustool_model::render::Settings) -> Option<Color32> {
+    use citrustool_model::render::Background;
+    let darkened = settings.exposure <= 1.0 && settings.gamma <= 1.0;
+    // the gradient's own darkest tone
+    (settings.background != Background::Gradient || !darkened)
+        .then_some(Color32::from_rgb(0x1F, 0x21, 0x29))
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::super::tests::{Fixture, fixture, harness, harness_sized, state_at};
     use citrustool_model::testing::{cgfx_animated, cgfx_model};
+
+    #[test]
+    fn the_hint_reads_on_every_background() {
+        use citrustool_model::render::{Background, Settings};
+        let default = Settings::default();
+        assert_eq!(
+            super::hint_plate(&default),
+            None,
+            "the default stays as it is"
+        );
+        let mut others = vec![];
+        for background in [
+            Background::Solid([1.0, 1.0, 1.0]),
+            Background::Solid([0.5, 0.5, 0.5]),
+            Background::Solid([0.0, 0.0, 0.0]),
+            Background::Checker,
+            Background::Transparent,
+        ] {
+            others.push(Settings {
+                background,
+                ..Settings::default()
+            });
+        }
+        others.push(Settings {
+            exposure: 3.0,
+            ..Settings::default()
+        });
+        others.push(Settings {
+            gamma: 2.5,
+            ..Settings::default()
+        });
+        for settings in others {
+            let plate = super::hint_plate(&settings)
+                .unwrap_or_else(|| panic!("no plate on {:?}", settings.background));
+            assert_eq!(plate.a(), 255);
+            let ratio = crate::look::contrast(super::PICTURE_HINT, plate);
+            assert!(ratio >= 4.5, "hint on its plate is {ratio:.2}");
+        }
+    }
 
     #[test]
     fn the_hint_reads_on_the_picture_in_both_themes() {

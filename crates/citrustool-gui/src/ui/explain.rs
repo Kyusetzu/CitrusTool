@@ -384,6 +384,29 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_view_has_a_full_height_back_button() {
+        let f = fixture();
+        for (theme, t) in [
+            (egui::ThemePreference::Dark, egui::Theme::Dark),
+            (egui::ThemePreference::Light, egui::Theme::Light),
+        ] {
+            let mut h = themed(&f, "project/", theme, egui::vec2(1440.0, 900.0));
+            h.key_press(egui::Key::W);
+            h.run();
+            assert!(
+                h.state().open.is_none(),
+                "the editor's wide view, not the file view"
+            );
+            let normal = crate::theme::style(t).spacing.interact_size.y;
+            let height = h
+                .get_by_role_and_label(egui::accesskit::Role::Button, "Back to the path")
+                .rect()
+                .height();
+            assert!(height >= normal, "{theme:?}: {height} high");
+        }
+    }
+
+    #[test]
     fn wide_views_and_reports_hide_the_explanation() {
         let f = fixture();
         for theme in [egui::ThemePreference::Dark, egui::ThemePreference::Light] {

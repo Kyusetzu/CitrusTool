@@ -61,8 +61,10 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
                 .max_rect(at)
                 .layout(Layout::right_to_left(Align::Center)),
         );
+        // small text at a button's normal height, as in the file bar
+        let tall = egui::vec2(0.0, back.spacing().interact_size.y);
         if back
-            .add(outlined(&p, "Back to the path").small())
+            .add(outlined(&p, "Back to the path").small().min_size(tall))
             .on_hover_text("Esc")
             .clicked()
         {
