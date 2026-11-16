@@ -244,10 +244,9 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
                 .resizable(false)
                 // the rail itself is 56 px; the panel adds the gaps around its glass
                 .exact_size(explorer::RAIL + left.sum().x)
-                // a narrow inset, so "changed" fits on its line
-                .frame(side.inner_margin(Margin::symmetric(4, 8)))
+                .frame(side.inner_margin(RAIL_MARGIN))
                 .show(ui, |ui| {
-                    top_grain(ui, Margin::same(8), crate::look::Look::PANEL_RADIUS);
+                    top_grain(ui, RAIL_MARGIN, crate::look::Look::PANEL_RADIUS);
                     explorer::rail(ui, state)
                 });
         }
@@ -337,6 +336,9 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         .data_mut(|d| d.insert_temp(text_focus_id(), focused));
 }
 
+/// The rail's inner margin: a narrow inset, so "changed" fits on its line.
+const RAIL_MARGIN: Margin = Margin::symmetric(4, 8);
+
 /// Where `draw` keeps whether a text field had the focus at the end of the last frame.
 fn text_focus_id() -> egui::Id {
     egui::Id::unique("text-field-focused-last-frame")
@@ -348,11 +350,12 @@ fn grain_rect(panel: egui::Rect, radius: f32) -> egui::Rect {
     panel.shrink(0.3 * radius + 1.0)
 }
 
-/// Grain over the whole of the panel `ui` fills, and in light the glass's inset top line.
+/// Grain over the whole of the panel `ui` fills, and in light the glass's inset top line right
+/// under its 1 px edge (the frame's rect is the panel's plus that edge).
 fn top_grain(ui: &Ui, inner: Margin, radius: f32) {
     let panel = ui.max_rect() + inner;
     ground::grain(ui, grain_rect(panel, radius));
-    ground::top_line(ui.painter(), panel, radius, ui.ctx().theme());
+    ground::top_line(ui.painter(), panel.expand(1.0), radius, ui.ctx().theme());
 }
 
 /// The frame of a modal sheet: the window glass, opaque, since the modal backdrop is dim, not
@@ -806,6 +809,76 @@ pub(crate) mod tests {
             state.open.as_mut().unwrap().folded = folded;
             let h = themed(state, egui::Theme::Light);
             assert_eq!(light_frames(&h), (4, 4), "folded {folded}");
+        }
+    }
+
+    #[test]
+    fn the_top_line_sits_right_under_the_panel_edge() {
+        use crate::look::Look;
+        let f = fixture();
+        let h = themed(state_at(&f, ".."), egui::Theme::Light);
+        let rects = drawn_rects(&h);
+        let frames: Vec<_> = rects
+            .iter()
+            .filter(|(_, fill, edge)| (*fill, *edge) == (Look::LIGHT.glass, Look::LIGHT.edge))
+            .map(|(r, _, _)| *r)
+            .collect();
+        assert_eq!(frames.len(), 4);
+        for frame in frames {
+            let under_edge = rects.iter().any(|(r, fill, _)| {
+                *fill == Look::LIGHT.top_line
+                    && (r.top() - frame.top() - 1.0).abs() < 1e-3
+                    && r.left() > frame.left()
+                    && r.right() < frame.right()
+            });
+            assert!(under_edge, "no top line 1 px under {frame:?}");
+        }
+    }
+
+    #[test]
+    fn the_grain_fills_its_glass_on_the_rail() {
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let f = fixture();
+            let mut state = state_at(&f, "project/");
+            state.sync_form();
+            state.load_files();
+            state.tick();
+            state.open_files(None);
+            state.tick();
+            state.open.as_mut().unwrap().folded = true;
+            let h = themed(state, theme);
+            let look = crate::look::Look::of(theme);
+            let frames: Vec<_> = drawn_rects(&h)
+                .into_iter()
+                .filter(|(_, fill, edge)| (*fill, *edge) == (look.glass, look.edge))
+                .map(|(r, _, _)| r)
+                .collect();
+            let grain = ground::cached_tile_for_test(&h.ctx, "citrus-grain").unwrap();
+            let clips: Vec<_> = h
+                .output()
+                .shapes
+                .iter()
+                .filter(|s| {
+                    matches!(&s.shape, egui::epaint::Shape::Mesh(m) if m.texture_id == grain.id())
+                })
+                .map(|s| s.clip_rect)
+                .collect();
+            assert!(!clips.is_empty());
+            // each grain area is its frame's fill (inside the 1 px edge) shrunk past the corners
+            let near = |a: egui::Rect, b: egui::Rect| {
+                (a.min - b.min).length() + (a.max - b.max).length() < 0.01
+            };
+            for clip in clips {
+                let fits = frames.iter().any(|f| {
+                    [
+                        crate::look::Look::PANEL_RADIUS,
+                        crate::look::Look::BAR_RADIUS,
+                    ]
+                    .iter()
+                    .any(|&r| near(clip, grain_rect(f.shrink(1.0), r)))
+                });
+                assert!(fits, "{theme:?}: grain {clip:?} is not its glass's");
+            }
         }
     }
 
