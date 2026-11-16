@@ -401,19 +401,11 @@ fn top_grain(ui: &Ui, dark: bool, inner: Margin, radius: f32) {
     }
 }
 
-/// The frame of a modal sheet: glass in dark, else container-high with the window's corner,
-/// shadow and margin.
-pub(super) fn sheet_frame(ui: &Ui, p: &Palette) -> Frame {
-    if ui.visuals().dark_mode {
-        // opaque: the modal backdrop is dim, not opaque, so translucent glass would let the
-        // panel text behind it ghost through
-        return ground::glass(ground::Glass::Window).fill(crate::look::Look::DARK.glass_on_ground);
-    }
-    Frame::new()
-        .fill(p.container_high)
-        .corner_radius(ui.visuals().window_corner_radius)
-        .shadow(ui.visuals().window_shadow)
-        .inner_margin(ui.spacing().window_margin)
+/// The frame of a modal sheet: the window glass, opaque, since the modal backdrop is dim, not
+/// opaque, and translucent glass would let the panel text behind it ghost through.
+pub(super) fn sheet_frame(ui: &Ui) -> Frame {
+    let theme = ui.ctx().theme();
+    ground::glass(ground::Glass::Window).fill(crate::look::Look::of(theme).glass_on_ground)
 }
 
 /// Dropped files, the folder list's keys and the action letters (X unpack,
@@ -770,28 +762,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn dark_sheets_are_opaque_and_light_sheets_keep_their_fill() {
+    fn sheets_are_opaque_glass_in_both_themes() {
         use crate::{look::Look, theme};
-        for (t, dark) in [(egui::Theme::Dark, true), (egui::Theme::Light, false)] {
-            let p = theme::palette(t);
+        for t in [egui::Theme::Dark, egui::Theme::Light] {
             let mut fill = None;
             let mut h = Harness::builder()
                 .with_context_setup(move |ctx| theme::install_style(ctx, t.into()))
-                .build_ui(|ui| fill = Some(sheet_frame(ui, &p).fill));
+                .build_ui(|ui| fill = Some(sheet_frame(ui).fill));
             h.ctx.set_theme(t);
             h.step();
             h.step();
             drop(h);
-            let fill = fill.unwrap();
-            if dark {
-                assert_eq!(
-                    fill,
-                    Look::DARK.glass_on_ground,
-                    "dark sheet is see-through"
-                );
-            } else {
-                assert_eq!(fill, theme::palette(t).container_high);
-            }
+            assert_eq!(
+                fill.unwrap(),
+                Look::of(t).glass_on_ground,
+                "{t:?} sheet is see-through"
+            );
         }
     }
 

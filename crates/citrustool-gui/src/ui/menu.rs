@@ -73,7 +73,7 @@ pub(super) fn sheet(ui: &mut Ui, state: &mut GuiState) {
     let idle = state.running().is_none();
     let mut close = false;
     let modal = egui::Modal::new(egui::Id::unique("citrustool-sheet"))
-        .frame(super::sheet_frame(ui, &p))
+        .frame(super::sheet_frame(ui))
         .show(ui.ctx(), |ui| {
             ui.set_width(600.0);
             ui.heading(sheet.title());

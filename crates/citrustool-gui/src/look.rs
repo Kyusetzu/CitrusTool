@@ -12,12 +12,18 @@ const JUICE_LAYER_LIGHT: f32 = 0.08;
 /// Opacity of the lit pore layer: overlay in dark, multiply in light.
 const PORES: f32 = 0.80;
 const PORES_LIGHT: f32 = 0.45;
+/// The lowest factor of the light pore layer, so the deepest pore stays light enough for text.
+const LIGHT_PORE_FLOOR: f32 = 0.6;
 /// Opacity of the cell outline (full white) and of the cell fill inside the layer.
 const JUICE_STROKE: f32 = 1.0;
 const JUICE_FILL: f32 = 0.025;
 
 /// The fixed seed of the ground tile, so the ground looks the same on every start.
 pub(crate) const GROUND_SEED: u32 = 0x00C1_7205;
+
+/// `GLASS` composited over `GROUND` in each look (checked by a test); the status chips sit on it.
+const DARK_GLASS_ON_GROUND: Color32 = Color32::from_rgb(28, 28, 31);
+const LIGHT_GLASS_ON_GROUND: Color32 = Color32::from_rgb(241, 241, 243);
 
 /// A colour at `a` alpha in premultiplied form (rounded), usable in constants.
 const fn veil(r: u8, g: u8, b: u8, a: u8) -> Color32 {
@@ -58,6 +64,9 @@ pub struct Tokens {
     /// Inputs and insets.
     pub well: Color32,
     pub selected: Color32,
+    /// The first step up from the glass (code blocks, the palette's `container`); not in the
+    /// mockups, set between the glass and `quiet`.
+    pub raised: Color32,
     /// The fill of a quiet button.
     pub quiet: Color32,
     pub text: Color32,
@@ -85,13 +94,14 @@ impl Look {
         // rgba(28,29,32,0.67); windows 0.12 denser
         glass: Color32::from_rgba_premultiplied(19, 19, 21, 171),
         window_glass: veil(28, 29, 32, 201),
-        glass_on_ground: Color32::from_rgb(28, 28, 31),
+        glass_on_ground: DARK_GLASS_ON_GROUND,
         edge: Color32::from_rgba_premultiplied(33, 33, 33, 33),
         edge_strong: veil(255, 255, 255, 41),
         top_line: Color32::from_rgba_premultiplied(26, 26, 26, 26),
         rule: veil(255, 255, 255, 20),
         well: Color32::from_rgba_premultiplied(0, 0, 0, 80),
         selected: veil(255, 255, 255, 28),
+        raised: veil(255, 255, 255, 10),
         quiet: veil(255, 255, 255, 18),
         text: Color32::from_rgb(0xEC, 0xED, 0xEF),
         body: Color32::from_rgb(0xCD, 0xD0, 0xD5),
@@ -99,9 +109,9 @@ impl Look {
         action: Color32::from_rgb(0xE6, 0xE8, 0xEB),
         on_action: Color32::from_rgb(0x13, 0x14, 0x17),
         ok: Color32::from_rgb(0x9C, 0xD4, 0x9A),
-        ok_fill: chip((0x9C, 0xD4, 0x9A), 33, Color32::from_rgb(28, 28, 31)),
+        ok_fill: chip((0x9C, 0xD4, 0x9A), 33, DARK_GLASS_ON_GROUND),
         warn: Color32::from_rgb(0xE9, 0xC2, 0x7A),
-        warn_fill: chip((0xE9, 0xC2, 0x7A), 33, Color32::from_rgb(28, 28, 31)),
+        warn_fill: chip((0xE9, 0xC2, 0x7A), 33, DARK_GLASS_ON_GROUND),
         panel_shadow: (0.0, 18.0, 40.0, 0.40, Color32::BLACK),
         window_shadow: (0.0, 30.0, 70.0, 0.55, Color32::BLACK),
     };
@@ -111,13 +121,17 @@ impl Look {
         // rgba(246,246,248,0.70); windows and expert views 0.82
         glass: veil(246, 246, 248, 179),
         window_glass: veil(246, 246, 248, 209),
-        glass_on_ground: Color32::from_rgb(241, 241, 243),
+        glass_on_ground: LIGHT_GLASS_ON_GROUND,
         edge: veil(0, 0, 0, 26),
         edge_strong: veil(0, 0, 0, 41),
         top_line: veil(255, 255, 255, 191),
         rule: veil(0, 0, 0, 20),
-        well: veil(0, 0, 0, 11),
+        // the mockup's rgba(0,0,0,0.045) over `glass_on_ground`, laid on at 80 % so the ground
+        // under it cannot take muted text below AA
+        well: veil(230, 230, 232, 204),
         selected: veil(255, 255, 255, 217),
+        // white 30 %, below the quiet button's 55 %
+        raised: veil(255, 255, 255, 77),
         quiet: veil(255, 255, 255, 140),
         text: Color32::from_rgb(0x1C, 0x1D, 0x20),
         body: Color32::from_rgb(0x3A, 0x3D, 0x42),
@@ -126,9 +140,9 @@ impl Look {
         on_action: Color32::from_rgb(0xF3, 0xF4, 0xF5),
         ok: Color32::from_rgb(0x2F, 0x6B, 0x34),
         // ok at 11 % and rgba(160,110,0,0.13), over the glass on the ground
-        ok_fill: chip((0x2F, 0x6B, 0x34), 28, Color32::from_rgb(241, 241, 243)),
+        ok_fill: chip((0x2F, 0x6B, 0x34), 28, LIGHT_GLASS_ON_GROUND),
         warn: Color32::from_rgb(0x7A, 0x53, 0x00),
-        warn_fill: chip((160, 110, 0), 33, Color32::from_rgb(241, 241, 243)),
+        warn_fill: chip((160, 110, 0), 33, LIGHT_GLASS_ON_GROUND),
         panel_shadow: (0.0, 14.0, 34.0, 0.10, Color32::from_rgb(30, 32, 36)),
         window_shadow: (0.0, 26.0, 60.0, 0.18, Color32::from_rgb(30, 32, 36)),
     };
@@ -313,9 +327,9 @@ pub fn ground_tile(px: usize, seed: u32, theme: Theme) -> ColorImage {
                 lit + juice * (1.0 - lit)
             } else {
                 // multiplied pores, centred on 1 so they shade the pores and not the whole
-                // ground, and held to half a stop either way so text on the glass keeps AA;
+                // ground, and held to a floor of 0.6 so text on the glass keeps AA;
                 // black cells over them
-                let top = (1.0 + (d - mean) * LIGHT_GAIN).clamp(0.5, 1.5);
+                let top = (1.0 + (d - mean) * LIGHT_GAIN).clamp(LIGHT_PORE_FLOOR, 1.5);
                 let lit = base + PORES_LIGHT * (base * top - base);
                 lit * (1.0 - juice)
             };
@@ -327,14 +341,21 @@ pub fn ground_tile(px: usize, seed: u32, theme: Theme) -> ColorImage {
 }
 
 /// Fine grain for the panes (5 % in dark, 4 % in light): per-pixel noise, grey with a constant
-/// low alpha.
+/// low alpha. Dark's is mid-grey; light's is centred on the light glass, so like the mockup's
+/// overlay it adds texture without darkening the panes.
 pub fn grain_tile(px: usize, seed: u32, theme: Theme) -> ColorImage {
-    let alpha = if theme == Theme::Dark { 13 } else { 10 };
+    let dark = theme == Theme::Dark;
+    let alpha = if dark { 13 } else { 10 };
+    let centre = f32::from(Look::LIGHT.glass_on_ground.g());
     let pixels = (0..px * px)
         .map(|i| {
             let r = hash(seed, 7, (i % px) as u32, (i / px) as u32);
-            let v = (0.5 + (r - 0.5) * 0.85) * 255.0;
-            let v = v.round() as u8;
+            let v = if dark {
+                (0.5 + (r - 0.5) * 0.85) * 255.0
+            } else {
+                centre + (r - 0.5) * 140.0
+            };
+            let v = v.round().clamp(0.0, 255.0) as u8;
             Color32::from_rgba_unmultiplied(v, v, v, alpha)
         })
         .collect();
@@ -359,30 +380,64 @@ pub(crate) mod worst_case {
         Color32::from_rgb(mix(g[0], bg.r()), mix(g[1], bg.g()), mix(g[2], bg.b()))
     }
 
-    fn extreme_under_glass(px: usize, theme: Theme) -> Color32 {
-        let img = ground_tile(px, GROUND_SEED, theme);
-        let by_lum = |a: &&Color32, b: &&Color32| lum(**a).total_cmp(&lum(**b));
-        let pixel = if theme == Theme::Dark {
-            img.pixels.iter().max_by(by_lum)
+    /// A premultiplied veil composited over an opaque colour.
+    pub(crate) fn veil_over(veil: Color32, under: Color32) -> Color32 {
+        let k = 1.0 - f32::from(veil.a()) / 255.0;
+        let mix = |v: u8, u: u8| (f32::from(v) + f32::from(u) * k).round().min(255.0) as u8;
+        Color32::from_rgb(
+            mix(veil.r(), under.r()),
+            mix(veil.g(), under.g()),
+            mix(veil.b(), under.b()),
+        )
+    }
+
+    /// The tile sizes of densities 0.5, 1 and 2.
+    const SIZES: [usize; 3] = [256, 512, 1024];
+
+    fn extreme(theme: Theme, pixels: impl Iterator<Item = Color32>) -> Color32 {
+        let by_lum = |a: &Color32, b: &Color32| lum(*a).total_cmp(&lum(*b));
+        if theme == Theme::Dark {
+            pixels.max_by(by_lum)
         } else {
-            img.pixels.iter().min_by(by_lum)
-        };
-        glass_over(theme, *pixel.unwrap())
+            pixels.min_by(by_lum)
+        }
+        .unwrap()
+    }
+
+    /// The pane grain pixel closest to the text of `theme`, over `under`.
+    fn grain_over(theme: Theme, px: usize, under: Color32) -> Color32 {
+        let grain = grain_tile(px, GROUND_SEED, theme);
+        extreme(theme, grain.pixels.iter().map(|g| veil_over(*g, under)))
     }
 
     /// The lightest pixel of the shipped dark ground tile at `px`, under the glass.
     pub(crate) fn lightest_under_glass(px: usize) -> Color32 {
-        extreme_under_glass(px, Theme::Dark)
+        let img = ground_tile(px, GROUND_SEED, Theme::Dark);
+        glass_over(
+            Theme::Dark,
+            extreme(Theme::Dark, img.pixels.iter().copied()),
+        )
     }
 
-    /// The darkest pixel of the shipped light ground tile at `px`, under the glass.
+    /// The darkest pixel of the shipped light ground tile at `px`, under the glass and the
+    /// darkest pane grain.
     pub(crate) fn darkest_under_glass(px: usize) -> Color32 {
-        extreme_under_glass(px, Theme::Light)
+        let img = ground_tile(px, GROUND_SEED, Theme::Light);
+        let glass = glass_over(
+            Theme::Light,
+            extreme(Theme::Light, img.pixels.iter().copied()),
+        );
+        grain_over(Theme::Light, px, glass)
     }
 
-    /// The glass over the ground pixel closest to the text of `theme` (1024 px tile).
+    /// The worst case text of `theme` sits on over every tile size: the lightest glass in dark,
+    /// the darkest in light.
     pub(crate) fn under_glass(theme: Theme) -> Color32 {
-        extreme_under_glass(1024, theme)
+        let each = SIZES.map(|px| match theme {
+            Theme::Dark => lightest_under_glass(px),
+            Theme::Light => darkest_under_glass(px),
+        });
+        extreme(theme, each.into_iter())
     }
 }
 
@@ -531,21 +586,25 @@ mod tests {
         let l = &Look::LIGHT;
         let p = crate::theme::palette(LIGHT);
         for px in [256, 512, 1024] {
-            let under = darkest_under_glass(px);
-            for (name, c) in [
-                ("text", l.text),
-                ("body", l.body),
-                ("muted", l.muted),
-                ("ok", l.ok),
-                ("warn", l.warn),
-            ] {
-                let ratio = contrast(c, under);
-                assert!(ratio >= 4.5, "px {px}: {name} is {ratio:.2}");
+            let glass = darkest_under_glass(px);
+            for (surface, under) in [("glass", glass), ("well", veil_over(l.well, glass))] {
+                for (name, c) in [
+                    ("text", l.text),
+                    ("body", l.body),
+                    ("muted", l.muted),
+                    ("ok", l.ok),
+                    ("warn", l.warn),
+                ] {
+                    let ratio = contrast(c, under);
+                    assert!(ratio >= 4.5, "px {px}: {name} on {surface} is {ratio:.2}");
+                }
             }
         }
-        for (name, c, fill) in [("ok", l.ok, l.ok_fill), ("warn", l.warn, l.warn_fill)] {
-            let ratio = contrast(c, fill);
-            assert!(ratio >= 4.5, "{name} on its fill is {ratio:.2}");
+        for t in [Look::DARK, Look::LIGHT] {
+            for (name, c, fill) in [("ok", t.ok, t.ok_fill), ("warn", t.warn, t.warn_fill)] {
+                let ratio = contrast(c, fill);
+                assert!(ratio >= 4.5, "{name} on its fill is {ratio:.2}");
+            }
         }
         for (fill, text) in [
             (p.text_tag, p.on_text_tag),
@@ -618,7 +677,15 @@ mod tests {
         close(l.edge_strong, [0, 0, 0, 41]);
         close(l.top_line, [255, 255, 255, 191]);
         close(l.rule, [0, 0, 0, 20]);
-        close(l.well, [0, 0, 0, 11]);
+        // the well is the mockup's rgba(0,0,0,0.045) over the glass on the ground, laid on
+        // denser so the ground under it cannot take muted text below AA
+        let well = l.well.to_srgba_unmultiplied();
+        let g = l.glass_on_ground.to_array();
+        for c in 0..3 {
+            let want = f32::from(g[c]) * (1.0 - 0.045);
+            assert!((f32::from(well[c]) - want).abs() <= 1.0, "{well:?}");
+        }
+        assert!(well[3] >= 128, "{well:?}");
         close(l.selected, [255, 255, 255, 217]);
         close(l.quiet, [255, 255, 255, 140]);
         // the chips' fills are their tints over the glass on the ground
@@ -649,6 +716,25 @@ mod tests {
             assert_ne!(g.pixels, grain_tile(64, 2, theme).pixels);
             assert!(g.pixels.iter().all(|p| p.a() == alpha));
         }
+    }
+
+    #[test]
+    fn light_grain_does_not_darken_the_glass() {
+        let glass = Look::LIGHT.glass_on_ground;
+        let grain = grain_tile(512, GROUND_SEED, LIGHT);
+        let over: Vec<f32> = grain
+            .pixels
+            .iter()
+            .map(|g| lum(veil_over(*g, glass)))
+            .collect();
+        let mean = over.iter().sum::<f32>() / over.len() as f32;
+        let darkest = over.iter().copied().fold(f32::MAX, f32::min);
+        assert!((mean - lum(glass)).abs() <= 1.0, "mean {mean}");
+        assert!(lum(glass) - darkest <= 3.0, "darkest {darkest}");
+        assert!(
+            over.iter().any(|v| (v - lum(glass)).abs() >= 1.0),
+            "no grain"
+        );
     }
 
     #[test]

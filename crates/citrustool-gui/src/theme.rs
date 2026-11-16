@@ -59,7 +59,7 @@ pub fn palette(theme: Theme) -> Palette {
                 surface: Color32::TRANSPARENT,
                 container_lowest: l.well,
                 container_low: l.glass,
-                container: Color32::from_white_alpha(77),
+                container: l.raised,
                 container_high: l.quiet,
                 container_highest: l.selected,
                 checker: [grey(0xFF), grey(0xCC)],
@@ -87,7 +87,7 @@ pub fn palette(theme: Theme) -> Palette {
             surface: Color32::TRANSPARENT,
             container_lowest: Color32::from_black_alpha(80),
             container_low: Look::DARK.glass,
-            container: Color32::from_white_alpha(10),
+            container: Look::DARK.raised,
             container_high: Color32::from_white_alpha(18),
             container_highest: Color32::from_white_alpha(28),
             checker: [Color32::from_white_alpha(18), Color32::from_white_alpha(28)],
@@ -442,6 +442,7 @@ mod tests {
             let p = palette(theme);
             let surfaces = [
                 p.surface,
+                p.container_lowest,
                 p.container_low,
                 p.container,
                 p.container_high,
@@ -544,6 +545,7 @@ mod tests {
         assert_eq!(p.ok, t.ok);
         assert_eq!(p.warn, t.warn);
         assert_eq!(p.outline_variant, t.edge);
+        assert_eq!(p.container, t.raised);
         let v = style(theme).visuals;
         assert_eq!(v.window_fill, t.glass_on_ground);
         assert_eq!(v.override_text_color, None);
@@ -612,7 +614,7 @@ mod tests {
     #[test]
     fn dark_scroll_bars_show_over_the_glass() {
         let st = style(Theme::Dark);
-        let under = crate::look::worst_case::lightest_under_glass(1024);
+        let under = crate::look::worst_case::under_glass(Theme::Dark);
         for glass in [
             Look::DARK.glass_on_ground,
             veil_over(Look::DARK.glass, under),
