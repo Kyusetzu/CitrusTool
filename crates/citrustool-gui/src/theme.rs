@@ -673,17 +673,13 @@ mod tests {
         ] {
             assert_eq!(frame.fill, l.glass_on_ground, "{name} fill");
             assert_eq!(frame.stroke, Stroke::new(1.0, l.edge), "{name} edge");
-            assert_eq!(frame.shadow, shadow_of(shadow), "{name} shadow");
+            assert_eq!(frame.shadow, super::shadow(shadow), "{name} shadow");
         }
         let v = &st.visuals;
         assert_eq!(v.selection.bg_fill, l.selected);
         assert_eq!(v.selection.stroke.color, l.text);
         assert_eq!(v.widgets.inactive.bg_fill, l.quiet);
         assert_eq!(v.extreme_bg_color, l.well);
-    }
-
-    fn shadow_of(s: (f32, f32, f32, f32, Color32)) -> egui::Shadow {
-        shadow(s)
     }
 
     #[test]

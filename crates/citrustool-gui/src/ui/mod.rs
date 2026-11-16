@@ -348,9 +348,11 @@ fn grain_rect(panel: egui::Rect, radius: f32) -> egui::Rect {
     panel.shrink(0.3 * radius + 1.0)
 }
 
-/// Grain over the whole of the panel `ui` fills.
+/// Grain over the whole of the panel `ui` fills, and in light the glass's inset top line.
 fn top_grain(ui: &Ui, inner: Margin, radius: f32) {
-    ground::grain(ui, grain_rect(ui.max_rect() + inner, radius));
+    let panel = ui.max_rect() + inner;
+    ground::grain(ui, grain_rect(panel, radius));
+    ground::top_line(ui.painter(), panel, radius, ui.ctx().theme());
 }
 
 /// The frame of a modal sheet: the window glass, opaque, since the modal backdrop is dim, not
@@ -731,22 +733,12 @@ pub(crate) mod tests {
         assert_no_separator_lines(egui::Theme::Light);
     }
 
-    #[test]
-    fn light_draws_the_ground_and_glass() {
-        use crate::look::Look;
-        let f = fixture();
-        let h = themed(state_at(&f, ".."), egui::Theme::Light);
-        let ground = ground::cached_ground(&h.ctx).expect("light made its ground");
-        let bounds = ground_meshes(&h, ground.id());
-        assert!(!bounds.is_empty());
-        let covered = bounds.iter().fold(bounds[0], |a, b| a.union(*b));
-        assert!(covered.contains_rect(h.ctx.content_rect()));
-        // the four panels (top, bottom, library, middle; the column is off) are light glass with
-        // the light edge, and the grain lies on them
-        // a frame with a shadow paints a list of shapes
-        fn rects_in(shape: &egui::epaint::Shape, out: &mut Vec<(Color32, Color32)>) {
+    /// Every filled rectangle drawn: its rect, fill and stroke colour (a frame with a shadow
+    /// paints a list of shapes).
+    fn drawn_rects(h: &Harness<'static, GuiState>) -> Vec<(egui::Rect, Color32, Color32)> {
+        fn rects_in(shape: &egui::epaint::Shape, out: &mut Vec<(egui::Rect, Color32, Color32)>) {
             match shape {
-                egui::epaint::Shape::Rect(r) => out.push((r.fill, r.stroke.color)),
+                egui::epaint::Shape::Rect(r) => out.push((r.rect, r.fill, r.stroke.color)),
                 egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| rects_in(s, out)),
                 _ => {}
             }
@@ -755,15 +747,100 @@ pub(crate) mod tests {
         for s in &h.output().shapes {
             rects_in(&s.shape, &mut rects);
         }
+        rects
+    }
+
+    /// The light glass frames of `h` (each with the light edge) and the inset top lines on them.
+    fn light_frames(h: &Harness<'static, GuiState>) -> (usize, usize) {
+        use crate::look::Look;
+        let rects = drawn_rects(h);
         let glass = rects
             .iter()
-            .filter(|(fill, _)| *fill == Look::LIGHT.glass)
+            .filter(|(_, fill, edge)| (*fill, *edge) == (Look::LIGHT.glass, Look::LIGHT.edge))
             .count();
-        assert!(glass >= 4, "{glass} light glass frames");
-        assert!(rects.contains(&(Look::LIGHT.glass, Look::LIGHT.edge)));
+        assert!(!rects.iter().any(|(_, fill, _)| *fill == Look::DARK.glass));
+        (glass, top_lines(&rects, Look::LIGHT.top_line))
+    }
+
+    /// The 1 px rectangles filled with `colour`.
+    fn top_lines(rects: &[(egui::Rect, Color32, Color32)], colour: Color32) -> usize {
+        rects
+            .iter()
+            .filter(|(r, fill, _)| *fill == colour && (r.height() - 1.0).abs() < 1e-3)
+            .count()
+    }
+
+    #[test]
+    fn light_draws_the_ground_and_glass() {
+        let f = fixture();
+        let h = themed(state_at(&f, ".."), egui::Theme::Light);
+        let ground = ground::cached_ground(&h.ctx).expect("light made its ground");
+        let bounds = ground_meshes(&h, ground.id());
+        assert!(!bounds.is_empty());
+        let covered = bounds.iter().fold(bounds[0], |a, b| a.union(*b));
+        assert!(covered.contains_rect(h.ctx.content_rect()));
+        // the four panels (top, bottom, library, middle; the column is off) are light glass with
+        // the light edge and its top line, and the grain lies on them
+        assert_eq!(light_frames(&h), (4, 4));
         let grain = ground::cached_tile_for_test(&h.ctx, "citrus-grain").expect("light grain");
         assert!(!ground_meshes(&h, grain.id()).is_empty());
-        assert!(!rects.iter().any(|(fill, _)| *fill == Look::DARK.glass));
+    }
+
+    #[test]
+    fn light_glass_covers_the_column_explorer_and_rail() {
+        let f = fixture();
+        // the explanation column: a fifth frame
+        let mut state = state_at(&f, "project/");
+        state.settings.explain_steps = true;
+        let h = themed(state, egui::Theme::Light);
+        assert!(h.query_by_label("An unpacked project").is_some());
+        assert_eq!(light_frames(&h), (5, 5));
+        // the explorer, then the rail, in the library's place
+        for folded in [false, true] {
+            let mut state = state_at(&f, "project/");
+            state.sync_form();
+            state.load_files();
+            state.tick();
+            state.open_files(None);
+            state.tick();
+            state.open.as_mut().unwrap().folded = folded;
+            let h = themed(state, egui::Theme::Light);
+            assert_eq!(light_frames(&h), (4, 4), "folded {folded}");
+        }
+    }
+
+    #[test]
+    fn a_light_sheet_has_the_top_line() {
+        let f = fixture();
+        let mut state = state_at(&f, "..");
+        state.sheet = Some(crate::state::Sheet::About);
+        let h = themed(state, egui::Theme::Light);
+        let rects = drawn_rects(&h);
+        let sheet = rects
+            .iter()
+            .find(|(_, fill, _)| *fill == crate::look::Look::LIGHT.glass_on_ground)
+            .expect("the sheet is drawn")
+            .0;
+        let on_sheet = rects.iter().any(|(r, fill, _)| {
+            *fill == crate::look::Look::LIGHT.top_line
+                && (r.top() - sheet.top() - 1.0).abs() < 1e-3
+                && (r.height() - 1.0).abs() < 1e-3
+        });
+        assert!(on_sheet, "no top line on the sheet {sheet:?}");
+    }
+
+    #[test]
+    fn dark_glass_has_no_top_line() {
+        let f = fixture();
+        let h = themed(state_at(&f, ".."), egui::Theme::Dark);
+        let rects = drawn_rects(&h);
+        assert!(
+            rects
+                .iter()
+                .any(|(_, fill, _)| *fill == crate::look::Look::DARK.glass)
+        );
+        assert_eq!(top_lines(&rects, crate::look::Look::DARK.top_line), 0);
+        assert_eq!(top_lines(&rects, crate::look::Look::LIGHT.top_line), 0);
     }
 
     #[test]
@@ -1035,6 +1112,19 @@ pub(crate) mod tests {
             assert!((w * 1.1 - tex.size()[0] as f32).abs() < 1e-2, "{w}");
         }
         assert!((ground::tile_points(&h.ctx) * 1.1 - tex.size()[0] as f32).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_density_change_frees_the_other_themes_tiles() {
+        let f = fixture();
+        let mut h = themed(state_at(&f, ".."), egui::Theme::Dark);
+        let dark = ground::cached_ground(&h.ctx).expect("dark ground").id();
+        h.ctx.set_theme(egui::Theme::Light);
+        h.run();
+        h.set_pixels_per_point(2.0);
+        h.run();
+        // the dark tile of density 1 would never be shown again at density 2
+        assert!(h.ctx.tex_manager().read().meta(dark).is_none());
     }
 
     #[test]

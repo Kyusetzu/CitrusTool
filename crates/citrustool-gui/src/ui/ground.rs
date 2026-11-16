@@ -40,7 +40,7 @@ pub(super) fn glass(kind: Glass, theme: Theme) -> Frame {
 /// The cache slot of a tile texture: one per name and theme, holding the density it was made
 /// for, so switching the theme shows the other theme's tile at once.
 fn slot(name: &str, theme: Theme) -> Id {
-    Id::unique(("citrus-tile", name, theme == Theme::Dark))
+    Id::unique(("citrus-tile", name, theme))
 }
 
 fn cached_tile(ctx: &Context, name: &str) -> Option<TextureHandle> {
@@ -73,8 +73,8 @@ pub(super) fn tile_points(ctx: &Context) -> f32 {
 }
 
 /// A tile texture for the current pixel density and theme, made once per density and theme and
-/// cached in `ctx`. Switching the density replaces (and so frees) the texture of the previous
-/// one; each theme keeps its own.
+/// cached in `ctx`. Each theme keeps its own; switching the density replaces (and so frees) the
+/// current theme's texture of the previous one and drops the other theme's, which no longer fits.
 fn tile_texture(
     ctx: &Context,
     name: &str,
@@ -90,7 +90,18 @@ fn tile_texture(
         make(tile_px(ctx), seed, theme),
         TextureOptions::LINEAR,
     );
-    ctx.data_mut(|d| d.insert_temp(slot(name, theme), (ppp.to_bits(), handle.clone())));
+    let other = match theme {
+        Theme::Dark => Theme::Light,
+        Theme::Light => Theme::Dark,
+    };
+    ctx.data_mut(|d| {
+        if d.get_temp::<(u32, TextureHandle)>(slot(name, other))
+            .is_some_and(|(made_for, _)| made_for != ppp.to_bits())
+        {
+            d.remove::<(u32, TextureHandle)>(slot(name, other));
+        }
+        d.insert_temp(slot(name, theme), (ppp.to_bits(), handle.clone()));
+    });
     handle
 }
 
@@ -169,6 +180,18 @@ pub(super) fn paint_ground(ctx: &Context) {
     let wall = wall_stroke(ctx.theme());
     for points in walls(screen) {
         painter.line_segment(points, wall);
+    }
+}
+
+/// The white inset line along the top of a light glass frame `rect` with corner `radius`: 1 px,
+/// one below the edge, between the corners. Dark glass has none.
+pub(super) fn top_line(painter: &Painter, rect: Rect, radius: f32, theme: Theme) {
+    if theme == Theme::Light {
+        let line = Rect::from_min_max(
+            pos2(rect.min.x + radius, rect.min.y + 1.0),
+            pos2(rect.max.x - radius, rect.min.y + 2.0),
+        );
+        painter.rect_filled(line, 0.0, Look::LIGHT.top_line);
     }
 }
 

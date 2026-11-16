@@ -116,6 +116,12 @@ pub(super) fn sheet(ui: &mut Ui, state: &mut GuiState) {
                 }
             });
         });
+    super::ground::top_line(
+        &ui.ctx().layer_painter(modal.response.layer_id),
+        modal.response.rect,
+        crate::look::Look::PANEL_RADIUS,
+        ui.ctx().theme(),
+    );
     if modal.should_close() {
         close = true;
     }
