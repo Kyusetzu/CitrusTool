@@ -10,11 +10,9 @@ use citrustool::front::path;
 /// The outer width of the column (margins included) when the user has not dragged it.
 pub(super) const DEFAULT_WIDTH: f32 = 260.0;
 
-/// What the middle takes besides the two side panels: its inner margins (24 + 24), and in dark
-/// its outer margins (8 + 8) beside them; light has no outer margins.
-fn around(dark: bool) -> f32 {
-    if dark { 16.0 + 48.0 } else { 48.0 }
-}
+/// What the middle takes besides the two side panels: its inner margins (24 + 24) and its outer
+/// margins (8 + 8) beside them, the same in both themes.
+const AROUND: f32 = 16.0 + 48.0;
 
 /// How much more room the column needs to come back than to stay, so that a window right at the
 /// threshold does not flip it with every resize step.
@@ -40,7 +38,7 @@ fn width_of(ui: &Ui, name: &'static str, default: f32) -> f32 {
 fn fits(ui: &Ui, needed: f32) -> bool {
     let left = width_of(ui, "folder", 300.0);
     let right = width_of(ui, "explanation", DEFAULT_WIDTH);
-    let room = ui.ctx().content_rect().width() - left - right - around(ui.visuals().dark_mode);
+    let room = ui.ctx().content_rect().width() - left - right - AROUND;
     let id = egui::Id::unique("explanation-fits");
     let was = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let ok = room >= if was { needed } else { needed + HYSTERESIS };

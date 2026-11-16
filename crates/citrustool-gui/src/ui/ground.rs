@@ -1,8 +1,8 @@
-//! The citrus ground behind the dark theme and the glass frames of the panels.
+//! The citrus ground behind both themes and the glass frames of the panels.
 
 use eframe::egui::{
-    self, Color32, Context, Frame, Id, LayerId, Margin, Painter, Pos2, Rect, Shadow, Stroke,
-    TextureHandle, TextureOptions, Ui, pos2, vec2,
+    self, Color32, Context, Frame, Id, LayerId, Margin, Painter, Pos2, Rect, Stroke, TextureHandle,
+    TextureOptions, Theme, Ui, pos2, vec2,
 };
 
 use crate::look::{self, Look};
@@ -20,51 +20,37 @@ pub(super) enum Glass {
     Window,
 }
 
-/// The frame of a glass surface: fill, edge, radius, shadow and the margin of today's frame there.
-pub(super) fn glass(kind: Glass) -> Frame {
-    let (radius, (x, y, blur, alpha, colour), margin) = match kind {
-        Glass::Panel => (Look::PANEL_RADIUS, Look::DARK.panel_shadow, Margin::same(8)),
-        Glass::Bar => (
-            Look::BAR_RADIUS,
-            Look::DARK.panel_shadow,
-            Margin::symmetric(16, 10),
-        ),
-        Glass::Window => (
-            Look::PANEL_RADIUS,
-            Look::DARK.window_shadow,
-            Margin::same(16),
-        ),
+/// The frame of a glass surface in `theme`: fill, edge, radius, shadow and the margin of today's
+/// frame there.
+pub(super) fn glass(kind: Glass, theme: Theme) -> Frame {
+    let t = Look::of(theme);
+    let (radius, shadow, margin) = match kind {
+        Glass::Panel => (Look::PANEL_RADIUS, t.panel_shadow, Margin::same(8)),
+        Glass::Bar => (Look::BAR_RADIUS, t.panel_shadow, Margin::symmetric(16, 10)),
+        Glass::Window => (Look::PANEL_RADIUS, t.window_shadow, Margin::same(16)),
     };
     Frame::new()
-        .fill(Look::DARK.glass)
-        .stroke(Stroke::new(1.0, Look::DARK.edge))
+        .fill(t.glass)
+        .stroke(Stroke::new(1.0, t.edge))
         .corner_radius(radius)
-        .shadow(Shadow {
-            offset: [x as i8, y as i8],
-            blur: blur as u8,
-            spread: 0,
-            color: Color32::from_rgba_unmultiplied(
-                colour.r(),
-                colour.g(),
-                colour.b(),
-                (alpha * 255.0).round() as u8,
-            ),
-        })
+        .shadow(crate::theme::shadow(shadow))
         .inner_margin(margin)
 }
 
-/// The cache slot of a tile texture: one per name, holding the density it was made for.
-fn slot(name: &str) -> Id {
-    Id::unique(("citrus-tile", name))
+/// The cache slot of a tile texture: one per name and theme, holding the density it was made
+/// for, so switching the theme shows the other theme's tile at once.
+fn slot(name: &str, theme: Theme) -> Id {
+    Id::unique(("citrus-tile", name, theme == Theme::Dark))
 }
 
 fn cached_tile(ctx: &Context, name: &str) -> Option<TextureHandle> {
     let ppp = ctx.pixels_per_point().to_bits();
-    ctx.data(|d| d.get_temp::<(u32, TextureHandle)>(slot(name)))
+    ctx.data(|d| d.get_temp::<(u32, TextureHandle)>(slot(name, ctx.theme())))
         .and_then(|(made_for, handle)| (made_for == ppp).then_some(handle))
 }
 
-/// The ground texture if it was already made for the current density (it never creates one).
+/// The ground texture if it was already made for the current density and theme (it never
+/// creates one).
 #[cfg(test)]
 pub(super) fn cached_ground(ctx: &Context) -> Option<TextureHandle> {
     cached_tile(ctx, "citrus-ground")
@@ -86,34 +72,41 @@ pub(super) fn tile_points(ctx: &Context) -> f32 {
     tile_px(ctx) as f32 / ctx.pixels_per_point()
 }
 
-/// A tile texture for the current pixel density, made once per density and cached in `ctx`.
-/// Switching the density replaces (and so frees) the texture of the previous one.
+/// A tile texture for the current pixel density and theme, made once per density and theme and
+/// cached in `ctx`. Switching the density replaces (and so frees) the texture of the previous
+/// one; each theme keeps its own.
 fn tile_texture(
     ctx: &Context,
     name: &str,
-    make: fn(usize, u32) -> egui::ColorImage,
+    make: fn(usize, u32, Theme) -> egui::ColorImage,
     seed: u32,
 ) -> TextureHandle {
     if let Some(handle) = cached_tile(ctx, name) {
         return handle;
     }
-    let ppp = ctx.pixels_per_point();
+    let (ppp, theme) = (ctx.pixels_per_point(), ctx.theme());
     let handle = ctx.load_texture(
-        format!("{name}@{ppp}"),
-        make(tile_px(ctx), seed),
+        format!("{name}-{theme:?}@{ppp}"),
+        make(tile_px(ctx), seed, theme),
         TextureOptions::LINEAR,
     );
-    ctx.data_mut(|d| d.insert_temp(slot(name), (ppp.to_bits(), handle.clone())));
+    ctx.data_mut(|d| d.insert_temp(slot(name, theme), (ppp.to_bits(), handle.clone())));
     handle
 }
 
-/// The ground texture for the current pixel density.
+/// The ground texture for the current pixel density and theme.
 pub(super) fn ground_texture(ctx: &Context) -> TextureHandle {
-    tile_texture(
-        ctx,
-        "citrus-ground",
-        |px, seed| look::ground_tile(px, seed, egui::Theme::Dark),
-        look::GROUND_SEED,
+    tile_texture(ctx, "citrus-ground", look::ground_tile, look::GROUND_SEED)
+}
+
+/// The segment walls: 3 px, white at 5 % in dark, black at 4 % in light.
+pub(super) fn wall_stroke(theme: Theme) -> Stroke {
+    Stroke::new(
+        3.0,
+        match theme {
+            Theme::Dark => Color32::from_white_alpha(13),
+            Theme::Light => Color32::from_black_alpha(10),
+        },
     )
 }
 
@@ -173,21 +166,16 @@ pub(super) fn paint_ground(ctx: &Context) {
         screen,
         Color32::WHITE,
     );
-    // 3 px wide at 5 % white
-    let wall = Stroke::new(3.0, Color32::from_white_alpha(13));
+    let wall = wall_stroke(ctx.theme());
     for points in walls(screen) {
         painter.line_segment(points, wall);
     }
 }
 
-/// Lays the grain tile over `rect` at 5 %, clipped to it, on the screen's tile grid. Panels and bars call this.
+/// Lays the grain tile over `rect` (5 % in dark, 4 % in light), clipped to it, on the screen's
+/// tile grid. Panels and bars call this.
 pub(super) fn grain(ui: &Ui, rect: Rect) {
-    let tile = tile_texture(
-        ui.ctx(),
-        "citrus-grain",
-        |px, seed| look::grain_tile(px, seed, egui::Theme::Dark),
-        GRAIN_SEED,
-    );
+    let tile = tile_texture(ui.ctx(), "citrus-grain", look::grain_tile, GRAIN_SEED);
     let painter = ui.painter().with_clip_rect(rect);
     let origin = ui.ctx().content_rect().min;
     tile_over(

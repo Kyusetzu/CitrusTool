@@ -18,6 +18,9 @@ const LIGHT_PORE_FLOOR: f32 = 0.6;
 const JUICE_STROKE: f32 = 1.0;
 const JUICE_FILL: f32 = 0.025;
 
+/// The full range of the light grain's grey: 201 to 255, centred on 228, 13 below the glass.
+const LIGHT_GRAIN_SPAN: f32 = 54.0;
+
 /// The fixed seed of the ground tile, so the ground looks the same on every start.
 pub(crate) const GROUND_SEED: u32 = 0x00C1_7205;
 
@@ -340,20 +343,25 @@ pub fn ground_tile(px: usize, seed: u32, theme: Theme) -> ColorImage {
     ColorImage::new([px, px], pixels)
 }
 
+/// The light grain's grey for a noise value `r` in [0, 1): centred half its span below white, so
+/// the noise is symmetric and never clips.
+fn light_grain_grey(r: f32) -> f32 {
+    255.0 - LIGHT_GRAIN_SPAN / 2.0 + (r - 0.5) * LIGHT_GRAIN_SPAN
+}
+
 /// Fine grain for the panes (5 % in dark, 4 % in light): per-pixel noise, grey with a constant
-/// low alpha. Dark's is mid-grey; light's is centred on the light glass, so like the mockup's
-/// overlay it adds texture without darkening the panes.
+/// low alpha. Dark's is mid-grey; light's sits just under the light glass and reaches up to white
+/// without clipping, so like the mockup's overlay it adds texture without darkening the panes.
 pub fn grain_tile(px: usize, seed: u32, theme: Theme) -> ColorImage {
     let dark = theme == Theme::Dark;
     let alpha = if dark { 13 } else { 10 };
-    let centre = f32::from(Look::LIGHT.glass_on_ground.g());
     let pixels = (0..px * px)
         .map(|i| {
             let r = hash(seed, 7, (i % px) as u32, (i / px) as u32);
             let v = if dark {
                 (0.5 + (r - 0.5) * 0.85) * 255.0
             } else {
-                centre + (r - 0.5) * 140.0
+                light_grain_grey(r)
             };
             let v = v.round().clamp(0.0, 255.0) as u8;
             Color32::from_rgba_unmultiplied(v, v, v, alpha)
@@ -735,6 +743,20 @@ mod tests {
             over.iter().any(|v| (v - lum(glass)).abs() >= 1.0),
             "no grain"
         );
+    }
+
+    #[test]
+    fn light_grain_is_symmetric_and_does_not_clip() {
+        let (lo, mid, hi) = (
+            light_grain_grey(0.0),
+            light_grain_grey(0.5),
+            light_grain_grey(1.0),
+        );
+        // as far below its centre as above it, the top at white and not past it, the centre
+        // under the glass
+        assert!(((mid - lo) - (hi - mid)).abs() < 1e-3, "{lo} {mid} {hi}");
+        assert!(hi <= 255.0, "{hi}");
+        assert!(mid < f32::from(Look::LIGHT.glass_on_ground.g()));
     }
 
     #[test]

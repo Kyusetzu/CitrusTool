@@ -171,9 +171,7 @@ fn segmented<T: Copy + PartialEq>(
 
 /// Draws `state` into `ui` and applies what the user clicked, typed or dropped.
 pub fn draw(ui: &mut Ui, state: &mut GuiState) {
-    if ui.visuals().dark_mode {
-        ground::paint_ground(ui.ctx());
-    }
+    ground::paint_ground(ui.ctx());
     input(ui, state);
     state.sync_form();
     state.sync_open();
@@ -192,145 +190,108 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         files::sync_writes(ui, state, &project);
     }
     state.settle_leaving();
-    let p = palette(ui);
-    let dark = ui.visuals().dark_mode;
+    let theme = ui.ctx().theme();
+    let glass = |kind| ground::glass(kind, theme);
     // the file view: the explorer (or its rail) in the library's place, the bar over the middle
     let file_view = state.open.clone();
-    // dark: glass frames on the ground, 20 px to the window and 16 px between panels (each panel
-    // takes half of a shared gap); light keeps its flat frames
+    // glass frames on the ground in both themes, 20 px to the window and 16 px between panels
+    // (each panel takes half of a shared gap)
     let explain = file_view.is_none() && explain::shown(ui, state);
-    let (top, bottom, left, central) = if dark {
-        (
-            Margin {
-                left: 20,
-                right: 20,
-                top: 20,
-                bottom: 8,
-            },
-            Margin {
-                left: 20,
-                right: 20,
-                top: 8,
-                bottom: 20,
-            },
-            Margin {
-                left: 20,
-                right: 8,
-                top: 8,
-                bottom: 8,
-            },
-            Margin {
-                left: 8,
-                right: if explain { 8 } else { 20 },
-                top: 8,
-                bottom: 8,
-            },
-        )
-    } else {
-        (Margin::ZERO, Margin::ZERO, Margin::ZERO, Margin::ZERO)
+    let top = Margin {
+        left: 20,
+        right: 20,
+        top: 20,
+        bottom: 8,
     };
-    let bar = |fill, outer: Margin, kind| {
-        if dark {
-            ground::glass(kind).outer_margin(outer)
-        } else {
-            Frame::new()
-                .fill(fill)
-                .inner_margin(Margin::symmetric(16, 10))
-        }
+    let bottom = Margin {
+        left: 20,
+        right: 20,
+        top: 8,
+        bottom: 20,
+    };
+    let left = Margin {
+        left: 20,
+        right: 8,
+        top: 8,
+        bottom: 8,
+    };
+    let central = Margin {
+        left: 8,
+        right: if explain { 8 } else { 20 },
+        top: 8,
+        bottom: 8,
     };
     egui::Panel::top("top")
-        .show_separator_line(!dark)
-        .frame(bar(p.surface, top, ground::Glass::Bar))
+        .show_separator_line(false)
+        .frame(glass(ground::Glass::Bar).outer_margin(top))
         .show(ui, |ui| {
-            top_grain(
-                ui,
-                dark,
-                Margin::symmetric(16, 10),
-                crate::look::Look::BAR_RADIUS,
-            );
+            top_grain(ui, Margin::symmetric(16, 10), crate::look::Look::BAR_RADIUS);
             topbar::top_bar(ui, state)
         });
     egui::Panel::bottom("bottom")
-        .show_separator_line(!dark)
-        .frame(bar(p.container_low, bottom, ground::Glass::Bar))
+        .show_separator_line(false)
+        .frame(glass(ground::Glass::Bar).outer_margin(bottom))
         .show(ui, |ui| {
-            top_grain(
-                ui,
-                dark,
-                Margin::symmetric(16, 10),
-                crate::look::Look::BAR_RADIUS,
-            );
+            top_grain(ui, Margin::symmetric(16, 10), crate::look::Look::BAR_RADIUS);
             bottom_bar(ui, state)
         });
     let widest = (ui.available_width() * FOLDER_SHARE).max(200.0);
-    let side = if dark {
-        ground::glass(ground::Glass::Panel).outer_margin(left)
-    } else {
-        Frame::new()
-            .fill(p.container_low)
-            .inner_margin(Margin::same(8))
-    };
+    let side = glass(ground::Glass::Panel).outer_margin(left);
     match &file_view {
         Some(open) if open.folded => {
             egui::Panel::left("rail")
-                .show_separator_line(!dark)
+                .show_separator_line(false)
                 .resizable(false)
                 // the rail itself is 56 px; the panel adds the gaps around its glass
                 .exact_size(explorer::RAIL + left.sum().x)
                 // a narrow inset, so "changed" fits on its line
                 .frame(side.inner_margin(Margin::symmetric(4, 8)))
                 .show(ui, |ui| {
-                    top_grain(ui, dark, Margin::same(8), crate::look::Look::PANEL_RADIUS);
+                    top_grain(ui, Margin::same(8), crate::look::Look::PANEL_RADIUS);
                     explorer::rail(ui, state)
                 });
         }
         Some(_) => {
             egui::Panel::left("explorer")
-                .show_separator_line(!dark)
+                .show_separator_line(false)
                 .resizable(true)
                 .size_range(explorer::WIDTH_RANGE)
                 .default_size(explorer::WIDTH)
                 .frame(side)
                 .show(ui, |ui| {
-                    top_grain(ui, dark, Margin::same(8), crate::look::Look::PANEL_RADIUS);
+                    top_grain(ui, Margin::same(8), crate::look::Look::PANEL_RADIUS);
                     explorer::explorer(ui, state)
                 });
         }
         None => {
             let folder = egui::Panel::left("folder")
-                .show_separator_line(!dark)
+                .show_separator_line(false)
                 .resizable(true)
                 .size_range(200.0..=widest)
                 .default_size(300.0_f32.min(widest))
                 .frame(side)
                 .show(ui, |ui| {
-                    top_grain(ui, dark, Margin::same(8), crate::look::Look::PANEL_RADIUS);
+                    top_grain(ui, Margin::same(8), crate::look::Look::PANEL_RADIUS);
                     sidebar::sidebar(ui, state)
                 });
             explain::remember_width(ui, "folder", folder.response.rect.width());
         }
     }
     let explanation = if explain {
-        let right = if dark {
-            ground::glass(ground::Glass::Panel).outer_margin(Margin {
-                left: 8,
-                right: 20,
-                top: 8,
-                bottom: 8,
-            })
-        } else {
-            Frame::new()
-                .fill(p.container_low)
-                .inner_margin(Margin::same(8))
-        };
+        let right = glass(ground::Glass::Panel).outer_margin(Margin {
+            left: 8,
+            right: 20,
+            top: 8,
+            bottom: 8,
+        });
         let column = egui::Panel::right("explanation")
-            .show_separator_line(!dark)
+            .show_separator_line(false)
             .resizable(true)
             .default_size(260.0)
             .size_range(240.0..=360.0)
             .frame(right)
             .show(ui, |ui| {
-                top_grain(ui, dark, Margin::same(8), crate::look::Look::PANEL_RADIUS);
+                top_grain(ui, Margin::same(8), crate::look::Look::PANEL_RADIUS);
                 // the frame keeps its width; the content is drawn after the path, so Tab
                 // reaches the steps first
                 ui.allocate_space(egui::vec2(ui.available_width(), 0.0));
@@ -341,19 +302,12 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     } else {
         None
     };
-    let middle = if dark {
-        ground::glass(ground::Glass::Panel)
-            .outer_margin(central)
-            .inner_margin(Margin::symmetric(24, 16))
-    } else {
-        Frame::new()
-            .fill(p.surface)
-            .inner_margin(Margin::symmetric(24, 16))
-    };
+    let middle = glass(ground::Glass::Panel)
+        .outer_margin(central)
+        .inner_margin(Margin::symmetric(24, 16));
     egui::CentralPanel::default().frame(middle).show(ui, |ui| {
         top_grain(
             ui,
-            dark,
             Margin::symmetric(24, 16),
             crate::look::Look::PANEL_RADIUS,
         );
@@ -394,18 +348,16 @@ fn grain_rect(panel: egui::Rect, radius: f32) -> egui::Rect {
     panel.shrink(0.3 * radius + 1.0)
 }
 
-/// Grain over the whole of the panel `ui` fills, in dark only.
-fn top_grain(ui: &Ui, dark: bool, inner: Margin, radius: f32) {
-    if dark {
-        ground::grain(ui, grain_rect(ui.max_rect() + inner, radius));
-    }
+/// Grain over the whole of the panel `ui` fills.
+fn top_grain(ui: &Ui, inner: Margin, radius: f32) {
+    ground::grain(ui, grain_rect(ui.max_rect() + inner, radius));
 }
 
 /// The frame of a modal sheet: the window glass, opaque, since the modal backdrop is dim, not
 /// opaque, and translucent glass would let the panel text behind it ghost through.
 pub(super) fn sheet_frame(ui: &Ui) -> Frame {
     let theme = ui.ctx().theme();
-    ground::glass(ground::Glass::Window).fill(crate::look::Look::of(theme).glass_on_ground)
+    ground::glass(ground::Glass::Window, theme).fill(crate::look::Look::of(theme).glass_on_ground)
 }
 
 /// Dropped files, the folder list's keys and the action letters (X unpack,
@@ -737,14 +689,22 @@ pub(crate) mod tests {
             .collect()
     }
 
-    #[test]
-    fn dark_panels_draw_no_separator_lines() {
-        let f = fixture();
-        let mut h = harness(state_at(&f, ".."));
-        h.set_size(eframe::egui::vec2(1440.0, 900.0));
+    /// The GUI at 1440 x 900 in `theme`.
+    fn themed(state: GuiState, theme: egui::Theme) -> Harness<'static, GuiState> {
+        let mut state = state;
+        state.theme = theme.into();
+        let mut h = harness_sized(state, 0.25, eframe::egui::vec2(1440.0, 900.0));
+        // the harness starts in its own theme; the style follows the context's
+        h.ctx.set_theme(theme);
         h.run();
-        // straight lines (the ground's walls are diagonal) that run across the window or down the
-        // list's edge would be egui's panel separators
+        h
+    }
+
+    /// Straight lines (the ground's walls are diagonal) that run across the window or down the
+    /// list's edge would be egui's panel separators.
+    fn assert_no_separator_lines(theme: egui::Theme) {
+        let f = fixture();
+        let h = themed(state_at(&f, ".."), theme);
         let long: Vec<_> = h
             .output()
             .shapes
@@ -758,7 +718,75 @@ pub(crate) mod tests {
                     || (a.x == b.x && (a.y - b.y).abs() > 500.0)
             })
             .collect();
-        assert!(long.is_empty(), "{long:?}");
+        assert!(long.is_empty(), "{theme:?}: {long:?}");
+    }
+
+    #[test]
+    fn dark_panels_draw_no_separator_lines() {
+        assert_no_separator_lines(egui::Theme::Dark);
+    }
+
+    #[test]
+    fn no_separator_lines_in_light() {
+        assert_no_separator_lines(egui::Theme::Light);
+    }
+
+    #[test]
+    fn light_draws_the_ground_and_glass() {
+        use crate::look::Look;
+        let f = fixture();
+        let h = themed(state_at(&f, ".."), egui::Theme::Light);
+        let ground = ground::cached_ground(&h.ctx).expect("light made its ground");
+        let bounds = ground_meshes(&h, ground.id());
+        assert!(!bounds.is_empty());
+        let covered = bounds.iter().fold(bounds[0], |a, b| a.union(*b));
+        assert!(covered.contains_rect(h.ctx.content_rect()));
+        // the four panels (top, bottom, library, middle; the column is off) are light glass with
+        // the light edge, and the grain lies on them
+        // a frame with a shadow paints a list of shapes
+        fn rects_in(shape: &egui::epaint::Shape, out: &mut Vec<(Color32, Color32)>) {
+            match shape {
+                egui::epaint::Shape::Rect(r) => out.push((r.fill, r.stroke.color)),
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| rects_in(s, out)),
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for s in &h.output().shapes {
+            rects_in(&s.shape, &mut rects);
+        }
+        let glass = rects
+            .iter()
+            .filter(|(fill, _)| *fill == Look::LIGHT.glass)
+            .count();
+        assert!(glass >= 4, "{glass} light glass frames");
+        assert!(rects.contains(&(Look::LIGHT.glass, Look::LIGHT.edge)));
+        let grain = ground::cached_tile_for_test(&h.ctx, "citrus-grain").expect("light grain");
+        assert!(!ground_meshes(&h, grain.id()).is_empty());
+        assert!(!rects.iter().any(|(fill, _)| *fill == Look::DARK.glass));
+    }
+
+    #[test]
+    fn theme_switch_swaps_the_tile() {
+        let f = fixture();
+        let mut h = themed(state_at(&f, ".."), egui::Theme::Light);
+        let light = ground::cached_ground(&h.ctx).expect("light ground").id();
+        assert!(!ground_meshes(&h, light).is_empty());
+        h.ctx.set_theme(egui::Theme::Dark);
+        h.run();
+        let dark = ground::cached_ground(&h.ctx).expect("dark ground").id();
+        assert_ne!(dark, light);
+        assert!(!ground_meshes(&h, dark).is_empty());
+        assert!(
+            ground_meshes(&h, light).is_empty(),
+            "dark draws no light tile"
+        );
+        h.ctx.set_theme(egui::Theme::Light);
+        h.run();
+        // back in light, the light tile is still cached and drawn at once
+        assert_eq!(ground::cached_ground(&h.ctx).unwrap().id(), light);
+        assert!(!ground_meshes(&h, light).is_empty());
+        assert!(ground_meshes(&h, dark).is_empty());
     }
 
     #[test]
@@ -907,20 +935,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn light_theme_paints_no_ground() {
-        let f = fixture();
-        let mut h = harness(state_at(&f, ".."));
-        // the first frames are dark and made the texture; once light, nothing draws it
-        let id = ground::cached_ground(&h.ctx)
-            .expect("dark frames made the ground")
-            .id();
-        assert!(!ground_meshes(&h, id).is_empty());
-        h.ctx.set_theme(egui::Theme::Light);
-        h.run();
-        assert!(ground_meshes(&h, id).is_empty());
-    }
-
-    #[test]
     fn ground_texture_follows_the_pixel_density() {
         let f = fixture();
         let mut state = state_at(&f, "..");
@@ -937,8 +951,15 @@ pub(crate) mod tests {
 
     #[test]
     fn the_ground_has_exactly_five_walls() {
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            five_walls(theme);
+        }
+    }
+
+    fn five_walls(theme: egui::Theme) {
         let f = fixture();
-        let state = state_at(&f, "..");
+        let mut state = state_at(&f, "..");
+        state.theme = theme.into();
         let theme = state.theme;
         // the walls on the background layer, read inside the frame (the layers are drained after it)
         let on_background = std::rc::Rc::new(std::cell::RefCell::new(0usize));
@@ -959,6 +980,7 @@ pub(crate) mod tests {
                 },
                 state,
             );
+        h.ctx.set_theme(theme);
         h.run();
         assert_eq!(*on_background.borrow(), 5);
         let walls: Vec<[eframe::egui::Pos2; 2]> = h
@@ -982,7 +1004,20 @@ pub(crate) mod tests {
 
     fn is_wall(shape: &egui::epaint::Shape) -> bool {
         matches!(shape, egui::epaint::Shape::LineSegment { stroke, .. }
-            if stroke.width == 3.0 && stroke.color == Color32::from_white_alpha(13))
+            if *stroke == ground::wall_stroke(egui::Theme::Dark)
+                || *stroke == ground::wall_stroke(egui::Theme::Light))
+    }
+
+    #[test]
+    fn light_walls_are_black_at_four_percent() {
+        assert_eq!(
+            ground::wall_stroke(egui::Theme::Light),
+            egui::Stroke::new(3.0, Color32::from_black_alpha(10))
+        );
+        assert_eq!(
+            ground::wall_stroke(egui::Theme::Dark),
+            egui::Stroke::new(3.0, Color32::from_white_alpha(13))
+        );
     }
 
     #[test]

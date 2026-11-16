@@ -112,6 +112,21 @@ pub fn palette(theme: Theme) -> Palette {
     }
 }
 
+/// An egui shadow from a look's (x, y, blur, alpha, colour).
+pub(crate) fn shadow((x, y, blur, alpha, colour): (f32, f32, f32, f32, Color32)) -> Shadow {
+    Shadow {
+        offset: [x as i8, y as i8],
+        blur: blur as u8,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(
+            colour.r(),
+            colour.g(),
+            colour.b(),
+            (alpha * 255.0).round() as u8,
+        ),
+    }
+}
+
 /// The named font family for medium-weight titles and buttons.
 pub const MEDIUM: &str = "medium";
 
@@ -124,29 +139,33 @@ pub fn style(theme: Theme) -> egui::Style {
         Theme::Light => egui::Visuals::light(),
         Theme::Dark => egui::Visuals::dark(),
     };
-    // the glass frames draw panels over the ground; until light draws the ground, its panels
-    // keep an opaque ground fill
-    v.panel_fill = if theme == Theme::Dark {
-        p.surface
-    } else {
-        Look::LIGHT.ground
-    };
+    // the glass frames draw panels over the ground in both themes
+    v.panel_fill = p.surface;
     // popups, menus and windows need an opaque fill
-    v.window_fill = Look::of(theme).glass_on_ground;
-    v.window_stroke = Stroke::NONE;
+    let t = Look::of(theme);
+    v.window_fill = t.glass_on_ground;
     v.window_corner_radius = CornerRadius::same(28);
-    v.window_shadow = Shadow {
-        offset: [0, 8],
-        blur: 24,
-        spread: 0,
-        color: Color32::from_black_alpha(if theme == Theme::Dark { 120 } else { 48 }),
-    };
-    v.popup_shadow = Shadow {
-        offset: [0, 4],
-        blur: 12,
-        spread: 0,
-        color: Color32::from_black_alpha(if theme == Theme::Dark { 100 } else { 36 }),
-    };
+    if theme == Theme::Dark {
+        v.window_stroke = Stroke::NONE;
+        v.window_shadow = Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(120),
+        };
+        v.popup_shadow = Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(100),
+        };
+    } else {
+        // light glass shows its 1 px dark edge; the shadows are the look's, popups take the
+        // panel's and windows the window's
+        v.window_stroke = Stroke::new(1.0, t.edge);
+        v.window_shadow = shadow(t.window_shadow);
+        v.popup_shadow = shadow(t.panel_shadow);
+    }
     v.menu_corner_radius = CornerRadius::same(4);
     v.faint_bg_color = p.container_low;
     v.extreme_bg_color = p.container_lowest;
@@ -640,6 +659,31 @@ mod tests {
         ] {
             assert_eq!(frame.fill.a(), 255, "{name} is see-through");
         }
+    }
+
+    #[test]
+    fn popups_and_menus_use_light_glass() {
+        let st = style(Theme::Light);
+        let l = &Look::LIGHT;
+        assert_eq!(st.visuals.panel_fill, Color32::TRANSPARENT);
+        for (name, frame, shadow) in [
+            ("popup", egui::Frame::popup(&st), l.panel_shadow),
+            ("menu", egui::Frame::menu(&st), l.panel_shadow),
+            ("window", egui::Frame::window(&st), l.window_shadow),
+        ] {
+            assert_eq!(frame.fill, l.glass_on_ground, "{name} fill");
+            assert_eq!(frame.stroke, Stroke::new(1.0, l.edge), "{name} edge");
+            assert_eq!(frame.shadow, shadow_of(shadow), "{name} shadow");
+        }
+        let v = &st.visuals;
+        assert_eq!(v.selection.bg_fill, l.selected);
+        assert_eq!(v.selection.stroke.color, l.text);
+        assert_eq!(v.widgets.inactive.bg_fill, l.quiet);
+        assert_eq!(v.extreme_bg_color, l.well);
+    }
+
+    fn shadow_of(s: (f32, f32, f32, f32, Color32)) -> egui::Shadow {
+        shadow(s)
     }
 
     #[test]

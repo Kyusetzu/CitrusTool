@@ -1831,4 +1831,37 @@ mod tests {
             h.render().unwrap().save(dir.join(png)).unwrap();
         }
     }
+
+    /// The project's path at 1440 x 900 in light, explanation column open, into
+    /// `$CITRUSTOOL_PNG_DIR` as `light-path.png` (needs a GPU; run by hand with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_path_in_light() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let f = fixture();
+        changed_with_original(&f);
+        let mut state = state_at(&f, "project/");
+        state.settings.explain_steps = true;
+        state.sync_form();
+        state.load_files();
+        state.tick();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::install_style(ctx, egui::ThemePreference::Light);
+            })
+            .build_ui_state(
+                |ui, state: &mut GuiState| super::super::draw(ui, state),
+                state,
+            );
+        h.ctx.set_theme(egui::Theme::Light);
+        h.run();
+        h.render()
+            .unwrap()
+            .save(dir.join("light-path.png"))
+            .unwrap();
+    }
 }
