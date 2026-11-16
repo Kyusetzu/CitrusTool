@@ -407,7 +407,7 @@ pub(super) fn sheet_frame(ui: &Ui, p: &Palette) -> Frame {
     if ui.visuals().dark_mode {
         // opaque: the modal backdrop is dim, not opaque, so translucent glass would let the
         // panel text behind it ghost through
-        return ground::glass(ground::Glass::Window).fill(crate::look::Look::GLASS_ON_GROUND);
+        return ground::glass(ground::Glass::Window).fill(crate::look::Look::DARK.glass_on_ground);
     }
     Frame::new()
         .fill(p.container_high)
@@ -784,7 +784,11 @@ pub(crate) mod tests {
             drop(h);
             let fill = fill.unwrap();
             if dark {
-                assert_eq!(fill, Look::GLASS_ON_GROUND, "dark sheet is see-through");
+                assert_eq!(
+                    fill,
+                    Look::DARK.glass_on_ground,
+                    "dark sheet is see-through"
+                );
             } else {
                 assert_eq!(fill, theme::palette(t).container_high);
             }

@@ -1,13 +1,17 @@
 //! The Graphite citrus look: colour tokens and the CPU-generated, seamless ground tile.
 
-use eframe::egui::{Color32, ColorImage};
+use eframe::egui::{Color32, ColorImage, Theme};
 
 /// feDiffuseLighting-style surface scale of the height field.
 const SURFACE_SCALE: f32 = 1.5;
 /// Contrast of the lit layer before it is overlaid, so the pores read at the 4 px base frequency.
 const LIGHT_GAIN: f32 = 2.0;
-/// Opacity of the whole juice-cell layer.
+/// Opacity of the whole juice-cell layer (white in dark, black in light).
 const JUICE_LAYER: f32 = 0.10;
+const JUICE_LAYER_LIGHT: f32 = 0.08;
+/// Opacity of the lit pore layer: overlay in dark, multiply in light.
+const PORES: f32 = 0.80;
+const PORES_LIGHT: f32 = 0.45;
 /// Opacity of the cell outline (full white) and of the cell fill inside the layer.
 const JUICE_STROKE: f32 = 1.0;
 const JUICE_FILL: f32 = 0.025;
@@ -15,31 +19,131 @@ const JUICE_FILL: f32 = 0.025;
 /// The fixed seed of the ground tile, so the ground looks the same on every start.
 pub(crate) const GROUND_SEED: u32 = 0x00C1_7205;
 
-/// Colour, radius and shadow tokens of the dark look.
+/// A colour at `a` alpha in premultiplied form (rounded), usable in constants.
+const fn veil(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    const fn m(c: u8, a: u8) -> u8 {
+        ((c as u32 * a as u32 + 127) / 255) as u8
+    }
+    Color32::from_rgba_premultiplied(m(r, a), m(g, a), m(b, a), a)
+}
+
+/// `c` at `a` alpha composited over the opaque `base`, usable in constants.
+const fn chip(c: (u8, u8, u8), a: u8, base: Color32) -> Color32 {
+    const fn m(c: u8, b: u8, a: u8) -> u8 {
+        ((c as u32 * a as u32 + b as u32 * (255 - a as u32) + 127) / 255) as u8
+    }
+    Color32::from_rgb(
+        m(c.0, base.r(), a),
+        m(c.1, base.g(), a),
+        m(c.2, base.b(), a),
+    )
+}
+
+/// The colour and shadow tokens of one look. Translucent colours are premultiplied.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tokens {
+    pub ground: Color32,
+    /// The translucent glass of panels and bars.
+    pub glass: Color32,
+    /// The denser glass of windows and expert views.
+    pub window_glass: Color32,
+    /// `glass` composited over `ground`: the opaque fill of popups, menus and windows.
+    pub glass_on_ground: Color32,
+    pub edge: Color32,
+    pub edge_strong: Color32,
+    /// The inset line along the top edge of the glass.
+    pub top_line: Color32,
+    /// The line between rows.
+    pub rule: Color32,
+    /// Inputs and insets.
+    pub well: Color32,
+    pub selected: Color32,
+    /// The fill of a quiet button.
+    pub quiet: Color32,
+    pub text: Color32,
+    pub body: Color32,
+    pub muted: Color32,
+    pub action: Color32,
+    pub on_action: Color32,
+    pub ok: Color32,
+    /// The status chips' fills: their tint composited over `glass_on_ground`, so the status
+    /// text keeps its contrast whatever ground lies under the glass.
+    pub ok_fill: Color32,
+    pub warn: Color32,
+    pub warn_fill: Color32,
+    /// Shadows as (x offset, y offset, blur, alpha, colour).
+    pub panel_shadow: (f32, f32, f32, f32, Color32),
+    pub window_shadow: (f32, f32, f32, f32, Color32),
+}
+
+/// The two looks (Graphite citrus in dark, Fog in light) and the radii they share.
 pub struct Look;
 
 impl Look {
-    pub const GROUND: Color32 = Color32::from_rgb(0x1B, 0x1C, 0x1F);
-    // Premultiplied forms of rgba(28,29,32,171), white at 33 and white at 26 (const needs premultiplied).
-    pub const GLASS: Color32 = Color32::from_rgba_premultiplied(19, 19, 21, 171);
-    /// `GLASS` composited over `GROUND`: the opaque fill of popups, menus and windows.
-    pub const GLASS_ON_GROUND: Color32 = Color32::from_rgb(28, 28, 31);
-    pub const EDGE: Color32 = Color32::from_rgba_premultiplied(33, 33, 33, 33);
-    pub const TOP_LINE: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);
-    pub const TEXT: Color32 = Color32::from_rgb(0xEC, 0xED, 0xEF);
-    pub const MUTED: Color32 = Color32::from_rgb(0xA7, 0xAB, 0xB2);
-    pub const ACTION: Color32 = Color32::from_rgb(0xE6, 0xE8, 0xEB);
-    pub const ON_ACTION: Color32 = Color32::from_rgb(0x13, 0x14, 0x17);
-    pub const OK: Color32 = Color32::from_rgb(0x9C, 0xD4, 0x9A);
-    pub const WARN: Color32 = Color32::from_rgb(0xE9, 0xC2, 0x7A);
+    pub const DARK: Tokens = Tokens {
+        ground: Color32::from_rgb(0x1B, 0x1C, 0x1F),
+        // rgba(28,29,32,0.67); windows 0.12 denser
+        glass: Color32::from_rgba_premultiplied(19, 19, 21, 171),
+        window_glass: veil(28, 29, 32, 201),
+        glass_on_ground: Color32::from_rgb(28, 28, 31),
+        edge: Color32::from_rgba_premultiplied(33, 33, 33, 33),
+        edge_strong: veil(255, 255, 255, 41),
+        top_line: Color32::from_rgba_premultiplied(26, 26, 26, 26),
+        rule: veil(255, 255, 255, 20),
+        well: Color32::from_rgba_premultiplied(0, 0, 0, 80),
+        selected: veil(255, 255, 255, 28),
+        quiet: veil(255, 255, 255, 18),
+        text: Color32::from_rgb(0xEC, 0xED, 0xEF),
+        body: Color32::from_rgb(0xCD, 0xD0, 0xD5),
+        muted: Color32::from_rgb(0xA7, 0xAB, 0xB2),
+        action: Color32::from_rgb(0xE6, 0xE8, 0xEB),
+        on_action: Color32::from_rgb(0x13, 0x14, 0x17),
+        ok: Color32::from_rgb(0x9C, 0xD4, 0x9A),
+        ok_fill: chip((0x9C, 0xD4, 0x9A), 33, Color32::from_rgb(28, 28, 31)),
+        warn: Color32::from_rgb(0xE9, 0xC2, 0x7A),
+        warn_fill: chip((0xE9, 0xC2, 0x7A), 33, Color32::from_rgb(28, 28, 31)),
+        panel_shadow: (0.0, 18.0, 40.0, 0.40, Color32::BLACK),
+        window_shadow: (0.0, 30.0, 70.0, 0.55, Color32::BLACK),
+    };
+
+    pub const LIGHT: Tokens = Tokens {
+        ground: Color32::from_rgb(0xE4, 0xE5, 0xE8),
+        // rgba(246,246,248,0.70); windows and expert views 0.82
+        glass: veil(246, 246, 248, 179),
+        window_glass: veil(246, 246, 248, 209),
+        glass_on_ground: Color32::from_rgb(241, 241, 243),
+        edge: veil(0, 0, 0, 26),
+        edge_strong: veil(0, 0, 0, 41),
+        top_line: veil(255, 255, 255, 191),
+        rule: veil(0, 0, 0, 20),
+        well: veil(0, 0, 0, 11),
+        selected: veil(255, 255, 255, 217),
+        quiet: veil(255, 255, 255, 140),
+        text: Color32::from_rgb(0x1C, 0x1D, 0x20),
+        body: Color32::from_rgb(0x3A, 0x3D, 0x42),
+        muted: Color32::from_rgb(0x5C, 0x60, 0x68),
+        action: Color32::from_rgb(0x1E, 0x20, 0x24),
+        on_action: Color32::from_rgb(0xF3, 0xF4, 0xF5),
+        ok: Color32::from_rgb(0x2F, 0x6B, 0x34),
+        // ok at 11 % and rgba(160,110,0,0.13), over the glass on the ground
+        ok_fill: chip((0x2F, 0x6B, 0x34), 28, Color32::from_rgb(241, 241, 243)),
+        warn: Color32::from_rgb(0x7A, 0x53, 0x00),
+        warn_fill: chip((160, 110, 0), 33, Color32::from_rgb(241, 241, 243)),
+        panel_shadow: (0.0, 14.0, 34.0, 0.10, Color32::from_rgb(30, 32, 36)),
+        window_shadow: (0.0, 26.0, 60.0, 0.18, Color32::from_rgb(30, 32, 36)),
+    };
 
     pub const PANEL_RADIUS: f32 = 22.0;
     pub const BAR_RADIUS: f32 = 18.0;
     pub const ROW_RADIUS: f32 = 12.0;
 
-    /// Shadows as (x offset, y offset, blur, alpha).
-    pub const PANEL_SHADOW: (f32, f32, f32, f32) = (0.0, 18.0, 40.0, 0.40);
-    pub const WINDOW_SHADOW: (f32, f32, f32, f32) = (0.0, 30.0, 70.0, 0.55);
+    /// The tokens of `theme`.
+    pub fn of(theme: Theme) -> &'static Tokens {
+        match theme {
+            Theme::Dark => &Self::DARK,
+            Theme::Light => &Self::LIGHT,
+        }
+    }
 }
 
 /// WCAG contrast ratio of two colours (alpha ignored).
@@ -129,9 +233,9 @@ fn overlay(base: f32, top: f32) -> f32 {
     }
 }
 
-/// Alpha of the juice cells at one pixel, wrapping at the tile edge. The layer is at
-/// `JUICE_LAYER` (0.10), so the effective alphas are 0.10 for the stroke and 0.0025 for the fill.
-fn juice_alpha(px: usize, x: f32, y: f32) -> f32 {
+/// Alpha of the juice cells at one pixel, wrapping at the tile edge. With the layer at
+/// `JUICE_LAYER` (0.10) the effective alphas are 0.10 for the stroke and 0.0025 for the fill.
+fn juice_alpha(px: usize, x: f32, y: f32, layer: f32) -> f32 {
     let s = px as f32 / 512.0;
     // The 28 x 46 logical px grid is fitted to 18 x 11 cells (28.4 x 46.5) so the tile wraps.
     let (cols, rows) = (18_i64, 11_i64);
@@ -161,15 +265,15 @@ fn juice_alpha(px: usize, x: f32, y: f32) -> f32 {
             let dist = (r - 1.0) / grad.max(1e-6);
             let stroke = (half_stroke - dist.abs() + 0.5).clamp(0.0, 1.0);
             let fill = if r < 1.0 { JUICE_FILL } else { 0.0 };
-            let alpha = JUICE_LAYER * fill.max(JUICE_STROKE * stroke);
+            let alpha = layer * fill.max(JUICE_STROKE * stroke);
             best = best.max(alpha);
         }
     }
     best
 }
 
-/// The seamless ground texture; `px` is the physical size of a 512 logical-pixel tile.
-pub fn ground_tile(px: usize, seed: u32) -> ColorImage {
+/// The seamless ground texture of `theme`; `px` is the physical size of a 512 logical-pixel tile.
+pub fn ground_tile(px: usize, seed: u32, theme: Theme) -> ColorImage {
     let s = px as f32 / 512.0;
     let base_cells = ((px as f32 / (4.0 * s)).round() as usize).max(1);
     let heights = height_field(seed, px, base_cells);
@@ -192,17 +296,29 @@ pub fn ground_tile(px: usize, seed: u32) -> ColorImage {
         }
     }
     let mean = diffuse.iter().sum::<f32>() / diffuse.len() as f32;
-    let ground = Look::GROUND;
+    let ground = Look::of(theme).ground;
+    let dark = theme == Theme::Dark;
+    let layer = if dark { JUICE_LAYER } else { JUICE_LAYER_LIGHT };
     let mut pixels = Vec::with_capacity(px * px);
     for (i, d) in diffuse.iter().enumerate() {
         let (x, y) = ((i % px) as f32 + 0.5, (i / px) as f32 + 0.5);
-        let top = (0.5 + (d - mean) * LIGHT_GAIN).clamp(0.0, 1.0);
-        let juice = juice_alpha(px, x, y);
+        let juice = juice_alpha(px, x, y, layer);
         let mut rgb = [0u8; 3];
         for (c, out) in rgb.iter_mut().enumerate() {
             let base = f32::from([ground.r(), ground.g(), ground.b()][c]) / 255.0;
-            let lit = base + 0.80 * (overlay(base, top) - base);
-            let v = lit + juice * (1.0 - lit);
+            let v = if dark {
+                // white cells over the overlaid pores
+                let top = (0.5 + (d - mean) * LIGHT_GAIN).clamp(0.0, 1.0);
+                let lit = base + PORES * (overlay(base, top) - base);
+                lit + juice * (1.0 - lit)
+            } else {
+                // multiplied pores, centred on 1 so they shade the pores and not the whole
+                // ground, and held to half a stop either way so text on the glass keeps AA;
+                // black cells over them
+                let top = (1.0 + (d - mean) * LIGHT_GAIN).clamp(0.5, 1.5);
+                let lit = base + PORES_LIGHT * (base * top - base);
+                lit * (1.0 - juice)
+            };
             *out = (v * 255.0).round().clamp(0.0, 255.0) as u8;
         }
         pixels.push(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
@@ -210,20 +326,22 @@ pub fn ground_tile(px: usize, seed: u32) -> ColorImage {
     ColorImage::new([px, px], pixels)
 }
 
-/// Fine grain for a 5 % overlay: per-pixel noise, grey with a constant low alpha.
-pub fn grain_tile(px: usize, seed: u32) -> ColorImage {
+/// Fine grain for the panes (5 % in dark, 4 % in light): per-pixel noise, grey with a constant
+/// low alpha.
+pub fn grain_tile(px: usize, seed: u32, theme: Theme) -> ColorImage {
+    let alpha = if theme == Theme::Dark { 13 } else { 10 };
     let pixels = (0..px * px)
         .map(|i| {
             let r = hash(seed, 7, (i % px) as u32, (i / px) as u32);
             let v = (0.5 + (r - 0.5) * 0.85) * 255.0;
             let v = v.round() as u8;
-            Color32::from_rgba_unmultiplied(v, v, v, 13)
+            Color32::from_rgba_unmultiplied(v, v, v, alpha)
         })
         .collect();
     ColorImage::new([px, px], pixels)
 }
 
-/// Test helpers shared with the theme tests: the worst-case surface text sits on in dark.
+/// Test helpers shared with the theme tests: the worst-case surface text sits on.
 #[cfg(test)]
 pub(crate) mod worst_case {
     use super::*;
@@ -232,23 +350,39 @@ pub(crate) mod worst_case {
         0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b())
     }
 
-    /// `GLASS` composited over an opaque `bg`.
-    pub(crate) fn glass_over(bg: Color32) -> Color32 {
-        let a = f32::from(Look::GLASS.a()) / 255.0;
-        let g = Look::GLASS.to_srgba_unmultiplied();
+    /// The glass of `theme` composited over an opaque `bg`.
+    pub(crate) fn glass_over(theme: Theme, bg: Color32) -> Color32 {
+        let glass = Look::of(theme).glass;
+        let a = f32::from(glass.a()) / 255.0;
+        let g = glass.to_srgba_unmultiplied();
         let mix = |t: u8, b: u8| (f32::from(t) * a + f32::from(b) * (1.0 - a)).round() as u8;
         Color32::from_rgb(mix(g[0], bg.r()), mix(g[1], bg.g()), mix(g[2], bg.b()))
     }
 
-    /// The lightest pixel of the shipped ground tile at `px`, under the glass.
+    fn extreme_under_glass(px: usize, theme: Theme) -> Color32 {
+        let img = ground_tile(px, GROUND_SEED, theme);
+        let by_lum = |a: &&Color32, b: &&Color32| lum(**a).total_cmp(&lum(**b));
+        let pixel = if theme == Theme::Dark {
+            img.pixels.iter().max_by(by_lum)
+        } else {
+            img.pixels.iter().min_by(by_lum)
+        };
+        glass_over(theme, *pixel.unwrap())
+    }
+
+    /// The lightest pixel of the shipped dark ground tile at `px`, under the glass.
     pub(crate) fn lightest_under_glass(px: usize) -> Color32 {
-        let img = ground_tile(px, GROUND_SEED);
-        let lightest = *img
-            .pixels
-            .iter()
-            .max_by(|a, b| lum(**a).total_cmp(&lum(**b)))
-            .unwrap();
-        glass_over(lightest)
+        extreme_under_glass(px, Theme::Dark)
+    }
+
+    /// The darkest pixel of the shipped light ground tile at `px`, under the glass.
+    pub(crate) fn darkest_under_glass(px: usize) -> Color32 {
+        extreme_under_glass(px, Theme::Light)
+    }
+
+    /// The glass over the ground pixel closest to the text of `theme` (1024 px tile).
+    pub(crate) fn under_glass(theme: Theme) -> Color32 {
+        extreme_under_glass(1024, theme)
     }
 }
 
@@ -277,16 +411,43 @@ mod tests {
         sum / w as f32
     }
 
-    #[test]
-    fn ground_tile_is_the_same_for_the_same_seed() {
-        assert_eq!(ground_tile(128, 1).pixels, ground_tile(128, 1).pixels);
-        assert_ne!(ground_tile(128, 1).pixels, ground_tile(128, 2).pixels);
+    /// FNV-1a over the RGBA bytes of an image.
+    fn checksum(img: &ColorImage) -> u64 {
+        img.pixels
+            .iter()
+            .flat_map(|p| p.to_array())
+            .fold(0xCBF2_9CE4_8422_2325, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
+            })
     }
 
+    const DARK: Theme = Theme::Dark;
+    const LIGHT: Theme = Theme::Light;
+
     #[test]
-    fn ground_tile_wraps() {
+    fn dark_tile_is_unchanged() {
+        // checksums of the dark tiles taken before the light look was added
+        assert_eq!(
+            checksum(&ground_tile(64, GROUND_SEED, DARK)),
+            0x29C9_D31C_D140_9D76
+        );
+        assert_eq!(checksum(&grain_tile(64, 1, DARK)), 0x1B5A_AB8D_E782_1CAD);
+    }
+
+    fn assert_seeded(theme: Theme) {
+        assert_eq!(
+            ground_tile(128, 1, theme).pixels,
+            ground_tile(128, 1, theme).pixels
+        );
+        assert_ne!(
+            ground_tile(128, 1, theme).pixels,
+            ground_tile(128, 2, theme).pixels
+        );
+    }
+
+    fn assert_wraps(theme: Theme) {
         let px = 256;
-        let img = ground_tile(px, 3);
+        let img = ground_tile(px, 3, theme);
         // The seam must look like any other pair of neighbours (average over all of them, since
         // one pair alone is statistical noise).
         let cols = (0..px - 1)
@@ -298,70 +459,207 @@ mod tests {
         assert!(row_diff(&img, 0, px - 1) <= rows * 1.1);
     }
 
-    #[test]
-    fn ground_is_dark_with_visible_pores() {
-        let img = ground_tile(256, 3);
+    /// Mean and standard deviation of the luminance of `theme`'s tile.
+    fn mean_and_std(theme: Theme) -> (f32, f32) {
+        let img = ground_tile(256, 3, theme);
         let l: Vec<f32> = img.pixels.iter().map(|p| lum(*p)).collect();
         let mean = l.iter().sum::<f32>() / l.len() as f32;
         let var = l.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / l.len() as f32;
-        assert!(
-            (mean - lum(Look::GROUND)).abs() <= 6.0,
-            "mean {mean} vs {}",
-            lum(Look::GROUND)
-        );
-        assert!(var.sqrt() >= 4.0, "std {}", var.sqrt());
+        (mean, var.sqrt())
+    }
+
+    fn assert_fast(theme: Theme) {
+        let t = std::time::Instant::now();
+        let _ = ground_tile(1024, 3, theme);
+        let ms = t.elapsed().as_millis();
+        eprintln!("ground_tile(1024, {theme:?}) took {ms} ms");
+        assert!(ms < 50, "{ms} ms");
+    }
+
+    #[test]
+    fn ground_tile_is_the_same_for_the_same_seed() {
+        assert_seeded(DARK);
+    }
+
+    #[test]
+    fn light_tile_is_the_same_for_the_same_seed() {
+        assert_seeded(LIGHT);
+    }
+
+    #[test]
+    fn ground_tile_wraps() {
+        assert_wraps(DARK);
+    }
+
+    #[test]
+    fn light_tile_wraps() {
+        assert_wraps(LIGHT);
+    }
+
+    #[test]
+    fn ground_is_dark_with_visible_pores() {
+        let (mean, std) = mean_and_std(DARK);
+        let ground = lum(Look::DARK.ground);
+        assert!((mean - ground).abs() <= 6.0, "mean {mean} vs {ground}");
+        assert!(std >= 4.0, "std {std}");
+    }
+
+    #[test]
+    fn light_ground_is_light_with_visible_pores() {
+        let (mean, std) = mean_and_std(LIGHT);
+        let ground = lum(Look::LIGHT.ground);
+        assert!(mean >= 200.0, "mean {mean}");
+        assert!((mean - ground).abs() <= 8.0, "mean {mean} vs {ground}");
+        assert!(std >= 4.0, "std {std}");
     }
 
     #[test]
     fn text_meets_aa_on_the_lightest_ground() {
         for px in [256, 512, 1024] {
             let under = lightest_under_glass(px);
-            assert!(contrast(Look::TEXT, under) >= 4.5, "px {px}");
+            assert!(contrast(Look::DARK.text, under) >= 4.5, "px {px}");
             assert!(
-                contrast(Look::MUTED, under) >= 4.5,
+                contrast(Look::DARK.muted, under) >= 4.5,
                 "px {px}: {}",
-                contrast(Look::MUTED, under)
+                contrast(Look::DARK.muted, under)
             );
         }
     }
 
     #[test]
+    fn light_text_reaches_aa_over_the_darkest_ground() {
+        let l = &Look::LIGHT;
+        let p = crate::theme::palette(LIGHT);
+        for px in [256, 512, 1024] {
+            let under = darkest_under_glass(px);
+            for (name, c) in [
+                ("text", l.text),
+                ("body", l.body),
+                ("muted", l.muted),
+                ("ok", l.ok),
+                ("warn", l.warn),
+            ] {
+                let ratio = contrast(c, under);
+                assert!(ratio >= 4.5, "px {px}: {name} is {ratio:.2}");
+            }
+        }
+        for (name, c, fill) in [("ok", l.ok, l.ok_fill), ("warn", l.warn, l.warn_fill)] {
+            let ratio = contrast(c, fill);
+            assert!(ratio >= 4.5, "{name} on its fill is {ratio:.2}");
+        }
+        for (fill, text) in [
+            (p.text_tag, p.on_text_tag),
+            (p.texture_tag, p.on_texture_tag),
+            (p.audio_tag, p.on_audio_tag),
+            (p.model_tag, p.on_model_tag),
+        ] {
+            let ratio = contrast(text, fill);
+            assert!(ratio >= 4.5, "tag {text:?} on {fill:?} is {ratio:.2}");
+        }
+        assert!(contrast(l.on_action, l.action) >= 4.5);
+    }
+
+    #[test]
     fn juice_alphas_are_stroke_ten_percent_and_fill_a_quarter_percent() {
         let px = 512;
-        let cell_centre = juice_alpha(px, 0.5 * px as f32 / 18.0, 0.5 * px as f32 / 11.0);
+        let cell_centre = juice_alpha(
+            px,
+            0.5 * px as f32 / 18.0,
+            0.5 * px as f32 / 11.0,
+            JUICE_LAYER,
+        );
         assert!((cell_centre - 0.0025).abs() < 1e-6, "fill {cell_centre}");
         let peak = (0..px * px)
-            .map(|i| juice_alpha(px, (i % px) as f32 + 0.5, (i / px) as f32 + 0.5))
+            .map(|i| {
+                juice_alpha(
+                    px,
+                    (i % px) as f32 + 0.5,
+                    (i / px) as f32 + 0.5,
+                    JUICE_LAYER,
+                )
+            })
             .fold(0.0_f32, f32::max);
         assert!((0.085..=0.10 + 1e-6).contains(&peak), "stroke {peak}");
     }
 
     #[test]
     fn glass_on_ground_is_the_glass_over_the_ground() {
-        let a = f32::from(Look::GLASS.a()) / 255.0;
-        let mix = |g: u8, b: u8| (f32::from(g) + f32::from(b) * (1.0 - a)).round() as u8;
-        let (g, b) = (Look::GLASS, Look::GROUND);
-        assert_eq!(
-            Look::GLASS_ON_GROUND,
-            Color32::from_rgb(mix(g.r(), b.r()), mix(g.g(), b.g()), mix(g.b(), b.b()))
-        );
+        for t in [Look::DARK, Look::LIGHT] {
+            let a = f32::from(t.glass.a()) / 255.0;
+            let mix = |g: u8, b: u8| (f32::from(g) + f32::from(b) * (1.0 - a)).round() as u8;
+            let (g, b) = (t.glass, t.ground);
+            assert_eq!(
+                t.glass_on_ground,
+                Color32::from_rgb(mix(g.r(), b.r()), mix(g.g(), b.g()), mix(g.b(), b.b()))
+            );
+        }
     }
 
     #[test]
-    fn grain_tile_is_seeded_and_five_percent() {
-        let g = grain_tile(64, 1);
-        assert_eq!(g.pixels, grain_tile(64, 1).pixels);
-        assert_ne!(g.pixels, grain_tile(64, 2).pixels);
-        assert!(g.pixels.iter().all(|p| p.a() == 13));
+    fn light_tokens_are_the_mockup_values() {
+        let l = Look::LIGHT;
+        // `want` is unmultiplied; the token is premultiplied
+        let close = |c: Color32, want: [u8; 4]| {
+            let a = f32::from(want[3]) / 255.0;
+            let pre = want.map(|v| f32::from(v) * a);
+            let got = c.to_array();
+            assert_eq!(got[3], want[3], "{got:?} vs {want:?}");
+            assert!(
+                got.iter()
+                    .zip(pre)
+                    .take(3)
+                    .all(|(g, w)| (f32::from(*g) - w).abs() <= 0.5),
+                "{got:?} vs {want:?}"
+            );
+        };
+        close(l.glass, [246, 246, 248, 179]);
+        close(l.window_glass, [246, 246, 248, 209]);
+        close(l.edge, [0, 0, 0, 26]);
+        close(l.edge_strong, [0, 0, 0, 41]);
+        close(l.top_line, [255, 255, 255, 191]);
+        close(l.rule, [0, 0, 0, 20]);
+        close(l.well, [0, 0, 0, 11]);
+        close(l.selected, [255, 255, 255, 217]);
+        close(l.quiet, [255, 255, 255, 140]);
+        // the chips' fills are their tints over the glass on the ground
+        for (fill, tint) in [
+            (l.ok_fill, [0x2F_u8, 0x6B, 0x34, 28]),
+            (l.warn_fill, [160, 110, 0, 33]),
+        ] {
+            let a = f32::from(tint[3]) / 255.0;
+            let base = l.glass_on_ground.to_array();
+            for c in 0..3 {
+                let want = f32::from(tint[c]) * a + f32::from(base[c]) * (1.0 - a);
+                assert!(
+                    (f32::from(fill.to_array()[c]) - want).abs() <= 0.5,
+                    "{fill:?}"
+                );
+            }
+            assert_eq!(fill.a(), 255);
+        }
+        assert_eq!(Look::of(LIGHT), &Look::LIGHT);
+        assert_eq!(Look::of(DARK), &Look::DARK);
+    }
+
+    #[test]
+    fn grain_tile_is_seeded_and_five_percent_in_dark_four_in_light() {
+        for (theme, alpha) in [(DARK, 13), (LIGHT, 10)] {
+            let g = grain_tile(64, 1, theme);
+            assert_eq!(g.pixels, grain_tile(64, 1, theme).pixels);
+            assert_ne!(g.pixels, grain_tile(64, 2, theme).pixels);
+            assert!(g.pixels.iter().all(|p| p.a() == alpha));
+        }
     }
 
     #[test]
     #[ignore = "timing; run in release"]
     fn ground_tile_is_fast() {
-        let t = std::time::Instant::now();
-        let _ = ground_tile(1024, 3);
-        let ms = t.elapsed().as_millis();
-        eprintln!("ground_tile(1024) took {ms} ms");
-        assert!(ms < 50, "{ms} ms");
+        assert_fast(DARK);
+    }
+
+    #[test]
+    #[ignore = "timing; run in release"]
+    fn light_tile_is_fast() {
+        assert_fast(LIGHT);
     }
 }

@@ -210,7 +210,7 @@ fn frame(rect: egui::Rect, state: StepState, dark: bool, p: &Palette) -> Shape {
         StepState::Current => egui::epaint::RectShape::new(
             rect,
             corner,
-            Look::GLASS_ON_GROUND,
+            Look::DARK.glass_on_ground,
             Stroke::new(1.0, Color32::from_white_alpha(56)),
             egui::StrokeKind::Inside,
         )
@@ -218,7 +218,7 @@ fn frame(rect: egui::Rect, state: StepState, dark: bool, p: &Palette) -> Shape {
         StepState::Done => Shape::rect_stroke(
             rect,
             corner,
-            Stroke::new(1.0, Look::EDGE),
+            Stroke::new(1.0, Look::DARK.edge),
             egui::StrokeKind::Inside,
         ),
         StepState::Later => Shape::Vec(Shape::dashed_line(
@@ -549,7 +549,7 @@ fn header(ui: &mut Ui, p: &Palette, dark: bool, n: usize, step: &PathStep) {
             let (disc, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::hover());
             let ink = if current {
                 let (fill, ink) = if dark {
-                    (Look::ACTION, Look::ON_ACTION)
+                    (Look::DARK.action, Look::DARK.on_action)
                 } else {
                     (p.primary, p.on_primary)
                 };
@@ -1619,7 +1619,7 @@ mod tests {
         assert_eq!(step_holding(&h, "You are here"), 2);
         assert_eq!(step_holding(&h, "Done"), 1);
         let glass = h.output().shapes.iter().any(|s| match &s.shape {
-            egui::epaint::Shape::Rect(r) => r.fill == crate::look::Look::GLASS_ON_GROUND,
+            egui::epaint::Shape::Rect(r) => r.fill == crate::look::Look::DARK.glass_on_ground,
             _ => false,
         });
         assert!(!glass, "no raised glass in light");

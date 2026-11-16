@@ -50,50 +50,56 @@ const fn grey(v: u8) -> Color32 {
 /// The palette of `theme`.
 pub fn palette(theme: Theme) -> Palette {
     match theme {
-        Theme::Light => Palette {
-            surface: grey(0xF9),
-            container_lowest: grey(0xFF),
-            container_low: grey(0xF3),
-            container: grey(0xEE),
-            container_high: grey(0xE8),
-            container_highest: grey(0xE2),
-            checker: [grey(0xFF), grey(0xCC)],
-            on_surface: grey(0x1B),
-            on_surface_variant: grey(0x47),
-            outline: grey(0x77),
-            outline_variant: grey(0xC6),
-            primary: grey(0x1B),
-            on_primary: grey(0xFF),
-            error: Color32::from_rgb(0xBA, 0x1A, 0x1A),
-            warn: Color32::from_rgb(0x7A, 0x54, 0x00),
-            ok: Color32::from_rgb(0x2B, 0x67, 0x2D),
-            text_tag: Color32::from_rgb(0xD6, 0xE3, 0xFF),
-            on_text_tag: Color32::from_rgb(0x00, 0x45, 0x8F),
-            texture_tag: Color32::from_rgb(0xFF, 0xDD, 0xB8),
-            on_texture_tag: Color32::from_rgb(0x6A, 0x38, 0x00),
-            audio_tag: Color32::from_rgb(0xEA, 0xDD, 0xFF),
-            on_audio_tag: Color32::from_rgb(0x4F, 0x37, 0x8B),
-            model_tag: Color32::from_rgb(0xC4, 0xEE, 0xD0),
-            on_model_tag: Color32::from_rgb(0x0F, 0x52, 0x2E),
-        },
+        Theme::Light => {
+            let l = &Look::LIGHT;
+            Palette {
+                // as in dark: the ground and the glass frames draw the surfaces; wells sink as a
+                // black veil, the steps up are white veils (quiet buttons, selected rows), since
+                // black steps would take muted text below AA over the darkest ground
+                surface: Color32::TRANSPARENT,
+                container_lowest: l.well,
+                container_low: l.glass,
+                container: Color32::from_white_alpha(77),
+                container_high: l.quiet,
+                container_highest: l.selected,
+                checker: [grey(0xFF), grey(0xCC)],
+                on_surface: l.text,
+                on_surface_variant: l.muted,
+                outline: grey(0x6A),
+                outline_variant: l.edge,
+                primary: l.action,
+                on_primary: l.on_action,
+                error: Color32::from_rgb(0xBA, 0x1A, 0x1A),
+                warn: l.warn,
+                ok: l.ok,
+                text_tag: Color32::from_rgb(0xDC, 0xE4, 0xF2),
+                on_text_tag: Color32::from_rgb(0x24, 0x40, 0x6E),
+                texture_tag: Color32::from_rgb(0xF0, 0xE3, 0xD2),
+                on_texture_tag: Color32::from_rgb(0x6A, 0x43, 0x18),
+                audio_tag: Color32::from_rgb(0xE6, 0xDE, 0xF4),
+                on_audio_tag: Color32::from_rgb(0x4A, 0x2F, 0x78),
+                model_tag: Color32::from_rgb(0xD9, 0xED, 0xDE),
+                on_model_tag: Color32::from_rgb(0x23, 0x52, 0x32),
+            }
+        }
         Theme::Dark => Palette {
             // the ground and the glass frames draw the surfaces; the steps are white veils
             surface: Color32::TRANSPARENT,
             container_lowest: Color32::from_black_alpha(80),
-            container_low: Look::GLASS,
+            container_low: Look::DARK.glass,
             container: Color32::from_white_alpha(10),
             container_high: Color32::from_white_alpha(18),
             container_highest: Color32::from_white_alpha(28),
             checker: [Color32::from_white_alpha(18), Color32::from_white_alpha(28)],
-            on_surface: Look::TEXT,
-            on_surface_variant: Look::MUTED,
+            on_surface: Look::DARK.text,
+            on_surface_variant: Look::DARK.muted,
             outline: grey(0x91),
-            outline_variant: Look::EDGE,
-            primary: Look::ACTION,
-            on_primary: Look::ON_ACTION,
+            outline_variant: Look::DARK.edge,
+            primary: Look::DARK.action,
+            on_primary: Look::DARK.on_action,
             error: Color32::from_rgb(0xFF, 0xB4, 0xAB),
-            warn: Look::WARN,
-            ok: Look::OK,
+            warn: Look::DARK.warn,
+            ok: Look::DARK.ok,
             text_tag: Color32::from_rgb(0x00, 0x45, 0x8F),
             on_text_tag: Color32::from_rgb(0xD6, 0xE3, 0xFF),
             texture_tag: Color32::from_rgb(0x6A, 0x38, 0x00),
@@ -118,13 +124,15 @@ pub fn style(theme: Theme) -> egui::Style {
         Theme::Light => egui::Visuals::light(),
         Theme::Dark => egui::Visuals::dark(),
     };
-    v.panel_fill = p.surface;
-    // dark: the glass frames draw panels; popups, menus and windows need an opaque fill
-    v.window_fill = if theme == Theme::Dark {
-        Look::GLASS_ON_GROUND
+    // the glass frames draw panels over the ground; until light draws the ground, its panels
+    // keep an opaque ground fill
+    v.panel_fill = if theme == Theme::Dark {
+        p.surface
     } else {
-        p.container_high
+        Look::LIGHT.ground
     };
+    // popups, menus and windows need an opaque fill
+    v.window_fill = Look::of(theme).glass_on_ground;
     v.window_stroke = Stroke::NONE;
     v.window_corner_radius = CornerRadius::same(28);
     v.window_shadow = Shadow {
@@ -410,13 +418,9 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    /// Light is strictly grey; the dark look's tones lean at most slightly cool.
+    /// The looks' tones lean at most slightly cool.
     fn grey(c: Color32) -> bool {
         c.r().abs_diff(c.b()).max(c.g().abs_diff(c.b())) <= 12
-    }
-
-    fn strictly_grey(c: Color32) -> bool {
-        c.r() == c.g() && c.g() == c.b()
     }
 
     /// A translucent (premultiplied) veil composited over an opaque colour.
@@ -444,15 +448,17 @@ mod tests {
                 p.container_highest,
             ];
             let texts = [p.on_surface, p.on_surface_variant, p.error, p.warn, p.ok];
-            // a translucent veil is measured over the worst case: the lightest ground pixel
-            // under the glass
-            let under = crate::look::worst_case::lightest_under_glass(1024);
+            // a translucent veil is measured over the worst case: the ground pixel closest to
+            // the text (lightest in dark, darkest in light) under the glass; a transparent
+            // surface is that glass itself
+            let under = crate::look::worst_case::under_glass(theme);
+            let over = |surface: Color32| match surface.a() {
+                255 => surface,
+                0 => under,
+                _ => veil_over(surface, under),
+            };
             for surface in surfaces {
-                let surface = if surface.a() == 255 || surface.a() == 0 {
-                    surface
-                } else {
-                    veil_over(surface, under)
-                };
+                let surface = over(surface);
                 for text in texts {
                     let ratio = contrast(text, surface);
                     assert!(
@@ -468,7 +474,7 @@ mod tests {
             }
             // the selected row and segment are filled with primary: a state that must show
             for surface in [p.surface, p.container_low] {
-                let ratio = contrast(p.primary, surface);
+                let ratio = contrast(p.primary, over(surface));
                 assert!(
                     ratio >= 3.0,
                     "{theme:?}: selection on {surface:?} is {ratio:.2}"
@@ -497,12 +503,7 @@ mod tests {
                 p.primary,
                 p.on_primary,
             ] {
-                let ok = if theme == Theme::Light {
-                    strictly_grey(c)
-                } else {
-                    grey(c)
-                };
-                assert!(ok, "{theme:?}: {c:?} has a hue");
+                assert!(grey(c), "{theme:?}: {c:?} has a hue");
             }
             let v = style(theme).visuals;
             assert_eq!(v.dark_mode, theme == Theme::Dark);
@@ -523,60 +524,73 @@ mod tests {
                 w.active.weak_bg_fill,
                 w.open.weak_bg_fill,
             ] {
-                let ok = if theme == Theme::Light {
-                    strictly_grey(c)
-                } else {
-                    grey(c)
-                };
-                assert!(ok, "{theme:?}: style colour {c:?} has a hue");
+                assert!(grey(c), "{theme:?}: style colour {c:?} has a hue");
             }
             assert_eq!(v.error_fg_color, p.error);
             assert_eq!(v.warn_fg_color, p.warn);
         }
     }
 
+    /// The palette roles that come straight from the look's tokens.
+    fn assert_maps_the_tokens(theme: Theme) {
+        let p = palette(theme);
+        let t = Look::of(theme);
+        assert_eq!(p.surface, Color32::TRANSPARENT);
+        assert_eq!(p.container_low, t.glass);
+        assert_eq!(p.on_surface, t.text);
+        assert_eq!(p.on_surface_variant, t.muted);
+        assert_eq!(p.primary, t.action);
+        assert_eq!(p.on_primary, t.on_action);
+        assert_eq!(p.ok, t.ok);
+        assert_eq!(p.warn, t.warn);
+        assert_eq!(p.outline_variant, t.edge);
+        let v = style(theme).visuals;
+        assert_eq!(v.window_fill, t.glass_on_ground);
+        assert_eq!(v.override_text_color, None);
+    }
+
     #[test]
     fn dark_palette_comes_from_the_look() {
-        let p = palette(Theme::Dark);
-        assert_eq!(p.surface, Color32::TRANSPARENT);
-        assert_eq!(p.container_low, Look::GLASS);
-        assert_eq!(p.on_surface, Look::TEXT);
-        assert_eq!(p.on_surface_variant, Look::MUTED);
-        assert_eq!(p.primary, Look::ACTION);
-        assert_eq!(p.on_primary, Look::ON_ACTION);
-        assert_eq!(p.ok, Look::OK);
-        assert_eq!(p.warn, Look::WARN);
-        assert_eq!(p.outline_variant, Look::EDGE);
+        assert_maps_the_tokens(Theme::Dark);
         let v = style(Theme::Dark).visuals;
         assert_eq!(v.panel_fill, Color32::TRANSPARENT);
-        assert_eq!(v.window_fill, Look::GLASS_ON_GROUND);
-        assert_eq!(v.override_text_color, None);
         assert_eq!(v.selection.bg_fill, Color32::from_white_alpha(28));
     }
 
     #[test]
-    fn light_style_is_unchanged() {
+    fn light_palette_maps_the_tokens() {
+        assert_maps_the_tokens(Theme::Light);
         let p = palette(Theme::Light);
-        let g = |v: u8| Color32::from_rgb(v, v, v);
-        assert_eq!(
-            [
-                p.surface,
-                p.container_low,
-                p.container_high,
-                p.on_surface,
-                p.on_surface_variant
-            ],
-            [g(0xF9), g(0xF3), g(0xE8), g(0x1B), g(0x47)]
-        );
+        let l = &Look::LIGHT;
+        assert_eq!(p.container_lowest, l.well);
+        assert_eq!(p.container_high, l.quiet);
+        assert_eq!(p.container_highest, l.selected);
+        // the steps rise as white veils, each denser than the one below
+        let steps = [p.container, p.container_high, p.container_highest];
+        for step in steps {
+            let [r, g, b, a] = step.to_array();
+            assert!(r == a && g == a && b == a, "{step:?} is not a white veil");
+        }
+        assert!(steps.windows(2).all(|w| w[0].a() < w[1].a()));
         let v = style(Theme::Light).visuals;
-        assert_eq!(v.panel_fill, g(0xF9));
-        assert_eq!(v.window_fill, g(0xE8));
-        assert_eq!(v.selection.bg_fill, g(0xE2));
-        assert_eq!(v.widgets.inactive.weak_bg_fill, g(0xE8));
-        assert_eq!(v.widgets.hovered.weak_bg_fill, g(0xE2));
-        assert_eq!(v.widgets.noninteractive.fg_stroke.color, g(0x1B));
-        assert_eq!(v.weak_text_color, Some(g(0x47)));
-        assert_eq!(v.extreme_bg_color, g(0xFF));
+        assert_eq!(v.selection.bg_fill, l.selected);
+        assert_eq!(v.text_edit_bg_color, Some(l.well));
+        let tags = [
+            (p.text_tag, p.on_text_tag),
+            (p.texture_tag, p.on_texture_tag),
+            (p.audio_tag, p.on_audio_tag),
+            (p.model_tag, p.on_model_tag),
+        ];
+        let rgb = |c: Color32| u32::from_be_bytes([0, c.r(), c.g(), c.b()]);
+        assert_eq!(
+            tags.map(|(fill, text)| (rgb(fill), rgb(text))),
+            [
+                (0xDCE4F2, 0x24406E),
+                (0xF0E3D2, 0x6A4318),
+                (0xE6DEF4, 0x4A2F78),
+                (0xD9EDDE, 0x235232),
+            ]
+        );
     }
 
     /// The scroll bar's handle as it rests (not hovered), in `style`.
@@ -599,7 +613,10 @@ mod tests {
     fn dark_scroll_bars_show_over_the_glass() {
         let st = style(Theme::Dark);
         let under = crate::look::worst_case::lightest_under_glass(1024);
-        for glass in [Look::GLASS_ON_GROUND, veil_over(Look::GLASS, under)] {
+        for glass in [
+            Look::DARK.glass_on_ground,
+            veil_over(Look::DARK.glass, under),
+        ] {
             let handle = veil_over(resting_handle(&st), glass);
             let ratio = contrast(handle, glass);
             assert!(ratio >= 3.0, "handle on {glass:?} is {ratio:.2}");

@@ -22,24 +22,33 @@ pub(super) enum Glass {
 
 /// The frame of a glass surface: fill, edge, radius, shadow and the margin of today's frame there.
 pub(super) fn glass(kind: Glass) -> Frame {
-    let (radius, (x, y, blur, alpha), margin) = match kind {
-        Glass::Panel => (Look::PANEL_RADIUS, Look::PANEL_SHADOW, Margin::same(8)),
+    let (radius, (x, y, blur, alpha, colour), margin) = match kind {
+        Glass::Panel => (Look::PANEL_RADIUS, Look::DARK.panel_shadow, Margin::same(8)),
         Glass::Bar => (
             Look::BAR_RADIUS,
-            Look::PANEL_SHADOW,
+            Look::DARK.panel_shadow,
             Margin::symmetric(16, 10),
         ),
-        Glass::Window => (Look::PANEL_RADIUS, Look::WINDOW_SHADOW, Margin::same(16)),
+        Glass::Window => (
+            Look::PANEL_RADIUS,
+            Look::DARK.window_shadow,
+            Margin::same(16),
+        ),
     };
     Frame::new()
-        .fill(Look::GLASS)
-        .stroke(Stroke::new(1.0, Look::EDGE))
+        .fill(Look::DARK.glass)
+        .stroke(Stroke::new(1.0, Look::DARK.edge))
         .corner_radius(radius)
         .shadow(Shadow {
             offset: [x as i8, y as i8],
             blur: blur as u8,
             spread: 0,
-            color: Color32::from_black_alpha((alpha * 255.0).round() as u8),
+            color: Color32::from_rgba_unmultiplied(
+                colour.r(),
+                colour.g(),
+                colour.b(),
+                (alpha * 255.0).round() as u8,
+            ),
         })
         .inner_margin(margin)
 }
@@ -100,7 +109,12 @@ fn tile_texture(
 
 /// The ground texture for the current pixel density.
 pub(super) fn ground_texture(ctx: &Context) -> TextureHandle {
-    tile_texture(ctx, "citrus-ground", look::ground_tile, look::GROUND_SEED)
+    tile_texture(
+        ctx,
+        "citrus-ground",
+        |px, seed| look::ground_tile(px, seed, egui::Theme::Dark),
+        look::GROUND_SEED,
+    )
 }
 
 /// Draws `tile` over `rect` on a grid of `size`-point cells that starts at `origin`, so the tiles
@@ -168,7 +182,12 @@ pub(super) fn paint_ground(ctx: &Context) {
 
 /// Lays the grain tile over `rect` at 5 %, clipped to it, on the screen's tile grid. Panels and bars call this.
 pub(super) fn grain(ui: &Ui, rect: Rect) {
-    let tile = tile_texture(ui.ctx(), "citrus-grain", look::grain_tile, GRAIN_SEED);
+    let tile = tile_texture(
+        ui.ctx(),
+        "citrus-grain",
+        |px, seed| look::grain_tile(px, seed, egui::Theme::Dark),
+        GRAIN_SEED,
+    );
     let painter = ui.painter().with_clip_rect(rect);
     let origin = ui.ctx().content_rect().min;
     tile_over(
