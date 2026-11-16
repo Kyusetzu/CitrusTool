@@ -214,6 +214,8 @@ pub(super) struct PathLook {
     /// A chosen and an unchosen target row's fill and edge.
     pub target_on: (Color32, Color32),
     pub target_off: (Color32, Color32),
+    /// Whether an open card takes the next container tone, to stand out from its step.
+    pub card_lifts: bool,
 }
 
 impl PathLook {
@@ -229,6 +231,7 @@ impl PathLook {
                     Color32::from_white_alpha(102),
                 ),
                 target_off: (Color32::TRANSPARENT, Color32::from_white_alpha(31)),
+                card_lifts: false,
             },
             egui::Theme::Light => {
                 let l = &Look::LIGHT;
@@ -240,6 +243,7 @@ impl PathLook {
                     chip: l.well,
                     target_on: (l.selected, l.edge_strong),
                     target_off: (Color32::TRANSPARENT, l.edge),
+                    card_lifts: true,
                 }
             }
         }
@@ -326,7 +330,7 @@ fn contents(
     ui.add_space(12.0);
     let open = open.filter(|(open_at, _)| *open_at == at).map(|(_, a)| a);
     // light: the card takes the next container tone, so it stands out from its step
-    let card_palette = if ui.visuals().dark_mode {
+    let card_palette = if !look.card_lifts {
         *p
     } else {
         Palette {
@@ -996,6 +1000,25 @@ mod tests {
         assert!(h.state().confirm.is_none());
         assert!(matches!(&h.state().status,
             Some(crate::state::Status::Info(t)) if t.contains("restored")));
+    }
+
+    #[test]
+    fn the_undo_question_renders_in_light() {
+        let f = fixture();
+        changed_with_original(&f);
+        let mut h = read(&f);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, &undo_name())
+            .click();
+        h.run();
+        assert!(h.state().confirm.is_some(), "a question");
+        super::super::tests::to_light(&mut h);
+        super::super::tests::assert_reads_in_light(&h, &["Cancel"]);
+    }
+
+    #[test]
+    fn the_light_card_lifts_and_the_dark_one_does_not() {
+        assert!(super::PathLook::of(egui::Theme::Light).card_lifts);
+        assert!(!super::PathLook::of(egui::Theme::Dark).card_lifts);
     }
 
     #[test]

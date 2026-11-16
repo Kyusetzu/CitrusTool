@@ -1323,26 +1323,6 @@ fn info_side(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
     }
 }
 
-/// The colours of the spectrogram, from quiet to loud: readable in the dark look and in the
-/// light Material alike.
-fn ramp(p: &Palette) -> [egui::Color32; 3] {
-    // light: the tag's pale tone and white would blur the quieter half into the card, so the
-    // quiet end is a grey step and the middle lies halfway to the tag's dark tone
-    let light = p.on_surface.r() < 128;
-    if light {
-        [
-            p.container_high,
-            level_colour(
-                -crate::audio::SPECTRUM_RANGE_DB / 4.0,
-                [p.audio_tag, p.audio_tag, p.on_audio_tag],
-            ),
-            p.on_audio_tag,
-        ]
-    } else {
-        [p.container_lowest, p.audio_tag, p.on_audio_tag]
-    }
-}
-
 /// The levels the legend names.
 const LEGEND_DB: [i32; 5] = [-96, -72, -48, -24, 0];
 
@@ -1423,7 +1403,7 @@ fn spectra_view(
             .map(|(c, s)| {
                 ui.ctx().load_texture(
                     format!("audio-spectrum-{c}"),
-                    crate::audio::spectrum_image(s, log, ramp(p)),
+                    crate::audio::spectrum_image(s, log, p.spectrum_ramp()),
                     egui::TextureOptions::LINEAR,
                 )
             })
@@ -1505,13 +1485,15 @@ fn spectra_view(
                 time(at as usize, item.rate),
                 grouped(f.round() as usize)
             ));
-            painter.line_segment(
-                [
-                    egui::pos2(pos.x, rect.top()),
-                    egui::pos2(pos.x, rect.bottom()),
-                ],
-                egui::Stroke::new(1.0, p.marks().pointer),
-            );
+            let line = [
+                egui::pos2(pos.x, rect.top()),
+                egui::pos2(pos.x, rect.bottom()),
+            ];
+            let m = p.mark_colours();
+            if let Some(under) = m.pointer_under {
+                painter.line_segment(line, egui::Stroke::new(3.0, under));
+            }
+            painter.line_segment(line, egui::Stroke::new(1.0, m.pointer));
         }
         let label = format!("Spectrum, {}", names[c].to_ascii_lowercase());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &label));
@@ -1542,7 +1524,7 @@ fn legend(ui: &mut Ui, p: &Palette) {
             ui.painter().rect_filled(
                 rect,
                 egui::CornerRadius::same(3),
-                level_colour(db as f32, ramp(p)),
+                level_colour(db as f32, p.spectrum_ramp()),
             );
             ui.painter().rect_stroke(
                 rect,
@@ -1926,6 +1908,68 @@ mod tests {
             h.step();
         }
         panic!("the spectrum never came");
+    }
+
+    /// The colours of the vertical lines over the left spectrum while the pointer is on it.
+    fn pointer_lines(theme: egui::Theme) -> Vec<(f32, egui::Color32)> {
+        let f = fixture();
+        let mut h = town_expert(&f);
+        h.state_mut().theme = theme.into();
+        h.ctx.set_theme(theme);
+        h.state_mut().model_threads = true;
+        ctrl_tab(&mut h, false);
+        spectrum_done(&mut h).expect("a spectrum");
+        let spectrum = h.get_by_label("Spectrum, left").rect();
+        h.hover_at(spectrum.center());
+        h.run();
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::LineSegment {
+                    points: [a, b],
+                    stroke,
+                } if (a.x - spectrum.center().x).abs() < 1.0 && a.x == b.x => {
+                    Some((stroke.width, stroke.color))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_spectrum_pointer_is_white_over_black_in_light_only() {
+        let light = pointer_lines(egui::Theme::Light);
+        assert_eq!(
+            light,
+            [(3.0, egui::Color32::BLACK), (1.0, egui::Color32::WHITE)],
+            "{light:?}"
+        );
+        let dark = pointer_lines(egui::Theme::Dark);
+        let muted = crate::look::Look::DARK.muted;
+        assert_eq!(dark, [(1.0, muted)], "{dark:?}");
+    }
+
+    #[test]
+    fn the_question_about_other_tracks_renders_in_light() {
+        use super::super::tests::{assert_reads_in_light, to_light};
+        let f = fixture();
+        with_shop(&f);
+        let mut h = files_harness(&f);
+        h.set_size(eframe::egui::vec2(1440.0, 1200.0));
+        h.run();
+        h.get_by_label("shop.bcstm").click();
+        h.run();
+        let file = f.dir.path().join("piece.wav");
+        let c = citrustool_audio::testing::tone(20_000, 22_050, 500.0, 8000.0);
+        std::fs::write(&file, citrustool_audio::wav::write(22_050, &[c], None)).unwrap();
+        h.state_mut().audio_panes[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .pending_file = Some(file);
+        to_light(&mut h);
+        assert_reads_in_light(&h, &["goes into track 1", "Keep them", "Cancel"]);
     }
 
     #[test]

@@ -188,10 +188,7 @@ fn outline_panes(
     let painter = ui.painter_at(clip);
     for c in panes.iter().filter_map(|&i| corners.get(i)) {
         let [a, b, c_, d] = c.map(|c| image.min + egui::vec2(c[0], c[1]) * fit);
-        painter.add(egui::Shape::closed_line(
-            vec![a, b, d, c_],
-            egui::Stroke::new(2.0, p.primary),
-        ));
+        super::selection_box(&painter, p, vec![a, b, d, c_]);
     }
 }
 

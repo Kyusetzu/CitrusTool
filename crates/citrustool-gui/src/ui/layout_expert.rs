@@ -261,8 +261,9 @@ fn picture(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, max: egui::Vec2, sca
             outline(i, p.outline_variant, 1.0);
         }
     }
-    if let Some(i) = open.pane {
-        outline(i, p.primary, 2.0);
+    if let Some(c) = open.pane.and_then(|i| open.corners.get(i)) {
+        let [a, b, c_, d] = c.map(to_screen);
+        super::selection_box(&painter, p, vec![a, b, d, c_]);
     }
     if let (Some(pos), Some(drawing)) = (response.hover_pos(), open.drawing.clone()) {
         let at = (pos - rect.min) / fit;
@@ -706,7 +707,7 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
         egui::Stroke::new(
             if focused { 2.0 } else { 1.0 },
             if focused {
-                p.marks().focus
+                p.mark_colours().focus
             } else {
                 p.outline_variant
             },
@@ -745,7 +746,7 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
                 c + egui::vec2(0.0, 4.0),
                 c + egui::vec2(-4.0, 0.0),
             ],
-            p.marks().pointer,
+            p.mark_colours().keys,
             egui::Stroke::NONE,
         ));
     }
@@ -755,7 +756,7 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
             egui::pos2(x, rect.top() + 12.0),
             egui::pos2(x, rect.bottom() - 2.0),
         ],
-        egui::Stroke::new(2.0, p.marks().focus),
+        egui::Stroke::new(2.0, p.mark_colours().focus),
     );
 }
 
@@ -1434,6 +1435,52 @@ mod tests {
             h.run();
             assert_eq!(tab(&mut h), t);
             assert_reads_in_light(&h, &[t.label()]);
+        }
+    }
+
+    /// The widths and colours of the closed lines `h` draws.
+    fn closed_lines(h: &H) -> Vec<(f32, egui::Color32)> {
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Path(path) if path.closed => match path.stroke.color {
+                    egui::epaint::ColorMode::Solid(c) => Some((path.stroke.width, c)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_chosen_pane_box_has_an_under_line_on_black_and_white_in_both_themes() {
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            for background in [
+                crate::layout::Background::Black,
+                crate::layout::Background::White,
+            ] {
+                let f = fixture();
+                let mut h = expert(&f);
+                h.state_mut().theme = theme.into();
+                h.ctx.set_theme(theme);
+                {
+                    let open = pane(&mut h).open.as_mut().unwrap();
+                    open.pane = Some(0);
+                    open.background = background;
+                }
+                h.run();
+                let m = crate::theme::palette(theme).mark_colours();
+                let lines = closed_lines(&h);
+                assert!(
+                    lines.contains(&(4.0, m.selection_under)),
+                    "{theme:?} {background:?} {lines:?}"
+                );
+                assert!(
+                    lines.contains(&(2.0, m.selection)),
+                    "{theme:?} {background:?} {lines:?}"
+                );
+            }
         }
     }
 

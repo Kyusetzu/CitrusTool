@@ -1595,7 +1595,7 @@ fn plot(ui: &mut Ui, p: &Palette, line: &[[f32; 2]], name: &str) {
         .collect();
     painter.add(egui::Shape::line(
         points,
-        egui::Stroke::new(1.5, p.marks().focus),
+        egui::Stroke::new(1.5, p.mark_colours().focus),
     ));
 }
 
@@ -2019,7 +2019,7 @@ fn curve_middle(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
 /// The lines' strokes in turn: tone and, past the first, a dash, so they differ by more than
 /// colour; each is named at its end besides.
 fn line_style(p: &Palette, i: usize) -> (egui::Color32, bool) {
-    let tones = p.marks().curves;
+    let tones = p.mark_colours().curves;
     (tones[i % tones.len()], i % 2 == 1)
 }
 
@@ -2095,7 +2095,7 @@ fn plot_curves(
         painter.hline(
             inner.x_range(),
             y_of(0.0),
-            egui::Stroke::new(1.0, p.marks().zero),
+            egui::Stroke::new(1.0, p.mark_colours().zero),
         );
     }
     let degrees = !lines.is_empty() && lines.iter().all(|(n, _)| in_degrees(&tracks[*n].1));
@@ -2168,7 +2168,11 @@ fn plot_curves(
     }
     let x = x_of(open.player.frame);
     if (inner.left()..=inner.right()).contains(&x) {
-        painter.vline(x, rect.y_range(), egui::Stroke::new(2.0, p.marks().frame));
+        painter.vline(
+            x,
+            rect.y_range(),
+            egui::Stroke::new(2.0, p.mark_colours().frame),
+        );
     }
 }
 
@@ -3141,7 +3145,6 @@ mod tests {
         h.run();
     }
 
-    /// The model file open in the expert view.
     #[test]
     fn every_view_renders_in_light() {
         use super::super::tests::{assert_reads_in_light, click_button, to_light};
@@ -3157,6 +3160,7 @@ mod tests {
         }
     }
 
+    /// The model file open in the expert view.
     fn scene(f: &super::super::tests::Fixture) -> H {
         let mut h = files_harness(f);
         open_file(&mut h);

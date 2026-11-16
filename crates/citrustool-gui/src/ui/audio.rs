@@ -338,7 +338,7 @@ pub(super) fn waveform(
                     egui::pos2(x_of(s), rect.top()),
                     egui::pos2(x_of(s), rect.bottom()),
                 ],
-                Stroke::new(2.0, p.marks().playhead),
+                Stroke::new(2.0, p.mark_colours().playhead),
             );
         }
     }
@@ -349,7 +349,7 @@ pub(super) fn waveform(
                     egui::pos2(x_of(s), rect.top()),
                     egui::pos2(x_of(s), rect.bottom()),
                 ],
-                Stroke::new(2.0, p.marks().loop_edge),
+                Stroke::new(2.0, p.mark_colours().loop_edge),
             );
         }
     }
@@ -359,7 +359,7 @@ pub(super) fn waveform(
                 egui::pos2(x_of(at), rect.top()),
                 egui::pos2(x_of(at), rect.bottom()),
             ],
-            Stroke::new(1.5, p.marks().playhead),
+            Stroke::new(1.5, p.mark_colours().playhead),
         );
     }
     if let Some(form) = form {
@@ -1039,22 +1039,26 @@ pub(super) mod tests {
             super::trim_shade(Theme::Dark),
             Color32::from_black_alpha(110)
         );
-        let light = super::trim_shade(Theme::Light);
-        // the cut part fades: the veil is light and takes contrast from the ink under it
-        let p = crate::theme::palette(Theme::Light);
-        let glass = crate::look::Look::LIGHT.glass_on_ground;
-        let k = 1.0 - f32::from(light.a()) / 255.0;
-        let mix = |v: u8, u: u8| (f32::from(v) * k + f32::from(u) * (1.0 - k)).round() as u8;
-        let ground = crate::look::Look::LIGHT.ground;
-        let ink = Color32::from_rgb(
-            mix(p.on_surface_variant.r(), ground.r()),
-            mix(p.on_surface_variant.g(), ground.g()),
-            mix(p.on_surface_variant.b(), ground.b()),
-        );
-        assert!(light.r() > 128, "{light:?}");
         assert!(
-            crate::look::contrast(ink, glass) < crate::look::contrast(p.on_surface_variant, glass)
+            super::trim_shade(Theme::Light).r() > 128,
+            "light fades, not darkens"
         );
+        // a premultiplied veil over an opaque colour
+        let over = |v: Color32, u: Color32| {
+            let k = 1.0 - f32::from(v.a()) / 255.0;
+            let m = |a: u8, b: u8| (f32::from(a) + f32::from(b) * k).round() as u8;
+            Color32::from_rgb(m(v.r(), u.r()), m(v.g(), u.g()), m(v.b(), u.b()))
+        };
+        // the trim lines still read over what they cut away, on either glass
+        for theme in [Theme::Dark, Theme::Light] {
+            let t = crate::look::Look::of(theme);
+            let line = crate::theme::palette(theme).mark_colours().playhead;
+            for glass in [t.glass, t.window_glass] {
+                let bg = over(super::trim_shade(theme), over(glass, t.ground));
+                let c = crate::look::contrast(line, bg);
+                assert!(c >= 3.0, "{theme:?}: {c:.2}");
+            }
+        }
     }
 
     /// The fixture's project with the audio sample's files in it.

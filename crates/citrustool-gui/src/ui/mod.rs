@@ -597,6 +597,20 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
     });
 }
 
+/// The box around a chosen part of a picture: a wide contrasting line under the thin one, so
+/// it shows on black and on white pictures alike.
+pub(crate) fn selection_box(painter: &egui::Painter, p: &Palette, points: Vec<egui::Pos2>) {
+    let m = p.mark_colours();
+    painter.add(egui::Shape::closed_line(
+        points.clone(),
+        Stroke::new(4.0, m.selection_under),
+    ));
+    painter.add(egui::Shape::closed_line(
+        points,
+        Stroke::new(2.0, m.selection),
+    ));
+}
+
 /// The line between a bar and the view under it: the glass edge in dark, the lighter rule
 /// between rows in light (the edge reads too hard inside the light glass).
 fn rule(ui: &mut Ui) {
@@ -741,7 +755,9 @@ pub(crate) mod tests {
             d.glass,
             d.window_glass,
             d.glass_on_ground,
+            d.edge,
             d.edge_strong,
+            d.well,
             d.rule,
             d.selected,
             d.quiet,

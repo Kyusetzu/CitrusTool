@@ -112,18 +112,26 @@ pub fn palette(theme: Theme) -> Palette {
     }
 }
 
-/// The colours views draw marks with over their glass and plot wells: lines and frames, not
-/// fills. Each reads at 3:1 at least on both glasses in both looks.
+/// The colours views draw marks with over their glass, plot wells and pictures: lines and
+/// frames, not fills. Each reads at 3:1 at least on what it is drawn over, in both looks.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Marks {
+pub struct MarkColours {
     /// The playhead and the trim lines over a waveform.
     pub playhead: Color32,
     /// The loop's lines over a waveform.
     pub loop_edge: Color32,
     /// A focus frame, the playhead on a timeline, a plotted line.
     pub focus: Color32,
-    /// The line under the pointer, a key's mark.
+    /// The line under the pointer over a spectrum, and the wider line drawn under it, if any
+    /// (light: the spectrum's loud end is as dark as the muted ink).
     pub pointer: Color32,
+    pub pointer_under: Option<Color32>,
+    /// A key's mark on a timeline.
+    pub keys: Color32,
+    /// The box around a chosen part of a picture, and the wider line under it that keeps it
+    /// seen on black and on white.
+    pub selection: Color32,
+    pub selection_under: Color32,
     /// The curves of an animation, in their order.
     pub curves: [Color32; 3],
     /// The frame shown on the curves.
@@ -133,16 +141,48 @@ pub struct Marks {
 }
 
 impl Palette {
-    /// The marks drawn in this palette.
-    pub fn marks(&self) -> Marks {
-        Marks {
+    /// The mark colours of this palette.
+    pub fn mark_colours(&self) -> MarkColours {
+        let light = self.on_surface.r() < 128;
+        MarkColours {
             playhead: self.on_surface,
             loop_edge: self.on_audio_tag,
             focus: self.primary,
-            pointer: self.on_surface_variant,
+            pointer: if light {
+                Color32::WHITE
+            } else {
+                self.on_surface_variant
+            },
+            pointer_under: light.then_some(Color32::BLACK),
+            keys: self.on_surface_variant,
+            selection: self.primary,
+            selection_under: if light {
+                Color32::WHITE
+            } else {
+                Color32::BLACK
+            },
             curves: [self.on_surface, self.primary, self.on_surface_variant],
             frame: self.ok,
             zero: self.outline,
+        }
+    }
+
+    /// The spectrum's colours from quiet to loud.
+    pub fn spectrum_ramp(&self) -> [Color32; 3] {
+        // light: the tag's pale tone and white would blur the quieter half into the card, so the
+        // quiet end is a grey step and the middle lies halfway to the tag's dark tone
+        let light = self.on_surface.r() < 128;
+        if light {
+            [
+                self.container_high,
+                crate::audio::level_colour(
+                    -crate::audio::SPECTRUM_RANGE_DB / 4.0,
+                    [self.audio_tag, self.audio_tag, self.on_audio_tag],
+                ),
+                self.on_audio_tag,
+            ]
+        } else {
+            [self.container_lowest, self.audio_tag, self.on_audio_tag]
         }
     }
 }
@@ -490,6 +530,13 @@ mod tests {
 
     const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
 
+    /// Whether a line `over` a wider line `under` (if any) reads at 3:1 on `bg`.
+    fn line_reads(over: Color32, under: Option<Color32>, bg: Color32) -> f64 {
+        under.map_or(contrast(over, bg), |u| {
+            contrast(over, bg).max(contrast(u, bg))
+        })
+    }
+
     #[test]
     fn overlay_colours_read_in_both_themes() {
         for theme in THEMES {
@@ -503,19 +550,51 @@ mod tests {
                 under.push(veil_over(p.container_lowest, base));
                 under.push(veil_over(p.container_low, base));
             }
-            let m = p.marks();
-            let mut marks = vec![
-                ("playhead", m.playhead),
-                ("loop", m.loop_edge),
-                ("focus", m.focus),
-                ("pointer", m.pointer),
-                ("frame", m.frame),
-                ("zero", m.zero),
+            let m = p.mark_colours();
+            // the waveform's loop region, under the playhead, trim and loop lines
+            let looped: Vec<_> = under
+                .iter()
+                .map(|bg| veil_over(p.audio_tag.gamma_multiply(0.55), *bg))
+                .collect();
+            // the spectrum, under the pointer line: its quiet and loud ends. Light only, by the
+            // owner's ruling: the dark pointer keeps its muted tone (1.8:1 on the loud end)
+            let spectrum: Vec<_> = match theme {
+                Theme::Light => p
+                    .spectrum_ramp()
+                    .iter()
+                    .flat_map(|c| [veil_over(*c, panel), veil_over(*c, window)])
+                    .collect(),
+                Theme::Dark => Vec::new(),
+            };
+            let mut marks: Vec<(&str, Color32, Option<Color32>, Vec<Color32>)> = vec![
+                ("playhead", m.playhead, None, [&under[..], &looped].concat()),
+                ("loop", m.loop_edge, None, [&under[..], &looped].concat()),
+                ("focus", m.focus, None, under.clone()),
+                (
+                    "pointer",
+                    m.pointer,
+                    m.pointer_under,
+                    [&under[..], &spectrum].concat(),
+                ),
+                ("keys", m.keys, None, under.clone()),
+                ("frame", m.frame, None, under.clone()),
+                ("zero", m.zero, None, under.clone()),
+                (
+                    "selection",
+                    m.selection,
+                    Some(m.selection_under),
+                    // over a layout picture: its black, white and checker backgrounds
+                    [
+                        &[Color32::BLACK, Color32::WHITE][..],
+                        &p.checker.map(|c| veil_over(c, window)),
+                    ]
+                    .concat(),
+                ),
             ];
-            marks.extend(m.curves.iter().map(|c| ("curve", *c)));
-            for (name, mark) in marks {
-                for bg in &under {
-                    let c = contrast(mark, *bg);
+            marks.extend(m.curves.iter().map(|c| ("curve", *c, None, under.clone())));
+            for (name, mark, below, bgs) in marks {
+                for bg in bgs {
+                    let c = line_reads(mark, below, bg);
                     assert!(c >= 3.0, "{theme:?} {name} {mark:?} on {bg:?}: {c:.2}");
                 }
             }
@@ -530,20 +609,28 @@ mod tests {
     }
 
     #[test]
-    fn marks_keep_the_dark_colours() {
-        let p = palette(Theme::Dark);
-        let m = p.marks();
+    fn mark_colours_keep_the_dark_colours() {
+        let m = palette(Theme::Dark).mark_colours();
+        let d = Look::DARK;
+        assert_eq!(m.playhead, d.text);
+        assert_eq!(m.loop_edge, Color32::from_rgb(0xEA, 0xDD, 0xFF));
+        assert_eq!(m.focus, d.action);
+        assert_eq!((m.pointer, m.pointer_under), (d.muted, None));
+        assert_eq!(m.keys, d.muted);
+        assert_eq!(m.selection, d.action);
+        assert_eq!(m.frame, d.ok);
+        assert_eq!(m.zero, super::grey(0x91));
+        assert_eq!(m.curves, [d.text, d.action, d.muted]);
+    }
+
+    #[test]
+    fn the_light_pointer_is_white_over_black() {
+        let m = palette(Theme::Light).mark_colours();
         assert_eq!(
-            (m.playhead, m.loop_edge, m.focus, m.pointer, m.frame, m.zero),
-            (
-                p.on_surface,
-                p.on_audio_tag,
-                p.primary,
-                p.on_surface_variant,
-                p.ok,
-                p.outline
-            )
+            (m.pointer, m.pointer_under),
+            (Color32::WHITE, Some(Color32::BLACK))
         );
+        assert_eq!(m.selection_under, Color32::WHITE);
     }
 
     #[test]
