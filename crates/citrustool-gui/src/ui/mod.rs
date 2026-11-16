@@ -313,7 +313,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         if file_view.is_some() {
             filebar::bar(ui, state);
             ui.add_space(4.0);
-            ui.separator();
+            rule(ui);
             ui.add_space(8.0);
             single::view(ui, state);
         } else {
@@ -597,6 +597,17 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
     });
 }
 
+/// The line between a bar and the view under it: the glass edge in dark, the lighter rule
+/// between rows in light (the edge reads too hard inside the light glass).
+fn rule(ui: &mut Ui) {
+    ui.scope(|ui| {
+        if !ui.visuals().dark_mode {
+            ui.visuals_mut().widgets.noninteractive.bg_stroke.color = crate::look::Look::LIGHT.rule;
+        }
+        ui.separator();
+    });
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -692,6 +703,211 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Every colour `shapes` paint: fills, strokes and text, nested shapes included.
+    pub(crate) fn painted_colours(shapes: &[egui::epaint::ClippedShape]) -> Vec<Color32> {
+        use egui::epaint::{ColorMode, Shape};
+        fn walk(shape: &Shape, out: &mut Vec<Color32>) {
+            match shape {
+                Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                Shape::Rect(r) => out.extend([r.fill, r.stroke.color]),
+                Shape::Circle(c) => out.extend([c.fill, c.stroke.color]),
+                Shape::LineSegment { stroke, .. } => out.push(stroke.color),
+                Shape::Path(p) => {
+                    out.push(p.fill);
+                    if let ColorMode::Solid(c) = p.stroke.color {
+                        out.push(c);
+                    }
+                }
+                Shape::Text(t) => {
+                    out.extend(t.override_text_color);
+                    out.push(t.fallback_color);
+                    out.extend(t.galley.job.sections.iter().map(|s| s.format.color));
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+        out.retain(|c| *c != Color32::TRANSPARENT && *c != Color32::PLACEHOLDER);
+        out
+    }
+
+    /// The dark look's own inks and fills, which a light view must not paint.
+    fn dark_only() -> Vec<Color32> {
+        let d = crate::look::Look::DARK;
+        vec![
+            d.glass,
+            d.window_glass,
+            d.glass_on_ground,
+            d.edge_strong,
+            d.rule,
+            d.selected,
+            d.quiet,
+            d.raised,
+            d.text,
+            d.body,
+            d.muted,
+            d.action,
+        ]
+    }
+
+    /// Clicks the first button labelled `label` (a tab) and lets the view settle.
+    pub(crate) fn click_button(h: &mut Harness<'static, GuiState>, label: &str) {
+        h.query_all_by_role_and_label(egui::accesskit::Role::Button, label)
+            .next()
+            .unwrap_or_else(|| panic!("no button {label}"))
+            .click();
+        h.run();
+    }
+
+    /// Switches `h` to the light look and lets it settle.
+    pub(crate) fn to_light(h: &mut Harness<'static, GuiState>) {
+        h.state_mut().theme = egui::ThemePreference::Light;
+        h.ctx.set_theme(egui::Theme::Light);
+        h.run();
+    }
+
+    /// `h` draws in the light look: the light glass is on screen, no ink or fill of the dark
+    /// look is, and each of `labels` is shown.
+    pub(crate) fn assert_reads_in_light(h: &Harness<'static, GuiState>, labels: &[&str]) {
+        assert_eq!(h.ctx.theme(), egui::Theme::Light);
+        let colours = painted_colours(&h.output().shapes);
+        let light = crate::look::Look::LIGHT;
+        assert!(
+            colours
+                .iter()
+                .any(|c| [light.glass, light.window_glass, light.glass_on_ground].contains(c)),
+            "no light glass on screen"
+        );
+        let dark = dark_only();
+        let wrong: Vec<_> = colours.iter().filter(|c| dark.contains(c)).collect();
+        assert!(wrong.is_empty(), "dark colours in light: {wrong:?}");
+        for label in labels {
+            assert!(
+                h.query_all_by_label_contains(label).next().is_some(),
+                "{label} is not shown"
+            );
+        }
+    }
+
+    /// The colours of the long level lines in the Files view of a project in `theme`.
+    fn file_view_rules(theme: egui::Theme) -> Vec<Color32> {
+        let f = fixture();
+        let mut h = themed(state_at(&f, "project/"), theme);
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::LineSegment {
+                    points: [a, b],
+                    stroke,
+                } if a.y == b.y && (a.x - b.x).abs() > 300.0 => Some(stroke.color),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_file_bar_rule_is_the_rule_token_in_light_and_the_edge_in_dark() {
+        let light = file_view_rules(egui::Theme::Light);
+        assert!(light.contains(&crate::look::Look::LIGHT.rule), "{light:?}");
+        assert!(!light.contains(&crate::look::Look::LIGHT.edge), "{light:?}");
+        let dark = file_view_rules(egui::Theme::Dark);
+        assert!(dark.contains(&crate::look::Look::DARK.edge), "{dark:?}");
+    }
+
+    #[test]
+    fn every_view_renders_in_light() {
+        // explorer and file bar
+        let f = fixture();
+        let mut h = themed(state_at(&f, "project/"), egui::Theme::Light);
+        h.get_by_label("Files (F)").click();
+        h.run();
+        assert_reads_in_light(
+            &h,
+            &["Search files", "Only changes", "Choose a file on the left."],
+        );
+        // settings: every sheet
+        for sheet in crate::state::SHEETS {
+            let mut h = themed(state_at(&f, ".."), egui::Theme::Light);
+            h.state_mut().sheet = Some(sheet);
+            h.run();
+            assert_reads_in_light(&h, &[sheet.title()]);
+        }
+        // dialogs: the question before a mod replaces another
+        let az = tempfile::tempdir().unwrap();
+        let mut state = asked_to_replace(&f, az.path());
+        state.theme = egui::ThemePreference::Light;
+        let mut h = harness_sized(state, 0.25, eframe::egui::vec2(1440.0, 900.0));
+        h.ctx.set_theme(egui::Theme::Light);
+        h.run();
+        let text = h.state().confirm.clone().unwrap().text;
+        assert_reads_in_light(&h, &[&text]);
+    }
+
+    /// `state` in a 1440 x 900 GPU harness in the light look.
+    fn gpu_light(mut state: GuiState) -> Harness<'static, GuiState> {
+        state.theme = egui::ThemePreference::Light;
+        let mut h = Harness::builder()
+            .with_size(eframe::egui::vec2(1440.0, 900.0))
+            .with_step_dt(0.25)
+            .wgpu()
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::install_style(ctx, egui::ThemePreference::Light);
+            })
+            .build_ui_state(|ui, state: &mut GuiState| draw(ui, state), state);
+        h.ctx.set_theme(egui::Theme::Light);
+        h.run();
+        h
+    }
+
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_views_in_light() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let save = |h: &mut Harness<'static, GuiState>, name: &str| {
+            h.render()
+                .unwrap()
+                .save(dir.join(format!("stage8-light-{name}.png")))
+                .unwrap();
+        };
+        let files = |f: &Fixture| {
+            let mut h = gpu_light(state_at(f, "project/"));
+            h.get_by_label("Files (F)").click();
+            h.run();
+            h
+        };
+        // the path of a project
+        let f = fixture();
+        let mut h = gpu_light(state_at(&f, "project/"));
+        save(&mut h, "path");
+        // a text expert
+        super::text::tests::with_text(&f);
+        let mut h = files(&f);
+        super::text::tests::open_talk(&mut h);
+        click_button(&mut h, "Expert");
+        save(&mut h, "text-expert");
+        // an audio simple
+        let f = fixture();
+        super::audio::tests::with_audio(&f);
+        let mut h = files(&f);
+        h.get_by_label("town.bcstm").click();
+        h.run();
+        save(&mut h, "audio-simple");
+        // a model scene
+        let f = fixture();
+        super::model::tests::with_model(&f);
+        let mut h = files(&f);
+        super::model::tests::open_file(&mut h);
+        click_button(&mut h, "Expert");
+        click_button(&mut h, "Scene");
+        h.run();
+        save(&mut h, "model-scene");
     }
 
     /// The GUI at 1440 x 900 in `theme`.

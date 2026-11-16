@@ -248,13 +248,19 @@ pub(super) fn folder_list(ui: &mut Ui, state: &mut GuiState) {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), row), egui::Sense::click());
             ui.add_space(pitch - row);
-            // the selection shows by tone and outline; the only ink fill stays the primary action
+            // the selection shows by tone and outline; the only ink fill stays the primary action.
+            // Light: the white row carries the strong glass edge, an ink outline would be too hard
             if selected {
+                let edge = if ui.visuals().dark_mode {
+                    p.on_surface
+                } else {
+                    crate::look::Look::LIGHT.edge_strong
+                };
                 ui.painter().rect(
                     rect,
                     CornerRadius::same(12),
                     p.container_highest,
-                    Stroke::new(1.0, p.on_surface),
+                    Stroke::new(1.0, edge),
                     egui::StrokeKind::Inside,
                 );
             } else if response.hovered() {
@@ -326,6 +332,45 @@ pub(super) fn folder_list(ui: &mut Ui, state: &mut GuiState) {
 mod tests {
     use super::*;
     use citrustool::front::listing::{Entry, EntryKind};
+
+    /// The outline of the selected library row in `theme`.
+    fn selected_row_edge(theme: egui::Theme) -> Vec<egui::Color32> {
+        let f = super::super::tests::fixture();
+        let mut state = super::super::tests::state_at(&f, "project/");
+        state.theme = theme.into();
+        let mut h = super::super::tests::harness(state);
+        h.ctx.set_theme(theme);
+        h.run();
+        let fill = crate::theme::palette(theme).container_highest;
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Rect(r)
+                    if r.fill == fill && r.corner_radius == CornerRadius::same(12) =>
+                {
+                    Some(r.stroke.color)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_selected_row_has_the_glass_edge_in_light_and_ink_in_dark() {
+        let light = selected_row_edge(egui::Theme::Light);
+        assert_eq!(light, vec![crate::look::Look::LIGHT.edge_strong]);
+        let dark = selected_row_edge(egui::Theme::Dark);
+        assert_eq!(dark, vec![crate::look::Look::DARK.text]);
+    }
+
+    #[test]
+    fn every_view_renders_in_light() {
+        let f = super::super::tests::fixture();
+        let mut h = super::super::tests::harness(super::super::tests::state_at(&f, "project/"));
+        super::super::tests::to_light(&mut h);
+        super::super::tests::assert_reads_in_light(&h, &["project", "Files (F)"]);
+    }
 
     fn entry(kind: EntryKind) -> Entry {
         Entry {

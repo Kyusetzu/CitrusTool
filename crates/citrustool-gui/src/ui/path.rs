@@ -160,7 +160,7 @@ fn column(
     height: Option<f32>,
 ) {
     let p = palette(ui);
-    let dark = ui.visuals().dark_mode;
+    let look = PathLook::of(ui.ctx().theme());
     // the frame is painted behind the content once its size is known
     let behind = ui.painter().add(Shape::Noop);
     let inner = width - 2.0 * f32::from(INSET);
@@ -184,46 +184,90 @@ fn column(
                                     .auto_shrink([false, false])
                                     .max_height(height - 2.0 * f32::from(INSET))
                                     .show(ui, |ui| {
-                                        contents(ui, &p, dark, state, &entry.kind, at, step, open)
+                                        contents(ui, &p, &look, state, &entry.kind, at, step, open)
                                     });
                             }
-                            None => contents(ui, &p, dark, state, &entry.kind, at, step, open),
+                            None => contents(ui, &p, &look, state, &entry.kind, at, step, open),
                         }
                     });
             },
         )
         .response;
     let rect = response.rect;
-    ui.painter().set(behind, frame(rect, step.state, dark, &p));
+    ui.painter().set(behind, frame(rect, step.state, &look));
     let name = format!("Step {}: {}", at + 1, step.title);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Group, true, &name));
 }
 
-/// A step's frame. Dark: the current step is raised (opaque, brighter edge), a done one has the
-/// quiet edge of the glass, a later one a dashed edge. Light: a card for every step.
-fn frame(rect: egui::Rect, state: StepState, dark: bool, p: &Palette) -> Shape {
-    let corner = CornerRadius::same(RADIUS);
-    if !dark {
-        return Shape::rect_filled(rect, corner, p.container_low);
+/// The path's own colours in one look: the steps' frames, the "You are here" chip and the
+/// target rows. Dark keeps its white veils; light takes the Fog tokens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PathLook {
+    /// The current step's fill and edge: raised glass.
+    pub current: (Color32, Color32),
+    /// A done step's edge.
+    pub done: Color32,
+    /// A later step's dashed edge.
+    pub later: Color32,
+    /// The "You are here" chip.
+    pub chip: Color32,
+    /// A chosen and an unchosen target row's fill and edge.
+    pub target_on: (Color32, Color32),
+    pub target_off: (Color32, Color32),
+}
+
+impl PathLook {
+    pub(super) fn of(theme: egui::Theme) -> Self {
+        match theme {
+            egui::Theme::Dark => Self {
+                current: (Look::DARK.glass_on_ground, Color32::from_white_alpha(56)),
+                done: Look::DARK.edge,
+                later: Color32::from_white_alpha(46),
+                chip: Color32::from_white_alpha(26),
+                target_on: (
+                    Color32::from_white_alpha(26),
+                    Color32::from_white_alpha(102),
+                ),
+                target_off: (Color32::TRANSPARENT, Color32::from_white_alpha(31)),
+            },
+            egui::Theme::Light => {
+                let l = &Look::LIGHT;
+                Self {
+                    current: (l.glass_on_ground, l.edge_strong),
+                    done: l.edge,
+                    later: l.edge_strong,
+                    // a white chip would vanish on the raised glass; the well sinks it
+                    chip: l.well,
+                    target_on: (l.selected, l.edge_strong),
+                    target_off: (Color32::TRANSPARENT, l.edge),
+                }
+            }
+        }
     }
+}
+
+/// A step's frame: the current step is raised (opaque, stronger edge), a done one has the quiet
+/// edge of the glass, a later one a dashed edge.
+fn frame(rect: egui::Rect, state: StepState, look: &PathLook) -> Shape {
+    let corner = CornerRadius::same(RADIUS);
     match state {
         StepState::Current => egui::epaint::RectShape::new(
             rect,
             corner,
-            Look::DARK.glass_on_ground,
-            Stroke::new(1.0, Color32::from_white_alpha(56)),
+            look.current.0,
+            Stroke::new(1.0, look.current.1),
             egui::StrokeKind::Inside,
         )
         .into(),
         StepState::Done => Shape::rect_stroke(
             rect,
             corner,
-            Stroke::new(1.0, Look::DARK.edge),
+            Stroke::new(1.0, look.done),
             egui::StrokeKind::Inside,
         ),
         StepState::Later => Shape::Vec(Shape::dashed_line(
             &rounded_outline(rect.shrink(0.5), f32::from(RADIUS)),
-            Stroke::new(1.0, Color32::from_white_alpha(46)),
+            Stroke::new(1.0, look.later),
             6.0,
             5.0,
         )),
@@ -257,7 +301,7 @@ fn rounded_outline(rect: egui::Rect, radius: f32) -> Vec<egui::Pos2> {
 fn contents(
     ui: &mut Ui,
     p: &Palette,
-    dark: bool,
+    look: &PathLook,
     state: &mut GuiState,
     kind: &EntryKind,
     at: usize,
@@ -265,7 +309,7 @@ fn contents(
     open: Option<(usize, QuickAction)>,
 ) {
     let muted = p.on_surface_variant;
-    header(ui, p, dark, at + 1, step);
+    header(ui, p, look, at + 1, step);
     ui.add_space(8.0);
     if !step.body.is_empty() {
         let colour = if step.state == StepState::Current {
@@ -282,7 +326,7 @@ fn contents(
     ui.add_space(12.0);
     let open = open.filter(|(open_at, _)| *open_at == at).map(|(_, a)| a);
     // light: the card takes the next container tone, so it stands out from its step
-    let card_palette = if dark {
+    let card_palette = if ui.visuals().dark_mode {
         *p
     } else {
         Palette {
@@ -297,7 +341,7 @@ fn contents(
     let building = open.filter(|a| targets && matches!(a, QuickAction::Build | QuickAction::Mod));
     if targets {
         let with_mod = step.actions.contains(&QuickAction::Mod);
-        target_rows(ui, p, dark, state, with_mod, building.is_some());
+        target_rows(ui, p, look, state, with_mod, building.is_some());
         ui.add_space(8.0);
     }
     if let Some(action) = building {
@@ -541,20 +585,15 @@ fn build_text(state: &GuiState) -> String {
 }
 
 /// The number, the title and where the user stands on it (in words, never by colour alone).
-fn header(ui: &mut Ui, p: &Palette, dark: bool, n: usize, step: &PathStep) {
+fn header(ui: &mut Ui, p: &Palette, look: &PathLook, n: usize, step: &PathStep) {
     let current = step.state == StepState::Current;
     let medium = |size| FontId::new(size, FontFamily::Name(MEDIUM.into()));
     let below = ui
         .horizontal(|ui| {
             let (disc, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::hover());
             let ink = if current {
-                let (fill, ink) = if dark {
-                    (Look::DARK.action, Look::DARK.on_action)
-                } else {
-                    (p.primary, p.on_primary)
-                };
-                ui.painter().circle_filled(disc.center(), 13.0, fill);
-                ink
+                ui.painter().circle_filled(disc.center(), 13.0, p.primary);
+                p.on_primary
             } else {
                 ui.painter().circle_stroke(
                     disc.center(),
@@ -589,7 +628,7 @@ fn header(ui: &mut Ui, p: &Palette, dark: bool, n: usize, step: &PathStep) {
             let room = ui.available_width();
             if status_width(ui, step.state) <= room {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    status(ui, p, dark, step.state)
+                    status(ui, p, look, step.state)
                 });
                 false
             } else {
@@ -601,7 +640,7 @@ fn header(ui: &mut Ui, p: &Palette, dark: bool, n: usize, step: &PathStep) {
         ui.horizontal(|ui| {
             ui.add_space(34.0);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                status(ui, p, dark, step.state)
+                status(ui, p, look, step.state)
             });
         });
     }
@@ -627,15 +666,11 @@ fn status_width(ui: &Ui, state: StepState) -> f32 {
 }
 
 /// Where the user stands on a step, in words.
-fn status(ui: &mut Ui, p: &Palette, dark: bool, state: StepState) {
+fn status(ui: &mut Ui, p: &Palette, look: &PathLook, state: StepState) {
     match state {
         StepState::Current => {
             Frame::new()
-                .fill(if dark {
-                    Color32::from_white_alpha(26)
-                } else {
-                    p.container_high
-                })
+                .fill(look.chip)
                 .corner_radius(CornerRadius::same(255))
                 .inner_margin(Margin::symmetric(10, 3))
                 .show(ui, |ui| {
@@ -708,7 +743,7 @@ fn action_row(
 fn target_rows(
     ui: &mut Ui,
     p: &Palette,
-    dark: bool,
+    look: &PathLook,
     state: &mut GuiState,
     with_mod: bool,
     short: bool,
@@ -730,7 +765,7 @@ fn target_rows(
     };
     let mut chosen = None;
     for target in rows {
-        if target_row(ui, p, dark, target, current == Some(target), short) {
+        if target_row(ui, p, look, target, current == Some(target), short) {
             chosen = Some(target);
         }
         ui.add_space(6.0);
@@ -750,7 +785,7 @@ fn target_rows(
 fn target_row(
     ui: &mut Ui,
     p: &Palette,
-    dark: bool,
+    look: &PathLook,
     target: Target,
     selected: bool,
     short: bool,
@@ -791,14 +826,10 @@ fn target_row(
         Sense::click(),
     );
     let corner = CornerRadius::same(12);
-    let (fill, edge) = match (dark, selected) {
-        (true, true) => (
-            Color32::from_white_alpha(26),
-            Color32::from_white_alpha(102),
-        ),
-        (true, false) => (Color32::TRANSPARENT, Color32::from_white_alpha(31)),
-        (false, true) => (p.container_high, p.outline),
-        (false, false) => (Color32::TRANSPARENT, p.outline_variant),
+    let (fill, edge) = if selected {
+        look.target_on
+    } else {
+        look.target_off
     };
     ui.painter().rect(
         rect,
@@ -1613,16 +1644,111 @@ mod tests {
     }
 
     #[test]
-    fn light_theme_draws_the_path_without_glass() {
+    fn light_theme_raises_the_current_step_on_glass() {
         let f = fixture();
         let h = wide(state_at(&f, "project/"), egui::ThemePreference::Light);
         assert_eq!(step_holding(&h, "You are here"), 2);
         assert_eq!(step_holding(&h, "Done"), 1);
-        let glass = h.output().shapes.iter().any(|s| match &s.shape {
-            egui::epaint::Shape::Rect(r) => r.fill == crate::look::Look::DARK.glass_on_ground,
-            _ => false,
-        });
-        assert!(!glass, "no raised glass in light");
+        let l = crate::look::Look::LIGHT;
+        let rects: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Rect(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        let near = |a: egui::Rect, b: egui::Rect| (a.min - b.min).length() < 1.0;
+        assert!(
+            rects.iter().any(|r| near(r.rect, step(&h, 2))
+                && r.fill == l.glass_on_ground
+                && r.stroke.color == l.edge_strong),
+            "the current step is raised glass with the strong edge"
+        );
+        assert!(
+            rects.iter().any(|r| near(r.rect, step(&h, 1))
+                && r.fill == egui::Color32::TRANSPARENT
+                && r.stroke.color == l.edge),
+            "a done step has the glass edge"
+        );
+        let dashed = super::super::tests::painted_colours(&h.output().shapes)
+            .contains(&super::PathLook::of(egui::Theme::Light).later);
+        assert!(dashed, "a later step has its dashed edge");
+    }
+
+    #[test]
+    fn the_path_keeps_its_dark_colours() {
+        let d = super::PathLook::of(egui::Theme::Dark);
+        assert_eq!(d.done, crate::look::Look::DARK.edge);
+        assert_eq!(d.later, egui::Color32::from_white_alpha(46));
+        assert_eq!(
+            d.current,
+            (
+                crate::look::Look::DARK.glass_on_ground,
+                egui::Color32::from_white_alpha(56)
+            )
+        );
+        assert_eq!(d.chip, egui::Color32::from_white_alpha(26));
+        assert_eq!(
+            d.target_on,
+            (
+                egui::Color32::from_white_alpha(26),
+                egui::Color32::from_white_alpha(102)
+            )
+        );
+        assert_eq!(
+            d.target_off,
+            (
+                egui::Color32::TRANSPARENT,
+                egui::Color32::from_white_alpha(31)
+            )
+        );
+    }
+
+    #[test]
+    fn every_view_renders_in_light() {
+        let f = fixture();
+        for (name, labels) in [
+            ("game.cia", &["Step 1", "You are here"][..]),
+            ("project/", &["Step 2", "Done", "You are here"][..]),
+            ("notes.txt", &["Step 1"][..]),
+        ] {
+            let h = wide(state_at(&f, name), egui::ThemePreference::Light);
+            super::super::tests::assert_reads_in_light(&h, labels);
+        }
+    }
+
+    #[test]
+    fn a_chosen_target_row_in_light_has_the_strong_edge_not_ink() {
+        let f = fixture();
+        let mut h = wide(state_at(&f, "project/"), egui::ThemePreference::Light);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, Target::Console.label())
+            .click();
+        h.run();
+        let l = crate::look::Look::LIGHT;
+        let p = crate::theme::palette(egui::Theme::Light);
+        let build = step(&h, 3);
+        let rows: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Rect(r)
+                    if build.contains_rect(r.rect)
+                        && r.corner_radius == egui::CornerRadius::same(12) =>
+                {
+                    Some((r.fill, r.stroke.color))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(rows.contains(&(l.selected, l.edge_strong)), "{rows:?}");
+        assert!(
+            rows.contains(&(egui::Color32::TRANSPARENT, l.edge)),
+            "{rows:?}"
+        );
+        assert!(!rows.iter().any(|(_, e)| *e == p.outline), "{rows:?}");
     }
 
     #[test]

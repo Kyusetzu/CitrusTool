@@ -1141,6 +1141,22 @@ mod tests {
     use citrustool_texture::pica::Format;
 
     #[test]
+    fn every_view_renders_in_light() {
+        use super::super::tests::{assert_reads_in_light, click_button, to_light};
+        let f = fixture();
+        let mut h = files_harness(&f);
+        open_model(&mut h);
+        to_light(&mut h);
+        assert_reads_in_light(&h, &["tree.bcres", "Expert"]);
+        open_expert(&mut h);
+        for tab in ImageTab::ALL {
+            click_button(&mut h, tab.label());
+            assert_eq!(pane(&h).tab, tab);
+            assert_reads_in_light(&h, &[tab.label()]);
+        }
+    }
+
+    #[test]
     fn the_expert_view_reaches_export_and_import_in_a_small_window() {
         let f = fixture();
         with_textures(&f);

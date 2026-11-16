@@ -706,7 +706,7 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
         egui::Stroke::new(
             if focused { 2.0 } else { 1.0 },
             if focused {
-                p.primary
+                p.marks().focus
             } else {
                 p.outline_variant
             },
@@ -745,7 +745,7 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
                 c + egui::vec2(0.0, 4.0),
                 c + egui::vec2(-4.0, 0.0),
             ],
-            p.on_surface_variant,
+            p.marks().pointer,
             egui::Stroke::NONE,
         ));
     }
@@ -755,7 +755,7 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
             egui::pos2(x, rect.top() + 12.0),
             egui::pos2(x, rect.bottom() - 2.0),
         ],
-        egui::Stroke::new(2.0, p.primary),
+        egui::Stroke::new(2.0, p.marks().focus),
     );
 }
 
@@ -1418,6 +1418,23 @@ mod tests {
         pane(&mut h).expert = true;
         h.run();
         h
+    }
+
+    #[test]
+    fn every_view_renders_in_light() {
+        use super::super::tests::{assert_reads_in_light, to_light};
+        let f = fixture();
+        let mut h = opened(&f);
+        to_light(&mut h);
+        assert_reads_in_light(&h, &["menu.arc", "Expert"]);
+        pane(&mut h).expert = true;
+        h.run();
+        for t in Tab::ALL {
+            tab_button(&mut h, t.label()).click();
+            h.run();
+            assert_eq!(tab(&mut h), t);
+            assert_reads_in_light(&h, &[t.label()]);
+        }
     }
 
     /// The tab bar's button `label` (other buttons may carry the same words).

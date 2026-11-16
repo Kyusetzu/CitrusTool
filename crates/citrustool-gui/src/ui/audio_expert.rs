@@ -1510,7 +1510,7 @@ fn spectra_view(
                     egui::pos2(pos.x, rect.top()),
                     egui::pos2(pos.x, rect.bottom()),
                 ],
-                egui::Stroke::new(1.0, p.on_surface_variant),
+                egui::Stroke::new(1.0, p.marks().pointer),
             );
         }
         let label = format!("Spectrum, {}", names[c].to_ascii_lowercase());
@@ -1755,6 +1755,30 @@ mod tests {
     use citrustool_audio::testing::STREAM;
 
     type H = egui_kittest::Harness<'static, crate::state::GuiState>;
+
+    #[test]
+    fn every_view_renders_in_light() {
+        use super::super::tests::{assert_reads_in_light, click_button, to_light};
+        let f = fixture();
+        // the simple view, then the stream's expert tabs
+        let mut h = open_town(&f);
+        to_light(&mut h);
+        assert_reads_in_light(&h, &["town", "Music, loops"]);
+        expert(&mut h);
+        for t in StreamTab::ALL {
+            click_button(&mut h, t.label());
+            assert_eq!(tab(&h), t);
+            assert_reads_in_light(&h, &[t.label()]);
+        }
+        // the sound archive's expert tabs
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        to_light(&mut h);
+        for t in crate::audio::ArchiveTab::ALL {
+            click_button(&mut h, t.label());
+            assert_reads_in_light(&h, &[t.label()]);
+        }
+    }
 
     /// town.bcstm in the expert view of a 1440 × 900 window.
     fn town_expert(f: &Fixture) -> H {

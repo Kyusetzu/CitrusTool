@@ -228,6 +228,18 @@ enum Marker {
     LoopEnd,
 }
 
+/// The veil over what a trim cuts away: it darkens in dark and fades toward the ground in
+/// light, where a black veil would sink the waveform's ink into a mid grey.
+fn trim_shade(theme: egui::Theme) -> Color32 {
+    match theme {
+        egui::Theme::Dark => Color32::from_black_alpha(110),
+        egui::Theme::Light => {
+            let g = crate::look::Look::LIGHT.ground;
+            Color32::from_rgba_unmultiplied(g.r(), g.g(), g.b(), 170)
+        }
+    }
+}
+
 /// A waveform of `len` samples drawn from `peaks` (of the part `view` shows, else of all); a
 /// click returns the sample clicked. With `view`, Ctrl and the wheel zoom, the sideways wheel
 /// and a drag beside the markers move it; with `form`, its trim and loop markers can be dragged.
@@ -309,7 +321,7 @@ pub(super) fn waveform(
         );
     }
     if let Some((a, b)) = marks.trim {
-        let shade = Color32::from_black_alpha(110);
+        let shade = trim_shade(ui.ctx().theme());
         painter.rect_filled(
             egui::Rect::from_x_y_ranges(rect.left()..=x_of(a), rect.y_range()),
             0.0,
@@ -326,7 +338,7 @@ pub(super) fn waveform(
                     egui::pos2(x_of(s), rect.top()),
                     egui::pos2(x_of(s), rect.bottom()),
                 ],
-                Stroke::new(2.0, p.on_surface),
+                Stroke::new(2.0, p.marks().playhead),
             );
         }
     }
@@ -337,7 +349,7 @@ pub(super) fn waveform(
                     egui::pos2(x_of(s), rect.top()),
                     egui::pos2(x_of(s), rect.bottom()),
                 ],
-                Stroke::new(2.0, p.on_audio_tag),
+                Stroke::new(2.0, p.marks().loop_edge),
             );
         }
     }
@@ -347,7 +359,7 @@ pub(super) fn waveform(
                 egui::pos2(x_of(at), rect.top()),
                 egui::pos2(x_of(at), rect.bottom()),
             ],
-            Stroke::new(1.5, p.on_surface),
+            Stroke::new(1.5, p.marks().playhead),
         );
     }
     if let Some(form) = form {
@@ -1019,6 +1031,31 @@ pub(super) mod tests {
 
     use super::super::tests::{Fixture, fixture, harness, state_at};
     use citrustool_audio::testing::{ARCHIVE, STREAM, sample_project};
+
+    #[test]
+    fn the_trim_shade_darkens_in_dark_and_fades_in_light() {
+        use eframe::egui::{Color32, Theme};
+        assert_eq!(
+            super::trim_shade(Theme::Dark),
+            Color32::from_black_alpha(110)
+        );
+        let light = super::trim_shade(Theme::Light);
+        // the cut part fades: the veil is light and takes contrast from the ink under it
+        let p = crate::theme::palette(Theme::Light);
+        let glass = crate::look::Look::LIGHT.glass_on_ground;
+        let k = 1.0 - f32::from(light.a()) / 255.0;
+        let mix = |v: u8, u: u8| (f32::from(v) * k + f32::from(u) * (1.0 - k)).round() as u8;
+        let ground = crate::look::Look::LIGHT.ground;
+        let ink = Color32::from_rgb(
+            mix(p.on_surface_variant.r(), ground.r()),
+            mix(p.on_surface_variant.g(), ground.g()),
+            mix(p.on_surface_variant.b(), ground.b()),
+        );
+        assert!(light.r() > 128, "{light:?}");
+        assert!(
+            crate::look::contrast(ink, glass) < crate::look::contrast(p.on_surface_variant, glass)
+        );
+    }
 
     /// The fixture's project with the audio sample's files in it.
     pub(in crate::ui) fn with_audio(f: &Fixture) {

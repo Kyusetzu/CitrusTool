@@ -112,6 +112,41 @@ pub fn palette(theme: Theme) -> Palette {
     }
 }
 
+/// The colours views draw marks with over their glass and plot wells: lines and frames, not
+/// fills. Each reads at 3:1 at least on both glasses in both looks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Marks {
+    /// The playhead and the trim lines over a waveform.
+    pub playhead: Color32,
+    /// The loop's lines over a waveform.
+    pub loop_edge: Color32,
+    /// A focus frame, the playhead on a timeline, a plotted line.
+    pub focus: Color32,
+    /// The line under the pointer, a key's mark.
+    pub pointer: Color32,
+    /// The curves of an animation, in their order.
+    pub curves: [Color32; 3],
+    /// The frame shown on the curves.
+    pub frame: Color32,
+    /// The zero line of a plot.
+    pub zero: Color32,
+}
+
+impl Palette {
+    /// The marks drawn in this palette.
+    pub fn marks(&self) -> Marks {
+        Marks {
+            playhead: self.on_surface,
+            loop_edge: self.on_audio_tag,
+            focus: self.primary,
+            pointer: self.on_surface_variant,
+            curves: [self.on_surface, self.primary, self.on_surface_variant],
+            frame: self.ok,
+            zero: self.outline,
+        }
+    }
+}
+
 /// An egui shadow from a look's (x, y, blur, alpha, colour).
 pub(crate) fn shadow((x, y, blur, alpha, colour): (f32, f32, f32, f32, Color32)) -> Shadow {
     Shadow {
@@ -454,6 +489,62 @@ mod tests {
     }
 
     const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
+
+    #[test]
+    fn overlay_colours_read_in_both_themes() {
+        for theme in THEMES {
+            let p = palette(theme);
+            let t = Look::of(theme);
+            let panel = veil_over(t.glass, t.ground);
+            let window = veil_over(t.window_glass, t.ground);
+            // the glasses, and the plot wells and cards laid on them
+            let mut under = vec![panel, window];
+            for base in [panel, window] {
+                under.push(veil_over(p.container_lowest, base));
+                under.push(veil_over(p.container_low, base));
+            }
+            let m = p.marks();
+            let mut marks = vec![
+                ("playhead", m.playhead),
+                ("loop", m.loop_edge),
+                ("focus", m.focus),
+                ("pointer", m.pointer),
+                ("frame", m.frame),
+                ("zero", m.zero),
+            ];
+            marks.extend(m.curves.iter().map(|c| ("curve", *c)));
+            for (name, mark) in marks {
+                for bg in &under {
+                    let c = contrast(mark, *bg);
+                    assert!(c >= 3.0, "{theme:?} {name} {mark:?} on {bg:?}: {c:.2}");
+                }
+            }
+            // text chips and the labels on plots: text, so 4.5:1
+            for (name, ink) in [("chip", p.on_surface), ("muted chip", p.on_surface_variant)] {
+                for bg in &under {
+                    let c = contrast(ink, *bg);
+                    assert!(c >= 4.5, "{theme:?} {name} on {bg:?}: {c:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn marks_keep_the_dark_colours() {
+        let p = palette(Theme::Dark);
+        let m = p.marks();
+        assert_eq!(
+            (m.playhead, m.loop_edge, m.focus, m.pointer, m.frame, m.zero),
+            (
+                p.on_surface,
+                p.on_audio_tag,
+                p.primary,
+                p.on_surface_variant,
+                p.ok,
+                p.outline
+            )
+        );
+    }
 
     #[test]
     fn text_meets_aa_on_every_surface() {

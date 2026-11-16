@@ -141,6 +141,21 @@ mod tests {
     use super::super::tests::{fixture, harness, state_at};
 
     #[test]
+    fn every_view_renders_in_light() {
+        let f = fixture();
+        let file = f.dir.path().join("project/0000/romfs/Param/a.bin");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"ABCDEFGH").unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("a.bin").click();
+        h.run();
+        super::super::tests::to_light(&mut h);
+        super::super::tests::assert_reads_in_light(&h, &["00000000  41 42 43", "Write"]);
+    }
+
+    #[test]
     fn a_file_no_tool_reads_opens_in_the_hex_editor() {
         let f = fixture();
         let file = f.dir.path().join("project/0000/romfs/Param/a.bin");

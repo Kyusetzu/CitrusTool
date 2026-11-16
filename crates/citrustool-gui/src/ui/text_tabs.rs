@@ -735,6 +735,35 @@ mod gui_tests {
     }
 
     #[test]
+    fn every_view_renders_in_light() {
+        use super::super::tests::{assert_reads_in_light, to_light};
+        let f = fixture();
+        let mut harness = files_harness(&f);
+        open_talk(&mut harness);
+        to_light(&mut harness);
+        assert_reads_in_light(&harness, &["NPC_Test.umsbt", "Expert"]);
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Expert")
+            .click();
+        harness.run();
+        for tab in [
+            "Editor",
+            "Messages",
+            "Source",
+            "Languages",
+            "Tags",
+            "Limits",
+            "Format",
+        ] {
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, tab)
+                .click();
+            harness.run();
+            assert_reads_in_light(&harness, &[tab]);
+        }
+    }
+
+    #[test]
     fn messages_table_sorts_and_opens() {
         let f = fixture();
         let mut harness = files_harness(&f);
