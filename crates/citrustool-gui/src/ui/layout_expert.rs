@@ -4,8 +4,9 @@
 use eframe::egui::{self, Color32, FontFamily, RichText, Ui};
 
 use super::expert::tab_bar;
+use super::expert::{bytes_text, hex_lines};
 use super::layout::{fill_background, layout_choice, save_buttons, status};
-use super::texture_expert::{bytes_text, facts, heading};
+use super::texture_expert::{facts, heading};
 use super::{not_yet, outlined};
 use crate::layout::{
     Background, FRAMES_PER_SECOND, LayoutPane, MATERIAL_COLUMNS, OpenLayout, PANE_COLUMNS, Sort,
@@ -1236,7 +1237,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                     (again, show) = layout_facts(ui, p, open);
                     ui.add_space(8.0);
                     heading(ui, "Bytes, start of the layout");
-                    hex_lines(ui, &open.bytes);
+                    hex_lines(ui, &open.bytes, 16, 8);
                 });
         });
     });
@@ -1396,28 +1397,6 @@ fn layout_facts(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) -> (bool, bool)
         .on_hover_text("Read the file again: changed images show on the layout")
         .clicked();
     (again, show)
-}
-
-/// The first 128 bytes, 16 to a line, with their text.
-fn hex_lines(ui: &mut Ui, bytes: &[u8]) {
-    for (n, line) in bytes.chunks(16).take(8).enumerate() {
-        let hex: Vec<String> = line.iter().map(|b| format!("{b:02X}")).collect();
-        let text: String = line
-            .iter()
-            .map(|&b| {
-                if b.is_ascii_graphic() || b == b' ' {
-                    b as char
-                } else {
-                    '.'
-                }
-            })
-            .collect();
-        ui.label(
-            RichText::new(format!("{:04X}  {:<47}  {text}", n * 16, hex.join(" ")))
-                .monospace()
-                .size(11.0),
-        );
-    }
 }
 
 #[cfg(test)]

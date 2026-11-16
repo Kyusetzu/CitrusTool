@@ -15,10 +15,12 @@ pub struct Section {
     pub size: Option<usize>,
     /// How many entries a dictionary holds.
     pub count: Option<usize>,
+    /// The magics of a dictionary's entries, each once, in the order first found.
+    pub kinds: Vec<String>,
 }
 
 /// The DATA block's sixteen dictionaries, in their order.
-const DICTIONARIES: [&str; 16] = [
+pub const DICTIONARIES: [&str; 16] = [
     "Models",
     "Textures",
     "Lookup tables",
@@ -46,6 +48,7 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
             offset: 0,
             size: Some(bytes.len()),
             count: None,
+            kinds: Vec::new(),
         }]
     };
     let r = Reader::new(bytes);
@@ -62,6 +65,7 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
         offset: 0,
         size: Some(data),
         count: None,
+        kinds: Vec::new(),
     }];
     let data_size = within(data, r.u32(data + 4));
     out.push(Section {
@@ -69,6 +73,7 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
         offset: data,
         size: data_size,
         count: None,
+        kinds: Vec::new(),
     });
     for (i, name) in DICTIONARIES.iter().enumerate() {
         let entry = data + 8 + 8 * i;
@@ -87,6 +92,7 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
             size: within(dict, r.u32(dict + 4)),
             // the count the DATA block gives for it
             count: Some(count),
+            kinds: entry_kinds(&r, entry),
         });
     }
     if let Some(imag) = data_size.and_then(|s| data.checked_add(s))
@@ -97,7 +103,27 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
             offset: imag,
             size: within(imag, r.u32(imag + 4)),
             count: None,
+            kinds: Vec::new(),
         });
+    }
+    out
+}
+
+/// The magics of a dictionary's entries: the record each points at starts with its type, then
+/// its magic.
+fn entry_kinds(r: &Reader, entry: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (_, at) in r.dict(entry).unwrap_or_default() {
+        let Some(magic) = at.checked_add(4).and_then(|m| r.slice(m, 4)) else {
+            continue;
+        };
+        if !magic.iter().all(u8::is_ascii_alphanumeric) {
+            continue;
+        }
+        let magic = String::from_utf8_lossy(magic).into_owned();
+        if !out.contains(&magic) {
+            out.push(magic);
+        }
     }
     out
 }
@@ -360,6 +386,11 @@ mod tests {
         assert_eq!(&bytes[s[2].offset..s[2].offset + 4], b"DICT");
         assert_eq!(s[3].count, Some(1));
         assert_eq!(s[4].count, Some(1));
+        // what each dictionary's entries are
+        assert_eq!(s[2].kinds, ["CMDL"]);
+        assert_eq!(s[3].kinds, ["TXOB"]);
+        assert_eq!(s[4].kinds, ["LUTS"]);
+        assert!(s[0].kinds.is_empty() && s[5].kinds.is_empty());
         assert!(s.iter().all(|s| s.offset < bytes.len()));
     }
 
@@ -373,6 +404,7 @@ mod tests {
                 offset: 0,
                 size: Some(bytes.len()),
                 count: None,
+                kinds: Vec::new(),
             }]
         );
         assert_eq!(sections(&[]).len(), 1);

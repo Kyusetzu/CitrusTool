@@ -11,7 +11,8 @@ use super::audio::{
 };
 use super::editor::primary_button;
 use super::expert::tab_bar;
-use super::texture_expert::{bytes_text, facts, heading};
+use super::expert::{bytes_text, hex_lines};
+use super::texture_expert::{facts, heading};
 use super::{filled, not_yet, outlined, segmented};
 use crate::audio::{ArchiveTab, AudioPane, Listen, StreamTab, frequency_at, level_colour, listen};
 use crate::player::Player;
@@ -840,33 +841,6 @@ fn archive_file_facts(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
     ui.add_space(10.0);
     heading(ui, "Bytes, start of file");
     hex_lines(ui, head, 16, 8);
-}
-
-/// Up to `rows` lines of `per` bytes as hex and ASCII.
-pub(super) fn hex_lines(ui: &mut Ui, bytes: &[u8], per: usize, rows: usize) {
-    for (n, line) in bytes.chunks(per).take(rows).enumerate() {
-        let hex: Vec<String> = line.iter().map(|b| format!("{b:02X}")).collect();
-        let text: String = line
-            .iter()
-            .map(|&b| {
-                if b.is_ascii_graphic() || b == b' ' {
-                    b as char
-                } else {
-                    '.'
-                }
-            })
-            .collect();
-        ui.label(
-            RichText::new(format!(
-                "{:04X}  {:<w$}  {text}",
-                n * per,
-                hex.join(" "),
-                w = per * 3 - 1
-            ))
-            .monospace()
-            .size(11.0),
-        );
-    }
 }
 
 fn expert_detail(

@@ -238,3 +238,43 @@ fn buttons(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         pane.restore_file();
     }
 }
+
+/// "1,234 B".
+pub(super) fn bytes_text(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("{out} B")
+}
+
+/// Up to `rows` lines of `per` bytes as hex and ASCII.
+pub(super) fn hex_lines(ui: &mut Ui, bytes: &[u8], per: usize, rows: usize) {
+    for (n, line) in bytes.chunks(per).take(rows).enumerate() {
+        let hex: Vec<String> = line.iter().map(|b| format!("{b:02X}")).collect();
+        let text: String = line
+            .iter()
+            .map(|&b| {
+                if b.is_ascii_graphic() || b == b' ' {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        ui.label(
+            RichText::new(format!(
+                "{:04X}  {:<w$}  {text}",
+                n * per,
+                hex.join(" "),
+                w = per * 3 - 1
+            ))
+            .monospace()
+            .size(11.0),
+        );
+    }
+}

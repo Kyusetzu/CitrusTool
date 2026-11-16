@@ -10,8 +10,9 @@
 use eframe::egui::{self, FontFamily, RichText, TextureOptions, Ui};
 
 use super::expert::tab_bar;
+use super::expert::{bytes_text, hex_lines};
 use super::model::{bytes, chip, combo, fit, group, status_line, target_box, transport, view};
-use super::texture_expert::{bytes_text, facts, heading};
+use super::texture_expert::{facts, heading};
 use super::{filled, outlined, segmented};
 use crate::model::{
     ALL_MODELS, AnimationExport, CURVE_POINTS, LISTED, ModelPane, OpenModel, Part, Tab,
@@ -2436,7 +2437,7 @@ fn file(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads: 
                 for line in [
                     "Colour edits are patches, in the bytes they were read from.",
                     "Meshes from glTF: same buffers or appended at the end of the file.",
-                    "Original kept for Restore, from the first change on.",
+                    "The original is kept for Restore original.",
                 ] {
                     c[0].add(egui::Label::new(line).wrap());
                 }
@@ -2448,7 +2449,7 @@ fn file(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads: 
             used_by(ui, p, open);
             ui.add_space(12.0);
             heading(ui, "Bytes, start of file");
-            super::audio_expert::hex_lines(ui, &open.head, 16, 8);
+            hex_lines(ui, &open.head, 16, 8);
         });
     if export {
         pane.export_model();
@@ -2496,9 +2497,13 @@ fn sections_table(ui: &mut Ui, p: &Palette, open: &OpenModel) {
                     None => "not stated".into(),
                 });
                 let holds = match (s.name.as_str(), s.count) {
-                    (_, Some(n)) => n.to_string(),
+                    (_, Some(n)) if s.kinds.is_empty() => n.to_string(),
+                    (_, Some(n)) => format!("{n} ({})", s.kinds.join(", ")),
                     ("CGFX header", _) => header.clone(),
-                    ("DATA", _) => count(dictionaries, "dictionary", "dictionaries"),
+                    ("DATA", _) => format!(
+                        "{dictionaries} of {} dictionaries in use",
+                        inspect::DICTIONARIES.len()
+                    ),
                     ("IMAG", _) => "texture data".into(),
                     _ => "not a CGFX file this reads".into(),
                 };
@@ -2564,11 +2569,13 @@ fn header_facts(ui: &mut Ui, p: &Palette, open: &OpenModel, model: &Model) -> bo
 fn used_by(ui: &mut Ui, p: &Palette, open: &OpenModel) {
     heading(ui, "Used by");
     let mut lines: Vec<String> = Vec::new();
-    for info in open.animations.get(open.selected).into_iter().flatten() {
-        let line = format!("{}, animations", info.file);
-        if info.file != open.path && !lines.contains(&line) {
-            lines.push(line);
-        }
+    for file in open
+        .animation_files
+        .get(open.selected)
+        .into_iter()
+        .flatten()
+    {
+        lines.push(format!("{file}, animations"));
     }
     for file in open.texture_files.get(open.selected).into_iter().flatten() {
         lines.push(format!("{file}, textures"));
@@ -4629,8 +4636,7 @@ mod tests {
             "CGFX header",
             "DATA",
             "Models",
-            "Textures",
-            "Materials",
+            "Lookup tables",
             "Header",
             "Vertices",
             "Triangles",
@@ -4639,10 +4645,20 @@ mod tests {
             "Writing back",
             "Exports",
             "Used by",
+            // what each dictionary holds, and how many of the slots are in use
+            "2 (CMDL)",
+            "1 (TXOB)",
+            "1 (LUTS)",
+            "3 of 16 dictionaries in use",
+            // nothing else in this project
+            "No other file of this project is known to use this model.",
         ] {
-            // a dictionary and a header row can share a name
-            assert!(h.query_all_by_label(label).next().is_some(), "{label}");
+            assert!(h.query_by_label(label).is_some(), "{label}");
         }
+        // the tab and the header row
+        assert_eq!(h.query_all_by_label("Materials").count(), 2);
+        // the dictionary, the header row and the export's group
+        assert_eq!(h.query_all_by_label("Textures").count(), 3);
         // the header's magic and revision, as the file states them
         assert!(h.query_all_by_label_contains("CGFX, v0x").next().is_some());
         // the sections are worked out once a read, not each frame
@@ -4655,7 +4671,7 @@ mod tests {
         for line in [
             "Colour edits are patches",
             "Meshes from glTF: same buffers or appended",
-            "Original kept for Restore",
+            "The original is kept for Restore original.",
         ] {
             assert!(
                 h.query_all_by_label_contains(line).next().is_some(),
@@ -4710,9 +4726,11 @@ mod tests {
         let f = fixture();
         let project = f.dir.path().join("project");
         let skins = "0000/romfs/Model/skins.bcres";
+        let first = "0000/romfs/Model/a.bcres";
         for (file, bytes) in [
             (FILE, cgfx_animated()),
             (OTHER, cgfx_animated()),
+            (first, cgfx_animated()),
             (skins, cgfx_textures_only()),
         ] {
             let path = project.join(file);
@@ -4735,6 +4753,9 @@ mod tests {
             "a file holding its textures"
         );
         // the file itself is not listed
+        // sorted by file
+        let top = |label: String| h.get_by_label(&label).rect().min.y;
+        assert!(top(format!("{first}, animations")) < top(format!("{OTHER}, animations")));
         for kind in ["animations", "textures"] {
             assert!(h.query_by_label(&format!("{FILE}, {kind}")).is_none());
         }

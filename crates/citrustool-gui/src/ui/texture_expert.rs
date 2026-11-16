@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Color32, FontFamily, RichText, Ui};
 
-use super::expert::tab_bar;
+use super::expert::{bytes_text, hex_lines, tab_bar};
 use super::texture::{big_texture, checkerboard, level_name, picture, transfer};
 use super::{filled, outlined, segmented};
 use crate::texture::{Channel, GPU_FORMATS, ImageTab, PIXEL_ZOOMS, TexturePane, view};
@@ -207,19 +207,6 @@ fn level_combo(
         })
         .response
         .labelled_by(label.id);
-}
-
-/// "1,234 B".
-pub(super) fn bytes_text(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    format!("{out} B")
 }
 
 /// A two-column grid of facts.
@@ -1136,24 +1123,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
     facts(ui, p, "texture-expert-header", &rows);
     ui.add_space(10.0);
     heading(ui, "Bytes, start of file");
-    for (n, line) in bytes.chunks(16).take(8).enumerate() {
-        let hex: Vec<String> = line.iter().map(|b| format!("{b:02X}")).collect();
-        let text: String = line
-            .iter()
-            .map(|&b| {
-                if b.is_ascii_graphic() || b == b' ' {
-                    b as char
-                } else {
-                    '.'
-                }
-            })
-            .collect();
-        ui.label(
-            RichText::new(format!("{:04X}  {:<47}  {text}", n * 16, hex.join(" ")))
-                .monospace()
-                .size(11.0),
-        );
-    }
+    hex_lines(ui, bytes, 16, 8);
 }
 
 #[cfg(test)]
