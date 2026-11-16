@@ -1490,9 +1490,7 @@ fn spectra_view(
                 egui::pos2(pos.x, rect.bottom()),
             ];
             let m = p.mark_colours();
-            if let Some(under) = m.pointer_under {
-                painter.line_segment(line, egui::Stroke::new(3.0, under));
-            }
+            painter.line_segment(line, egui::Stroke::new(3.0, m.pointer_under));
             painter.line_segment(line, egui::Stroke::new(1.0, m.pointer));
         }
         let label = format!("Spectrum, {}", names[c].to_ascii_lowercase());
@@ -1938,16 +1936,15 @@ mod tests {
     }
 
     #[test]
-    fn the_spectrum_pointer_is_white_over_black_in_light_only() {
-        let light = pointer_lines(egui::Theme::Light);
-        assert_eq!(
-            light,
-            [(3.0, egui::Color32::BLACK), (1.0, egui::Color32::WHITE)],
-            "{light:?}"
-        );
-        let dark = pointer_lines(egui::Theme::Dark);
-        let muted = crate::look::Look::DARK.muted;
-        assert_eq!(dark, [(1.0, muted)], "{dark:?}");
+    fn the_spectrum_pointer_is_white_over_black_in_both_themes() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let lines = pointer_lines(theme);
+            assert_eq!(
+                lines,
+                [(3.0, egui::Color32::BLACK), (1.0, egui::Color32::WHITE)],
+                "{theme:?}"
+            );
+        }
     }
 
     #[test]

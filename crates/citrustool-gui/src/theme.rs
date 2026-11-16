@@ -122,10 +122,10 @@ pub struct MarkColours {
     pub loop_edge: Color32,
     /// A focus frame, the playhead on a timeline, a plotted line.
     pub focus: Color32,
-    /// The line under the pointer over a spectrum, and the wider line drawn under it, if any
-    /// (light: the spectrum's loud end is as dark as the muted ink).
+    /// The line under the pointer over a spectrum, and the wider line drawn under it: white over
+    /// black, seen on the spectrum's quiet and loud ends in both looks.
     pub pointer: Color32,
-    pub pointer_under: Option<Color32>,
+    pub pointer_under: Color32,
     /// A key's mark on a timeline.
     pub keys: Color32,
     /// The box around a chosen part of a picture, and the wider line under it that keeps it
@@ -148,12 +148,8 @@ impl Palette {
             playhead: self.on_surface,
             loop_edge: self.on_audio_tag,
             focus: self.primary,
-            pointer: if light {
-                Color32::WHITE
-            } else {
-                self.on_surface_variant
-            },
-            pointer_under: light.then_some(Color32::BLACK),
+            pointer: Color32::WHITE,
+            pointer_under: Color32::BLACK,
             keys: self.on_surface_variant,
             selection: self.primary,
             selection_under: if light {
@@ -556,16 +552,12 @@ mod tests {
                 .iter()
                 .map(|bg| veil_over(p.audio_tag.gamma_multiply(0.55), *bg))
                 .collect();
-            // the spectrum, under the pointer line: its quiet and loud ends. Light only, by the
-            // owner's ruling: the dark pointer keeps its muted tone (1.8:1 on the loud end)
-            let spectrum: Vec<_> = match theme {
-                Theme::Light => p
-                    .spectrum_ramp()
-                    .iter()
-                    .flat_map(|c| [veil_over(*c, panel), veil_over(*c, window)])
-                    .collect(),
-                Theme::Dark => Vec::new(),
-            };
+            // the spectrum, under the pointer line: its quiet and loud ends
+            let spectrum: Vec<_> = p
+                .spectrum_ramp()
+                .iter()
+                .flat_map(|c| [veil_over(*c, panel), veil_over(*c, window)])
+                .collect();
             let mut marks: Vec<(&str, Color32, Option<Color32>, Vec<Color32>)> = vec![
                 ("playhead", m.playhead, None, [&under[..], &looped].concat()),
                 ("loop", m.loop_edge, None, [&under[..], &looped].concat()),
@@ -573,7 +565,7 @@ mod tests {
                 (
                     "pointer",
                     m.pointer,
-                    m.pointer_under,
+                    Some(m.pointer_under),
                     [&under[..], &spectrum].concat(),
                 ),
                 ("keys", m.keys, None, under.clone()),
@@ -615,7 +607,10 @@ mod tests {
         assert_eq!(m.playhead, d.text);
         assert_eq!(m.loop_edge, Color32::from_rgb(0xEA, 0xDD, 0xFF));
         assert_eq!(m.focus, d.action);
-        assert_eq!((m.pointer, m.pointer_under), (d.muted, None));
+        assert_eq!(
+            (m.pointer, m.pointer_under),
+            (Color32::WHITE, Color32::BLACK)
+        );
         assert_eq!(m.keys, d.muted);
         assert_eq!(m.selection, d.action);
         assert_eq!(m.frame, d.ok);
@@ -628,7 +623,7 @@ mod tests {
         let m = palette(Theme::Light).mark_colours();
         assert_eq!(
             (m.pointer, m.pointer_under),
-            (Color32::WHITE, Some(Color32::BLACK))
+            (Color32::WHITE, Color32::BLACK)
         );
         assert_eq!(m.selection_under, Color32::WHITE);
     }
