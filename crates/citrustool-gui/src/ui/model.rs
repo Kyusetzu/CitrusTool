@@ -7,7 +7,7 @@ use eframe::egui::{self, Color32, FontFamily, RichText, Sense, TextureOptions, U
 
 use super::editor::{action_head, card as card_frame, output_row, primary_button};
 use super::{filled, outlined, segmented};
-use crate::model::{LISTED, ListLine, ModelPane, OpenModel};
+use crate::model::{LISTED, ListLine, ModelPane, OpenModel, WALK_REST};
 use crate::state::{GuiState, Status};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::model::facts;
@@ -15,6 +15,23 @@ use citrustool::front::text::count;
 use citrustool_model::export::Target;
 use citrustool_model::render::Camera;
 use citrustool_model::scene::Model;
+
+/// The hover text of Restore original, in the simple and the expert view.
+pub(super) const RESTORE_HOVER: &str = "Put this file back as the game has it";
+
+/// While the model has edits not saved: one line saying where they are kept or dropped, so
+/// another model or file chosen does not lose them unseen. True when it showed.
+pub(super) fn unsaved_line(ui: &mut Ui, p: &Palette, open: &OpenModel) -> bool {
+    if open.edits.is_empty() {
+        return false;
+    }
+    ui.add(egui::Label::new(RichText::new(UNSAVED).color(p.warn)).wrap());
+    true
+}
+
+/// The line [`unsaved_line`] shows.
+pub(super) const UNSAVED: &str =
+    "Unsaved changes, Save to project or Discard in Scene or Materials";
 
 /// The Models card.
 pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
@@ -742,8 +759,27 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
 
 /// The simple view's keys while no control has the focus (a focused one takes its own): Space
 /// plays and pauses, Left and Right step a frame, Up and Down walk the list's lines, Still
-/// first. True when the list moved, so its line is scrolled into view.
+/// first. The list's mark moves at once; the animation is read once the walk rests
+/// [`WALK_REST`]. True when the list moved, so its line is scrolled into view.
 pub(super) fn simple_keys(ui: &mut Ui, pane: &mut ModelPane) -> bool {
+    let now = ui.input(|i| i.time);
+    // the walk rested: its line is read now, once, and not every line passed on the way
+    let mut rested = None;
+    if let Some(open) = pane.open.as_mut()
+        && let Some((line, at)) = open.player.walk
+    {
+        let left = at + WALK_REST - now;
+        if left <= 0.0 {
+            open.player.walk = None;
+            rested = Some(line);
+        } else {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(left));
+        }
+    }
+    if let Some(choice) = rested {
+        pane.choose_animation(choice);
+    }
     if ui.memory(|m| m.focused()).is_some() {
         return false;
     }
@@ -775,10 +811,11 @@ pub(super) fn simple_keys(ui: &mut Ui, pane: &mut ModelPane) -> bool {
                 .filter_map(|l| match l {
                     ListLine::Still => Some(None),
                     ListLine::Animation(i) => Some(Some(*i)),
-                    ListLine::Heading(_) => None,
+                    ListLine::Heading(_) | ListLine::More(_) => None,
                 })
                 .collect();
-            let at = walk.iter().position(|&c| c == player.chosen);
+            let marked = player.marked();
+            let at = walk.iter().position(|&c| c == marked);
             let line = match at {
                 Some(at) => (at as isize + by).clamp(0, walk.len() as isize - 1) as usize,
                 // a choice not listed (filtered out, past the cap): Down starts at the first
@@ -786,11 +823,14 @@ pub(super) fn simple_keys(ui: &mut Ui, pane: &mut ModelPane) -> bool {
                 None if by > 0 => 1.min(walk.len() - 1),
                 None => 0,
             };
-            next = walk.get(line).copied().filter(|&c| c != player.chosen);
+            next = walk.get(line).copied().filter(|&c| c != marked);
+            if let Some(line) = next {
+                // back on what plays there is nothing to read
+                player.walk = (line != player.chosen).then_some((line, now));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(WALK_REST));
+            }
         }
-    }
-    if let Some(choice) = next {
-        pane.choose_animation(choice);
     }
     next.is_some()
 }
@@ -843,11 +883,11 @@ pub(super) fn animation_list(
         .id_salt(("model-animations", &path))
         .auto_shrink([false, true]);
     if scroll {
-        let chosen = player.chosen;
+        let chosen = player.marked();
         let at = lines.iter().position(|l| match l {
             ListLine::Still => chosen.is_none(),
             ListLine::Animation(i) => chosen == Some(*i),
-            ListLine::Heading(_) => false,
+            ListLine::Heading(_) | ListLine::More(_) => false,
         });
         if let Some(at) = at {
             area = super::audio::keep_in_view(area, at, LINE, step, player.list_view);
@@ -866,8 +906,15 @@ pub(super) fn animation_list(
                     };
                     row.label(RichText::new(title).small().color(p.on_surface_variant));
                 }
+                ListLine::More(more) => {
+                    row.label(
+                        RichText::new(format!("{more} more, narrow with the filter"))
+                            .small()
+                            .color(p.on_surface_variant),
+                    );
+                }
                 ListLine::Still => {
-                    let selected = player.chosen.is_none();
+                    let selected = player.marked().is_none();
                     let width = row.available_width();
                     let still = "Still (no animation)";
                     let r = row.add(
@@ -881,7 +928,9 @@ pub(super) fn animation_list(
                     r.widget_info(|| {
                         egui::WidgetInfo::selected(egui::Role::Button, true, selected, still)
                     });
-                    if r.on_hover_text("The model without an animation").clicked() && !selected {
+                    // a click chooses at once, also the line a walk rests on
+                    let other = player.walk.is_some() || player.chosen.is_some();
+                    if r.on_hover_text("The model without an animation").clicked() && other {
                         clicked = Some(None);
                     }
                 }
@@ -892,7 +941,7 @@ pub(super) fn animation_list(
                         .monospace()
                         .small()
                         .color(p.on_surface_variant);
-                    let selected = player.chosen == Some(i);
+                    let selected = player.marked() == Some(i);
                     let width = row.available_width();
                     let mut r = row.add(
                         egui::Button::selectable(selected, &c.name)
@@ -903,7 +952,7 @@ pub(super) fn animation_list(
                     if c.file != path {
                         r = r.on_hover_text(format!("From {}", c.file));
                     }
-                    if r.clicked() && !selected {
+                    if r.clicked() && (player.walk.is_some() || player.chosen != Some(i)) {
                         clicked = Some(Some(i));
                     }
                 }
@@ -957,10 +1006,12 @@ fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
         );
         ui.add(egui::Label::new(RichText::new(line).color(p.on_surface_variant)).truncate());
     });
+    let unsaved = unsaved_line(ui, p, open);
     ui.add_space(6.0);
     let below = 46.0
         + 40.0
         + 3.0 * 14.0
+        + if unsaved { 22.0 } else { 0.0 }
         + if changed { 40.0 } else { 0.0 }
         + if has_status { 28.0 } else { 0.0 };
     let height = (ui.available_height() - below).clamp(180.0, 900.0);
@@ -1015,7 +1066,7 @@ fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
         ui.add_space(8.0);
         restore = ui
             .add(outlined(p, "Restore original"))
-            .on_hover_text("Put this file back as it was before its first change here")
+            .on_hover_text(RESTORE_HOVER)
             .clicked();
     }
     if let Some(open) = pane.open.as_ref() {
@@ -1410,10 +1461,18 @@ pub(super) mod tests {
     pub(in crate::ui) fn animated_harness(
         f: &Fixture,
     ) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+        animated_stepping(f, 0.25)
+    }
+
+    /// The animated model open, with `step_dt` seconds per frame.
+    fn animated_stepping(
+        f: &Fixture,
+        step_dt: f32,
+    ) -> egui_kittest::Harness<'static, crate::state::GuiState> {
         let path = f.dir.path().join("project").join(FILE);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, cgfx_animated()).unwrap();
-        let mut h = harness(state_at(f, "project/"));
+        let mut h = super::super::tests::harness_stepping(state_at(f, "project/"), step_dt);
         h.get_by_label("Files (F)").click();
         h.run();
         open_file(&mut h);
@@ -1442,6 +1501,12 @@ pub(super) mod tests {
         h: &'a egui_kittest::Harness<'static, crate::state::GuiState>,
     ) -> &'a crate::model::Player {
         &h.state().model_panes[0].open.as_ref().unwrap().player
+    }
+
+    /// Waits out the arrow walk's rest (a frame of a quarter second), so its line is read.
+    pub(in crate::ui) fn rest(h: &mut egui_kittest::Harness<'static, crate::state::GuiState>) {
+        h.run_steps(1);
+        h.run();
     }
 
     /// Chooses `wave` by its line in the list.
@@ -1487,7 +1552,7 @@ pub(super) mod tests {
         // Down goes to the next line of the list
         let before = player(&h).chosen;
         h.key_press(eframe::egui::Key::ArrowDown);
-        h.run();
+        rest(&mut h);
         assert_eq!(player(&h).chosen, before.map(|c| c + 1));
     }
 
@@ -1509,10 +1574,10 @@ pub(super) mod tests {
         assert!(player(&h).animations.is_empty());
         // the walk starts at Still: Down to the first line, Up back to Still
         h.key_press(eframe::egui::Key::ArrowDown);
-        h.run();
+        rest(&mut h);
         assert_eq!(player(&h).chosen, Some(0));
         h.key_press(eframe::egui::Key::ArrowUp);
-        h.run();
+        rest(&mut h);
         assert_eq!(player(&h).chosen, None);
     }
 
@@ -1558,7 +1623,7 @@ pub(super) mod tests {
         h.state_mut().model_panes[0].choose_animation(Some(super::LISTED - 1));
         h.run();
         h.key_press(eframe::egui::Key::ArrowDown);
-        h.run();
+        rest(&mut h);
         assert_eq!(
             player(&h).chosen,
             Some(super::LISTED - 1),
@@ -1574,7 +1639,7 @@ pub(super) mod tests {
         h.state_mut().model_panes[0].choose_animation(Some(204));
         h.run();
         h.key_press(eframe::egui::Key::ArrowDown);
-        h.run();
+        rest(&mut h);
         assert!(
             player(&h).chosen.is_some(),
             "an animation, not the still pose"
@@ -2606,5 +2671,110 @@ pub(super) mod tests {
         h.get_by_label("a.bcsdr").click();
         h.run();
         h.get_by_label("nothing read");
+    }
+
+    #[test]
+    fn quick_arrows_read_only_the_line_they_rest_on() {
+        let f = fixture();
+        let mut h = animated_stepping(&f, 0.02);
+        assert!(player(&h).choices.len() >= 2);
+        assert_eq!(player(&h).chosen, None);
+        let first = player(&h).choices[0].name.clone();
+        h.key_press(eframe::egui::Key::ArrowDown);
+        h.run();
+        assert_eq!(player(&h).chosen, None, "not read while the walk goes on");
+        assert_eq!(player(&h).marked(), Some(0), "the mark moves at once");
+        assert!(player(&h).animations.is_empty());
+        h.key_press(eframe::egui::Key::ArrowDown);
+        h.run();
+        assert_eq!(
+            player(&h).chosen,
+            None,
+            "the first line passed is never read"
+        );
+        assert_eq!(player(&h).marked(), Some(1));
+        // the rest is waited out by a repaint asked for, then the line is read
+        h.run_steps(10);
+        assert_eq!(player(&h).chosen, Some(1));
+        assert!(player(&h).walk.is_none());
+        assert!(!player(&h).animations.is_empty());
+        assert!(!first.is_empty());
+    }
+
+    #[test]
+    fn a_click_chooses_at_once() {
+        let f = fixture();
+        let mut h = animated_stepping(&f, 0.02);
+        h.key_press(eframe::egui::Key::ArrowDown);
+        h.run();
+        assert_eq!(player(&h).chosen, None);
+        h.get_all_by_label("wave 0.3 s").next().unwrap().click();
+        h.run();
+        let p = player(&h);
+        assert_eq!(p.choices[p.chosen.unwrap()].name, "wave");
+        assert!(p.walk.is_none());
+    }
+
+    #[test]
+    fn a_group_cut_says_how_many_more() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        many(&mut h, 205);
+        let open = h.state_mut().model_panes[0].open.as_mut().unwrap();
+        let path = open.path.clone();
+        let lines = open.player.lines(&path);
+        assert_eq!(lines.last(), Some(&super::ListLine::More(5)));
+        assert_eq!(lines.len(), 1 + 1 + super::LISTED + 1);
+        // scrolled to the end of the group, the line shows under it
+        use eframe::egui;
+        let at = h
+            .get_all_by_label_contains("1.0 s")
+            .next()
+            .unwrap()
+            .rect()
+            .center();
+        h.event(egui::Event::PointerMoved(at));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -100_000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(8);
+        assert!(h.query_by_label("5 more, narrow with the filter").is_some());
+    }
+
+    #[test]
+    fn unsaved_edits_show_in_the_simple_view() {
+        let f = fixture();
+        let mut h = files_harness(&f);
+        open_file(&mut h);
+        let line = "Unsaved changes, Save to project or Discard in Scene or Materials";
+        assert!(h.query_by_label(line).is_none());
+        h.get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert")
+            .click();
+        h.run();
+        h.get_by_label("Show arm").click();
+        h.run();
+        assert!(
+            h.query_by_label(line).is_none(),
+            "the Scene tab has its save row"
+        );
+        h.get_by_label("Animation curves").click();
+        h.run();
+        assert!(h.query_by_label(line).is_some(), "the Curves tab says so");
+        h.get_by_label("Simple").click();
+        h.run();
+        assert!(h.query_by_label(line).is_some(), "the simple view says so");
+        assert_eq!(super::UNSAVED, line);
+    }
+
+    #[test]
+    fn one_hover_for_restore_original() {
+        assert_eq!(
+            super::RESTORE_HOVER,
+            "Put this file back as the game has it"
+        );
     }
 }

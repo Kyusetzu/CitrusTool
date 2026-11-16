@@ -201,7 +201,11 @@ fn tree(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model, act: &mut
                 // a change is by name: the first mesh of a name carries it for all of them
                 let first = model.meshes.iter().position(|m| m.name == mesh.name) == Some(i);
                 if first {
-                    let mut shown = mesh.visible;
+                    // shown when any of them shows, as the Edit tab had it
+                    let mut shown = model
+                        .meshes
+                        .iter()
+                        .any(|m| m.name == mesh.name && m.visible);
                     let sharing = model
                         .meshes
                         .iter()
@@ -384,8 +388,15 @@ fn skeleton(ui: &mut Ui, open: &OpenModel, model: &Model, act: &mut SceneAction)
         }
     }
     let mut reached = vec![false; n];
-    for root in roots {
-        bone_line(ui, open, model, &children, root, &mut reached, act);
+    // walked with a stack, not by recursion: a crafted file may chain thousands of bones
+    let mut stack: Vec<(usize, usize)> = roots.into_iter().rev().map(|r| (r, 0)).collect();
+    while let Some((i, depth)) = stack.pop() {
+        if std::mem::replace(&mut reached[i], true) {
+            continue;
+        }
+        if bone_line(ui, open, model, &children[i], i, depth, act) {
+            stack.extend(children[i].iter().rev().map(|&c| (c, depth + 1)));
+        }
     }
     // a parent that loops back is no root: such bones are listed after, flat
     for i in (0..n).filter(|&i| !reached[i]) {
@@ -393,32 +404,39 @@ fn skeleton(ui: &mut Ui, open: &OpenModel, model: &Model, act: &mut SceneAction)
     }
 }
 
+/// The deepest a bone line is indented; deeper ones line up with it.
+const DEEPEST: usize = 32;
+
+/// One bone's line, indented by its depth, with a fold button when bones hang on it; true when
+/// it is folded open.
 fn bone_line(
     ui: &mut Ui,
     open: &OpenModel,
     model: &Model,
-    children: &[Vec<usize>],
+    children: &[usize],
     i: usize,
-    reached: &mut [bool],
+    depth: usize,
     act: &mut SceneAction,
-) {
-    reached[i] = true;
-    if children[i].is_empty() {
-        ui.horizontal(|ui| {
-            // where a branch's fold icon would be
-            ui.add_space(ui.spacing().icon_width);
-            bone_button(ui, open, model, i, act);
-        });
-        return;
-    }
+) -> bool {
+    let indent = ui.spacing().indent;
     let id = ui.make_persistent_id(("model-bone", i));
-    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
-        .show_header(ui, |ui| bone_button(ui, open, model, i, act))
-        .body(|ui| {
-            for &c in &children[i] {
-                bone_line(ui, open, model, children, c, reached, act);
-            }
-        });
+    let mut state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+    ui.horizontal(|ui| {
+        ui.add_space(indent * depth.min(DEEPEST) as f32);
+        if children.is_empty() {
+            // where a branch's fold button would be
+            ui.add_space(indent);
+        } else {
+            let spacing = ui.spacing().item_spacing;
+            ui.spacing_mut().item_spacing.x = 0.0;
+            state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+            ui.spacing_mut().item_spacing = spacing;
+        }
+        bone_button(ui, open, model, i, act);
+    });
+    state.store(ui.ctx());
+    !children.is_empty() && state.is_open()
 }
 
 fn bone_button(ui: &mut Ui, open: &OpenModel, model: &Model, i: usize, act: &mut SceneAction) {
@@ -1019,7 +1037,7 @@ fn material_middle(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model
     let cache = material_cache(open, model, i);
     combiner_table(ui, p, m, &cache.rows);
     group(ui, "Colours");
-    ui.add_enabled_ui(editable, |ui| colours(ui, m, &mut out));
+    ui.add_enabled_ui(editable, |ui| colours(ui, i, m, &mut out));
     group(ui, "Texture maps");
     texture_maps(ui, p, open, model, i, editable, &mut out);
     group(ui, "Fragment lighting");
@@ -1270,8 +1288,9 @@ fn parse_hex(text: &str, alpha: f32) -> Option<[f32; 4]> {
     ])
 }
 
-/// The material's colours, each a swatch with its hex beside it, both editable.
-fn colours(ui: &mut Ui, m: &Material, out: &mut EditAction) {
+/// The material's colours, each a swatch with its hex beside it, both editable; `place` is the
+/// material's index, which keeps the hex typed apart from a material of the same name.
+fn colours(ui: &mut Ui, place: usize, m: &Material, out: &mut EditAction) {
     let mut slots = vec![
         ("Diffuse".to_string(), ColorSlot::Diffuse, m.diffuse),
         ("Ambient".to_string(), ColorSlot::Ambient, m.ambient),
@@ -1297,7 +1316,7 @@ fn colours(ui: &mut Ui, m: &Material, out: &mut EditAction) {
                 {
                     new = Some(picked);
                 }
-                let id = egui::Id::unique(("model-hex", &m.name, &label));
+                let id = egui::Id::unique(("model-hex", place, &label));
                 let shown = hex(rgba);
                 let mut text = ui
                     .data(|d| d.get_temp::<String>(id))
@@ -1640,7 +1659,7 @@ fn save_row(ui: &mut Ui, p: &Palette, open: &OpenModel, out: &mut EditAction) {
             out.discard = ui.add_enabled(unsaved, outlined(p, "Discard")).clicked();
             out.restore = ui
                 .add(outlined(p, "Restore original"))
-                .on_hover_text("Puts the file back as it was before its first change here")
+                .on_hover_text(super::model::RESTORE_HOVER)
                 .clicked();
         })
     });
@@ -1660,6 +1679,9 @@ const CURVES: f32 = 220.0;
 /// one track's keys in the middle, the animation's facts and the view at the frame on the right.
 fn curves(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool) {
     let scroll = super::model::simple_keys(ui, pane);
+    if let Some(open) = pane.open.as_ref() {
+        super::model::unsaved_line(ui, p, open);
+    }
     let height = ui.available_height() - 8.0;
     let total = ui.available_width();
     let gap = ui.spacing().item_spacing.x;
@@ -4747,5 +4769,72 @@ mod tests {
                 .is_some()
         );
         assert!(h.query_all_by_label_contains("CGFX").next().is_some());
+    }
+
+    #[test]
+    fn a_long_bone_chain_draws_without_recursion() {
+        let f = fixture();
+        let mut h = scene(&f);
+        let o = h.state_mut().model_panes[0].open.as_mut().unwrap();
+        let model = std::sync::Arc::make_mut(&mut o.models[0]);
+        let bone = model.bones[0].clone();
+        model.bones = (0..4096usize)
+            .map(|i| {
+                let mut b = bone.clone();
+                b.name = format!("chain{i}");
+                b.parent = i.checked_sub(1);
+                b
+            })
+            .collect();
+        h.run();
+        assert!(h.query_by_label("Skeleton (4096 bones)").is_some());
+        let first = h.get_by_label("chain0").rect();
+        let deep = h.get_by_label("chain40").rect();
+        let deeper = h.get_by_label("chain4095").rect();
+        assert!(deep.left() > first.left(), "indented by depth");
+        assert_eq!(deeper.left(), deep.left(), "up to the deepest indent");
+    }
+
+    #[test]
+    fn a_shared_name_shows_when_any_mesh_shows() {
+        let f = fixture();
+        let mut h = scene(&f);
+        let o = h.state_mut().model_panes[0].open.as_mut().unwrap();
+        let model = std::sync::Arc::make_mut(&mut o.models[0]);
+        assert_eq!(model.meshes[0].name, "arm");
+        model.meshes[0].visible = false;
+        let mut twin = model.meshes[0].clone();
+        twin.visible = true;
+        model.meshes.push(twin);
+        h.run();
+        h.get_by_label("Show arm").click();
+        h.run();
+        assert_eq!(open(&h).edits.shown, [("arm".to_string(), false)]);
+    }
+
+    #[test]
+    fn a_half_typed_hex_stays_with_its_material() {
+        let f = fixture();
+        let mut h = material(&f);
+        let o = h.state_mut().model_panes[0].open.as_mut().unwrap();
+        let model = std::sync::Arc::make_mut(&mut o.models[0]);
+        let mut twin = model.materials[0].clone();
+        twin.diffuse = [0.0, 1.0, 0.0, 1.0];
+        model.materials.push(twin);
+        h.run();
+        let node = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Diffuse, hex");
+        node.focus();
+        h.run();
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Diffuse, hex")
+            .set_text_value_accesskit("#12");
+        h.run();
+        h.state_mut().model_panes[0].open.as_mut().unwrap().chosen = Some(Part::Material(1));
+        h.run();
+        let node = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Diffuse, hex");
+        assert_eq!(
+            node.value().as_deref(),
+            Some(super::hex([0.0, 1.0, 0.0, 1.0]).as_str()),
+            "the other material's own hex"
+        );
     }
 }

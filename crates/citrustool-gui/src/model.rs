@@ -316,6 +316,8 @@ pub enum ListLine {
     Heading(bool),
     /// An animation, by its place among the choices.
     Animation(usize),
+    /// How many more of the group above the cap left out.
+    More(usize),
 }
 
 /// The most animations of a group the simple list shows; the filter finds the rest.
@@ -338,11 +340,21 @@ pub struct Player {
     pub list_view: (f32, f32),
     /// The simple list's lines as last made, and the filter and count they were made for.
     lines: Option<(String, usize, Arc<Vec<ListLine>>)>,
+    /// The line Up and Down walked to and when, chosen once the walk rests [`WALK_REST`].
+    pub walk: Option<(Option<usize>, f64)>,
 }
 
+/// How long, in seconds, the arrow walk must rest before its line's animation is read.
+pub const WALK_REST: f64 = 0.15;
+
 impl Player {
+    /// The line the list marks: where the walk is, else what plays.
+    pub fn marked(&self) -> Option<usize> {
+        self.walk.map_or(self.chosen, |(line, _)| line)
+    }
+
     /// The simple list's lines: Still, then each group's heading and up to [`LISTED`] of its
-    /// animations the filter lets through. Made again only when the filter or the list changes.
+    /// animations the filter lets through, with how many more under a group cut there. Made again only when the filter or the list changes.
     pub fn lines(&mut self, path: &str) -> Arc<Vec<ListLine>> {
         if let Some((filter, n, lines)) = &self.lines
             && *filter == self.filter
@@ -364,11 +376,14 @@ impl Player {
                 .iter()
                 .copied()
                 .filter(|&i| (self.choices[i].file == path) == own)
-                .take(LISTED)
                 .collect();
             if !group.is_empty() {
                 lines.push(ListLine::Heading(own));
-                lines.extend(group.into_iter().map(ListLine::Animation));
+                let more = group.len().saturating_sub(LISTED);
+                lines.extend(group.into_iter().take(LISTED).map(ListLine::Animation));
+                if more > 0 {
+                    lines.push(ListLine::More(more));
+                }
             }
         }
         let lines = Arc::new(lines);
@@ -394,6 +409,7 @@ impl Player {
             looping: true,
             list_view: (0.0, 0.0),
             lines: None,
+            walk: None,
         }
     }
 
@@ -1406,6 +1422,7 @@ impl ModelPane {
         let Some(open) = self.open.as_mut() else {
             return;
         };
+        open.player.walk = None;
         open.player.frame = 0.0;
         open.player.running = false;
         open.player.chosen = None;
