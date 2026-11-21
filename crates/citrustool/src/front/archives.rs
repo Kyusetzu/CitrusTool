@@ -262,6 +262,18 @@ pub fn archive_kinds(root: &Path, path: &str, cancel: &Cancel) -> Result<KindsRe
     })
 }
 
+/// The kinds of every sub-file of the GARC at `file`, read now and cached nowhere: a loose file
+/// outside any project, only read.
+pub fn file_kinds(file: &Path, cancel: &Cancel) -> Result<KindsRead> {
+    let garc = tables(file)?;
+    let kinds = detect_kinds(file, &garc, cancel, Limits::of(&garc))?;
+    Ok(KindsRead {
+        garc,
+        kinds,
+        not_cached: None,
+    })
+}
+
 /// [`nodes`] of the GARC `path` with the kinds of [`archive_kinds`], built from the same tables.
 pub fn expand(root: &Path, path: &str, cancel: &Cancel) -> Result<(Vec<FileNode>, KindsRead)> {
     let read = archive_kinds(root, path, cancel)?;

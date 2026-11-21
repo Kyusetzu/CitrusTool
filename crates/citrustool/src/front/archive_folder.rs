@@ -98,8 +98,28 @@ pub fn to_folder(
     packs: bool,
     cancel: &Cancel,
 ) -> Result<Exported> {
-    let (mut r, g) = open(root, path)?;
-    let names = entry_names(&g);
+    let (r, g) = open(root, path)?;
+    write_folder(r, &g, out, packs, cancel, Some(root))
+}
+
+/// [`to_folder`] for a loose GARC at `file` (outside any project), only read.
+pub fn file_to_folder(file: &Path, out: &Path, packs: bool, cancel: &Cancel) -> Result<Exported> {
+    let mut r = BufReader::new(File::open(file).with_context(|| file.display().to_string())?);
+    let g = citrustool_archive::read_tables(&mut r).with_context(|| file.display().to_string())?;
+    write_folder(r, &g, out, packs, cancel, None)
+}
+
+/// Writes the sub-files of `g` (read from `r`) into `out`, refused inside the project at
+/// `project` when there is one.
+fn write_folder(
+    mut r: BufReader<File>,
+    g: &Garc,
+    out: &Path,
+    packs: bool,
+    cancel: &Cancel,
+    project: Option<&Path>,
+) -> Result<Exported> {
+    let names = entry_names(g);
     // refused before anything is written: no half folder
     if let Some((name, _)) = names
         .iter()
@@ -109,7 +129,9 @@ pub fn to_folder(
     }
     // checked before anything is made: a folder that does not exist yet is judged by the
     // folders above it
-    if citrus_core::output::lies_inside(root, out)? {
+    if let Some(root) = project
+        && citrus_core::output::lies_inside(root, out)?
+    {
         bail!(
             "{} lies inside the project: choose a folder elsewhere",
             out.display()
@@ -130,7 +152,7 @@ pub fn to_folder(
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let (bytes, _) = plain(read_sub(&mut r, &g, e, s)?)?;
+        let (bytes, _) = plain(read_sub(&mut r, g, e, s)?)?;
         std::fs::write(out.join(&name), &bytes).with_context(|| name.clone())?;
         done.files += 1;
         if let Some(p) = pack(&bytes).filter(|_| packs) {

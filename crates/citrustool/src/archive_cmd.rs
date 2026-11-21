@@ -5,7 +5,8 @@
 //! file. A loose file is only ever read in place; `replace` and `build` write a new file with
 //! `-o <file>`, or the file itself with `--in-place`, so nothing is overwritten by surprise.
 //!
-//! A loose file is worked on as a one-file project in a hidden folder beside the file (or beside
+//! `list` and `extract` read a loose file in place and make nothing beside it. For `replace` and
+//! `build`, a loose file is worked on as a one-file project in a hidden folder beside the file (or beside
 //! the `-o` file), so a large archive is linked, not copied, and the result is published by a
 //! link or a rename. No original is kept there (the user's file is the original), the system's
 //! temp folder is never used, and a folder that is not writable is refused. The folder is
@@ -19,8 +20,10 @@ use citrus_core::output::Cancel;
 use citrustool_archive::members::{self, Keep, MAX_MEMBER};
 use citrustool_archive::{lz11, read_sub};
 
-use crate::front::archive_folder::{FolderImport, entry_names, from_folder_keeping, to_folder};
-use crate::front::archives::archive_kinds;
+use crate::front::archive_folder::{
+    FolderImport, entry_names, file_to_folder, from_folder_keeping, to_folder,
+};
+use crate::front::archives::{archive_kinds, file_kinds};
 use crate::front::text::count;
 
 /// The name a loose file has inside its stand-in project.
@@ -99,10 +102,43 @@ impl Target {
     }
 
     /// The error with the stand-in's name turned back into the user's file.
+    /// A loose file to read only: nothing is staged, it is read where it is (its links followed,
+    /// as for a staged one). A project's file is checked as [`Target::open`] checks it.
+    pub fn read(file: &Path, project: Option<&Path>) -> Result<Target> {
+        if project.is_some() {
+            return Target::open(file, project, None);
+        }
+        let shown = file.display().to_string();
+        let real = std::fs::canonicalize(file).with_context(|| shown.clone())?;
+        if !real.is_file() {
+            bail!("{shown} is no file");
+        }
+        Ok(Target {
+            root: parent_of(&real),
+            path: real
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+            loose: Some((real, shown)),
+            _stage: None,
+        })
+    }
+
+    /// The loose file itself when it is read in place (not staged).
+    fn in_place(&self) -> Option<&Path> {
+        match (&self.loose, &self._stage) {
+            (Some((real, _)), None) => Some(real),
+            _ => None,
+        }
+    }
+
     fn explain(&self, err: anyhow::Error) -> anyhow::Error {
-        let Some((_, shown)) = &self.loose else {
+        let Some((real, shown)) = &self.loose else {
             return err;
         };
+        if self.in_place().is_some() {
+            let real = real.display().to_string();
+            return anyhow::anyhow!("{}", format!("{err:#}").replace(&real, shown));
+        }
         if crate::is_cancelled(&err) {
             return err;
         }
@@ -217,7 +253,10 @@ pub fn list_archive(target: &Target) -> Result<String> {
 }
 
 fn list_inner(target: &Target) -> Result<String> {
-    let read = archive_kinds(&target.root, &target.path, &Cancel::default())?;
+    let read = match target.in_place() {
+        Some(file) => file_kinds(file, &Cancel::default())?,
+        None => archive_kinds(&target.root, &target.path, &Cancel::default())?,
+    };
     let full = target.root.join(&target.path);
     let mut file = std::io::BufReader::new(std::fs::File::open(&full)?);
     let mut out = String::new();
@@ -276,14 +315,18 @@ pub fn is_packed<R: io::Read + io::Seek>(
 }
 
 pub fn run_list(file: &Path, project: Option<&Path>) -> Result<()> {
-    print(list_archive(&Target::open(file, project, None)?)?)
+    print(list_archive(&Target::read(file, project)?)?)
 }
 
 /// Writes every file to `out` (new or empty) as plain bytes; with `packs` a pack's members
 /// also go to `<name>.members/<n>`.
 pub fn extract_archive(target: &Target, out: &Path, packs: bool) -> Result<String> {
-    let done = to_folder(&target.root, &target.path, out, packs, &Cancel::default())
-        .map_err(|e| target.explain(e))?;
+    let cancel = Cancel::default();
+    let done = match target.in_place() {
+        Some(file) => file_to_folder(file, out, packs, &cancel),
+        None => to_folder(&target.root, &target.path, out, packs, &cancel),
+    }
+    .map_err(|e| target.explain(e))?;
     let mut line = format!(
         "Extracted {} to {}",
         count(done.files, "file", "files"),
@@ -299,11 +342,7 @@ pub fn extract_archive(target: &Target, out: &Path, packs: bool) -> Result<Strin
 }
 
 pub fn run_extract(file: &Path, project: Option<&Path>, out: &Path, packs: bool) -> Result<()> {
-    print(extract_archive(
-        &Target::open(file, project, None)?,
-        out,
-        packs,
-    )?)
+    print(extract_archive(&Target::read(file, project)?, out, packs)?)
 }
 
 /// Replaces the file at `address` (`0012`, `0012.1`, `0012::3`) with the bytes of `new`.

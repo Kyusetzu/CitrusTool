@@ -555,3 +555,28 @@ fn a_loose_file_in_a_folder_not_writable_is_staged_nowhere_else() {
     assert_eq!(std::fs::read(&inside).unwrap(), garc());
     assert!(std::fs::read(&out).unwrap() != garc());
 }
+
+#[cfg(unix)]
+#[test]
+fn list_and_extract_read_a_loose_file_in_a_read_only_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, file) = loose();
+    let ro = d.path().join("ro");
+    std::fs::create_dir(&ro).unwrap();
+    let inside = ro.join("a.garc");
+    std::fs::rename(&file, &inside).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = d.path().join("out");
+    let listed = run(&[Path::new("list"), &inside]).assert();
+    let extracted = run(&[Path::new("extract"), &inside, Path::new("-o"), &out]).assert();
+    let left = std::fs::read_dir(&ro).unwrap().count();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    listed
+        .success()
+        .stdout(predicate::str::contains("0002.1"))
+        .stdout(predicate::str::contains("4 files"));
+    extracted.success();
+    assert_eq!(std::fs::read(out.join("0000")).unwrap(), b"first");
+    assert_eq!(std::fs::read(out.join("0001")).unwrap(), vec![7u8; 300]);
+    assert_eq!(left, 1, "nothing made beside the file");
+}
