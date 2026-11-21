@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use citrustool_archive::members;
 use citrustool_texture::{TextureError, darc, lz11};
 use serde::Deserialize;
 
@@ -330,6 +331,14 @@ impl TextProject {
             .iter()
             .find_map(|folder| path.strip_prefix(folder.as_str())?.strip_prefix("/romfs/"))
             .ok_or_else(refuse)?;
+        // a GARC member has no name: its content says whether it is messages or a flow
+        if members::is_member(&self.root, path) {
+            let head = members::read(&self.root, path)?;
+            if !(head.starts_with(b"MsgStdBn") || head.starts_with(b"MsgFlwBn")) {
+                return Err(refuse());
+            }
+            return Ok(rel);
+        }
         let flow = rel.to_ascii_lowercase().ends_with(".msbf") || is_plain_name(rel);
         if !flow
             && (!self.profile.class_of(rel).is_some_and(|c| c.editable)
@@ -384,6 +393,9 @@ impl TextProject {
     fn bytes_at(&self, base: &Path, path: &str) -> Result<Vec<u8>, TextError> {
         let (container, member) = split_member(path);
         let full = self.inside(&base.join(container), path)?;
+        if members::is_member(&self.root, path) {
+            return Ok(members::read(base, path)?);
+        }
         match member {
             None => read_bounded(&full, MAX_TEXT_FILE),
             Some(member) => {
@@ -548,6 +560,17 @@ impl TextProject {
     fn write_file(&self, path: &str, bytes: &[u8]) -> Result<(), TextError> {
         self.read(path)?;
         let (container, member) = split_member(path);
+        if members::is_member(&self.root, path) {
+            self.inside(&self.root.join(container), path)?;
+            self.inside(&self.root.join(ORIGINALS).join(container), path)?;
+            if bytes.len() as u64 > MAX_TEXT_FILE {
+                return Err(TextError::Project(format!(
+                    "{path} would be larger than 32 MiB"
+                )));
+            }
+            members::write(&self.root, path, bytes, Path::new(ORIGINALS))?;
+            return Ok(());
+        }
         let target = self.inside(&self.root.join(container), path)?;
         let current = read_bounded(&target, MAX_ARCHIVE)?;
         let backup = self.inside(&self.root.join(ORIGINALS).join(container), path)?;
@@ -702,6 +725,13 @@ impl TextProject {
 
     /// Puts the original of `path` back; false when there is none.
     pub fn restore_file(&self, path: &str) -> Result<bool, TextError> {
+        if members::is_member(&self.root, path) {
+            self.romfs_of(path)?;
+            let container = split_member(path).0;
+            self.inside(&self.root.join(container), path)?;
+            self.inside(&self.root.join(ORIGINALS).join(container), path)?;
+            return Ok(members::restore(&self.root, path, Path::new(ORIGINALS))?);
+        }
         let Some(original) = self.original_bytes(path)? else {
             return Ok(false);
         };

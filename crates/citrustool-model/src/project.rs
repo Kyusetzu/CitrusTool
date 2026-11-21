@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use citrus_core::output::{Cancel, lies_inside};
+use citrustool_archive::members;
 use citrustool_texture::{cbmd, cgfx as texture_cgfx, lz11, pica};
 use serde::Deserialize;
 
@@ -373,6 +374,9 @@ impl ModelProject {
         {
             return Err(refuse());
         }
+        if let Some(bytes) = self.member_bytes(path)? {
+            return cgfx_bytes("", bytes).ok_or_else(refuse);
+        }
         self.inside(&self.root.join(path), path)?;
         let name = path.rsplit('/').next().unwrap_or(path);
         let bytes = read_bounded(&self.root.join(path))?;
@@ -462,12 +466,15 @@ impl ModelProject {
         {
             return Err(refuse());
         }
-        if path.split('/').nth(1) == Some("romfs") {
+        if path.split('/').nth(1) == Some("romfs") && !members::is_member(&self.root, path) {
             self.inside(&self.root.join(path), path)?;
             let bytes = read_bounded(&self.root.join(path))?;
             if bytes.starts_with(b"DVLB") {
                 return Ok(bytes);
             }
+        }
+        if let Some(bytes) = self.member_bytes(path)?.filter(|b| b.starts_with(b"DVLB")) {
+            return Ok(bytes);
         }
         self.read(path)
     }
@@ -476,6 +483,9 @@ impl ModelProject {
     pub fn save_shader(&self, path: &str, bytes: &[u8]) -> Result<bool, ModelError> {
         if self.shader_bytes(path)? == bytes {
             return Ok(false);
+        }
+        if members::is_member(&self.root, path) {
+            return self.save_member(path, bytes);
         }
         if !bytes.starts_with(b"DVLB") {
             self.save(path, bytes)?;
@@ -510,6 +520,35 @@ impl ModelProject {
     /// The models of the file at `path`.
     pub fn models(&self, path: &str) -> Result<Vec<Model>, ModelError> {
         cgfx::models(&self.read(path)?)
+    }
+
+    /// The GARC of the member at `path` and where its original is kept, both checked to stay
+    /// in the project.
+    fn member_paths(&self, path: &str) -> Result<(), ModelError> {
+        let file = path.split_once("::").map_or(path, |(f, _)| f);
+        self.inside(&self.root.join(file), path)?;
+        self.inside(&self.root.join(ORIGINALS).join(file), path)?;
+        Ok(())
+    }
+
+    /// The plain bytes of the GARC member at `path`; `None` when `path` names no member.
+    fn member_bytes(&self, path: &str) -> Result<Option<Vec<u8>>, ModelError> {
+        if !members::is_member(&self.root, path) {
+            return Ok(None);
+        }
+        self.member_paths(path)?;
+        Ok(Some(members::read(&self.root, path)?))
+    }
+
+    /// Writes `bytes` as the GARC member at `path`; the archive's first change keeps it.
+    fn save_member(&self, path: &str, bytes: &[u8]) -> Result<bool, ModelError> {
+        self.member_paths(path)?;
+        Ok(members::write(
+            &self.root,
+            path,
+            bytes,
+            Path::new(ORIGINALS),
+        )?)
     }
 
     fn inside(&self, full: &Path, path: &str) -> Result<PathBuf, ModelError> {
@@ -552,6 +591,9 @@ impl ModelProject {
         if self.read(path)? == cgfx {
             return Ok(());
         }
+        if members::is_member(&self.root, path) {
+            return self.save_member(path, cgfx).map(|_| ());
+        }
         let target = self.inside(&self.root.join(path), path)?;
         let raw = read_bounded(&target)?;
         let out = if raw.starts_with(b"CGFX") {
@@ -586,6 +628,10 @@ impl ModelProject {
         // whatever has become of the file: only the way there counts
         if path.split('/').any(|p| p == "..") || Path::new(path).is_absolute() {
             return Err(ModelError::NotModel(path.to_string()));
+        }
+        if members::is_member(&self.root, path) {
+            self.member_paths(path)?;
+            return Ok(members::restore(&self.root, path, Path::new(ORIGINALS))?);
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         if !backup.is_file() {
@@ -1408,5 +1454,75 @@ mod tests {
             "nothing read"
         );
         assert_eq!(p.files(), ["0000/romfs/shaders/m.bcres"]);
+    }
+
+    const GARC: &str = "0000/romfs/a/0/0/0";
+
+    /// A GARC with a model in entry 0 and, LZ11-packed, a pack holding one in entry 1.
+    fn garc_project() -> tempfile::TempDir {
+        use citrustool_archive::testing::{garc_bytes, pack_bytes};
+        let pack = pack_bytes(b"PK", 0x80, &[b"other", &cgfx_model()]);
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[
+                vec![(0, cgfx_model(), 0)],
+                vec![(0, lz11::compress(&pack), 0)],
+            ],
+        );
+        project(&BTreeMap::from([(GARC, garc)]))
+    }
+
+    fn changed_model() -> Vec<u8> {
+        let mut m = cgfx_model();
+        m.extend([0xAB; 8]);
+        m
+    }
+
+    #[test]
+    fn model_reads_a_member() {
+        let dir = garc_project();
+        let p = ModelProject::open(dir.path()).unwrap();
+        for at in ["::0000", "::0001::1"] {
+            let path = format!("{GARC}{at}");
+            assert_eq!(p.model_names(&path).unwrap(), ["thing"], "{at}");
+        }
+        assert!(p.read(&format!("{GARC}::0001::0")).is_err(), "no model");
+        assert!(p.read(&format!("{GARC}::0002")).is_err());
+        assert!(p.read("0000/romfs/../x::0000").is_err());
+    }
+
+    #[test]
+    fn model_saves_a_member_and_the_archive_rebuilds() {
+        let dir = garc_project();
+        let before = std::fs::read(dir.path().join(GARC)).unwrap();
+        let p = ModelProject::open(dir.path()).unwrap();
+        let path = format!("{GARC}::0001::1");
+        p.save(&path, &changed_model()).unwrap();
+        assert_eq!(
+            p.read(&path).unwrap()[..changed_model().len()],
+            changed_model()
+        );
+        assert_eq!(p.read(&format!("{GARC}::0000")).unwrap(), cgfx_model());
+        assert_eq!(
+            std::fs::read(dir.path().join(ORIGINALS).join(GARC)).unwrap(),
+            before
+        );
+        p.save_shader(&format!("{GARC}::0000"), &changed_model())
+            .unwrap();
+        assert_eq!(p.read(&format!("{GARC}::0000")).unwrap(), changed_model());
+    }
+
+    #[test]
+    fn model_restores_a_member() {
+        let dir = garc_project();
+        let before = std::fs::read(dir.path().join(GARC)).unwrap();
+        let p = ModelProject::open(dir.path()).unwrap();
+        let path = format!("{GARC}::0001::1");
+        assert!(!p.restore(&path).unwrap());
+        p.save(&path, &changed_model()).unwrap();
+        assert!(p.restore(&path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(GARC)).unwrap(), before);
+        assert!(!dir.path().join(ORIGINALS).join(GARC).exists());
     }
 }

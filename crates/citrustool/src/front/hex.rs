@@ -5,14 +5,41 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 use citrus_core::output::{WriteOptions, write_file_atomic};
+use citrustool_archive::members;
 
 /// Where the hex editor keeps the files it first changed.
 pub const ORIGINALS: &str = ".citrus/hex/original";
 /// The largest file it opens.
 const MAX: u64 = 64 << 20;
 
+/// Whether `path` names a member of a GARC of the project's RomFS (the archive checked as a
+/// file is; its size does not count, the member's does).
+fn member(root: &Path, path: &str) -> Result<bool> {
+    let Some((file, _)) = path.split_once("::") else {
+        return Ok(false);
+    };
+    if !members::is_member(root, path) {
+        return Ok(false);
+    }
+    located(root, file)?;
+    let backup = root.join(ORIGINALS).join(file);
+    if std::fs::symlink_metadata(&backup).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("{path} is no file of the project's RomFS");
+    }
+    Ok(true)
+}
+
 /// The file at `path` (project-relative), if it is one of the RomFS and stays in the project.
 fn checked(root: &Path, path: &str) -> Result<PathBuf> {
+    let (full, len) = located(root, path)?;
+    if len > MAX {
+        bail!("{path} is larger than 64 MiB");
+    }
+    Ok(full)
+}
+
+/// [`checked`] without the size limit: the file and its length.
+fn located(root: &Path, path: &str) -> Result<(PathBuf, u64)> {
     let refuse = || anyhow!("{path} is no file of the project's RomFS");
     if path.contains('\\')
         || path.starts_with('/')
@@ -39,14 +66,14 @@ fn checked(root: &Path, path: &str) -> Result<PathBuf> {
     if !real.starts_with(base) {
         return Err(refuse());
     }
-    if meta.len() > MAX {
-        bail!("{path} is larger than 64 MiB");
-    }
-    Ok(full)
+    Ok((full, meta.len()))
 }
 
 /// The bytes of the file at `path`.
 pub fn read(root: &Path, path: &str) -> Result<Vec<u8>> {
+    if member(root, path)? {
+        return Ok(members::read(root, path)?);
+    }
     Ok(std::fs::read(checked(root, path)?)?)
 }
 
@@ -124,6 +151,11 @@ fn write(target: &Path, bytes: &[u8], force: bool) -> Result<()> {
 /// Writes `new` at `offset` of the file at `path`, keeping its first original. False when the file
 /// holds these bytes already.
 pub fn save(root: &Path, path: &str, offset: usize, new: &[u8]) -> Result<bool> {
+    if member(root, path)? {
+        let bytes = members::read(root, path)?;
+        let out = patched(&bytes, offset, new)?;
+        return Ok(members::write(root, path, &out, Path::new(ORIGINALS))?);
+    }
     let full = checked(root, path)?;
     let bytes = std::fs::read(&full)?;
     let out = patched(&bytes, offset, new)?;
@@ -140,6 +172,9 @@ pub fn save(root: &Path, path: &str, offset: usize, new: &[u8]) -> Result<bool> 
 
 /// Puts the file back as it was before the hex editor's first change; false when it has none.
 pub fn restore(root: &Path, path: &str) -> Result<bool> {
+    if member(root, path)? {
+        return Ok(members::restore(root, path, Path::new(ORIGINALS))?);
+    }
     let full = checked(root, path)?;
     let backup = root.join(ORIGINALS).join(path);
     if !backup.is_file() {
@@ -220,5 +255,42 @@ mod tests {
     #[test]
     fn bytes_that_are_not_ascii_are_refused_not_a_panic() {
         assert!(parse_bytes("a\u{e9}0").is_err());
+    }
+
+    #[test]
+    fn hex_edit_of_a_member_keeps_length() {
+        use citrustool_archive::testing::{garc_bytes, pack_bytes};
+        let dir = project();
+        let pack = pack_bytes(b"PK", 4, &[b"abcd", b"efgh"]);
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[
+                vec![(0, b"plain".to_vec(), 0)],
+                vec![(0, citrustool_archive::lz11::compress(&pack), 0)],
+            ],
+        );
+        let file = "0000/romfs/a/0/0/0";
+        std::fs::create_dir_all(dir.path().join("0000/romfs/a/0/0")).unwrap();
+        std::fs::write(dir.path().join(file), &garc).unwrap();
+        let (entry, inner) = (format!("{file}::0000"), format!("{file}::0001::1"));
+        assert_eq!(read(dir.path(), &inner).unwrap(), b"efgh");
+        assert!(save(dir.path(), &inner, 1, b"XY").unwrap());
+        assert!(save(dir.path(), &entry, 0, b"P").unwrap());
+        assert_eq!(read(dir.path(), &inner).unwrap(), b"eXYh");
+        assert_eq!(read(dir.path(), &entry).unwrap(), b"Plain");
+        assert_eq!(
+            read(dir.path(), &format!("{file}::0001::0")).unwrap(),
+            b"abcd"
+        );
+        assert!(save(dir.path(), &entry, 4, b"ab").is_err(), "past the end");
+        assert_eq!(
+            std::fs::read(dir.path().join(ORIGINALS).join(file)).unwrap(),
+            garc
+        );
+        assert!(restore(dir.path(), &inner).unwrap());
+        assert!(restore(dir.path(), &entry).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), garc);
+        assert!(!dir.path().join(ORIGINALS).join(file).exists());
     }
 }

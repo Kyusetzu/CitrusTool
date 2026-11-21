@@ -818,6 +818,7 @@ name = "citrustool-archive"
 version = "0.1.0"
 dependencies = [
  "citrustool-archive",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -826,6 +827,7 @@ name = "citrustool-audio"
 version = "0.1.0"
 dependencies = [
  "citrus-core",
+ "citrustool-archive",
  "citrustool-audio",
  "citrustool-texture",
  "serde",
@@ -861,6 +863,7 @@ name = "citrustool-model"
 version = "0.1.0"
 dependencies = [
  "citrus-core",
+ "citrustool-archive",
  "citrustool-model",
  "citrustool-texture",
  "png",
@@ -876,6 +879,7 @@ name = "citrustool-text"
 version = "0.1.0"
 dependencies = [
  "citrus-core",
+ "citrustool-archive",
  "citrustool-text",
  "citrustool-texture",
  "encoding_rs",

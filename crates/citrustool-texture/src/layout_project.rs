@@ -8,9 +8,7 @@ use crate::layout_anim::{self, LayoutAnim};
 use crate::layout_draw::Assets;
 use crate::layout_patch::{self, LayoutEdit};
 use crate::pica::{Format, Rgba};
-use crate::project::{
-    Holder, MAX_FILE, ORIGINALS, TextureProject, head, lz11_again, read_bounded, walk, write,
-};
+use crate::project::{Holder, TextureProject, head, lz11_again, read_bounded, walk};
 use crate::{TextureError, clim};
 
 /// A layout of an archive and its size (None when its header does not read).
@@ -263,18 +261,7 @@ impl TextureProject {
             return Ok(false);
         }
         let out = lz11_again(holder, darc::replace(&archive, &f, &new)?);
-        if out.len() as u64 > MAX_FILE {
-            return Err(TextureError::format(
-                "texture file",
-                format!("{path} would be larger than 64 MiB"),
-            ));
-        }
-        let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
-        if !backup.is_file() {
-            write(&backup, &bytes, false)?;
-        }
-        write(&self.inside(&self.root.join(path), path)?, &out, true)?;
-        Ok(true)
+        self.store(path, &bytes, &out)
     }
 }
 
@@ -284,6 +271,7 @@ mod tests {
     use crate::layout_patch::PaneEdit;
     use crate::lz11;
     use crate::pica::Format;
+    use crate::project::ORIGINALS;
     use crate::project::tests::project_with;
     use crate::testing::{
         TestKind, TestMaterial, TestPane, anim_bytes, clim_bytes, darc_bytes, font_bytes,

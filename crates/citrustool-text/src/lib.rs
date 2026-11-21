@@ -62,3 +62,9 @@ impl TextError {
         }
     }
 }
+
+impl From<citrustool_archive::ArchiveError> for TextError {
+    fn from(e: citrustool_archive::ArchiveError) -> TextError {
+        TextError::Project(e.to_string())
+    }
+}

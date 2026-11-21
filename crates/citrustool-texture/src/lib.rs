@@ -76,3 +76,9 @@ impl TextureError {
         }
     }
 }
+
+impl From<citrustool_archive::ArchiveError> for TextureError {
+    fn from(e: citrustool_archive::ArchiveError) -> TextureError {
+        TextureError::Project(e.to_string())
+    }
+}

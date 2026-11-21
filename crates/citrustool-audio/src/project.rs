@@ -11,6 +11,7 @@ use serde::Deserialize;
 use crate::edit::{self, Edit, Layout, Prepared};
 use crate::wav::{self, Audio};
 use crate::{AudioError, csar, cstm, cwar, cwav};
+use citrustool_archive::members;
 use citrustool_texture::cbmd;
 
 /// Where the files as unpacked are kept, relative to the project.
@@ -366,6 +367,9 @@ impl AudioProject {
     /// What the file at `path` is, if it is one of the project's audio files.
     pub fn holder(&self, path: &str) -> Result<Holder, AudioError> {
         let refuse = || AudioError::NotAudio(path.to_string());
+        if members::is_member(&self.root, path) {
+            return Ok(self.garc_member(&self.root, path)?.0);
+        }
         let full = self.checked_path(path)?;
         let name = path.rsplit('/').next().unwrap_or(path);
         Holder::of(name, &head(&full)).ok_or_else(refuse)
@@ -405,7 +409,29 @@ impl AudioProject {
         }
     }
 
+    /// A GARC member's holder and plain bytes, read below `base` (the project or where its
+    /// originals are kept). A member has no name, so its content tells what it is.
+    fn garc_member(&self, base: &Path, path: &str) -> Result<(Holder, Vec<u8>), AudioError> {
+        let file = path.split_once("::").map_or(path, |(f, _)| f);
+        self.checked_path(file)?;
+        self.inside(&self.root.join(ORIGINALS).join(file), path)?;
+        let bytes = members::read(base, path)?;
+        let name = match bytes.get(..4) {
+            Some(b"CWAV") => "member.bcwav",
+            Some(b"CWAR") => "member.bcwar",
+            Some(b"CSTM") => "member.bcstm",
+            Some(b"CSAR") => "member.bcsar",
+            _ => "",
+        };
+        let holder =
+            Holder::of(name, &bytes).ok_or_else(|| AudioError::NotAudio(path.to_string()))?;
+        Ok((holder, bytes))
+    }
+
     fn read(&self, path: &str) -> Result<(Holder, Vec<u8>), AudioError> {
+        if members::is_member(&self.root, path) {
+            return self.garc_member(&self.root, path);
+        }
         let holder = self.holder(path)?;
         let bytes = read_bounded(&self.inside(&self.root.join(path), path)?)?;
         Ok((holder, bytes))
@@ -414,6 +440,13 @@ impl AudioProject {
     /// The bytes of the file at `path` as unpacked (the kept original, else the file).
     fn read_original(&self, path: &str) -> Result<Vec<u8>, AudioError> {
         self.holder(path)?;
+        if members::is_member(&self.root, path) {
+            let file = path.split_once("::").map_or(path, |(f, _)| f);
+            if self.root.join(ORIGINALS).join(file).is_file() {
+                return Ok(self.garc_member(&self.root.join(ORIGINALS), path)?.1);
+            }
+            return Ok(self.read(path)?.1);
+        }
         let backup = self.root.join(ORIGINALS).join(path);
         if backup.is_file() {
             read_bounded(&self.inside(&backup, path)?)
@@ -730,6 +763,11 @@ impl AudioProject {
                     csar::replace(&bytes, &archive, &changes)?
                 }
             };
+            if members::is_member(&self.root, path) {
+                self.garc_member(&self.root, path)?;
+                members::write(&self.root, path, &out, Path::new(ORIGINALS))?;
+                continue;
+            }
             let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
             if !backup.is_file() {
                 write(&backup, &bytes, false)?;
@@ -755,7 +793,11 @@ impl AudioProject {
                 self.inside(s, path)?;
             }
         }
-        let restored = if backup.is_file() {
+        let restored = if members::is_member(&self.root, path) {
+            let file = path.split_once("::").map_or(path, |(f, _)| f);
+            self.inside(&self.root.join(ORIGINALS).join(file), path)?;
+            members::restore(&self.root, path, Path::new(ORIGINALS))?
+        } else if backup.is_file() {
             let original = read_bounded(&backup)?;
             write(&self.inside(&self.root.join(path), path)?, &original, true)?;
             std::fs::remove_file(&backup).map_err(io(&backup))?;
@@ -1357,5 +1399,85 @@ mod track_tests {
         p.replace(&two[1], &new, &Edit::default()).unwrap();
         let now = p.items("0000/romfs/b.bcwar").unwrap();
         assert_eq!((now[0].samples, now[1].samples), (4000, 8000));
+    }
+
+    const GARC: &str = "0000/romfs/a/0/0/0";
+
+    /// A GARC with a wave in entry 0 and, LZ11-packed, a pack with a wave in entry 1.
+    fn garc_project() -> tempfile::TempDir {
+        use citrustool_archive::testing::{garc_bytes, pack_bytes};
+        let wave = cwav::write(0x0002_0000, 32000, &[vec![100i16; 4000]], None).unwrap();
+        let pack = pack_bytes(b"PK", 4, &[b"other", &wave]);
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[
+                vec![(0, wave, 0)],
+                vec![(0, citrustool_archive::lz11::compress(&pack), 0)],
+            ],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("citrus.toml"),
+            "[[content]]\nfolder = \"0000\"\n",
+        )
+        .unwrap();
+        let full = dir.path().join(GARC);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, garc).unwrap();
+        dir
+    }
+
+    fn quiet() -> Audio {
+        Audio {
+            rate: 32000,
+            channels: vec![vec![0.25; 8000]],
+            looping: None,
+        }
+    }
+
+    #[test]
+    fn audio_reads_a_member() {
+        let dir = garc_project();
+        let p = AudioProject::open(dir.path()).unwrap();
+        for at in ["::0000", "::0001::1"] {
+            let path = format!("{GARC}{at}");
+            assert_eq!(p.holder(&path).unwrap(), Holder::Wave, "{at}");
+            assert_eq!(p.items(&path).unwrap()[0].samples, 4000, "{at}");
+        }
+        assert!(p.holder(&format!("{GARC}::0001::0")).is_err(), "no audio");
+    }
+
+    #[test]
+    fn audio_saves_a_member_and_the_archive_rebuilds() {
+        let dir = garc_project();
+        let before = std::fs::read(dir.path().join(GARC)).unwrap();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let path = format!("{GARC}::0001::1");
+        let item = p.items(&path).unwrap().remove(0);
+        p.replace(&item, &quiet(), &Edit::default()).unwrap();
+        assert_eq!(p.items(&path).unwrap()[0].samples, 8000);
+        assert_eq!(p.items(&format!("{GARC}::0000")).unwrap()[0].samples, 4000);
+        assert_eq!(p.unpacked(&item).unwrap().samples, 4000, "the original");
+        assert_eq!(
+            std::fs::read(dir.path().join(ORIGINALS).join(GARC)).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn audio_restores_a_member() {
+        let dir = garc_project();
+        let before = std::fs::read(dir.path().join(GARC)).unwrap();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let path = format!("{GARC}::0000");
+        assert!(!p.restore(&path).unwrap());
+        let item = p.items(&path).unwrap().remove(0);
+        p.replace(&item, &quiet(), &Edit::default()).unwrap();
+        assert!(p.source(&item).is_some());
+        assert!(p.restore(&path).unwrap());
+        assert!(p.source(&item).is_none(), "the imported audio goes too");
+        assert_eq!(std::fs::read(dir.path().join(GARC)).unwrap(), before);
+        assert!(!dir.path().join(ORIGINALS).join(GARC).exists());
     }
 }

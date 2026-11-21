@@ -12,6 +12,7 @@ test-support = []
 
 [dependencies]
 citrus-core.workspace = true
+citrustool-archive.workspace = true
 citrustool-texture.workspace = true
 serde.workspace = true
 tempfile.workspace = true
@@ -21,5 +22,6 @@ sha2.workspace = true
 symphonia = { version = "0.5.5", default-features = false, features = ["wav", "pcm", "flac", "ogg", "vorbis", "mp3"] }
 
 [dev-dependencies]
+citrustool-archive = { workspace = true, features = ["test-support"] }
 citrustool-audio = { path = ".", features = ["test-support"] }
 citrustool-texture = { workspace = true, features = ["test-support"] }

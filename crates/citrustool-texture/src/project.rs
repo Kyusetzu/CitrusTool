@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use citrustool_archive::members;
 use serde::Deserialize;
 
 use crate::pica::{self, Format, Rgba};
@@ -295,6 +296,22 @@ pub(crate) fn head(path: &Path) -> Vec<u8> {
     head_of(path, 0x40)
 }
 
+/// Where a CLIM followed by zero padding (a pack member's) ends: its footer's file size says so.
+fn clim_end(b: &[u8]) -> Option<usize> {
+    const FOOTER: usize = 0x28;
+    (0..=0x80)
+        .step_by(4)
+        .take_while(|&pad| pad + FOOTER <= b.len() && b[b.len() - pad..].iter().all(|&c| c == 0))
+        .map(|pad| b.len() - pad)
+        .find(|&end| {
+            let foot = end - FOOTER;
+            &b[foot..foot + 4] == b"CLIM"
+                && u32::from_le_bytes([b[foot + 12], b[foot + 13], b[foot + 14], b[foot + 15]])
+                    as usize
+                    == end
+        })
+}
+
 /// The bytes for the disk of a file of `holder`: packed again if it was.
 pub(crate) fn lz11_again(holder: Holder, bytes: Vec<u8>) -> Vec<u8> {
     match holder {
@@ -391,6 +408,9 @@ impl TextureProject {
 
     /// How the file at `path` holds its textures, if it is one of the project's texture files.
     pub fn holder(&self, path: &str) -> Result<Holder, TextureError> {
+        if members::is_member(&self.root, path) {
+            return Ok(self.garc_member(path)?.0);
+        }
         let full = self.checked_path(path)?;
         let name = path.rsplit('/').next().unwrap_or(path);
         Holder::of(name, &head(&full)).ok_or_else(|| TextureError::NotTexture(path.to_string()))
@@ -434,8 +454,34 @@ impl TextureProject {
     }
 
     pub(crate) fn read(&self, path: &str) -> Result<(Holder, Vec<u8>), TextureError> {
+        if members::is_member(&self.root, path) {
+            return self.garc_member(path);
+        }
         let holder = self.holder(path)?;
         let bytes = read_bounded(&self.inside(&self.root.join(path), path)?)?;
+        Ok((holder, bytes))
+    }
+
+    /// A GARC member's holder and plain bytes. A member has no name, so its content tells what it
+    /// is; a CLIM in a pack comes without the pack's padding after it.
+    fn garc_member(&self, path: &str) -> Result<(Holder, Vec<u8>), TextureError> {
+        let file = path.split_once("::").map_or(path, |(f, _)| f);
+        self.checked_path(file)?;
+        self.inside(&self.root.join(ORIGINALS).join(file), path)?;
+        let mut bytes = members::read(&self.root, path)?;
+        if let Some(end) = clim_end(&bytes) {
+            bytes.truncate(end);
+        }
+        let name = match bytes.get(..4) {
+            Some(b"CGFX") => "member.bcres",
+            Some(b"darc") => "member.arc",
+            Some(b"SPBD") => "member.ptcl",
+            Some(b"CFNT") => "member.bcfnt",
+            _ if clim::read(&bytes).is_ok() => "member.bclim",
+            _ => "",
+        };
+        let holder =
+            Holder::of(name, &bytes).ok_or_else(|| TextureError::NotTexture(path.to_string()))?;
         Ok((holder, bytes))
     }
 
@@ -921,11 +967,7 @@ impl TextureProject {
                 format!("{path} would be larger than 64 MiB"),
             ));
         }
-        let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
-        if !backup.is_file() {
-            write(&backup, &bytes, false)?;
-        }
-        write(&self.inside(&self.root.join(path), path)?, &out, true)
+        self.store(path, &bytes, &out).map(|_| ())
     }
 
     /// The colour table of the content that holds the pattern at `path`.
@@ -980,7 +1022,7 @@ impl TextureProject {
     }
 
     /// Writes `out` over `bytes`, keeping the first original. False when they are the same.
-    fn store(&self, path: &str, bytes: &[u8], out: &[u8]) -> Result<bool, TextureError> {
+    pub(crate) fn store(&self, path: &str, bytes: &[u8], out: &[u8]) -> Result<bool, TextureError> {
         if out == bytes {
             return Ok(false);
         }
@@ -989,6 +1031,10 @@ impl TextureProject {
                 "texture file",
                 format!("{path} would be larger than 64 MiB"),
             ));
+        }
+        if members::is_member(&self.root, path) {
+            self.garc_member(path)?;
+            return Ok(members::write(&self.root, path, out, Path::new(ORIGINALS))?);
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         if !backup.is_file() {
@@ -1085,6 +1131,11 @@ impl TextureProject {
     pub fn restore(&self, path: &str) -> Result<bool, TextureError> {
         // whatever has become of the file: only the way there counts
         self.checked_path(path)?;
+        if members::is_member(&self.root, path) {
+            let file = path.split_once("::").map_or(path, |(f, _)| f);
+            self.inside(&self.root.join(ORIGINALS).join(file), path)?;
+            return Ok(members::restore(&self.root, path, Path::new(ORIGINALS))?);
+        }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         if !backup.is_file() {
             return Ok(false);
@@ -1560,5 +1611,71 @@ pub(crate) mod tests {
         let now = p.titles(icon).unwrap();
         assert!(!p.save_titles(icon, &[(1, now[1].clone())]).unwrap());
         assert!(!p.changed(icon));
+    }
+
+    const GARC: &str = "0000/romfs/a/0/0/0";
+
+    /// A GARC with a CGFX in entry 0 and, LZ11-packed, a pack with a CLIM in entry 1.
+    fn garc_project() -> tempfile::TempDir {
+        use citrustool_archive::testing::{garc_bytes, pack_bytes};
+        let cgfx = cgfx_bytes(&[("skin", 8, 8, Format::Rgba8, 0)], &[]);
+        let pack = pack_bytes(b"PK", 0x80, &[b"other", &clim_bytes(8, 8, Format::Rgba4)]);
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[vec![(0, cgfx, 0)], vec![(0, lz11::compress(&pack), 0)]],
+        );
+        project_with(&[(GARC, garc)])
+    }
+
+    fn white(p: &TextureProject, path: &str) -> (TextureEntry, Rgba) {
+        let (entry, mut image) = p.images(path).unwrap().remove(0);
+        image.pixels.iter_mut().for_each(|px| *px = [255; 4]);
+        (entry, image)
+    }
+
+    #[test]
+    fn texture_reads_a_member() {
+        let dir = garc_project();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let (model, clim) = (format!("{GARC}::0000"), format!("{GARC}::0001::1"));
+        assert_eq!(p.holder(&model).unwrap(), Holder::Cgfx);
+        assert_eq!(p.holder(&clim).unwrap(), Holder::Clim);
+        assert_eq!(p.entries(&model).unwrap()[0].name, "skin");
+        assert_eq!(p.images(&clim).unwrap()[0].1.width, 8);
+        assert!(p.holder(&format!("{GARC}::0001::0")).is_err(), "no texture");
+        assert!(p.holder("0000/exefs/x::0000").is_err());
+    }
+
+    #[test]
+    fn texture_saves_a_member_and_the_archive_rebuilds() {
+        let dir = garc_project();
+        let before = std::fs::read(dir.path().join(GARC)).unwrap();
+        let p = TextureProject::open(dir.path()).unwrap();
+        for path in [format!("{GARC}::0000"), format!("{GARC}::0001::1")] {
+            let change = white(&p, &path);
+            p.replace(&path, &[change]).unwrap();
+            let (_, after) = p.images(&path).unwrap().remove(0);
+            assert_eq!(after.get(0, 0), [255; 4], "{path}");
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join(ORIGINALS).join(GARC)).unwrap(),
+            before,
+            "one original for both members"
+        );
+    }
+
+    #[test]
+    fn texture_restores_a_member() {
+        let dir = garc_project();
+        let before = std::fs::read(dir.path().join(GARC)).unwrap();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let path = format!("{GARC}::0001::1");
+        assert!(!p.restore(&path).unwrap());
+        let change = white(&p, &path);
+        p.replace(&path, &[change]).unwrap();
+        assert!(p.restore(&path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(GARC)).unwrap(), before);
+        assert!(!dir.path().join(ORIGINALS).join(GARC).exists());
     }
 }

@@ -62,3 +62,9 @@ impl AudioError {
         }
     }
 }
+
+impl From<citrustool_archive::ArchiveError> for AudioError {
+    fn from(e: citrustool_archive::ArchiveError) -> AudioError {
+        AudioError::Project(e.to_string())
+    }
+}

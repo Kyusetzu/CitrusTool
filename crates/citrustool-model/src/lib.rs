@@ -63,3 +63,9 @@ impl ModelError {
         }
     }
 }
+
+impl From<citrustool_archive::ArchiveError> for ModelError {
+    fn from(e: citrustool_archive::ArchiveError) -> ModelError {
+        ModelError::Project(e.to_string())
+    }
+}

@@ -8,6 +8,7 @@
 pub mod address;
 pub mod garc;
 pub mod lz11;
+pub mod members;
 pub mod pack;
 #[cfg(feature = "test-support")]
 pub mod testing;

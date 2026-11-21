@@ -710,3 +710,75 @@ fn a_packed_file_that_is_no_text_is_not_written_as_text() {
     assert!(p.plain(file).is_err());
     assert!(p.save_plain(file, "x").is_err());
 }
+
+const GARC: &str = "0000/romfs/a/0/0/0";
+
+/// A GARC with messages in entry 0 and, LZ11-packed, a pack with messages in entry 1.
+fn garc_project() -> (tempfile::TempDir, TextProject) {
+    use citrustool_archive::testing::{garc_bytes, pack_bytes};
+    let msbt = msbt_bytes(&[("001", "Hello"), ("002", "Bye")]);
+    let pack = pack_bytes(b"PK", 4, &[b"other", &msbt]);
+    let garc = garc_bytes(
+        0x0400,
+        4,
+        &[
+            vec![(0, msbt, 0)],
+            vec![(0, citrustool_archive::lz11::compress(&pack), 0)],
+        ],
+    );
+    let dir = project_with(&[(GARC, garc)]);
+    let project = TextProject::open(dir.path(), None).unwrap();
+    (dir, project)
+}
+
+fn first_message(project: &TextProject, path: &str) -> String {
+    project.load(path).unwrap().parts[0].messages[0].plain_text()
+}
+
+#[test]
+fn text_reads_a_member() {
+    let (_dir, project) = garc_project();
+    for at in ["::0000", "::0001::1"] {
+        assert_eq!(
+            first_message(&project, &format!("{GARC}{at}")),
+            "Hello",
+            "{at}"
+        );
+    }
+    assert!(
+        project.load(&format!("{GARC}::0001::0")).is_err(),
+        "no text"
+    );
+}
+
+#[test]
+fn text_saves_a_member_and_the_archive_rebuilds() {
+    let (dir, project) = garc_project();
+    let before = std::fs::read(dir.path().join(GARC)).unwrap();
+    let path = format!("{GARC}::0001::1");
+    let mut file = project.load(&path).unwrap();
+    file.parts[0].messages[0].set_tokens(vec![Token::Text("Hello there, longer".into())]);
+    project.save(&path, &file).unwrap();
+    assert_eq!(first_message(&project, &path), "Hello there, longer");
+    assert_eq!(first_message(&project, &format!("{GARC}::0000")), "Hello");
+    let original = project.original(&path).unwrap().unwrap();
+    assert_eq!(original.parts[0].messages[0].plain_text(), "Hello");
+    assert_eq!(
+        std::fs::read(dir.path().join(ORIGINALS).join(GARC)).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn text_restores_a_member() {
+    let (dir, project) = garc_project();
+    let before = std::fs::read(dir.path().join(GARC)).unwrap();
+    let path = format!("{GARC}::0000");
+    assert!(!project.restore_file(&path).unwrap());
+    let mut file = project.load(&path).unwrap();
+    file.parts[0].messages[1].set_tokens(vec![Token::Text("Later".into())]);
+    project.save(&path, &file).unwrap();
+    assert!(project.restore_file(&path).unwrap());
+    assert_eq!(std::fs::read(dir.path().join(GARC)).unwrap(), before);
+    assert!(!dir.path().join(ORIGINALS).join(GARC).exists());
+}
