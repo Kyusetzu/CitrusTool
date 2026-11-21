@@ -7,12 +7,15 @@ use citrus_core::output::Cancel;
 use citrus_core::project::LoadedProject;
 
 use crate::front::archives::expand;
-use crate::front::files::{FileNode, FileState, file_tree, flatten, is_garc, text_classes, word};
+use crate::front::files::{
+    FileNode, FileState, file_tree, flatten_all, is_garc, text_classes, word,
+};
 use crate::front::kinds::Category;
 use crate::front::text::count;
 
 /// One line per file: its word, path, format and detail, and its state; then the count. With
-/// `archives`, each GARC's entries (their kinds read now, or from the cache) follow it.
+/// `archives`, each GARC's entries (their kinds read now, or from the cache) follow it; what could
+/// not be read follows the count, and why kinds could not be cached once.
 pub fn list_files(
     dir: &Path,
     kind: Option<Category>,
@@ -21,18 +24,18 @@ pub fn list_files(
 ) -> Result<String> {
     let project = LoadedProject::load(dir, &Cancel::default())?;
     let mut tree = file_tree(&project);
-    let mut problems = Vec::new();
-    open_archives(dir, &mut tree, archives, &mut problems);
+    let mut notes = Notes::default();
+    open_archives(dir, &mut tree, archives, &mut notes);
     let classes = text_classes(dir);
     let mut out = String::new();
     let (mut files, mut entries) = (0, 0);
-    for node in flatten(&tree) {
+    for (node, inside) in flatten_all(&tree) {
         if kind.is_some_and(|k| node.kind.as_ref().is_none_or(|n| n.category != k))
             || (changed && node.state == FileState::Unchanged)
         {
             continue;
         }
-        if node.path.contains("::") {
+        if inside {
             entries += 1;
         } else {
             files += 1;
@@ -52,24 +55,48 @@ pub fn list_files(
         ));
     }
     out.push('\n');
-    for problem in problems {
+    for problem in &notes.problems {
         out.push_str(&format!("{problem}\n"));
+    }
+    if let Some(why) = &notes.not_cached {
+        out.push_str(&format!(
+            "kinds of {} not cached: {why}\n",
+            count(notes.uncached, "archive", "archives")
+        ));
     }
     Ok(out)
 }
 
+/// What [`open_archives`] has to say after the listing.
+#[derive(Default)]
+struct Notes {
+    problems: Vec<String>,
+    /// The first reason kinds were not cached, and how many archives it hit.
+    not_cached: Option<String>,
+    uncached: usize,
+}
+
 /// Reads the kinds of every GARC's entries (or drops the entries when `archives` is off); an
-/// archive whose entries do not read keeps what its tables gave and is named in `problems`.
-fn open_archives(dir: &Path, nodes: &mut [FileNode], archives: bool, problems: &mut Vec<String>) {
+/// archive whose entries do not read keeps what its tables gave and is named in the notes.
+fn open_archives(dir: &Path, nodes: &mut [FileNode], archives: bool, notes: &mut Notes) {
     for node in nodes {
         if node.dir {
-            open_archives(dir, &mut node.children, archives, problems);
+            open_archives(dir, &mut node.children, archives, notes);
         } else if !archives {
             node.children.clear();
         } else if is_garc(node) && node.state != FileState::Removed {
             match expand(dir, &node.path, &Cancel::default()) {
-                Ok(children) => node.children = children,
-                Err(e) => problems.push(format!("{}: entries not read: {e:#}", node.path)),
+                Ok((children, read)) => {
+                    node.children = children;
+                    notes.problems.extend(read.kinds.problem(&node.path));
+                    if let Some(why) = read.not_cached {
+                        notes.uncached += 1;
+                        notes.not_cached.get_or_insert(why);
+                    }
+                }
+                Err(e) => notes
+                    .problems
+                    .push(format!("{}: entries not read: {e:#}", node.path)),
             }
         }
     }
@@ -154,5 +181,44 @@ mod tests {
             skipped.contains("0000/romfs/a/0/1  GARC · 2 entries, new\n"),
             "{skipped}"
         );
+    }
+
+    #[test]
+    fn files_cmd_names_what_it_could_not_read_or_cache() {
+        use citrustool_archive::testing::garc_bytes;
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let good = garc_bytes(0x0400, 4, &[vec![(0, b"CSTM----".to_vec(), 0)]]);
+        let mut broken = good.clone();
+        let fimb = broken.windows(4).position(|w| w == b"BMIF").unwrap();
+        broken[fimb..fimb + 4].copy_from_slice(b"XXXX");
+        std::fs::create_dir_all(project.join("0000/romfs/g")).unwrap();
+        for (name, bytes) in [("1", &good), ("2", &good), ("3", &broken)] {
+            std::fs::write(project.join("0000/romfs/g").join(name), bytes).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let kinds = project.join(crate::front::archives::KINDS);
+            std::fs::create_dir_all(kinds.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &kinds).unwrap();
+            let out = list_files(&project, None, false, true).unwrap();
+            let after = out.split_once("2 archive entries\n").unwrap().1;
+            let lines: Vec<&str> = after.lines().collect();
+            assert_eq!(lines.len(), 2, "{out}");
+            assert!(
+                lines[0].starts_with("0000/romfs/g/3: entries not read: "),
+                "{out}"
+            );
+            assert!(
+                lines[1].starts_with("kinds of 2 archives not cached: "),
+                "{out}"
+            );
+            assert!(
+                out.contains("Sound        0000/romfs/g/2::0000  BCSTM\n"),
+                "{out}"
+            );
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        }
     }
 }

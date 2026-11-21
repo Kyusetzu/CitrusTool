@@ -248,16 +248,33 @@ pub fn changed_count(tree: &[FileNode]) -> usize {
         .sum()
 }
 
-/// Every file of the tree (not folders), depth first; an archive's entries (and a pack's
-/// members) follow the file holding them.
+/// Every file of the tree (not folders), depth first: the files on disk, without the entries of
+/// archives (see [`flatten_all`]).
 pub fn flatten(tree: &[FileNode]) -> Vec<&FileNode> {
     let mut out = Vec::new();
     for node in tree {
-        if !node.dir {
+        if node.dir {
+            out.extend(flatten(&node.children));
+        } else {
             out.push(node);
         }
-        out.extend(flatten(&node.children));
     }
+    out
+}
+
+/// [`flatten`] with each archive's entries (and a pack's members) after the file holding them;
+/// `true` beside a node inside a file.
+pub fn flatten_all(tree: &[FileNode]) -> Vec<(&FileNode, bool)> {
+    fn walk<'a>(nodes: &'a [FileNode], inside: bool, out: &mut Vec<(&'a FileNode, bool)>) {
+        for node in nodes {
+            if !node.dir {
+                out.push((node, inside));
+            }
+            walk(&node.children, inside || !node.dir, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(tree, false, &mut out);
     out
 }
 
@@ -403,13 +420,29 @@ mod tests {
             leaf("romfs/a/0::0001", Some(Category::Model)),
         ];
         let tree = vec![dir("romfs", vec![garc])];
+        // the files on disk only
         let paths: Vec<&str> = flatten(&tree).iter().map(|n| n.path.as_str()).collect();
-        assert_eq!(paths, ["romfs/a/0", "romfs/a/0::0000", "romfs/a/0::0001"]);
+        assert_eq!(paths, ["romfs/a/0"]);
+        let all: Vec<(&str, bool)> = flatten_all(&tree)
+            .iter()
+            .map(|(n, inside)| (n.path.as_str(), *inside))
+            .collect();
+        assert_eq!(
+            all,
+            [
+                ("romfs/a/0", false),
+                ("romfs/a/0::0000", true),
+                ("romfs/a/0::0001", true)
+            ]
+        );
         let models = filter_tree(&tree, "", Some(Category::Model));
-        let paths: Vec<&str> = flatten(&models).iter().map(|n| n.path.as_str()).collect();
+        let paths: Vec<&str> = flatten_all(&models)
+            .iter()
+            .map(|(n, _)| n.path.as_str())
+            .collect();
         assert_eq!(paths, ["romfs/a/0", "romfs/a/0::0001"]);
         let archives = filter_tree(&tree, "", Some(Category::Archive));
-        assert_eq!(flatten(&archives).len(), 3);
+        assert_eq!(flatten_all(&archives).len(), 3);
     }
 
     #[test]

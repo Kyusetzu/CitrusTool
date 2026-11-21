@@ -3,7 +3,7 @@
 //! cached in `.citrus/archive-kinds/<path>.toml`, keyed by the archive's size and modified time.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -18,12 +18,53 @@ use crate::front::kinds::{Category, FileKind, detect_bytes, known_format};
 /// Where the kind cache lives, below the project.
 pub const KINDS: &str = ".citrus/archive-kinds";
 
-/// How much of an entry (or a member) the kind test looks at, as for a project file.
+/// How much of an entry (or a member) the kind test looks at, at most, as for a project file.
 const HEAD: usize = 64 * 1024;
+/// How much is read first; more only where the format's table of contents asks for it.
+const PROBE: usize = 4 * 1024;
 /// A CLIM/FLIM texture names itself in its last 0x28 bytes.
 const TAIL: usize = 0x28;
-/// How much of a pack is unpacked to tell its members' kinds; members past it stay unknown.
-const PACK_VIEW: usize = 1 << 20;
+/// How much of an LZ11-packed pack is unpacked to tell its members' kinds; members past it stay
+/// unknown. A pack stored plain is read member by member instead.
+const PACK_VIEW: usize = 8 << 20;
+
+/// What reading the kinds of one archive may cost at most. Sub-files may overlap, so a small
+/// archive can name the same large pack thousands of times; past a limit the rest stays unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Bytes read from the archive.
+    pub read: u64,
+    /// Pack members listed.
+    pub members: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            read: 256 << 20,
+            members: 1_000_000,
+        }
+    }
+}
+
+impl Limits {
+    /// The limits for `g`: 256 MiB or twice its data, whichever is more (a pack's members are
+    /// told by unpacking it, so an archive of packs is read about once over).
+    pub fn of(g: &Garc) -> Limits {
+        let data = g
+            .entries
+            .iter()
+            .flat_map(|e| &e.subs)
+            .map(|s| s.end)
+            .max()
+            .unwrap_or(0);
+        let l = Limits::default();
+        Limits {
+            read: l.read.max(data.saturating_mul(2)),
+            ..l
+        }
+    }
+}
 
 /// What one sub-file holds; for a pack, its members too.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -43,6 +84,8 @@ pub struct MemberKind {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ArchiveKinds {
     pub entries: Vec<Vec<SubKind>>,
+    /// How many sub-files were left unknown (or without their members) past a [`Limits`] value.
+    pub limited: usize,
 }
 
 impl ArchiveKinds {
@@ -54,6 +97,20 @@ impl ArchiveKinds {
                 .iter()
                 .zip(&g.entries)
                 .all(|(k, e)| k.len() == e.subs.len())
+    }
+
+    /// The line a front end shows when a limit cut the reading short.
+    pub fn problem(&self, path: &str) -> Option<String> {
+        let l = Limits::default();
+        (self.limited > 0).then(|| {
+            format!(
+                "{path}: {} not read in full (limits: {} MiB or twice the archive read, {} pack \
+                 members)",
+                crate::front::text::count(self.limited, "sub-file", "sub-files"),
+                l.read >> 20,
+                l.members
+            )
+        })
     }
 }
 
@@ -124,57 +181,110 @@ pub fn children(root: &Path, path: &str) -> Vec<FileNode> {
     nodes(path, &g, kinds.as_ref())
 }
 
+/// An archive's tables and kinds, and why the kinds could not be cached, if they could not.
+#[derive(Debug)]
+pub struct KindsRead {
+    pub garc: Garc,
+    pub kinds: ArchiveKinds,
+    pub not_cached: Option<String>,
+}
+
 /// The kinds of every sub-file of the GARC `path` (project-relative): from the cache when it is
 /// fresh, else read from the entries' first bytes and stored in the cache. A cache that cannot be
-/// written (a read-only project) is skipped: the kinds are returned all the same.
-pub fn archive_kinds(root: &Path, path: &str, cancel: &Cancel) -> Result<ArchiveKinds> {
+/// written (a read-only project, a link out of the project) leaves the kinds as they are and says
+/// why in [`KindsRead::not_cached`].
+pub fn archive_kinds(root: &Path, path: &str, cancel: &Cancel) -> Result<KindsRead> {
     let file = root.join(path);
-    let g = tables(&file)?;
-    if let Some(kinds) = cached(root, path, &g) {
-        return Ok(kinds);
+    let garc = tables(&file)?;
+    if let Some(kinds) = cached(root, path, &garc) {
+        return Ok(KindsRead {
+            garc,
+            kinds,
+            not_cached: None,
+        });
     }
     let before = key(&file)?;
-    let kinds = detect_kinds(&file, &g, cancel)?;
+    let kinds = detect_kinds(&file, &garc, cancel, Limits::of(&garc))?;
     // an archive changed while it was read gets no cache: the next call reads it again
-    if key(&file)? == before {
-        let _ = store(root, path, before, &kinds);
+    let not_cached = if key(&file)? == before {
+        store(root, path, before, &kinds)
+            .err()
+            .map(|e| format!("{e:#}"))
+    } else {
+        Some("the archive changed while it was read".into())
+    };
+    Ok(KindsRead {
+        garc,
+        kinds,
+        not_cached,
+    })
+}
+
+/// [`nodes`] of the GARC `path` with the kinds of [`archive_kinds`], built from the same tables.
+pub fn expand(root: &Path, path: &str, cancel: &Cancel) -> Result<(Vec<FileNode>, KindsRead)> {
+    let read = archive_kinds(root, path, cancel)?;
+    Ok((nodes(path, &read.garc, Some(&read.kinds)), read))
+}
+
+/// Reads the archive within the limits; once one is reached, `hit` stays set.
+struct Reader {
+    f: File,
+    left: u64,
+    members: usize,
+    hit: bool,
+}
+
+impl Reader {
+    fn read(&mut self, at: u64, n: usize) -> std::io::Result<Vec<u8>> {
+        if self.hit || n as u64 > self.left {
+            self.hit = true;
+            return Err(std::io::Error::other("the read limit is reached"));
+        }
+        self.left -= n as u64;
+        self.f.seek(SeekFrom::Start(at))?;
+        let mut out = vec![0; n];
+        self.f.read_exact(&mut out)?;
+        Ok(out)
     }
-    Ok(kinds)
 }
 
-/// [`nodes`] of the GARC `path` with the kinds of [`archive_kinds`].
-pub fn expand(root: &Path, path: &str, cancel: &Cancel) -> Result<Vec<FileNode>> {
-    let kinds = archive_kinds(root, path, cancel)?;
-    let g = tables(&root.join(path))?;
-    Ok(nodes(path, &g, Some(&kinds)))
-}
-
-/// The kinds of every sub-file of the GARC at `file` (read as `g`), without the cache.
-pub fn detect_kinds(file: &Path, g: &Garc, cancel: &Cancel) -> Result<ArchiveKinds> {
-    let mut f = File::open(file).with_context(|| format!("{}", file.display()))?;
-    let mut entries = Vec::with_capacity(g.entries.len());
+/// The kinds of every sub-file of the GARC at `file` (read as `g`), without the cache. A sub-file
+/// that does not read (the archive changed under it) is unknown; so is the rest past a limit.
+pub fn detect_kinds(
+    file: &Path,
+    g: &Garc,
+    cancel: &Cancel,
+    limits: Limits,
+) -> Result<ArchiveKinds> {
+    let mut r = Reader {
+        f: File::open(file).with_context(|| format!("{}", file.display()))?,
+        left: limits.read,
+        members: limits.members,
+        hit: false,
+    };
+    let mut kinds = ArchiveKinds::default();
     for entry in &g.entries {
         let mut subs = Vec::with_capacity(entry.subs.len());
         for sub in &entry.subs {
             if cancel.is_cancelled() {
                 bail!("cancelled");
             }
-            subs.push(sub_kind(&mut f, g.data_offset(), sub)?);
+            let kind = if r.hit {
+                SubKind::default()
+            } else {
+                sub_kind(&mut r, g.data_offset(), sub).unwrap_or_default()
+            };
+            kinds.limited += usize::from(r.hit);
+            subs.push(kind);
         }
-        entries.push(subs);
+        kinds.entries.push(subs);
     }
-    Ok(ArchiveKinds { entries })
+    Ok(kinds)
 }
 
-fn read_at(f: &mut File, at: u64, n: usize) -> Result<Vec<u8>> {
-    f.seek(SeekFrom::Start(at))?;
-    let mut out = vec![0; n];
-    f.read_exact(&mut out)?;
-    Ok(out)
-}
-
-/// The unpacked size an LZ11 header claims.
-fn lz_size(b: &[u8]) -> Option<usize> {
+/// The unpacked size an LZ11 header claims, when the stored length can be a stream of it: a
+/// stream stores at most 9 bytes per 8 it makes, plus its header and a slot's padding.
+fn lz_size(b: &[u8], len: usize) -> Option<usize> {
     if b.first() != Some(&0x11) {
         return None;
     }
@@ -184,49 +294,116 @@ fn lz_size(b: &[u8]) -> Option<usize> {
     } else {
         short
     };
-    usize::try_from(size).ok().filter(|&s| s > 0)
+    let size = usize::try_from(size).ok().filter(|&s| s > 0)?;
+    (size.saturating_add(size / 8).saturating_add(16) >= len).then_some(size)
 }
 
 /// The first `limit` unpacked bytes of an LZ11 entry of `len` stored bytes at `at`, claiming
 /// `size`: a stream makes at least 8 bytes per 9 it stores, so that many stored bytes suffice.
-fn unpacked(f: &mut File, at: u64, len: usize, size: usize, limit: usize) -> Option<Vec<u8>> {
+fn unpacked(
+    r: &mut Reader,
+    at: u64,
+    len: usize,
+    size: usize,
+    limit: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
     let want = limit.min(size);
-    let stored = read_at(f, at, len.min(want + want / 8 + 16)).ok()?;
-    lz11::decompress_prefix(&stored, want).ok()
+    let stored = r.read(at, len.min(want + want / 8 + 16))?;
+    Ok(lz11::decompress_prefix(&stored, want).ok())
 }
 
-fn sub_kind(f: &mut File, base: u64, sub: &Sub) -> Result<SubKind> {
+fn known(kind: FileKind) -> SubKind {
+    SubKind {
+        kind: Some(kind),
+        members: Vec::new(),
+    }
+}
+
+/// How many first bytes the kind test wants of a file starting with `b`: a DARC's or SARC's names,
+/// a CGFX's dictionaries, a pack's offset table; the probe for everything else.
+fn wanted(b: &[u8]) -> usize {
+    let at = |i: usize| b.get(i).copied().map_or(0, usize::from);
+    let want = match b.get(..4) {
+        Some(b"darc" | b"SARC") => HEAD,
+        Some(b"CGFX") => (at(6) | at(7) << 8) + 8 + 16 * 8,
+        _ if b.len() >= 4 && b[..2].iter().all(u8::is_ascii_uppercase) => {
+            4 + 4 * ((at(2) | at(3) << 8) + 1)
+        }
+        _ => PROBE,
+    };
+    want.clamp(PROBE, HEAD)
+}
+
+/// `head` (the first bytes of a plain file of `len` at `at`) grown to what [`wanted`] asks for.
+fn grow(r: &mut Reader, at: u64, len: usize, head: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    let want = wanted(&head).min(len);
+    if want > head.len() {
+        r.read(at, want)
+    } else {
+        Ok(head)
+    }
+}
+
+fn sub_kind(r: &mut Reader, base: u64, sub: &Sub) -> std::io::Result<SubKind> {
     let at = base + sub.start;
-    let len = usize::try_from(sub.length)?;
-    let head = read_at(f, at, len.min(HEAD))?;
+    let len = usize::try_from(sub.length).map_err(std::io::Error::other)?;
+    let head = r.read(at, len.min(PROBE))?;
+    // LZ11 first: a packed file's last stored bytes may look like a texture's footer
+    if let Some(size) = lz_size(&head, len)
+        && let Some(kind) = lz_kind(r, at, len, size)?
+    {
+        return Ok(kind);
+    }
+    let head = grow(r, at, len, head)?;
     if let Some(p) = pack_head(&head, len) {
-        let view = read_at(f, at, len.min(PACK_VIEW))?;
-        return Ok(pack_kind(&p, &view, false));
+        return raw_pack(r, at, &p);
     }
     let tail = if len <= head.len() {
         head[len.saturating_sub(TAIL)..].to_vec()
     } else {
-        read_at(f, at + (len - TAIL) as u64, TAIL)?
+        r.read(at + (len - TAIL) as u64, TAIL)?
     };
-    if let Some(kind) = detect_bytes("", &head, &tail) {
-        return Ok(SubKind {
-            kind: Some(kind),
-            members: Vec::new(),
-        });
-    }
-    let Some(size) = lz_size(&head) else {
-        return Ok(SubKind::default());
+    Ok(detect_bytes("", &head, &tail)
+        .map(known)
+        .unwrap_or_default())
+}
+
+/// The kind of an LZ11 entry of `len` stored bytes claiming `size`, or none when it is no stream
+/// after all.
+fn lz_kind(r: &mut Reader, at: u64, len: usize, size: usize) -> std::io::Result<Option<SubKind>> {
+    let plain = if len <= HEAD {
+        // read whole, the stream must take every byte
+        let whole = r.read(at, len)?;
+        if !lz11::is_lz11(&whole) {
+            return Ok(None);
+        }
+        lz11::decompress_prefix(&whole, size.min(HEAD)).ok()
+    } else {
+        // read in part, its start must unpack
+        match unpacked(r, at, len, size, PROBE)? {
+            Some(plain) if wanted(&plain).min(size) > plain.len() => {
+                unpacked(r, at, len, size, wanted(&plain))?
+            }
+            plain => plain,
+        }
     };
-    // read whole, the stream must take every byte; read in part, its start must unpack
-    if len <= head.len() && !lz11::is_lz11(&head) {
-        return Ok(SubKind::default());
-    }
-    let Some(plain) = unpacked(f, at, len, size, HEAD) else {
-        return Ok(SubKind::default());
+    let Some(plain) = plain else {
+        return Ok(None);
     };
     if let Some(p) = pack_head(&plain, size) {
-        let view = unpacked(f, at, len, size, PACK_VIEW).unwrap_or(plain);
-        return Ok(pack_kind(&p, &view, true));
+        let view = unpacked(r, at, len, size, PACK_VIEW)?.unwrap_or(plain);
+        let mut kind = pack_kind(r, &p, |m| {
+            let end = m.end.min(view.len());
+            let head = &view[m.start.min(end)..end.min(m.start.saturating_add(HEAD))];
+            let last = if m.end <= view.len() {
+                &view[m.start.max(m.end.saturating_sub(pack_align(&p) + TAIL))..m.end]
+            } else {
+                &[]
+            };
+            member_kind(head, last, m.len(), pack_align(&p))
+        });
+        kind.kind = kind.kind.map(packed);
+        return Ok(Some(kind));
     }
     let tail = if plain.len() == size {
         &plain[size.saturating_sub(TAIL)..]
@@ -241,10 +418,68 @@ fn sub_kind(f: &mut File, base: u64, sub: &Sub) -> Result<SubKind> {
             detail: None,
         },
     };
+    Ok(Some(known(kind)))
+}
+
+/// A pack stored plain: each member's first bytes and end read from the file.
+fn raw_pack(r: &mut Reader, at: u64, p: &Pack) -> std::io::Result<SubKind> {
+    let align = pack_align(p);
+    let kind = pack_kind(r, p, |_| None);
+    if kind.members.is_empty() {
+        return Ok(kind);
+    }
+    let mut members = Vec::with_capacity(p.members.len());
+    for m in &p.members {
+        let size = m.len();
+        let found = (|| -> std::io::Result<Option<FileKind>> {
+            let head = r.read(at + m.start as u64, size.min(PROBE))?;
+            let head = grow(r, at + m.start as u64, size, head)?;
+            let last = if size <= head.len() {
+                head[size.saturating_sub(align + TAIL)..].to_vec()
+            } else {
+                let n = size.min(align + TAIL);
+                r.read(at + (m.end - n) as u64, n)?
+            };
+            Ok(member_kind(&head, &last, size, align))
+        })();
+        members.push(MemberKind {
+            size: size as u64,
+            kind: found.unwrap_or_default(),
+        });
+    }
     Ok(SubKind {
-        kind: Some(kind),
-        members: Vec::new(),
+        kind: kind.kind,
+        members,
     })
+}
+
+/// The alignment all member starts share (a power of two up to 0x1000), as the pack reader
+/// measures it.
+fn pack_align(p: &Pack) -> usize {
+    let mut a = 0x1000;
+    while a > 4 && p.members.iter().any(|m| m.start % a != 0) {
+        a /= 2;
+    }
+    a
+}
+
+/// A member's kind from its first bytes and its last ones (`last`, ending at the member's end).
+/// A member carries zero padding to the pack's alignment after its own end, so a texture's footer
+/// is looked for before the padding: a CLIM/FLIM footer counts where its file size says the
+/// member ends.
+fn member_kind(head: &[u8], last: &[u8], size: usize, align: usize) -> Option<FileKind> {
+    if head.is_empty() {
+        return None;
+    }
+    let footer = (0..align).step_by(4).find_map(|pad| {
+        let foot = last.len().checked_sub(pad + TAIL)?;
+        let bytes = &last[foot..foot + TAIL];
+        let named = matches!(&bytes[..4], b"CLIM" | b"FLIM");
+        let length = u32::from_le_bytes(bytes[0x0C..0x10].try_into().ok()?) as usize;
+        (named && length == size - pad).then_some(bytes)
+    });
+    let tail = footer.unwrap_or(&last[last.len().saturating_sub(TAIL)..]);
+    detect_bytes("", head, tail)
 }
 
 /// `kind` marked as stored LZ11-packed.
@@ -256,8 +491,13 @@ fn packed(mut kind: FileKind) -> FileKind {
     kind
 }
 
-/// A pack's kind and its members' from `view`, the pack's first bytes.
-fn pack_kind(p: &Pack, view: &[u8], lz: bool) -> SubKind {
+/// A pack's kind and its members' (each told by `member`), unless the members would pass the
+/// member limit: then the pack is listed without them and the limit counts as reached.
+fn pack_kind(
+    r: &mut Reader,
+    p: &Pack,
+    member: impl Fn(&std::ops::Range<usize>) -> Option<FileKind>,
+) -> SubKind {
     let n = p.members.len();
     let magic = String::from_utf8_lossy(&p.magic);
     let kind = FileKind {
@@ -268,22 +508,21 @@ fn pack_kind(p: &Pack, view: &[u8], lz: bool) -> SubKind {
             if n == 1 { "member" } else { "members" }
         )),
     };
+    if n > r.members {
+        r.hit = true;
+        return known(kind);
+    }
+    r.members -= n;
     let members = p
         .members
         .iter()
-        .map(|m| {
-            let end = m.end.min(view.len()).min(m.start.saturating_add(HEAD));
-            let kind = (m.start < end)
-                .then(|| detect_bytes("", &view[m.start..end], &[]))
-                .flatten();
-            MemberKind {
-                size: m.len() as u64,
-                kind,
-            }
+        .map(|m| MemberKind {
+            size: m.len() as u64,
+            kind: member(m),
         })
         .collect();
     SubKind {
-        kind: Some(if lz { packed(kind) } else { kind }),
+        kind: Some(kind),
         members,
     }
 }
@@ -315,6 +554,8 @@ struct Cache {
     modified: u64,
     nanos: u32,
     #[serde(default)]
+    limited: usize,
+    #[serde(default)]
     sub: Vec<CachedSub>,
 }
 
@@ -324,15 +565,39 @@ struct CachedSub {
     sub: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kind: Option<CachedKind>,
+    /// One line per pack member, kept short (a pack may have thousands): `size`, or
+    /// `size:Category:FORMAT` with `:detail` when there is one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    member: Vec<CachedMember>,
+    member: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct CachedMember {
-    size: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    kind: Option<CachedKind>,
+fn member_line(m: &MemberKind) -> String {
+    match &m.kind {
+        None => m.size.to_string(),
+        Some(k) => {
+            let mut line = format!("{}:{}:{}", m.size, k.category.label(), k.format);
+            if let Some(detail) = &k.detail {
+                line.push(':');
+                line.push_str(detail);
+            }
+            line
+        }
+    }
+}
+
+/// A member line back; none when it does not read (the cache counts as stale).
+fn member_back(line: &str) -> Option<MemberKind> {
+    let mut parts = line.splitn(4, ':');
+    let size = parts.next()?.parse().ok()?;
+    let kind = match parts.next() {
+        None => None,
+        Some(category) => Some(FileKind {
+            category: Category::parse(category)?,
+            format: known_format(parts.next()?)?,
+            detail: parts.next().map(str::to_string),
+        }),
+    };
+    Some(MemberKind { size, kind })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -374,8 +639,17 @@ fn back(kind: &Option<CachedKind>) -> std::result::Result<Option<FileKind>, ()> 
 /// archive's size and modified time and has the shape of its tables.
 pub fn cached(root: &Path, path: &str, g: &Garc) -> Option<ArchiveKinds> {
     let text = std::fs::read_to_string(cache_path(root, path)?).ok()?;
-    let cache: Cache = toml::from_str(&text).ok()?;
-    if (cache.size, cache.modified, cache.nanos) != key(&root.join(path)).ok()? {
+    decode(&text, key(&root.join(path)).ok()?, g)
+}
+
+/// The kinds a cache text holds, when it was made for `key` and has the shape of `g`.
+fn decode(text: &str, key: Key, g: &Garc) -> Option<ArchiveKinds> {
+    let cache: Cache = toml::from_str(text).ok()?;
+    if (cache.size, cache.modified, cache.nanos) != key {
+        return None;
+    }
+    let listed: usize = cache.sub.iter().map(|s| s.member.len()).sum();
+    if listed > Limits::default().members {
         return None;
     }
     let mut records = cache.sub.into_iter();
@@ -390,14 +664,8 @@ pub fn cached(root: &Path, path: &str, g: &Garc) -> Option<ArchiveKinds> {
             let members = r
                 .member
                 .iter()
-                .map(|m| {
-                    Ok(MemberKind {
-                        size: m.size,
-                        kind: back(&m.kind)?,
-                    })
-                })
-                .collect::<std::result::Result<Vec<_>, ()>>()
-                .ok()?;
+                .map(|m| member_back(m))
+                .collect::<Option<Vec<_>>>()?;
             subs.push(SubKind {
                 kind: back(&r.kind).ok()?,
                 members,
@@ -405,12 +673,15 @@ pub fn cached(root: &Path, path: &str, g: &Garc) -> Option<ArchiveKinds> {
         }
         entries.push(subs);
     }
-    let kinds = ArchiveKinds { entries };
+    let kinds = ArchiveKinds {
+        entries,
+        limited: cache.limited,
+    };
     (records.next().is_none() && kinds.fits(g)).then_some(kinds)
 }
 
-fn store(root: &Path, path: &str, key: Key, kinds: &ArchiveKinds) -> Result<()> {
-    let target = cache_path(root, path).context("not a project path")?;
+/// The cache text of `kinds`, made for `key`.
+fn encode(key: Key, kinds: &ArchiveKinds) -> Result<String> {
     let mut sub = Vec::new();
     for (e, subs) in kinds.entries.iter().enumerate() {
         for (s, k) in subs.iter().enumerate() {
@@ -418,14 +689,7 @@ fn store(root: &Path, path: &str, key: Key, kinds: &ArchiveKinds) -> Result<()> 
                 entry: e,
                 sub: s,
                 kind: k.kind.as_ref().map(CachedKind::of),
-                member: k
-                    .members
-                    .iter()
-                    .map(|m| CachedMember {
-                        size: m.size,
-                        kind: m.kind.as_ref().map(CachedKind::of),
-                    })
-                    .collect(),
+                member: k.members.iter().map(member_line).collect(),
             });
         }
     }
@@ -433,15 +697,58 @@ fn store(root: &Path, path: &str, key: Key, kinds: &ArchiveKinds) -> Result<()> 
         size: key.0,
         modified: key.1,
         nanos: key.2,
+        limited: kinds.limited,
         sub,
     };
-    let text = toml::to_string(&cache)?;
-    let dir = target.parent().context("no parent")?;
-    std::fs::create_dir_all(dir)?;
-    let tmp = target.with_extension("toml.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &target)?;
+    Ok(toml::to_string(&cache)?)
+}
+
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Refuses `dir` unless its deepest existing folder lies inside the project: no link on the way
+/// out of it.
+fn inside(root: &Path, dir: &Path) -> Result<()> {
+    let root = std::fs::canonicalize(root)?;
+    let existing = dir
+        .ancestors()
+        .find(|a| a.exists())
+        .context("no folder of the cache exists")?;
+    if !std::fs::canonicalize(existing)?.starts_with(&root) {
+        bail!("{} leads out of the project", existing.display());
+    }
     Ok(())
+}
+
+fn store(root: &Path, path: &str, key: Key, kinds: &ArchiveKinds) -> Result<()> {
+    let target = cache_path(root, path).context("not a project path")?;
+    let text = encode(key, kinds)?;
+    let dir = target.parent().context("no parent")?;
+    inside(root, dir)?;
+    std::fs::create_dir_all(dir)?;
+    inside(root, dir)?;
+    let tmp = target.with_extension("toml.tmp");
+    if is_link(&target) || is_link(&tmp) {
+        bail!("{} is a link", target.display());
+    }
+    if tmp.exists() {
+        std::fs::remove_file(&tmp)?;
+    }
+    let written = (|| -> Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        drop(f);
+        std::fs::rename(&tmp, &target)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 #[cfg(test)]
@@ -573,7 +880,9 @@ mod tests {
         );
         assert!(lz11::compress(&big).len() > HEAD + HEAD / 8 + 16);
         let (_f, project) = project_with(&garc);
-        let kinds = archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+        let kinds = archive_kinds(&project, GARC, &Cancel::default())
+            .unwrap()
+            .kinds;
         let k = |e: usize| kinds.entries[e][0].kind.clone();
         let msbt = k(0).unwrap();
         assert_eq!((msbt.category, msbt.format), (Category::Text, "MSBT"));
@@ -653,24 +962,24 @@ mod tests {
         let garc = garc_bytes(0x0400, 4, &[one(msbt()), one(cstm())]);
         let (_f, project) = project_with(&garc);
         let cancel = Cancel::default();
-        let first = archive_kinds(&project, GARC, &cancel).unwrap();
+        let first = archive_kinds(&project, GARC, &cancel).unwrap().kinds;
         let cache = project.join(KINDS).join(format!("{GARC}.toml"));
         let text = std::fs::read_to_string(&cache).unwrap();
         assert!(text.contains("format = \"MSBT\""), "{text}");
         // reused: an edit of the cache shows
         std::fs::write(&cache, text.replace("\"MSBT\"", "\"BCH\"")).unwrap();
-        let again = archive_kinds(&project, GARC, &cancel).unwrap();
+        let again = archive_kinds(&project, GARC, &cancel).unwrap().kinds;
         assert_eq!(again.entries[0][0].kind.as_ref().unwrap().format, "BCH");
         // a cache that does not read or names an unknown format is read again
         std::fs::write(&cache, text.replace("\"MSBT\"", "\"NOPE\"")).unwrap();
-        assert_eq!(archive_kinds(&project, GARC, &cancel).unwrap(), first);
+        assert_eq!(archive_kinds(&project, GARC, &cancel).unwrap().kinds, first);
         std::fs::write(&cache, "garbage = [").unwrap();
-        assert_eq!(archive_kinds(&project, GARC, &cancel).unwrap(), first);
+        assert_eq!(archive_kinds(&project, GARC, &cancel).unwrap().kinds, first);
         std::fs::write(&cache, text.replace("\"MSBT\"", "\"BCH\"")).unwrap();
         // rebuilt: the archive changed (another size)
         let changed = garc_bytes(0x0400, 4, &[one(cstm()), one(msbt()), one(msbt())]);
         std::fs::write(project.join(GARC), changed).unwrap();
-        let rebuilt = archive_kinds(&project, GARC, &cancel).unwrap();
+        let rebuilt = archive_kinds(&project, GARC, &cancel).unwrap().kinds;
         assert_eq!(rebuilt.entries.len(), 3);
         assert_eq!(rebuilt.entries[0][0].kind.as_ref().unwrap().format, "BCSTM");
         assert_eq!(rebuilt.entries[1][0].kind.as_ref().unwrap().format, "MSBT");
@@ -696,6 +1005,288 @@ mod tests {
         assert!(cache_path(Path::new("/p"), "/abs").is_none());
         assert!(cache_path(Path::new("/p"), "").is_none());
         assert!(cache_path(Path::new("/p"), "0000/romfs/a").is_some());
+    }
+
+    /// The bytes this thread has read so far (Linux); none elsewhere.
+    fn thread_reads() -> Option<u64> {
+        let io = std::fs::read_to_string("/proc/thread-self/io").ok()?;
+        io.lines()
+            .find_map(|l| l.strip_prefix("rchar: "))?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    /// `garc` with the sub-files of entries `1..` pointing at entry 0's bytes (sub-files may
+    /// overlap; the reader allows it).
+    fn overlapping(garc: &mut [u8], entries: usize) {
+        let fatb = 0x1C + 12 + 4 * entries + 12;
+        let first = garc[fatb + 4..fatb + 16].to_vec();
+        for e in 1..entries {
+            let at = fatb + 16 * e + 4;
+            garc[at..at + 12].copy_from_slice(&first);
+        }
+    }
+
+    #[test]
+    fn overlapping_sub_files_stop_at_the_limits() {
+        let members: Vec<Vec<u8>> = (0..100).map(|_| cstm()).collect();
+        let refs: Vec<&[u8]> = members.iter().map(Vec::as_slice).collect();
+        let pack = pack_bytes(b"AD", 4, &refs);
+        let mut specs = vec![one(pack.clone())];
+        specs.extend((1..50).map(|_| one(b"x".to_vec())));
+        let mut garc = garc_bytes(0x0400, 4, &specs);
+        overlapping(&mut garc, 50);
+        let (_f, project) = project_with(&garc);
+        let file = project.join(GARC);
+        let g = tables(&file).unwrap();
+        assert!(
+            g.entries
+                .iter()
+                .all(|e| e.subs[0].length == pack.len() as u64)
+        );
+        let cancel = Cancel::default();
+        let few_members = Limits {
+            read: u64::MAX,
+            members: 1000,
+        };
+        let k = detect_kinds(&file, &g, &cancel, few_members).unwrap();
+        let listed: Vec<usize> = k.entries.iter().map(|e| e[0].members.len()).collect();
+        assert_eq!(listed[..10], [100; 10]);
+        assert!(listed[10..].iter().all(|&n| n == 0));
+        assert_eq!(k.entries[10][0].kind.as_ref().unwrap().format, "Pack");
+        assert!(k.entries[11..].iter().all(|e| e[0].kind.is_none()));
+        assert_eq!(k.limited, 40);
+        assert!(
+            k.problem(GARC)
+                .unwrap()
+                .starts_with(&format!("{GARC}: 40 sub-files"))
+        );
+        let little_read = Limits {
+            read: 20 * pack.len() as u64,
+            members: usize::MAX,
+        };
+        let k = detect_kinds(&file, &g, &cancel, little_read).unwrap();
+        assert!(k.limited > 0 && k.limited < 50, "{}", k.limited);
+        assert!(k.entries[49][0].kind.is_none());
+        // the default limits grow with the archive, never below 256 MiB
+        assert_eq!(Limits::of(&g).read, 256 << 20);
+        assert_eq!(
+            detect_kinds(&file, &g, &cancel, Limits::of(&g))
+                .unwrap()
+                .limited,
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_kind_cache_folder_is_not_written_through() {
+        let garc = garc_bytes(0x0400, 4, &[one(msbt())]);
+        let (_f, project) = project_with(&garc);
+        let outside = tempfile::tempdir().unwrap();
+        let kinds_dir = project.join(KINDS);
+        std::fs::create_dir_all(kinds_dir.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &kinds_dir).unwrap();
+        let cancel = Cancel::default();
+        let read = archive_kinds(&project, GARC, &cancel).unwrap();
+        assert_eq!(
+            read.kinds.entries[0][0].kind.as_ref().unwrap().format,
+            "MSBT"
+        );
+        assert!(read.not_cached.unwrap().contains("out of the project"));
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        // a linked temporary file is not written through either
+        std::fs::remove_file(&kinds_dir).unwrap();
+        let target = cache_path(&project, GARC).unwrap();
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let victim = outside.path().join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let tmp = target.with_extension("toml.tmp");
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        assert!(
+            archive_kinds(&project, GARC, &cancel)
+                .unwrap()
+                .not_cached
+                .is_some()
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        // a failed rename leaves no temporary file
+        std::fs::remove_file(&tmp).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("x"), b"").unwrap();
+        assert!(
+            archive_kinds(&project, GARC, &cancel)
+                .unwrap()
+                .not_cached
+                .is_some()
+        );
+        assert!(!tmp.exists());
+    }
+
+    /// A BCLIM of `n` image bytes: the image, then the 0x28-byte footer with its file size.
+    fn bclim(n: usize) -> Vec<u8> {
+        let mut b = vec![0u8; n];
+        b.extend(b"CLIM");
+        b.extend(0xFEFFu16.to_le_bytes());
+        b.extend(0x14u16.to_le_bytes());
+        b.extend(0x0202_0000u32.to_le_bytes());
+        b.extend(((n + TAIL) as u32).to_le_bytes());
+        b.resize(n + TAIL, 0);
+        b
+    }
+
+    #[test]
+    fn padded_texture_members_are_told_by_their_footer() {
+        let image = bclim(100);
+        let pack = pack_bytes(b"AD", 0x80, &[&image, &cstm()]);
+        let garc = garc_bytes(0x0400, 4, &[one(pack.clone()), one(lz11::compress(&pack))]);
+        let (_f, project) = project_with(&garc);
+        let k = archive_kinds(&project, GARC, &Cancel::default())
+            .unwrap()
+            .kinds;
+        for e in 0..2 {
+            let members = &k.entries[e][0].members;
+            assert_eq!(members[0].size, 0x80 * 2, "padded to the alignment");
+            assert_eq!(
+                members[0].kind.as_ref().unwrap().format,
+                "BCLIM",
+                "entry {e}"
+            );
+            assert_eq!(members[1].kind.as_ref().unwrap().format, "BCSTM");
+        }
+        // a footer whose size does not say the member ends there does not count
+        let mut wrong = bclim(100);
+        wrong[100 + 0x0C] = 0x77;
+        let pack = pack_bytes(b"AD", 0x80, &[&wrong]);
+        let (_f, project) = project_with(&garc_bytes(0x0400, 4, &[one(pack)]));
+        let k = archive_kinds(&project, GARC, &Cancel::default())
+            .unwrap()
+            .kinds;
+        assert_eq!(k.entries[0][0].members[0].kind, None);
+    }
+
+    #[test]
+    fn plain_pack_members_far_in_are_read() {
+        let big = vec![0u8; 1_300_000];
+        let pack = pack_bytes(b"AD", 4, &[&big, &cstm()]);
+        let (_f, project) = project_with(&garc_bytes(0x0400, 4, &[one(pack)]));
+        let k = archive_kinds(&project, GARC, &Cancel::default())
+            .unwrap()
+            .kinds;
+        assert_eq!(
+            k.entries[0][0].members[1].kind.as_ref().unwrap().format,
+            "BCSTM"
+        );
+    }
+
+    #[test]
+    fn a_large_entry_claiming_a_small_stream_is_no_lz11() {
+        // a whole stream of 0x100 bytes, then far more than it could have stored
+        let mut fake = literal_stream(&[0x41; 0x100]);
+        fake.extend(noise(HEAD + 10_000, 5));
+        let (_f, project) = project_with(&garc_bytes(0x0400, 4, &[one(fake)]));
+        let k = archive_kinds(&project, GARC, &Cancel::default())
+            .unwrap()
+            .kinds;
+        assert_eq!(k.entries[0][0].kind, None);
+    }
+
+    /// An LZ11 stream of literals only: a flag byte of 0 before each 8 bytes.
+    fn literal_stream(plain: &[u8]) -> Vec<u8> {
+        let n = plain.len() as u32;
+        let mut out = vec![0x11, n as u8, (n >> 8) as u8, (n >> 16) as u8];
+        for chunk in plain.chunks(8) {
+            out.push(0);
+            out.extend(chunk);
+        }
+        out
+    }
+
+    #[test]
+    fn a_packed_entry_with_a_footer_like_end_is_lz11() {
+        // find a length whose stored end puts "CLIM" inside one group of literals
+        let (plain, stored) = (800usize..900)
+            .find_map(|n| {
+                let len = 4 + n.div_ceil(8) * 9;
+                let t = len - TAIL;
+                let (group, place) = ((t - 4) / 9, (t - 4) % 9);
+                (n % 8 == 0 && (1..=5).contains(&place)).then(|| {
+                    let mut plain = vec![0u8; n];
+                    let at = group * 8 + place - 1;
+                    plain[at..at + 4].copy_from_slice(b"CLIM");
+                    let stored = literal_stream(&plain);
+                    (plain, stored)
+                })
+            })
+            .unwrap();
+        assert_eq!(&stored[stored.len() - TAIL..][..4], b"CLIM");
+        assert_eq!(lz11::decompress(&stored).unwrap(), plain);
+        let (_f, project) = project_with(&garc_bytes(0x0400, 4, &[one(stored)]));
+        let k = archive_kinds(&project, GARC, &Cancel::default())
+            .unwrap()
+            .kinds;
+        let kind = k.entries[0][0].kind.clone().unwrap();
+        assert_eq!((kind.category, kind.format), (Category::Compressed, "LZ11"));
+    }
+
+    #[test]
+    fn a_sub_file_that_does_not_read_is_unknown() {
+        let garc = garc_bytes(0x0400, 4, &[one(msbt()), one(cstm())]);
+        let (_f, project) = project_with(&garc);
+        let file = project.join(GARC);
+        let g = tables(&file).unwrap();
+        // the archive shrinks under the reader
+        let f = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        f.set_len(g.data_offset() + 10).unwrap();
+        let k = detect_kinds(&file, &g, &Cancel::default(), Limits::default()).unwrap();
+        assert_eq!(
+            k.entries,
+            [vec![SubKind::default()], vec![SubKind::default()]]
+        );
+        assert_eq!(k.limited, 0);
+    }
+
+    #[test]
+    fn same_size_change_rebuilds_the_cache() {
+        let garc = garc_bytes(0x0400, 4, &[one(msbt())]);
+        let (_f, project) = project_with(&garc);
+        let cancel = Cancel::default();
+        archive_kinds(&project, GARC, &cancel).unwrap();
+        let mut other = garc.clone();
+        let data = tables(&project.join(GARC)).unwrap().data_offset() as usize;
+        other[data..data + 4].copy_from_slice(b"CSTM");
+        std::fs::write(project.join(GARC), &other).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(project.join(GARC))
+            .unwrap();
+        f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+            .unwrap();
+        let k = archive_kinds(&project, GARC, &cancel).unwrap().kinds;
+        assert_eq!(k.entries[0][0].kind.as_ref().unwrap().format, "BCSTM");
+    }
+
+    #[test]
+    fn member_lines_read_back() {
+        for m in [
+            MemberKind {
+                size: 7,
+                kind: None,
+            },
+            MemberKind {
+                size: 9,
+                kind: Some(FileKind {
+                    category: Category::Model,
+                    format: "CGFX",
+                    detail: Some("2 models · a:b".into()),
+                }),
+            },
+        ] {
+            assert_eq!(member_back(&member_line(&m)), Some(m));
+        }
+        assert_eq!(member_back("x"), None);
+        assert_eq!(member_back("1:Model:NOPE"), None);
     }
 
     /// A v4 GARC whose two entries of 1.5 GB each lie in a sparse file (nothing on disk).
@@ -738,6 +1329,11 @@ mod tests {
         use std::io::Write;
         (&f).write_all(&out).unwrap();
         f.set_len(data_offset as u64 + data).unwrap();
+        // a sound at each entry's start: a kind read would find it
+        for at in [0, u64::from(BIG)] {
+            (&f).seek(SeekFrom::Start(data_offset as u64 + at)).unwrap();
+            (&f).write_all(b"CSTM").unwrap();
+        }
         data_offset as u64
     }
 
@@ -774,7 +1370,11 @@ mod tests {
         // the header is read twice (its size first); no data byte
         assert!(r.read as u64 <= 2 * tables_end, "{} bytes read", r.read);
         let started = std::time::Instant::now();
+        let read_before = thread_reads();
         let tree = tree(&project);
+        if let (Some(before), Some(after)) = (read_before, thread_reads()) {
+            assert!(after - before < 1 << 20, "{} bytes read", after - before);
+        }
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "{:?}",
@@ -783,6 +1383,7 @@ mod tests {
         let node = find(&tree, GARC).unwrap();
         let sizes: Vec<Option<u64>> = node.children.iter().map(|c| c.size).collect();
         assert_eq!(sizes, [Some(1_500_000_000), Some(1_500_000_000)]);
+        assert!(node.children.iter().all(|c| c.kind.is_none()));
         assert_eq!(nodes(GARC, &g, None), node.children);
     }
 }
@@ -807,30 +1408,62 @@ mod real {
         let entries: usize = garcs.iter().map(|g| g.children.len()).sum();
         let started = std::time::Instant::now();
         let mut found = std::collections::BTreeMap::<String, usize>::new();
-        let (mut subs, mut members) = (0usize, 0usize);
+        let mut member_kinds = std::collections::BTreeMap::<String, usize>::new();
+        let (mut subs, mut members, mut limited) = (0usize, 0usize, 0usize);
+        let mut texts = Vec::new();
+        let word = |k: &Option<FileKind>| {
+            k.as_ref().map_or("unknown".into(), |k| {
+                format!("{} {}", k.category.label(), k.format)
+            })
+        };
         for g in &garcs {
-            let t = tables(&root.join(&g.path)).unwrap();
-            for sub in detect_kinds(&root.join(&g.path), &t, &cancel)
-                .unwrap()
-                .entries
-                .iter()
-                .flatten()
-            {
+            let file = root.join(&g.path);
+            let t = tables(&file).unwrap();
+            let kinds = detect_kinds(&file, &t, &cancel, Limits::of(&t)).unwrap();
+            limited += kinds.limited;
+            for sub in kinds.entries.iter().flatten() {
                 subs += 1;
                 members += sub.members.len();
-                let word = sub.kind.as_ref().map_or("unknown".into(), |k| {
-                    format!("{} {}", k.category.label(), k.format)
-                });
-                *found.entry(word).or_default() += 1;
+                *found.entry(word(&sub.kind)).or_default() += 1;
+                for m in &sub.members {
+                    *member_kinds.entry(word(&m.kind)).or_default() += 1;
+                }
             }
+            texts.push((
+                encode(key(&file).unwrap(), &kinds).unwrap(),
+                key(&file).unwrap(),
+                t,
+            ));
         }
+        let detected = started.elapsed();
+        let bytes: usize = texts.iter().map(|(t, ..)| t.len()).sum();
+        let started = std::time::Instant::now();
+        let parsed: Vec<ArchiveKinds> = texts
+            .iter()
+            .map(|(text, key, t)| decode(text, *key, t).unwrap())
+            .collect();
+        let decoded = started.elapsed();
+        let started = std::time::Instant::now();
+        let built: usize = garcs
+            .iter()
+            .zip(&texts)
+            .zip(&parsed)
+            .map(|((g, (_, _, t)), k)| nodes(&g.path, t, Some(k)).len())
+            .sum();
+        assert_eq!(built, entries);
         println!(
             "{} GARCs, {entries} sub-files listed in {listed:?} (project load included); \
-             {subs} kinds read in {:?}; {members} pack members",
+             {subs} kinds read in {detected:?} ({limited} limited); {members} pack members; \
+             caches {} KiB parsed in {decoded:?}, nodes built in {:?}",
             garcs.len(),
+            bytes >> 10,
             started.elapsed()
         );
         for (word, n) in found {
+            println!("  {word}: {n}");
+        }
+        println!("members:");
+        for (word, n) in member_kinds {
             println!("  {word}: {n}");
         }
         assert_eq!(entries, subs);

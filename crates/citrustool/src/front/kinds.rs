@@ -422,17 +422,51 @@ mod tests {
 
     #[test]
     fn known_formats_cover_detection() {
-        for head in [
-            &b"MsgStdBn"[..],
+        let heads: [&[u8]; 22] = [
+            b"CGFX",
+            b"darc",
+            b"SARC",
+            b"MsgStdBn",
+            b"MsgFlwBn",
+            b"CFNT",
+            b"CFNU",
+            b"FFNT",
             b"CSTM",
+            b"CWAV",
+            b"CSAR",
+            b"CBNK",
+            b"CWAR",
+            b"CSEQ",
+            b"CGRP",
+            b"CWSD",
             b"BCH\0",
             b"DVLB",
             b"SPBD",
-            b"CFNT",
-        ] {
-            let k = kind("x", head).unwrap();
+            b"Yaz0",
+            b"CRAG",
+            b"\x11\x00\x00\x00",
+        ];
+        let mut kinds: Vec<FileKind> = heads
+            .iter()
+            .map(|head| kind("x_LZ.bin", head).unwrap())
+            .collect();
+        for tail in [b"CLIM", b"FLIM"] {
+            kinds.push(detect_bytes("x", b"", tail).unwrap());
+        }
+        for name in ["a.umsbt", "a.ctpk", "a.cro", "a.crs", "a.crr"] {
+            kinds.push(kind(name, b"").unwrap());
+        }
+        kinds.extend([FileKind::system(), FileKind::code()]);
+        for k in &kinds {
             assert_eq!(known_format(k.format), Some(k.format));
         }
+        // every listed format is one detection or the archives (LZ11, Pack) name
+        let seen: std::collections::BTreeSet<&str> = kinds
+            .iter()
+            .map(|k| k.format)
+            .chain(["LZ11", "Pack"])
+            .collect();
+        assert_eq!(seen, FORMATS.iter().copied().collect());
         assert_eq!(known_format("nope"), None);
     }
 
