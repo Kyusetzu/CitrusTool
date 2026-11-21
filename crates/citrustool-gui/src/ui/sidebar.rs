@@ -261,6 +261,22 @@ pub(super) fn icon(
                 at(2.0, -2.0),
             ]),
         ],
+        // a box with a lid and a label: an archive of numbered entries
+        QuickAction::Archives => vec![
+            closed(vec![
+                at(-7.0, -6.0),
+                at(7.0, -6.0),
+                at(7.0, -2.0),
+                at(-7.0, -2.0),
+            ]),
+            closed(vec![
+                at(-6.0, -2.0),
+                at(6.0, -2.0),
+                at(6.0, 6.0),
+                at(-6.0, 6.0),
+            ]),
+            line(vec![at(-2.0, 1.0), at(2.0, 1.0)]),
+        ],
         // a cube
         QuickAction::Models => vec![
             closed(vec![

@@ -314,6 +314,12 @@ pub struct FilesView {
     pub file_names: Vec<(String, String)>,
     /// How many files the project has (computed once).
     pub file_count: usize,
+    /// The project's GARC archives (project-relative), in tree order.
+    pub archives: Vec<String>,
+    /// The archives whose entries' kinds are read in this view.
+    pub kinds_read: std::collections::BTreeSet<String>,
+    /// What could not be read of an archive's entries, by archive.
+    pub archive_problems: std::collections::BTreeMap<String, String>,
 }
 
 /// What the explorer's tree was filtered for.
@@ -328,6 +334,8 @@ pub(crate) struct ExplorerKey {
     pub show: Option<citrustool::front::kinds::Category>,
     /// The text pane's file count and whether its search through archives is done.
     pub texts: Option<(usize, bool)>,
+    /// How many archive reads arrived: their entries' kinds are in the tree.
+    pub archives: u64,
 }
 
 /// The top bar's search: the typed text, whether its result list is open, and the highlighted hit.
@@ -597,6 +605,22 @@ pub struct GuiState {
     pub(crate) model_slot: std::sync::Arc<std::sync::Mutex<Option<(PathBuf, String)>>>,
     /// Draw models and load them on threads (tests do it at once).
     pub model_threads: bool,
+    /// The reads of archives' kinds on their way, by archive.
+    pub(crate) archive_reads: std::collections::HashMap<String, crate::archive::PendingRead>,
+    /// How many archive reads arrived (the explorer filters its tree again).
+    pub(crate) archives_generation: u64,
+    /// Read archives' kinds on threads (tests do it at once).
+    pub archive_threads: bool,
+    /// Reads of archives wait while this is set (tests hold them with it).
+    pub(crate) archive_pause: crate::archive::Pause,
+    /// The pack entries of archives unfolded in the explorer.
+    pub(crate) open_packs: std::collections::BTreeSet<String>,
+    /// The Archives card's fields and results.
+    pub archive_card: crate::archive::ArchiveCard,
+    /// The running action is an Archives card job.
+    pub(crate) archive_job: bool,
+    /// Where a running Archives card job puts its result.
+    pub(crate) archive_slot: std::sync::Arc<std::sync::Mutex<Option<crate::archive::ArchiveDone>>>,
     /// The Audio card's fields and results.
     pub audio_card: crate::audio::AudioCard,
     /// The running action is an Audio card job.
@@ -721,6 +745,14 @@ impl GuiState {
             model_job: false,
             model_slot: Default::default(),
             model_threads: false,
+            archive_reads: Default::default(),
+            archives_generation: 0,
+            archive_threads: false,
+            archive_pause: Default::default(),
+            open_packs: Default::default(),
+            archive_card: Default::default(),
+            archive_job: false,
+            archive_slot: Default::default(),
             audio_card: Default::default(),
             audio_job: false,
             audio_slot: Default::default(),
@@ -1289,6 +1321,7 @@ impl GuiState {
             Some(QuickAction::Textures) => self.run_texture_card(),
             Some(QuickAction::Audio) => self.run_audio_card(),
             Some(QuickAction::Models) => self.run_model_card(),
+            Some(QuickAction::Archives) => self.run_archive_card(),
             Some(_) => self.run_form(),
             None => {}
         }
@@ -1344,6 +1377,11 @@ impl GuiState {
             });
         let slot = self.files_slot.clone();
         let name = file_name_of(&project);
+        // the archives unfolded before keep their entries' kinds
+        let kinds_read = cached
+            .as_ref()
+            .map(|v| v.kinds_read.clone())
+            .unwrap_or_default();
         self.files_failed = None;
         self.card_for_selection();
         self.files_job = true;
@@ -1357,7 +1395,14 @@ impl GuiState {
                         .map(|view| (view.only_changes, view.show, view.selected))
                         .unwrap_or_default();
                     let loaded = citrus_core::project::LoadedProject::load(&project, cancel)?;
-                    let tree = citrustool::front::files::file_tree(&loaded);
+                    let mut tree = citrustool::front::files::file_tree(&loaded);
+                    let (kinds_read, archive_problems) =
+                        crate::archive::read_again(&project, &mut tree, &kinds_read);
+                    let archives = citrustool::front::files::flatten(&tree)
+                        .into_iter()
+                        .filter(|n| citrustool::front::files::is_garc(n))
+                        .map(|n| n.path.clone())
+                        .collect();
                     let textures = citrustool_texture::project::TextureProject::open(&project);
                     let texture_files = textures
                         .as_ref()
@@ -1400,7 +1445,7 @@ impl GuiState {
                             .filter(|n| !n.dir)
                             .map(|n| (n.name.to_lowercase(), n.path.clone()))
                             .collect();
-                    FilesView {
+                    let mut view = FilesView {
                         counts,
                         undoable,
                         categories: categories(&tree),
@@ -1422,7 +1467,14 @@ impl GuiState {
                         selected,
                         file_count: file_names.len(),
                         file_names,
-                    }
+                        archives,
+                        kinds_read,
+                        archive_problems,
+                    };
+                    let tree = std::mem::take(&mut view.tree);
+                    crate::archive::route(&mut view, &tree);
+                    view.tree = tree;
+                    view
                 }
             };
             let changed = view.changed;
@@ -1513,8 +1565,8 @@ impl GuiState {
         }
         self.confirm = None;
         let line = match citrustool::front::undo::undo_change(&confirm.project, &confirm.output) {
-            Ok(line) => Status::Info(line.trim().to_string()),
-            Err(err) => Status::Error(err),
+            Ok(line) => Status::Info(owner_words(line.trim())),
+            Err(err) => Status::Error(owner_words(&err)),
         };
         self.status = Some(line.clone());
         self.refresh_files();
@@ -1627,7 +1679,8 @@ impl GuiState {
         let texture_job = std::mem::take(&mut self.texture_job);
         let audio_job = std::mem::take(&mut self.audio_job);
         let model_job = std::mem::take(&mut self.model_job);
-        if text_job || texture_job || audio_job || model_job {
+        let archive_job = std::mem::take(&mut self.archive_job);
+        if text_job || texture_job || audio_job || model_job || archive_job {
             // a Text card job shows its result in the card and the status line, never a report
             self.status = Some(match &result {
                 Ok(outcome) => Status::Info(outcome.text.trim().to_string()),
@@ -1636,7 +1689,10 @@ impl GuiState {
                 }
                 Err(err) => Status::Error(format!("{}: {err:#}", job.what)),
             });
-            if text_job {
+            if archive_job {
+                let failed = result.as_ref().err().map(|e| format!("{e:#}"));
+                self.archive_done(failed);
+            } else if text_job {
                 self.text_done();
             } else if texture_job {
                 self.texture_done();
@@ -2217,6 +2273,12 @@ fn newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
         }
     }
     newest
+}
+
+/// `line` with the owners of originals in the GUI's words: the archive kept for changes of its
+/// entries is "Archive entries".
+pub fn owner_words(line: &str) -> String {
+    line.replace(citrustool::front::undo::GARC_MEMBERS, "Archive entries")
 }
 
 /// The last component of `path`, for messages.

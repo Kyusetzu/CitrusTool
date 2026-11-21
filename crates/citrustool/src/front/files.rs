@@ -122,6 +122,7 @@ fn attach_archives(root: &std::path::Path, nodes: &mut [FileNode]) {
             attach_archives(root, &mut node.children);
         } else if is_garc(node) && node.state != FileState::Removed {
             node.children = crate::front::archives::children(root, &node.path);
+            crate::front::archives::mark_changed(root, &node.path, &mut node.children);
         }
     }
 }

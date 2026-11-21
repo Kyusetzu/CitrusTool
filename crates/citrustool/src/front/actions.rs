@@ -24,6 +24,8 @@ pub enum QuickAction {
     Audio,
     /// The 3D models of a project (CitrusTool-Model): export them for model editors.
     Models,
+    /// The GARC archives of a project: an archive to a folder of numbered files and back.
+    Archives,
     New,
     Decompress,
 }
@@ -44,6 +46,7 @@ impl QuickAction {
             QuickAction::Textures => "Textures",
             QuickAction::Audio => "Audio",
             QuickAction::Models => "Models",
+            QuickAction::Archives => "Archives",
             QuickAction::New => "New project",
             QuickAction::Decompress => "Decompress",
         }
@@ -64,6 +67,7 @@ impl QuickAction {
             QuickAction::Textures => 'G',
             QuickAction::Audio => 'A',
             QuickAction::Models => 'D',
+            QuickAction::Archives => 'R',
             QuickAction::New => 'N',
         }
     }
@@ -85,9 +89,13 @@ pub fn quick_actions(kind: &EntryKind, elf_allowed: bool) -> Vec<QuickAction> {
         EntryKind::Title(kind) if extractable(*kind) => vec![Unpack, Info, Verify],
         EntryKind::Title(_) => vec![Info, Verify],
         EntryKind::Project if elf_allowed => {
-            vec![Build, Mod, Files, Text, Textures, Audio, Models, Elf, Info]
+            vec![
+                Build, Mod, Files, Text, Textures, Audio, Models, Archives, Elf, Info,
+            ]
         }
-        EntryKind::Project => vec![Build, Mod, Files, Text, Textures, Audio, Models, Info],
+        EntryKind::Project => vec![
+            Build, Mod, Files, Text, Textures, Audio, Models, Archives, Info,
+        ],
         EntryKind::Elf => vec![New],
         EntryKind::Code => vec![Decompress],
         _ => Vec::new(),
@@ -153,11 +161,15 @@ mod tests {
         }
         assert_eq!(
             quick_actions(&EntryKind::Project, true),
-            [Build, Mod, Files, Text, Textures, Audio, Models, Elf, Info]
+            [
+                Build, Mod, Files, Text, Textures, Audio, Models, Archives, Elf, Info
+            ]
         );
         assert_eq!(
             quick_actions(&EntryKind::Project, false),
-            [Build, Mod, Files, Text, Textures, Audio, Models, Info]
+            [
+                Build, Mod, Files, Text, Textures, Audio, Models, Archives, Info
+            ]
         );
         assert_eq!(actions(EntryKind::Elf), [New]);
         assert_eq!(actions(EntryKind::Code), [Decompress]);
@@ -189,7 +201,7 @@ mod tests {
     fn labels_and_letters() {
         use QuickAction::*;
         let all = [
-            Unpack, Info, Verify, Send, Elf, Build, Mod, Files, New, Decompress,
+            Unpack, Info, Verify, Send, Elf, Build, Mod, Files, Archives, New, Decompress,
         ];
         let labels: Vec<&str> = all.iter().map(|a| a.label()).collect();
         assert_eq!(
@@ -203,12 +215,13 @@ mod tests {
                 "Build",
                 "As a mod",
                 "Files",
+                "Archives",
                 "New project",
                 "Decompress"
             ]
         );
         let keys: String = all.iter().map(|a| a.key()).collect();
-        assert_eq!(keys, "XIVTEBMFNX");
+        assert_eq!(keys, "XIVTEBMFRNX");
         assert!(Info.runs_at_once() && Verify.runs_at_once() && !Build.runs_at_once());
     }
 }

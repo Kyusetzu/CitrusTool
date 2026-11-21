@@ -393,6 +393,10 @@ fn tool_text(state: &GuiState, action: QuickAction) -> Option<String> {
         QuickAction::Audio => Category::Sound,
         QuickAction::Models => Category::Model,
         QuickAction::Elf => Category::Code,
+        QuickAction::Archives => {
+            let n = state.files_here()?.archives.len();
+            return Some(format!("{}, {n}", action.label()));
+        }
         _ => return None,
     };
     let view = state.files_here()?;

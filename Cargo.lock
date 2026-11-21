@@ -845,6 +845,7 @@ dependencies = [
  "anyhow",
  "citrus-core",
  "citrustool",
+ "citrustool-archive",
  "citrustool-audio",
  "citrustool-model",
  "citrustool-text",

@@ -408,6 +408,126 @@ pub fn archive_changed(root: &Path, file: &str) -> Result<bool, ArchiveError> {
     Ok(!same_range(&mut x, 0, &mut y, 0, a.len())?)
 }
 
+/// The changed sub-files of an archive, by entry and sub-file, with their changed pack members.
+pub type Changes = BTreeMap<(usize, usize), Vec<usize>>;
+
+/// What differs from the archive's one original ([`original_of`]): every sub-file whose content
+/// changed, keyed by entry and sub-file, with the pack members that changed (empty when it is no
+/// pack in both, or too large to unpack). One pass: the tables, then the stored bytes in pieces;
+/// a sub-file whose stored bytes differ is unpacked to tell a repacking from a change. `None`
+/// when nothing is kept.
+pub fn changes(root: &Path, file: &str) -> Result<Option<Changes>, ArchiveError> {
+    let full = checked(root, file)?;
+    let Some(backup) = first_original(root, file)? else {
+        return Ok(None);
+    };
+    if !starts_as_garc(&backup) {
+        return Ok(None);
+    }
+    let (mut rn, gn) = open(&full)?;
+    let (mut rb, gb) = open(&backup)?;
+    let mut out = BTreeMap::new();
+    for (e, entry) in gn.entries.iter().enumerate() {
+        for (k, sn) in entry.subs.iter().enumerate() {
+            let Some(sb) = gb.sub(e, k) else {
+                out.insert((e, k), Vec::new());
+                continue;
+            };
+            if sn.length == sb.length
+                && same_range(
+                    &mut rn,
+                    gn.data_offset() + sn.start,
+                    &mut rb,
+                    gb.data_offset() + sb.start,
+                    sn.length,
+                )?
+            {
+                continue;
+            }
+            if sn.length > MAX_MEMBER || sb.length > MAX_MEMBER {
+                out.insert((e, k), Vec::new());
+                continue;
+            }
+            let now = unpack(garc::read_sub(&mut rn, &gn, e, k)?);
+            let then = unpack(garc::read_sub(&mut rb, &gb, e, k)?);
+            let (Ok((now, _)), Ok((then, _))) = (now, then) else {
+                out.insert((e, k), Vec::new());
+                continue;
+            };
+            if now == then {
+                continue;
+            }
+            let members = match (pack(&now), pack(&then)) {
+                (Some(pn), Some(pb)) => (0..pn.members.len().max(pb.members.len()))
+                    .filter(|&m| {
+                        let a = pn.members.get(m).map(|r| &now[r.clone()]);
+                        let b = pb.members.get(m).map(|r| &then[r.clone()]);
+                        a != b
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            out.insert((e, k), members);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Writes the plain bytes of several sub-files of the GARC `file` at once (keyed by entry and
+/// sub-file): each packed again if it was LZ11, the archive rewritten once and kept once under
+/// [`ORIGINALS`] on its first change (as [`write`] does for one member). Sub-files that hold
+/// these bytes already are left as they are. Returns how many changed.
+pub fn write_many(
+    root: &Path,
+    file: &str,
+    replace: &BTreeMap<(usize, usize), Vec<u8>>,
+) -> Result<usize, ArchiveError> {
+    let full = checked(root, file)?;
+    let backup = kept(root, file)?;
+    let (mut r, g) = open(&full)?;
+    let mut stored_new = BTreeMap::new();
+    for (&(entry, sub), bytes) in replace {
+        let a = Address {
+            file: file.to_string(),
+            entry,
+            sub,
+            member: None,
+        };
+        if bytes.len() as u64 > MAX_MEMBER {
+            return Err(refuse(format!(
+                "entry {} would be larger than 64 MiB",
+                address::format(&a)
+            )));
+        }
+        let (plain, lz) = unpack(stored(&mut r, &g, &a)?)?;
+        if *bytes == plain {
+            continue;
+        }
+        if !lz && lz11::is_lz11(bytes) {
+            return Err(refuse(format!(
+                "{}: these bytes would read as LZ11-packed; a plain entry cannot hold them",
+                address::format(&a)
+            )));
+        }
+        let new = if lz {
+            lz11::compress(bytes)
+        } else {
+            bytes.clone()
+        };
+        stored_new.insert((entry, sub), new);
+    }
+    if stored_new.is_empty() {
+        return Ok(0);
+    }
+    if first_original(root, file)?.is_none() {
+        keep_original(&full, &backup)?;
+    }
+    let written = replace_file(&full, |w| garc::rewrite(&mut r, &g, &stored_new, w));
+    drop(r);
+    written?;
+    Ok(stored_new.len())
+}
+
 fn starts_as_garc(path: &Path) -> bool {
     let mut magic = [0u8; 4];
     File::open(path)
@@ -717,5 +837,57 @@ mod tests {
         assert!(write(root, &at("0000"), b"changed").is_err());
         assert!(!gone.exists(), "nothing made through the link");
         assert_eq!(read(root, &at("0000")).unwrap(), b"plain entry");
+    }
+
+    #[test]
+    fn changes_name_the_sub_files_and_members_that_differ() {
+        let dir = project();
+        let root = dir.path();
+        assert_eq!(changes(root, GARC).unwrap(), None, "nothing kept");
+        assert!(write(root, &at("0001::1"), b"new").unwrap());
+        assert!(write(root, &at("0002.1"), b"sub one, longer").unwrap());
+        let found = changes(root, GARC).unwrap().unwrap();
+        assert_eq!(
+            found,
+            BTreeMap::from([((1, 0), vec![1]), ((2, 1), Vec::new())])
+        );
+        // packed anew to the same content: not a change
+        assert!(restore(root, &at("0001::1")).unwrap());
+        let found = changes(root, GARC).unwrap().unwrap();
+        assert_eq!(found, BTreeMap::from([((2, 1), Vec::new())]));
+    }
+
+    #[test]
+    fn write_many_rewrites_once_and_keeps_one_original() {
+        let dir = project();
+        let root = dir.path();
+        let before = std::fs::read(root.join(GARC)).unwrap();
+        let replace = BTreeMap::from([
+            ((0, 0), b"plain entry".to_vec()),
+            (
+                (1, 0),
+                pack_bytes(b"PK", 4, &[b"first", b"SECOND!", b"third"]),
+            ),
+            ((2, 1), b"sub one!".to_vec()),
+        ]);
+        // entry 0 holds these bytes already
+        assert_eq!(write_many(root, GARC, &replace).unwrap(), 2);
+        assert_eq!(
+            std::fs::read(root.join(ORIGINALS).join(GARC)).unwrap(),
+            before
+        );
+        assert_eq!(read(root, &at("0001::1")).unwrap(), b"SECOND!\0");
+        assert_eq!(read(root, &at("0002.1")).unwrap(), b"sub one!");
+        assert_eq!(read(root, &at("0000")).unwrap(), b"plain entry");
+        let (mut r, g) = open(&root.join(GARC)).unwrap();
+        assert!(
+            lz11::is_lz11(&garc::read_sub(&mut r, &g, 1, 0).unwrap()),
+            "packed again"
+        );
+        // a plain entry never takes bytes that read as LZ11
+        let lz = BTreeMap::from([((0, 0), lz11::compress(b"x"))]);
+        assert!(write_many(root, GARC, &lz).is_err());
+        assert!(write_many(root, GARC, &BTreeMap::from([((9, 0), b"x".to_vec())])).is_err());
+        assert_eq!(write_many(root, GARC, &BTreeMap::new()).unwrap(), 0);
     }
 }

@@ -957,11 +957,9 @@ impl AudioPane {
         let also = citrustool::front::other_original(&self.project, &path, "CitrusTool-Audio");
         self.wrote = true;
         self.status = Some(match self.audio.restore(&path) {
-            Ok(done) => Status::Info(
-                citrustool::front::restore_line(&path, done, also)
-                    .trim()
-                    .to_string(),
-            ),
+            Ok(done) => Status::Info(crate::state::owner_words(
+                citrustool::front::restore_line(&path, done, also).trim(),
+            )),
             Err(err) => Status::Error(format!("Not restored: {err}")),
         });
         self.reload();

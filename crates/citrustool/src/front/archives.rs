@@ -191,6 +191,32 @@ pub fn children(root: &Path, path: &str) -> Vec<FileNode> {
     nodes(path, &g, kinds.as_ref())
 }
 
+/// Marks the entries of the GARC `path` (the [`nodes`] below it) and their pack members that
+/// differ from the archive's kept original as changed; nothing when no original is kept or the
+/// comparison fails (the archive itself still shows its own state).
+pub fn mark_changed(root: &Path, path: &str, nodes: &mut [FileNode]) {
+    let Ok(Some(changes)) = citrustool_archive::members::changes(root, path) else {
+        return;
+    };
+    if changes.is_empty() {
+        return;
+    }
+    for node in nodes {
+        let Some(a) = citrustool_archive::parse(&node.path) else {
+            continue;
+        };
+        let Some(members) = changes.get(&(a.entry, a.sub)) else {
+            continue;
+        };
+        node.state = FileState::Changed;
+        for (m, member) in node.children.iter_mut().enumerate() {
+            if members.contains(&m) {
+                member.state = FileState::Changed;
+            }
+        }
+    }
+}
+
 /// An archive's tables and kinds, and why the kinds could not be cached, if they could not.
 #[derive(Debug)]
 pub struct KindsRead {
@@ -989,6 +1015,42 @@ mod tests {
             "Pack · BM · 1 member"
         );
         assert_eq!(raw.children[0].kind.as_ref().unwrap().format, "BCSTM");
+    }
+
+    #[test]
+    fn changed_entries_and_members_are_marked() {
+        let inner = pack_bytes(b"AD", 4, &[&msbt(), &cstm()]);
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[
+                one(b"plain".to_vec()),
+                one(lz11::compress(&inner)),
+                one(cstm()),
+            ],
+        );
+        let (_f, project) = project_with(&garc);
+        archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+        let state =
+            |tree: &[FileNode], at: &str| find(tree, &format!("{GARC}::{at}")).unwrap().state;
+        let before = tree(&project);
+        assert_eq!(state(&before, "0001"), FileState::Unchanged);
+        citrustool_archive::members::write(&project, &format!("{GARC}::0001::1"), b"CSTMnew")
+            .unwrap();
+        citrustool_archive::members::write(&project, &format!("{GARC}::0002"), b"CSTMother")
+            .unwrap();
+        // the kinds are read again for the changed archive
+        let (mut nodes, _) = expand(&project, GARC, &Cancel::default()).unwrap();
+        mark_changed(&project, GARC, &mut nodes);
+        assert_eq!(state(&nodes, "0000"), FileState::Unchanged);
+        assert_eq!(state(&nodes, "0001"), FileState::Changed);
+        assert_eq!(state(&nodes, "0001::0"), FileState::Unchanged);
+        assert_eq!(state(&nodes, "0001::1"), FileState::Changed);
+        assert_eq!(state(&nodes, "0002"), FileState::Changed);
+        // the file tree marks them too
+        let after = tree(&project);
+        assert_eq!(state(&after, "0002"), FileState::Changed);
+        assert_eq!(state(&after, "0000"), FileState::Unchanged);
     }
 
     #[test]

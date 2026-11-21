@@ -1,0 +1,949 @@
+//! GARC archives in the explorer and in step 2: an archive unfolds like a folder into its
+//! numbered entries (and a pack entry into its members), drawn only as far as they show, and the
+//! Archives card writes an archive to a folder and back.
+
+use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, UiBuilder};
+
+use super::editor::{Pick, action_head, card as card_frame, output_row, path_row, primary_button};
+use super::files::{Rows, file_row, hold_arrows};
+use super::{filled, segmented};
+use crate::archive::{ArchiveTask, import_line};
+use crate::state::{GuiState, Status};
+use crate::theme::Palette;
+use citrustool::front::files::{FileNode, FileState};
+
+/// An entry of an archive, or a member of a pack entry: indices into the archive's children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Line {
+    entry: usize,
+    member: Option<usize>,
+}
+
+/// The archive's row and, unfolded, its entries.
+pub(super) fn archive_row(
+    ui: &mut Ui,
+    p: &Palette,
+    node: &FileNode,
+    selected: Option<&str>,
+    chosen: &mut Option<String>,
+    rows: &Rows,
+) {
+    let salt = if rows.open_all {
+        "files-search"
+    } else {
+        "files"
+    };
+    let id = ui.make_persistent_id((salt, "archive", &node.path));
+    // an archive opens by itself only for a search or with changed entries
+    let open_by_default = rows.open_all
+        || node
+            .children
+            .iter()
+            .any(|c| c.state != FileState::Unchanged);
+    let state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        id,
+        open_by_default,
+    );
+    let slot = rows.visible.borrow().len();
+    rows.visible.borrow_mut().push(egui::Id::NULL);
+    let reading = rows.archives.reading.contains_key(&node.path);
+    let problem = rows.archives.problems.get(&node.path);
+    let mut name = None;
+    let mut header = state.show_header(ui, |ui| {
+        name = Some(file_row(ui, p, node, selected, chosen, rows));
+        if reading {
+            ui.spinner();
+            ui.label(
+                RichText::new("Reading…")
+                    .small()
+                    .color(p.on_surface_variant),
+            );
+        } else if let Some(why) = problem {
+            ui.label(RichText::new("Some entries not read").small().color(p.warn))
+                .on_hover_text(why);
+        }
+    });
+    let Some(name) = name else {
+        return;
+    };
+    // Right unfolds and Left folds the focused archive; a double-click does either
+    if name.has_focus() {
+        let key = |k| {
+            name.ctx
+                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, k))
+        };
+        let right = key(egui::Key::ArrowRight);
+        let left = !right && key(egui::Key::ArrowLeft);
+        if right || left {
+            header.set_open(right);
+            name.ctx.request_repaint();
+        }
+    }
+    if name.double_clicked() {
+        header.toggle();
+    }
+    let open = header.is_open();
+    let (toggle, _, _) = header.body(|ui| entries(ui, p, node, selected, chosen, rows));
+    let word = if open { "Fold" } else { "Unfold" };
+    toggle.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::accesskit::Role::Button,
+            true,
+            format!("{word} {}", node.name),
+        )
+    });
+    rows.visible.borrow_mut()[slot] = name.id;
+    hold_arrows(ui, &name);
+    if open
+        && !reading
+        && !rows.archives.kinds_read.contains(&node.path)
+        && !rows.archives.wants.borrow().contains(&node.path)
+    {
+        rows.archives.wants.borrow_mut().push(node.path.clone());
+    }
+}
+
+/// The lines of the archive as the explorer shows them: each entry, with its members after it
+/// when the pack is unfolded (all of them for a search).
+fn lines(archive: &FileNode, rows: &Rows) -> Vec<Line> {
+    let mut out = Vec::with_capacity(archive.children.len());
+    for (e, entry) in archive.children.iter().enumerate() {
+        out.push(Line {
+            entry: e,
+            member: None,
+        });
+        if !entry.children.is_empty()
+            && (rows.open_all || rows.archives.open_packs.contains(&entry.path))
+        {
+            out.extend((0..entry.children.len()).map(|m| Line {
+                entry: e,
+                member: Some(m),
+            }));
+        }
+    }
+    out
+}
+
+/// The node of `line` in `archive`.
+fn node_of(archive: &FileNode, line: Line) -> &FileNode {
+    let entry = &archive.children[line.entry];
+    match line.member {
+        None => entry,
+        Some(m) => &entry.children[m],
+    }
+}
+
+/// The archive's entries, one fixed-height line each. Only the lines in view are drawn (and the
+/// first and last, so the keys reach the archive from above and below); the arrow keys move
+/// between lines, drawn or not, and the view follows.
+fn entries(
+    ui: &mut Ui,
+    p: &Palette,
+    archive: &FileNode,
+    selected: Option<&str>,
+    chosen: &mut Option<String>,
+    rows: &Rows,
+) {
+    let lines = lines(archive, rows);
+    let n = lines.len();
+    if n == 0 {
+        return;
+    }
+    let height = ui.spacing().interact_size.y;
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, n as f32 * height), Sense::hover());
+    let line_rect = |k: usize| {
+        egui::Rect::from_min_size(
+            rect.min + egui::vec2(0.0, k as f32 * height),
+            egui::vec2(width, height),
+        )
+    };
+    let clip = ui.clip_rect();
+    let first = (((clip.top() - rect.top()) / height).floor().max(0.0) as usize).min(n);
+    let last = ((((clip.bottom() - rect.top()) / height).ceil()).max(0.0) as usize).min(n);
+    let mut drawn: Vec<usize> = std::iter::once(0)
+        .chain(first..last)
+        .chain(std::iter::once(n - 1))
+        .collect();
+    drawn.dedup();
+    drawn.sort_unstable();
+    drawn.dedup();
+    // a line the keys moved to takes the focus once it is drawn
+    let pending_key = egui::Id::NULL.with(("archive-focus", &archive.path));
+    let pending: Option<String> = ui.data(|d| d.get_temp(pending_key));
+    let focused = ui.memory(|m| m.focused());
+    let mut focused_at = None;
+    for &k in &drawn {
+        let line = lines[k];
+        let node = node_of(archive, line);
+        // ids of their own, whichever lines are drawn before them: the focus stays on a line
+        let id = ui.make_persistent_id(("entry", &node.path));
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(line_rect(k))
+                .layout(Layout::left_to_right(Align::Center))
+                .scope_id(id),
+        );
+        child.set_clip_rect(clip.intersect(line_rect(k)));
+        if line.member.is_some() {
+            child.add_space(18.0);
+        }
+        if !node.children.is_empty() {
+            pack_toggle(&mut child, node, rows);
+        } else {
+            child.add_space(14.0);
+        }
+        let name = file_row(&mut child, p, node, selected, chosen, rows);
+        if pending.as_deref() == Some(node.path.as_str()) {
+            name.request_focus();
+            ui.data_mut(|d| d.remove::<String>(pending_key));
+        }
+        if focused == Some(name.id) {
+            focused_at = Some(k);
+        }
+    }
+    // the open entry comes into view once, drawn or not
+    if let Some(open) = selected.filter(|s| s.starts_with(&format!("{}::", archive.path))) {
+        let key = egui::Id::NULL.with("explorer-scrolled");
+        let seen = ui.data(|d| d.get_temp::<(u64, String)>(key));
+        if seen.as_ref() != Some(&(rows.generation, open.to_string()))
+            && let Some(k) = lines.iter().position(|l| node_of(archive, *l).path == open)
+            && !(first..last).contains(&k)
+        {
+            ui.scroll_to_rect(line_rect(k), None);
+        }
+    }
+    let Some(k) = focused_at else {
+        return;
+    };
+    let line = lines[k];
+    let node = node_of(archive, line);
+    let pressed = |ui: &Ui, key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+    let to = if k + 1 < n && pressed(ui, egui::Key::ArrowDown) {
+        Some(k + 1)
+    } else if k > 0 && pressed(ui, egui::Key::ArrowUp) {
+        Some(k - 1)
+    } else if line.member.is_some() && pressed(ui, egui::Key::ArrowLeft) {
+        // Left from a member goes to its pack
+        lines
+            .iter()
+            .position(|l| l.entry == line.entry && l.member.is_none())
+    } else {
+        if !node.children.is_empty() {
+            let open = rows.archives.open_packs.contains(&node.path);
+            if !open && pressed(ui, egui::Key::ArrowRight) {
+                rows.archives
+                    .toggles
+                    .borrow_mut()
+                    .push((node.path.clone(), true));
+            } else if open && pressed(ui, egui::Key::ArrowLeft) {
+                rows.archives
+                    .toggles
+                    .borrow_mut()
+                    .push((node.path.clone(), false));
+            }
+        }
+        None
+    };
+    if let Some(to) = to {
+        let path = node_of(archive, lines[to]).path.clone();
+        ui.data_mut(|d| d.insert_temp(pending_key, path));
+        ui.scroll_to_rect(line_rect(to), None);
+        ui.ctx().request_repaint();
+    }
+}
+
+/// The triangle that folds or unfolds a pack entry.
+fn pack_toggle(ui: &mut Ui, node: &FileNode, rows: &Rows) {
+    let open = rows.open_all || rows.archives.open_packs.contains(&node.path);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::click());
+    // as small as the folders' triangles
+    let c = rect.center();
+    let points = if open {
+        vec![
+            c + egui::vec2(-3.5, -2.0),
+            c + egui::vec2(3.5, -2.0),
+            c + egui::vec2(0.0, 2.5),
+        ]
+    } else {
+        vec![
+            c + egui::vec2(-2.0, -3.5),
+            c + egui::vec2(2.5, 0.0),
+            c + egui::vec2(-2.0, 3.5),
+        ]
+    };
+    let colour = ui.style().interact(&response).fg_stroke.color;
+    ui.painter().add(egui::Shape::convex_polygon(
+        points,
+        colour,
+        egui::Stroke::NONE,
+    ));
+    let word = if open { "Fold" } else { "Unfold" };
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::accesskit::Role::Button,
+            true,
+            format!("{word} {}", node.name),
+        )
+    });
+    if response.clicked() && !rows.open_all {
+        rows.archives
+            .toggles
+            .borrow_mut()
+            .push((node.path.clone(), !open));
+    }
+}
+
+/// The Archives card: an archive of the project to a folder of numbered files, and such a
+/// folder back into the archive with a check first.
+pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+    let idle = state.running().is_none();
+    let browse_dir = state.listing.dir.clone();
+    let project = state.text_project();
+    let archives = state
+        .files_here()
+        .map(|v| v.archives.clone())
+        .unwrap_or_default();
+    let chosen = state.card_archive();
+    let mut run = false;
+    let mut apply = false;
+    let card = &mut state.archive_card;
+    card_frame(ui, p, |ui| {
+        let purpose = if project.is_some() && archives.is_empty() && chosen.is_none() {
+            "Write an archive's entries into a folder of numbered files and bring changed files back. This project has no GARC archives."
+        } else {
+            "Write an archive's entries into a folder of numbered files, change them with any program, and bring the changed files back."
+        };
+        action_head(ui, p, "Archives", purpose);
+        let tasks = [
+            (ArchiveTask::ToFolder, "Archive to folder"),
+            (ArchiveTask::FromFolder, "Folder to archive"),
+        ];
+        if let Some(task) = segmented(ui, p, &tasks, Some(card.task)) {
+            card.task = task;
+        }
+        ui.add_space(10.0);
+        egui::Grid::new("archive-fields")
+            .num_columns(2)
+            .spacing([16.0, 10.0])
+            .show(ui, |ui| {
+                let label = ui.label("Archive");
+                let shown = chosen
+                    .as_deref()
+                    .map(|a| super::path::ellipsised(a, 40))
+                    .unwrap_or_else(|| "none".into());
+                egui::ComboBox::from_id_salt("archive-choice")
+                    .selected_text(shown)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for archive in &archives {
+                            let on = chosen.as_deref() == Some(archive.as_str());
+                            if ui
+                                .selectable_label(on, super::path::ellipsised(archive, 48))
+                                .clicked()
+                            {
+                                card.archive = archive.clone();
+                            }
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+                ui.end_row();
+                match card.task {
+                    ArchiveTask::ToFolder => {
+                        let (_, entered) = output_row(ui, p, &mut card.output, &browse_dir, false);
+                        run |= entered;
+                    }
+                    ArchiveTask::FromFolder => {
+                        path_row(
+                            ui,
+                            p,
+                            "Folder",
+                            &mut card.folder,
+                            &browse_dir,
+                            Pick::Folder,
+                            "a folder made by Archive to folder",
+                        );
+                    }
+                }
+            });
+        ui.add_space(8.0);
+        let (label, hint) = match card.task {
+            ArchiveTask::ToFolder => (
+                "Write files",
+                "Write every entry as a numbered file, unpacked (a new or empty folder)",
+            ),
+            ArchiveTask::FromFolder => ("Check", "Show which entries the changed files replace"),
+        };
+        if primary_button(ui, p, label, hint, idle && chosen.is_some()) {
+            run = true;
+        }
+        ui.add_space(10.0);
+        let ours = |pr: &std::path::PathBuf, a: &String| {
+            Some(pr) == project.as_ref() && Some(a) == chosen.as_ref()
+        };
+        if let Some((_, why)) = card
+            .failed
+            .as_ref()
+            .filter(|(pr, _)| Some(pr) == project.as_ref())
+        {
+            ui.add(egui::Label::new(RichText::new(format!("Failed: {why}")).color(p.warn)).wrap());
+        }
+        match card.task {
+            ArchiveTask::ToFolder => {
+                if let Some((_, _, line)) = card.exported.as_ref().filter(|(pr, a, _)| ours(pr, a))
+                {
+                    let (text, tone) = match line {
+                        Status::Info(t) => (t, p.ok),
+                        Status::Error(t) => (t, p.warn),
+                    };
+                    ui.add(egui::Label::new(RichText::new(text).color(tone)).wrap());
+                }
+            }
+            ArchiveTask::FromFolder => {
+                if let Some((_, _, folder, report, applied)) =
+                    card.import.as_ref().filter(|(pr, a, ..)| ours(pr, a))
+                {
+                    let tone = if report.refused.is_empty() {
+                        p.ok
+                    } else {
+                        p.warn
+                    };
+                    ui.label(RichText::new(import_line(report, *applied)).color(tone));
+                    egui::ScrollArea::vertical()
+                        .id_salt("archive-import")
+                        .max_height(200.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            for name in &report.changes {
+                                ui.label(format!("Entry {name}"));
+                            }
+                            for (name, why) in &report.refused {
+                                ui.label(
+                                    RichText::new(format!("Refused: {name}: {why}")).color(p.warn),
+                                );
+                            }
+                        });
+                    if !*applied
+                        && !report.changes.is_empty()
+                        && report.refused.is_empty()
+                        && *folder == card.folder.trim()
+                    {
+                        ui.add_space(6.0);
+                        if ui
+                            .add_enabled(idle, filled(p, "Apply"))
+                            .on_hover_text(
+                                "Write the changed entries into the archive; its original is kept",
+                            )
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    if run {
+        if let Some(archive) = chosen {
+            state.archive_card.archive = archive;
+        }
+        state.run_archive_card();
+    }
+    if apply {
+        state.archive_import(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{assert_reads_in_light, harness_sized, state_at, to_light};
+    use crate::state::GuiState;
+    use citrus_core::keys::{KeyFileFormat, write_key_file};
+    use citrus_core::output::Cancel;
+    use citrus_core::test_support::cia::{CiaSpec, build_cia};
+    use citrus_core::test_support::ncch::{NcchSpec, build_ncch_spec, dummy_keys};
+    use citrus_core::test_support::romfs::{build_ivfc, build_romfs, sample_romfs_files};
+    use citrustool::front::testing::Fixture;
+    use citrustool_archive::lz11;
+    use citrustool_archive::testing::{SubSpec, garc_bytes, pack_bytes};
+    use eframe::egui;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    const GARC: &str = "0000/romfs/arc/7";
+
+    fn at(entry: &str) -> String {
+        format!("{GARC}::{entry}")
+    }
+
+    fn one(bytes: Vec<u8>) -> Vec<SubSpec> {
+        vec![(0, bytes, 0)]
+    }
+
+    /// A model (LZ11-packed), a pack of two members and eight bytes no tool reads.
+    fn sample_garc() -> Vec<u8> {
+        garc_bytes(
+            0x0400,
+            4,
+            &[
+                one(lz11::compress(&citrustool_model::testing::cgfx_model())),
+                one(pack_bytes(b"AD", 4, &[b"first", b"second"])),
+                one(b"ABCDEFGH".to_vec()),
+            ],
+        )
+    }
+
+    /// The front ends' fixture, with `garc` at `arc/7` in the RomFS the project was unpacked
+    /// from: the archive is unchanged until something writes it.
+    fn garc_fixture(garc: &[u8]) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dummy_keys();
+        let root = dir.path();
+        let mut files = sample_romfs_files();
+        files.push(("arc/7", garc.to_vec()));
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+        let mut cxi = NcchSpec::sample_cxi_with_romfs(false);
+        cxi.romfs = build_ivfc(&build_romfs(&files));
+        let mut spec = CiaSpec::sample_with_romfs(&keys, false);
+        spec.contents[0].data = build_ncch_spec(&cxi, &keys);
+        std::fs::write(root.join("game.cia"), build_cia(&spec, &keys)).unwrap();
+        std::fs::create_dir(root.join("keys")).unwrap();
+        let key_file = root.join("keys/keys.txt");
+        std::fs::write(&key_file, write_key_file(&keys, KeyFileFormat::Azahar)).unwrap();
+        citrustool::ops::extract(
+            &root.join("game.cia"),
+            &root.join("project"),
+            Some(&key_file),
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        Fixture {
+            dir,
+            keys: key_file,
+        }
+    }
+
+    type H = Harness<'static, GuiState>;
+
+    /// The file view of the project at 1440 x 900, with the archive's folder open.
+    fn files(state: GuiState) -> H {
+        let mut h = harness_sized(state, 0.25, egui::vec2(1440.0, 900.0));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        open_folders(&mut h);
+        h
+    }
+
+    /// Opens the folders down to the archive: the content, the RomFS and `arc`.
+    fn open_folders(h: &mut H) {
+        for folder in ["0000", "romfs", "arc"] {
+            if row(h, "7").is_none() {
+                h.get_all_by_label(folder).next().unwrap().click();
+                h.run();
+                h.run();
+            }
+        }
+    }
+
+    /// The row labelled `name` that sits furthest in (entries share names with the content
+    /// folders `0000` and `0001`).
+    fn row<'a>(h: &'a H, name: &'a str) -> Option<egui_kittest::Node<'a>> {
+        // in the explorer only: the file view's head names the open file too
+        h.query_all_by_label(name)
+            .filter(|n| n.rect().left() < super::super::explorer::WIDTH)
+            .max_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+            .filter(|n| name == "7" || name.starts_with("::") || n.rect().left() > 60.0)
+    }
+
+    fn get<'a>(h: &'a H, name: &'a str) -> egui_kittest::Node<'a> {
+        row(h, name).unwrap_or_else(|| panic!("no row {name}"))
+    }
+
+    fn press(h: &mut H, name: &str, key: egui::Key) {
+        get(h, name).focus();
+        h.run();
+        h.key_press(key);
+        h.run();
+        h.run();
+    }
+
+    fn settle(h: &mut H) {
+        for _ in 0..400 {
+            h.run_steps(2);
+            if h.state().running().is_none() && h.state().archive_reads.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+    }
+
+    /// The words of the row of `name`: the tags and states drawn beside it.
+    fn beside(h: &H, name: &str, word: &str) -> bool {
+        let row = get(h, name).rect();
+        h.query_all_by_label(word).any(|n| {
+            (n.rect().center().y - row.center().y).abs() < 4.0 && n.rect().left() > row.left()
+        })
+    }
+
+    #[test]
+    fn garc_opens_like_a_folder() {
+        for light in [false, true] {
+            let f = garc_fixture(&sample_garc());
+            let mut h = files(state_at(&f, "project/"));
+            if light {
+                to_light(&mut h);
+            }
+            // a file with the Archive tag, folded
+            assert!(beside(&h, "7", "Archive"), "the archive's tag");
+            assert!(row(&h, "0000").is_none());
+            h.get_by_label("Unfold 7");
+            press(&mut h, "7", egui::Key::ArrowRight);
+            settle(&mut h);
+            for entry in ["0000", "0001", "0002"] {
+                get(&h, entry);
+            }
+            // the pack entry unfolds into its members
+            assert!(row(&h, "::0").is_none());
+            h.get_by_label("Unfold 0001").click();
+            h.run();
+            h.run();
+            get(&h, "::0");
+            get(&h, "::1");
+            press(&mut h, "0001", egui::Key::ArrowLeft);
+            assert!(row(&h, "::0").is_none(), "Left folds it again");
+            // the entries sit below the archive, indented
+            let archive = get(&h, "7").rect();
+            let entry = get(&h, "0000").rect();
+            assert!(entry.top() > archive.bottom() - 1.0 && entry.left() > archive.left());
+            if light {
+                assert_reads_in_light(&h, &["7", "0000", "Archive"]);
+            }
+            // Left folds the archive
+            press(&mut h, "7", egui::Key::ArrowLeft);
+            assert!(row(&h, "0000").is_none());
+        }
+    }
+
+    #[test]
+    fn kinds_fill_in_from_the_background() {
+        let f = garc_fixture(&sample_garc());
+        let mut state = state_at(&f, "project/");
+        state.archive_threads = true;
+        state
+            .archive_pause
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut h = files(state);
+        get(&h, "7").focus();
+        h.run();
+        h.key_press(egui::Key::ArrowRight);
+        h.run_steps(4);
+        // the entries show at once, their kinds once they are read
+        get(&h, "0000");
+        assert!(beside(&h, "7", "Reading…"), "Reading… beside the archive");
+        assert!(!beside(&h, "0000", "Model"));
+        assert!(
+            h.query_by_label("Unfold 0001").is_none(),
+            "no pack known yet"
+        );
+        let filters = h.state().explorer_filters;
+        h.run_steps(5);
+        assert_eq!(
+            h.state().explorer_filters,
+            filters,
+            "nothing worked out per frame"
+        );
+        h.state()
+            .archive_pause
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        settle(&mut h);
+        assert!(h.query_by_label("Reading…").is_none());
+        assert!(beside(&h, "0000", "Model"), "the model entry's tag");
+        h.get_by_label("Unfold 0001");
+        // read once: folding and unfolding again reads nothing
+        press(&mut h, "7", egui::Key::ArrowLeft);
+        press(&mut h, "7", egui::Key::ArrowRight);
+        assert!(h.state().archive_reads.is_empty());
+        assert!(beside(&h, "0000", "Model"));
+    }
+
+    #[test]
+    fn cgfx_entry_opens_in_model() {
+        let f = garc_fixture(&sample_garc());
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        // Enter opens the entry in its tool
+        press(&mut h, "0000", egui::Key::Enter);
+        settle(&mut h);
+        let selected = h.state().files.as_ref().unwrap().selected.clone();
+        assert_eq!(selected.as_deref(), Some(at("0000").as_str()));
+        let model = h.state().model_panes.first().and_then(|m| m.open.as_ref());
+        assert_eq!(model.map(|o| o.path.as_str()), Some(at("0000").as_str()));
+        assert!(h.state().hex.is_none(), "not the hex editor");
+        h.get_by_label("Save for Blender (glTF)");
+        // the rail names the tool
+        let open = h.state().open.clone().unwrap();
+        let (view, tool) = super::super::single::mode_at(h.state(), &open.project, &at("0000"));
+        assert_eq!(view, citrustool::front::path::View::Model);
+        assert_eq!(tool, Some(citrustool::front::path::View::Model));
+    }
+
+    /// The file view on the archive's third entry, whose bytes only the hex editor shows.
+    fn on_bytes(f: &Fixture) -> H {
+        let mut h = files(state_at(f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        get(&h, "0002").click();
+        h.run();
+        h
+    }
+
+    fn write_bytes(h: &mut H) {
+        assert!(h.query_by_label_contains("00000000  41 42 43").is_some());
+        {
+            let open = h.state_mut().hex.as_mut().unwrap();
+            open.offset = 2;
+            open.input = "7a 7a".into();
+        }
+        h.run();
+        h.get_by_label("Write").click();
+        h.run();
+        settle(h);
+    }
+
+    #[test]
+    fn hex_edit_of_an_entry_marks_the_archive_changed() {
+        let f = garc_fixture(&sample_garc());
+        let root = f.dir.path().join("project");
+        let mut h = on_bytes(&f);
+        assert!(!beside(&h, "7", "changed"));
+        assert!(!beside(&h, "0002", "changed"));
+        write_bytes(&mut h);
+        assert_eq!(
+            citrustool_archive::members::read(&root, &at("0002")).unwrap(),
+            b"ABzzEFGH"
+        );
+        // the archive and the entry say so, the others do not
+        assert!(beside(&h, "7", "changed"), "the archive is changed");
+        assert!(beside(&h, "0002", "changed"), "the entry is changed");
+        assert!(!beside(&h, "0000", "changed"));
+        assert!(!beside(&h, "0001", "changed"));
+        assert_eq!(h.state().files.as_ref().unwrap().changed, 1);
+        // Only changes keeps the archive with that entry alone
+        h.get_by_label("Only changes").click();
+        h.run();
+        h.run();
+        get(&h, "0002");
+        assert!(row(&h, "0000").is_none());
+        // the model entry still opens in its tool after the re-read
+        h.get_by_label("Only changes").click();
+        h.run();
+        get(&h, "0000").click();
+        settle(&mut h);
+        assert!(
+            h.state()
+                .model_panes
+                .first()
+                .and_then(|m| m.open.as_ref())
+                .is_some_and(|o| o.path == at("0000"))
+        );
+    }
+
+    #[test]
+    fn restore_a_member() {
+        let f = garc_fixture(&sample_garc());
+        let root = f.dir.path().join("project");
+        let before = std::fs::read(root.join(GARC)).unwrap();
+        let mut h = on_bytes(&f);
+        write_bytes(&mut h);
+        assert!(beside(&h, "0002", "changed"));
+        h.get_by_label("Restore original").click();
+        h.run();
+        settle(&mut h);
+        assert_eq!(
+            std::fs::read(root.join(GARC)).unwrap(),
+            before,
+            "byte for byte"
+        );
+        assert!(!beside(&h, "0002", "changed"));
+        assert!(!beside(&h, "7", "changed"));
+        assert!(h.query_by_label_contains("00000000  41 42 43 44").is_some());
+        // step 2 offers the whole archive's undo once it changed, in plain words
+        write_bytes(&mut h);
+        let line =
+            crate::state::owner_words(&citrustool::front::undo::undo_change(&root, GARC).unwrap());
+        assert!(!line.contains("GARC members"), "{line}");
+        assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before);
+        assert_eq!(
+            crate::state::owner_words("undone through GARC members and the hex editor"),
+            "undone through Archive entries and the hex editor"
+        );
+    }
+
+    #[test]
+    fn archive_to_folder_and_back_dry_run() {
+        for light in [false, true] {
+            let f = garc_fixture(&sample_garc());
+            let root = f.dir.path().join("project");
+            let before = std::fs::read(root.join(GARC)).unwrap();
+            let mut state = state_at(&f, "project/");
+            state.sync_form();
+            state.load_files();
+            let mut h = harness_sized(state, 0.25, egui::vec2(1440.0, 900.0));
+            settle(&mut h);
+            if light {
+                to_light(&mut h);
+            }
+            h.get_by_label("Archives (R)").click();
+            h.run();
+            h.get_by_label("Archive to folder");
+            let out = tempfile::tempdir().unwrap();
+            let folder = out.path().join("entries");
+            h.state_mut().archive_card.output = folder.display().to_string();
+            h.run();
+            h.get_by_label("Write files").click();
+            settle(&mut h);
+            assert!(
+                h.query_all_by_label_contains("3 files written to")
+                    .next()
+                    .is_some()
+            );
+            assert_eq!(std::fs::read(folder.join("0002")).unwrap(), b"ABCDEFGH");
+            // three changed files: the dry run says so and writes nothing
+            let mut model = std::fs::read(folder.join("0000")).unwrap();
+            let last = model.len() - 1;
+            model[last] ^= 1;
+            std::fs::write(folder.join("0000"), model).unwrap();
+            std::fs::write(
+                folder.join("0001"),
+                pack_bytes(b"AD", 4, &[b"FIRST", b"second"]),
+            )
+            .unwrap();
+            std::fs::write(folder.join("0002"), b"abcdefgh").unwrap();
+            h.get_by_label("Folder to archive").click();
+            h.run();
+            h.state_mut().archive_card.folder = folder.display().to_string();
+            h.run();
+            h.get_by_label("Check").click();
+            settle(&mut h);
+            assert!(
+                h.query_all_by_label("3 entries would change")
+                    .next()
+                    .is_some()
+            );
+            h.get_by_label("Entry 0001");
+            assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before, "a dry run");
+            if light {
+                assert_reads_in_light(&h, &["3 entries would change", "Apply"]);
+            }
+            h.get_by_label("Apply").click();
+            settle(&mut h);
+            assert!(h.query_all_by_label("3 entries written").next().is_some());
+            assert_eq!(
+                citrustool_archive::members::read(&root, &at("0002")).unwrap(),
+                b"abcdefgh"
+            );
+            assert_eq!(
+                citrustool_archive::members::read(&root, &at("0001::0")).unwrap(),
+                b"FIRST\0\0\0"
+            );
+            assert_ne!(std::fs::read(root.join(GARC)).unwrap(), before);
+            assert_eq!(h.state().files.as_ref().unwrap().changed, 1, "read again");
+        }
+    }
+
+    #[test]
+    fn fifty_thousand_entries_stay_smooth() {
+        let f = citrustool::front::testing::fixture();
+        let entries: Vec<Vec<SubSpec>> = (0..50_000u32)
+            .map(|i| one(i.to_le_bytes().to_vec()))
+            .collect();
+        let file = f.dir.path().join("project").join(GARC);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, garc_bytes(0x0400, 4, &entries)).unwrap();
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        get(&h, "0000");
+        get(&h, "49999");
+        assert!(row(&h, "25000").is_none(), "not drawn out of view");
+        let drawn = (0..50_000)
+            .filter(|i| row(&h, &format!("{i:04}")).is_some())
+            .take(200)
+            .count();
+        assert!(drawn > 5 && drawn < 80, "{drawn} rows drawn");
+        let filters = h.state().explorer_filters;
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            h.step();
+        }
+        let per_frame = started.elapsed() / 10;
+        assert!(
+            per_frame < std::time::Duration::from_millis(100),
+            "{per_frame:?} a frame"
+        );
+        assert_eq!(
+            h.state().explorer_filters,
+            filters,
+            "the tree is not filtered per frame"
+        );
+        // the keys walk the entries and the view follows
+        press(&mut h, "0000", egui::Key::ArrowDown);
+        for _ in 0..59 {
+            h.key_press(egui::Key::ArrowDown);
+            h.run();
+        }
+        h.run();
+        let row = get(&h, "0060");
+        assert!(row.accesskit_node().is_focused(), "the row has the focus");
+        h.key_press(egui::Key::ArrowUp);
+        h.run();
+        h.run();
+        assert!(get(&h, "0059").accesskit_node().is_focused());
+    }
+
+    /// The explorer with the archive unfolded (a pack open, an entry changed, the model entry
+    /// open) at 1440 x 900 in dark, into `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with
+    /// `-- --ignored`).
+    #[test]
+    #[ignore = "renders a PNG on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_explorer_with_an_archive() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let f = garc_fixture(&sample_garc());
+        let root = f.dir.path().join("project");
+        citrustool_archive::members::write(&root, &at("0002"), b"ABzzEFGH").unwrap();
+        let mut state = state_at(&f, "project/");
+        state.theme = egui::ThemePreference::Dark;
+        state.open_packs.insert(at("0001"));
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_step_dt(0.25)
+            .wgpu()
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
+            })
+            .build_ui_state(
+                |ui, state: &mut GuiState| super::super::draw(ui, state),
+                state,
+            );
+        h.run_steps(8);
+        h.get_by_label("Files (F)").click();
+        h.run();
+        open_folders(&mut h);
+        settle(&mut h);
+        get(&h, "0000").click();
+        settle(&mut h);
+        h.run_steps(4);
+        h.render()
+            .unwrap()
+            .save(dir.join("garc-explorer.png"))
+            .unwrap();
+    }
+}

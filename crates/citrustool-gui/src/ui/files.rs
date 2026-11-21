@@ -159,6 +159,7 @@ pub(super) fn chip_filter(
         generation: 0,
         visible: std::cell::RefCell::new(Vec::new()),
         expert: std::cell::RefCell::new(false),
+        archives: Archives::of(state, view),
     };
     fn keep(rows: &Rows, nodes: Vec<FileNode>) -> Vec<FileNode> {
         nodes
@@ -167,8 +168,12 @@ pub(super) fn chip_filter(
                 if node.dir {
                     node.children = keep(rows, std::mem::take(&mut node.children));
                     (!node.children.is_empty()).then_some(node)
+                } else if rows.shows_itself(&node) {
+                    Some(node)
                 } else {
-                    rows.shows(&node).then_some(node)
+                    // an archive stays with the entries of the chip's category
+                    node.children = keep(rows, std::mem::take(&mut node.children));
+                    (!node.children.is_empty()).then_some(node)
                 }
             })
             .collect()
@@ -188,6 +193,7 @@ pub(super) fn tree(
 ) {
     let mut chosen = None;
     let open_expert;
+    let (wants, toggles);
     {
         let Some(view) = state.files.as_ref() else {
             return;
@@ -204,6 +210,7 @@ pub(super) fn tree(
             generation: state.files_generation,
             visible: std::cell::RefCell::new(Vec::new()),
             expert: std::cell::RefCell::new(false),
+            archives: Archives::of(state, view),
         };
         let selected = view.selected.as_deref();
         if tree.is_empty() || !tree.iter().any(|n| rows.shows(n)) {
@@ -221,6 +228,19 @@ pub(super) fn tree(
         }
         step_focus(ui, &rows.visible.borrow());
         open_expert = rows.expert.into_inner();
+        wants = rows.archives.wants.into_inner();
+        toggles = rows.archives.toggles.into_inner();
+    }
+    // archives unfolded for the first time have their kinds read; packs fold and unfold
+    for path in wants {
+        state.read_archive(&path);
+    }
+    for (pack, open) in toggles {
+        if open {
+            state.open_packs.insert(pack);
+        } else {
+            state.open_packs.remove(&pack);
+        }
     }
     if let Some(path) = chosen {
         choose(state, project, &path, open_expert);
@@ -287,8 +307,34 @@ pub(super) fn module_export(
     }
 }
 
+/// What the rows of archives need: which are read or being read, what failed, the packs
+/// unfolded, and what the rows ask for (reads, packs to fold or unfold).
+pub(super) struct Archives<'a> {
+    pub(super) kinds_read: &'a std::collections::BTreeSet<String>,
+    pub(super) problems: &'a std::collections::BTreeMap<String, String>,
+    pub(super) reading: &'a std::collections::HashMap<String, crate::archive::PendingRead>,
+    pub(super) open_packs: &'a std::collections::BTreeSet<String>,
+    /// Archives unfolded whose kinds are not read yet.
+    pub(super) wants: std::cell::RefCell<Vec<String>>,
+    /// Packs to unfold (true) or fold.
+    pub(super) toggles: std::cell::RefCell<Vec<(String, bool)>>,
+}
+
+impl<'a> Archives<'a> {
+    fn of(state: &'a GuiState, view: &'a crate::state::FilesView) -> Archives<'a> {
+        Archives {
+            kinds_read: &view.kinds_read,
+            problems: &view.archive_problems,
+            reading: &state.archive_reads,
+            open_packs: &state.open_packs,
+            wants: Default::default(),
+            toggles: Default::default(),
+        }
+    }
+}
+
 /// What tree rows need: the text pane's class words, and the category filter.
-struct Rows<'a> {
+pub(super) struct Rows<'a> {
     pane: Option<&'a crate::text::TextPane>,
     /// The files CitrusTool-Texture edits.
     textures: &'a std::collections::BTreeSet<String>,
@@ -300,13 +346,14 @@ struct Rows<'a> {
     models: &'a std::collections::BTreeSet<String>,
     show: Option<Category>,
     /// The file view's generation: a scroll to the open file once per generation.
-    generation: u64,
+    pub(super) generation: u64,
     /// The rows drawn, in order: their focus id and whether a folder.
-    visible: std::cell::RefCell<Vec<egui::Id>>,
+    pub(super) visible: std::cell::RefCell<Vec<egui::Id>>,
     /// Every folder open: the tree is a search's result.
-    open_all: bool,
+    pub(super) open_all: bool,
     /// Set by a double-click on an editable text file.
     expert: std::cell::RefCell<bool>,
+    pub(super) archives: Archives<'a>,
 }
 
 impl Rows<'_> {
@@ -348,18 +395,27 @@ impl Rows<'_> {
     /// Whether the node is shown: everything, or with the filter only files of its category
     /// and the folders that hold one.
     fn shows(&self, node: &FileNode) -> bool {
-        let Some(show) = self.show else {
+        if self.show.is_none() {
             return true;
-        };
+        }
         if node.dir {
             node.children.iter().any(|c| self.shows(c))
         } else {
-            // an archive with a layout holds images too, a banner a model and a sound
-            self.held(node).or(node.kind.as_ref().map(|k| k.category)) == Some(show)
-                || (show == Category::Texture && self.textures.contains(&node.path))
-                || (show == Category::Model && self.models.contains(&node.path))
-                || (show == Category::Sound && self.audio.contains(&node.path))
+            // an archive shows with the entries of the category it holds
+            self.shows_itself(node) || node.children.iter().any(|c| self.shows(c))
         }
+    }
+
+    /// Whether the file itself (not what it holds as entries) is of the filter's category.
+    fn shows_itself(&self, node: &FileNode) -> bool {
+        let Some(show) = self.show else {
+            return true;
+        };
+        // an archive with a layout holds images too, a banner a model and a sound
+        self.held(node).or(node.kind.as_ref().map(|k| k.category)) == Some(show)
+            || (show == Category::Texture && self.textures.contains(&node.path))
+            || (show == Category::Model && self.models.contains(&node.path))
+            || (show == Category::Sound && self.audio.contains(&node.path))
     }
 }
 
@@ -369,7 +425,7 @@ pub(super) fn files_of(category: Category) -> String {
 }
 
 /// A focused row keeps its arrow keys from egui's spatial focus jumps: the tree moves them.
-fn hold_arrows(ui: &Ui, row: &egui::Response) {
+pub(super) fn hold_arrows(ui: &Ui, row: &egui::Response) {
     if row.has_focus() {
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
@@ -416,6 +472,10 @@ fn tree_row(
     if !rows.shows(node) {
         return;
     }
+    if citrustool::front::files::is_garc(node) && !node.children.is_empty() {
+        super::archive::archive_row(ui, p, node, selected, chosen, rows);
+        return;
+    }
     if node.dir {
         // a search's folders start open under ids of their own, so the tree's own folders stay
         // as they were
@@ -457,7 +517,19 @@ fn tree_row(
         }
         return;
     }
-    ui.horizontal(|ui| {
+    ui.horizontal(|ui| file_row(ui, p, node, selected, chosen, rows));
+}
+
+/// A file's row: its name to choose it, its tag and its state. Returns the name's response.
+pub(super) fn file_row(
+    ui: &mut Ui,
+    p: &Palette,
+    node: &FileNode,
+    selected: Option<&str>,
+    chosen: &mut Option<String>,
+    rows: &Rows,
+) -> egui::Response {
+    {
         let is_open = selected == Some(node.path.as_str());
         let response = ui.selectable_label(is_open, &node.name);
         rows.visible.borrow_mut().push(response.id);
@@ -552,7 +624,8 @@ fn tree_row(
             };
             ui.label(RichText::new(word).small().color(colour));
         }
-    });
+        response
+    }
 }
 
 /// The selected file: where it is, how big, what changed, and what a build or mod does with it.
@@ -581,7 +654,18 @@ pub(super) fn details(
             kind.describe_list()
         ));
         // the panes above took all a tool can open
-        if !node.dir {
+        if citrustool::front::files::is_garc(node) {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "An archive of numbered entries: unfold it on the left to open them, or use Archives in step 2 to write them to a folder and back.",
+                    )
+                    .color(p.on_surface_variant)
+                    .small(),
+                )
+                .wrap(),
+            );
+        } else if !node.dir {
             ui.label(
                 RichText::new("No tool opens this yet: a build or mod still carries it.")
                     .color(p.on_surface_variant)

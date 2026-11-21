@@ -71,6 +71,11 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
     if !super::files::reading(ui, &p, state, &project) {
         return;
     }
+    // the kinds of unfolded archives arrive in the background
+    if state.poll_archives() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
     let idle = state.running().is_none();
     let mut refresh = false;
     if let Some(view) = state.files.as_mut() {
@@ -127,6 +132,7 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
         query: query.clone(),
         show: view.show,
         texts,
+        archives: state.archives_generation,
     };
     let tree = match state.explorer_tree.take() {
         Some((was, tree)) if was == key => tree,

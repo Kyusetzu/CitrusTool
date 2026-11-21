@@ -32,6 +32,7 @@ pub fn other_original(root: &std::path::Path, file: &str, own: &str) -> Option<&
 }
 
 pub mod actions;
+pub mod archive_folder;
 pub mod archives;
 pub mod audio;
 pub mod files;

@@ -179,6 +179,7 @@ pub(super) fn action_card(
         QuickAction::Textures => super::texture::card(ui, p, state),
         QuickAction::Audio => super::audio::card(ui, p, state),
         QuickAction::Models => super::model::card(ui, p, state),
+        QuickAction::Archives => super::archive::card(ui, p, state),
         QuickAction::Info | QuickAction::Verify => run_card(ui, p, state, action, in_path),
     }
 }

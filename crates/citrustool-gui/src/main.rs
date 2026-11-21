@@ -54,6 +54,7 @@ fn main() -> ExitCode {
     // the app plays through the system's output (tests use a silent player)
     state.player = citrustool_gui::player::Player::system();
     state.model_threads = true;
+    state.archive_threads = true;
     state.places = Some(citrustool::deliver::places::PlacesEnv::current());
     state.mount_roots = citrustool::deliver::places::default_mount_roots();
     state.refresh_sd_cards();

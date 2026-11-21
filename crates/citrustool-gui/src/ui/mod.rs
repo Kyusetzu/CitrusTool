@@ -3,6 +3,7 @@
 //! for the selection in the middle ([`workbench`]), Setup for keys in a sheet ([`setup`]), and the
 //! running action at the bottom.
 
+mod archive;
 mod audio;
 mod audio_expert;
 mod editor;
@@ -2834,6 +2835,7 @@ pub(crate) mod tests {
                     "Textures (G)",
                     "Audio (A)",
                     "Models (D)",
+                    "Archives (R)",
                     "Code for Ghidra (E)",
                     "Info (I)",
                 ][..],

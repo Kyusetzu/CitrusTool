@@ -1353,11 +1353,9 @@ impl LayoutPane {
             citrustool::front::other_original(&self.textures.root, &path, "CitrusTool-Texture");
         self.wrote = true;
         let status = match self.textures.restore(&path) {
-            Ok(done) => Status::Info(
-                citrustool::front::restore_line(&path, done, also)
-                    .trim()
-                    .to_string(),
-            ),
+            Ok(done) => Status::Info(crate::state::owner_words(
+                citrustool::front::restore_line(&path, done, also).trim(),
+            )),
             Err(err) => Status::Error(format!("Not restored: {err}")),
         };
         if let Some(open) = self.open.as_mut() {

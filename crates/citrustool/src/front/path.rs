@@ -151,7 +151,7 @@ pub fn steps(kind: &EntryKind, facts: Facts) -> Option<[PathStep; 3]> {
                 "Change",
                 Current,
                 "Change texts, textures, sounds and models, each in its tool.",
-                pick(&[Files, Text, Textures, Audio, Models, Elf]),
+                pick(&[Files, Text, Textures, Audio, Models, Archives, Elf]),
                 None,
             ),
             step(
@@ -294,7 +294,7 @@ pub fn explain(kind: &EntryKind) -> Option<Explanation> {
 
 /// Wide actions open over the path instead of inside a column.
 pub fn is_wide(action: QuickAction) -> bool {
-    matches!(action, Files | Text | Textures | Audio | Models)
+    matches!(action, Files | Text | Textures | Audio | Models | Archives)
 }
 
 /// The tool that shows a file in the file view.
@@ -516,7 +516,7 @@ mod tests {
             acts(&s),
             [
                 vec![],
-                vec![Files, Text, Textures, Audio, Models],
+                vec![Files, Text, Textures, Audio, Models, Archives],
                 vec![Build, Mod, Info]
             ]
         );
@@ -613,7 +613,10 @@ mod tests {
         assert_eq!(steps(&cia, BOTH).unwrap()[1].actions, [Elf]);
         assert!(steps(&cia, NONE).unwrap()[1].actions.is_empty());
         let p = steps(&EntryKind::Project, BOTH).unwrap();
-        assert_eq!(p[1].actions, [Files, Text, Textures, Audio, Models, Elf]);
+        assert_eq!(
+            p[1].actions,
+            [Files, Text, Textures, Audio, Models, Archives, Elf]
+        );
         assert_eq!(p[2].actions, [Build, Mod, Send, Info]);
         let cci = EntryKind::Title(FileKind::Ncsd);
         for f in all_facts() {
@@ -695,7 +698,7 @@ mod tests {
         assert_eq!(stand(&EntryKind::Title(FileKind::Cia)), Some("step 1 of 3"));
         assert_eq!(stand(&EntryKind::Project), Some("step 2 of 3"));
         assert_eq!(stand(&EntryKind::Other), Some("from elsewhere"));
-        for a in [Files, Text, Textures, Audio, Models] {
+        for a in [Files, Text, Textures, Audio, Models, Archives] {
             assert!(is_wide(a));
         }
         for a in [Unpack, Info, Verify, Send, Elf, Build, Mod, New, Decompress] {

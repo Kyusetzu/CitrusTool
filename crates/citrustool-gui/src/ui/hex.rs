@@ -109,11 +109,9 @@ pub(super) fn pane(
     if restore {
         let also = citrustool::front::other_original(&open.project, &open.path, "the hex editor");
         open.status = Some(match hex::restore(&open.project, &open.path) {
-            Ok(done) => Status::Info(
-                citrustool::front::restore_line(&open.path, done, also)
-                    .trim()
-                    .to_string(),
-            ),
+            Ok(done) => Status::Info(crate::state::owner_words(
+                citrustool::front::restore_line(&open.path, done, also).trim(),
+            )),
             Err(err) => Status::Error(format!("Not restored: {err}")),
         });
     }
