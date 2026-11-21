@@ -462,12 +462,18 @@ impl TextureProject {
         Ok((holder, bytes))
     }
 
-    /// A GARC member's holder and plain bytes. A member has no name, so its content tells what it
-    /// is; a CLIM in a pack comes without the pack's padding after it.
-    fn garc_member(&self, path: &str) -> Result<(Holder, Vec<u8>), TextureError> {
+    /// Checks the GARC of the member at `path` and where its original is kept as plain paths.
+    fn garc_paths(&self, path: &str) -> Result<(), TextureError> {
         let file = path.split_once("::").map_or(path, |(f, _)| f);
         self.checked_path(file)?;
         self.inside(&self.root.join(ORIGINALS).join(file), path)?;
+        Ok(())
+    }
+
+    /// A GARC member's holder and plain bytes. A member has no name, so its content tells what it
+    /// is; a CLIM in a pack comes without the pack's padding after it.
+    fn garc_member(&self, path: &str) -> Result<(Holder, Vec<u8>), TextureError> {
+        self.garc_paths(path)?;
         let mut bytes = members::read(&self.root, path)?;
         if let Some(end) = clim_end(&bytes) {
             bytes.truncate(end);
@@ -1033,7 +1039,7 @@ impl TextureProject {
             ));
         }
         if members::is_member(&self.root, path) {
-            self.garc_member(path)?;
+            self.garc_paths(path)?;
             return Ok(members::write(&self.root, path, out, Path::new(ORIGINALS))?);
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
@@ -1137,6 +1143,10 @@ impl TextureProject {
             return Ok(members::restore(&self.root, path, Path::new(ORIGINALS))?);
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+        // an archive changed through its members goes back whole, whatever its size
+        if members::restore_archive(&self.root, path, Path::new(ORIGINALS))? {
+            return Ok(true);
+        }
         if !backup.is_file() {
             return Ok(false);
         }
@@ -1677,5 +1687,10 @@ pub(crate) mod tests {
         assert!(p.restore(&path).unwrap());
         assert_eq!(std::fs::read(dir.path().join(GARC)).unwrap(), before);
         assert!(!dir.path().join(ORIGINALS).join(GARC).exists());
+        // the whole archive, as the file list's undo asks for it
+        let change = white(&p, &path);
+        p.replace(&path, &[change]).unwrap();
+        assert!(p.restore(GARC).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(GARC)).unwrap(), before);
     }
 }

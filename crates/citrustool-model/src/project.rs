@@ -634,6 +634,11 @@ impl ModelProject {
             return Ok(members::restore(&self.root, path, Path::new(ORIGINALS))?);
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+        self.inside(&self.root.join(path), path)?;
+        // an archive changed through its members goes back whole, whatever its size
+        if members::restore_archive(&self.root, path, Path::new(ORIGINALS))? {
+            return Ok(true);
+        }
         if !backup.is_file() {
             return Ok(false);
         }

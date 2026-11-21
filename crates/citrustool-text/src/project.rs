@@ -331,12 +331,8 @@ impl TextProject {
             .iter()
             .find_map(|folder| path.strip_prefix(folder.as_str())?.strip_prefix("/romfs/"))
             .ok_or_else(refuse)?;
-        // a GARC member has no name: its content says whether it is messages or a flow
+        // a GARC member has no name: its content says what it is (see `read`)
         if members::is_member(&self.root, path) {
-            let head = members::read(&self.root, path)?;
-            if !(head.starts_with(b"MsgStdBn") || head.starts_with(b"MsgFlwBn")) {
-                return Err(refuse());
-            }
             return Ok(rel);
         }
         let flow = rel.to_ascii_lowercase().ends_with(".msbf") || is_plain_name(rel);
@@ -351,7 +347,14 @@ impl TextProject {
 
     fn read(&self, path: &str) -> Result<Vec<u8>, TextError> {
         self.romfs_of(path)?;
-        self.bytes_at(&self.root, path)
+        let bytes = self.bytes_at(&self.root, path)?;
+        // a GARC member is messages or a flow only by its content
+        if members::is_member(&self.root, path)
+            && !(bytes.starts_with(b"MsgStdBn") || bytes.starts_with(b"MsgFlwBn"))
+        {
+            return Err(TextError::NotText(path.to_string()));
+        }
+        Ok(bytes)
     }
 
     /// An archive's unpacked bytes, the same ones again while the file has not changed.
@@ -725,6 +728,19 @@ impl TextProject {
 
     /// Puts the original of `path` back; false when there is none.
     pub fn restore_file(&self, path: &str) -> Result<bool, TextError> {
+        // an archive changed through its members goes back whole, whatever its size
+        if !path.contains(IN_ARCHIVE)
+            && self.folders.iter().any(|f| {
+                path.strip_prefix(f.as_str())
+                    .is_some_and(|r| r.starts_with("/romfs/"))
+            })
+        {
+            self.inside(&self.root.join(path), path)?;
+            self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+            if members::restore_archive(&self.root, path, Path::new(ORIGINALS))? {
+                return Ok(true);
+            }
+        }
         if members::is_member(&self.root, path) {
             self.romfs_of(path)?;
             let container = split_member(path).0;

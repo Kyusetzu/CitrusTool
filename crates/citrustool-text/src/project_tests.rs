@@ -782,3 +782,16 @@ fn text_restores_a_member() {
     assert_eq!(std::fs::read(dir.path().join(GARC)).unwrap(), before);
     assert!(!dir.path().join(ORIGINALS).join(GARC).exists());
 }
+
+#[test]
+fn text_puts_an_archive_changed_through_members_back_whole() {
+    let (dir, project) = garc_project();
+    let before = std::fs::read(dir.path().join(GARC)).unwrap();
+    let path = format!("{GARC}::0001::1");
+    let mut file = project.load(&path).unwrap();
+    file.parts[0].messages[0].set_tokens(vec![Token::Text("Other".into())]);
+    project.save(&path, &file).unwrap();
+    assert!(project.restore_file(GARC).unwrap());
+    assert_eq!(std::fs::read(dir.path().join(GARC)).unwrap(), before);
+    assert!(!project.restore_file(GARC).unwrap_or(false));
+}

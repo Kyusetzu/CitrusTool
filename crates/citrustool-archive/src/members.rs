@@ -140,8 +140,17 @@ fn replace_file(
     fill: impl FnOnce(&mut BufWriter<File>) -> Result<(), ArchiveError>,
 ) -> Result<(), ArchiveError> {
     let temp = temp_beside(target, "new");
+    // a file left there (or a link put there) is never written through
+    match std::fs::remove_file(&temp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     let done = (|| {
-        let mut w = BufWriter::new(File::create(&temp)?);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        let mut w = BufWriter::new(file);
         fill(&mut w)?;
         w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         std::fs::rename(&temp, target)?;
@@ -258,6 +267,21 @@ pub fn restore(root: &Path, address: &str, originals: &Path) -> Result<bool, Arc
         return Ok(true);
     }
     Ok(changed)
+}
+
+/// Puts the GARC `file` back whole as kept under `root.join(originals)` (moved, not read, so its
+/// size does not matter): the way back for a whole archive changed through its members. False when
+/// no GARC is kept for `file` (then the caller's own restore applies).
+pub fn restore_archive(root: &Path, file: &str, originals: &Path) -> Result<bool, ArchiveError> {
+    let full = checked(root, file)?;
+    let backup = checked(&root.join(originals), file)?;
+    let mut magic = [0u8; 4];
+    let kept = File::open(&backup).and_then(|mut f| f.read_exact(&mut magic));
+    if kept.is_err() || &magic != b"CRAG" {
+        return Ok(false);
+    }
+    std::fs::rename(&backup, &full)?;
+    Ok(true)
 }
 
 /// Whether the GARCs at `a` and `b` hold the same sub-files, entry by entry (their stored bytes,
@@ -440,5 +464,25 @@ mod tests {
         assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before);
         assert!(!root.join(ORIGINALS).join(GARC).exists());
         assert!(!restore(root, &at("0000"), orig).unwrap());
+    }
+
+    #[test]
+    fn a_whole_archive_goes_back_and_no_link_is_written_through() {
+        let dir = project();
+        let root = dir.path();
+        let before = std::fs::read(root.join(GARC)).unwrap();
+        let orig = Path::new(ORIGINALS);
+        assert!(!restore_archive(root, GARC, orig).unwrap(), "nothing kept");
+        // a link where the new archive is written first
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, temp_beside(&root.join(GARC), "new")).unwrap();
+        assert!(write(root, &at("0000"), b"changed", orig).unwrap());
+        assert!(write(root, &at("0001::0"), b"other", orig).unwrap());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert!(restore_archive(root, GARC, orig).unwrap());
+        assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before);
+        assert!(!root.join(ORIGINALS).join(GARC).exists());
     }
 }

@@ -175,6 +175,11 @@ pub fn restore(root: &Path, path: &str) -> Result<bool> {
     if member(root, path)? {
         return Ok(members::restore(root, path, Path::new(ORIGINALS))?);
     }
+    // an archive changed through its members goes back whole, whatever its size
+    located(root, path)?;
+    if members::restore_archive(root, path, Path::new(ORIGINALS))? {
+        return Ok(true);
+    }
     let full = checked(root, path)?;
     let backup = root.join(ORIGINALS).join(path);
     if !backup.is_file() {
@@ -292,5 +297,37 @@ mod tests {
         assert!(restore(dir.path(), &entry).unwrap());
         assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), garc);
         assert!(!dir.path().join(ORIGINALS).join(file).exists());
+    }
+
+    #[test]
+    fn a_member_of_an_archive_over_64_mib_is_edited_and_the_archive_goes_back_whole() {
+        use citrustool_archive::testing::garc_bytes;
+        let dir = project();
+        let filler = vec![0x5Au8; (65 << 20) + 3];
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[vec![(0, filler, 0)], vec![(0, b"small".to_vec(), 0)]],
+        );
+        let file = "0000/romfs/a/0/0/1";
+        std::fs::create_dir_all(dir.path().join("0000/romfs/a/0/0")).unwrap();
+        std::fs::write(dir.path().join(file), &garc).unwrap();
+        let small = format!("{file}::0001");
+        assert!(
+            read(dir.path(), file).is_err(),
+            "the archive itself is too large"
+        );
+        assert!(
+            read(dir.path(), &format!("{file}::0000")).is_err(),
+            "so is its first entry"
+        );
+        assert!(save(dir.path(), &small, 0, b"S").unwrap());
+        assert_eq!(read(dir.path(), &small).unwrap(), b"Small");
+        let kept = dir.path().join(ORIGINALS).join(file);
+        assert_eq!(std::fs::metadata(&kept).unwrap().len(), garc.len() as u64);
+        // the undo of the whole file, as the file list offers it
+        assert!(restore(dir.path(), file).unwrap());
+        assert!(std::fs::read(dir.path().join(file)).unwrap() == garc);
+        assert!(!kept.exists());
     }
 }

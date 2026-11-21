@@ -409,12 +409,18 @@ impl AudioProject {
         }
     }
 
-    /// A GARC member's holder and plain bytes, read below `base` (the project or where its
-    /// originals are kept). A member has no name, so its content tells what it is.
-    fn garc_member(&self, base: &Path, path: &str) -> Result<(Holder, Vec<u8>), AudioError> {
+    /// Checks the GARC of the member at `path` and where its original is kept as plain paths.
+    fn garc_paths(&self, path: &str) -> Result<(), AudioError> {
         let file = path.split_once("::").map_or(path, |(f, _)| f);
         self.checked_path(file)?;
         self.inside(&self.root.join(ORIGINALS).join(file), path)?;
+        Ok(())
+    }
+
+    /// A GARC member's holder and plain bytes, read below `base` (the project or where its
+    /// originals are kept). A member has no name, so its content tells what it is.
+    fn garc_member(&self, base: &Path, path: &str) -> Result<(Holder, Vec<u8>), AudioError> {
+        self.garc_paths(path)?;
         let bytes = members::read(base, path)?;
         let name = match bytes.get(..4) {
             Some(b"CWAV") => "member.bcwav",
@@ -764,7 +770,7 @@ impl AudioProject {
                 }
             };
             if members::is_member(&self.root, path) {
-                self.garc_member(&self.root, path)?;
+                self.garc_paths(path)?;
                 members::write(&self.root, path, &out, Path::new(ORIGINALS))?;
                 continue;
             }
@@ -794,9 +800,11 @@ impl AudioProject {
             }
         }
         let restored = if members::is_member(&self.root, path) {
-            let file = path.split_once("::").map_or(path, |(f, _)| f);
-            self.inside(&self.root.join(ORIGINALS).join(file), path)?;
+            self.garc_paths(path)?;
             members::restore(&self.root, path, Path::new(ORIGINALS))?
+        } else if members::restore_archive(&self.root, path, Path::new(ORIGINALS))? {
+            // an archive changed through its members goes back whole, whatever its size
+            true
         } else if backup.is_file() {
             let original = read_bounded(&backup)?;
             write(&self.inside(&self.root.join(path), path)?, &original, true)?;
