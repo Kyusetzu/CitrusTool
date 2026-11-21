@@ -92,7 +92,9 @@ fn run(b: &[u8], limit: usize, mut out: Option<&mut Vec<u8>>) -> Result<usize, L
     let size = size.min(limit);
     let byte = |at: usize| b.get(at).copied().ok_or_else(|| bad("the data ends early"));
     if let Some(out) = out.as_deref_mut() {
-        out.reserve(size);
+        // a tiny header may claim 64 MiB: reserve only what the input plausibly makes, the
+        // vector grows on demand beyond that
+        out.reserve(size.min(b.len().saturating_mul(8).saturating_add(64)));
     }
     let mut made = 0usize;
     while made < size {
@@ -343,6 +345,15 @@ mod tests {
         assert!(validate(&packed[..packed.len() - 1]).is_err());
         assert!(validate(&[0x11, 4, 0, 0, 0x80, 0x20, 0x05]).is_err());
         assert!(validate(b"\x10\x04\x00\x00abcd").is_err());
+    }
+
+    #[test]
+    fn a_tiny_header_reserves_little() {
+        for b in [&[0x11, 0xFF, 0xFF, 0xFF][..], &[0x11, 0, 0, 0, 0, 0, 0, 4]] {
+            let mut out = Vec::new();
+            assert!(run(b, usize::MAX, Some(&mut out)).is_err());
+            assert!(out.capacity() < 4096, "{} reserved", out.capacity());
+        }
     }
 
     #[test]

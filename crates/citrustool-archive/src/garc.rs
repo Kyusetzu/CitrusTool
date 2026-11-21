@@ -315,13 +315,21 @@ pub fn rewrite(
             put_u32(&mut fatb, at, start)?;
             put_u32(&mut fatb, at + 4, end)?;
             put_u32(&mut fatb, at + 8, length)?;
+            // a replaced slot counts with its real span (after an odd gap it is not
+            // `align(length, pad)`); untouched ones as the rule has them
+            let replaced = replace.contains_key(&(e, k));
+            let slot = if replaced {
+                end - start
+            } else {
+                align(length, g.pad)
+            };
             largest = largest.max(length);
-            largest_slot = largest_slot.max(align(length, g.pad));
+            largest_slot = largest_slot.max(slot);
             was_largest = was_largest.max(s.length);
             was_largest_slot = was_largest_slot.max(align(s.length, g.pad));
-            if replace.contains_key(&(e, k)) {
+            if replaced {
                 new_largest = new_largest.max(length);
-                new_largest_slot = new_largest_slot.max(align(length, g.pad));
+                new_largest_slot = new_largest_slot.max(slot);
             }
             plan.push((s, replace.get(&(e, k)), old_end, end - start));
             old_end = s.end;
@@ -526,6 +534,31 @@ mod tests {
         let new = rewritten(&b, &BTreeMap::from([((0, 0), vec![0; 20_000])]));
         assert_eq!(u32_at(&new, 0x18), 20_000);
         assert_eq!(u32_at(&new, 0x14) as usize, new.len());
+    }
+
+    #[test]
+    fn odd_v6_largest_fields_kept() {
+        let mut b = sample(0x0600, 128);
+        b[0x18..0x1C].copy_from_slice(&9000u32.to_le_bytes());
+        b[0x1C..0x20].copy_from_slice(&8999u32.to_le_bytes());
+        assert_eq!(rewritten(&b, &BTreeMap::new()), b);
+        let new = rewritten(&b, &BTreeMap::from([((0, 0), b"f".to_vec())]));
+        assert_eq!((u32_at(&new, 0x18), u32_at(&new, 0x1C)), (9000, 8999));
+        let new = rewritten(&b, &BTreeMap::from([((0, 0), vec![0; 10_000])]));
+        assert_eq!((u32_at(&new, 0x18), u32_at(&new, 0x1C)), (10_112, 10_000));
+        assert_eq!(all_subs(&new)[1..], all_subs(&b)[1..]);
+    }
+
+    #[test]
+    fn largest_slot_is_the_real_span_after_an_odd_gap() {
+        // entry 1 starts at 133 (5 extra bytes after entry 0), so a replaced slot there spans
+        // 133..align(133 + 200, 128) = 251 bytes, not align(200, 128) = 256
+        let b = garc_bytes(0x0600, 128, &[vec![(0, b"a".to_vec(), 5)], one(b"b")]);
+        let new = rewritten(&b, &BTreeMap::from([((1, 0), vec![9; 200])]));
+        let g = read_tables(&mut Cursor::new(&new)).unwrap();
+        let s = g.sub(1, 0).unwrap();
+        assert_eq!((s.start, s.end), (133, 384));
+        assert_eq!((u32_at(&new, 0x18), u32_at(&new, 0x1C)), (251, 200));
     }
 
     #[test]
