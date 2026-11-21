@@ -4,12 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 
 use citrus_core::output::Cancel;
 use citrustool::front::archive_folder::FolderImport;
-use citrustool::front::files::{FileNode, flatten_all};
+use citrustool::front::archives::{KindsKey, kinds_after_write, kinds_key};
+use citrustool::front::files::{FileNode, FileState, flatten_all};
 use citrustool::front::kinds::Category;
 
 use crate::state::{FilesView, GuiState, Status};
@@ -17,11 +17,13 @@ use crate::state::{FilesView, GuiState, Status};
 /// How many archives have their kinds read at the same time.
 const READS_AT_ONCE: usize = 2;
 
-/// What a read of an archive's kinds hands back: its entries, and what could not be read.
+/// What a read of an archive's kinds hands back: its entries, what could not be read, and the
+/// archive's key while its kind cache fits.
 #[derive(Debug)]
 pub struct Arrived {
     pub nodes: Vec<FileNode>,
     pub problem: Option<String>,
+    pub key: Option<KindsKey>,
 }
 
 /// A read of an archive's kinds on its way, for the files view it was asked for.
@@ -31,21 +33,54 @@ pub struct PendingRead {
     pub rx: mpsc::Receiver<Result<Arrived, String>>,
 }
 
-/// The entries of the GARC `path` with their kinds (from the cache, or read now) and which of
-/// them differ from the archive's original.
-pub fn read_entries(project: &std::path::Path, path: &str) -> Result<Arrived, String> {
+/// The entries of the GARC `path` with their kinds (from the cache, or read now), with the change
+/// marks of `old` (its entries as the files read marked them) carried over; compared with the
+/// archive's original again only when an entry is changed, for its pack members.
+pub fn read_entries(
+    project: &std::path::Path,
+    path: &str,
+    old: &[FileNode],
+) -> Result<Arrived, String> {
     let (mut nodes, read) = citrustool::front::archives::expand(project, path, &Cancel::default())
         .map_err(|e| format!("{e:#}"))?;
-    citrustool::front::archives::mark_changed(project, path, &mut nodes);
+    let changed: BTreeSet<&str> = old
+        .iter()
+        .filter(|n| n.state != FileState::Unchanged)
+        .map(|n| n.path.as_str())
+        .collect();
+    if !changed.is_empty() {
+        let packs = nodes
+            .iter()
+            .any(|n| changed.contains(n.path.as_str()) && !n.children.is_empty());
+        if packs {
+            citrustool::front::archives::mark_changed(project, path, &mut nodes);
+        } else {
+            for node in &mut nodes {
+                if changed.contains(node.path.as_str()) {
+                    node.state = FileState::Changed;
+                }
+            }
+        }
+    }
     // a cache that could not be written (a read-only project) is no problem of the entries:
     // the next unfold reads them again
     let problem = read.kinds.problem(path);
-    Ok(Arrived { nodes, problem })
+    let key = read
+        .not_cached
+        .is_none()
+        .then(|| kinds_key(project, path))
+        .flatten();
+    Ok(Arrived {
+        nodes,
+        problem,
+        key,
+    })
 }
 
 /// The tool sets of `view` take the entries of every archive in `tree` by what they hold, as the
 /// tools read a member by its magic: models and textures in CGFX, images, fonts and particle
-/// images to CitrusTool-Texture, streams, waves and sound archives to CitrusTool-Audio.
+/// images to CitrusTool-Texture, streams, waves and sound archives to CitrusTool-Audio, messages
+/// to CitrusTool-Text.
 pub fn route(view: &mut FilesView, tree: &[FileNode]) {
     for (node, inside) in flatten_all(tree) {
         if inside {
@@ -59,14 +94,10 @@ fn route_one(view: &mut FilesView, node: &FileNode) {
         return;
     };
     let path = node.path.clone();
-    let textures = kind
-        .detail
-        .as_deref()
-        .is_some_and(|d| d.contains("texture"));
     match kind.format {
         "CGFX" => match kind.category {
             Category::Model => {
-                if textures {
+                if citrustool::front::kinds::holds_textures(kind) {
                     view.texture_files.insert(path.clone());
                 }
                 view.model_files.insert(path);
@@ -79,11 +110,17 @@ fn route_one(view: &mut FilesView, node: &FileNode) {
             }
             _ => {}
         },
-        "BCLIM" | "BFLIM" | "BCFNT" | "PTCL" => {
+        // BFLIM is no image CitrusTool-Texture reads: those stay in the hex editor
+        "BCLIM" | "BCFNT" | "PTCL" => {
             view.texture_files.insert(path);
         }
         "BCSTM" | "BCWAV" | "BCWAR" | "BCSAR" => {
             view.audio_files.insert(path);
+        }
+        "MSBT" => {
+            let changed = node.state != FileState::Unchanged;
+            view.text_members
+                .insert(path, (node.size.unwrap_or(0), changed));
         }
         _ => {}
     }
@@ -91,30 +128,54 @@ fn route_one(view: &mut FilesView, node: &FileNode) {
 
 /// The entries of `arrived` in place of the archive's at `path` in `view`, routed to their tools.
 fn take_in(view: &mut FilesView, path: &str, arrived: Arrived) {
+    let Arrived {
+        nodes,
+        problem,
+        key,
+    } = arrived;
+    for (node, _) in flatten_all(&nodes) {
+        route_one(view, node);
+    }
     let Some(node) = find_mut(&mut view.tree, path) else {
         return;
     };
-    node.children = arrived.nodes;
-    let children = node.children.clone();
-    for (node, _) in flatten_all(&children) {
-        route_one(view, node);
-    }
+    node.children = nodes;
     view.changes = citrustool::front::files::changes_only(&view.tree);
+    view.categories = crate::state::categories(&view.tree);
     view.kinds_read.insert(path.to_string());
-    match arrived.problem {
+    match key {
+        Some(key) => view.kinds_keys.insert(path.to_string(), key),
+        None => view.kinds_keys.remove(path),
+    };
+    match problem {
         Some(why) => view.archive_problems.insert(path.to_string(), why),
         None => view.archive_problems.remove(path),
     };
 }
 
-fn find_mut<'a>(nodes: &'a mut [FileNode], path: &str) -> Option<&'a mut FileNode> {
+pub(crate) fn find_mut<'a>(nodes: &'a mut [FileNode], path: &str) -> Option<&'a mut FileNode> {
     for node in nodes {
         if node.path == path {
             return Some(node);
         }
-        if node.dir
-            && path.starts_with(&format!("{}/", node.path))
-            && let Some(found) = find_mut(&mut node.children, path)
+        if !path.starts_with(node.path.as_str()) {
+            continue;
+        }
+        if let Some(found) = find_mut(&mut node.children, path) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// The node at `path` in `tree`, found along its path.
+pub fn find<'a>(nodes: &'a [FileNode], path: &str) -> Option<&'a FileNode> {
+    for node in nodes {
+        if node.path == path {
+            return Some(node);
+        }
+        if path.starts_with(node.path.as_str())
+            && let Some(found) = find(&node.children, path)
         {
             return Some(found);
         }
@@ -122,24 +183,74 @@ fn find_mut<'a>(nodes: &'a mut [FileNode], path: &str) -> Option<&'a mut FileNod
     None
 }
 
+/// The archive of a written member and its entry and sub-file, when `address` names one of
+/// `archives`.
+pub fn written_in(archives: &[String], address: &str) -> Option<(String, (usize, usize))> {
+    let a = citrustool_archive::parse(address)?;
+    archives
+        .contains(&a.file)
+        .then(|| (a.file.clone(), (a.entry, a.sub)))
+}
+
+/// Before the files are read again: the kind caches of the archives in `keys` take the written
+/// members (`written`, addresses) without reading the other entries again.
+pub fn after_writes(
+    project: &std::path::Path,
+    archives: &[String],
+    keys: &BTreeMap<String, KindsKey>,
+    written: &[String],
+) {
+    let mut by_archive: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+    for address in written {
+        if let Some((file, at)) = written_in(archives, address) {
+            by_archive.entry(file).or_default().push(at);
+        }
+    }
+    for (file, subs) in by_archive {
+        if let Some(&key) = keys.get(&file) {
+            let _ = kinds_after_write(project, &file, key, &subs);
+        }
+    }
+}
+
 /// Puts the entries (with kinds and changes) of the archives in `read` below them in `tree`, as
-/// a re-read of the files does for the archives unfolded before.
+/// a re-read of the files does for the archives unfolded before: from the kind cache when it
+/// fits (the tree has them then), else read again.
 pub fn read_again(
     project: &std::path::Path,
     tree: &mut [FileNode],
     read: &BTreeSet<String>,
-) -> (BTreeSet<String>, BTreeMap<String, String>) {
+) -> (
+    BTreeSet<String>,
+    BTreeMap<String, String>,
+    BTreeMap<String, KindsKey>,
+) {
     let mut done = BTreeSet::new();
     let mut problems = BTreeMap::new();
+    let mut keys = BTreeMap::new();
     for path in read {
         let Some(node) = find_mut(tree, path) else {
             continue;
         };
-        match read_entries(project, path) {
+        let fresh = citrustool::front::archives::tables(&project.join(path))
+            .ok()
+            .and_then(|g| citrustool::front::archives::cached(project, path, &g));
+        if fresh.is_some() {
+            // the files read took the kinds and marked the changes
+            done.insert(path.clone());
+            if let Some(key) = kinds_key(project, path) {
+                keys.insert(path.clone(), key);
+            }
+            continue;
+        }
+        match read_entries(project, path, &node.children) {
             Ok(arrived) => {
                 node.children = arrived.nodes;
                 if let Some(why) = arrived.problem {
                     problems.insert(path.clone(), why);
+                }
+                if let Some(key) = arrived.key {
+                    keys.insert(path.clone(), key);
                 }
                 done.insert(path.clone());
             }
@@ -148,7 +259,7 @@ pub fn read_again(
             }
         }
     }
-    (done, problems)
+    (done, problems, keys)
 }
 
 impl GuiState {
@@ -174,16 +285,21 @@ impl GuiState {
         if self.archive_reads.len() >= READS_AT_ONCE {
             return;
         }
+        let old = find(&view.tree, path)
+            .map(|n| n.children.clone())
+            .unwrap_or_default();
         let (tx, rx) = mpsc::channel();
         let path_owned = path.to_string();
+        #[cfg(test)]
         let pause = self.archive_pause.clone();
         let work = {
             let project = project.clone();
             move || {
-                while pause.load(Ordering::SeqCst) {
+                #[cfg(test)]
+                while pause.load(std::sync::atomic::Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                let _ = tx.send(read_entries(&project, &path_owned));
+                let _ = tx.send(read_entries(&project, &path_owned, &old));
             }
         };
         if self.archive_threads {
@@ -201,7 +317,8 @@ impl GuiState {
         self.archive_reads.contains_key(path)
     }
 
-    /// Takes the archive reads that arrived; true while some are still on their way.
+    /// Takes the archive reads that arrived; true while some are still on their way. A read that
+    /// stopped without an answer counts as read, with its problem, so it is not asked again.
     pub fn poll_archives(&mut self) -> bool {
         let mut arrived = Vec::new();
         self.archive_reads
@@ -211,7 +328,15 @@ impl GuiState {
                     false
                 }
                 Err(mpsc::TryRecvError::Empty) => true,
-                Err(mpsc::TryRecvError::Disconnected) => false,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    arrived.push((
+                        path.clone(),
+                        read.project.clone(),
+                        read.stamp,
+                        Err("the read stopped".into()),
+                    ));
+                    false
+                }
             });
         for (path, project, stamp, result) in arrived {
             // a read for a view read again since is of no use
@@ -233,6 +358,68 @@ impl GuiState {
             *self.node_cache.borrow_mut() = None;
         }
         !self.archive_reads.is_empty()
+    }
+
+    /// A member of an archive of the open project was written at `address` (by a tool's save):
+    /// the next files read takes it into the archive's kind cache.
+    pub(crate) fn wrote_member(&mut self, address: &str) {
+        let Some(view) = self.files.as_ref() else {
+            return;
+        };
+        if written_in(&view.archives, address).is_some() {
+            self.written_members.push(address.to_string());
+        }
+    }
+
+    /// Lets go of what the panes hold of the archive `archive` of `project` (its entries' bytes):
+    /// it changed on disk, so a pane reads it again when shown.
+    pub(crate) fn forget_archive(&mut self, project: &std::path::Path, archive: &str) {
+        let inside = |path: &str| {
+            path == archive
+                || path
+                    .strip_prefix(archive)
+                    .is_some_and(|rest| rest.starts_with("::"))
+        };
+        if self
+            .hex
+            .as_ref()
+            .is_some_and(|h| h.project == project && inside(&h.path))
+        {
+            self.hex = None;
+        }
+        for pane in self.model_panes.iter_mut().filter(|p| p.project == project) {
+            if pane.open.as_ref().is_some_and(|o| inside(&o.path)) {
+                pane.open = None;
+            }
+        }
+        for pane in self
+            .texture_panes
+            .iter_mut()
+            .filter(|p| p.project == project)
+        {
+            if pane.open.as_ref().is_some_and(|o| inside(&o.path)) {
+                pane.open = None;
+            }
+        }
+        for pane in self.audio_panes.iter_mut().filter(|p| p.project == project) {
+            if pane.open.as_ref().is_some_and(|o| inside(&o.path)) {
+                pane.open = None;
+            }
+        }
+        for pane in self
+            .layout_panes
+            .iter_mut()
+            .filter(|p| p.project == project)
+        {
+            if pane.open.as_ref().is_some_and(|o| inside(&o.path)) {
+                pane.open = None;
+            }
+        }
+        for pane in self.texts.iter_mut().filter(|p| p.project == project) {
+            if pane.open.as_ref().is_some_and(|o| inside(&o.path)) {
+                pane.open = None;
+            }
+        }
     }
 }
 
@@ -386,16 +573,20 @@ impl GuiState {
             }
             Some(ArchiveDone::Imported(project, archive, folder, report, applied)) => {
                 let wrote = applied && report.written > 0;
+                let written: Vec<String> = report
+                    .changes
+                    .iter()
+                    .map(|name| format!("{archive}::{name}"))
+                    .collect();
+                if wrote {
+                    // the archive changed on disk: the panes and the files read it again
+                    self.forget_archive(&project, &archive);
+                    for address in written {
+                        self.wrote_member(&address);
+                    }
+                }
                 self.archive_card.import = Some((project, archive, folder, report, applied));
                 if wrote {
-                    // the archive changed on disk: the files and the tools read it again
-                    self.hex = None;
-                    for pane in &mut self.model_panes {
-                        pane.open = None;
-                    }
-                    for pane in &mut self.texture_panes {
-                        pane.open = None;
-                    }
                     self.refresh_files();
                 }
             }
@@ -427,4 +618,5 @@ pub fn import_line(report: &FolderImport, applied: bool) -> String {
 }
 
 /// A flag the reads wait on while it is set (tests hold a read with it).
-pub type Pause = Arc<AtomicBool>;
+#[cfg(test)]
+pub type Pause = std::sync::Arc<std::sync::atomic::AtomicBool>;

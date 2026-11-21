@@ -77,12 +77,30 @@ pub(super) fn sync_text(ui: &Ui, state: &mut GuiState, project: &std::path::Path
             view.selected = Some(path);
         }
     }
+    // the MSBT entries of archives are message files too
+    if let (Some(pane), Some(view)) = (
+        state.texts.iter_mut().find(|t| t.project == project),
+        state.files.as_ref(),
+    ) && !view.text_members.is_empty()
+    {
+        pane.add_members(&view.text_members);
+    }
     // a file the text pane saved is changed now
     let saved = state
         .texts
         .iter_mut()
         .find(|t| t.project == project)
         .and_then(|t| t.saved.take());
+    // a saved entry of an archive changed the archive: the files are read again
+    if let Some(path) = saved.as_deref()
+        && state
+            .files
+            .as_ref()
+            .is_some_and(|v| crate::archive::written_in(&v.archives, path).is_some())
+    {
+        state.wrote_member(path);
+        state.files_wrote = true;
+    }
     if let (Some(path), Some(view)) = (saved, state.files.as_mut())
         && crate::text::mark_saved(&mut view.tree, &path)
     {
@@ -96,34 +114,42 @@ pub(super) fn sync_text(ui: &Ui, state: &mut GuiState, project: &std::path::Path
 pub(super) fn sync_writes(ui: &Ui, state: &mut GuiState, project: &std::path::Path) {
     let ours = |p: &std::path::Path| p == project;
     let mut wrote = std::mem::take(&mut state.files_wrote);
-    for flag in state
+    // the file each pane that wrote holds: a member's archive takes it into its kind cache
+    let mut written = Vec::new();
+    for (flag, path) in state
         .texture_panes
         .iter_mut()
         .filter(|t| ours(&t.project))
-        .map(|t| &mut t.wrote)
+        .map(|t| (&mut t.wrote, t.open.as_ref().map(|o| o.path.clone())))
         .chain(
             state
                 .audio_panes
                 .iter_mut()
                 .filter(|t| ours(&t.project))
-                .map(|t| &mut t.wrote),
+                .map(|t| (&mut t.wrote, t.open.as_ref().map(|o| o.path.clone()))),
         )
         .chain(
             state
                 .model_panes
                 .iter_mut()
                 .filter(|t| ours(&t.project))
-                .map(|t| &mut t.wrote),
+                .map(|t| (&mut t.wrote, t.open.as_ref().map(|o| o.path.clone()))),
         )
         .chain(
             state
                 .layout_panes
                 .iter_mut()
                 .filter(|t| ours(&t.project))
-                .map(|t| &mut t.wrote),
+                .map(|t| (&mut t.wrote, t.open.as_ref().map(|o| o.path.clone()))),
         )
     {
-        wrote |= std::mem::take(flag);
+        if std::mem::take(flag) {
+            wrote = true;
+            written.extend(path);
+        }
+    }
+    for path in written {
+        state.wrote_member(&path);
     }
     if !wrote {
         return;
@@ -236,6 +262,7 @@ pub(super) fn tree(
         state.read_archive(&path);
     }
     for (pack, open) in toggles {
+        state.open_packs_version += 1;
         if open {
             state.open_packs.insert(pack);
         } else {
@@ -314,6 +341,11 @@ pub(super) struct Archives<'a> {
     pub(super) problems: &'a std::collections::BTreeMap<String, String>,
     pub(super) reading: &'a std::collections::HashMap<String, crate::archive::PendingRead>,
     pub(super) open_packs: &'a std::collections::BTreeSet<String>,
+    /// How many archive reads arrived, how often packs were folded or unfolded and the tree
+    /// filtered: the kept lines of an archive hold while these do.
+    pub(super) generation: u64,
+    pub(super) packs_version: u64,
+    pub(super) filters: usize,
     /// Archives unfolded whose kinds are not read yet.
     pub(super) wants: std::cell::RefCell<Vec<String>>,
     /// Packs to unfold (true) or fold.
@@ -327,6 +359,9 @@ impl<'a> Archives<'a> {
             problems: &view.archive_problems,
             reading: &state.archive_reads,
             open_packs: &state.open_packs,
+            generation: state.archives_generation,
+            packs_version: state.open_packs_version,
+            filters: state.explorer_filters,
             wants: Default::default(),
             toggles: Default::default(),
         }
@@ -691,15 +726,25 @@ pub(super) fn details(
     };
     ui.add(egui::Label::new(RichText::new(effect).color(p.on_surface_variant)).wrap());
     ui.add_space(8.0);
-    let on_disk = project.join(&node.path);
+    let on_disk = on_disk_of(project, &node.path);
+    let entry = on_disk != project.join(&node.path);
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(on_disk.exists(), outlined(p, "Show in folder"))
-            .clicked()
-        {
+        let button = ui.add_enabled(on_disk.exists(), outlined(p, "Show in folder"));
+        let button = if entry {
+            button.on_hover_text("Shows the archive that holds this entry")
+        } else {
+            button
+        };
+        if button.clicked() {
             super::editor::show_in_folder(&on_disk);
         }
     });
+}
+
+/// The file on disk that holds `path`: the file itself, or for an entry of an archive
+/// (`…::0012`) the archive.
+pub(super) fn on_disk_of(project: &std::path::Path, path: &str) -> std::path::PathBuf {
+    project.join(path.split_once("::").map_or(path, |(file, _)| file))
 }
 
 /// The node at `path` in `tree`.

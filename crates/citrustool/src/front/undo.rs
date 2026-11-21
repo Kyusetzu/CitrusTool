@@ -20,6 +20,26 @@ fn tools() -> [(&'static str, &'static str); 6] {
 /// The owner of an archive kept for changes of its members.
 pub const GARC_MEMBERS: &str = "GARC members";
 
+/// How the owner `owner` (a tool's name or [`GARC_MEMBERS`]) reads in a sentence, in lower case
+/// where it is not a name: "archive editing".
+pub fn display_name(owner: &str) -> &str {
+    if owner == GARC_MEMBERS {
+        "archive editing"
+    } else {
+        owner
+    }
+}
+
+/// [`display_name`] starting a sentence.
+pub fn display_start(owner: &str) -> String {
+    let name = display_name(owner);
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// Puts an archive changed through its members back whole, with the imported audio of its
 /// members (through CitrusTool-Audio when the project opens there).
 fn restore_archive(project: &Path, file: &str) -> anyhow::Result<bool> {
@@ -85,8 +105,9 @@ pub fn undo_change(project: &Path, file: &str) -> Result<String, String> {
             // the restores before this one have run: the file is at an earlier edit, not as unpacked
             Err(e) => {
                 return Err(format!(
-                    "{file} is partly restored: restored through {}, {tool} failed: {e:#}",
-                    owners[..done].join(" and ")
+                    "{file} is partly restored: restored through {}, {} failed: {e:#}",
+                    names(&owners[..done]),
+                    display_name(tool)
                 ));
             }
         }
@@ -97,8 +118,17 @@ pub fn undo_change(project: &Path, file: &str) -> Result<String, String> {
     // each restore notes the other tools' originals still there: the summary says it better
     Ok(format!(
         "restored {file} as unpacked\nundone through {}\n",
-        owners.join(" and ")
+        names(&owners)
     ))
+}
+
+/// The owners' names in a sentence, joined with "and".
+fn names(owners: &[&str]) -> String {
+    owners
+        .iter()
+        .map(|o| display_name(o))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 #[cfg(test)]
@@ -398,6 +428,19 @@ mod tests {
             assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), garc);
             assert!(!kept.exists(), "no copy left");
         }
+    }
+
+    #[test]
+    fn archive_editing_is_named_as_one() {
+        assert_eq!(display_name(GARC_MEMBERS), "archive editing");
+        assert_eq!(display_name("the hex editor"), "the hex editor");
+        let line = crate::front::restore_line("f", true, Some(GARC_MEMBERS));
+        assert!(
+            line.contains("Archive editing changed it too and keeps its own original"),
+            "{line}"
+        );
+        assert!(line.contains("as archive editing first found it"), "{line}");
+        assert!(!line.contains(GARC_MEMBERS), "{line}");
     }
 
     #[test]

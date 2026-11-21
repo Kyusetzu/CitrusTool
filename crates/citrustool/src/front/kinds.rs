@@ -242,6 +242,20 @@ fn counts(parts: &[(u32, &str, &str)]) -> Option<String> {
     (!words.is_empty()).then(|| words.join(" · "))
 }
 
+/// How a CGFX's detail counts its textures ("1 texture", "2 textures").
+const TEXTURE: (&str, &str) = ("texture", "textures");
+
+/// Whether a CGFX kind holds textures, as its detail counts them.
+pub fn holds_textures(kind: &FileKind) -> bool {
+    kind.format == "CGFX"
+        && kind.detail.as_deref().is_some_and(|d| {
+            d.split(" · ").any(|part| {
+                part.ends_with(&format!(" {}", TEXTURE.0))
+                    || part.ends_with(&format!(" {}", TEXTURE.1))
+            })
+        })
+}
+
 /// A CGFX (.bcres): its DATA block opens with 16 (count, offset) dictionaries, in this order:
 /// models, textures, LUTs, materials, shaders, cameras, lights, fogs, environments, then
 /// skeletal, material, visibility, camera, light and fog animations, then emitters.
@@ -273,7 +287,7 @@ fn cgfx(head: &[u8]) -> FileKind {
     };
     kind.detail = counts(&[
         (dicts[0], "model", "models"),
-        (dicts[1], "texture", "textures"),
+        (dicts[1], TEXTURE.0, TEXTURE.1),
         (animations, "animation", "animations"),
     ]);
     kind
@@ -418,6 +432,18 @@ mod tests {
         assert_eq!(k.detail.as_deref(), Some("2 entries"));
         assert_eq!(known_format(k.format), Some("GARC"));
         assert_eq!(kind("0", b"CRAG").unwrap().detail, None);
+    }
+
+    #[test]
+    fn textures_are_told_from_the_detail() {
+        let mut k = FileKind::new(Category::Model, "CGFX");
+        assert!(!holds_textures(&k));
+        k.detail = Some("1 model · 2 textures · LZ11".into());
+        assert!(holds_textures(&k));
+        k.detail = Some("1 model · 1 texture".into());
+        assert!(holds_textures(&k));
+        k.detail = Some("1 model".into());
+        assert!(!holds_textures(&k));
     }
 
     #[test]

@@ -262,6 +262,61 @@ pub fn expand(root: &Path, path: &str, cancel: &Cancel) -> Result<(Vec<FileNode>
     Ok((nodes(path, &read.garc, Some(&read.kinds)), read))
 }
 
+/// What the kind cache of an archive is keyed by (its size and modified time), taken while the
+/// cache fits: [`kinds_after_write`] takes the cache only for that state of the archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KindsKey(Key);
+
+/// The key of the GARC `path` as it is now.
+pub fn kinds_key(root: &Path, path: &str) -> Option<KindsKey> {
+    key(&root.join(path)).ok().map(KindsKey)
+}
+
+/// After a write of the sub-files `written` of the GARC `path`: the kind cache made for the
+/// archive as it was (`was`) is kept for every other sub-file, only the written ones are read
+/// again, and it is stored for the archive as it is now. False when there was no such cache (the
+/// next read finds every kind again). Writes of other sub-files by other programs since `was`
+/// are not seen.
+pub fn kinds_after_write(
+    root: &Path,
+    path: &str,
+    was: KindsKey,
+    written: &[(usize, usize)],
+) -> Result<bool> {
+    let file = root.join(path);
+    let g = tables(&file)?;
+    let Some(cache) = cache_path(root, path) else {
+        return Ok(false);
+    };
+    let Ok(text) = std::fs::read_to_string(cache) else {
+        return Ok(false);
+    };
+    let Some(mut kinds) = decode(&text, was.0, &g) else {
+        return Ok(false);
+    };
+    let now = key(&file)?;
+    let mut r = Reader {
+        f: File::open(&file).with_context(|| format!("{}", file.display()))?,
+        left: kinds.limits.read,
+        members: kinds.limits.members,
+        hit: false,
+    };
+    for &(e, s) in written {
+        let (Some(sub), Some(slot)) = (
+            g.sub(e, s),
+            kinds.entries.get_mut(e).and_then(|subs| subs.get_mut(s)),
+        ) else {
+            continue;
+        };
+        *slot = sub_kind(&mut r, g.data_offset(), sub).unwrap_or_default();
+    }
+    if key(&file)? != now {
+        return Ok(false);
+    }
+    store(root, path, now, &kinds)?;
+    Ok(true)
+}
+
 /// Reads the archive within the limits; once one is reached, `hit` stays set.
 struct Reader {
     f: File,
@@ -1351,6 +1406,37 @@ mod tests {
             [vec![SubKind::default()], vec![SubKind::default()]]
         );
         assert_eq!(k.limited, 0);
+    }
+
+    #[test]
+    fn kinds_after_write_reads_only_the_written_entries() {
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[one(msbt()), one(cstm()), one(b"plain".to_vec())],
+        );
+        let (_f, project) = project_with(&garc);
+        let before = archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+        let old = before.kinds.clone();
+        let key = kinds_key(&project, GARC).unwrap();
+        citrustool_archive::members::write(&project, &format!("{GARC}::0002"), &cstm()).unwrap();
+        // the cache no longer fits the archive; after the write only entry 2 is read again
+        assert!(cached(&project, GARC, &tables(&project.join(GARC)).unwrap()).is_none());
+        // a cache made for another state of the archive than the one named is not taken
+        let after = kinds_key(&project, GARC).unwrap();
+        assert!(!kinds_after_write(&project, GARC, after, &[(2, 0)]).unwrap());
+        assert!(kinds_after_write(&project, GARC, key, &[(2, 0)]).unwrap());
+        let g = tables(&project.join(GARC)).unwrap();
+        let now = cached(&project, GARC, &g).expect("fresh again");
+        assert_eq!(now.entries[0], old.entries[0]);
+        assert_eq!(now.entries[1], old.entries[1]);
+        assert_eq!(
+            now.entries[2][0].kind.as_ref().map(|k| k.format),
+            Some("BCSTM")
+        );
+        // no cache: nothing to update
+        std::fs::remove_dir_all(project.join(KINDS)).unwrap();
+        assert!(!kinds_after_write(&project, GARC, key, &[(2, 0)]).unwrap());
     }
 
     #[test]

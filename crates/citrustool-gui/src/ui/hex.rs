@@ -109,20 +109,20 @@ pub(super) fn pane(
     if restore {
         let also = citrustool::front::other_original(&open.project, &open.path, "the hex editor");
         open.status = Some(match hex::restore(&open.project, &open.path) {
-            Ok(done) => Status::Info(crate::state::owner_words(
-                citrustool::front::restore_line(&open.path, done, also).trim(),
-            )),
+            Ok(done) => Status::Info(
+                citrustool::front::restore_line(&open.path, done, also)
+                    .trim()
+                    .to_string(),
+            ),
             Err(err) => Status::Error(format!("Not restored: {err}")),
         });
-    }
-    if write || restore {
-        state.files_wrote = true;
     }
     if (write || restore)
         && let Ok(bytes) = hex::read(&open.project, &open.path)
     {
         open.bytes = bytes;
     }
+    let wrote_path = (write || restore).then(|| open.path.clone());
     match &open.status {
         Some(Status::Info(line)) => {
             ui.label(RichText::new(line).color(p.on_surface_variant));
@@ -131,6 +131,10 @@ pub(super) fn pane(
             ui.label(RichText::new(line).color(p.warn));
         }
         None => {}
+    }
+    if let Some(path) = wrote_path {
+        state.files_wrote = true;
+        state.wrote_member(&path);
     }
 }
 

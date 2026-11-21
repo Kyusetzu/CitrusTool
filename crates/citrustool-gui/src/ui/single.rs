@@ -258,9 +258,11 @@ fn simple(
             let (shaders, particles) = shader_counts(state, &project, &node.path);
             if particles > 0 {
                 ui.label(
-                    RichText::new(format!(
-                        "{particles} particle sets and emitters: only their names are read"
-                    ))
+                    RichText::new(if particles == 1 {
+                        "1 particle set and its emitters: only their names are read".to_string()
+                    } else {
+                        format!("{particles} particle sets and their emitters: only their names are read")
+                    })
                     .color(p.on_surface_variant)
                     .small(),
                 );

@@ -88,13 +88,15 @@ pub fn to_folder(root: &Path, path: &str, out: &Path, cancel: &Cancel) -> Result
     {
         bail!("entry {name} is larger than 64 MiB");
     }
+    // checked before anything is made: a folder that does not exist yet is judged by the
+    // folders above it
+    if citrus_core::output::lies_inside(root, out)? {
+        bail!(
+            "{} lies inside the project: choose a folder elsewhere",
+            out.display()
+        );
+    }
     if out.exists() {
-        if citrus_core::output::lies_inside(root, out)? {
-            bail!(
-                "{} lies inside the project: choose a folder elsewhere",
-                out.display()
-            );
-        }
         if std::fs::read_dir(out)?.next().is_some() {
             bail!(
                 "{} is not empty: choose a new or empty folder",
@@ -103,13 +105,6 @@ pub fn to_folder(root: &Path, path: &str, out: &Path, cancel: &Cancel) -> Result
         }
     } else {
         std::fs::create_dir_all(out).with_context(|| out.display().to_string())?;
-        if citrus_core::output::lies_inside(root, out)? {
-            let _ = std::fs::remove_dir(out);
-            bail!(
-                "{} lies inside the project: choose a folder elsewhere",
-                out.display()
-            );
-        }
     }
     let mut written = 0;
     for (name, (e, s)) in names {
@@ -173,7 +168,10 @@ pub fn from_folder(
             ));
         } else {
             report.changes.push(name);
-            replace.insert((e, s), new);
+            // a dry run keeps no bytes
+            if apply {
+                replace.insert((e, s), new);
+            }
         }
     }
     drop(r);
@@ -260,6 +258,9 @@ mod tests {
         let cancel = Cancel::default();
         assert!(to_folder(root, GARC, &root.join("out"), &cancel).is_err());
         assert!(!root.join("out").exists());
+        // nothing is made on the way to a refused place
+        assert!(to_folder(root, GARC, &root.join("a/b/out"), &cancel).is_err());
+        assert!(!root.join("a").exists());
         let out = tempfile::tempdir().unwrap();
         std::fs::write(out.path().join("x"), b"x").unwrap();
         assert!(to_folder(root, GARC, out.path(), &cancel).is_err());

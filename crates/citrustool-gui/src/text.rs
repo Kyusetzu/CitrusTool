@@ -821,6 +821,33 @@ impl TextPane {
             .collect();
     }
 
+    /// Lists the MSBT entries of GARC archives (address, size, changed) as message files, so
+    /// CitrusTool-Text opens them; the profile's classes match file names, which entries lack.
+    pub fn add_members(&mut self, members: &BTreeMap<String, (u64, bool)>) {
+        let Some(class) = self.text.profile.class("messages").cloned() else {
+            return;
+        };
+        for (path, &(size, changed)) in members {
+            if self.entries.contains_key(path) {
+                continue;
+            }
+            let romfs = path
+                .split_once("/romfs/")
+                .map_or(path.as_str(), |(_, rest)| rest)
+                .to_string();
+            self.entries.insert(
+                path.clone(),
+                TextEntry {
+                    path: path.clone(),
+                    romfs,
+                    class: Some(class.clone()),
+                    changed,
+                    size,
+                },
+            );
+        }
+    }
+
     /// Adds the text files inside archives once they have been found; whether it is still looking.
     pub fn poll_index(&mut self) -> bool {
         if self.index_shown {

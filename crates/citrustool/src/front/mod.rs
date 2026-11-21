@@ -8,9 +8,11 @@ pub fn restore_line(file: &str, restored: bool, also: Option<&str>) -> String {
         (false, _) => format!("{file} is as unpacked already\n"),
         (true, None) => format!("restored {file} as unpacked\n"),
         (true, Some(tool)) => format!(
-            "restored {file} as it was before this tool's first change. {tool} changed it too and \
-             keeps its own original: restoring there would bring back the file as {tool} first \
-             found it, changes made here before then included.\n"
+            "restored {file} as it was before this tool's first change. {} changed it too and \
+             keeps its own original: restoring there would bring back the file as {} first \
+             found it, changes made here before then included.\n",
+            undo::display_start(tool),
+            undo::display_name(tool)
         ),
     }
 }

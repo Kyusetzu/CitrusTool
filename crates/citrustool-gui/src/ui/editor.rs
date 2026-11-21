@@ -530,6 +530,24 @@ pub(super) fn primary_button(
     hint: &str,
     enabled: bool,
 ) -> bool {
+    primary_button_unless(
+        ui,
+        p,
+        text,
+        hint,
+        (!enabled).then_some("An action is running"),
+    )
+}
+
+/// [`primary_button`], disabled with `why` (shown on hover) when there is one.
+pub(super) fn primary_button_unless(
+    ui: &mut Ui,
+    p: &Palette,
+    text: &str,
+    hint: &str,
+    why: Option<&str>,
+) -> bool {
+    let enabled = why.is_none();
     // one row high: a right-to-left layout would otherwise take all the height left
     let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
@@ -539,7 +557,7 @@ pub(super) fn primary_button(
         }
         response
             .on_hover_text(hint)
-            .on_disabled_hover_text("An action is running")
+            .on_disabled_hover_text(why.unwrap_or_default())
             .clicked()
     })
     .inner

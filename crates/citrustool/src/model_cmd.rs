@@ -741,10 +741,14 @@ pub fn run_emitter_list(dir: &Path, file: &str, emitter: Option<usize>) -> Resul
             out.push_str(name);
             out.push('\n');
         }
-        out.push_str(&format!(
-            "{} particle sets and emitters; only their names are read\n",
-            names.len()
-        ));
+        out.push_str(&if names.len() == 1 {
+            "1 particle set and its emitters; only their names are read\n".to_string()
+        } else {
+            format!(
+                "{} particle sets and their emitters; only their names are read\n",
+                names.len()
+            )
+        });
         io::stdout().write_all(out.as_bytes())?;
         return Ok(());
     }

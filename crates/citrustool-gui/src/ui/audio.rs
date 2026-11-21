@@ -24,7 +24,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         .files
         .as_ref()
         .filter(|f| Some(&f.project) == project.as_ref())
-        .map(|f| f.own_files(&f.audio_files));
+        .map(|f| f.own_files.1);
     let mut run = false;
     let mut apply: Option<Option<Others>> = None;
     let card = &mut state.audio_card;

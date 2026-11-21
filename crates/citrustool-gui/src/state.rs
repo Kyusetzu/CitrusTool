@@ -320,20 +320,15 @@ pub struct FilesView {
     pub kinds_read: std::collections::BTreeSet<String>,
     /// What could not be read of an archive's entries, by archive.
     pub archive_problems: std::collections::BTreeMap<String, String>,
-}
-
-impl FilesView {
-    /// How many of `set` are files of the project, not entries of its archives (the tool sets
-    /// take the entries too, so the explorer opens them in their tool; the cards work on files).
-    pub fn own_files(&self, set: &std::collections::BTreeSet<String>) -> usize {
-        set.iter()
-            .filter(|path| {
-                !path
-                    .split_once("::")
-                    .is_some_and(|(file, _)| self.archives.iter().any(|a| a == file))
-            })
-            .count()
-    }
+    /// The archives' keys while their kind caches fit (the next files read updates a cache for
+    /// a write of one of their members).
+    pub kinds_keys: std::collections::BTreeMap<String, citrustool::front::archives::KindsKey>,
+    /// The MSBT entries of archives, with their size and whether they changed: CitrusTool-Text
+    /// opens them.
+    pub text_members: std::collections::BTreeMap<String, (u64, bool)>,
+    /// How many files on disk the texture, audio and model tools take (the sets above take
+    /// archive entries too; the cards work on files).
+    pub own_files: (usize, usize, usize),
 }
 
 /// What the explorer's tree was filtered for.
@@ -430,6 +425,12 @@ pub fn search_hits(state: &GuiState, query: &str) -> Vec<Hit> {
         .flat_map(|view| view.file_names.iter())
         .filter(|(name, _)| name.contains(&query))
         .map(|(_, path)| Hit::File(path.clone()));
+    // an entry of an archive by its address: "7::0002", "a/0/8/0::12::3"
+    let entry = state
+        .files_here()
+        .and_then(|view| entry_by_address(view, &query))
+        .map(Hit::File);
+    let files = entry.into_iter().chain(files);
     let titles = titles.map(|(i, _)| Hit::Entry(i));
     // in the file view its files lead
     let hits: Vec<Hit> = if state.open.is_some() {
@@ -438,6 +439,26 @@ pub fn search_hits(state: &GuiState, query: &str) -> Vec<Hit> {
         titles.chain(actions).chain(files).take(MAX_HITS).collect()
     };
     hits
+}
+
+/// The entry of an archive of `view` that `query` (lower case) names by address: the part before
+/// `::` is the end of the archive's path, the rest its entry (and member) as numbers.
+fn entry_by_address(view: &FilesView, query: &str) -> Option<String> {
+    let (file, rest) = query.split_once("::")?;
+    if file.is_empty() {
+        return None;
+    }
+    view.archives
+        .iter()
+        .filter(|a| {
+            let a = a.to_lowercase();
+            a == file || a.ends_with(&format!("/{file}"))
+        })
+        .find_map(|archive| {
+            let a = citrustool_archive::parse(&format!("{archive}::{rest}"))?;
+            let address = citrustool_archive::format(&a);
+            crate::archive::find(&view.tree, &address).map(|n| n.path.clone())
+        })
 }
 
 pub struct GuiState {
@@ -518,7 +539,7 @@ pub struct GuiState {
     pub files: Option<FilesView>,
     /// The Files views of other projects read before, newest last (a few, so switching back
     /// does not read a large project again).
-    files_cache: Vec<FilesView>,
+    pub(crate) files_cache: Vec<FilesView>,
     /// Where a running Files job puts its result.
     files_slot: std::sync::Arc<std::sync::Mutex<Option<FilesView>>>,
     /// The project whose files could not be read (cancelled or failed), and why; the view waits
@@ -626,9 +647,14 @@ pub struct GuiState {
     /// Read archives' kinds on threads (tests do it at once).
     pub archive_threads: bool,
     /// Reads of archives wait while this is set (tests hold them with it).
+    #[cfg(test)]
     pub(crate) archive_pause: crate::archive::Pause,
+    /// Members of archives written since the files were read (their kind caches take them).
+    pub(crate) written_members: Vec<String>,
     /// The pack entries of archives unfolded in the explorer.
     pub(crate) open_packs: std::collections::BTreeSet<String>,
+    /// Counts the packs folded or unfolded.
+    pub(crate) open_packs_version: u64,
     /// The Archives card's fields and results.
     pub archive_card: crate::archive::ArchiveCard,
     /// The running action is an Archives card job.
@@ -762,8 +788,11 @@ impl GuiState {
             archive_reads: Default::default(),
             archives_generation: 0,
             archive_threads: false,
+            #[cfg(test)]
             archive_pause: Default::default(),
+            written_members: Vec::new(),
             open_packs: Default::default(),
+            open_packs_version: 0,
             archive_card: Default::default(),
             archive_job: false,
             archive_slot: Default::default(),
@@ -1396,6 +1425,11 @@ impl GuiState {
             .as_ref()
             .map(|v| v.kinds_read.clone())
             .unwrap_or_default();
+        let (archives_before, keys_before) = cached
+            .as_ref()
+            .map(|v| (v.archives.clone(), v.kinds_keys.clone()))
+            .unwrap_or_default();
+        let written = std::mem::take(&mut self.written_members);
         self.files_failed = None;
         self.card_for_selection();
         self.files_job = true;
@@ -1408,9 +1442,16 @@ impl GuiState {
                     let (only_changes, show, selected) = cached
                         .map(|view| (view.only_changes, view.show, view.selected))
                         .unwrap_or_default();
+                    // the members written since: only they are read again for the kind caches
+                    crate::archive::after_writes(
+                        &project,
+                        &archives_before,
+                        &keys_before,
+                        &written,
+                    );
                     let loaded = citrus_core::project::LoadedProject::load(&project, cancel)?;
                     let mut tree = citrustool::front::files::file_tree(&loaded);
-                    let (kinds_read, archive_problems) =
+                    let (kinds_read, archive_problems, kinds_keys) =
                         crate::archive::read_again(&project, &mut tree, &kinds_read);
                     let archives = citrustool::front::files::flatten(&tree)
                         .into_iter()
@@ -1484,7 +1525,15 @@ impl GuiState {
                         archives,
                         kinds_read,
                         archive_problems,
+                        kinds_keys,
+                        text_members: Default::default(),
+                        own_files: (0, 0, 0),
                     };
+                    view.own_files = (
+                        view.texture_files.len(),
+                        view.audio_files.len(),
+                        view.model_files.len(),
+                    );
                     let tree = std::mem::take(&mut view.tree);
                     crate::archive::route(&mut view, &tree);
                     view.tree = tree;
@@ -1579,8 +1628,8 @@ impl GuiState {
         }
         self.confirm = None;
         let line = match citrustool::front::undo::undo_change(&confirm.project, &confirm.output) {
-            Ok(line) => Status::Info(owner_words(line.trim())),
-            Err(err) => Status::Error(owner_words(&err)),
+            Ok(line) => Status::Info(line.trim().to_string()),
+            Err(err) => Status::Error(err),
         };
         self.status = Some(line.clone());
         self.refresh_files();
@@ -2289,12 +2338,6 @@ fn newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
     newest
 }
 
-/// `line` with the owners of originals in the GUI's words: the archive kept for changes of its
-/// entries is "Archive entries".
-pub fn owner_words(line: &str) -> String {
-    line.replace(citrustool::front::undo::GARC_MEMBERS, "Archive entries")
-}
-
 /// The last component of `path`, for messages.
 fn file_name_of(path: &Path) -> String {
     path.file_name()
@@ -2312,12 +2355,13 @@ fn asks_about(confirm: &Confirm, request: &BuildRequest) -> bool {
 }
 
 /// The categories present in `tree`, in their order.
-fn categories(
+pub(crate) fn categories(
     tree: &[citrustool::front::files::FileNode],
 ) -> Vec<citrustool::front::kinds::Category> {
-    let present: std::collections::BTreeSet<_> = citrustool::front::files::flatten(tree)
+    // what archives' entries hold counts too, once their kinds are read
+    let present: std::collections::BTreeSet<_> = citrustool::front::files::flatten_all(tree)
         .into_iter()
-        .filter_map(|node| node.kind.as_ref().map(|k| k.category))
+        .filter_map(|(node, _)| node.kind.as_ref().map(|k| k.category))
         .collect();
     present.into_iter().collect()
 }

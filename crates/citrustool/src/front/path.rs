@@ -150,7 +150,7 @@ pub fn steps(kind: &EntryKind, facts: Facts) -> Option<[PathStep; 3]> {
             step(
                 "Change",
                 Current,
-                "Change texts, textures, sounds and models, each in its tool.",
+                "Change texts, textures, sounds, models and archive entries, each in its tool.",
                 pick(&[Files, Text, Textures, Audio, Models, Archives, Elf]),
                 None,
             ),
@@ -521,6 +521,10 @@ mod tests {
             ]
         );
         assert_eq!(s[0].body, "Unpacked into this project folder.");
+        assert_eq!(
+            s[1].body,
+            "Change texts, textures, sounds, models and archive entries, each in its tool."
+        );
         assert_eq!(s[2].body, "Choose where it should run.");
 
         let s = steps(&EntryKind::Elf, NONE).unwrap();

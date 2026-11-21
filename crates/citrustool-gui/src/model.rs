@@ -1358,9 +1358,11 @@ impl ModelPane {
         let also = citrustool::front::other_original(&self.project, &open.path, "CitrusTool-Model");
         self.wrote = true;
         open.status = Some(match self.models.restore(&open.path) {
-            Ok(done) => Status::Info(crate::state::owner_words(
-                citrustool::front::restore_line(&open.path, done, also).trim(),
-            )),
+            Ok(done) => Status::Info(
+                citrustool::front::restore_line(&open.path, done, also)
+                    .trim()
+                    .to_string(),
+            ),
             Err(e) => Status::Error(format!("Cannot put it back: {e}")),
         });
         open.edits = Edits::default();
