@@ -219,6 +219,9 @@ enum Command {
     /// Game textures (CitrusTool-Texture): list, export as PNG, import changed PNGs, restore
     #[command(subcommand)]
     Texture(TextureCommand),
+    /// Files inside a GARC archive: list, extract, replace, build back
+    #[command(subcommand)]
+    Archive(ArchiveCommand),
     /// Music and sound effects (CitrusTool-Audio): list, export as WAV, import, replace, restore
     #[command(subcommand)]
     Audio(AudioCommand),
@@ -250,6 +253,71 @@ impl MessageArgs {
             (None, None) => None,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum ArchiveCommand {
+    /// List the files of an archive: size, kind and LZ11 mark; a pack's members below it
+    List {
+        /// The GARC: a loose file, or with --project a path inside the project
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// The project FILE lies in
+        #[arg(long, value_name = "DIR")]
+        project: Option<PathBuf>,
+    },
+    /// Write every file of an archive to a new folder as plain bytes (LZ11 unpacked)
+    Extract {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// The new or empty folder to write to
+        #[arg(short, long, value_name = "DIR")]
+        output: PathBuf,
+        /// Also write a pack's members to `<name>.members/<n>`
+        #[arg(long)]
+        packs: bool,
+        /// The project FILE lies in
+        #[arg(long, value_name = "DIR")]
+        project: Option<PathBuf>,
+    },
+    /// Replace one file (0012, 0012.1 or 0012::3) with the bytes of NEW
+    Replace {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// Entry, optional sub-file and optional pack member: 0012, 0012.1, 0012::3
+        #[arg(value_name = "ADDRESS")]
+        address: String,
+        #[arg(value_name = "NEW")]
+        new: PathBuf,
+        /// A loose file: write the result to this new file
+        #[arg(short, long, value_name = "OUT")]
+        output: Option<PathBuf>,
+        /// A loose file: change the file itself
+        #[arg(long)]
+        in_place: bool,
+        /// The project FILE lies in
+        #[arg(long, value_name = "DIR")]
+        project: Option<PathBuf>,
+    },
+    /// Write the changes of a folder made by `extract` back into the archive
+    Build {
+        #[arg(value_name = "DIR")]
+        folder: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// Show what would change, write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// A loose file: write the result to this new file
+        #[arg(short, long, value_name = "OUT")]
+        output: Option<PathBuf>,
+        /// A loose file: change the file itself
+        #[arg(long)]
+        in_place: bool,
+        /// The project FILE lies in
+        #[arg(long, value_name = "DIR")]
+        project: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1413,6 +1481,49 @@ fn run_audio(command: AudioCommand) -> anyhow::Result<()> {
     }
 }
 
+fn run_archive(command: ArchiveCommand) -> anyhow::Result<()> {
+    use citrustool::archive_cmd as a;
+    match command {
+        ArchiveCommand::List { file, project } => a::run_list(&file, project.as_deref()),
+        ArchiveCommand::Extract {
+            file,
+            output,
+            packs,
+            project,
+        } => a::run_extract(&file, project.as_deref(), &output, packs),
+        ArchiveCommand::Replace {
+            file,
+            address,
+            new,
+            output,
+            in_place,
+            project,
+        } => a::run_replace(
+            &file,
+            project.as_deref(),
+            &address,
+            &new,
+            output.as_deref(),
+            in_place,
+        ),
+        ArchiveCommand::Build {
+            folder,
+            file,
+            dry_run,
+            output,
+            in_place,
+            project,
+        } => a::run_build(
+            &folder,
+            &file,
+            project.as_deref(),
+            dry_run,
+            output.as_deref(),
+            in_place,
+        ),
+    }
+}
+
 fn run_texture(command: TextureCommand) -> anyhow::Result<()> {
     match command {
         TextureCommand::List { project, file } => texture_cmd::run_list(&project, file.as_deref()),
@@ -1757,6 +1868,7 @@ fn main() -> ExitCode {
         ),
         Command::Text(command) => run_text(command),
         Command::Hex(command) => hex_cmd::run(command_of(command)),
+        Command::Archive(command) => run_archive(command),
         Command::Texture(command) => run_texture(command),
         Command::Audio(command) => run_audio(command),
         Command::Model(command) => run_model(command),

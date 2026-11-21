@@ -1,6 +1,7 @@
 //! The `citrustool` commands as a library: the CLI binary dispatches to them, and the GUI uses
 //! [`ops`] to run them and show their reports.
 
+pub mod archive_cmd;
 pub mod audio_cmd;
 pub mod build_cmd;
 pub mod decompress_cmd;
