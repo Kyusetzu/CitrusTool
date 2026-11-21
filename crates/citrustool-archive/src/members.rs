@@ -62,6 +62,27 @@ fn checked(root: &Path, file: &str) -> Result<PathBuf, ArchiveError> {
     Ok(full)
 }
 
+/// Where the archive `file` is kept under [`ORIGINALS`], refused unless that stays inside the
+/// project: no link on the way out of it (the nearest part that exists decides).
+fn kept(root: &Path, file: &str) -> Result<PathBuf, ArchiveError> {
+    let backup = checked(&root.join(ORIGINALS), file)?;
+    let outside = || {
+        refuse(format!(
+            "the original of {file} would be kept outside the project"
+        ))
+    };
+    let existing = backup
+        .ancestors()
+        .find(|a| a.exists())
+        .ok_or_else(outside)?;
+    let real = std::fs::canonicalize(existing).map_err(|_| outside())?;
+    let base = std::fs::canonicalize(root).map_err(|_| outside())?;
+    if !real.starts_with(base) {
+        return Err(outside());
+    }
+    Ok(backup)
+}
+
 fn parse(address: &str) -> Result<Address, ArchiveError> {
     address::parse(address).ok_or_else(|| refuse(format!("{address} is no member address")))
 }
@@ -202,7 +223,7 @@ fn rewrite_one(
 pub fn write(root: &Path, address: &str, bytes: &[u8]) -> Result<bool, ArchiveError> {
     let a = parse(address)?;
     let full = checked(root, &a.file)?;
-    let backup = checked(&root.join(ORIGINALS), &a.file)?;
+    let backup = kept(root, &a.file)?;
     if bytes.len() as u64 > MAX_MEMBER {
         return Err(refuse("the member would be larger than 64 MiB"));
     }
@@ -234,7 +255,7 @@ pub fn write(root: &Path, address: &str, bytes: &[u8]) -> Result<bool, ArchiveEr
 pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     let a = parse(address)?;
     let full = checked(root, &a.file)?;
-    let backup = checked(&root.join(ORIGINALS), &a.file)?;
+    let backup = kept(root, &a.file)?;
     if !backup.is_file() {
         return Ok(false);
     }
@@ -279,7 +300,7 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
 /// no GARC is kept for `file` (then the caller's own restore applies).
 pub fn restore_archive(root: &Path, file: &str) -> Result<bool, ArchiveError> {
     let full = checked(root, file)?;
-    let backup = checked(&root.join(ORIGINALS), file)?;
+    let backup = kept(root, file)?;
     if !starts_as_garc(&backup) {
         return Ok(false);
     }
@@ -292,7 +313,7 @@ pub fn restore_archive(root: &Path, file: &str) -> Result<bool, ArchiveError> {
 pub fn changed(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     let a = parse(address)?;
     let full = checked(root, &a.file)?;
-    let backup = checked(&root.join(ORIGINALS), &a.file)?;
+    let backup = kept(root, &a.file)?;
     if !backup.is_file() {
         return Ok(false);
     }
@@ -308,7 +329,9 @@ pub fn changed(root: &Path, address: &str) -> Result<bool, ArchiveError> {
         return Ok(true);
     };
     match a.member {
-        None => Ok(now != then),
+        // packed anew, the same content can be other bytes
+        None if now == then => Ok(false),
+        None => Ok(unpack(now)?.0 != unpack(then)?.0),
         Some(m) => {
             let (now, _) = unpack(now)?;
             let (then, _) = unpack(then)?;
@@ -321,7 +344,7 @@ pub fn changed(root: &Path, address: &str) -> Result<bool, ArchiveError> {
 /// (an archive can be over 1 GB). False when no GARC is kept for it.
 pub fn archive_changed(root: &Path, file: &str) -> Result<bool, ArchiveError> {
     let full = checked(root, file)?;
-    let backup = checked(&root.join(ORIGINALS), file)?;
+    let backup = kept(root, file)?;
     if !starts_as_garc(&backup) {
         return Ok(false);
     }
@@ -602,5 +625,33 @@ mod tests {
         std::fs::write(root.join(ORIGINALS).join("0000/romfs/y.bin"), b"y").unwrap();
         std::fs::write(root.join("0000/romfs/y.bin"), b"z").unwrap();
         assert!(!archive_changed(root, "0000/romfs/y.bin").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_archive_behind_a_link_out_of_the_project_is_refused() {
+        let dir = project();
+        let root = dir.path();
+        let before = std::fs::read(root.join(GARC)).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let planted = outside.path().join("archive/original").join(GARC);
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::fs::write(&planted, b"CRAG planted").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join(".citrus")).unwrap();
+        assert!(restore_archive(root, GARC).is_err());
+        assert!(write(root, &at("0000"), b"changed").is_err());
+        assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before);
+        assert!(planted.is_file());
+    }
+
+    #[test]
+    fn an_lz11_entry_with_the_same_content_is_unchanged() {
+        let dir = project();
+        let root = dir.path();
+        assert!(write(root, &at("0001::0"), b"other").unwrap());
+        assert!(write(root, &at("0001::0"), b"first\0\0\0").unwrap());
+        // stored bytes differ (packed anew, the original is literal-only), the content does not
+        assert!(!changed(root, &at("0001")).unwrap());
+        assert!(!changed(root, &at("0001::0")).unwrap());
     }
 }

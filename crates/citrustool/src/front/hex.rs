@@ -183,19 +183,16 @@ pub fn restore(root: &Path, path: &str) -> Result<bool> {
     if member(root, path)? {
         return Ok(members::restore(root, path)?);
     }
-    // an archive changed through its members goes back whole, whatever its size
-    located(root, path)?;
-    if members::restore_archive(root, path)? {
-        return Ok(true);
-    }
-    let full = checked(root, path)?;
+    // the hex editor's own original is the later one (made from the file as it was then), the
+    // archive's original from member changes the earlier one: both go, the earlier last
+    let (full, _) = located(root, path)?;
     let backup = root.join(ORIGINALS).join(path);
-    if !backup.is_file() {
-        return Ok(false);
+    let own = backup.is_file();
+    if own {
+        write(&full, &std::fs::read(&backup)?, true)?;
+        std::fs::remove_file(&backup)?;
     }
-    write(&full, &std::fs::read(&backup)?, true)?;
-    std::fs::remove_file(&backup)?;
-    Ok(true)
+    Ok(members::restore_archive(root, path)? || own)
 }
 
 #[cfg(test)]
@@ -366,5 +363,29 @@ mod tests {
         assert!(save(dir.path(), &format!("{file}::0000"), 0, b"P").is_err());
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
         assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), garc);
+    }
+
+    #[test]
+    fn a_whole_file_edit_after_a_member_change_restores_to_the_true_original() {
+        use citrustool_archive::testing::garc_bytes;
+        for through_undo in [false, true] {
+            let dir = project();
+            let file = "0000/romfs/a/0/0/0";
+            std::fs::create_dir_all(dir.path().join("0000/romfs/a/0/0")).unwrap();
+            let garc = garc_bytes(0x0400, 4, &[vec![(0, b"plain".to_vec(), 0)]]);
+            std::fs::write(dir.path().join(file), &garc).unwrap();
+            assert!(save(dir.path(), &format!("{file}::0000"), 0, b"P").unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let last = garc.len() - 1;
+            assert!(save(dir.path(), file, last, &[0x42]).unwrap());
+            if through_undo {
+                crate::front::undo::undo_change(dir.path(), file).unwrap();
+            } else {
+                assert!(restore(dir.path(), file).unwrap());
+            }
+            assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), garc);
+            assert!(!dir.path().join(ORIGINALS).join(file).exists());
+            assert!(!dir.path().join(members::ORIGINALS).join(file).exists());
+        }
     }
 }

@@ -1157,17 +1157,15 @@ impl TextureProject {
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         self.inside(&self.root.join(members::ORIGINALS).join(path), path)?;
-        // an archive changed through its members goes back whole, whatever its size
-        if members::restore_archive(&self.root, path)? {
-            return Ok(true);
+        // this tool's own original is the later one (made from the file as it was then), the
+        // archive's original from member changes the earlier one: both go, the earlier last
+        let own = backup.is_file();
+        if own {
+            let original = read_bounded(&backup)?;
+            write(&self.inside(&self.root.join(path), path)?, &original, true)?;
+            std::fs::remove_file(&backup).map_err(io(&backup))?;
         }
-        if !backup.is_file() {
-            return Ok(false);
-        }
-        let original = read_bounded(&backup)?;
-        write(&self.inside(&self.root.join(path), path)?, &original, true)?;
-        std::fs::remove_file(&backup).map_err(io(&backup))?;
-        Ok(true)
+        Ok(members::restore_archive(&self.root, path)? || own)
     }
 
     /// Which `.bcres` files use each texture name in their materials (read from every file).

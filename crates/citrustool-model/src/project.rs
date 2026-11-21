@@ -640,21 +640,19 @@ impl ModelProject {
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         self.inside(&self.root.join(path), path)?;
         self.inside(&self.root.join(members::ORIGINALS).join(path), path)?;
-        // an archive changed through its members goes back whole, whatever its size
-        if members::restore_archive(&self.root, path)? {
-            return Ok(true);
+        // this tool's own original is the later one (made from the file as it was then), the
+        // archive's original from member changes the earlier one: both go, the earlier last
+        let own = backup.is_file();
+        if own {
+            let original = read_bounded(&backup)?;
+            let target = self.inside(&self.root.join(path), path)?;
+            self.write_file(&target, &original, true)?;
+            std::fs::remove_file(&backup).map_err(|source| ModelError::Io {
+                path: backup.clone(),
+                source,
+            })?;
         }
-        if !backup.is_file() {
-            return Ok(false);
-        }
-        let original = read_bounded(&backup)?;
-        let target = self.inside(&self.root.join(path), path)?;
-        self.write_file(&target, &original, true)?;
-        std::fs::remove_file(&backup).map_err(|source| ModelError::Io {
-            path: backup.clone(),
-            source,
-        })?;
-        Ok(true)
+        Ok(members::restore_archive(&self.root, path)? || own)
     }
 
     /// Refuses an export folder inside the project: its files would end up in a build.

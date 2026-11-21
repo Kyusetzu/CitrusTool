@@ -114,19 +114,40 @@ pub struct AudioItem {
     pub used_by: Vec<String>,
 }
 
-/// The name a file's imported audio is kept under: a GARC member's `::` becomes `@`, since not
-/// every file system takes a colon in a name.
+/// The name a file's imported audio is kept under: a GARC member's `::` becomes `@-` and a `@`
+/// of the name `@@`, since not every file system takes a colon in a name. Each name stands for
+/// one file only.
 pub fn source_name(file: &str) -> String {
-    file.replace(MEMBER_JOIN, SOURCE_JOIN)
+    file.split(MEMBER_JOIN)
+        .map(|part| part.replace('@', "@@"))
+        .collect::<Vec<_>>()
+        .join("@-")
 }
 
 /// The file a name of [`source_name`] stands for.
 pub fn source_file(name: &str) -> String {
-    name.replace(SOURCE_JOIN, MEMBER_JOIN)
+    let mut out = String::with_capacity(name.len());
+    let mut chars = name.chars();
+    while let Some(c) = chars.next() {
+        if c != '@' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('@') => out.push('@'),
+            Some('-') => out.push_str(MEMBER_JOIN),
+            // not made by `source_name`: kept as it is
+            Some(other) => {
+                out.push('@');
+                out.push(other);
+            }
+            None => out.push('@'),
+        }
+    }
+    out
 }
 
 const MEMBER_JOIN: &str = "::";
-const SOURCE_JOIN: &str = "@";
 
 /// "1:42" for `samples` at `rate`.
 pub fn clock(samples: u32, rate: u32) -> String {
@@ -844,20 +865,16 @@ impl AudioProject {
         let restored = if members::is_member(&self.root, path) {
             self.garc_paths(path)?;
             members::restore(&self.root, path)?
-        } else if self
-            .inside(&self.root.join(members::ORIGINALS).join(path), path)
-            .is_ok()
-            && members::restore_archive(&self.root, path)?
-        {
-            // an archive changed through its members goes back whole, whatever its size
-            true
-        } else if backup.is_file() {
-            let original = read_bounded(&backup)?;
-            write(&self.inside(&self.root.join(path), path)?, &original, true)?;
-            std::fs::remove_file(&backup).map_err(io(&backup))?;
-            true
         } else {
-            false
+            // this tool's own original is the later one (made from the file as it was then),
+            // the archive's original from member changes the earlier one: both go, earlier last
+            let own = backup.is_file();
+            if own {
+                let original = read_bounded(&backup)?;
+                write(&self.inside(&self.root.join(path), path)?, &original, true)?;
+                std::fs::remove_file(&backup).map_err(io(&backup))?;
+            }
+            members::restore_archive(&self.root, path)? || own
         };
         // the imported audio goes only once the file is back
         for s in &sources {
@@ -1569,10 +1586,37 @@ mod track_tests {
         let item = p.items(&format!("{GARC}::0001::1")).unwrap().remove(0);
         let name = item.source_path();
         assert!(!name.contains(':'), "{name}");
-        assert_eq!(source_name("a/b::0001::2"), "a/b@0001@2");
+        assert_eq!(source_name("a/b::0001::2"), "a/b@-0001@-2");
         assert_eq!(
             source_file(&source_name("a/b::0001.1::2")),
             "a/b::0001.1::2"
         );
+    }
+
+    #[test]
+    fn source_names_are_injective_and_the_cleanup_spares_other_files() {
+        for (a, b) in [
+            ("a/x@0001", "a/x::0001"),
+            ("a/x@@y", "a/x@::y"),
+            ("a/@:", "a/::"),
+        ] {
+            assert_ne!(source_name(a), source_name(b), "{a} {b}");
+            assert_eq!(source_file(&source_name(a)), a);
+            assert_eq!(source_file(&source_name(b)), b);
+        }
+        let dir = garc_project();
+        let p = AudioProject::open(dir.path()).unwrap();
+        // the imported audio of a real file named like the archive's member
+        let neighbour = dir
+            .path()
+            .join(SOURCES)
+            .join(format!("{}.wav", source_name(&format!("{GARC}@0001"))));
+        std::fs::create_dir_all(neighbour.parent().unwrap()).unwrap();
+        std::fs::write(&neighbour, b"keep").unwrap();
+        let item = p.items(&format!("{GARC}::0001::1")).unwrap().remove(0);
+        p.replace(&item, &quiet(), &Edit::default()).unwrap();
+        assert!(p.restore(GARC).unwrap());
+        assert!(p.source(&item).is_none());
+        assert!(neighbour.is_file(), "another file's audio");
     }
 }
