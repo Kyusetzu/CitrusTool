@@ -14,13 +14,29 @@ const MAX: usize = 64 << 20;
 
 /// The decompressed bytes.
 pub fn decompress(b: &[u8]) -> Result<Vec<u8>, Lz11Error> {
-    unpack(b, usize::MAX).map(|(out, _)| out)
+    let mut out = Vec::new();
+    run(b, usize::MAX, Some(&mut out))?;
+    Ok(out)
 }
 
-/// Whether `b` is LZ11 that decodes in full (a first byte of 0x11 alone says little: thousands of
-/// magic-less entries exist). Decodes the whole stream, so it costs what `decompress` costs.
+/// Checks the whole stream without making the output (nothing is allocated); the number of input
+/// bytes it takes.
+pub fn validate(b: &[u8]) -> Result<usize, Lz11Error> {
+    run(b, usize::MAX, None)
+}
+
+/// The most bytes after the stream that still count as LZ11: a GARC slot's padding.
+const SLACK: usize = 3;
+
+/// Whether `b` is LZ11: a stream that decodes in full and takes every byte of `b` but for up to
+/// three bytes of padding (all 0x00 or all 0xFF). A first byte of 0x11 alone says little: a raw
+/// file may start like a short stream and go on with its own data. Costs a walk over `b`, no
+/// output.
 pub fn is_lz11(b: &[u8]) -> bool {
-    b.first() == Some(&0x11) && unpack(b, usize::MAX).is_ok()
+    validate(b).is_ok_and(|used| {
+        let rest = &b[used..];
+        rest.len() <= SLACK && (rest.iter().all(|&c| c == 0) || rest.iter().all(|&c| c == 0xFF))
+    })
 }
 
 /// `plain` stored the way `original` was: LZ11-packed again when `original` is LZ11, as is
@@ -47,11 +63,14 @@ pub fn packed_name(name: &str) -> bool {
 /// The first `limit` decompressed bytes (all of them when there are fewer); `b` may be cut off
 /// after the data that makes them.
 pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, Lz11Error> {
-    unpack(b, limit).map(|(out, _)| out)
+    let mut out = Vec::new();
+    run(b, limit, Some(&mut out))?;
+    Ok(out)
 }
 
-/// The decompressed bytes (at most `limit`) and how many input bytes made them.
-fn unpack(b: &[u8], limit: usize) -> Result<(Vec<u8>, usize), Lz11Error> {
+/// Decodes up to `limit` bytes into `out`, or only counts them when there is no `out`; how many
+/// input bytes the decoded part took.
+fn run(b: &[u8], limit: usize, mut out: Option<&mut Vec<u8>>) -> Result<usize, Lz11Error> {
     let bad = Lz11Error;
     if b.first() != Some(&0x11) || b.len() < 4 {
         return Err(bad("no LZ11 header"));
@@ -72,16 +91,23 @@ fn unpack(b: &[u8], limit: usize) -> Result<(Vec<u8>, usize), Lz11Error> {
     }
     let size = size.min(limit);
     let byte = |at: usize| b.get(at).copied().ok_or_else(|| bad("the data ends early"));
-    let mut out = Vec::with_capacity(size);
-    while out.len() < size {
+    if let Some(out) = out.as_deref_mut() {
+        out.reserve(size);
+    }
+    let mut made = 0usize;
+    while made < size {
         let flags = byte(at)?;
         at += 1;
         for bit in 0..8 {
-            if out.len() >= size {
+            if made >= size {
                 break;
             }
             if flags & (0x80 >> bit) == 0 {
-                out.push(byte(at)?);
+                let c = byte(at)?;
+                if let Some(out) = out.as_deref_mut() {
+                    out.push(c);
+                }
+                made += 1;
                 at += 1;
                 continue;
             }
@@ -116,15 +142,19 @@ fn unpack(b: &[u8], limit: usize) -> Result<(Vec<u8>, usize), Lz11Error> {
                 }
             };
             let distance = distance + 1;
-            if distance > out.len() {
+            if distance > made {
                 return Err(bad("a reference before the start"));
             }
-            for _ in 0..length.min(size - out.len()) {
-                out.push(out[out.len() - distance]);
+            let n = length.min(size - made);
+            if let Some(out) = out.as_deref_mut() {
+                for _ in 0..n {
+                    out.push(out[out.len() - distance]);
+                }
             }
+            made += n;
         }
     }
-    Ok((out, at))
+    Ok(at)
 }
 
 /// `data` compressed (greedy: the longest match in the last 4 KiB, hash chains on 3 bytes).
@@ -291,6 +321,28 @@ mod tests {
         assert!(!is_lz11(b"\x11\x40\x00\x00ab"));
         assert!(!is_lz11(b"CGFX"));
         assert!(!is_lz11(b""));
+    }
+
+    #[test]
+    fn a_raw_blob_that_decodes_is_not_lz11() {
+        // decodes to "ab" from its first 7 bytes
+        let mut b = vec![0x11, 2, 0, 0, 0, b'a', b'b'];
+        assert!(is_lz11(&b));
+        b.extend([0xFF, 0xFF, 0xFF]); // a slot's padding
+        assert!(is_lz11(&b));
+        b.extend(b"a raw file goes on here");
+        assert!(!is_lz11(&b));
+        assert_eq!(decompress(&b).unwrap(), b"ab");
+    }
+
+    #[test]
+    fn validate_walks_without_output() {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let packed = compress(&data);
+        assert_eq!(validate(&packed), Ok(packed.len()));
+        assert!(validate(&packed[..packed.len() - 1]).is_err());
+        assert!(validate(&[0x11, 4, 0, 0, 0x80, 0x20, 0x05]).is_err());
+        assert!(validate(b"\x10\x04\x00\x00abcd").is_err());
     }
 
     #[test]

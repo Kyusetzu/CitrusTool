@@ -185,10 +185,11 @@ pub fn read_tables(r: &mut (impl Read + Seek)) -> Result<Garc, ArchiveError> {
     let mut entries = Vec::with_capacity(count);
     let mut triples = Vec::with_capacity(count);
     for i in 0..count {
-        let at = 12 + u32_at(&fato, 12 + 4 * i) as usize;
-        if at + 4 > fatb.len() {
-            return Err(ArchiveError::format(WHAT, "a FATO offset past FATB"));
-        }
+        let at = usize::try_from(u32_at(&fato, 12 + 4 * i))
+            .ok()
+            .and_then(|o| o.checked_add(12))
+            .filter(|&at| at.checked_add(4).is_some_and(|end| end <= fatb.len()))
+            .ok_or_else(|| ArchiveError::format(WHAT, "a FATO offset past FATB"))?;
         let vector = u32_at(&fatb, at);
         let mut subs = Vec::new();
         let mut places = Vec::new();
@@ -244,8 +245,7 @@ pub fn read_sub(
     let s = g
         .sub(entry, sub)
         .ok_or_else(|| ArchiveError::format(WHAT, format!("no entry {entry}.{sub}")))?;
-    let len = r.seek(SeekFrom::End(0))?;
-    read_at(r, g.data_offset + s.start, s.length, len)
+    read_at(r, g.data_offset + s.start, s.length, g.source_len)
 }
 
 /// Copies `n` bytes of `src` from `at` to `out`.
@@ -255,6 +255,9 @@ fn copy(
     n: u64,
     out: &mut impl Write,
 ) -> Result<(), ArchiveError> {
+    if n == 0 {
+        return Ok(());
+    }
     src.seek(SeekFrom::Start(at))?;
     let copied = std::io::copy(&mut src.take(n), out)?;
     if copied != n {
@@ -270,6 +273,11 @@ fn copy(
 /// stored bytes) in place of the old ones. Every other slot is streamed unchanged from `src`,
 /// padding included; a replaced slot ends on the archive's alignment and is padded with 0xFF,
 /// later slots move by the difference. With nothing replaced the output equals the source.
+///
+/// Header fields: the file size and the largest sizes are recomputed when the source's values
+/// follow their rule (they do in every real file); a value that does not is kept, a largest size
+/// raised only when a replaced sub-file exceeds it, a file size moved by the change in length
+/// (so bytes after the data stay counted).
 pub fn rewrite(
     src: &mut (impl Read + Seek),
     g: &Garc,
@@ -284,6 +292,8 @@ pub fn rewrite(
     let mut old_end = 0u64;
     let mut new_end = 0u64;
     let (mut largest, mut largest_slot) = (0u64, 0u64);
+    let (mut was_largest, mut was_largest_slot) = (0u64, 0u64);
+    let (mut new_largest, mut new_largest_slot) = (0u64, 0u64);
     let mut plan = Vec::new();
     for (e, entry) in g.entries.iter().enumerate() {
         for (k, s) in entry.subs.iter().enumerate() {
@@ -307,7 +317,13 @@ pub fn rewrite(
             put_u32(&mut fatb, at + 8, length)?;
             largest = largest.max(length);
             largest_slot = largest_slot.max(align(length, g.pad));
-            plan.push((s, replace.get(&(e, k)), old_end));
+            was_largest = was_largest.max(s.length);
+            was_largest_slot = was_largest_slot.max(align(s.length, g.pad));
+            if replace.contains_key(&(e, k)) {
+                new_largest = new_largest.max(length);
+                new_largest_slot = new_largest_slot.max(align(length, g.pad));
+            }
+            plan.push((s, replace.get(&(e, k)), old_end, end - start));
             old_end = s.end;
             new_end = end;
         }
@@ -316,23 +332,45 @@ pub fn rewrite(
     let mut header = g.header.clone();
     let mut fimb = g.fimb.clone();
     put_u32(&mut fimb, 8, data_size)?;
-    put_u32(&mut header, 0x14, g.data_offset + data_size)?;
-    if g.version == 0x0600 {
-        put_u32(&mut header, 0x18, largest_slot)?;
-        put_u32(&mut header, 0x1C, largest)?;
+    // a field that followed its rule follows it again; another one is kept (see above)
+    let field = |header: &mut Vec<u8>, at: usize, was: u64, now: u64, raise: u64| {
+        let stored = u64::from(u32_at(header, at));
+        let value = if stored == was {
+            now
+        } else {
+            stored.max(raise)
+        };
+        put_u32(header, at, value)
+    };
+    let stored_size = u64::from(u32_at(&header, 0x14));
+    let size = if stored_size == g.data_offset + g.data_size {
+        g.data_offset + data_size
     } else {
-        put_u32(&mut header, 0x18, largest)?;
+        (stored_size + data_size).saturating_sub(g.data_size)
+    };
+    put_u32(&mut header, 0x14, size)?;
+    if g.version == 0x0600 {
+        field(
+            &mut header,
+            0x18,
+            was_largest_slot,
+            largest_slot,
+            new_largest_slot,
+        )?;
+        field(&mut header, 0x1C, was_largest, largest, new_largest)?;
+    } else {
+        field(&mut header, 0x18, was_largest, largest, new_largest)?;
     }
     for part in [&header, &g.fato, &fatb, &fimb] {
         out.write_all(part)?;
     }
-    for (s, new, from) in plan {
+    for (s, new, from, slot) in plan {
         // the gap before the slot, then the slot
         copy(src, g.data_offset + from, s.start - from, out)?;
         match new {
             Some(bytes) => {
                 out.write_all(bytes)?;
-                let fill = align(bytes.len() as u64, g.pad) - bytes.len() as u64;
+                let fill = slot - bytes.len() as u64;
                 out.write_all(&vec![0xFF; fill as usize])?;
             }
             None => copy(src, g.data_offset + s.start, s.end - s.start, out)?,
@@ -468,6 +506,26 @@ mod tests {
             );
             assert_eq!(new, expected, "{version:#x}");
         }
+    }
+
+    #[test]
+    fn odd_header_and_trailing_bytes_kept() {
+        let mut b = sample(0x0400, 4);
+        b.extend([1, 2, 3]);
+        let n = b.len() as u32;
+        b[0x14..0x18].copy_from_slice(&n.to_le_bytes());
+        b[0x18..0x1C].copy_from_slice(&9999u32.to_le_bytes());
+        assert_eq!(rewritten(&b, &BTreeMap::new()), b);
+        // a small replacement keeps the odd largest value and the trailing bytes
+        let new = rewritten(&b, &BTreeMap::from([((0, 0), b"f".to_vec())]));
+        assert_eq!(u32_at(&new, 0x18), 9999);
+        assert_eq!(u32_at(&new, 0x14) as usize, new.len());
+        assert!(new.ends_with(&[1, 2, 3]));
+        assert_eq!(all_subs(&new)[0], b"f");
+        // a grown one raises it
+        let new = rewritten(&b, &BTreeMap::from([((0, 0), vec![0; 20_000])]));
+        assert_eq!(u32_at(&new, 0x18), 20_000);
+        assert_eq!(u32_at(&new, 0x14) as usize, new.len());
     }
 
     #[test]

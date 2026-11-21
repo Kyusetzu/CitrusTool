@@ -13,17 +13,19 @@ use std::ops::Range;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pack {
     pub magic: [u8; 2],
+    /// Each member's bytes, up to the next member: a member carries its trailing padding (zeros
+    /// to the pack's alignment), since the pack does not store its true length.
     pub members: Vec<Range<usize>>,
 }
 
-/// The largest alignment a pack is checked for.
-const MOST: usize = 0x80;
+/// The largest alignment a pack is checked for (real packs use 4 and 0x80).
+const MOST: usize = 0x1000;
 
 fn u32_at(b: &[u8], at: usize) -> usize {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize
 }
 
-/// The alignment all member starts share (a power of two up to 0x80).
+/// The alignment all member starts share (a power of two up to `MOST`).
 fn alignment(members: &[Range<usize>]) -> usize {
     let mut a = MOST;
     while a > 1 && members.iter().any(|m| m.start % a != 0) {
@@ -60,9 +62,20 @@ pub fn pack(b: &[u8]) -> Option<Pack> {
 }
 
 /// The pack `b` (read as `p`) with the members in `replace` (by index) swapped in. A new member
-/// is padded with zeros to the pack's alignment; everything else keeps its bytes.
+/// is padded with zeros to the pack's alignment (the last one only when the source's end is
+/// aligned); everything else keeps its bytes.
+///
+/// `p` must be what [`pack`] read from `b`: a `Pack` of other bytes panics. Panics too when the
+/// result would be larger than 4 GiB.
 pub fn rebuild_pack(b: &[u8], p: &Pack, replace: &BTreeMap<usize, Vec<u8>>) -> Vec<u8> {
+    assert_eq!(
+        p.members.last().map(|m| m.end),
+        Some(b.len()),
+        "the pack was not read from these bytes"
+    );
     let a = alignment(&p.members);
+    let last = p.members.len() - 1;
+    let pad_last = b.len() % a == 0;
     let end = table_end(p.members.len());
     let first = p.members.first().map_or(end, |m| m.start);
     let mut body = Vec::with_capacity(b.len());
@@ -72,7 +85,9 @@ pub fn rebuild_pack(b: &[u8], p: &Pack, replace: &BTreeMap<usize, Vec<u8>>) -> V
         match replace.get(&i) {
             Some(new) => {
                 body.extend(new);
-                body.resize(body.len().div_ceil(a) * a, 0);
+                if i != last || pad_last {
+                    body.resize(body.len().div_ceil(a) * a, 0);
+                }
             }
             None => body.extend(&b[m.clone()]),
         }
@@ -82,7 +97,11 @@ pub fn rebuild_pack(b: &[u8], p: &Pack, replace: &BTreeMap<usize, Vec<u8>>) -> V
     out.extend(p.magic);
     out.extend((p.members.len() as u16).to_le_bytes());
     for o in offsets {
-        out.extend((o as u32).to_le_bytes());
+        out.extend(
+            u32::try_from(o)
+                .expect("a pack larger than 4 GiB")
+                .to_le_bytes(),
+        );
     }
     // what lies between the table and the first member (zeros in real packs)
     out.extend(&b[end..first]);
@@ -108,6 +127,35 @@ mod tests {
             let new = rebuild_pack(&b, &p, &BTreeMap::from([(1, b"two".to_vec())]));
             assert_eq!(new, pack_bytes(b"AD", align, &[b"one", b"two", b"three!!"]));
             assert_eq!(pack(&new).unwrap().members.len(), 3);
+        }
+    }
+
+    #[test]
+    fn an_unpadded_end_stays_unpadded() {
+        let mut b = pack_bytes(b"ZO", 4, &[b"abcd", b"efg"]);
+        b.pop();
+        let len = b.len() as u32;
+        b[12..16].copy_from_slice(&len.to_le_bytes());
+        let p = pack(&b).unwrap();
+        assert_eq!(rebuild_pack(&b, &p, &BTreeMap::new()), b);
+        let new = rebuild_pack(&b, &p, &BTreeMap::from([(1, b"xy".to_vec())]));
+        assert_eq!(new.len(), 16 + 4 + 2);
+        assert_eq!(&new[20..], b"xy");
+        // a padded end stays padded
+        let b = pack_bytes(b"ZO", 4, &[b"abcd", b"efg"]);
+        let p = pack(&b).unwrap();
+        let new = rebuild_pack(&b, &p, &BTreeMap::from([(1, b"xy".to_vec())]));
+        assert_eq!(new, pack_bytes(b"ZO", 4, &[b"abcd", b"xy"]));
+    }
+
+    #[test]
+    fn wide_alignments_are_packs() {
+        for align in [0x100, 0x1000] {
+            let b = pack_bytes(b"GR", align, &[b"one", b"two"]);
+            let p = pack(&b).unwrap();
+            assert_eq!(rebuild_pack(&b, &p, &BTreeMap::new()), b);
+            let new = rebuild_pack(&b, &p, &BTreeMap::from([(0, b"1".to_vec())]));
+            assert_eq!(new, pack_bytes(b"GR", align, &[b"1", b"two"]));
         }
     }
 
