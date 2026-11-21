@@ -62,6 +62,12 @@ pub enum TextureError {
     Cancelled,
 }
 
+impl From<citrustool_archive::lz11::Lz11Error> for TextureError {
+    fn from(e: citrustool_archive::lz11::Lz11Error) -> TextureError {
+        TextureError::format("LZ11", e.0)
+    }
+}
+
 impl TextureError {
     pub(crate) fn format(what: &'static str, why: impl Into<String>) -> TextureError {
         TextureError::Format {

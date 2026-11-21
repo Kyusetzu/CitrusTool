@@ -1,0 +1,42 @@
+//! CitrusTool-Archive: the containers Game Freak's 3DS games keep their files in. GARC archives
+//! (versions 0x0400 and 0x0600) with their sub-files, the small two-letter packs found inside GARC
+//! entries, LZ11 (Nintendo's LZ77 variant) and the addresses that name a file inside them.
+//!
+//! Readers bound every count and size by the length of what they read; a GARC is read table by
+//! table and rewritten by streaming its untouched data, never loaded whole.
+
+pub mod address;
+pub mod garc;
+pub mod lz11;
+pub mod pack;
+#[cfg(feature = "test-support")]
+pub mod testing;
+
+pub use address::{Address, format, parse};
+pub use garc::{Entry, Garc, Sub, read_sub, read_tables, rewrite};
+pub use pack::{Pack, pack, rebuild_pack};
+
+use thiserror::Error;
+
+/// What went wrong while reading or writing an archive.
+#[derive(Debug, Error)]
+pub enum ArchiveError {
+    /// The bytes are not the format they claim to be, or end too early.
+    #[error("{what}: {why}")]
+    Format { what: &'static str, why: String },
+    /// A format feature this crate does not handle.
+    #[error("{0} is not supported")]
+    Unsupported(String),
+    /// Reading the source or writing the result failed.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+impl ArchiveError {
+    pub(crate) fn format(what: &'static str, why: impl Into<String>) -> ArchiveError {
+        ArchiveError::Format {
+            what,
+            why: why.into(),
+        }
+    }
+}

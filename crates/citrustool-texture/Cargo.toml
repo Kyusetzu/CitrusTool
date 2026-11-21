@@ -11,6 +11,7 @@ description = "CitrusTool-Texture: game textures (CGFX, BCLIM, DARC, LZ11) for C
 test-support = []
 
 [dependencies]
+citrustool-archive.workspace = true
 citrus-core.workspace = true
 png.workspace = true
 serde.workspace = true

@@ -1,0 +1,149 @@
+//! Game Freak's small packs inside GARC entries: two ASCII capitals, a u16 member count and
+//! count + 1 u32 offsets (ascending, the last one the length of the pack).
+//!
+//! Measured on real files: the members start on a common alignment (4, or 0x80 with zeros
+//! between the table and the first member); the first member starts at the end of the table
+//! rounded up to that alignment, and each member's range runs to the next offset, so it carries
+//! its own zero padding.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+/// A pack's magic and the byte range of each member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pack {
+    pub magic: [u8; 2],
+    pub members: Vec<Range<usize>>,
+}
+
+/// The largest alignment a pack is checked for.
+const MOST: usize = 0x80;
+
+fn u32_at(b: &[u8], at: usize) -> usize {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize
+}
+
+/// The alignment all member starts share (a power of two up to 0x80).
+fn alignment(members: &[Range<usize>]) -> usize {
+    let mut a = MOST;
+    while a > 1 && members.iter().any(|m| m.start % a != 0) {
+        a /= 2;
+    }
+    a
+}
+
+fn table_end(count: usize) -> usize {
+    4 + 4 * (count + 1)
+}
+
+/// `b` read as a pack, or `None` when it is not one (anything not fitting the layout exactly).
+pub fn pack(b: &[u8]) -> Option<Pack> {
+    let magic = [*b.first()?, *b.get(1)?];
+    if !magic.iter().all(u8::is_ascii_uppercase) || b.len() < 4 {
+        return None;
+    }
+    let count = usize::from(u16::from_le_bytes([b[2], b[3]]));
+    let end = table_end(count);
+    if count == 0 || end > b.len() {
+        return None;
+    }
+    let offsets: Vec<usize> = (0..=count).map(|i| u32_at(b, 4 + 4 * i)).collect();
+    if offsets.windows(2).any(|w| w[0] > w[1]) || offsets[count] != b.len() {
+        return None;
+    }
+    let members: Vec<Range<usize>> = offsets.windows(2).map(|w| w[0]..w[1]).collect();
+    let a = alignment(&members);
+    if a < 4 || offsets[0] != end.div_ceil(a) * a {
+        return None;
+    }
+    Some(Pack { magic, members })
+}
+
+/// The pack `b` (read as `p`) with the members in `replace` (by index) swapped in. A new member
+/// is padded with zeros to the pack's alignment; everything else keeps its bytes.
+pub fn rebuild_pack(b: &[u8], p: &Pack, replace: &BTreeMap<usize, Vec<u8>>) -> Vec<u8> {
+    let a = alignment(&p.members);
+    let end = table_end(p.members.len());
+    let first = p.members.first().map_or(end, |m| m.start);
+    let mut body = Vec::with_capacity(b.len());
+    let mut offsets = Vec::with_capacity(p.members.len() + 1);
+    for (i, m) in p.members.iter().enumerate() {
+        offsets.push(first + body.len());
+        match replace.get(&i) {
+            Some(new) => {
+                body.extend(new);
+                body.resize(body.len().div_ceil(a) * a, 0);
+            }
+            None => body.extend(&b[m.clone()]),
+        }
+    }
+    offsets.push(first + body.len());
+    let mut out = Vec::with_capacity(first + body.len());
+    out.extend(p.magic);
+    out.extend((p.members.len() as u16).to_le_bytes());
+    for o in offsets {
+        out.extend((o as u32).to_le_bytes());
+    }
+    // what lies between the table and the first member (zeros in real packs)
+    out.extend(&b[end..first]);
+    out.extend(body);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::pack_bytes;
+
+    #[test]
+    fn pack_round_trip() {
+        for align in [4, 0x80] {
+            let b = pack_bytes(b"AD", align, &[b"one", b"", b"three!!"]);
+            let p = pack(&b).unwrap();
+            assert_eq!(p.magic, *b"AD");
+            assert_eq!(p.members.len(), 3);
+            assert!(b[p.members[0].clone()].starts_with(b"one"));
+            assert!(p.members[1].is_empty());
+            assert_eq!(rebuild_pack(&b, &p, &BTreeMap::new()), b);
+            let new = rebuild_pack(&b, &p, &BTreeMap::from([(1, b"two".to_vec())]));
+            assert_eq!(new, pack_bytes(b"AD", align, &[b"one", b"two", b"three!!"]));
+            assert_eq!(pack(&new).unwrap().members.len(), 3);
+        }
+    }
+
+    #[test]
+    fn pack_needs_a_valid_table() {
+        assert!(pack(b"").is_none());
+        assert!(pack(b"CGFX\xff\xfe\x14\x00").is_none());
+        assert!(pack(&[0u8; 64]).is_none());
+        assert!(pack(b"ab\x01\x00\x0c\x00\x00\x00\x0c\x00\x00\x00").is_none()); // lower case
+        let good = pack_bytes(b"ZO", 4, &[b"abcd", b"efgh"]);
+        assert!(pack(&good).is_some());
+        let mut short = good.clone();
+        short.pop();
+        assert!(pack(&short).is_none()); // last offset is not the length
+        let mut down = good.clone();
+        down[8..12].copy_from_slice(&100u32.to_le_bytes());
+        assert!(pack(&down).is_none()); // not ascending
+        let mut late = good.clone();
+        late[4..8].copy_from_slice(&20u32.to_le_bytes());
+        assert!(pack(&late).is_none()); // first member not right after the table
+        let mut none = good;
+        none[2..4].copy_from_slice(&0u16.to_le_bytes());
+        assert!(pack(&none).is_none());
+    }
+
+    #[test]
+    fn every_prefix_and_hostile_counts() {
+        let b = pack_bytes(b"BG", 0x80, &[b"one", b"two"]);
+        for n in 0..b.len() {
+            let _ = pack(&b[..n]);
+        }
+        let mut huge = b.clone();
+        huge[2..4].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        assert!(pack(&huge).is_none());
+        let mut far = b;
+        far[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(pack(&far).is_none());
+    }
+}
