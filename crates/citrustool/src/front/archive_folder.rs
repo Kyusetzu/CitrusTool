@@ -36,8 +36,15 @@ pub struct FolderImport {
     pub changes: Vec<String>,
     /// Files that cannot go in, with why.
     pub refused: Vec<(String, String)>,
-    /// Files that hold what the archive holds already.
+    /// Entry files that hold what the archive holds already.
     pub unchanged: usize,
+    /// Pack member files that hold what the pack holds already.
+    pub members_unchanged: usize,
+    /// Entry files of the folder written again after the archive changed (their pack changed
+    /// through its members), so the folder keeps matching the archive.
+    pub refreshed: usize,
+    /// Entry files that could not be refreshed, with why.
+    pub refresh_failed: Vec<(String, String)>,
     /// How many entries were written (0 for a dry run).
     pub written: usize,
 }
@@ -182,7 +189,8 @@ pub fn from_folder(
             folders.insert(entry.to_string(), e.path());
         }
     }
-    let mut member_replace: BTreeMap<(usize, usize), BTreeMap<usize, Vec<u8>>> = BTreeMap::new();
+    // the member files that differ: bytes are read only when they are used
+    let mut member_files: BTreeMap<(usize, usize), BTreeMap<usize, PathBuf>> = BTreeMap::new();
     // entry files rewritten after a write, so the folder keeps matching the archive
     let mut refresh: Vec<(String, (usize, usize))> = Vec::new();
     for (entry, folder) in &folders {
@@ -234,18 +242,24 @@ pub fn from_folder(
             }
             let new = std::fs::read(f.path()).with_context(|| at.clone())?;
             if new == now[range.clone()] {
-                report.unchanged += 1;
+                report.members_unchanged += 1;
             } else {
                 report.changes.push(format!("{entry}::{m}"));
-                changed.insert(m, new);
+                changed.insert(m, f.path());
             }
         }
         if !changed.is_empty() {
             // the entry file beside the folder must still be the pack, or what the members make
             let file = dir.join(entry);
             if let Ok(held) = std::fs::read(&file) {
-                let rebuilt = rebuild_pack(&now, &p, &changed);
-                if held != now && held != rebuilt {
+                let rebuilt = || -> Result<Vec<u8>> {
+                    let mut bytes = BTreeMap::new();
+                    for (m, f) in &changed {
+                        bytes.insert(*m, std::fs::read(f)?);
+                    }
+                    Ok(rebuild_pack(&now, &p, &bytes))
+                };
+                if held != now && held != rebuilt()? {
                     report.refused.push((
                         entry.clone(),
                         format!(
@@ -256,7 +270,7 @@ pub fn from_folder(
                 }
             }
             refresh.push((entry.clone(), (e, s)));
-            member_replace.insert((e, s), changed);
+            member_files.insert((e, s), changed);
         }
     }
     let mut files: Vec<_> = std::fs::read_dir(dir)
@@ -289,8 +303,11 @@ pub fn from_folder(
         if folders.contains_key(&name) {
             // derived from its members: judged above when they changed
             if new == now {
-                report.unchanged += 1;
-            } else if !member_replace.contains_key(&(e, s))
+                // an entry whose members change is not unchanged
+                if !member_files.contains_key(&(e, s)) {
+                    report.unchanged += 1;
+                }
+            } else if !member_files.contains_key(&(e, s))
                 && !report.refused.iter().any(|(n, _)| *n == name)
             {
                 let why = format!(
@@ -315,14 +332,35 @@ pub fn from_folder(
     }
     drop(r);
     report.changes.sort();
-    if apply && report.refused.is_empty() && !(replace.is_empty() && member_replace.is_empty()) {
+    if apply && report.refused.is_empty() && !(replace.is_empty() && member_files.is_empty()) {
+        let mut member_replace: BTreeMap<(usize, usize), BTreeMap<usize, Vec<u8>>> =
+            BTreeMap::new();
+        for (at, files) in &member_files {
+            let mut bytes = BTreeMap::new();
+            for (m, f) in files {
+                bytes.insert(
+                    *m,
+                    std::fs::read(f).with_context(|| f.display().to_string())?,
+                );
+            }
+            member_replace.insert(*at, bytes);
+        }
         report.written = write_many_members(root, path, &replace, &member_replace)?;
-        // the entry files of the folder follow the archive (best effort)
+        // the archive is written: the entry files whose packs changed through their members
+        // follow it, so the folder still matches (never through a link)
         for (name, (e, s)) in refresh {
-            if let Ok((r2, g2)) = open(root, path)
-                && let Ok(bytes) = read_all(r2, &g2, e, s)
-            {
-                let _ = std::fs::write(dir.join(name), bytes);
+            let file = dir.join(&name);
+            let done = (|| -> Result<()> {
+                if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file()) {
+                    bail!("it is not a plain file in the folder");
+                }
+                let (r2, g2) = open(root, path)?;
+                std::fs::write(&file, read_all(r2, &g2, e, s)?)?;
+                Ok(())
+            })();
+            match done {
+                Ok(()) => report.refreshed += 1,
+                Err(err) => report.refresh_failed.push((name, format!("{err:#}"))),
             }
         }
     }
@@ -438,6 +476,43 @@ mod tests {
         std::fs::write(folder.join("0000"), b"other").unwrap();
         let held = from_folder(root, GARC, &folder, true, &cancel).unwrap();
         assert_eq!((held.refused.len(), held.written), (1, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_entry_file_is_refreshed_only_after_a_write_and_never_through_a_link() {
+        use citrustool_archive::testing::pack_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let full = root.join(GARC);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(
+            &full,
+            garc_bytes(0x0400, 4, &[one(pack_bytes(b"PC", 4, &[b"aaaa", b"bbbb"]))]),
+        )
+        .unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("f");
+        let cancel = Cancel::default();
+        to_folder(root, GARC, &folder, true, &cancel).unwrap();
+        // a dry run refreshes nothing
+        std::fs::write(folder.join("0000.members/1"), b"BBBB").unwrap();
+        let dry = from_folder(root, GARC, &folder, false, &cancel).unwrap();
+        assert_eq!(
+            (dry.refreshed, dry.members_unchanged, dry.unchanged),
+            (0, 1, 0)
+        );
+        // the entry file is a link: it is left alone and the failure is said
+        let kept = out.path().join("kept");
+        std::fs::rename(folder.join("0000"), &kept).unwrap();
+        std::os::unix::fs::symlink(&kept, folder.join("0000")).unwrap();
+        let before = std::fs::read(&kept).unwrap();
+        let done = from_folder(root, GARC, &folder, true, &cancel).unwrap();
+        assert_eq!(
+            (done.written, done.refreshed, done.refresh_failed.len()),
+            (1, 0, 1)
+        );
+        assert_eq!(std::fs::read(&kept).unwrap(), before);
     }
 
     #[test]

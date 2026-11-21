@@ -436,3 +436,23 @@ fn errors_name_the_users_file() {
         .failure()
         .stderr(predicate::str::contains("archive.garc").not());
 }
+
+#[test]
+fn the_report_counts_pack_members_apart() {
+    let (d, file, out) = pack_garc();
+    std::fs::write(out.join("0000.members/1"), b"BBBB").unwrap();
+    let built = d.path().join("b.garc");
+    run(&[Path::new("build"), &out, &file, Path::new("--dry-run")])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Would change 0 files, 1 pack member, 2 unchanged",
+        ));
+    run(&[Path::new("build"), &out, &file, Path::new("-o"), &built])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Changed 0 files, 1 pack member, 2 unchanged",
+        ))
+        .stdout(predicate::str::contains("Refreshed 1 entry file"));
+}

@@ -93,12 +93,7 @@ impl Target {
             return err;
         }
         let staged = self.root.join(STAGED).display().to_string();
-        anyhow::anyhow!(
-            "{}",
-            format!("{err:#}")
-                .replace(&staged, shown)
-                .replace(STAGED, shown)
-        )
+        anyhow::anyhow!("{}", format!("{err:#}").replace(&staged, shown))
     }
 
     /// Where a change goes: none for a project (its file is changed), the chosen file for a
@@ -141,8 +136,18 @@ impl Target {
             return std::fs::rename(&from, &to).with_context(|| to.display().to_string());
         }
         // never replaces a file that appeared meanwhile: a link cannot take an existing name
-        if changed && std::fs::hard_link(&from, &to).is_ok() {
-            return Ok(());
+        if std::fs::symlink_metadata(&to).is_ok() {
+            bail!("{} exists already: choose a new file", to.display());
+        }
+        if changed {
+            match std::fs::hard_link(&from, &to) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    bail!("{} exists already: choose a new file", to.display())
+                }
+                // another file system, or one without links: a copy then
+                Err(_) => {}
+            }
         }
         let name = to
             .file_name()
@@ -205,7 +210,7 @@ fn list_inner(target: &Target) -> Result<String> {
             .unwrap_or_else(|| "-".into());
         // sub-files past the size every tool refuses are not read just for the mark
         let packed = size <= MAX_MEMBER
-            && lz11::is_lz11(&read_sub(&mut file, &read.garc, e, s)?)
+            && is_packed(&mut file, &read.garc, e, s)?
             && !what.starts_with("LZ11");
         let packed = if packed { ", LZ11" } else { "" };
         out.push_str(&format!("{name:<10} {size:>10} bytes  {what}{packed}\n"));
@@ -223,6 +228,26 @@ fn list_inner(target: &Target) -> Result<String> {
         out.push_str(&format!("{problem}\n"));
     }
     Ok(out)
+}
+
+/// Whether the sub-file reads as LZ11: only its first byte is read, and the whole sub-file only
+/// when that byte is the LZ11 marker (the strict check needs the whole stream).
+pub fn is_packed<R: io::Read + io::Seek>(
+    r: &mut R,
+    g: &citrustool_archive::Garc,
+    e: usize,
+    s: usize,
+) -> Result<bool> {
+    let Some(sub) = g.sub(e, s) else {
+        return Ok(false);
+    };
+    if sub.length == 0 {
+        return Ok(false);
+    }
+    r.seek(io::SeekFrom::Start(g.data_offset() + sub.start))?;
+    let mut first = [0u8; 1];
+    r.read_exact(&mut first)?;
+    Ok(first[0] == 0x11 && lz11::is_lz11(&read_sub(r, g, e, s)?))
 }
 
 pub fn run_list(file: &Path, project: Option<&Path>) -> Result<()> {
@@ -348,16 +373,36 @@ fn build_inner(
     for name in &report.changes {
         out.push_str(&format!("  {name}\n"));
     }
+    if report.refreshed > 0 {
+        out.push_str(&format!(
+            "Refreshed {} in the folder\n",
+            count(report.refreshed, "entry file", "entry files")
+        ));
+    }
+    for (name, why) in &report.refresh_failed {
+        out.push_str(&format!("could not refresh {name} in the folder: {why}\n"));
+    }
     Ok(out)
 }
 
 fn summary(r: &FolderImport, applied: bool) -> String {
     let verb = if applied { "Changed" } else { "Would change" };
-    format!(
-        "{verb} {}, {} unchanged\n",
-        count(r.changes.len(), "file", "files"),
-        r.unchanged
-    )
+    let members = r.changes.iter().filter(|c| c.contains("::")).count();
+    let mut line = format!(
+        "{verb} {}",
+        count(r.changes.len() - members, "file", "files")
+    );
+    if members > 0 {
+        line.push_str(&format!(
+            ", {}",
+            count(members, "pack member", "pack members")
+        ));
+    }
+    line.push_str(&format!(
+        ", {} unchanged",
+        r.unchanged + r.members_unchanged
+    ));
+    format!("{line}\n")
 }
 
 pub fn run_build(
@@ -370,4 +415,37 @@ pub fn run_build(
 ) -> Result<()> {
     let target = Target::open(file, project, output)?;
     print(build_archive(&target, dir, !dry_run, output, in_place)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use citrustool_archive::testing::garc_bytes;
+
+    /// A reader that counts the bytes it hands out.
+    struct Counting<R>(R, usize);
+    impl<R: io::Read> io::Read for Counting<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1 += n;
+            Ok(n)
+        }
+    }
+    impl<R: io::Seek> io::Seek for Counting<R> {
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    #[test]
+    fn the_lz11_mark_reads_only_the_first_byte_of_a_plain_entry() {
+        let big = vec![0u8; 1 << 20];
+        let packed = lz11::compress(&[7u8; 300]);
+        let bytes = garc_bytes(0x0400, 4, &[vec![(0, big, 0)], vec![(0, packed, 0)]]);
+        let g = citrustool_archive::read_tables(&mut io::Cursor::new(&bytes)).unwrap();
+        let mut r = Counting(io::Cursor::new(bytes), 0);
+        assert!(!is_packed(&mut r, &g, 0, 0).unwrap());
+        assert!(r.1 <= 16, "{} bytes read", r.1);
+        assert!(is_packed(&mut r, &g, 1, 0).unwrap());
+    }
 }
