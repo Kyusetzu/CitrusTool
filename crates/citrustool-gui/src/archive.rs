@@ -133,6 +133,18 @@ fn take_in(view: &mut FilesView, path: &str, arrived: Arrived) {
         problem,
         key,
     } = arrived;
+    // what the tools took of the archive before is taken again from what it holds now
+    let prefix = format!("{path}::");
+    let ours = |p: &String| p.starts_with(&prefix);
+    view.text_members.retain(|p, _| !ours(p));
+    for set in [
+        &mut view.texture_files,
+        &mut view.audio_files,
+        &mut view.model_files,
+        &mut view.support_files,
+    ] {
+        set.retain(|p| !ours(p));
+    }
     for (node, _) in flatten_all(&nodes) {
         route_one(view, node);
     }

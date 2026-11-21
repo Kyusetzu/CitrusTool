@@ -22,6 +22,50 @@ const WHAT: &str = "archive member";
 /// Where the first change of a GARC through its members keeps the archive, project-relative:
 /// one place for every tool, so an archive is kept once, as unpacked, whoever changes it.
 pub const ORIGINALS: &str = ".citrus/archive/original";
+/// Where the kind cache of archives lives, project-relative (kept by the front end).
+pub const KINDS: &str = ".citrus/archive-kinds";
+
+/// The archive state a kind cache text was made for: its `size`, `modified` (seconds) and
+/// `nanos` lines, as the front end writes them.
+pub fn cache_key(text: &str) -> Option<(u64, u64, u32)> {
+    let field = |name: &str| {
+        text.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == name).then(|| value.trim().to_string())
+        })
+    };
+    Some((
+        field("size")?.parse().ok()?,
+        field("modified")?.parse().ok()?,
+        field("nanos")?.parse().ok()?,
+    ))
+}
+
+/// The size and modified time of `path`, as a kind cache keys an archive.
+fn file_key(path: &Path) -> Option<(u64, u64, u32)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    Some((meta.len(), modified.as_secs(), modified.subsec_nanos()))
+}
+
+/// Before a write of the archive `file`: a kind cache made for another state of it (another
+/// program changed it since) is dropped, so the next read of its kinds reads every entry.
+fn drop_stale_kinds(root: &Path, file: &str) {
+    let Ok(cache) = safe_under(root, KINDS, &format!("{file}.toml")) else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&cache) else {
+        return;
+    };
+    if cache_key(&text) != file_key(&root.join(file)) {
+        let _ = std::fs::remove_file(&cache);
+    }
+}
+
 /// The largest member read or written (stored or unpacked), as the tools read files.
 pub const MAX_MEMBER: u64 = 64 << 20;
 
@@ -272,6 +316,7 @@ fn rewrite_one(
 pub fn write(root: &Path, address: &str, bytes: &[u8]) -> Result<bool, ArchiveError> {
     let a = parse(address)?;
     let full = checked(root, &a.file)?;
+    drop_stale_kinds(root, &a.file);
     let backup = kept(root, &a.file)?;
     if bytes.len() as u64 > MAX_MEMBER {
         return Err(refuse("the member would be larger than 64 MiB"));
@@ -308,6 +353,7 @@ pub fn write(root: &Path, address: &str, bytes: &[u8]) -> Result<bool, ArchiveEr
 pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     let a = parse(address)?;
     let full = checked(root, &a.file)?;
+    drop_stale_kinds(root, &a.file);
     let Some(backup) = first_original(root, &a.file)? else {
         return Ok(false);
     };
@@ -352,6 +398,7 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
 /// no GARC is kept for `file` (then the caller's own restore applies).
 pub fn restore_archive(root: &Path, file: &str) -> Result<bool, ArchiveError> {
     let full = checked(root, file)?;
+    drop_stale_kinds(root, file);
     let backup = kept(root, file)?;
     if !starts_as_garc(&backup) {
         return Ok(false);
@@ -483,6 +530,7 @@ pub fn write_many(
     replace: &BTreeMap<(usize, usize), Vec<u8>>,
 ) -> Result<usize, ArchiveError> {
     let full = checked(root, file)?;
+    drop_stale_kinds(root, file);
     let backup = kept(root, file)?;
     let (mut r, g) = open(&full)?;
     let mut stored_new = BTreeMap::new();

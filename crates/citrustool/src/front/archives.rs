@@ -16,7 +16,7 @@ use crate::front::files::{FileNode, FileState};
 use crate::front::kinds::{Category, FileKind, detect_bytes, known_format};
 
 /// Where the kind cache lives, below the project.
-pub const KINDS: &str = ".citrus/archive-kinds";
+pub const KINDS: &str = citrustool_archive::members::KINDS;
 
 /// How much of an entry (or a member) the kind test looks at, at most, as for a project file.
 const HEAD: usize = 64 * 1024;
@@ -1437,6 +1437,46 @@ mod tests {
         // no cache: nothing to update
         std::fs::remove_dir_all(project.join(KINDS)).unwrap();
         assert!(!kinds_after_write(&project, GARC, key, &[(2, 0)]).unwrap());
+    }
+
+    #[test]
+    fn another_program_then_a_member_save_reads_everything_again() {
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[one(msbt()), one(cstm()), one(b"plain".to_vec())],
+        );
+        let (_f, project) = project_with(&garc);
+        archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+        let seen = kinds_key(&project, GARC).unwrap();
+        // another program puts a stream into entry 0 (the cache is left as it was)
+        let other = garc_bytes(
+            0x0400,
+            4,
+            &[one(cstm()), one(cstm()), one(b"plain".to_vec())],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(project.join(GARC), other).unwrap();
+        // then a member save: the cache no longer belongs to the archive and goes
+        citrustool_archive::members::write(&project, &format!("{GARC}::0002"), b"other").unwrap();
+        assert!(!kinds_after_write(&project, GARC, seen, &[(2, 0)]).unwrap());
+        let read = archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+        assert_eq!(
+            read.kinds.entries[0][0].kind.as_ref().map(|k| k.format),
+            Some("BCSTM"),
+            "a full read"
+        );
+    }
+
+    #[test]
+    fn the_archive_crate_reads_the_cache_key() {
+        let kinds = ArchiveKinds::default();
+        let text = encode((12, 34, 56), &kinds).unwrap();
+        assert_eq!(
+            citrustool_archive::members::cache_key(&text),
+            Some((12, 34, 56))
+        );
+        assert_eq!(KINDS, citrustool_archive::members::KINDS);
     }
 
     #[test]

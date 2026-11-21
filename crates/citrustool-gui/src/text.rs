@@ -347,6 +347,12 @@ pub struct TextPane {
     pub text: TextProject,
     /// The text files by project-relative path.
     pub entries: BTreeMap<String, TextEntry>,
+    /// What the archives' message entries were last listed for (files view, archive reads,
+    /// entries): listed again only when it changes.
+    pub members_key: Option<(Option<std::time::SystemTime>, u64, usize)>,
+    /// How often the archives' message entries were listed (tests count it).
+    #[cfg(test)]
+    pub members_added: usize,
     pub open: Option<OpenFile>,
     /// A file chosen while the open one has unsaved edits: waiting for Save, Discard or Cancel.
     pub leave: Option<String>,
@@ -805,6 +811,9 @@ impl TextPane {
             checked_messages: 0,
             #[cfg(test)]
             counted_messages: 0,
+            #[cfg(test)]
+            members_added: 0,
+            members_key: None,
         };
         pane.text.index_in_background();
         pane.refresh_entries();
@@ -824,6 +833,10 @@ impl TextPane {
     /// Lists the MSBT entries of GARC archives (address, size, changed) as message files, so
     /// CitrusTool-Text opens them; the profile's classes match file names, which entries lack.
     pub fn add_members(&mut self, members: &BTreeMap<String, (u64, bool)>) {
+        #[cfg(test)]
+        {
+            self.members_added += 1;
+        }
         let Some(class) = self.text.profile.class("messages").cloned() else {
             return;
         };

@@ -1300,6 +1300,53 @@ mod tests {
     }
 
     #[test]
+    fn text_members_are_listed_once_and_moves_land_on_the_entry() {
+        let f = garc_fixture(&text_and_sound_garc());
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        get(&h, "0000").click();
+        settle(&mut h);
+        let added = h.state().texts[0].members_added;
+        assert!(added > 0);
+        h.run_steps(5);
+        assert_eq!(h.state().texts[0].members_added, added, "not every frame");
+        // the text pane moves to the entry (a search hit, a leave answer): the entry, not the
+        // archive row, is selected
+        get(&h, "0001").click();
+        settle(&mut h);
+        h.state_mut().texts[0].moved = Some(at("0000"));
+        h.run();
+        h.run();
+        assert_eq!(
+            h.state().files.as_ref().unwrap().selected.as_deref(),
+            Some(at("0000").as_str())
+        );
+    }
+
+    #[test]
+    fn a_read_drops_text_members_the_archive_no_longer_holds() {
+        let f = garc_fixture(&sample_garc());
+        let mut h = files(state_at(&f, "project/"));
+        h.state_mut()
+            .files
+            .as_mut()
+            .unwrap()
+            .text_members
+            .insert(at("0002"), (8, false));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        assert!(
+            !h.state()
+                .files
+                .as_ref()
+                .unwrap()
+                .text_members
+                .contains_key(&at("0002"))
+        );
+    }
+
+    #[test]
     fn a_read_that_stops_is_not_asked_again() {
         let f = garc_fixture(&sample_garc());
         let mut h = files(state_at(&f, "project/"));

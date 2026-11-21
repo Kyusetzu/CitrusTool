@@ -68,8 +68,12 @@ pub(super) fn sync_text(ui: &Ui, state: &mut GuiState, project: &std::path::Path
         state.files.as_mut(),
     ) && let Some(path) = pane.pending_select.take().or_else(|| pane.moved.take())
     {
-        // a file inside an archive shows under its archive
-        if let Some((archive, _)) = path.split_once(citrustool_text::project::IN_ARCHIVE) {
+        // an entry of a GARC is a row of its own; a file inside another archive (a DARC's
+        // member) shows under its archive
+        let garc_entry = crate::archive::written_in(&view.archives, &path).is_some();
+        if garc_entry {
+            view.selected = Some(path);
+        } else if let Some((archive, _)) = path.split_once(citrustool_text::project::IN_ARCHIVE) {
             view.selected = Some(archive.to_string());
             pane.member = Some(path.clone());
             pane.archive_text = true;
@@ -77,13 +81,17 @@ pub(super) fn sync_text(ui: &Ui, state: &mut GuiState, project: &std::path::Path
             view.selected = Some(path);
         }
     }
-    // the MSBT entries of archives are message files too
+    // the MSBT entries of archives are message files too: listed when the files, the archive
+    // reads or the pane's own list changed
+    let generation = state.archives_generation;
     if let (Some(pane), Some(view)) = (
         state.texts.iter_mut().find(|t| t.project == project),
         state.files.as_ref(),
     ) && !view.text_members.is_empty()
+        && pane.members_key != Some((view.stamp, generation, pane.entries.len()))
     {
         pane.add_members(&view.text_members);
+        pane.members_key = Some((view.stamp, generation, pane.entries.len()));
     }
     // a file the text pane saved is changed now
     let saved = state
