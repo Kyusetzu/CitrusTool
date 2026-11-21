@@ -593,7 +593,7 @@ impl TextProject {
         let target = self.inside(&self.root.join(container), path)?;
         let current = read_bounded(&target, MAX_ARCHIVE)?;
         let backup = self.inside(&self.root.join(ORIGINALS).join(container), path)?;
-        if !backup.is_file() {
+        if members::original_of(&self.root, container, &[ORIGINALS])?.is_none() {
             write(&backup, &current, false)?;
         }
         // what could not be read again must not be written

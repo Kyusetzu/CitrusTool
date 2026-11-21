@@ -62,25 +62,74 @@ fn checked(root: &Path, file: &str) -> Result<PathBuf, ArchiveError> {
     Ok(full)
 }
 
-/// Where the archive `file` is kept under [`ORIGINALS`], refused unless that stays inside the
-/// project: no link on the way out of it (the nearest part that exists decides).
+/// Where the archive `file` is kept under [`ORIGINALS`] (see [`safe_under`]).
 fn kept(root: &Path, file: &str) -> Result<PathBuf, ArchiveError> {
-    let backup = checked(&root.join(ORIGINALS), file)?;
+    safe_under(root, ORIGINALS, file)
+}
+
+/// `root/base/file`, refused unless it stays inside the project: no link on the way that leads
+/// out of it or nowhere (a dangling one), the nearest part that exists deciding where it leads.
+fn safe_under(root: &Path, base: &str, file: &str) -> Result<PathBuf, ArchiveError> {
+    let path = checked(&root.join(base), file)?;
     let outside = || {
         refuse(format!(
             "the original of {file} would be kept outside the project"
         ))
     };
-    let existing = backup
-        .ancestors()
-        .find(|a| a.exists())
-        .ok_or_else(outside)?;
+    for part in path.ancestors().take_while(|a| *a != root) {
+        let link = std::fs::symlink_metadata(part).is_ok_and(|m| m.file_type().is_symlink());
+        if link && std::fs::metadata(part).is_err() {
+            return Err(outside());
+        }
+    }
+    let existing = path.ancestors().find(|a| a.exists()).ok_or_else(outside)?;
     let real = std::fs::canonicalize(existing).map_err(|_| outside())?;
     let base = std::fs::canonicalize(root).map_err(|_| outside())?;
     if !real.starts_with(base) {
         return Err(outside());
     }
-    Ok(backup)
+    Ok(path)
+}
+
+/// The folders (project-relative) where the tools keep their originals of whole files:
+/// `.citrus/<tool>/original`, the shared one of [`ORIGINALS`] aside.
+pub fn tool_originals(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root.join(".citrus")) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| format!(".citrus/{}/original", e.file_name().to_string_lossy()))
+        .filter(|base| base != ORIGINALS && root.join(base).is_dir())
+        .collect();
+    out.sort();
+    out
+}
+
+/// The one original kept of the file `file`: the archive's from member changes ([`ORIGINALS`]),
+/// else a tool's whole-file backup in one of `tool_backups` (project-relative folders). A GARC has
+/// at most one, the first made: a member write keeps none while a tool's backup exists, and a
+/// tool's whole-file save should keep none while this finds one.
+pub fn original_of(
+    root: &Path,
+    file: &str,
+    tool_backups: &[&str],
+) -> Result<Option<PathBuf>, ArchiveError> {
+    for base in std::iter::once(ORIGINALS).chain(tool_backups.iter().copied()) {
+        let path = safe_under(root, base, file)?;
+        if path.is_file() {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// [`original_of`] over every tool's folder.
+fn first_original(root: &Path, file: &str) -> Result<Option<PathBuf>, ArchiveError> {
+    let tools = tool_originals(root);
+    let tools: Vec<&str> = tools.iter().map(String::as_str).collect();
+    original_of(root, file, &tools)
 }
 
 fn parse(address: &str) -> Result<Address, ArchiveError> {
@@ -244,21 +293,24 @@ pub fn write(root: &Path, address: &str, bytes: &[u8]) -> Result<bool, ArchiveEr
         ));
     }
     let new = if lz { lz11::compress(&new) } else { new };
-    keep_original(&full, &backup)?;
+    // one original per archive: a tool's whole-file backup made earlier is the true one
+    if first_original(root, &a.file)?.is_none() {
+        keep_original(&full, &backup)?;
+    }
     rewrite_one(&full, r, &g, &a, new)?;
     Ok(true)
 }
 
-/// Puts the member at `address` back as kept under [`ORIGINALS`]; once every sub-file of
+/// Puts the member at `address` back from the archive's one original ([`original_of`]: kept
+/// under [`ORIGINALS`] or as a tool's whole-file backup); once every sub-file of
 /// the archive equals the kept one, the kept archive itself goes back in place (byte for byte,
 /// padding included) and is no longer kept. False when nothing was kept or nothing changes.
 pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     let a = parse(address)?;
     let full = checked(root, &a.file)?;
-    let backup = kept(root, &a.file)?;
-    if !backup.is_file() {
+    let Some(backup) = first_original(root, &a.file)? else {
         return Ok(false);
-    }
+    };
     let (mut br, bg) = open(&backup)?;
     let then_stored = stored(&mut br, &bg, &a)?;
     drop(br);
@@ -313,10 +365,9 @@ pub fn restore_archive(root: &Path, file: &str) -> Result<bool, ArchiveError> {
 pub fn changed(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     let a = parse(address)?;
     let full = checked(root, &a.file)?;
-    let backup = kept(root, &a.file)?;
-    if !backup.is_file() {
+    let Some(backup) = first_original(root, &a.file)? else {
         return Ok(false);
-    }
+    };
     let sub = |path: &Path| -> Result<Option<Vec<u8>>, ArchiveError> {
         let (mut r, g) = open(path)?;
         if g.sub(a.entry, a.sub).is_none() {
@@ -653,5 +704,18 @@ mod tests {
         // stored bytes differ (packed anew, the original is literal-only), the content does not
         assert!(!changed(root, &at("0001")).unwrap());
         assert!(!changed(root, &at("0001::0")).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_on_the_way_to_the_kept_archive_is_refused() {
+        let dir = project();
+        let root = dir.path();
+        let outside = tempfile::tempdir().unwrap();
+        let gone = outside.path().join("not-yet");
+        std::os::unix::fs::symlink(&gone, root.join(".citrus")).unwrap();
+        assert!(write(root, &at("0000"), b"changed").is_err());
+        assert!(!gone.exists(), "nothing made through the link");
+        assert_eq!(read(root, &at("0000")).unwrap(), b"plain entry");
     }
 }

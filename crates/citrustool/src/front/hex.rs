@@ -171,7 +171,7 @@ pub fn save(root: &Path, path: &str, offset: usize, new: &[u8]) -> Result<bool> 
         return Ok(false);
     }
     let backup = root.join(ORIGINALS).join(path);
-    if !backup.is_file() {
+    if members::original_of(root, path, &[ORIGINALS])?.is_none() {
         write(&backup, &bytes, false)?;
     }
     write(&full, &out, true)?;
@@ -386,6 +386,59 @@ mod tests {
             assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), garc);
             assert!(!dir.path().join(ORIGINALS).join(file).exists());
             assert!(!dir.path().join(members::ORIGINALS).join(file).exists());
+        }
+    }
+
+    /// Edits a GARC through a member and as a whole file, in either order: one original is kept
+    /// (the first one made), and restore or undo, by the whole file or by the member, gives the
+    /// archive as unpacked with nothing left.
+    #[test]
+    fn one_original_per_archive_in_either_order() {
+        use citrustool_archive::testing::garc_bytes;
+        for member_first in [true, false] {
+            for how in ["restore", "undo", "member"] {
+                let dir = project();
+                let file = "0000/romfs/a/0/0/0";
+                let member = format!("{file}::0000");
+                std::fs::create_dir_all(dir.path().join("0000/romfs/a/0/0")).unwrap();
+                let garc = garc_bytes(0x0400, 4, &[vec![(0, b"plain".to_vec(), 0)]]);
+                std::fs::write(dir.path().join(file), &garc).unwrap();
+                let last = garc.len() - 1;
+                if member_first {
+                    assert!(save(dir.path(), &member, 0, b"P").unwrap());
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    assert!(save(dir.path(), file, last, &[0x42]).unwrap());
+                } else {
+                    assert!(save(dir.path(), file, last, &[0x42]).unwrap());
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    assert!(save(dir.path(), &member, 0, b"P").unwrap());
+                }
+                let kept = [
+                    dir.path().join(ORIGINALS).join(file),
+                    dir.path().join(members::ORIGINALS).join(file),
+                ];
+                let held: Vec<_> = kept.iter().filter(|k| k.is_file()).collect();
+                assert_eq!(held.len(), 1, "member first {member_first}");
+                assert_eq!(std::fs::read(held[0]).unwrap(), garc, "the true original");
+                match how {
+                    "restore" => assert!(restore(dir.path(), file).unwrap()),
+                    "undo" => {
+                        crate::front::undo::undo_change(dir.path(), file).unwrap();
+                    }
+                    _ => {
+                        // the member back first, then what the whole-file edit left
+                        restore(dir.path(), &member).unwrap();
+                        restore(dir.path(), file).unwrap();
+                    }
+                }
+                let case = format!("member first {member_first}, {how}");
+                assert_eq!(
+                    std::fs::read(dir.path().join(file)).unwrap(),
+                    garc,
+                    "{case}"
+                );
+                assert!(kept.iter().all(|k| !k.exists()), "{case}");
+            }
         }
     }
 }

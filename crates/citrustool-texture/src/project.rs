@@ -1057,7 +1057,7 @@ impl TextureProject {
             return Ok(members::write(&self.root, path, &out)?);
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
-        if !backup.is_file() {
+        if members::original_of(&self.root, path, &[ORIGINALS])?.is_none() {
             write(&backup, bytes, false)?;
         }
         write(&self.inside(&self.root.join(path), path)?, out, true)?;

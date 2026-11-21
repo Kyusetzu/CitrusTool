@@ -502,7 +502,7 @@ impl ModelProject {
         }
         let target = self.inside(&self.root.join(path), path)?;
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
-        if !backup.is_file() {
+        if members::original_of(&self.root, path, &[ORIGINALS])?.is_none() {
             self.write_file(&backup, &read_bounded(&target)?, false)?;
         }
         self.write_file(&target, bytes, true)?;
@@ -621,7 +621,7 @@ impl ModelProject {
             )));
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
-        if !backup.is_file() {
+        if members::original_of(&self.root, path, &[ORIGINALS])?.is_none() {
             self.write_file(&backup, &raw, false)?;
         }
         self.write_file(&target, &out, true)
