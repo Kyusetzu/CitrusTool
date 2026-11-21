@@ -25,7 +25,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         .files
         .as_ref()
         .filter(|f| Some(&f.project) == project.as_ref())
-        .map(|f| f.texture_files.len());
+        .map(|f| f.own_files(&f.texture_files));
     let mut run = false;
     let mut apply = false;
     let card = &mut state.texture_card;

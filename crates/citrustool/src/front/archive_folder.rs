@@ -80,6 +80,14 @@ fn plain(stored: Vec<u8>) -> Result<(Vec<u8>, bool)> {
 /// its plain bytes. Returns how many files were written.
 pub fn to_folder(root: &Path, path: &str, out: &Path, cancel: &Cancel) -> Result<usize> {
     let (mut r, g) = open(root, path)?;
+    let names = entry_names(&g);
+    // refused before anything is written: no half folder
+    if let Some((name, _)) = names
+        .iter()
+        .find(|(_, (e, s))| g.sub(*e, *s).is_some_and(|sub| sub.length > MAX_MEMBER))
+    {
+        bail!("entry {name} is larger than 64 MiB");
+    }
     if out.exists() {
         if citrus_core::output::lies_inside(root, out)? {
             bail!(
@@ -104,13 +112,9 @@ pub fn to_folder(root: &Path, path: &str, out: &Path, cancel: &Cancel) -> Result
         }
     }
     let mut written = 0;
-    for (name, (e, s)) in entry_names(&g) {
+    for (name, (e, s)) in names {
         if cancel.is_cancelled() {
             return Err(cancelled());
-        }
-        let length = g.sub(e, s).map_or(0, |sub| sub.length);
-        if length > MAX_MEMBER {
-            bail!("entry {name} is larger than 64 MiB");
         }
         let (bytes, _) = plain(read_sub(&mut r, &g, e, s)?)?;
         std::fs::write(out.join(&name), bytes).with_context(|| name.clone())?;

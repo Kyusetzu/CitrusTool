@@ -322,6 +322,20 @@ pub struct FilesView {
     pub archive_problems: std::collections::BTreeMap<String, String>,
 }
 
+impl FilesView {
+    /// How many of `set` are files of the project, not entries of its archives (the tool sets
+    /// take the entries too, so the explorer opens them in their tool; the cards work on files).
+    pub fn own_files(&self, set: &std::collections::BTreeSet<String>) -> usize {
+        set.iter()
+            .filter(|path| {
+                !path
+                    .split_once("::")
+                    .is_some_and(|(file, _)| self.archives.iter().any(|a| a == file))
+            })
+            .count()
+    }
+}
+
 /// What the explorer's tree was filtered for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExplorerKey {

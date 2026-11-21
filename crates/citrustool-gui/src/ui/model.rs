@@ -42,7 +42,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         .files
         .as_ref()
         .filter(|f| Some(&f.project) == project.as_ref())
-        .map(|f| f.model_files.len());
+        .map(|f| f.own_files(&f.model_files));
     let mut run = false;
     let card = &mut state.model_card;
     card_frame(ui, p, |ui| {

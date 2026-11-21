@@ -14,6 +14,9 @@ use citrustool::front::kinds::Category;
 
 use crate::state::{FilesView, GuiState, Status};
 
+/// How many archives have their kinds read at the same time.
+const READS_AT_ONCE: usize = 2;
+
 /// What a read of an archive's kinds hands back: its entries, and what could not be read.
 #[derive(Debug)]
 pub struct Arrived {
@@ -34,9 +37,9 @@ pub fn read_entries(project: &std::path::Path, path: &str) -> Result<Arrived, St
     let (mut nodes, read) = citrustool::front::archives::expand(project, path, &Cancel::default())
         .map_err(|e| format!("{e:#}"))?;
     citrustool::front::archives::mark_changed(project, path, &mut nodes);
-    let problem = read.kinds.problem(path).or(read
-        .not_cached
-        .map(|why| format!("the kinds are not kept for next time: {why}")));
+    // a cache that could not be written (a read-only project) is no problem of the entries:
+    // the next unfold reads them again
+    let problem = read.kinds.problem(path);
     Ok(Arrived { nodes, problem })
 }
 
@@ -164,6 +167,11 @@ impl GuiState {
             .get(path)
             .is_some_and(|r| r.project == project && r.stamp == stamp)
         {
+            return;
+        }
+        // a search unfolds every archive it matches: a few reads at a time, the rest are asked
+        // for again once one ends
+        if self.archive_reads.len() >= READS_AT_ONCE {
             return;
         }
         let (tx, rx) = mpsc::channel();

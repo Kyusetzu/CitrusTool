@@ -95,8 +95,10 @@ pub(super) fn archive_row(
     });
     rows.visible.borrow_mut()[slot] = name.id;
     hold_arrows(ui, &name);
+    // only an archive in view asks: a search can unfold hundreds
     if open
         && !reading
+        && ui.is_rect_visible(name.rect)
         && !rows.archives.kinds_read.contains(&node.path)
         && !rows.archives.wants.borrow().contains(&node.path)
     {
@@ -905,6 +907,106 @@ mod tests {
         h.run();
         h.run();
         assert!(get(&h, "0059").accesskit_node().is_focused());
+    }
+
+    /// Every kind routed to a tool opens there: no "cannot be read", not the hex editor.
+    #[test]
+    fn every_routed_kind_opens_in_its_tool() {
+        use citrustool::front::path::View;
+        use citrustool_audio::testing::{cstm_bytes, cwar_bytes, tone};
+        use citrustool_texture::pica::Format;
+        use citrustool_texture::testing::{clim_bytes, font_bytes, ptcl_bytes};
+        let wave = citrustool_audio::cwav::write(
+            0x0201_0000,
+            16_000,
+            &[tone(800, 16_000, 300.0, 9000.0)],
+            None,
+        )
+        .unwrap();
+        let kinds: Vec<(Vec<u8>, View)> = vec![
+            (clim_bytes(8, 8, Format::Rgba8), View::Texture),
+            (font_bytes(0x20), View::Texture),
+            (ptcl_bytes(), View::Texture),
+            (
+                cstm_bytes(&[tone(800, 16_000, 300.0, 9000.0)], 16_000, None, None),
+                View::Audio,
+            ),
+            (wave.clone(), View::Audio),
+            (cwar_bytes(&[wave.clone(), wave]), View::Audio),
+            (citrustool_model::testing::cgfx_animated(), View::Model),
+            (
+                citrustool_model::testing::cgfx_textures_only(),
+                View::Texture,
+            ),
+        ];
+        let entries: Vec<Vec<SubSpec>> = kinds.iter().map(|(b, _)| one(b.clone())).collect();
+        let f = garc_fixture(&garc_bytes(0x0400, 4, &entries));
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        // the cards count the project's files, not the entries routed to their tools
+        let view = h.state().files.as_ref().unwrap();
+        assert!(!view.texture_files.is_empty() && !view.audio_files.is_empty());
+        assert_eq!(view.own_files(&view.texture_files), 0);
+        assert_eq!(view.own_files(&view.audio_files), 0);
+        for (i, (_, want)) in kinds.iter().enumerate() {
+            let name = format!("{i:04}");
+            get(&h, &name).click();
+            settle(&mut h);
+            let open = h.state().open.clone().unwrap();
+            let (view, _) = super::super::single::mode_at(h.state(), &open.project, &at(&name));
+            assert_eq!(view, *want, "{name}");
+            assert!(h.state().hex.is_none(), "{name} is not in the hex editor");
+            assert!(
+                h.query_all_by_label_contains("cannot be read")
+                    .next()
+                    .is_none(),
+                "{name} reads in its tool"
+            );
+            let st = h.state();
+            let failed = st
+                .texture_panes
+                .iter()
+                .map(|t| &t.load_error)
+                .chain(st.audio_panes.iter().map(|t| &t.load_error))
+                .chain(st.model_panes.iter().map(|t| &t.load_error))
+                .any(|e| e.as_ref().is_some_and(|(path, _)| *path == at(&name)));
+            assert!(!failed, "{name}: a tool failed to read it");
+        }
+    }
+
+    #[test]
+    fn a_search_reads_a_few_archives_at_a_time() {
+        let f = citrustool::front::testing::fixture();
+        let garc = sample_garc();
+        for n in 0..6 {
+            let file = f.dir.path().join(format!("project/0000/romfs/arc/{n}"));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, &garc).unwrap();
+        }
+        let mut state = state_at(&f, "project/");
+        state.archive_threads = true;
+        state
+            .archive_pause
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut h = harness_sized(state, 0.25, egui::vec2(1440.0, 900.0));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        // every archive matches and unfolds
+        h.state_mut().explorer_query = "arc".into();
+        h.run_steps(6);
+        let reading = h.state().archive_reads.len();
+        assert!((1..=2).contains(&reading), "{reading} reads at once");
+        h.state()
+            .archive_pause
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        settle(&mut h);
+        h.run_steps(4);
+        settle(&mut h);
+        // the others in turn, as far as they are in view
+        let read = h.state().files.as_ref().unwrap().kinds_read.len();
+        assert!((3..=6).contains(&read), "{read} read");
+        assert!(h.state().archive_reads.is_empty());
     }
 
     /// The explorer with the archive unfolded (a pack open, an entry changed, the model entry
