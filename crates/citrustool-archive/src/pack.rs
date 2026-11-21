@@ -40,8 +40,16 @@ fn table_end(count: usize) -> usize {
 
 /// `b` read as a pack, or `None` when it is not one (anything not fitting the layout exactly).
 pub fn pack(b: &[u8]) -> Option<Pack> {
+    pack_head(b, b.len())
+}
+
+/// The pack whose first bytes are `head` and whose whole length is `len`, or `None` when it is
+/// not one: [`pack`] for a file only partly read (or partly unpacked). `head` must hold the
+/// offset table; nothing after it is looked at.
+pub fn pack_head(head: &[u8], len: usize) -> Option<Pack> {
+    let b = head;
     let magic = [*b.first()?, *b.get(1)?];
-    if !magic.iter().all(u8::is_ascii_uppercase) || b.len() < 4 {
+    if !magic.iter().all(u8::is_ascii_uppercase) || b.len() < 4 || len < b.len() {
         return None;
     }
     let count = usize::from(u16::from_le_bytes([b[2], b[3]]));
@@ -50,7 +58,7 @@ pub fn pack(b: &[u8]) -> Option<Pack> {
         return None;
     }
     let offsets: Vec<usize> = (0..=count).map(|i| u32_at(b, 4 + 4 * i)).collect();
-    if offsets.windows(2).any(|w| w[0] > w[1]) || offsets[count] != b.len() {
+    if offsets.windows(2).any(|w| w[0] > w[1]) || offsets[count] != len {
         return None;
     }
     let members: Vec<Range<usize>> = offsets.windows(2).map(|w| w[0]..w[1]).collect();
@@ -113,6 +121,15 @@ pub fn rebuild_pack(b: &[u8], p: &Pack, replace: &BTreeMap<usize, Vec<u8>>) -> V
 mod tests {
     use super::*;
     use crate::testing::pack_bytes;
+
+    #[test]
+    fn pack_from_its_head() {
+        let b = pack_bytes(b"AD", 0x80, &[&[7u8; 300], b"x"]);
+        let whole = pack(&b).unwrap();
+        assert_eq!(pack_head(&b[..16], b.len()), Some(whole));
+        assert_eq!(pack_head(&b[..16], b.len() + 1), None);
+        assert_eq!(pack_head(&b[..8], b.len()), None);
+    }
 
     #[test]
     fn pack_round_trip() {

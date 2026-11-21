@@ -13,6 +13,7 @@ test-support = ["citrus-core/test-support"]
 tempfile.workspace = true
 anyhow.workspace = true
 citrus-core.workspace = true
+citrustool-archive.workspace = true
 citrustool-text.workspace = true
 citrustool-texture.workspace = true
 citrustool-audio.workspace = true
@@ -30,6 +31,7 @@ libc.workspace = true
 ctrlc.workspace = true
 
 [dev-dependencies]
+citrustool-archive = { workspace = true, features = ["test-support"] }
 citrustool-text = { workspace = true, features = ["test-support"] }
 citrustool-texture = { workspace = true, features = ["test-support"] }
 citrustool-audio = { workspace = true, features = ["test-support"] }

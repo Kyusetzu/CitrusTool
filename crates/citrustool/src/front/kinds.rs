@@ -153,6 +153,7 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8]) -> Option<FileKind> {
         b"DVLB" => FileKind::new(Category::Shader, "SHBIN"),
         b"SPBD" => FileKind::new(Category::Effect, "PTCL"),
         b"Yaz0" => FileKind::new(Category::Compressed, "Yaz0"),
+        b"CRAG" => garc(head),
         _ => match (tail.get(..4), ext) {
             (Some(b"CLIM"), _) => FileKind::new(Category::Texture, "BCLIM"),
             (Some(b"FLIM"), _) => FileKind::new(Category::Texture, "BFLIM"),
@@ -166,6 +167,61 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8]) -> Option<FileKind> {
         },
     };
     Some(kind)
+}
+
+/// Every format [`detect_bytes`] and the archive readers name, to read a cached kind back.
+pub const FORMATS: &[&str] = &[
+    "NCCH",
+    "ExeFS code",
+    "CGFX",
+    "DARC",
+    "SARC",
+    "MSBT",
+    "MSBF",
+    "BCFNT",
+    "BFFNT",
+    "BCSTM",
+    "BCWAV",
+    "BCSAR",
+    "BCBNK",
+    "BCWAR",
+    "BCSEQ",
+    "BCGRP",
+    "BCWSD",
+    "BCH",
+    "SHBIN",
+    "PTCL",
+    "Yaz0",
+    "GARC",
+    "BCLIM",
+    "BFLIM",
+    "UMSBT",
+    "CTPK",
+    "CRO",
+    "CRS",
+    "CRR",
+    "LZ",
+    "LZ11",
+    "Pack",
+];
+
+/// The format named `name` as [`FileKind::format`] holds it, if this knows it.
+pub fn known_format(name: &str) -> Option<&'static str> {
+    FORMATS.iter().copied().find(|f| *f == name)
+}
+
+/// A GARC: its entry count (FATO, right after the header) as the detail.
+fn garc(head: &[u8]) -> FileKind {
+    let mut kind = FileKind::new(Category::Archive, "GARC");
+    let entries = (|| {
+        let fato = usize::try_from(u32_at(head, 4)?).ok()?;
+        (head.get(fato..fato.checked_add(4)?)? == b"OTAF").then_some(())?;
+        u16_at(head, fato + 8)
+    })();
+    if let Some(n) = entries {
+        kind.detail = counts(&[(u32::from(n), "entry", "entries")]).or(Some("empty".into()));
+    }
+    kind
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
@@ -348,6 +404,36 @@ mod tests {
             b.extend(0u32.to_le_bytes());
         }
         b
+    }
+
+    #[test]
+    fn garc_counts_its_entries() {
+        let b = citrustool_archive::testing::garc_bytes(
+            0x0400,
+            4,
+            &[vec![(0, b"a".to_vec(), 0)], vec![(0, b"b".to_vec(), 0)]],
+        );
+        let k = kind("0", &b).unwrap();
+        assert_eq!((k.category, k.format), (Category::Archive, "GARC"));
+        assert_eq!(k.detail.as_deref(), Some("2 entries"));
+        assert_eq!(known_format(k.format), Some("GARC"));
+        assert_eq!(kind("0", b"CRAG").unwrap().detail, None);
+    }
+
+    #[test]
+    fn known_formats_cover_detection() {
+        for head in [
+            &b"MsgStdBn"[..],
+            b"CSTM",
+            b"BCH\0",
+            b"DVLB",
+            b"SPBD",
+            b"CFNT",
+        ] {
+            let k = kind("x", head).unwrap();
+            assert_eq!(known_format(k.format), Some(k.format));
+        }
+        assert_eq!(known_format("nope"), None);
     }
 
     #[test]

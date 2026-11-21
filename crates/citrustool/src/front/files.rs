@@ -110,7 +110,25 @@ pub fn file_tree(project: &LoadedProject) -> Vec<FileNode> {
         let size = size_on_disk(&path);
         flat.push((path, FileState::Patch, size, None));
     }
-    tree_from(flat)
+    let mut tree = tree_from(flat);
+    attach_archives(root, &mut tree);
+    tree
+}
+
+/// Puts each GARC's entries below it (from its tables and the kind cache; no entry is read).
+fn attach_archives(root: &std::path::Path, nodes: &mut [FileNode]) {
+    for node in nodes {
+        if node.dir {
+            attach_archives(root, &mut node.children);
+        } else if is_garc(node) && node.state != FileState::Removed {
+            node.children = crate::front::archives::children(root, &node.path);
+        }
+    }
+}
+
+/// Whether `node` is a GARC archive (its entries are its children).
+pub fn is_garc(node: &FileNode) -> bool {
+    !node.dir && node.kind.as_ref().is_some_and(|k| k.format == "GARC")
 }
 
 /// A file of the tree before it is one: path, state, size, kind.
@@ -230,15 +248,15 @@ pub fn changed_count(tree: &[FileNode]) -> usize {
         .sum()
 }
 
-/// Every file of the tree (not folders), depth first.
+/// Every file of the tree (not folders), depth first; an archive's entries (and a pack's
+/// members) follow the file holding them.
 pub fn flatten(tree: &[FileNode]) -> Vec<&FileNode> {
     let mut out = Vec::new();
     for node in tree {
-        if node.dir {
-            out.extend(flatten(&node.children));
-        } else {
+        if !node.dir {
             out.push(node);
         }
+        out.extend(flatten(&node.children));
     }
     out
 }
@@ -264,7 +282,15 @@ pub fn filter_tree(tree: &[FileNode], query: &str, category: Option<Category>) -
                     || node.path.to_lowercase().contains(&query);
                 let cat_ok =
                     category.is_none_or(|c| node.kind.as_ref().map(|k| k.category) == Some(c));
-                (name_ok && cat_ok).then(|| node.clone())
+                if name_ok && cat_ok {
+                    return Some(node.clone());
+                }
+                // an archive stays when one of its entries matches, with those entries only
+                let children = filter_tree(&node.children, &query, category);
+                (!children.is_empty()).then(|| FileNode {
+                    children,
+                    ..node.clone()
+                })
             }
         })
         .collect()
@@ -367,6 +393,23 @@ mod tests {
         let files = flatten(&out);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "romfs/Gfx/Logo.bclim");
+    }
+
+    #[test]
+    fn archive_entries_flatten_and_filter() {
+        let mut garc = leaf("romfs/a/0", Some(Category::Archive));
+        garc.children = vec![
+            leaf("romfs/a/0::0000", Some(Category::Text)),
+            leaf("romfs/a/0::0001", Some(Category::Model)),
+        ];
+        let tree = vec![dir("romfs", vec![garc])];
+        let paths: Vec<&str> = flatten(&tree).iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(paths, ["romfs/a/0", "romfs/a/0::0000", "romfs/a/0::0001"]);
+        let models = filter_tree(&tree, "", Some(Category::Model));
+        let paths: Vec<&str> = flatten(&models).iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(paths, ["romfs/a/0", "romfs/a/0::0001"]);
+        let archives = filter_tree(&tree, "", Some(Category::Archive));
+        assert_eq!(flatten(&archives).len(), 3);
     }
 
     #[test]

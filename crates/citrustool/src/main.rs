@@ -133,6 +133,9 @@ enum Command {
         /// Only files changed since unpacking
         #[arg(long)]
         changed: bool,
+        /// Leave out the entries of GARC archives (their kinds are read and cached otherwise)
+        #[arg(long)]
+        no_archives: bool,
     },
     /// Decompress BLZ-compressed code (an ExeFS `.code`, ctrtool's "LZSS") into plain code
     Decompress {
@@ -1687,7 +1690,8 @@ fn main() -> ExitCode {
             project,
             kind,
             changed,
-        } => files_cmd::run_files(&project, kind.as_deref(), changed),
+            no_archives,
+        } => files_cmd::run_files(&project, kind.as_deref(), changed, !no_archives),
         Command::Decompress {
             input,
             output,

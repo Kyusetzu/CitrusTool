@@ -14,7 +14,7 @@ pub mod testing;
 
 pub use address::{Address, format, parse};
 pub use garc::{Entry, Garc, Sub, read_sub, read_tables, rewrite};
-pub use pack::{Pack, pack, rebuild_pack};
+pub use pack::{Pack, pack, pack_head, rebuild_pack};
 
 use thiserror::Error;
 
