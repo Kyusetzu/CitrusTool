@@ -383,8 +383,9 @@ impl GuiState {
         }
     }
 
-    /// The files of the archive `archive` of `project` open in a pane with edits not saved (a
-    /// model's shown edits, a layout's, an open text's, a sound's expert form): an
+    /// The files of the archive `archive` of `project` with edits not saved in a pane (a model's
+    /// shown edits, a layout's and its drafts, an open text, a flow or plain text and their
+    /// drafts, a sound's expert form, bytes typed in the hex editor and not written): an
     /// import into the archive lets go of them ([`GuiState::forget_archive`]), so Apply asks
     /// first.
     pub(crate) fn unsaved_in_archive(
@@ -426,10 +427,44 @@ impl GuiState {
             .filter_map(|p| p.open.as_ref())
             .filter(|o| o.form.is_some() && o.form != o.form_fresh)
             .map(|o| o.path.clone());
+        let layout_drafts = self
+            .layout_panes
+            .iter()
+            .filter(|p| p.project == project)
+            .flat_map(|p| p.drafts.keys().map(|(path, _)| path.clone()));
+        let flows = self
+            .texts
+            .iter()
+            .filter(|p| p.project == project)
+            .flat_map(|t| {
+                let open = t
+                    .flow
+                    .as_ref()
+                    .filter(|f| f.unsaved())
+                    .map(|f| f.path.clone());
+                let plain = t
+                    .plain
+                    .as_ref()
+                    .filter(|p| p.text != p.saved)
+                    .map(|p| p.path.clone());
+                open.into_iter()
+                    .chain(plain)
+                    .chain(t.flow_drafts.keys().cloned())
+                    .chain(t.plain_drafts.keys().cloned())
+                    .collect::<Vec<_>>()
+            });
+        let hex = self
+            .hex
+            .as_ref()
+            .filter(|h| h.project == project && hex_typed(h))
+            .map(|h| h.path.clone());
         let mut out: Vec<String> = models
             .chain(layouts)
             .chain(texts)
             .chain(audio)
+            .chain(layout_drafts)
+            .chain(flows)
+            .chain(hex)
             .filter(|path| inside(path))
             .collect();
         out.sort();
@@ -485,7 +520,35 @@ impl GuiState {
             if pane.open.as_ref().is_some_and(|o| inside(&o.path)) {
                 pane.open = None;
             }
+            if pane.flow.as_ref().is_some_and(|f| inside(&f.path)) {
+                pane.flow = None;
+            }
+            if pane.plain.as_ref().is_some_and(|p| inside(&p.path)) {
+                pane.plain = None;
+            }
+            pane.flow_drafts.retain(|path, _| !inside(path));
+            pane.plain_drafts.retain(|path, _| !inside(path));
         }
+        for pane in self
+            .layout_panes
+            .iter_mut()
+            .filter(|p| p.project == project)
+        {
+            pane.drafts.retain(|(path, _), _| !inside(path));
+        }
+    }
+}
+
+/// Whether the hex pane holds bytes typed and not written: they parse and would change the
+/// file at the offset, or do not parse at all.
+fn hex_typed(h: &crate::ui::OpenHex) -> bool {
+    if h.input.trim().is_empty() {
+        return false;
+    }
+    match citrustool::front::hex::parse_bytes(&h.input) {
+        Ok(new) => citrustool::front::hex::patched(&h.bytes, h.offset, &new)
+            .map_or(true, |out| out != h.bytes),
+        Err(_) => true,
     }
 }
 

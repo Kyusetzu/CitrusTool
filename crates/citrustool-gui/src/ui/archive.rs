@@ -1414,6 +1414,50 @@ mod tests {
     }
 
     #[test]
+    fn bytes_typed_in_the_hex_editor_count_as_unsaved() {
+        let f = garc_fixture(&sample_garc());
+        let mut h = on_bytes(&f);
+        let root = f.dir.path().join("project");
+        assert_eq!(
+            h.state().hex.as_ref().map(|x| x.path.clone()),
+            Some(at("0002"))
+        );
+        let typed = |h: &mut H, input: &str| {
+            h.state_mut().hex.as_mut().unwrap().input = input.into();
+            h.state().unsaved_in_archive(&root, GARC)
+        };
+        assert!(typed(&mut h, "").is_empty());
+        assert!(typed(&mut h, "41").is_empty(), "the byte there already");
+        assert_eq!(typed(&mut h, "42 42"), [at("0002")]);
+        assert_eq!(typed(&mut h, "4"), [at("0002")], "typed, not yet bytes");
+    }
+
+    #[test]
+    fn drafts_of_an_archive_count_and_go_with_an_apply() {
+        let f = garc_fixture(&text_and_sound_garc());
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        get(&h, "0000").click();
+        settle(&mut h);
+        let root = f.dir.path().join("project");
+        assert!(h.state().unsaved_in_archive(&root, GARC).is_empty());
+        {
+            let st = h.state_mut();
+            let pane = st.texts.iter_mut().find(|t| t.project == root).unwrap();
+            pane.plain_drafts.insert(at("0001"), "not saved".into());
+            pane.flow_drafts
+                .insert("0000/romfs/elsewhere.bin".into(), vec![1]);
+        }
+        assert_eq!(h.state().unsaved_in_archive(&root, GARC), [at("0001")]);
+        h.state_mut().forget_archive(&root, GARC);
+        let pane = h.state().texts.iter().find(|t| t.project == root).unwrap();
+        assert!(pane.plain_drafts.is_empty(), "the archive's draft goes");
+        assert_eq!(pane.flow_drafts.len(), 1, "another file's draft stays");
+        assert!(h.state().unsaved_in_archive(&root, GARC).is_empty());
+    }
+
+    #[test]
     fn the_card_waits_for_the_files_and_its_fields() {
         let f = garc_fixture(&sample_garc());
         let mut state = state_at(&f, "project/");

@@ -101,9 +101,9 @@ impl Target {
         })
     }
 
-    /// The error with the stand-in's name turned back into the user's file.
-    /// A loose file to read only: nothing is staged, it is read where it is (its links followed,
-    /// as for a staged one). A project's file is checked as [`Target::open`] checks it.
+    /// The archive to read only (`list`, `extract`). A loose file is not staged: it is read where
+    /// it is, its links followed as for a staged one, and nothing is made beside it, so a folder
+    /// that is not writable works. A project's file is checked as [`Target::open`] checks it.
     pub fn read(file: &Path, project: Option<&Path>) -> Result<Target> {
         if project.is_some() {
             return Target::open(file, project, None);
@@ -131,6 +131,8 @@ impl Target {
         }
     }
 
+    /// The error with the stand-in's name (or the canonical name of a file read in place)
+    /// turned back into the user's file.
     fn explain(&self, err: anyhow::Error) -> anyhow::Error {
         let Some((real, shown)) = &self.loose else {
             return err;
