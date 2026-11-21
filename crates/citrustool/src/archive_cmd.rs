@@ -448,4 +448,38 @@ mod tests {
         assert!(r.1 <= 16, "{} bytes read", r.1);
         assert!(is_packed(&mut r, &g, 1, 0).unwrap());
     }
+
+    fn loose() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.garc");
+        std::fs::write(&file, garc_bytes(0x0400, 4, &[vec![(0, b"x".to_vec(), 0)]])).unwrap();
+        (dir, file)
+    }
+
+    #[test]
+    fn explain_replaces_only_the_stand_in_path() {
+        let (_d, file) = loose();
+        let target = Target::open(&file, None, None).unwrap();
+        let staged = target.root.join(STAGED).display().to_string();
+        let err = anyhow::anyhow!("{staged}: archive.garc is named twice");
+        let text = format!("{:#}", target.explain(err));
+        assert_eq!(
+            text,
+            format!("{}: archive.garc is named twice", file.display())
+        );
+    }
+
+    #[test]
+    fn finish_refuses_an_output_that_appeared_meanwhile() {
+        let (d, file) = loose();
+        let out = d.path().join("o.garc");
+        let target = Target::open(&file, None, Some(&out)).unwrap();
+        let destination = target.destination(Some(&out), false).unwrap();
+        std::fs::write(&out, b"mine").unwrap();
+        for changed in [true, false] {
+            let err = target.finish(destination.clone(), changed).unwrap_err();
+            assert!(format!("{err}").contains("exists already"), "{err}");
+            assert_eq!(std::fs::read(&out).unwrap(), b"mine");
+        }
+    }
 }

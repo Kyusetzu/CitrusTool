@@ -516,6 +516,35 @@ mod tests {
     }
 
     #[test]
+    fn a_dry_run_holds_no_member_bytes_and_an_apply_reads_the_folder_then() {
+        use citrustool_archive::testing::pack_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let full = root.join(GARC);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(
+            &full,
+            garc_bytes(0x0400, 4, &[one(pack_bytes(b"PC", 4, &[b"aaaa", b"bbbb"]))]),
+        )
+        .unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("f");
+        let cancel = Cancel::default();
+        to_folder(root, GARC, &folder, true, &cancel).unwrap();
+        std::fs::write(folder.join("0000.members/1"), b"BBBB").unwrap();
+        let dry = from_folder(root, GARC, &folder, false, &cancel).unwrap();
+        assert_eq!(
+            (dry.changes.as_slice(), dry.written),
+            (&["0000::1".to_string()][..], 0)
+        );
+        // what the dry run saw is not what is written: the folder is read again at the apply
+        std::fs::write(folder.join("0000.members/1"), b"CCCC").unwrap();
+        from_folder(root, GARC, &folder, true, &cancel).unwrap();
+        let read = citrustool_archive::members::read(root, &format!("{GARC}::0000::1"));
+        assert_eq!(read.unwrap(), b"CCCC");
+    }
+
+    #[test]
     fn to_folder_wants_an_empty_folder_outside_the_project() {
         let (dir, _) = project();
         let root = dir.path();
