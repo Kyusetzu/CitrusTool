@@ -19,6 +19,9 @@ use crate::pack::{pack, rebuild_pack};
 use crate::{ArchiveError, lz11};
 
 const WHAT: &str = "archive member";
+/// Where the first change of a GARC through its members keeps the archive, project-relative:
+/// one place for every tool, so an archive is kept once, as unpacked, whoever changes it.
+pub const ORIGINALS: &str = ".citrus/archive/original";
 /// The largest member read or written (stored or unpacked), as the tools read files.
 pub const MAX_MEMBER: u64 = 64 << 20;
 
@@ -195,16 +198,11 @@ fn rewrite_one(
 
 /// Writes `bytes` (plain) as the member at `address`: packed again if the entry is LZ11, into its
 /// pack if it is a pack member. The first change of the archive keeps it as it was under
-/// `root.join(originals)`. False when the member holds these bytes already.
-pub fn write(
-    root: &Path,
-    address: &str,
-    bytes: &[u8],
-    originals: &Path,
-) -> Result<bool, ArchiveError> {
+/// [`ORIGINALS`]. False when the member holds these bytes already.
+pub fn write(root: &Path, address: &str, bytes: &[u8]) -> Result<bool, ArchiveError> {
     let a = parse(address)?;
     let full = checked(root, &a.file)?;
-    let backup = checked(&root.join(originals), &a.file)?;
+    let backup = checked(&root.join(ORIGINALS), &a.file)?;
     if bytes.len() as u64 > MAX_MEMBER {
         return Err(refuse("the member would be larger than 64 MiB"));
     }
@@ -218,25 +216,32 @@ pub fn write(
     if new == plain {
         return Ok(false);
     }
+    // what a plain entry holds must read back as written, not as unpacked LZ11
+    if !lz && lz11::is_lz11(&new) {
+        return Err(refuse(
+            "these bytes would read as LZ11-packed; a plain entry cannot hold them",
+        ));
+    }
     let new = if lz { lz11::compress(&new) } else { new };
     keep_original(&full, &backup)?;
     rewrite_one(&full, r, &g, &a, new)?;
     Ok(true)
 }
 
-/// Puts the member at `address` back as kept under `root.join(originals)`; once every sub-file of
+/// Puts the member at `address` back as kept under [`ORIGINALS`]; once every sub-file of
 /// the archive equals the kept one, the kept archive itself goes back in place (byte for byte,
 /// padding included) and is no longer kept. False when nothing was kept or nothing changes.
-pub fn restore(root: &Path, address: &str, originals: &Path) -> Result<bool, ArchiveError> {
+pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     let a = parse(address)?;
     let full = checked(root, &a.file)?;
-    let backup = checked(&root.join(originals), &a.file)?;
+    let backup = checked(&root.join(ORIGINALS), &a.file)?;
     if !backup.is_file() {
         return Ok(false);
     }
     let (mut br, bg) = open(&backup)?;
     let then_stored = stored(&mut br, &bg, &a)?;
     drop(br);
+    let then_whole = then_stored.clone();
     let (mut r, g) = open(&full)?;
     let now_stored = stored(&mut r, &g, &a)?;
     let new = match a.member {
@@ -256,55 +261,126 @@ pub fn restore(root: &Path, address: &str, originals: &Path) -> Result<bool, Arc
             }
         }
     };
+    // the last change taken back: the kept archive goes back as it is, no rewrite needed
+    if new == then_whole && same_subs(&full, &backup, Some((a.entry, a.sub)))? {
+        drop(r);
+        std::fs::rename(&backup, &full)?;
+        return Ok(true);
+    }
     let changed = new != now_stored;
     if changed {
         rewrite_one(&full, r, &g, &a, new)?;
-    } else {
-        drop(r);
-    }
-    if same_subs(&full, &backup)? {
-        std::fs::rename(&backup, &full)?;
-        return Ok(true);
     }
     Ok(changed)
 }
 
-/// Puts the GARC `file` back whole as kept under `root.join(originals)` (moved, not read, so its
+/// Puts the GARC `file` back whole as kept under [`ORIGINALS`] (moved, not read, so its
 /// size does not matter): the way back for a whole archive changed through its members. False when
 /// no GARC is kept for `file` (then the caller's own restore applies).
-pub fn restore_archive(root: &Path, file: &str, originals: &Path) -> Result<bool, ArchiveError> {
+pub fn restore_archive(root: &Path, file: &str) -> Result<bool, ArchiveError> {
     let full = checked(root, file)?;
-    let backup = checked(&root.join(originals), file)?;
-    let mut magic = [0u8; 4];
-    let kept = File::open(&backup).and_then(|mut f| f.read_exact(&mut magic));
-    if kept.is_err() || &magic != b"CRAG" {
+    let backup = checked(&root.join(ORIGINALS), file)?;
+    if !starts_as_garc(&backup) {
         return Ok(false);
     }
     std::fs::rename(&backup, &full)?;
     Ok(true)
 }
 
-/// Whether the GARCs at `a` and `b` hold the same sub-files, entry by entry (their stored bytes,
-/// compared in pieces).
-fn same_subs(a: &Path, b: &Path) -> Result<bool, ArchiveError> {
+/// Whether the member at `address` differs from the archive kept under [`ORIGINALS`]: its stored
+/// bytes, or for a pack member its range of the unpacked pack. False when nothing is kept.
+pub fn changed(root: &Path, address: &str) -> Result<bool, ArchiveError> {
+    let a = parse(address)?;
+    let full = checked(root, &a.file)?;
+    let backup = checked(&root.join(ORIGINALS), &a.file)?;
+    if !backup.is_file() {
+        return Ok(false);
+    }
+    let sub = |path: &Path| -> Result<Option<Vec<u8>>, ArchiveError> {
+        let (mut r, g) = open(path)?;
+        if g.sub(a.entry, a.sub).is_none() {
+            return Ok(None);
+        }
+        stored(&mut r, &g, &a).map(Some)
+    };
+    let (now, then) = (sub(&full)?, sub(&backup)?);
+    let (Some(now), Some(then)) = (now, then) else {
+        return Ok(true);
+    };
+    match a.member {
+        None => Ok(now != then),
+        Some(m) => {
+            let (now, _) = unpack(now)?;
+            let (then, _) = unpack(then)?;
+            Ok(member(&now, m, &a).ok() != member(&then, m, &a).ok())
+        }
+    }
+}
+
+/// Whether the GARC `file` differs from the one kept under [`ORIGINALS`], compared in pieces
+/// (an archive can be over 1 GB). False when no GARC is kept for it.
+pub fn archive_changed(root: &Path, file: &str) -> Result<bool, ArchiveError> {
+    let full = checked(root, file)?;
+    let backup = checked(&root.join(ORIGINALS), file)?;
+    if !starts_as_garc(&backup) {
+        return Ok(false);
+    }
+    let (a, b) = (std::fs::metadata(&full)?, std::fs::metadata(&backup)?);
+    if a.len() != b.len() {
+        return Ok(true);
+    }
+    let mut x = BufReader::new(File::open(&full)?);
+    let mut y = BufReader::new(File::open(&backup)?);
+    Ok(!same_range(&mut x, 0, &mut y, 0, a.len())?)
+}
+
+fn starts_as_garc(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && &magic == b"CRAG"
+}
+
+/// Whether the GARCs at `a` and `b` hold the same sub-files, entry by entry, `skip` aside: the
+/// tables first (no data read when a length differs), then the stored bytes in pieces.
+fn same_subs(a: &Path, b: &Path, skip: Option<(usize, usize)>) -> Result<bool, ArchiveError> {
     let (mut ra, ga) = open(a)?;
     let (mut rb, gb) = open(b)?;
     if ga.entries.len() != gb.entries.len() {
         return Ok(false);
     }
-    for (ea, eb) in ga.entries.iter().zip(&gb.entries) {
-        if ea.subs.len() != eb.subs.len() {
-            return Ok(false);
+    let pairs = || {
+        ga.entries
+            .iter()
+            .zip(&gb.entries)
+            .enumerate()
+            .flat_map(|(e, (ea, eb))| {
+                ea.subs
+                    .iter()
+                    .zip(&eb.subs)
+                    .enumerate()
+                    .map(move |(k, pair)| ((e, k), pair))
+            })
+    };
+    let tables_agree = ga
+        .entries
+        .iter()
+        .zip(&gb.entries)
+        .all(|(ea, eb)| ea.subs.len() == eb.subs.len())
+        && pairs()
+            .all(|(at, (sa, sb))| sa.bit == sb.bit && (Some(at) == skip || sa.length == sb.length));
+    if !tables_agree {
+        return Ok(false);
+    }
+    for (at, (sa, sb)) in pairs() {
+        if Some(at) == skip {
+            continue;
         }
-        for (sa, sb) in ea.subs.iter().zip(&eb.subs) {
-            if sa.bit != sb.bit || sa.length != sb.length {
-                return Ok(false);
-            }
-            let at_a = ga.data_offset() + sa.start;
-            let at_b = gb.data_offset() + sb.start;
-            if !same_range(&mut ra, at_a, &mut rb, at_b, sa.length)? {
-                return Ok(false);
-            }
+        let at_a = ga.data_offset() + sa.start;
+        let at_b = gb.data_offset() + sb.start;
+        if !same_range(&mut ra, at_a, &mut rb, at_b, sa.length)? {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -340,7 +416,6 @@ mod tests {
     use crate::testing::{garc_bytes, pack_bytes};
 
     const GARC: &str = "0000/romfs/a/0/0/0";
-    const ORIGINALS: &str = ".citrus/tool/original";
 
     /// An LZ11 stream of `plain` made of literals only (`compress` would make another one).
     fn literal_lz11(plain: &[u8]) -> Vec<u8> {
@@ -401,10 +476,9 @@ mod tests {
         let dir = project();
         let root = dir.path();
         let before = std::fs::read(root.join(GARC)).unwrap();
-        let orig = Path::new(ORIGINALS);
-        assert!(!write(root, &at("0001::1"), b"second!\0", orig).unwrap());
+        assert!(!write(root, &at("0001::1"), b"second!\0").unwrap());
         assert!(!root.join(ORIGINALS).join(GARC).exists(), "nothing changed");
-        assert!(write(root, &at("0001::1"), b"a much longer member", orig).unwrap());
+        assert!(write(root, &at("0001::1"), b"a much longer member").unwrap());
         assert_eq!(
             std::fs::read(root.join(ORIGINALS).join(GARC)).unwrap(),
             before
@@ -428,9 +502,8 @@ mod tests {
         let dir = project();
         let root = dir.path();
         let before = std::fs::read(root.join(GARC)).unwrap();
-        let orig = Path::new(ORIGINALS);
-        assert!(write(root, &at("0000"), b"changed", orig).unwrap());
-        assert!(write(root, &at("0001::0"), b"other", orig).unwrap());
+        assert!(write(root, &at("0000"), b"changed").unwrap());
+        assert!(write(root, &at("0001::0"), b"other").unwrap());
         assert_eq!(
             std::fs::read(root.join(ORIGINALS).join(GARC)).unwrap(),
             before,
@@ -440,7 +513,7 @@ mod tests {
             read(&root.join(ORIGINALS), &at("0000")).unwrap(),
             b"plain entry"
         );
-        assert!(restore(root, &at("0000"), orig).unwrap());
+        assert!(restore(root, &at("0000")).unwrap());
         assert!(
             root.join(ORIGINALS).join(GARC).is_file(),
             "one member still changed"
@@ -454,16 +527,15 @@ mod tests {
         let dir = project();
         let root = dir.path();
         let before = std::fs::read(root.join(GARC)).unwrap();
-        let orig = Path::new(ORIGINALS);
-        assert!(!restore(root, &at("0000"), orig).unwrap(), "nothing kept");
-        assert!(write(root, &at("0000"), b"changed and longer", orig).unwrap());
-        assert!(write(root, &at("0001::2"), b"x", orig).unwrap());
-        assert!(restore(root, &at("0001::2"), orig).unwrap());
-        assert!(restore(root, &at("0000"), orig).unwrap());
+        assert!(!restore(root, &at("0000")).unwrap(), "nothing kept");
+        assert!(write(root, &at("0000"), b"changed and longer").unwrap());
+        assert!(write(root, &at("0001::2"), b"x").unwrap());
+        assert!(restore(root, &at("0001::2")).unwrap());
+        assert!(restore(root, &at("0000")).unwrap());
         // the odd padding and the literal-only LZ11 come back byte for byte
         assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before);
         assert!(!root.join(ORIGINALS).join(GARC).exists());
-        assert!(!restore(root, &at("0000"), orig).unwrap());
+        assert!(!restore(root, &at("0000")).unwrap());
     }
 
     #[test]
@@ -471,18 +543,64 @@ mod tests {
         let dir = project();
         let root = dir.path();
         let before = std::fs::read(root.join(GARC)).unwrap();
-        let orig = Path::new(ORIGINALS);
-        assert!(!restore_archive(root, GARC, orig).unwrap(), "nothing kept");
+        assert!(!restore_archive(root, GARC).unwrap(), "nothing kept");
         // a link where the new archive is written first
         let outside = tempfile::tempdir().unwrap();
         let victim = outside.path().join("victim");
         std::fs::write(&victim, b"keep").unwrap();
         std::os::unix::fs::symlink(&victim, temp_beside(&root.join(GARC), "new")).unwrap();
-        assert!(write(root, &at("0000"), b"changed", orig).unwrap());
-        assert!(write(root, &at("0001::0"), b"other", orig).unwrap());
+        assert!(write(root, &at("0000"), b"changed").unwrap());
+        assert!(write(root, &at("0001::0"), b"other").unwrap());
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
-        assert!(restore_archive(root, GARC, orig).unwrap());
+        assert!(restore_archive(root, GARC).unwrap());
         assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before);
         assert!(!root.join(ORIGINALS).join(GARC).exists());
+    }
+
+    #[test]
+    fn a_plain_entry_is_stored_as_written_and_never_as_lz11() {
+        let dir = project();
+        let root = dir.path();
+        assert!(write(root, &at("0000"), b"written plain").unwrap());
+        let mut r = BufReader::new(File::open(root.join(GARC)).unwrap());
+        let g = garc::read_tables(&mut r).unwrap();
+        let stored = garc::read_sub(&mut r, &g, 0, 0).unwrap();
+        assert_eq!(stored, b"written plain");
+        assert!(!lz11::is_lz11(&stored));
+        // bytes that would read back as LZ11 cannot go into a plain entry
+        let before = std::fs::read(root.join(GARC)).unwrap();
+        assert!(write(root, &at("0000"), &literal_lz11(b"sneaky")).is_err());
+        assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before);
+    }
+
+    #[test]
+    fn a_darc_member_with_a_numeric_name_is_no_garc_member() {
+        let dir = project();
+        let root = dir.path();
+        std::fs::write(root.join("0000/romfs/x.arc"), b"darc\xff\xfe\x1c\x00").unwrap();
+        assert!(!is_member(root, "0000/romfs/x.arc::0000"));
+        assert!(read(root, "0000/romfs/x.arc::0000").is_err());
+    }
+
+    #[test]
+    fn members_and_archives_tell_whether_they_changed() {
+        let dir = project();
+        let root = dir.path();
+        assert!(!changed(root, &at("0001::1")).unwrap(), "nothing kept");
+        assert!(!archive_changed(root, GARC).unwrap());
+        assert!(write(root, &at("0001::1"), b"new").unwrap());
+        assert!(changed(root, &at("0001::1")).unwrap());
+        assert!(changed(root, &at("0001")).unwrap(), "the pack holding it");
+        assert!(!changed(root, &at("0001::0")).unwrap());
+        assert!(!changed(root, &at("0000")).unwrap());
+        assert!(archive_changed(root, GARC).unwrap());
+        assert!(restore(root, &at("0001::1")).unwrap());
+        assert!(!changed(root, &at("0001::1")).unwrap());
+        assert!(!archive_changed(root, GARC).unwrap());
+        // a kept file that is no GARC is not this module's
+        std::fs::create_dir_all(root.join(ORIGINALS).join("0000/romfs")).unwrap();
+        std::fs::write(root.join(ORIGINALS).join("0000/romfs/y.bin"), b"y").unwrap();
+        std::fs::write(root.join("0000/romfs/y.bin"), b"z").unwrap();
+        assert!(!archive_changed(root, "0000/romfs/y.bin").unwrap());
     }
 }

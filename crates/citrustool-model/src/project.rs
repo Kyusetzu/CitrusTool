@@ -466,15 +466,24 @@ impl ModelProject {
         {
             return Err(refuse());
         }
-        if path.split('/').nth(1) == Some("romfs") && !members::is_member(&self.root, path) {
+        let in_romfs = path.split('/').nth(1) == Some("romfs");
+        if members::is_member(&self.root, path) {
+            // read once, and only from an archive of the RomFS
+            if !in_romfs {
+                return Err(refuse());
+            }
+            let bytes = self.member_bytes(path)?.ok_or_else(refuse)?;
+            if bytes.starts_with(b"DVLB") {
+                return Ok(bytes);
+            }
+            return cgfx_bytes("", bytes).ok_or_else(refuse);
+        }
+        if in_romfs {
             self.inside(&self.root.join(path), path)?;
             let bytes = read_bounded(&self.root.join(path))?;
             if bytes.starts_with(b"DVLB") {
                 return Ok(bytes);
             }
-        }
-        if let Some(bytes) = self.member_bytes(path)?.filter(|b| b.starts_with(b"DVLB")) {
-            return Ok(bytes);
         }
         self.read(path)
     }
@@ -527,7 +536,7 @@ impl ModelProject {
     fn member_paths(&self, path: &str) -> Result<(), ModelError> {
         let file = path.split_once("::").map_or(path, |(f, _)| f);
         self.inside(&self.root.join(file), path)?;
-        self.inside(&self.root.join(ORIGINALS).join(file), path)?;
+        self.inside(&self.root.join(members::ORIGINALS).join(file), path)?;
         Ok(())
     }
 
@@ -543,12 +552,7 @@ impl ModelProject {
     /// Writes `bytes` as the GARC member at `path`; the archive's first change keeps it.
     fn save_member(&self, path: &str, bytes: &[u8]) -> Result<bool, ModelError> {
         self.member_paths(path)?;
-        Ok(members::write(
-            &self.root,
-            path,
-            bytes,
-            Path::new(ORIGINALS),
-        )?)
+        Ok(members::write(&self.root, path, bytes)?)
     }
 
     fn inside(&self, full: &Path, path: &str) -> Result<PathBuf, ModelError> {
@@ -631,12 +635,13 @@ impl ModelProject {
         }
         if members::is_member(&self.root, path) {
             self.member_paths(path)?;
-            return Ok(members::restore(&self.root, path, Path::new(ORIGINALS))?);
+            return Ok(members::restore(&self.root, path)?);
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         self.inside(&self.root.join(path), path)?;
+        self.inside(&self.root.join(members::ORIGINALS).join(path), path)?;
         // an archive changed through its members goes back whole, whatever its size
-        if members::restore_archive(&self.root, path, Path::new(ORIGINALS))? {
+        if members::restore_archive(&self.root, path)? {
             return Ok(true);
         }
         if !backup.is_file() {
@@ -669,6 +674,14 @@ impl ModelProject {
 
     /// Whether the file at `path` has been changed here.
     pub fn is_changed(&self, path: &str) -> bool {
+        if members::is_member(&self.root, path) {
+            return self.member_paths(path).is_ok()
+                && members::changed(&self.root, path).unwrap_or(false);
+        }
+        // an archive changed through its members, compared in pieces
+        if members::archive_changed(&self.root, path).unwrap_or(false) {
+            return true;
+        }
         let backup = self.root.join(ORIGINALS).join(path);
         backup.is_file() && std::fs::read(&backup).ok() != std::fs::read(self.root.join(path)).ok()
     }
@@ -1510,7 +1523,12 @@ mod tests {
         );
         assert_eq!(p.read(&format!("{GARC}::0000")).unwrap(), cgfx_model());
         assert_eq!(
-            std::fs::read(dir.path().join(ORIGINALS).join(GARC)).unwrap(),
+            std::fs::read(
+                dir.path()
+                    .join(citrustool_archive::members::ORIGINALS)
+                    .join(GARC)
+            )
+            .unwrap(),
             before
         );
         p.save_shader(&format!("{GARC}::0000"), &changed_model())
@@ -1528,6 +1546,32 @@ mod tests {
         p.save(&path, &changed_model()).unwrap();
         assert!(p.restore(&path).unwrap());
         assert_eq!(std::fs::read(dir.path().join(GARC)).unwrap(), before);
-        assert!(!dir.path().join(ORIGINALS).join(GARC).exists());
+        assert!(
+            !dir.path()
+                .join(citrustool_archive::members::ORIGINALS)
+                .join(GARC)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn model_tells_a_changed_member_and_refuses_members_outside_the_romfs() {
+        let dir = garc_project();
+        let p = ModelProject::open(dir.path()).unwrap();
+        let path = format!("{GARC}::0000");
+        assert!(!p.is_changed(&path));
+        p.save(&path, &changed_model()).unwrap();
+        assert!(p.is_changed(&path));
+        assert!(!p.is_changed(&format!("{GARC}::0001::1")));
+        assert!(p.is_changed(GARC));
+        // the same archive outside the RomFS is no model file of the project
+        let outside = "0000/exefs/a";
+        std::fs::create_dir_all(dir.path().join("0000/exefs")).unwrap();
+        std::fs::copy(dir.path().join(GARC), dir.path().join(outside)).unwrap();
+        assert!(p.shader_bytes(&format!("{outside}::0000")).is_err());
+        assert!(
+            p.save_shader(&format!("{outside}::0000"), b"DVLBxxxx")
+                .is_err()
+        );
     }
 }

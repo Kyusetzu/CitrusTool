@@ -114,6 +114,20 @@ pub struct AudioItem {
     pub used_by: Vec<String>,
 }
 
+/// The name a file's imported audio is kept under: a GARC member's `::` becomes `@`, since not
+/// every file system takes a colon in a name.
+pub fn source_name(file: &str) -> String {
+    file.replace(MEMBER_JOIN, SOURCE_JOIN)
+}
+
+/// The file a name of [`source_name`] stands for.
+pub fn source_file(name: &str) -> String {
+    name.replace(SOURCE_JOIN, MEMBER_JOIN)
+}
+
+const MEMBER_JOIN: &str = "::";
+const SOURCE_JOIN: &str = "@";
+
 /// "1:42" for `samples` at `rate`.
 pub fn clock(samples: u32, rate: u32) -> String {
     let seconds = f64::from(samples) / f64::from(rate.max(1));
@@ -195,8 +209,8 @@ impl AudioItem {
     /// Where the item's last imported audio is kept, relative to the project.
     fn source_path(&self) -> String {
         match self.wave {
-            Some((a, i)) => format!("{SOURCES}/{}/{a}_{i}.wav", self.file),
-            None => format!("{SOURCES}/{}.wav", self.file),
+            Some((a, i)) => format!("{SOURCES}/{}/{a}_{i}.wav", source_name(&self.file)),
+            None => format!("{SOURCES}/{}.wav", source_name(&self.file)),
         }
     }
 }
@@ -360,6 +374,14 @@ impl AudioProject {
 
     /// Whether the file at `path` was changed since unpacking (its original is kept).
     pub fn changed(&self, path: &str) -> bool {
+        if members::is_member(&self.root, path) {
+            return self.garc_paths(path).is_ok()
+                && members::changed(&self.root, path).unwrap_or(false);
+        }
+        // an archive changed through its members, compared in pieces
+        if members::archive_changed(&self.root, path).unwrap_or(false) {
+            return true;
+        }
         let backup = self.root.join(ORIGINALS).join(path);
         backup.is_file() && std::fs::read(&backup).ok() != std::fs::read(self.root.join(path)).ok()
     }
@@ -413,7 +435,7 @@ impl AudioProject {
     fn garc_paths(&self, path: &str) -> Result<(), AudioError> {
         let file = path.split_once("::").map_or(path, |(f, _)| f);
         self.checked_path(file)?;
-        self.inside(&self.root.join(ORIGINALS).join(file), path)?;
+        self.inside(&self.root.join(members::ORIGINALS).join(file), path)?;
         Ok(())
     }
 
@@ -448,8 +470,9 @@ impl AudioProject {
         self.holder(path)?;
         if members::is_member(&self.root, path) {
             let file = path.split_once("::").map_or(path, |(f, _)| f);
-            if self.root.join(ORIGINALS).join(file).is_file() {
-                return Ok(self.garc_member(&self.root.join(ORIGINALS), path)?.1);
+            let kept = self.root.join(members::ORIGINALS);
+            if kept.join(file).is_file() {
+                return Ok(self.garc_member(&kept, path)?.1);
             }
             return Ok(self.read(path)?.1);
         }
@@ -771,7 +794,7 @@ impl AudioProject {
             };
             if members::is_member(&self.root, path) {
                 self.garc_paths(path)?;
-                members::write(&self.root, path, &out, Path::new(ORIGINALS))?;
+                members::write(&self.root, path, &out)?;
                 continue;
             }
             let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
@@ -783,16 +806,35 @@ impl AudioProject {
         Ok(())
     }
 
+    /// The imported audio kept for members of the archive at `path`.
+    fn member_sources(&self, path: &str) -> Vec<PathBuf> {
+        let (folder, file) = path.rsplit_once('/').unwrap_or(("", path));
+        let prefix = source_name(&format!("{file}{MEMBER_JOIN}"));
+        let Ok(entries) = std::fs::read_dir(self.root.join(SOURCES).join(folder)) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.path())
+            .collect()
+    }
+
     /// Puts the file at `path` back as unpacked and forgets its items' imported audio; false
     /// when it was not changed.
     pub fn restore(&self, path: &str) -> Result<bool, AudioError> {
         // whatever has become of the file: only the way there counts
         self.checked_path(path)?;
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
-        let sources = [
-            self.root.join(SOURCES).join(format!("{path}.wav")),
-            self.root.join(SOURCES).join(path),
+        let name = source_name(path);
+        let mut sources = vec![
+            self.root.join(SOURCES).join(format!("{name}.wav")),
+            self.root.join(SOURCES).join(&name),
         ];
+        // a whole archive takes its members' imported audio with it
+        if !members::is_member(&self.root, path) {
+            sources.extend(self.member_sources(path));
+        }
         // checked before anything changes: never delete through a link out of the project
         for s in &sources {
             if s.exists() || std::fs::symlink_metadata(s).is_ok() {
@@ -801,8 +843,12 @@ impl AudioProject {
         }
         let restored = if members::is_member(&self.root, path) {
             self.garc_paths(path)?;
-            members::restore(&self.root, path, Path::new(ORIGINALS))?
-        } else if members::restore_archive(&self.root, path, Path::new(ORIGINALS))? {
+            members::restore(&self.root, path)?
+        } else if self
+            .inside(&self.root.join(members::ORIGINALS).join(path), path)
+            .is_ok()
+            && members::restore_archive(&self.root, path)?
+        {
             // an archive changed through its members goes back whole, whatever its size
             true
         } else if backup.is_file() {
@@ -1468,7 +1514,12 @@ mod track_tests {
         assert_eq!(p.items(&format!("{GARC}::0000")).unwrap()[0].samples, 4000);
         assert_eq!(p.unpacked(&item).unwrap().samples, 4000, "the original");
         assert_eq!(
-            std::fs::read(dir.path().join(ORIGINALS).join(GARC)).unwrap(),
+            std::fs::read(
+                dir.path()
+                    .join(citrustool_archive::members::ORIGINALS)
+                    .join(GARC)
+            )
+            .unwrap(),
             before
         );
     }
@@ -1486,6 +1537,42 @@ mod track_tests {
         assert!(p.restore(&path).unwrap());
         assert!(p.source(&item).is_none(), "the imported audio goes too");
         assert_eq!(std::fs::read(dir.path().join(GARC)).unwrap(), before);
-        assert!(!dir.path().join(ORIGINALS).join(GARC).exists());
+        assert!(
+            !dir.path()
+                .join(citrustool_archive::members::ORIGINALS)
+                .join(GARC)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn a_whole_archive_undo_drops_its_members_sources() {
+        let dir = garc_project();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let path = format!("{GARC}::0001::1");
+        let item = p.items(&path).unwrap().remove(0);
+        p.replace(&item, &quiet(), &Edit::default()).unwrap();
+        assert!(p.changed(&path));
+        assert!(p.source(&item).is_some());
+        assert!(p.restore(GARC).unwrap());
+        assert!(
+            p.source(&item).is_none(),
+            "an undone import must not come back"
+        );
+        assert!(!p.changed(&path));
+    }
+
+    #[test]
+    fn member_sources_have_names_every_system_can_store() {
+        let dir = garc_project();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let item = p.items(&format!("{GARC}::0001::1")).unwrap().remove(0);
+        let name = item.source_path();
+        assert!(!name.contains(':'), "{name}");
+        assert_eq!(source_name("a/b::0001::2"), "a/b@0001@2");
+        assert_eq!(
+            source_file(&source_name("a/b::0001.1::2")),
+            "a/b::0001.1::2"
+        );
     }
 }

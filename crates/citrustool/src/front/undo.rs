@@ -5,14 +5,28 @@ use std::path::Path;
 use super::other_original;
 
 /// Every tool that can keep an original, with the folder it keeps it in.
-fn tools() -> [(&'static str, &'static str); 5] {
+fn tools() -> [(&'static str, &'static str); 6] {
     [
+        // a GARC changed through its members, by any tool: kept once for all of them
+        (GARC_MEMBERS, citrustool_archive::members::ORIGINALS),
         ("CitrusTool-Texture", citrustool_texture::project::ORIGINALS),
         ("CitrusTool-Model", citrustool_model::project::ORIGINALS),
         ("CitrusTool-Audio", citrustool_audio::project::ORIGINALS),
         ("CitrusTool-Text", citrustool_text::project::ORIGINALS),
         ("the hex editor", super::hex::ORIGINALS),
     ]
+}
+
+/// The owner of an archive kept for changes of its members.
+pub const GARC_MEMBERS: &str = "GARC members";
+
+/// Puts an archive changed through its members back whole, with the imported audio of its
+/// members (through CitrusTool-Audio when the project opens there).
+fn restore_archive(project: &Path, file: &str) -> anyhow::Result<bool> {
+    if let Ok(audio) = citrustool_audio::project::AudioProject::open(project) {
+        return Ok(audio.restore(file)?);
+    }
+    Ok(citrustool_archive::members::restore_archive(project, file)?)
 }
 
 /// The tools that keep an original of `file`, the one whose original is the newest first.
@@ -41,6 +55,11 @@ fn restore_through(project: &Path, file: &str, tool: &str) -> anyhow::Result<Str
         "CitrusTool-Model" => crate::model_cmd::restore_model(project, file),
         "CitrusTool-Audio" => crate::audio_cmd::restore_audio(project, file),
         "CitrusTool-Text" => crate::text_cmd::restore_text(project, file, None, None),
+        GARC_MEMBERS => {
+            let restored = restore_archive(project, file)?;
+            let also = other_original(project, file, tool);
+            Ok(super::restore_line(file, restored, also))
+        }
         _ => {
             let restored = super::hex::restore(project, file)?;
             let also = other_original(project, file, tool);
@@ -308,5 +327,86 @@ mod tests {
         let dir = project_with_originals("0000/romfs/a.bin", &[crate::front::hex::ORIGINALS]);
         assert!(undo_change(dir.path(), "0000/romfs/other.bin").is_err());
         assert!(undo_change(dir.path(), "../outside").is_err());
+    }
+
+    /// A GARC with a model in entry 0 and a pack with an image in entry 1, and its bytes.
+    fn garc_of_two_tools() -> (tempfile::TempDir, &'static str, Vec<u8>) {
+        use citrustool_archive::testing::{garc_bytes, pack_bytes};
+        use citrustool_texture::pica::Format;
+        let image = citrustool_texture::testing::clim_bytes(8, 8, Format::Rgba4);
+        let pack = pack_bytes(b"PK", 0x80, &[b"other", &image]);
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[
+                vec![(0, citrustool_model::testing::cgfx_model(), 0)],
+                vec![(0, citrustool_archive::lz11::compress(&pack), 0)],
+            ],
+        );
+        let file = "0000/romfs/a/0/0/0";
+        let dir = project_with_originals("0000/romfs/unused.bin", &[]);
+        put(dir.path(), Path::new(file), &garc);
+        (dir, file, garc)
+    }
+
+    fn change_both(dir: &Path, file: &str) -> (String, String) {
+        use citrustool_model::project::ModelProject;
+        use citrustool_texture::project::TextureProject;
+        let (model, image) = (format!("{file}::0000"), format!("{file}::0001::1"));
+        let t = TextureProject::open(dir).unwrap();
+        let (entry, mut white) = t.images(&image).unwrap().remove(0);
+        white.pixels.iter_mut().for_each(|px| *px = [255; 4]);
+        t.replace(&image, &[(entry, white)]).unwrap();
+        let mut changed = citrustool_model::testing::cgfx_model();
+        changed.extend([0xAB; 8]);
+        ModelProject::open(dir)
+            .unwrap()
+            .save(&model, &changed)
+            .unwrap();
+        (model, image)
+    }
+
+    #[test]
+    fn two_tools_on_one_archive_keep_one_original_and_restore_in_either_order() {
+        use citrustool_model::project::ModelProject;
+        use citrustool_texture::project::TextureProject;
+        for texture_first in [true, false] {
+            let (dir, file, garc) = garc_of_two_tools();
+            let (model, image) = change_both(dir.path(), file);
+            let kept = dir
+                .path()
+                .join(citrustool_archive::members::ORIGINALS)
+                .join(file);
+            assert_eq!(std::fs::read(&kept).unwrap(), garc, "one pristine copy");
+            for tool in ["texture", "model"] {
+                assert!(
+                    !dir.path()
+                        .join(format!(".citrus/{tool}/original"))
+                        .join(file)
+                        .exists()
+                );
+            }
+            let t = TextureProject::open(dir.path()).unwrap();
+            let m = ModelProject::open(dir.path()).unwrap();
+            if texture_first {
+                assert!(t.restore(&image).unwrap());
+                assert!(m.restore(&model).unwrap());
+            } else {
+                assert!(m.restore(&model).unwrap());
+                assert!(t.restore(&image).unwrap());
+            }
+            assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), garc);
+            assert!(!kept.exists(), "no copy left");
+        }
+    }
+
+    #[test]
+    fn undo_of_an_archive_changed_through_members_ends_as_unpacked() {
+        let (dir, file, garc) = garc_of_two_tools();
+        change_both(dir.path(), file);
+        assert_eq!(undo_owner(dir.path(), file), Some("GARC members"));
+        undo_change(dir.path(), file).unwrap();
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), garc);
+        assert_eq!(undo_owner(dir.path(), file), None);
     }
 }

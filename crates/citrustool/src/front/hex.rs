@@ -22,9 +22,17 @@ fn member(root: &Path, path: &str) -> Result<bool> {
         return Ok(false);
     }
     located(root, file)?;
-    let backup = root.join(ORIGINALS).join(file);
+    // where the archive's original goes must stay inside the project: no link on the way
+    let backup = root.join(members::ORIGINALS).join(file);
+    let refuse = || anyhow!("{path}: the archive's original would be kept outside the project");
     if std::fs::symlink_metadata(&backup).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!("{path} is no file of the project's RomFS");
+        return Err(refuse());
+    }
+    let existing = backup.ancestors().find(|a| a.exists()).ok_or_else(refuse)?;
+    let real = std::fs::canonicalize(existing).map_err(|_| refuse())?;
+    let base = std::fs::canonicalize(root).map_err(|_| refuse())?;
+    if !real.starts_with(base) {
+        return Err(refuse());
     }
     Ok(true)
 }
@@ -154,7 +162,7 @@ pub fn save(root: &Path, path: &str, offset: usize, new: &[u8]) -> Result<bool> 
     if member(root, path)? {
         let bytes = members::read(root, path)?;
         let out = patched(&bytes, offset, new)?;
-        return Ok(members::write(root, path, &out, Path::new(ORIGINALS))?);
+        return Ok(members::write(root, path, &out)?);
     }
     let full = checked(root, path)?;
     let bytes = std::fs::read(&full)?;
@@ -173,11 +181,11 @@ pub fn save(root: &Path, path: &str, offset: usize, new: &[u8]) -> Result<bool> 
 /// Puts the file back as it was before the hex editor's first change; false when it has none.
 pub fn restore(root: &Path, path: &str) -> Result<bool> {
     if member(root, path)? {
-        return Ok(members::restore(root, path, Path::new(ORIGINALS))?);
+        return Ok(members::restore(root, path)?);
     }
     // an archive changed through its members goes back whole, whatever its size
     located(root, path)?;
-    if members::restore_archive(root, path, Path::new(ORIGINALS))? {
+    if members::restore_archive(root, path)? {
         return Ok(true);
     }
     let full = checked(root, path)?;
@@ -290,13 +298,23 @@ mod tests {
         );
         assert!(save(dir.path(), &entry, 4, b"ab").is_err(), "past the end");
         assert_eq!(
-            std::fs::read(dir.path().join(ORIGINALS).join(file)).unwrap(),
+            std::fs::read(
+                dir.path()
+                    .join(citrustool_archive::members::ORIGINALS)
+                    .join(file)
+            )
+            .unwrap(),
             garc
         );
         assert!(restore(dir.path(), &inner).unwrap());
         assert!(restore(dir.path(), &entry).unwrap());
         assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), garc);
-        assert!(!dir.path().join(ORIGINALS).join(file).exists());
+        assert!(
+            !dir.path()
+                .join(citrustool_archive::members::ORIGINALS)
+                .join(file)
+                .exists()
+        );
     }
 
     #[test]
@@ -323,11 +341,30 @@ mod tests {
         );
         assert!(save(dir.path(), &small, 0, b"S").unwrap());
         assert_eq!(read(dir.path(), &small).unwrap(), b"Small");
-        let kept = dir.path().join(ORIGINALS).join(file);
+        let kept = dir
+            .path()
+            .join(citrustool_archive::members::ORIGINALS)
+            .join(file);
         assert_eq!(std::fs::metadata(&kept).unwrap().len(), garc.len() as u64);
         // the undo of the whole file, as the file list offers it
         assert!(restore(dir.path(), file).unwrap());
         assert!(std::fs::read(dir.path().join(file)).unwrap() == garc);
         assert!(!kept.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_member_original_is_never_kept_through_a_link_out_of_the_project() {
+        use citrustool_archive::testing::garc_bytes;
+        let dir = project();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join(".citrus")).unwrap();
+        let file = "0000/romfs/a/0/0/0";
+        std::fs::create_dir_all(dir.path().join("0000/romfs/a/0/0")).unwrap();
+        let garc = garc_bytes(0x0400, 4, &[vec![(0, b"plain".to_vec(), 0)]]);
+        std::fs::write(dir.path().join(file), &garc).unwrap();
+        assert!(save(dir.path(), &format!("{file}::0000"), 0, b"P").is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), garc);
     }
 }

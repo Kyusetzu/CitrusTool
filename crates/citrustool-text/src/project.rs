@@ -304,6 +304,17 @@ impl TextProject {
     }
 
     fn differs_from_original(&self, path: &str) -> bool {
+        if members::is_member(&self.root, path) {
+            let container = split_member(path).0;
+            return self
+                .inside(&self.root.join(members::ORIGINALS).join(container), path)
+                .is_ok()
+                && members::changed(&self.root, path).unwrap_or(false);
+        }
+        // an archive changed through its members, compared in pieces
+        if members::archive_changed(&self.root, path).unwrap_or(false) {
+            return true;
+        }
         let backup = self.root.join(ORIGINALS).join(path);
         if !backup.is_file() {
             return false;
@@ -437,7 +448,12 @@ impl TextProject {
 
     fn original_bytes(&self, path: &str) -> Result<Option<Vec<u8>>, TextError> {
         self.romfs_of(path)?;
-        let base = self.root.join(ORIGINALS);
+        // a GARC member's original is kept with the whole archive, for every tool
+        let base = if members::is_member(&self.root, path) {
+            self.root.join(members::ORIGINALS)
+        } else {
+            self.root.join(ORIGINALS)
+        };
         let backup = self.inside(&base.join(split_member(path).0), path)?;
         if !backup.is_file() {
             return Ok(None);
@@ -565,13 +581,13 @@ impl TextProject {
         let (container, member) = split_member(path);
         if members::is_member(&self.root, path) {
             self.inside(&self.root.join(container), path)?;
-            self.inside(&self.root.join(ORIGINALS).join(container), path)?;
+            self.inside(&self.root.join(members::ORIGINALS).join(container), path)?;
             if bytes.len() as u64 > MAX_TEXT_FILE {
                 return Err(TextError::Project(format!(
                     "{path} would be larger than 32 MiB"
                 )));
             }
-            members::write(&self.root, path, bytes, Path::new(ORIGINALS))?;
+            members::write(&self.root, path, bytes)?;
             return Ok(());
         }
         let target = self.inside(&self.root.join(container), path)?;
@@ -736,8 +752,8 @@ impl TextProject {
             })
         {
             self.inside(&self.root.join(path), path)?;
-            self.inside(&self.root.join(ORIGINALS).join(path), path)?;
-            if members::restore_archive(&self.root, path, Path::new(ORIGINALS))? {
+            self.inside(&self.root.join(members::ORIGINALS).join(path), path)?;
+            if members::restore_archive(&self.root, path)? {
                 return Ok(true);
             }
         }
@@ -745,8 +761,8 @@ impl TextProject {
             self.romfs_of(path)?;
             let container = split_member(path).0;
             self.inside(&self.root.join(container), path)?;
-            self.inside(&self.root.join(ORIGINALS).join(container), path)?;
-            return Ok(members::restore(&self.root, path, Path::new(ORIGINALS))?);
+            self.inside(&self.root.join(members::ORIGINALS).join(container), path)?;
+            return Ok(members::restore(&self.root, path)?);
         }
         let Some(original) = self.original_bytes(path)? else {
             return Ok(false);

@@ -402,6 +402,14 @@ impl TextureProject {
 
     /// Whether the file at `path` was changed since unpacking (its original is kept).
     pub fn changed(&self, path: &str) -> bool {
+        if members::is_member(&self.root, path) {
+            return self.garc_paths(path).is_ok()
+                && members::changed(&self.root, path).unwrap_or(false);
+        }
+        // an archive changed through its members, compared in pieces
+        if members::archive_changed(&self.root, path).unwrap_or(false) {
+            return true;
+        }
         let backup = self.root.join(ORIGINALS).join(path);
         backup.is_file() && std::fs::read(&backup).ok() != std::fs::read(self.root.join(path)).ok()
     }
@@ -466,7 +474,7 @@ impl TextureProject {
     fn garc_paths(&self, path: &str) -> Result<(), TextureError> {
         let file = path.split_once("::").map_or(path, |(f, _)| f);
         self.checked_path(file)?;
-        self.inside(&self.root.join(ORIGINALS).join(file), path)?;
+        self.inside(&self.root.join(members::ORIGINALS).join(file), path)?;
         Ok(())
     }
 
@@ -1040,7 +1048,13 @@ impl TextureProject {
         }
         if members::is_member(&self.root, path) {
             self.garc_paths(path)?;
-            return Ok(members::write(&self.root, path, out, Path::new(ORIGINALS))?);
+            // a CLIM was read without the zeros after it: they go back with it
+            let raw = members::read(&self.root, path)?;
+            let mut out = out.to_vec();
+            if let Some(end) = clim_end(&raw).filter(|_| clim::read(&out).is_ok()) {
+                out.extend(&raw[end..]);
+            }
+            return Ok(members::write(&self.root, path, &out)?);
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         if !backup.is_file() {
@@ -1138,13 +1152,13 @@ impl TextureProject {
         // whatever has become of the file: only the way there counts
         self.checked_path(path)?;
         if members::is_member(&self.root, path) {
-            let file = path.split_once("::").map_or(path, |(f, _)| f);
-            self.inside(&self.root.join(ORIGINALS).join(file), path)?;
-            return Ok(members::restore(&self.root, path, Path::new(ORIGINALS))?);
+            self.garc_paths(path)?;
+            return Ok(members::restore(&self.root, path)?);
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+        self.inside(&self.root.join(members::ORIGINALS).join(path), path)?;
         // an archive changed through its members goes back whole, whatever its size
-        if members::restore_archive(&self.root, path, Path::new(ORIGINALS))? {
+        if members::restore_archive(&self.root, path)? {
             return Ok(true);
         }
         if !backup.is_file() {
@@ -1669,7 +1683,12 @@ pub(crate) mod tests {
             assert_eq!(after.get(0, 0), [255; 4], "{path}");
         }
         assert_eq!(
-            std::fs::read(dir.path().join(ORIGINALS).join(GARC)).unwrap(),
+            std::fs::read(
+                dir.path()
+                    .join(citrustool_archive::members::ORIGINALS)
+                    .join(GARC)
+            )
+            .unwrap(),
             before,
             "one original for both members"
         );
@@ -1686,11 +1705,48 @@ pub(crate) mod tests {
         p.replace(&path, &[change]).unwrap();
         assert!(p.restore(&path).unwrap());
         assert_eq!(std::fs::read(dir.path().join(GARC)).unwrap(), before);
-        assert!(!dir.path().join(ORIGINALS).join(GARC).exists());
+        assert!(
+            !dir.path()
+                .join(citrustool_archive::members::ORIGINALS)
+                .join(GARC)
+                .exists()
+        );
         // the whole archive, as the file list's undo asks for it
         let change = white(&p, &path);
         p.replace(&path, &[change]).unwrap();
         assert!(p.restore(GARC).unwrap());
         assert_eq!(std::fs::read(dir.path().join(GARC)).unwrap(), before);
+    }
+
+    #[test]
+    fn texture_tells_a_changed_member_and_archive() {
+        let dir = garc_project();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let path = format!("{GARC}::0001::1");
+        assert!(!p.changed(&path));
+        let change = white(&p, &path);
+        p.replace(&path, &[change]).unwrap();
+        assert!(p.changed(&path));
+        assert!(!p.changed(&format!("{GARC}::0000")));
+        assert!(p.changed(GARC), "the archive as a whole");
+        assert!(p.restore(&path).unwrap());
+        assert!(!p.changed(&path));
+        assert!(!p.changed(GARC));
+    }
+
+    #[test]
+    fn a_clim_entry_with_zeros_after_it_keeps_its_length() {
+        use citrustool_archive::testing::garc_bytes;
+        let mut clim = clim_bytes(8, 8, Format::Rgba4);
+        clim.extend([0u8; 8]);
+        let garc = garc_bytes(0x0400, 4, &[vec![(0, clim.clone(), 0)]]);
+        let dir = project_with(&[(GARC, garc)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let path = format!("{GARC}::0000");
+        let change = white(&p, &path);
+        p.replace(&path, &[change]).unwrap();
+        let now = citrustool_archive::members::read(dir.path(), &path).unwrap();
+        assert_eq!(now.len(), clim.len());
+        assert_eq!(&now[clim.len() - 8..], [0u8; 8]);
     }
 }

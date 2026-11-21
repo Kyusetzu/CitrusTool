@@ -24,6 +24,7 @@ pub fn other_original(root: &std::path::Path, file: &str, own: &str) -> Option<&
         ("CitrusTool-Audio", citrustool_audio::project::ORIGINALS),
         ("CitrusTool-Text", citrustool_text::project::ORIGINALS),
         ("the hex editor", hex::ORIGINALS),
+        (undo::GARC_MEMBERS, citrustool_archive::members::ORIGINALS),
     ]
     .into_iter()
     .find(|(tool, originals)| *tool != own && root.join(originals).join(file).is_file())

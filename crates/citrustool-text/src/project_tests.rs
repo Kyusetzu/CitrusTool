@@ -764,7 +764,12 @@ fn text_saves_a_member_and_the_archive_rebuilds() {
     let original = project.original(&path).unwrap().unwrap();
     assert_eq!(original.parts[0].messages[0].plain_text(), "Hello");
     assert_eq!(
-        std::fs::read(dir.path().join(ORIGINALS).join(GARC)).unwrap(),
+        std::fs::read(
+            dir.path()
+                .join(citrustool_archive::members::ORIGINALS)
+                .join(GARC)
+        )
+        .unwrap(),
         before
     );
 }
@@ -780,7 +785,12 @@ fn text_restores_a_member() {
     project.save(&path, &file).unwrap();
     assert!(project.restore_file(&path).unwrap());
     assert_eq!(std::fs::read(dir.path().join(GARC)).unwrap(), before);
-    assert!(!dir.path().join(ORIGINALS).join(GARC).exists());
+    assert!(
+        !dir.path()
+            .join(citrustool_archive::members::ORIGINALS)
+            .join(GARC)
+            .exists()
+    );
 }
 
 #[test]
@@ -794,4 +804,34 @@ fn text_puts_an_archive_changed_through_members_back_whole() {
     assert!(project.restore_file(GARC).unwrap());
     assert_eq!(std::fs::read(dir.path().join(GARC)).unwrap(), before);
     assert!(!project.restore_file(GARC).unwrap_or(false));
+}
+
+#[test]
+fn text_tells_a_changed_member() {
+    let (_dir, project) = garc_project();
+    let path = format!("{GARC}::0000");
+    assert!(!project.differs_from_original(&path));
+    let mut file = project.load(&path).unwrap();
+    file.parts[0].messages[0].set_tokens(vec![Token::Text("Changed".into())]);
+    project.save(&path, &file).unwrap();
+    assert!(project.differs_from_original(&path));
+    assert!(!project.differs_from_original(&format!("{GARC}::0001::1")));
+}
+
+#[test]
+fn a_darc_member_with_a_numeric_name_still_reads_from_the_darc() {
+    use citrustool_texture::testing::darc_bytes;
+    let msbt = msbt_bytes(&[("001", "Numbered")]);
+    let darc = darc_bytes(&[("0000", msbt)]);
+    let dir = project_with(&[("0000/romfs/x.arc", darc)]);
+    let project = TextProject::open(dir.path(), None).unwrap();
+    assert!(!citrustool_archive::members::is_member(
+        dir.path(),
+        "0000/romfs/x.arc::0000"
+    ));
+    let archive = project
+        .unpacked(&dir.path().join("0000/romfs/x.arc"), "0000/romfs/x.arc")
+        .unwrap();
+    let bytes = member_of(&archive, "0000").unwrap();
+    assert!(bytes.starts_with(b"MsgStdBn"));
 }

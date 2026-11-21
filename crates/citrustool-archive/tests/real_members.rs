@@ -6,9 +6,8 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
+use citrustool_archive::members::ORIGINALS;
 use citrustool_archive::{Address, format, lz11, members, pack, read_sub, read_tables};
-
-const ORIGINALS: &str = ".citrus/test/original";
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
@@ -30,13 +29,9 @@ fn change_and_restore(root: &Path, address: &str, before: &[u8]) {
         return;
     }
     bytes[0] ^= 0xFF;
-    let orig = Path::new(ORIGINALS);
-    assert!(
-        members::write(root, address, &bytes, orig).unwrap(),
-        "{address}"
-    );
+    assert!(members::write(root, address, &bytes).unwrap(), "{address}");
     assert_eq!(members::read(root, address).unwrap(), bytes, "{address}");
-    assert!(members::restore(root, address, orig).unwrap(), "{address}");
+    assert!(members::restore(root, address).unwrap(), "{address}");
     let file = address.split_once("::").unwrap().0;
     assert_eq!(std::fs::read(root.join(file)).unwrap(), before, "{address}");
     assert!(!root.join(ORIGINALS).join(file).exists(), "{address}");
