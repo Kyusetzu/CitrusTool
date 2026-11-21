@@ -192,3 +192,247 @@ fn packs_extract_and_build_back() {
     assert_eq!(std::fs::read(back.join("0000.members/1")).unwrap(), b"BBBB");
     assert_eq!(std::fs::read(back.join("0000.members/0")).unwrap(), b"aaaa");
 }
+
+fn pack_garc() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    use citrustool_archive::testing::pack_bytes;
+    let pack = pack_bytes(b"PC", 4, &[b"aaaa", b"bbbb", b"cccc"]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("p.garc");
+    std::fs::write(&file, garc_bytes(0x0400, 4, &[one(pack)])).unwrap();
+    let out = dir.path().join("out");
+    run(&[
+        Path::new("extract"),
+        &file,
+        Path::new("-o"),
+        &out,
+        Path::new("--packs"),
+    ])
+    .assert()
+    .success();
+    (dir, file, out)
+}
+
+#[test]
+fn build_twice_keeps_member_edit() {
+    let (d, file, out) = pack_garc();
+    // a project copy: the second build changes the same archive again
+    let root = d.path().join("proj");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::copy(&file, root.join("p.garc")).unwrap();
+    std::fs::write(out.join("0000.members/1"), b"BBBB").unwrap();
+    let build = || {
+        let mut c = citrustool();
+        c.args(["archive", "build"])
+            .arg(&out)
+            .arg("p.garc")
+            .arg("--project")
+            .arg(&root);
+        c
+    };
+    build()
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("0000::1"));
+    build()
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Changed 0 files"));
+    let back = d.path().join("back");
+    run(&[
+        Path::new("extract"),
+        Path::new("p.garc"),
+        Path::new("-o"),
+        &back,
+        Path::new("--packs"),
+        Path::new("--project"),
+        &root,
+    ])
+    .assert()
+    .success();
+    assert_eq!(std::fs::read(back.join("0000.members/1")).unwrap(), b"BBBB");
+}
+
+#[test]
+fn an_entry_and_its_member_both_changed_is_refused() {
+    let (d, file, out) = pack_garc();
+    std::fs::write(out.join("0000.members/1"), b"BBBB").unwrap();
+    std::fs::write(out.join("0000"), b"whole new pack").unwrap();
+    let built = d.path().join("b.garc");
+    run(&[Path::new("build"), &out, &file, Path::new("-o"), &built])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("refused: 0000"))
+        .stdout(predicate::str::contains("Nothing was written"));
+    assert!(!built.exists());
+}
+
+#[test]
+fn strays_in_a_members_folder_are_refused() {
+    let (d, file, out) = pack_garc();
+    std::fs::write(out.join("0000.members/notes.txt"), b"x").unwrap();
+    std::fs::write(out.join("0000.members/01"), b"x").unwrap();
+    std::fs::write(out.join("0000.members/9"), b"x").unwrap();
+    let built = d.path().join("b.garc");
+    run(&[Path::new("build"), &out, &file, Path::new("-o"), &built])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("refused: 0000.members/notes.txt"))
+        .stdout(predicate::str::contains("refused: 0000.members/01"))
+        .stdout(predicate::str::contains("refused: 0000.members/9"));
+    assert!(!built.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_loose_file_works() {
+    let (d, file) = loose();
+    let sub = d.path().join("links");
+    std::fs::create_dir(&sub).unwrap();
+    let link = sub.join("l.garc");
+    std::os::unix::fs::symlink("../a.garc", &link).unwrap();
+    run(&[Path::new("list"), &link])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("4 files"));
+    let new = d.path().join("new.bin");
+    std::fs::write(&new, b"NEW!!").unwrap();
+    let out = d.path().join("o.garc");
+    run(&[
+        Path::new("replace"),
+        &link,
+        Path::new("0000"),
+        &new,
+        Path::new("-o"),
+        &out,
+    ])
+    .assert()
+    .success();
+    assert_ne!(std::fs::read(&out).unwrap(), garc());
+    assert_eq!(std::fs::read(&file).unwrap(), garc());
+}
+
+#[test]
+fn replace_refusals() {
+    let (d, file) = loose();
+    let new = d.path().join("new.bin");
+    std::fs::write(&new, b"NEW!!").unwrap();
+    let exists = d.path().join("exists.garc");
+    std::fs::write(&exists, b"mine").unwrap();
+    run(&[
+        Path::new("replace"),
+        &file,
+        Path::new("0000"),
+        &new,
+        Path::new("-o"),
+        &exists,
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("exists already"));
+    assert_eq!(std::fs::read(&exists).unwrap(), b"mine");
+    let out = d.path().join("o.garc");
+    run(&[
+        Path::new("replace"),
+        &file,
+        Path::new("0000"),
+        &new,
+        Path::new("-o"),
+        &out,
+        Path::new("--in-place"),
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("exclude each other"));
+    assert!(!out.exists());
+    // a project's file takes neither
+    run(&[
+        Path::new("replace"),
+        Path::new("a.garc"),
+        Path::new("0000"),
+        &new,
+        Path::new("--project"),
+        d.path(),
+        Path::new("-o"),
+        &out,
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("loose file"));
+    assert!(!out.exists());
+}
+
+#[test]
+fn replace_in_place_changes_the_file_and_leaves_nothing() {
+    let (d, file) = loose();
+    let new = d.path().join("new.bin");
+    std::fs::write(&new, b"NEW!!").unwrap();
+    run(&[
+        Path::new("replace"),
+        &file,
+        Path::new("0000"),
+        &new,
+        Path::new("--in-place"),
+    ])
+    .assert()
+    .success();
+    assert_ne!(std::fs::read(&file).unwrap(), garc());
+    let names: Vec<_> = std::fs::read_dir(d.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+}
+
+#[test]
+fn replace_with_the_same_bytes_still_writes_the_new_file() {
+    let (d, file) = loose();
+    let new = d.path().join("new.bin");
+    std::fs::write(&new, b"first").unwrap();
+    let out = d.path().join("o.garc");
+    run(&[
+        Path::new("replace"),
+        &file,
+        Path::new("0000"),
+        &new,
+        Path::new("-o"),
+        &out,
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("already"));
+    assert_eq!(std::fs::read(&out).unwrap(), garc());
+}
+
+#[test]
+fn extract_wants_an_empty_folder() {
+    let (d, file) = loose();
+    let out = d.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("x"), b"x").unwrap();
+    run(&[Path::new("extract"), &file, Path::new("-o"), &out])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not empty"));
+}
+
+#[test]
+fn project_paths_stay_inside_the_project() {
+    let (d, file) = loose();
+    for bad in [file.as_path(), Path::new("../a.garc")] {
+        run(&[Path::new("list"), bad, Path::new("--project"), d.path()])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("no path inside the project"));
+    }
+}
+
+#[test]
+fn errors_name_the_users_file() {
+    let (d, _) = loose();
+    let bad = d.path().join("bad.bin");
+    std::fs::write(&bad, b"not an archive at all, just text").unwrap();
+    run(&[Path::new("list"), &bad])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("archive.garc").not());
+}

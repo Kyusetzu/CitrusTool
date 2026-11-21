@@ -230,6 +230,19 @@ fn with_member(plain: &[u8], m: usize, bytes: &[u8], a: &Address) -> Result<Vec<
     Ok(new)
 }
 
+/// `plain` (a pack) with the members in `replace` swapped in, the pack built once.
+fn with_members(
+    plain: &[u8],
+    replace: &BTreeMap<usize, Vec<u8>>,
+    a: &Address,
+) -> Result<Vec<u8>, ArchiveError> {
+    let p = pack(plain).ok_or_else(|| refuse(format!("entry {} holds no pack", a.entry)))?;
+    if let Some(m) = replace.keys().find(|&&m| m >= p.members.len()) {
+        return Err(refuse(format!("the pack has no member {m}")));
+    }
+    Ok(rebuild_pack(plain, &p, replace))
+}
+
 /// The plain bytes of the member at `address` in the project at `root`. Reading below the
 /// originals folder (`root.join(originals)`) gives the member as unpacked.
 pub fn read(root: &Path, address: &str) -> Result<Vec<u8>, ArchiveError> {
@@ -529,39 +542,57 @@ pub fn write_many(
     file: &str,
     replace: &BTreeMap<(usize, usize), Vec<u8>>,
 ) -> Result<usize, ArchiveError> {
+    write_many_members(root, file, replace, &BTreeMap::new())
+}
+
+/// [`write_many`] with pack members too: `members` holds, per sub-file, the new plain bytes of
+/// some of the members of the pack inside it. Each pack is rebuilt once (on top of the bytes
+/// `replace` gives for it, if any) and the archive is rewritten once, so a failure leaves the
+/// archive as it was.
+pub fn write_many_members(
+    root: &Path,
+    file: &str,
+    replace: &BTreeMap<(usize, usize), Vec<u8>>,
+    members: &BTreeMap<(usize, usize), BTreeMap<usize, Vec<u8>>>,
+) -> Result<usize, ArchiveError> {
     let full = checked(root, file)?;
     drop_stale_kinds(root, file);
     let backup = kept(root, file)?;
     let (mut r, g) = open(&full)?;
     let mut stored_new = BTreeMap::new();
-    for (&(entry, sub), bytes) in replace {
+    let keys: std::collections::BTreeSet<(usize, usize)> =
+        replace.keys().chain(members.keys()).copied().collect();
+    for (entry, sub) in keys {
         let a = Address {
             file: file.to_string(),
             entry,
             sub,
             member: None,
         };
+        let (plain, lz) = unpack(stored(&mut r, &g, &a)?)?;
+        let mut bytes = replace
+            .get(&(entry, sub))
+            .cloned()
+            .unwrap_or_else(|| plain.clone());
+        if let Some(ms) = members.get(&(entry, sub)) {
+            bytes = with_members(&bytes, ms, &a)?;
+        }
         if bytes.len() as u64 > MAX_MEMBER {
             return Err(refuse(format!(
                 "entry {} would be larger than 64 MiB",
                 address::format(&a)
             )));
         }
-        let (plain, lz) = unpack(stored(&mut r, &g, &a)?)?;
-        if *bytes == plain {
+        if bytes == plain {
             continue;
         }
-        if !lz && lz11::is_lz11(bytes) {
+        if !lz && lz11::is_lz11(&bytes) {
             return Err(refuse(format!(
                 "{}: these bytes would read as LZ11-packed; a plain entry cannot hold them",
                 address::format(&a)
             )));
         }
-        let new = if lz {
-            lz11::compress(bytes)
-        } else {
-            bytes.clone()
-        };
+        let new = if lz { lz11::compress(&bytes) } else { bytes };
         stored_new.insert((entry, sub), new);
     }
     if stored_new.is_empty() {
@@ -903,6 +934,24 @@ mod tests {
         assert!(restore(root, &at("0001::1")).unwrap());
         let found = changes(root, GARC).unwrap().unwrap();
         assert_eq!(found, BTreeMap::from([((2, 1), Vec::new())]));
+    }
+
+    #[test]
+    fn write_many_members_rebuilds_each_pack_once() {
+        let dir = project();
+        let root = dir.path();
+        let members = BTreeMap::from([(
+            (1, 0),
+            BTreeMap::from([(0, b"one".to_vec()), (1, b"two".to_vec())]),
+        )]);
+        assert_eq!(
+            write_many_members(root, GARC, &BTreeMap::new(), &members).unwrap(),
+            1
+        );
+        assert!(read(root, &at("0001::0")).unwrap().starts_with(b"one"));
+        assert!(read(root, &at("0001::1")).unwrap().starts_with(b"two"));
+        let missing = BTreeMap::from([((1, 0), BTreeMap::from([(9, b"x".to_vec())]))]);
+        assert!(write_many_members(root, GARC, &BTreeMap::new(), &missing).is_err());
     }
 
     #[test]

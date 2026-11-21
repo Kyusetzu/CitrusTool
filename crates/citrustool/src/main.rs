@@ -268,6 +268,7 @@ enum ArchiveCommand {
     },
     /// Write every file of an archive to a new folder as plain bytes (LZ11 unpacked)
     Extract {
+        /// The GARC: a loose file, or with --project a path inside the project
         #[arg(value_name = "FILE")]
         file: PathBuf,
         /// The new or empty folder to write to
@@ -282,17 +283,19 @@ enum ArchiveCommand {
     },
     /// Replace one file (0012, 0012.1 or 0012::3) with the bytes of NEW
     Replace {
+        /// The GARC: a loose file, or with --project a path inside the project
         #[arg(value_name = "FILE")]
         file: PathBuf,
         /// Entry, optional sub-file and optional pack member: 0012, 0012.1, 0012::3
         #[arg(value_name = "ADDRESS")]
         address: String,
+        /// The file with the new bytes
         #[arg(value_name = "NEW")]
         new: PathBuf,
         /// A loose file: write the result to this new file
         #[arg(short, long, value_name = "OUT")]
         output: Option<PathBuf>,
-        /// A loose file: change the file itself
+        /// A loose file: change the file itself (no copy of the original is kept)
         #[arg(long)]
         in_place: bool,
         /// The project FILE lies in
@@ -301,8 +304,10 @@ enum ArchiveCommand {
     },
     /// Write the changes of a folder made by `extract` back into the archive
     Build {
+        /// A folder made by extract
         #[arg(value_name = "DIR")]
         folder: PathBuf,
+        /// The GARC: a loose file, or with --project a path inside the project
         #[arg(value_name = "FILE")]
         file: PathBuf,
         /// Show what would change, write nothing
@@ -311,7 +316,7 @@ enum ArchiveCommand {
         /// A loose file: write the result to this new file
         #[arg(short, long, value_name = "OUT")]
         output: Option<PathBuf>,
-        /// A loose file: change the file itself
+        /// A loose file: change the file itself (no copy of the original is kept)
         #[arg(long)]
         in_place: bool,
         /// The project FILE lies in

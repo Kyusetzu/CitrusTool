@@ -2,15 +2,20 @@
 //!
 //! The archive is a path inside a project (`--project <dir>`, the path relative to it: the
 //! project's rules apply, the original is kept once and the kind cache stays right) or a loose
-//! file. A loose file is only ever read in place; `replace` and `build` write a copy with
+//! file. A loose file is only ever read in place; `replace` and `build` write a new file with
 //! `-o <file>`, or the file itself with `--in-place`, so nothing is overwritten by surprise.
+//!
+//! A loose file is worked on as a one-file project in a hidden folder beside the file (or beside
+//! the `-o` file), so a large archive is linked, not copied, and the result is published by a
+//! link or a rename. The folder is removed when the command ends.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use citrus_core::output::Cancel;
-use citrustool_archive::{lz11, members, read_sub};
+use citrustool_archive::members::{self, MAX_MEMBER};
+use citrustool_archive::{lz11, read_sub};
 
 use crate::front::archive_folder::{FolderImport, entry_names, from_folder, to_folder};
 use crate::front::archives::archive_kinds;
@@ -18,23 +23,40 @@ use crate::front::text::count;
 
 /// The name a loose file has inside its stand-in project.
 const STAGED: &str = "archive.garc";
-/// A pack's members go to a subfolder of this suffix (`0012.members/3`).
-const MEMBERS: &str = ".members";
 
 /// The archive to work on: a project's file, or a loose file staged as a one-file project.
 pub struct Target {
     root: PathBuf,
     path: String,
-    loose: Option<PathBuf>,
+    /// The loose file (canonical), as the user named it for messages.
+    loose: Option<(PathBuf, String)>,
     _stage: Option<tempfile::TempDir>,
 }
 
+/// A folder name for `path`'s parent, `.` when it has none.
+fn parent_of(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
 impl Target {
-    pub fn open(file: &Path, project: Option<&Path>) -> Result<Target> {
+    /// `output` is the file `replace` or `build` will write, if any: the stand-in goes beside it.
+    pub fn open(file: &Path, project: Option<&Path>, output: Option<&Path>) -> Result<Target> {
         if let Some(root) = project {
             let path = file
                 .to_str()
                 .with_context(|| format!("{} is not valid text", file.display()))?;
+            if path.is_empty()
+                || path.contains('\\')
+                || path.starts_with('/')
+                || path
+                    .split('/')
+                    .any(|c| c.is_empty() || c == "." || c == "..")
+            {
+                bail!("{path} is no path inside the project");
+            }
             return Ok(Target {
                 root: root.to_path_buf(),
                 path: path.to_string(),
@@ -42,18 +64,41 @@ impl Target {
                 _stage: None,
             });
         }
-        let stage = tempfile::tempdir()?;
+        let shown = file.display().to_string();
+        let real = std::fs::canonicalize(file).with_context(|| shown.clone())?;
+        let beside = parent_of(output.unwrap_or(&real));
+        let stage = tempfile::Builder::new()
+            .prefix(".citrustool-")
+            .tempdir_in(&beside)
+            .or_else(|_| tempfile::tempdir())?;
         let staged = stage.path().join(STAGED);
         // a link costs nothing; a copy where the folders are on other file systems
-        std::fs::hard_link(file, &staged)
-            .or_else(|_| std::fs::copy(file, &staged).map(drop))
-            .with_context(|| file.display().to_string())?;
+        std::fs::hard_link(&real, &staged)
+            .or_else(|_| std::fs::copy(&real, &staged).map(drop))
+            .with_context(|| shown.clone())?;
         Ok(Target {
             root: stage.path().to_path_buf(),
             path: STAGED.to_string(),
-            loose: Some(file.to_path_buf()),
+            loose: Some((real, shown)),
             _stage: Some(stage),
         })
+    }
+
+    /// The error with the stand-in's name turned back into the user's file.
+    fn explain(&self, err: anyhow::Error) -> anyhow::Error {
+        let Some((_, shown)) = &self.loose else {
+            return err;
+        };
+        if crate::is_cancelled(&err) {
+            return err;
+        }
+        let staged = self.root.join(STAGED).display().to_string();
+        anyhow::anyhow!(
+            "{}",
+            format!("{err:#}")
+                .replace(&staged, shown)
+                .replace(STAGED, shown)
+        )
     }
 
     /// Where a change goes: none for a project (its file is changed), the chosen file for a
@@ -65,32 +110,61 @@ impl Target {
                 "-o and --in-place are for a loose file; a project's file is changed in the project"
             ),
             (Some(_), Some(_), true) => bail!("-o and --in-place exclude each other"),
-            (Some(file), None, true) => Ok(Some(file.clone())),
+            (Some((file, _)), None, true) => Ok(Some(file.clone())),
             (Some(_), Some(out), false) => {
-                if out.exists() {
+                if std::fs::symlink_metadata(out).is_ok() {
                     bail!("{} exists already: choose a new file", out.display());
                 }
                 Ok(Some(out.to_path_buf()))
             }
             (Some(_), None, false) => bail!(
-                "a loose file is not changed unless you say where: -o <file> writes a copy, --in-place changes it"
+                "a loose file is not changed unless you say where: -o <file> writes a new file, --in-place changes it"
             ),
         }
     }
 
-    /// Puts the changed stand-in where `destination` chose.
-    fn finish(&self, destination: Option<PathBuf>) -> Result<()> {
-        let Some(to) = destination else {
+    /// Puts the result where `destination` chose. `changed` false means the stand-in is still
+    /// a link to the original, so a new file gets a copy of it.
+    fn finish(&self, destination: Option<PathBuf>, changed: bool) -> Result<()> {
+        let (Some(to), Some((file, _))) = (destination, &self.loose) else {
             return Ok(());
         };
         let from = self.root.join(&self.path);
+        if &to == file {
+            if !changed {
+                return Ok(());
+            }
+            std::fs::File::open(&from)?.sync_all()?;
+            if let Ok(meta) = std::fs::metadata(&to) {
+                let _ = std::fs::set_permissions(&from, meta.permissions());
+            }
+            return std::fs::rename(&from, &to).with_context(|| to.display().to_string());
+        }
+        // never replaces a file that appeared meanwhile: a link cannot take an existing name
+        if changed && std::fs::hard_link(&from, &to).is_ok() {
+            return Ok(());
+        }
         let name = to
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let temp = to.with_file_name(format!(".{name}.citrustool-tmp"));
-        std::fs::copy(&from, &temp).with_context(|| temp.display().to_string())?;
-        std::fs::rename(&temp, &to).with_context(|| to.display().to_string())?;
-        Ok(())
+        match std::fs::remove_file(&temp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let copied = (|| -> Result<()> {
+            let mut src = std::fs::File::open(&from)?;
+            let mut dst = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            io::copy(&mut src, &mut dst)?;
+            dst.sync_all()?;
+            std::fs::hard_link(&temp, &to).with_context(|| to.display().to_string())?;
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&temp);
+        copied
     }
 
     fn address(&self, address: &str) -> Result<String> {
@@ -110,6 +184,10 @@ fn print(text: String) -> Result<()> {
 /// One line per sub-file: its name, stored size, what it holds and whether it is LZ11-packed;
 /// a pack's members follow it. Then the count.
 pub fn list_archive(target: &Target) -> Result<String> {
+    list_inner(target).map_err(|e| target.explain(e))
+}
+
+fn list_inner(target: &Target) -> Result<String> {
     let read = archive_kinds(&target.root, &target.path, &Cancel::default())?;
     let full = target.root.join(&target.path);
     let mut file = std::io::BufReader::new(std::fs::File::open(&full)?);
@@ -117,7 +195,6 @@ pub fn list_archive(target: &Target) -> Result<String> {
     let mut total = 0;
     for (name, (e, s)) in entry_names(&read.garc) {
         let size = read.garc.sub(e, s).map_or(0, |sub| sub.length);
-        let stored = read_sub(&mut file, &read.garc, e, s)?;
         let kind = read.kinds.entries.get(e).and_then(|k| k.get(s));
         let what = kind
             .and_then(|k| k.kind.as_ref())
@@ -126,11 +203,11 @@ pub fn list_archive(target: &Target) -> Result<String> {
                 None => k.format.to_string(),
             })
             .unwrap_or_else(|| "-".into());
-        let packed = if lz11::is_lz11(&stored) && !what.starts_with("LZ11") {
-            ", LZ11"
-        } else {
-            ""
-        };
+        // sub-files past the size every tool refuses are not read just for the mark
+        let packed = size <= MAX_MEMBER
+            && lz11::is_lz11(&read_sub(&mut file, &read.garc, e, s)?)
+            && !what.starts_with("LZ11");
+        let packed = if packed { ", LZ11" } else { "" };
         out.push_str(&format!("{name:<10} {size:>10} bytes  {what}{packed}\n"));
         for (m, member) in kind.iter().flat_map(|k| k.members.iter()).enumerate() {
             let what = member
@@ -149,48 +226,34 @@ pub fn list_archive(target: &Target) -> Result<String> {
 }
 
 pub fn run_list(file: &Path, project: Option<&Path>) -> Result<()> {
-    print(list_archive(&Target::open(file, project)?)?)
+    print(list_archive(&Target::open(file, project, None)?)?)
 }
 
 /// Writes every file to `out` (new or empty) as plain bytes; with `packs` a pack's members
 /// also go to `<name>.members/<n>`.
 pub fn extract_archive(target: &Target, out: &Path, packs: bool) -> Result<String> {
-    let written = to_folder(&target.root, &target.path, out, &Cancel::default())?;
-    let mut members_written = 0;
-    if packs {
-        let read = archive_kinds(&target.root, &target.path, &Cancel::default())?;
-        for (name, (e, s)) in entry_names(&read.garc) {
-            let Some(kind) = read.kinds.entries.get(e).and_then(|k| k.get(s)) else {
-                continue;
-            };
-            if kind.members.is_empty() {
-                continue;
-            }
-            let dir = out.join(format!("{name}{MEMBERS}"));
-            std::fs::create_dir(&dir)?;
-            for m in 0..kind.members.len() {
-                let bytes = members::read(&target.root, &target.address(&format!("{name}::{m}"))?)?;
-                std::fs::write(dir.join(m.to_string()), bytes)?;
-                members_written += 1;
-            }
-        }
-    }
+    let done = to_folder(&target.root, &target.path, out, packs, &Cancel::default())
+        .map_err(|e| target.explain(e))?;
     let mut line = format!(
         "Extracted {} to {}",
-        count(written, "file", "files"),
+        count(done.files, "file", "files"),
         out.display()
     );
-    if members_written > 0 {
+    if done.members > 0 {
         line.push_str(&format!(
             ", {}",
-            count(members_written, "pack member", "pack members")
+            count(done.members, "pack member", "pack members")
         ));
     }
     Ok(format!("{line}\n"))
 }
 
 pub fn run_extract(file: &Path, project: Option<&Path>, out: &Path, packs: bool) -> Result<()> {
-    print(extract_archive(&Target::open(file, project)?, out, packs)?)
+    print(extract_archive(
+        &Target::open(file, project, None)?,
+        out,
+        packs,
+    )?)
 }
 
 /// Replaces the file at `address` (`0012`, `0012.1`, `0012::3`) with the bytes of `new`.
@@ -201,19 +264,32 @@ pub fn replace_member(
     output: Option<&Path>,
     in_place: bool,
 ) -> Result<String> {
+    replace_inner(target, address, new, output, in_place).map_err(|e| target.explain(e))
+}
+
+fn replace_inner(
+    target: &Target,
+    address: &str,
+    new: &Path,
+    output: Option<&Path>,
+    in_place: bool,
+) -> Result<String> {
     let destination = target.destination(output, in_place)?;
     let full = target.address(address)?;
     let bytes = std::fs::read(new).with_context(|| new.display().to_string())?;
     let changed = members::write(&target.root, &full, &bytes)?;
-    if !changed {
-        return Ok(format!(
-            "{address} holds these bytes already, nothing changed\n"
-        ));
-    }
-    target.finish(destination.clone())?;
-    Ok(match destination {
-        Some(to) => format!("Replaced {address}, wrote {}\n", to.display()),
-        None => format!("Replaced {address} in {}\n", target.path),
+    target.finish(destination.clone(), changed)?;
+    Ok(match (changed, destination) {
+        (true, Some(to)) => format!("Replaced {address}, wrote {}\n", to.display()),
+        (true, None) => format!("Replaced {address} in {}\n", target.path),
+        (false, Some(_)) if in_place => {
+            format!("{address} holds these bytes already, nothing changed\n")
+        }
+        (false, Some(to)) => format!(
+            "{address} holds these bytes already, wrote an unchanged {}\n",
+            to.display()
+        ),
+        (false, None) => format!("{address} holds these bytes already, nothing changed\n"),
     })
 }
 
@@ -225,35 +301,8 @@ pub fn run_replace(
     output: Option<&Path>,
     in_place: bool,
 ) -> Result<()> {
-    print(replace_member(
-        &Target::open(file, project)?,
-        address,
-        new,
-        output,
-        in_place,
-    )?)
-}
-
-/// A pack member file of a folder: its entry's name, the member and the file.
-fn member_files(dir: &Path) -> Result<Vec<(String, usize, PathBuf)>> {
-    let mut out = Vec::new();
-    for e in std::fs::read_dir(dir)?.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let Some(entry) = name.strip_suffix(MEMBERS) else {
-            continue;
-        };
-        if !e.file_type()?.is_dir() {
-            continue;
-        }
-        for m in std::fs::read_dir(e.path())?.flatten() {
-            let n = m.file_name().to_string_lossy().into_owned();
-            if let Ok(n) = n.parse::<usize>() {
-                out.push((entry.to_string(), n, m.path()));
-            }
-        }
-    }
-    out.sort();
-    Ok(out)
+    let target = Target::open(file, project, output)?;
+    print(replace_member(&target, address, new, output, in_place)?)
 }
 
 /// What the folder `dir` changes in the archive; with `apply` the changes are written (to the
@@ -265,48 +314,36 @@ pub fn build_archive(
     output: Option<&Path>,
     in_place: bool,
 ) -> Result<String> {
+    build_inner(target, dir, apply, output, in_place).map_err(|e| target.explain(e))
+}
+
+fn build_inner(
+    target: &Target,
+    dir: &Path,
+    apply: bool,
+    output: Option<&Path>,
+    in_place: bool,
+) -> Result<String> {
     let destination = if apply {
         target.destination(output, in_place)?
     } else {
         None
     };
-    let cancel = Cancel::default();
-    // pack members that differ, judged before anything is written
-    let mut member_changes = Vec::new();
-    for (entry, m, file) in member_files(dir)? {
-        let address = target.address(&format!("{entry}::{m}"))?;
-        let now = members::read(&target.root, &address)
-            .with_context(|| format!("{entry}{MEMBERS}/{m}: no such pack member"))?;
-        if std::fs::read(&file)? != now {
-            member_changes.push((entry, m, address, file));
-        }
-    }
-    let report = from_folder(&target.root, &target.path, dir, false, &cancel)?;
-    for (entry, m, ..) in &member_changes {
-        if report.changes.contains(entry) {
-            bail!("{entry} and its member {m} both changed: change one of them");
-        }
-    }
-    let mut out = String::new();
-    if report.refused.is_empty() && apply {
-        let done = from_folder(&target.root, &target.path, dir, true, &cancel)?;
-        for (.., address, file) in &member_changes {
-            members::write(&target.root, address, &std::fs::read(file)?)?;
-        }
-        target.finish(destination.clone())?;
-        out.push_str(&summary(&done, member_changes.len(), true));
-    } else {
-        out.push_str(&summary(&report, member_changes.len(), false));
-    }
+    let report = from_folder(&target.root, &target.path, dir, apply, &Cancel::default())?;
+    let refused = !report.refused.is_empty();
+    let mut out = summary(&report, apply && !refused);
     for (name, why) in &report.refused {
         out.push_str(&format!("refused: {name}, {why}\n"));
     }
-    if !report.refused.is_empty() {
+    if refused {
         out.push_str("Nothing was written.\n");
     } else if !apply {
         out.push_str("Dry run: nothing was written.\n");
-    } else if let Some(to) = destination {
-        out.push_str(&format!("Wrote {}\n", to.display()));
+    } else {
+        target.finish(destination.clone(), report.written > 0)?;
+        if let Some(to) = destination {
+            out.push_str(&format!("Wrote {}\n", to.display()));
+        }
     }
     for name in &report.changes {
         out.push_str(&format!("  {name}\n"));
@@ -314,20 +351,13 @@ pub fn build_archive(
     Ok(out)
 }
 
-fn summary(r: &FolderImport, members: usize, applied: bool) -> String {
+fn summary(r: &FolderImport, applied: bool) -> String {
     let verb = if applied { "Changed" } else { "Would change" };
-    let mut line = format!(
-        "{verb} {}, {} unchanged",
+    format!(
+        "{verb} {}, {} unchanged\n",
         count(r.changes.len(), "file", "files"),
         r.unchanged
-    );
-    if members > 0 {
-        line.push_str(&format!(
-            ", {}",
-            count(members, "pack member", "pack members")
-        ));
-    }
-    format!("{line}\n")
+    )
 }
 
 pub fn run_build(
@@ -338,11 +368,6 @@ pub fn run_build(
     output: Option<&Path>,
     in_place: bool,
 ) -> Result<()> {
-    print(build_archive(
-        &Target::open(file, project)?,
-        dir,
-        !dry_run,
-        output,
-        in_place,
-    )?)
+    let target = Target::open(file, project, output)?;
+    print(build_archive(&target, dir, !dry_run, output, in_place)?)
 }

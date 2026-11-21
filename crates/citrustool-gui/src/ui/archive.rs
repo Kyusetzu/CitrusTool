@@ -956,6 +956,55 @@ mod tests {
     }
 
     #[test]
+    fn the_card_imports_pack_member_edits() {
+        let f = garc_fixture(&sample_garc());
+        let root = f.dir.path().join("project");
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.load_files();
+        let mut h = harness_sized(state, 0.25, egui::vec2(1440.0, 900.0));
+        settle(&mut h);
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("entries");
+        // a folder with the packs' members, as `citrustool archive extract --packs` makes it
+        let done = citrustool::front::archive_folder::to_folder(
+            &root,
+            GARC,
+            &folder,
+            true,
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert_eq!(done.members, 2);
+        std::fs::write(folder.join("0001.members/1"), b"SECOND!").unwrap();
+        h.get_by_label("Archives (R)").click();
+        h.run();
+        h.get_by_label("Folder to archive").click();
+        h.run();
+        h.state_mut().archive_card.folder = folder.display().to_string();
+        h.run();
+        h.get_by_label("Check").click();
+        settle(&mut h);
+        assert!(
+            h.query_all_by_label_contains("1 entry would change")
+                .next()
+                .is_some(),
+            "the member edit is seen"
+        );
+        h.get_by_label("Apply").click();
+        settle(&mut h);
+        assert!(
+            h.query_all_by_label_contains("1 entry written")
+                .next()
+                .is_some()
+        );
+        let read =
+            |n: &str| citrustool_archive::members::read(&root, &format!("{GARC}::{n}")).unwrap();
+        assert!(read("0001::1").starts_with(b"SECOND!"));
+        assert_eq!(read("0001::0"), b"first\0\0\0");
+    }
+
+    #[test]
     fn fifty_thousand_entries_stay_smooth() {
         let f = citrustool::front::testing::fixture();
         let entries: Vec<Vec<SubSpec>> = (0..50_000u32)
@@ -1181,8 +1230,14 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let folder = out.path().join("entries");
         let root = f.dir.path().join("project");
-        citrustool::front::archive_folder::to_folder(&root, GARC, &folder, &Cancel::default())
-            .unwrap();
+        citrustool::front::archive_folder::to_folder(
+            &root,
+            GARC,
+            &folder,
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
         std::fs::write(
             folder.join("0000"),
             citrustool_text::testing::msbt_bytes(&[("001", "Hello there")]),

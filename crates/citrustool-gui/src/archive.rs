@@ -537,7 +537,10 @@ impl GuiState {
         self.archive_card.failed = None;
         self.archive_start("write the archive to a folder".into(), move |cancel| {
             let out = std::path::Path::new(&output);
-            let n = citrustool::front::archive_folder::to_folder(&project, &archive, out, cancel)?;
+            let n = citrustool::front::archive_folder::to_folder(
+                &project, &archive, out, false, cancel,
+            )?
+            .files;
             let line = Status::Info(format!(
                 "{} written to {}",
                 citrustool::deliver::files_text(n),
@@ -594,6 +597,12 @@ impl GuiState {
                     // the archive changed on disk: the panes and the files read it again
                     self.forget_archive(&project, &archive);
                     for address in written {
+                        // a pack member's entry holds it too
+                        if let Some((entry, _)) = address.rsplit_once("::")
+                            && entry.contains("::")
+                        {
+                            self.wrote_member(entry);
+                        }
                         self.wrote_member(&address);
                     }
                 }

@@ -2,21 +2,37 @@
 //! plain bytes (LZ11 unpacked) under the name the explorer gives it (`0012`, `0012.1`), and a
 //! folder made that way goes back with a dry run first. Only what differs is written, packed
 //! again where the archive packs it, in one rewrite of the archive that keeps its original once.
+//!
+//! With packs, an entry that holds a pack also gets a folder `<name>.members/<n>` with the pack's
+//! members. Such an entry file is derived: the members are what a change goes through, and the
+//! entry file must still hold the pack as it was (or as the members rebuild it) or it is refused.
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use citrus_core::output::Cancel;
-use citrustool_archive::members::MAX_MEMBER;
-use citrustool_archive::{Address, Garc, lz11, read_sub};
+use citrustool_archive::members::{MAX_MEMBER, write_many_members};
+use citrustool_archive::{Address, Garc, lz11, pack, read_sub, rebuild_pack};
+
+/// The folder of a pack entry's members is named after it with this suffix.
+pub const MEMBERS: &str = ".members";
+
+/// What [`to_folder`] wrote.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Exported {
+    pub files: usize,
+    /// Pack members written (to `<name>.members/`), beside their entries.
+    pub members: usize,
+}
 
 /// What a folder would change in its archive, or changed once applied.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FolderImport {
-    /// The entries (file names) whose content differs, in name order.
+    /// The entries (file names) whose content differs, in name order; a pack member is
+    /// `<entry>::<n>`.
     pub changes: Vec<String>,
     /// Files that cannot go in, with why.
     pub refused: Vec<(String, String)>,
@@ -77,8 +93,14 @@ fn plain(stored: Vec<u8>) -> Result<(Vec<u8>, bool)> {
 }
 
 /// Writes every sub-file of the GARC `path` into `out` (new or empty, outside the project) as
-/// its plain bytes. Returns how many files were written.
-pub fn to_folder(root: &Path, path: &str, out: &Path, cancel: &Cancel) -> Result<usize> {
+/// its plain bytes; with `packs`, a pack's members go to `<name>.members/<n>` too.
+pub fn to_folder(
+    root: &Path,
+    path: &str,
+    out: &Path,
+    packs: bool,
+    cancel: &Cancel,
+) -> Result<Exported> {
     let (mut r, g) = open(root, path)?;
     let names = entry_names(&g);
     // refused before anything is written: no half folder
@@ -106,16 +128,25 @@ pub fn to_folder(root: &Path, path: &str, out: &Path, cancel: &Cancel) -> Result
     } else {
         std::fs::create_dir_all(out).with_context(|| out.display().to_string())?;
     }
-    let mut written = 0;
+    let mut done = Exported::default();
     for (name, (e, s)) in names {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
         let (bytes, _) = plain(read_sub(&mut r, &g, e, s)?)?;
-        std::fs::write(out.join(&name), bytes).with_context(|| name.clone())?;
-        written += 1;
+        std::fs::write(out.join(&name), &bytes).with_context(|| name.clone())?;
+        done.files += 1;
+        if let Some(p) = pack(&bytes).filter(|_| packs) {
+            let dir = out.join(format!("{name}{MEMBERS}"));
+            std::fs::create_dir(&dir).with_context(|| name.clone())?;
+            for (m, range) in p.members.iter().enumerate() {
+                std::fs::write(dir.join(m.to_string()), &bytes[range.clone()])
+                    .with_context(|| format!("{name}{MEMBERS}/{m}"))?;
+                done.members += 1;
+            }
+        }
     }
-    Ok(written)
+    Ok(done)
 }
 
 /// What the folder `dir` (made by [`to_folder`]) changes in the GARC `path`; with `apply` the
@@ -140,6 +171,102 @@ pub fn from_folder(
     files.sort();
     let mut report = FolderImport::default();
     let mut replace = BTreeMap::new();
+    // member folders: entry name -> (sub-file, member files)
+    let mut folders: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for e in std::fs::read_dir(dir)?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if e.file_type().is_ok_and(|t| t.is_dir())
+            && !name.starts_with('.')
+            && let Some(entry) = name.strip_suffix(MEMBERS)
+        {
+            folders.insert(entry.to_string(), e.path());
+        }
+    }
+    let mut member_replace: BTreeMap<(usize, usize), BTreeMap<usize, Vec<u8>>> = BTreeMap::new();
+    // entry files rewritten after a write, so the folder keeps matching the archive
+    let mut refresh: Vec<(String, (usize, usize))> = Vec::new();
+    for (entry, folder) in &folders {
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let label = format!("{entry}{MEMBERS}");
+        let Some(&(e, s)) = names.get(entry) else {
+            report
+                .refused
+                .push((label, "no entry of the archive has this name".into()));
+            continue;
+        };
+        let (now, _) = plain(read_sub(&mut r, &g, e, s)?)?;
+        let Some(p) = pack(&now) else {
+            report
+                .refused
+                .push((label, "this entry holds no pack".into()));
+            continue;
+        };
+        let mut files: Vec<_> = std::fs::read_dir(folder)?
+            .flatten()
+            .map(|f| (f.file_name().to_string_lossy().into_owned(), f))
+            .filter(|(n, _)| !n.starts_with('.'))
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut changed = BTreeMap::new();
+        for (n, f) in files {
+            let at = format!("{label}/{n}");
+            let member = n
+                .parse::<usize>()
+                .ok()
+                .filter(|m| m.to_string() == n && f.file_type().is_ok_and(|t| t.is_file()));
+            let Some(m) = member else {
+                report
+                    .refused
+                    .push((at, "no member of the pack has this name".into()));
+                continue;
+            };
+            let Some(range) = p.members.get(m) else {
+                report
+                    .refused
+                    .push((at, "no member of the pack has this number".into()));
+                continue;
+            };
+            if f.metadata()?.len() > MAX_MEMBER {
+                report.refused.push((at, "larger than 64 MiB".into()));
+                continue;
+            }
+            let new = std::fs::read(f.path()).with_context(|| at.clone())?;
+            if new == now[range.clone()] {
+                report.unchanged += 1;
+            } else {
+                report.changes.push(format!("{entry}::{m}"));
+                changed.insert(m, new);
+            }
+        }
+        if !changed.is_empty() {
+            // the entry file beside the folder must still be the pack, or what the members make
+            let file = dir.join(entry);
+            if let Ok(held) = std::fs::read(&file) {
+                let rebuilt = rebuild_pack(&now, &p, &changed);
+                if held != now && held != rebuilt {
+                    report.refused.push((
+                        entry.clone(),
+                        format!(
+                            "differs from the pack although {label} is present: change the members, or remove the folder to replace the whole pack"
+                        ),
+                    ));
+                    continue;
+                }
+            }
+            refresh.push((entry.clone(), (e, s)));
+            member_replace.insert((e, s), changed);
+        }
+    }
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .with_context(|| dir.display().to_string())?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    files.sort();
     for name in files {
         if cancel.is_cancelled() {
             return Err(cancelled());
@@ -159,7 +286,19 @@ pub fn from_folder(
         }
         let new = std::fs::read(&file).with_context(|| name.clone())?;
         let (now, packed) = plain(read_sub(&mut r, &g, e, s)?)?;
-        if new == now {
+        if folders.contains_key(&name) {
+            // derived from its members: judged above when they changed
+            if new == now {
+                report.unchanged += 1;
+            } else if !member_replace.contains_key(&(e, s))
+                && !report.refused.iter().any(|(n, _)| *n == name)
+            {
+                let why = format!(
+                    "differs from the pack although {name}{MEMBERS} is present: change the members, or remove the folder to replace the whole pack"
+                );
+                report.refused.push((name, why));
+            }
+        } else if new == now {
             report.unchanged += 1;
         } else if !packed && lz11::is_lz11(&new) {
             report.refused.push((
@@ -175,10 +314,23 @@ pub fn from_folder(
         }
     }
     drop(r);
-    if apply && report.refused.is_empty() && !replace.is_empty() {
-        report.written = citrustool_archive::members::write_many(root, path, &replace)?;
+    report.changes.sort();
+    if apply && report.refused.is_empty() && !(replace.is_empty() && member_replace.is_empty()) {
+        report.written = write_many_members(root, path, &replace, &member_replace)?;
+        // the entry files of the folder follow the archive (best effort)
+        for (name, (e, s)) in refresh {
+            if let Ok((r2, g2)) = open(root, path)
+                && let Ok(bytes) = read_all(r2, &g2, e, s)
+            {
+                let _ = std::fs::write(dir.join(name), bytes);
+            }
+        }
     }
     Ok(report)
+}
+
+fn read_all(mut r: BufReader<File>, g: &Garc, e: usize, s: usize) -> Result<Vec<u8>> {
+    Ok(plain(read_sub(&mut r, g, e, s)?)?.0)
 }
 
 #[cfg(test)]
@@ -216,7 +368,12 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let folder = out.path().join("entries");
         let cancel = Cancel::default();
-        assert_eq!(to_folder(root, GARC, &folder, &cancel).unwrap(), 4);
+        assert_eq!(
+            to_folder(root, GARC, &folder, false, &cancel)
+                .unwrap()
+                .files,
+            4
+        );
         assert_eq!(std::fs::read(folder.join("0001")).unwrap(), [7u8; 300]);
         assert_eq!(std::fs::read(folder.join("0002.1")).unwrap(), b"two");
         // unchanged: nothing would change
@@ -252,22 +409,54 @@ mod tests {
     }
 
     #[test]
+    fn pack_members_go_out_and_back_through_their_folder() {
+        use citrustool_archive::testing::pack_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pack = pack_bytes(b"PC", 4, &[b"aaaa", b"bbbb"]);
+        let full = root.join(GARC);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, garc_bytes(0x0400, 4, &[one(pack)])).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("f");
+        let cancel = Cancel::default();
+        let done = to_folder(root, GARC, &folder, true, &cancel).unwrap();
+        assert_eq!((done.files, done.members), (1, 2));
+        std::fs::write(folder.join("0000.members/1"), b"BBBB").unwrap();
+        let dry = from_folder(root, GARC, &folder, false, &cancel).unwrap();
+        assert_eq!(dry.changes, ["0000::1"]);
+        let done = from_folder(root, GARC, &folder, true, &cancel).unwrap();
+        assert_eq!(done.written, 1);
+        // the folder follows the archive, so a second import changes nothing
+        let again = from_folder(root, GARC, &folder, true, &cancel).unwrap();
+        assert!(again.changes.is_empty() && again.refused.is_empty());
+        let read = |n: &str| citrustool_archive::members::read(root, &format!("{GARC}::{n}"));
+        assert_eq!(read("0000::1").unwrap(), b"BBBB");
+        assert_eq!(read("0000::0").unwrap(), b"aaaa");
+        // a differing entry file beside a changed members folder is refused
+        std::fs::write(folder.join("0000.members/0"), b"AAAA").unwrap();
+        std::fs::write(folder.join("0000"), b"other").unwrap();
+        let held = from_folder(root, GARC, &folder, true, &cancel).unwrap();
+        assert_eq!((held.refused.len(), held.written), (1, 0));
+    }
+
+    #[test]
     fn to_folder_wants_an_empty_folder_outside_the_project() {
         let (dir, _) = project();
         let root = dir.path();
         let cancel = Cancel::default();
-        assert!(to_folder(root, GARC, &root.join("out"), &cancel).is_err());
+        assert!(to_folder(root, GARC, &root.join("out"), false, &cancel).is_err());
         assert!(!root.join("out").exists());
         // nothing is made on the way to a refused place
-        assert!(to_folder(root, GARC, &root.join("a/b/out"), &cancel).is_err());
+        assert!(to_folder(root, GARC, &root.join("a/b/out"), false, &cancel).is_err());
         assert!(!root.join("a").exists());
         let out = tempfile::tempdir().unwrap();
         std::fs::write(out.path().join("x"), b"x").unwrap();
-        assert!(to_folder(root, GARC, out.path(), &cancel).is_err());
-        assert!(to_folder(root, "0000/romfs/../x", out.path(), &cancel).is_err());
+        assert!(to_folder(root, GARC, out.path(), false, &cancel).is_err());
+        assert!(to_folder(root, "0000/romfs/../x", out.path(), false, &cancel).is_err());
         let stopped = Cancel::default();
         stopped.cancel();
-        let err = to_folder(root, GARC, &out.path().join("new"), &stopped).unwrap_err();
+        let err = to_folder(root, GARC, &out.path().join("new"), false, &stopped).unwrap_err();
         assert!(crate::is_cancelled(&err));
     }
 }
