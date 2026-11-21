@@ -196,29 +196,27 @@ mod tests {
         for (name, bytes) in [("1", &good), ("2", &good), ("3", &broken)] {
             std::fs::write(project.join("0000/romfs/g").join(name), bytes).unwrap();
         }
-        #[cfg(unix)]
-        {
-            let outside = tempfile::tempdir().unwrap();
-            let kinds = project.join(crate::front::archives::KINDS);
-            std::fs::create_dir_all(kinds.parent().unwrap()).unwrap();
-            std::os::unix::fs::symlink(outside.path(), &kinds).unwrap();
-            let out = list_files(&project, None, false, true).unwrap();
-            let after = out.split_once("2 archive entries\n").unwrap().1;
-            let lines: Vec<&str> = after.lines().collect();
-            assert_eq!(lines.len(), 2, "{out}");
-            assert!(
-                lines[0].starts_with("0000/romfs/g/3: entries not read: "),
-                "{out}"
-            );
-            assert!(
-                lines[1].starts_with("kinds of 2 archives not cached: "),
-                "{out}"
-            );
-            assert!(
-                out.contains("Sound        0000/romfs/g/2::0000  BCSTM\n"),
-                "{out}"
-            );
-            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
-        }
+        // a file where the cache folder belongs: no cache can be written, on any system (a link
+        // out of the project is refused as well, see the archives' tests)
+        let kinds = project.join(crate::front::archives::KINDS);
+        std::fs::create_dir_all(kinds.parent().unwrap()).unwrap();
+        std::fs::write(&kinds, b"not a folder").unwrap();
+        let out = list_files(&project, None, false, true).unwrap();
+        let after = out.split_once("2 archive entries\n").unwrap().1;
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(
+            lines[0].starts_with("0000/romfs/g/3: entries not read: "),
+            "{out}"
+        );
+        assert!(
+            lines[1].starts_with("kinds of 2 archives not cached: "),
+            "{out}"
+        );
+        assert!(
+            out.contains("Sound        0000/romfs/g/2::0000  BCSTM\n"),
+            "{out}"
+        );
+        assert_eq!(std::fs::read(&kinds).unwrap(), b"not a folder");
     }
 }

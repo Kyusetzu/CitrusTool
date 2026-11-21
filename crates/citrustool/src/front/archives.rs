@@ -86,6 +86,8 @@ pub struct ArchiveKinds {
     pub entries: Vec<Vec<SubKind>>,
     /// How many sub-files were left unknown (or without their members) past a [`Limits`] value.
     pub limited: usize,
+    /// The limits the kinds were read with.
+    pub limits: Limits,
 }
 
 impl ArchiveKinds {
@@ -101,16 +103,24 @@ impl ArchiveKinds {
 
     /// The line a front end shows when a limit cut the reading short.
     pub fn problem(&self, path: &str) -> Option<String> {
-        let l = Limits::default();
+        let l = self.limits;
         (self.limited > 0).then(|| {
             format!(
-                "{path}: {} not read in full (limits: {} MiB or twice the archive read, {} pack \
-                 members)",
+                "{path}: {} not read in full (limits: {} read, {} pack members)",
                 crate::front::text::count(self.limited, "sub-file", "sub-files"),
-                l.read >> 20,
+                read_limit(l.read),
                 l.members
             )
         })
+    }
+}
+
+/// A read limit as a front end names it: in MiB, or in bytes when it is not a whole MiB.
+fn read_limit(bytes: u64) -> String {
+    if bytes % (1 << 20) == 0 {
+        format!("{} MiB", bytes >> 20)
+    } else {
+        format!("{bytes} bytes")
     }
 }
 
@@ -262,7 +272,10 @@ pub fn detect_kinds(
         members: limits.members,
         hit: false,
     };
-    let mut kinds = ArchiveKinds::default();
+    let mut kinds = ArchiveKinds {
+        limits,
+        ..ArchiveKinds::default()
+    };
     for entry in &g.entries {
         let mut subs = Vec::with_capacity(entry.subs.len());
         for sub in &entry.subs {
@@ -471,13 +484,16 @@ fn member_kind(head: &[u8], last: &[u8], size: usize, align: usize) -> Option<Fi
     if head.is_empty() {
         return None;
     }
-    let footer = (0..align).step_by(4).find_map(|pad| {
-        let foot = last.len().checked_sub(pad + TAIL)?;
-        let bytes = &last[foot..foot + TAIL];
-        let named = matches!(&bytes[..4], b"CLIM" | b"FLIM");
-        let length = u32::from_le_bytes(bytes[0x0C..0x10].try_into().ok()?) as usize;
-        (named && length == size - pad).then_some(bytes)
-    });
+    let footer = (0..align)
+        .step_by(4)
+        .take_while(|pad| pad + TAIL <= last.len())
+        .find_map(|pad| {
+            let foot = last.len() - (pad + TAIL);
+            let bytes = &last[foot..foot + TAIL];
+            let named = matches!(&bytes[..4], b"CLIM" | b"FLIM");
+            let length = u32::from_le_bytes(bytes[0x0C..0x10].try_into().ok()?) as usize;
+            (named && length == size - pad).then_some(bytes)
+        });
     let tail = footer.unwrap_or(&last[last.len().saturating_sub(TAIL)..]);
     detect_bytes("", head, tail)
 }
@@ -555,8 +571,20 @@ struct Cache {
     nanos: u32,
     #[serde(default)]
     limited: usize,
+    #[serde(default = "default_read")]
+    read_limit: u64,
+    #[serde(default = "default_members")]
+    member_limit: usize,
     #[serde(default)]
     sub: Vec<CachedSub>,
+}
+
+fn default_read() -> u64 {
+    Limits::default().read
+}
+
+fn default_members() -> usize {
+    Limits::default().members
 }
 
 #[derive(Serialize, Deserialize)]
@@ -676,6 +704,10 @@ fn decode(text: &str, key: Key, g: &Garc) -> Option<ArchiveKinds> {
     let kinds = ArchiveKinds {
         entries,
         limited: cache.limited,
+        limits: Limits {
+            read: cache.read_limit,
+            members: cache.member_limit,
+        },
     };
     (records.next().is_none() && kinds.fits(g)).then_some(kinds)
 }
@@ -698,6 +730,8 @@ fn encode(key: Key, kinds: &ArchiveKinds) -> Result<String> {
         modified: key.1,
         nanos: key.2,
         limited: kinds.limited,
+        read_limit: kinds.limits.read,
+        member_limit: kinds.limits.members,
         sub,
     };
     Ok(toml::to_string(&cache)?)
@@ -1057,10 +1091,12 @@ mod tests {
         assert_eq!(k.entries[10][0].kind.as_ref().unwrap().format, "Pack");
         assert!(k.entries[11..].iter().all(|e| e[0].kind.is_none()));
         assert_eq!(k.limited, 40);
-        assert!(
-            k.problem(GARC)
-                .unwrap()
-                .starts_with(&format!("{GARC}: 40 sub-files"))
+        assert_eq!(
+            k.problem(GARC).unwrap(),
+            format!(
+                "{GARC}: 40 sub-files not read in full (limits: {} bytes read, 1000 pack members)",
+                u64::MAX
+            )
         );
         let little_read = Limits {
             read: 20 * pack.len() as u64,
@@ -1068,6 +1104,14 @@ mod tests {
         };
         let k = detect_kinds(&file, &g, &cancel, little_read).unwrap();
         assert!(k.limited > 0 && k.limited < 50, "{}", k.limited);
+        assert!(k.problem(GARC).unwrap().contains(&format!(
+            "(limits: {} bytes read, {} pack members)",
+            20 * pack.len(),
+            usize::MAX
+        )));
+        // the limits used are kept in the cache
+        let key = key(&file).unwrap();
+        assert_eq!(decode(&encode(key, &k).unwrap(), key, &g).unwrap(), k);
         assert!(k.entries[49][0].kind.is_none());
         // the default limits grow with the archive, never below 256 MiB
         assert_eq!(Limits::of(&g).read, 256 << 20);
@@ -1265,6 +1309,20 @@ mod tests {
             .unwrap();
         let k = archive_kinds(&project, GARC, &cancel).unwrap().kinds;
         assert_eq!(k.entries[0][0].kind.as_ref().unwrap().format, "BCSTM");
+    }
+
+    #[test]
+    fn a_tiny_member_with_a_huge_alignment_is_quick() {
+        let started = std::time::Instant::now();
+        assert_eq!(
+            member_kind(b"CSTM", b"CSTM", 4, 1 << 40).unwrap().format,
+            "BCSTM"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
