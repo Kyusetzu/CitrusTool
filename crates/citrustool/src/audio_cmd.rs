@@ -245,8 +245,10 @@ pub fn run_replace(dir: &Path, item: &str, source: Option<&Path>, flags: &EditFl
 /// Puts a changed file back.
 pub fn restore_audio(dir: &Path, file: &str) -> Result<String> {
     let project = open(dir)?;
+    let restored = project.restore(file)?;
+    // asked after the restore, which may have put that tool's original back too
     let also = crate::front::other_original(dir, file, "CitrusTool-Audio");
-    Ok(restore_line(file, project.restore(file)?, also))
+    Ok(restore_line(file, restored, also))
 }
 
 pub fn run_restore(dir: &Path, file: &str) -> Result<()> {

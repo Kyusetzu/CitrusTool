@@ -15,7 +15,7 @@ pub mod testing;
 
 pub use address::{Address, format, parse};
 pub use garc::{Entry, Garc, Sub, read_sub, read_tables, rewrite};
-pub use pack::{Pack, pack, pack_head, rebuild_pack};
+pub use pack::{Pack, pack, pack_head, rebuild_pack, rebuilt_len};
 
 use thiserror::Error;
 
@@ -31,6 +31,9 @@ pub enum ArchiveError {
     /// Reading the source or writing the result failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// The caller asked to stop.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 impl ArchiveError {

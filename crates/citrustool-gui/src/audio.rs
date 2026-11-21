@@ -149,6 +149,8 @@ pub struct OpenAudio {
     pub peaks: Option<(usize, Vec<(f32, f32)>)>,
     /// The expert view's edits.
     pub form: Option<EditForm>,
+    /// The form as it was filled: edits differ from it until written.
+    pub form_fresh: Option<EditForm>,
     /// Which tracks to listen to and to draw (all when the list is shorter).
     pub listen_tracks: Vec<bool>,
     /// Where the expert view's "Import file…" goes.
@@ -318,6 +320,7 @@ impl AudioPane {
                     original: None,
                     peaks: None,
                     form: None,
+                    form_fresh: None,
                     listen_tracks: Vec::new(),
                     import_target: Target::Whole,
                     pending_file: None,
@@ -548,7 +551,9 @@ impl AudioPane {
                 form.looping = a.looping.is_some();
                 form.loop_range = a.looping.unwrap_or((0, len));
             }
-            self.open.as_mut()?.form = Some(form);
+            let open = self.open.as_mut()?;
+            open.form_fresh = Some(form.clone());
+            open.form = Some(form);
         }
         self.open.as_mut()?.form.as_mut()
     }
@@ -954,9 +959,11 @@ impl AudioPane {
         let Some(path) = self.open.as_ref().map(|o| o.path.clone()) else {
             return;
         };
-        let also = citrustool::front::other_original(&self.project, &path, "CitrusTool-Audio");
         self.wrote = true;
-        self.status = Some(match self.audio.restore(&path) {
+        let restored = self.audio.restore(&path);
+        // asked after the restore, which may have put that tool's original back too
+        let also = citrustool::front::other_original(&self.project, &path, "CitrusTool-Audio");
+        self.status = Some(match restored {
             Ok(done) => Status::Info(
                 citrustool::front::restore_line(&path, done, also)
                     .trim()

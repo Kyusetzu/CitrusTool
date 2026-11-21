@@ -69,6 +69,26 @@ pub fn pack_head(head: &[u8], len: usize) -> Option<Pack> {
     Some(Pack { magic, members })
 }
 
+/// The length [`rebuild_pack`] gives for the pack read as `p` with the members in `replace` (by
+/// index) at these lengths: a size check before anything is built, which never overflows.
+pub fn rebuilt_len(p: &Pack, replace: &BTreeMap<usize, u64>) -> u64 {
+    let Some(end) = p.members.last().map(|m| m.end) else {
+        return 0;
+    };
+    let a = alignment(&p.members) as u64;
+    let last = p.members.len() - 1;
+    let pad_last = end as u64 % a == 0;
+    let first = p.members.first().map_or(0, |m| m.start) as u64;
+    p.members.iter().enumerate().fold(first, |at, (i, m)| {
+        let len = match replace.get(&i) {
+            Some(&n) if i != last || pad_last => n.div_ceil(a).saturating_mul(a),
+            Some(&n) => n,
+            None => (m.end - m.start) as u64,
+        };
+        at.saturating_add(len)
+    })
+}
+
 /// The pack `b` (read as `p`) with the members in `replace` (by index) swapped in. A new member
 /// is padded with zeros to the pack's alignment (the last one only when the source's end is
 /// aligned); everything else keeps its bytes.
@@ -129,6 +149,36 @@ mod tests {
         assert_eq!(pack_head(&b[..16], b.len()), Some(whole));
         assert_eq!(pack_head(&b[..16], b.len() + 1), None);
         assert_eq!(pack_head(&b[..8], b.len()), None);
+    }
+
+    #[test]
+    fn rebuilt_len_is_what_rebuild_gives() {
+        // an unpadded end, as `an_unpadded_end_stays_unpadded` makes it
+        let mut unpadded = pack_bytes(b"PK", 4, &[b"first", b"second!", b"thi"]);
+        unpadded.pop();
+        let len = unpadded.len() as u32;
+        let at = 4 + 4 * 3;
+        unpadded[at..at + 4].copy_from_slice(&len.to_le_bytes());
+        for b in [
+            pack_bytes(b"PK", 4, &[b"first", b"second!", b"third"]),
+            pack_bytes(b"PK", 0x80, &[b"first", b"second!", b"third"]),
+            unpadded,
+        ] {
+            let p = pack(&b).expect("a pack");
+            for replace in [
+                BTreeMap::new(),
+                BTreeMap::from([(0, b"x".to_vec())]),
+                BTreeMap::from([(1, vec![9u8; 300]), (2, b"ab".to_vec())]),
+            ] {
+                let lens = replace.iter().map(|(k, v)| (*k, v.len() as u64)).collect();
+                assert_eq!(
+                    rebuilt_len(&p, &lens),
+                    rebuild_pack(&b, &p, &replace).len() as u64
+                );
+            }
+            let huge = BTreeMap::from([(0, 3u64 << 32), (1, u64::MAX)]);
+            assert_eq!(rebuilt_len(&p, &huge), u64::MAX, "saturates, never panics");
+        }
     }
 
     #[test]

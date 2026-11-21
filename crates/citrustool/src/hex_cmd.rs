@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use anyhow::{Result, anyhow};
 
 use crate::front::hex;
-use crate::front::restore_line;
 
 /// What `hex` was asked to do.
 pub enum Hex {
@@ -76,10 +75,7 @@ pub fn text(command: Hex) -> Result<String> {
                 )
             }
         }
-        Hex::Restore { project, file } => {
-            let also = crate::front::other_original(&project, &file, "the hex editor");
-            restore_line(&file, hex::restore(&project, &file)?, also)
-        }
+        Hex::Restore { project, file } => hex::restore_said(&project, &file)?,
     })
 }
 

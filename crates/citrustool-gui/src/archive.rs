@@ -383,6 +383,60 @@ impl GuiState {
         }
     }
 
+    /// The files of the archive `archive` of `project` open in a pane with edits not saved (a
+    /// model's shown edits, a layout's, an open text's, a sound's expert form): an
+    /// import into the archive lets go of them ([`GuiState::forget_archive`]), so Apply asks
+    /// first.
+    pub(crate) fn unsaved_in_archive(
+        &self,
+        project: &std::path::Path,
+        archive: &str,
+    ) -> Vec<String> {
+        let inside = |path: &str| {
+            path == archive
+                || path
+                    .strip_prefix(archive)
+                    .is_some_and(|rest| rest.starts_with("::"))
+        };
+        let models = self
+            .model_panes
+            .iter()
+            .filter(|p| p.project == project)
+            .filter_map(|p| p.open.as_ref())
+            .filter(|o| !o.edits.is_empty())
+            .map(|o| o.path.clone());
+        let layouts = self
+            .layout_panes
+            .iter()
+            .filter(|p| p.project == project)
+            .filter_map(|p| p.open.as_ref())
+            .filter(|o| o.unsaved())
+            .map(|o| o.path.clone());
+        let texts = self
+            .texts
+            .iter()
+            .filter(|p| p.project == project)
+            .filter_map(|p| p.open.as_ref())
+            .filter(|o| o.unsaved() > 0)
+            .map(|o| o.path.clone());
+        let audio = self
+            .audio_panes
+            .iter()
+            .filter(|p| p.project == project)
+            .filter_map(|p| p.open.as_ref())
+            .filter(|o| o.form.is_some() && o.form != o.form_fresh)
+            .map(|o| o.path.clone());
+        let mut out: Vec<String> = models
+            .chain(layouts)
+            .chain(texts)
+            .chain(audio)
+            .filter(|path| inside(path))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Lets go of what the panes hold of the archive `archive` of `project` (its entries' bytes):
     /// it changed on disk, so a pane reads it again when shown.
     pub(crate) fn forget_archive(&mut self, project: &std::path::Path, archive: &str) {
@@ -456,6 +510,9 @@ pub struct ArchiveCard {
     /// The last check or import: project, archive, folder, what it found and whether applied.
     pub import: Option<(PathBuf, String, String, FolderImport, bool)>,
     pub failed: Option<(PathBuf, String)>,
+    /// Apply was asked for while these files of the archive have edits not saved in open
+    /// panes: the card asks before the import lets go of them.
+    pub ask_apply: Option<Vec<String>>,
 }
 
 /// What a finished Archives card job hands back.
@@ -560,6 +617,7 @@ impl GuiState {
             return;
         }
         self.archive_card.failed = None;
+        self.archive_card.ask_apply = None;
         let what = if apply {
             "write the folder into the archive"
         } else {

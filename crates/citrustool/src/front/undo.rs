@@ -444,6 +444,15 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_putting_the_archive_back_whole_names_no_other_original() {
+        let (dir, file, garc) = garc_of_two_tools();
+        change_both(dir.path(), file);
+        let line = crate::texture_cmd::restore_texture(dir.path(), file).unwrap();
+        assert_eq!(line, format!("restored {file} as unpacked\n"));
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), garc);
+    }
+
+    #[test]
     fn undo_of_an_archive_changed_through_members_ends_as_unpacked() {
         let (dir, file, garc) = garc_of_two_tools();
         change_both(dir.path(), file);

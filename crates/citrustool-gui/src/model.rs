@@ -1355,9 +1355,11 @@ impl ModelPane {
         let Some(open) = self.open.as_mut() else {
             return;
         };
-        let also = citrustool::front::other_original(&self.project, &open.path, "CitrusTool-Model");
         self.wrote = true;
-        open.status = Some(match self.models.restore(&open.path) {
+        let restored = self.models.restore(&open.path);
+        // asked after the restore, which may have put that tool's original back too
+        let also = citrustool::front::other_original(&self.project, &open.path, "CitrusTool-Model");
+        open.status = Some(match restored {
             Ok(done) => Status::Info(
                 citrustool::front::restore_line(&open.path, done, also)
                     .trim()

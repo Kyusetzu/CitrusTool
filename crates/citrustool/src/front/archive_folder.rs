@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use citrus_core::output::Cancel;
-use citrustool_archive::members::{MAX_MEMBER, write_many_members};
-use citrustool_archive::{Address, Garc, lz11, pack, read_sub, rebuild_pack};
+use citrustool_archive::members::{self, Keep, MAX_MEMBER, write_many_keeping};
+use citrustool_archive::{Address, Garc, lz11, pack, read_sub, rebuild_pack, rebuilt_len};
 
 /// The folder of a pack entry's members is named after it with this suffix.
 pub const MEMBERS: &str = ".members";
@@ -71,19 +71,9 @@ pub fn entry_names(g: &Garc) -> Vec<(String, (usize, usize))> {
 }
 
 /// The GARC `path` of the project at `root`, opened with its tables; refused when it is no
-/// plain path inside the project or no GARC.
+/// path inside the project ([`members::inside`]) or no GARC.
 fn open(root: &Path, path: &str) -> Result<(BufReader<File>, Garc)> {
-    if path
-        .split('/')
-        .any(|c| c.is_empty() || c == "." || c == "..")
-        || path.contains('\\')
-    {
-        bail!("{path} is no path inside the project");
-    }
-    let full = root.join(path);
-    if std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!("{path} is a link");
-    }
+    let full = members::inside(root, path)?;
     let mut r = BufReader::new(File::open(&full).with_context(|| path.to_string())?);
     let g = citrustool_archive::read_tables(&mut r).with_context(|| path.to_string())?;
     Ok((r, g))
@@ -166,6 +156,18 @@ pub fn from_folder(
     apply: bool,
     cancel: &Cancel,
 ) -> Result<FolderImport> {
+    from_folder_keeping(root, path, dir, apply, cancel, Keep::Original)
+}
+
+/// [`from_folder`], keeping the archive's original as `keep` says.
+pub fn from_folder_keeping(
+    root: &Path,
+    path: &str,
+    dir: &Path,
+    apply: bool,
+    cancel: &Cancel,
+    keep: Keep,
+) -> Result<FolderImport> {
     let (mut r, g) = open(root, path)?;
     let names: BTreeMap<String, (usize, usize)> = entry_names(&g).into_iter().collect();
     let mut files: Vec<_> = std::fs::read_dir(dir)
@@ -204,6 +206,10 @@ pub fn from_folder(
                 .push((label, "no entry of the archive has this name".into()));
             continue;
         };
+        if g.sub(e, s).is_some_and(|sub| sub.length > MAX_MEMBER) {
+            report.refused.push((label, "larger than 64 MiB".into()));
+            continue;
+        }
         let (now, _) = plain(read_sub(&mut r, &g, e, s)?)?;
         let Some(p) = pack(&now) else {
             report
@@ -249,6 +255,18 @@ pub fn from_folder(
             }
         }
         if !changed.is_empty() {
+            // sized before anything is read or built: each member is bounded, their sum is not
+            let mut lens = BTreeMap::new();
+            for (m, f) in &changed {
+                lens.insert(*m, std::fs::metadata(f)?.len());
+            }
+            if rebuilt_len(&p, &lens) > MAX_MEMBER {
+                report.refused.push((
+                    label,
+                    "the pack these members make would be larger than 64 MiB".into(),
+                ));
+                continue;
+            }
             // the entry file beside the folder must still be the pack, or what the members make
             let file = dir.join(entry);
             if let Ok(held) = std::fs::read(&file) {
@@ -345,7 +363,7 @@ pub fn from_folder(
             }
             member_replace.insert(*at, bytes);
         }
-        report.written = write_many_members(root, path, &replace, &member_replace)?;
+        report.written = write_many_keeping(root, path, &replace, &member_replace, keep)?;
         // the archive is written: the entry files whose packs changed through their members
         // follow it, so the folder still matches (never through a link)
         for (name, (e, s)) in refresh {
@@ -542,6 +560,87 @@ mod tests {
         from_folder(root, GARC, &folder, true, &cancel).unwrap();
         let read = citrustool_archive::members::read(root, &format!("{GARC}::0000::1"));
         assert_eq!(read.unwrap(), b"CCCC");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_garc_behind_a_linked_folder_out_of_the_project_is_refused() {
+        let (dir, garc) = project();
+        let root = dir.path();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("entries");
+        to_folder(root, GARC, &folder, false, &Cancel::default()).unwrap();
+        std::fs::write(folder.join("0000"), b"changed").unwrap();
+        // the archive's folder moved out of the project, a link left in its place
+        let elsewhere = tempfile::tempdir().unwrap();
+        let moved = elsewhere.path().join("0");
+        std::fs::rename(root.join("0000/romfs/a/0/0"), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, root.join("0000/romfs/a/0/0")).unwrap();
+        let err = from_folder(root, GARC, &folder, true, &Cancel::default()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("outside the project"),
+            "{err:#}"
+        );
+        assert!(
+            to_folder(
+                root,
+                GARC,
+                &out.path().join("again"),
+                false,
+                &Cancel::default()
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(moved.join("1")).unwrap(), garc);
+    }
+
+    #[test]
+    fn a_members_folder_beside_a_large_entry_is_refused_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let big = vec![0u8; (MAX_MEMBER + 1) as usize];
+        let full = root.join(GARC);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, garc_bytes(0x0400, 4, &[one(big)])).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::create_dir(folder.path().join("0000.members")).unwrap();
+        std::fs::write(folder.path().join("0000.members/0"), b"x").unwrap();
+        let dry = from_folder(root, GARC, folder.path(), false, &Cancel::default()).unwrap();
+        assert_eq!(
+            dry.refused,
+            [("0000.members".to_string(), "larger than 64 MiB".to_string())]
+        );
+    }
+
+    #[test]
+    fn members_that_would_make_the_pack_too_large_are_refused() {
+        use citrustool_archive::testing::pack_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let full = root.join(GARC);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(
+            &full,
+            garc_bytes(0x0400, 4, &[one(pack_bytes(b"PC", 4, &[b"aaaa", b"bbbb"]))]),
+        )
+        .unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("f");
+        to_folder(root, GARC, &folder, true, &Cancel::default()).unwrap();
+        let big = vec![1u8; 40 << 20];
+        std::fs::write(folder.join("0000.members/0"), &big).unwrap();
+        std::fs::write(folder.join("0000.members/1"), &big).unwrap();
+        let before = std::fs::read(&full).unwrap();
+        let done = from_folder(root, GARC, &folder, true, &Cancel::default()).unwrap();
+        assert_eq!(done.written, 0);
+        assert!(
+            done.refused
+                .iter()
+                .any(|(n, why)| n == "0000.members" && why.contains("64 MiB")),
+            "{:?}",
+            done.refused
+        );
+        assert_eq!(std::fs::read(&full).unwrap(), before);
     }
 
     #[test]

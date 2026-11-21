@@ -748,11 +748,13 @@ impl TexturePane {
         let Some(path) = self.open.as_ref().map(|o| o.path.clone()) else {
             return;
         };
-        let also =
-            citrustool::front::other_original(&self.textures.root, &path, "CitrusTool-Texture");
         self.names = None;
         self.wrote = true;
-        self.exported = Some(match self.textures.restore(&path) {
+        let restored = self.textures.restore(&path);
+        // asked after the restore, which may have put that tool's original back too
+        let also =
+            citrustool::front::other_original(&self.textures.root, &path, "CitrusTool-Texture");
+        self.exported = Some(match restored {
             Ok(done) => Status::Info(
                 citrustool::front::restore_line(&path, done, also)
                     .trim()

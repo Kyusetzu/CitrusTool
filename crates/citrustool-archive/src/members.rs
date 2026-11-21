@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::address::{self, Address};
 use crate::garc::{self, Garc};
-use crate::pack::{pack, rebuild_pack};
+use crate::pack::{pack, rebuild_pack, rebuilt_len};
 use crate::{ArchiveError, lz11};
 
 const WHAT: &str = "archive member";
@@ -90,7 +90,7 @@ pub fn is_member(root: &Path, path: &str) -> bool {
 }
 
 /// `root/file`, refused when `file` is not a plain relative path or the file is a link.
-fn checked(root: &Path, file: &str) -> Result<PathBuf, ArchiveError> {
+fn plain_path(root: &Path, file: &str) -> Result<PathBuf, ArchiveError> {
     if file.contains('\\')
         || file.starts_with('/')
         || file
@@ -106,6 +106,34 @@ fn checked(root: &Path, file: &str) -> Result<PathBuf, ArchiveError> {
     Ok(full)
 }
 
+/// Whether the nearest part of `path` that exists lies, once every link is followed, inside
+/// `root`: a file not made yet is judged by the folders above it.
+fn lies_inside(root: &Path, path: &Path) -> bool {
+    let Some(existing) = path.ancestors().find(|a| a.exists()) else {
+        return false;
+    };
+    match (std::fs::canonicalize(existing), std::fs::canonicalize(root)) {
+        (Ok(real), Ok(base)) => real.starts_with(base),
+        _ => false,
+    }
+}
+
+/// `root/file` for a GARC of the project at `root`, refused unless `file` is a plain relative
+/// path, the file is no link and no folder on the way leads out of the project (a linked
+/// folder somewhere else). Every read and write of an archive through its members goes
+/// through this check, as the hex editor's does.
+pub fn inside(root: &Path, file: &str) -> Result<PathBuf, ArchiveError> {
+    let full = plain_path(root, file)?;
+    if !lies_inside(root, &full) {
+        return Err(refuse(format!("{file} lies outside the project")));
+    }
+    Ok(full)
+}
+
+fn checked(root: &Path, file: &str) -> Result<PathBuf, ArchiveError> {
+    inside(root, file)
+}
+
 /// Where the archive `file` is kept under [`ORIGINALS`] (see [`safe_under`]).
 fn kept(root: &Path, file: &str) -> Result<PathBuf, ArchiveError> {
     safe_under(root, ORIGINALS, file)
@@ -114,7 +142,7 @@ fn kept(root: &Path, file: &str) -> Result<PathBuf, ArchiveError> {
 /// `root/base/file`, refused unless it stays inside the project: no link on the way that leads
 /// out of it or nowhere (a dangling one), the nearest part that exists deciding where it leads.
 fn safe_under(root: &Path, base: &str, file: &str) -> Result<PathBuf, ArchiveError> {
-    let path = checked(&root.join(base), file)?;
+    let path = plain_path(&root.join(base), file)?;
     let outside = || {
         refuse(format!(
             "the original of {file} would be kept outside the project"
@@ -126,10 +154,7 @@ fn safe_under(root: &Path, base: &str, file: &str) -> Result<PathBuf, ArchiveErr
             return Err(outside());
         }
     }
-    let existing = path.ancestors().find(|a| a.exists()).ok_or_else(outside)?;
-    let real = std::fs::canonicalize(existing).map_err(|_| outside())?;
-    let base = std::fs::canonicalize(root).map_err(|_| outside())?;
-    if !real.starts_with(base) {
+    if !lies_inside(root, &path) {
         return Err(outside());
     }
     Ok(path)
@@ -223,11 +248,14 @@ fn with_member(plain: &[u8], m: usize, bytes: &[u8], a: &Address) -> Result<Vec<
     if m >= p.members.len() {
         return Err(refuse(format!("the pack has no member {m}")));
     }
-    let new = rebuild_pack(plain, &p, &BTreeMap::from([(m, bytes.to_vec())]));
-    if new.len() as u64 > MAX_MEMBER {
+    if rebuilt_len(&p, &BTreeMap::from([(m, bytes.len() as u64)])) > MAX_MEMBER {
         return Err(refuse("the entry would be larger than 64 MiB"));
     }
-    Ok(new)
+    Ok(rebuild_pack(
+        plain,
+        &p,
+        &BTreeMap::from([(m, bytes.to_vec())]),
+    ))
 }
 
 /// `plain` (a pack) with the members in `replace` swapped in, the pack built once.
@@ -239,6 +267,13 @@ fn with_members(
     let p = pack(plain).ok_or_else(|| refuse(format!("entry {} holds no pack", a.entry)))?;
     if let Some(m) = replace.keys().find(|&&m| m >= p.members.len()) {
         return Err(refuse(format!("the pack has no member {m}")));
+    }
+    let lens = replace.iter().map(|(m, b)| (*m, b.len() as u64)).collect();
+    if rebuilt_len(&p, &lens) > MAX_MEMBER {
+        return Err(refuse(format!(
+            "entry {} would be larger than 64 MiB",
+            address::format(a)
+        )));
     }
     Ok(rebuild_pack(plain, &p, replace))
 }
@@ -263,12 +298,12 @@ fn temp_beside(full: &Path, what: &str) -> PathBuf {
     full.with_file_name(format!(".{name}.citrus-{what}"))
 }
 
-/// Writes `fill` into a file beside `target` that then takes its place; on any error the new
-/// file is removed.
-fn replace_file(
+/// Writes `fill` into a file beside `target` (a stale one from a cut-off run is removed first)
+/// and returns its name; on any error the new file is removed. [`commit`] puts it in place.
+fn stage(
     target: &Path,
     fill: impl FnOnce(&mut BufWriter<File>) -> Result<(), ArchiveError>,
-) -> Result<(), ArchiveError> {
+) -> Result<PathBuf, ArchiveError> {
     let temp = temp_beside(target, "new");
     // a file left there (or a link put there) is never written through
     match std::fs::remove_file(&temp) {
@@ -283,13 +318,97 @@ fn replace_file(
         let mut w = BufWriter::new(file);
         fill(&mut w)?;
         w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        std::fs::rename(&temp, target)?;
         Ok(())
     })();
-    if done.is_err() {
-        let _ = std::fs::remove_file(&temp);
+    match done {
+        Ok(()) => Ok(temp),
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(e)
+        }
     }
-    done
+}
+
+/// Puts the staged `temp` in place of `target`; on failure it is removed.
+fn commit(temp: &Path, target: &Path) -> Result<(), ArchiveError> {
+    std::fs::rename(temp, target).map_err(|e| {
+        let _ = std::fs::remove_file(temp);
+        e.into()
+    })
+}
+
+/// Writes `fill` into a file beside `target` that then takes its place; on any error the new
+/// file is removed.
+fn replace_file(
+    target: &Path,
+    fill: impl FnOnce(&mut BufWriter<File>) -> Result<(), ArchiveError>,
+) -> Result<(), ArchiveError> {
+    commit(&stage(target, fill)?, target)
+}
+
+/// Whether the archive at `root/file` is kept on a member change (see [`Keep`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// The first change keeps the archive once under [`ORIGINALS`] (a project's file).
+    Original,
+    /// Nothing is kept: the caller has the archive elsewhere (a loose file worked on in a
+    /// stand-in project, whose original is the user's file).
+    Nothing,
+}
+
+/// The archive at `full` rewritten from `r` (read as `g`) with `stored` in place: the new file
+/// is written first, then the original is kept (`keep`, on the first change only), then the new
+/// file takes the archive's place. A rewrite that fails keeps nothing; an original made here is
+/// removed again when the new file cannot take its place.
+fn rewrite_kept(
+    root: &Path,
+    file: &str,
+    full: &Path,
+    mut r: BufReader<File>,
+    g: &Garc,
+    stored: &BTreeMap<(usize, usize), Vec<u8>>,
+    keep: Keep,
+) -> Result<(), ArchiveError> {
+    let temp = stage(full, |w| garc::rewrite(&mut r, g, stored, w));
+    drop(r);
+    let temp = temp?;
+    let made = (|| -> Result<Option<PathBuf>, ArchiveError> {
+        // one original per archive: a tool's whole-file backup made earlier is the true one
+        if keep == Keep::Nothing || first_original(root, file)?.is_some() {
+            return Ok(None);
+        }
+        let backup = kept(root, file)?;
+        keep_original(full, &backup)?;
+        Ok(Some(backup))
+    })();
+    let made = match made {
+        Ok(made) => made,
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e);
+        }
+    };
+    commit(&temp, full).inspect_err(|_| {
+        if let Some(backup) = &made {
+            let _ = std::fs::remove_file(backup);
+            prune(root, backup, file);
+        }
+    })
+}
+
+/// Removes the folders `backup` (kept at `<base>/<file>` under `root`) leaves empty, up to its
+/// base folder.
+fn prune(root: &Path, backup: &Path, file: &str) {
+    let mut dir = backup.parent();
+    for _ in 1..file.split('/').count() {
+        let Some(d) = dir.filter(|d| d.starts_with(root)) else {
+            return;
+        };
+        if std::fs::remove_dir(d).is_err() {
+            return;
+        }
+        dir = d.parent();
+    }
 }
 
 /// Keeps `target` once as `backup` (copied beside it first, so a cut-off copy never counts as
@@ -323,14 +442,71 @@ fn rewrite_one(
     written
 }
 
+/// A writer that compares what it is given with the bytes of `other`, in order.
+struct SameAs<R: Read> {
+    other: R,
+    same: bool,
+    piece: Vec<u8>,
+}
+
+impl<R: Read> std::io::Write for SameAs<R> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.same {
+            self.piece.resize(buf.len(), 0);
+            match self.other.read_exact(&mut self.piece) {
+                Ok(()) => self.same = self.piece == buf,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => self.same = false,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Whether the archive at `full` is, byte for byte, the kept one at `backup` with only the
+/// sub-files of `replace` stored as given (as member writes leave it): the kept archive
+/// rewritten that way, streamed against the archive, nothing written.
+fn only_these_differ(
+    full: &Path,
+    backup: &Path,
+    replace: &BTreeMap<(usize, usize), Vec<u8>>,
+) -> Result<bool, ArchiveError> {
+    let (mut rb, gb) = open(backup)?;
+    let mut cmp = SameAs {
+        other: BufReader::new(File::open(full)?),
+        same: true,
+        piece: Vec::new(),
+    };
+    // a kept archive this writer cannot rewrite (overlapping slots) is not taken whole
+    if garc::rewrite(&mut rb, &gb, replace, &mut cmp).is_err() || !cmp.same {
+        return Ok(false);
+    }
+    let mut rest = [0u8; 1];
+    Ok(cmp.other.read(&mut rest)? == 0)
+}
+
 /// Writes `bytes` (plain) as the member at `address`: packed again if the entry is LZ11, into its
 /// pack if it is a pack member. The first change of the archive keeps it as it was under
 /// [`ORIGINALS`]. False when the member holds these bytes already.
 pub fn write(root: &Path, address: &str, bytes: &[u8]) -> Result<bool, ArchiveError> {
+    write_keeping(root, address, bytes, Keep::Original)
+}
+
+/// [`write`], keeping the archive's original as `keep` says.
+pub fn write_keeping(
+    root: &Path,
+    address: &str,
+    bytes: &[u8],
+    keep: Keep,
+) -> Result<bool, ArchiveError> {
     let a = parse(address)?;
     let full = checked(root, &a.file)?;
     drop_stale_kinds(root, &a.file);
-    let backup = kept(root, &a.file)?;
+    kept(root, &a.file)?;
     if bytes.len() as u64 > MAX_MEMBER {
         return Err(refuse("the member would be larger than 64 MiB"));
     }
@@ -351,11 +527,8 @@ pub fn write(root: &Path, address: &str, bytes: &[u8]) -> Result<bool, ArchiveEr
         ));
     }
     let new = if lz { lz11::compress(&new) } else { new };
-    // one original per archive: a tool's whole-file backup made earlier is the true one
-    if first_original(root, &a.file)?.is_none() {
-        keep_original(&full, &backup)?;
-    }
-    rewrite_one(&full, r, &g, &a, new)?;
+    let replace = BTreeMap::from([((a.entry, a.sub), new)]);
+    rewrite_kept(root, &a.file, &full, r, &g, &replace, keep)?;
     Ok(true)
 }
 
@@ -393,10 +566,18 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
             }
         }
     };
-    // the last change taken back: the kept archive goes back as it is, no rewrite needed
-    if new == then_whole && same_subs(&full, &backup, Some((a.entry, a.sub)))? {
+    // the last change taken back: the kept archive goes back as it is, no rewrite needed. Only
+    // when the archive differs from it in this sub-file alone, as a member write makes it (a
+    // whole-file edit elsewhere, in padding or the header, stays)
+    let only = if now_stored == then_whole {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([((a.entry, a.sub), now_stored.clone())])
+    };
+    if new == then_whole && only_these_differ(&full, &backup, &only)? {
         drop(r);
         std::fs::rename(&backup, &full)?;
+        prune(root, &backup, &a.file);
         return Ok(true);
     }
     let changed = new != now_stored;
@@ -417,6 +598,7 @@ pub fn restore_archive(root: &Path, file: &str) -> Result<bool, ArchiveError> {
         return Ok(false);
     }
     std::fs::rename(&backup, &full)?;
+    prune(root, &backup, file);
     Ok(true)
 }
 
@@ -473,10 +655,21 @@ pub type Changes = BTreeMap<(usize, usize), Vec<usize>>;
 
 /// What differs from the archive's one original ([`original_of`]): every sub-file whose content
 /// changed, keyed by entry and sub-file, with the pack members that changed (empty when it is no
-/// pack in both, or too large to unpack). One pass: the tables, then the stored bytes in pieces;
-/// a sub-file whose stored bytes differ is unpacked to tell a repacking from a change. `None`
-/// when nothing is kept.
+/// pack in both, or too large to unpack). `None` when nothing is kept. See [`changes_until`].
 pub fn changes(root: &Path, file: &str) -> Result<Option<Changes>, ArchiveError> {
+    changes_until(root, file, &|| false)
+}
+
+/// [`changes`], stopping with [`ArchiveError::Cancelled`] once `stop` says so. The tables are
+/// compared first: a sub-file whose size differs (or that one side lacks) is changed without a
+/// byte compare and only unpacked (bounded by [`MAX_MEMBER`]) to tell a repacking from a change
+/// and to name its pack members. Only sub-files of the same size are compared byte by byte, in
+/// pieces, `stop` asked before each one: a same-size edit leaves the tables as they were.
+pub fn changes_until(
+    root: &Path,
+    file: &str,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<Changes>, ArchiveError> {
     let full = checked(root, file)?;
     let Some(backup) = first_original(root, file)? else {
         return Ok(None);
@@ -487,48 +680,67 @@ pub fn changes(root: &Path, file: &str) -> Result<Option<Changes>, ArchiveError>
     let (mut rn, gn) = open(&full)?;
     let (mut rb, gb) = open(&backup)?;
     let mut out = BTreeMap::new();
+    // the tables first: which sub-files differ in size (or exist on one side only)
+    let mut sized = Vec::new();
+    let mut same_size = Vec::new();
     for (e, entry) in gn.entries.iter().enumerate() {
         for (k, sn) in entry.subs.iter().enumerate() {
-            let Some(sb) = gb.sub(e, k) else {
-                out.insert((e, k), Vec::new());
-                continue;
-            };
-            if sn.length == sb.length
-                && same_range(
-                    &mut rn,
-                    gn.data_offset() + sn.start,
-                    &mut rb,
-                    gb.data_offset() + sb.start,
-                    sn.length,
-                )?
-            {
-                continue;
+            match gb.sub(e, k) {
+                None => {
+                    out.insert((e, k), Vec::new());
+                }
+                Some(sb) if sb.length == sn.length => same_size.push(((e, k), *sn, *sb)),
+                Some(sb) => sized.push(((e, k), *sn, *sb)),
             }
-            if sn.length > MAX_MEMBER || sb.length > MAX_MEMBER {
-                out.insert((e, k), Vec::new());
-                continue;
-            }
-            let now = unpack(garc::read_sub(&mut rn, &gn, e, k)?);
-            let then = unpack(garc::read_sub(&mut rb, &gb, e, k)?);
-            let (Ok((now, _)), Ok((then, _))) = (now, then) else {
-                out.insert((e, k), Vec::new());
-                continue;
-            };
-            if now == then {
-                continue;
-            }
-            let members = match (pack(&now), pack(&then)) {
-                (Some(pn), Some(pb)) => (0..pn.members.len().max(pb.members.len()))
-                    .filter(|&m| {
-                        let a = pn.members.get(m).map(|r| &now[r.clone()]);
-                        let b = pb.members.get(m).map(|r| &then[r.clone()]);
-                        a != b
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            out.insert((e, k), members);
         }
+    }
+    let mut differ = Vec::new();
+    for (at, sn, sb) in same_size {
+        if stop() {
+            return Err(ArchiveError::Cancelled);
+        }
+        let same = same_range_until(
+            &mut rn,
+            gn.data_offset() + sn.start,
+            &mut rb,
+            gb.data_offset() + sb.start,
+            sn.length,
+            stop,
+        )?;
+        if !same {
+            differ.push((at, sn, sb));
+        }
+    }
+    sized.extend(differ);
+    sized.sort_by_key(|(at, ..)| *at);
+    for ((e, k), sn, sb) in sized {
+        if stop() {
+            return Err(ArchiveError::Cancelled);
+        }
+        if sn.length > MAX_MEMBER || sb.length > MAX_MEMBER {
+            out.insert((e, k), Vec::new());
+            continue;
+        }
+        let now = unpack(garc::read_sub(&mut rn, &gn, e, k)?);
+        let then = unpack(garc::read_sub(&mut rb, &gb, e, k)?);
+        let (Ok((now, _)), Ok((then, _))) = (now, then) else {
+            out.insert((e, k), Vec::new());
+            continue;
+        };
+        if now == then {
+            continue;
+        }
+        let members = match (pack(&now), pack(&then)) {
+            (Some(pn), Some(pb)) => (0..pn.members.len().max(pb.members.len()))
+                .filter(|&m| {
+                    let a = pn.members.get(m).map(|r| &now[r.clone()]);
+                    let b = pb.members.get(m).map(|r| &then[r.clone()]);
+                    a != b
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        out.insert((e, k), members);
     }
     Ok(Some(out))
 }
@@ -555,9 +767,20 @@ pub fn write_many_members(
     replace: &BTreeMap<(usize, usize), Vec<u8>>,
     members: &BTreeMap<(usize, usize), BTreeMap<usize, Vec<u8>>>,
 ) -> Result<usize, ArchiveError> {
+    write_many_keeping(root, file, replace, members, Keep::Original)
+}
+
+/// [`write_many_members`], keeping the archive's original as `keep` says.
+pub fn write_many_keeping(
+    root: &Path,
+    file: &str,
+    replace: &BTreeMap<(usize, usize), Vec<u8>>,
+    members: &BTreeMap<(usize, usize), BTreeMap<usize, Vec<u8>>>,
+    keep: Keep,
+) -> Result<usize, ArchiveError> {
     let full = checked(root, file)?;
     drop_stale_kinds(root, file);
-    let backup = kept(root, file)?;
+    kept(root, file)?;
     let (mut r, g) = open(&full)?;
     let mut stored_new = BTreeMap::new();
     let keys: std::collections::BTreeSet<(usize, usize)> =
@@ -598,12 +821,7 @@ pub fn write_many_members(
     if stored_new.is_empty() {
         return Ok(0);
     }
-    if first_original(root, file)?.is_none() {
-        keep_original(&full, &backup)?;
-    }
-    let written = replace_file(&full, |w| garc::rewrite(&mut r, &g, &stored_new, w));
-    drop(r);
-    written?;
+    rewrite_kept(root, file, &full, r, &g, &stored_new, keep)?;
     Ok(stored_new.len())
 }
 
@@ -615,50 +833,6 @@ fn starts_as_garc(path: &Path) -> bool {
         && &magic == b"CRAG"
 }
 
-/// Whether the GARCs at `a` and `b` hold the same sub-files, entry by entry, `skip` aside: the
-/// tables first (no data read when a length differs), then the stored bytes in pieces.
-fn same_subs(a: &Path, b: &Path, skip: Option<(usize, usize)>) -> Result<bool, ArchiveError> {
-    let (mut ra, ga) = open(a)?;
-    let (mut rb, gb) = open(b)?;
-    if ga.entries.len() != gb.entries.len() {
-        return Ok(false);
-    }
-    let pairs = || {
-        ga.entries
-            .iter()
-            .zip(&gb.entries)
-            .enumerate()
-            .flat_map(|(e, (ea, eb))| {
-                ea.subs
-                    .iter()
-                    .zip(&eb.subs)
-                    .enumerate()
-                    .map(move |(k, pair)| ((e, k), pair))
-            })
-    };
-    let tables_agree = ga
-        .entries
-        .iter()
-        .zip(&gb.entries)
-        .all(|(ea, eb)| ea.subs.len() == eb.subs.len())
-        && pairs()
-            .all(|(at, (sa, sb))| sa.bit == sb.bit && (Some(at) == skip || sa.length == sb.length));
-    if !tables_agree {
-        return Ok(false);
-    }
-    for (at, (sa, sb)) in pairs() {
-        if Some(at) == skip {
-            continue;
-        }
-        let at_a = ga.data_offset() + sa.start;
-        let at_b = gb.data_offset() + sb.start;
-        if !same_range(&mut ra, at_a, &mut rb, at_b, sa.length)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 fn same_range(
     a: &mut BufReader<File>,
     at_a: u64,
@@ -666,12 +840,28 @@ fn same_range(
     at_b: u64,
     n: u64,
 ) -> Result<bool, ArchiveError> {
+    same_range_until(a, at_a, b, at_b, n, &|| false)
+}
+
+/// [`same_range`], stopping with [`ArchiveError::Cancelled`] between pieces once `stop` says so.
+fn same_range_until(
+    a: &mut BufReader<File>,
+    at_a: u64,
+    b: &mut BufReader<File>,
+    at_b: u64,
+    n: u64,
+    stop: &dyn Fn() -> bool,
+) -> Result<bool, ArchiveError> {
     const PIECE: u64 = 64 << 10;
     a.seek(SeekFrom::Start(at_a))?;
     b.seek(SeekFrom::Start(at_b))?;
-    let (mut x, mut y) = (vec![0u8; PIECE as usize], vec![0u8; PIECE as usize]);
+    let size = n.min(PIECE) as usize;
+    let (mut x, mut y) = (vec![0u8; size], vec![0u8; size]);
     let mut left = n;
     while left > 0 {
+        if stop() {
+            return Err(ArchiveError::Cancelled);
+        }
         let k = left.min(PIECE) as usize;
         a.read_exact(&mut x[..k])?;
         b.read_exact(&mut y[..k])?;
@@ -952,6 +1142,136 @@ mod tests {
         assert!(read(root, &at("0001::1")).unwrap().starts_with(b"two"));
         let missing = BTreeMap::from([((1, 0), BTreeMap::from([(9, b"x".to_vec())]))]);
         assert!(write_many_members(root, GARC, &BTreeMap::new(), &missing).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_garc_behind_a_linked_folder_out_of_the_project_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let outside = tempfile::tempdir().unwrap();
+        let garc = garc_bytes(0x0400, 4, &[vec![(0, b"plain entry".to_vec(), 0)]]);
+        std::fs::write(outside.path().join("0"), &garc).unwrap();
+        std::fs::create_dir_all(root.join("0000/romfs/a/0")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("0000/romfs/a/0/0")).unwrap();
+        assert!(write(root, &at("0000"), b"changed").is_err());
+        let one = BTreeMap::from([((0, 0), b"changed".to_vec())]);
+        assert!(write_many(root, GARC, &one).is_err());
+        assert!(write_many_members(root, GARC, &one, &BTreeMap::new()).is_err());
+        // a kept original planted for it is never put back out there
+        let kept = root.join(ORIGINALS).join(GARC);
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, &garc).unwrap();
+        assert!(restore(root, &at("0000")).is_err());
+        assert!(restore_archive(root, GARC).is_err());
+        assert_eq!(std::fs::read(outside.path().join("0")).unwrap(), garc);
+        assert!(inside(root, GARC).is_err());
+        assert!(inside(root, "0000/romfs/a/0/x").is_ok(), "not there yet");
+    }
+
+    #[test]
+    fn a_member_restore_keeps_a_whole_file_edit_outside_the_sub_files() {
+        let dir = project();
+        let root = dir.path();
+        let before = std::fs::read(root.join(GARC)).unwrap();
+        // the hex editor's whole-file backup, then its edit in entry 0's odd padding
+        let hex = root.join(".citrus/hex/original").join(GARC);
+        std::fs::create_dir_all(hex.parent().unwrap()).unwrap();
+        std::fs::write(&hex, &before).unwrap();
+        let (_, g) = open(&root.join(GARC)).unwrap();
+        let mut edited = before.clone();
+        edited[(g.data_offset() + 15) as usize] = 0x42;
+        std::fs::write(root.join(GARC), &edited).unwrap();
+        assert!(write(root, &at("0001::0"), b"other").unwrap());
+        assert!(!root.join(ORIGINALS).join(GARC).exists(), "one original");
+        assert!(restore(root, &at("0001::0")).unwrap());
+        assert_eq!(std::fs::read(root.join(GARC)).unwrap(), edited);
+        assert!(hex.is_file(), "the hex edit still has its original");
+    }
+
+    #[test]
+    fn a_refused_rewrite_keeps_no_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut garc = garc_bytes(
+            0x0400,
+            4,
+            &[
+                vec![(0, b"aaaa".to_vec(), 0)],
+                vec![(0, b"bbbb".to_vec(), 0)],
+            ],
+        );
+        // entry 1 overlaps entry 0: header 0x1C, FATO 0x14, FATB head 12, entry 0 (16), vector
+        let at1 = 0x1C + 0x14 + 12 + 16 + 4;
+        garc[at1..at1 + 12].copy_from_slice(&[0, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0]);
+        let full = root.join(GARC);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, &garc).unwrap();
+        let err = write(root, &at("0001"), b"cccc").unwrap_err();
+        assert!(matches!(err, ArchiveError::Unsupported(_)), "{err}");
+        let one = BTreeMap::from([((1, 0), b"cccc".to_vec())]);
+        assert!(write_many(root, GARC, &one).is_err());
+        assert!(!root.join(ORIGINALS).join(GARC).exists());
+        assert_eq!(first_original(root, GARC).unwrap(), None);
+        assert_eq!(std::fs::read(&full).unwrap(), garc);
+        let names = std::fs::read_dir(full.parent().unwrap()).unwrap().count();
+        assert_eq!(names, 1, "no temp file left");
+    }
+
+    #[test]
+    fn the_last_restore_leaves_no_empty_folders() {
+        let dir = project();
+        let root = dir.path();
+        assert!(write(root, &at("0000"), b"changed").unwrap());
+        assert!(restore(root, &at("0000")).unwrap());
+        assert!(root.join(ORIGINALS).is_dir());
+        assert_eq!(std::fs::read_dir(root.join(ORIGINALS)).unwrap().count(), 0);
+        assert!(write(root, &at("0000"), b"changed").unwrap());
+        assert!(restore_archive(root, GARC).unwrap());
+        assert_eq!(std::fs::read_dir(root.join(ORIGINALS)).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_pack_too_large_is_refused_before_it_is_built() {
+        let dir = project();
+        let root = dir.path();
+        let big = vec![1u8; 40 << 20];
+        let members = BTreeMap::from([((1, 0), BTreeMap::from([(0, big.clone()), (1, big)]))]);
+        let err = write_many_members(root, GARC, &BTreeMap::new(), &members).unwrap_err();
+        assert!(err.to_string().contains("64 MiB"), "{err}");
+    }
+
+    #[test]
+    fn a_stale_temp_file_goes_with_the_next_write() {
+        let dir = project();
+        let root = dir.path();
+        let stale = temp_beside(&root.join(GARC), "new");
+        std::fs::write(&stale, b"cut off").unwrap();
+        assert!(write(root, &at("0000"), b"changed").unwrap());
+        assert!(!stale.exists());
+        assert_eq!(read(root, &at("0000")).unwrap(), b"changed");
+    }
+
+    #[test]
+    fn a_loose_write_keeps_nothing() {
+        let dir = project();
+        let root = dir.path();
+        assert!(write_keeping(root, &at("0000"), b"changed", Keep::Nothing).unwrap());
+        let one = BTreeMap::from([((2, 1), b"x".to_vec())]);
+        assert_eq!(
+            write_many_keeping(root, GARC, &one, &BTreeMap::new(), Keep::Nothing).unwrap(),
+            1
+        );
+        assert!(!root.join(".citrus").exists());
+    }
+
+    #[test]
+    fn changes_stop_when_asked() {
+        let dir = project();
+        let root = dir.path();
+        assert!(write(root, &at("0000"), b"changed").unwrap());
+        assert!(changes_until(root, GARC, &|| true).is_err());
+        assert!(changes_until(root, GARC, &|| false).unwrap().is_some());
     }
 
     #[test]

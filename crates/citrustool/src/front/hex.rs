@@ -191,8 +191,25 @@ pub fn restore(root: &Path, path: &str) -> Result<bool> {
     if own {
         write(&full, &std::fs::read(&backup)?, true)?;
         std::fs::remove_file(&backup)?;
+        // the folders the backup leaves empty go too, up to the originals folder
+        let base = root.join(ORIGINALS);
+        let mut dir = backup.parent();
+        while let Some(d) = dir.filter(|d| *d != base && d.starts_with(&base)) {
+            if std::fs::remove_dir(d).is_err() {
+                break;
+            }
+            dir = d.parent();
+        }
     }
     Ok(members::restore_archive(root, path)? || own)
+}
+
+/// [`restore`], said as every tool says a restore: the other tool keeping an original is
+/// asked after the restore, which may have put that original back too.
+pub fn restore_said(root: &Path, path: &str) -> Result<String> {
+    let restored = restore(root, path)?;
+    let also = super::other_original(root, path, "the hex editor");
+    Ok(super::restore_line(path, restored, also))
 }
 
 #[cfg(test)]
@@ -234,6 +251,12 @@ mod tests {
             "the first original"
         );
         assert!(!restore(dir.path(), FILE).unwrap());
+        let kept = dir.path().join(ORIGINALS);
+        assert_eq!(
+            std::fs::read_dir(&kept).unwrap().count(),
+            0,
+            "no empty folders"
+        );
     }
 
     #[test]
@@ -249,6 +272,20 @@ mod tests {
             "no content of the project"
         );
         assert_eq!(read(dir.path(), FILE).unwrap(), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_whole_restore_names_no_original_it_put_back() {
+        use citrustool_archive::testing::garc_bytes;
+        let dir = project();
+        let garc = "0000/romfs/a.garc";
+        let bytes = garc_bytes(0x0400, 4, &[vec![(0, b"plain".to_vec(), 0)]]);
+        std::fs::write(dir.path().join(garc), &bytes).unwrap();
+        assert!(members::write(dir.path(), &format!("{garc}::0000"), b"changed").unwrap());
+        assert!(save(dir.path(), garc, 0x5A, &[0x42]).unwrap());
+        let line = restore_said(dir.path(), garc).unwrap();
+        assert_eq!(line, format!("restored {garc} as unpacked\n"));
+        assert_eq!(std::fs::read(dir.path().join(garc)).unwrap(), bytes);
     }
 
     #[test]

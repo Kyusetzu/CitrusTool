@@ -1,6 +1,7 @@
 //! A project's editable files as a tree, each marked with what changed since unpacking: the data
 //! of a front end's Files view, built from [`LoadedProject`].
 
+use citrus_core::output::Cancel;
 use citrus_core::project::LoadedProject;
 
 use crate::front::kinds::{Category, FileKind, detect};
@@ -34,6 +35,12 @@ pub struct FileNode {
 /// The project's editable files per content (ExHeader, logo, plain region, ExeFS, RomFS) and its
 /// patches, each with its state.
 pub fn file_tree(project: &LoadedProject) -> Vec<FileNode> {
+    file_tree_until(project, &Cancel::default())
+}
+
+/// [`file_tree`], its compare of archives with their originals stopping once `cancel` is set
+/// (the tree is then incomplete: the caller drops it).
+pub fn file_tree_until(project: &LoadedProject, cancel: &Cancel) -> Vec<FileNode> {
     let root = &project.root;
     let size_on_disk = |path: &str| std::fs::metadata(root.join(path)).ok().map(|m| m.len());
     let mut flat: Vec<Flat> = Vec::new();
@@ -111,18 +118,27 @@ pub fn file_tree(project: &LoadedProject) -> Vec<FileNode> {
         flat.push((path, FileState::Patch, size, None));
     }
     let mut tree = tree_from(flat);
-    attach_archives(root, &mut tree);
+    attach_archives(root, &mut tree, cancel);
     tree
 }
 
-/// Puts each GARC's entries below it (from its tables and the kind cache; no entry is read).
-fn attach_archives(root: &std::path::Path, nodes: &mut [FileNode]) {
+/// Puts each GARC's entries below it (from its tables and the kind cache; no entry is read
+/// unless the archive has a kept original to compare with).
+fn attach_archives(root: &std::path::Path, nodes: &mut [FileNode], cancel: &Cancel) {
     for node in nodes {
+        if cancel.is_cancelled() {
+            return;
+        }
         if node.dir {
-            attach_archives(root, &mut node.children);
+            attach_archives(root, &mut node.children, cancel);
         } else if is_garc(node) && node.state != FileState::Removed {
             node.children = crate::front::archives::children(root, &node.path);
-            crate::front::archives::mark_changed(root, &node.path, &mut node.children);
+            crate::front::archives::mark_changed_until(
+                root,
+                &node.path,
+                &mut node.children,
+                cancel,
+            );
         }
     }
 }
@@ -353,7 +369,6 @@ impl FileState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use citrus_core::output::Cancel;
 
     fn leaf(path: &str, cat: Option<Category>) -> FileNode {
         FileNode {
@@ -507,6 +522,17 @@ mod tests {
         assert_eq!(state("patches/x.ips"), Some(FileState::Patch));
         assert_eq!(find(&tree, "0000/romfs/a.txt").unwrap().size, Some(6));
         assert_eq!(changed_count(&tree), 4);
+    }
+
+    #[test]
+    fn a_rewrite_cut_off_leaves_nothing_in_the_tree() {
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        std::fs::write(project.join("0000/romfs/Dir/.b.bin.citrus-new"), b"half").unwrap();
+        let loaded = LoadedProject::load(&project, &Cancel::default()).unwrap();
+        let tree = file_tree(&loaded);
+        assert!(find(&tree, "0000/romfs/Dir/.b.bin.citrus-new").is_none());
+        assert_eq!(changed_count(&tree), 0);
     }
 
     #[test]

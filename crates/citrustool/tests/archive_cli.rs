@@ -456,3 +456,102 @@ fn the_report_counts_pack_members_apart() {
         ))
         .stdout(predicate::str::contains("Refreshed 1 entry file"));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_project_garc_behind_a_linked_folder_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("g"), garc()).unwrap();
+    std::fs::create_dir_all(dir.path().join("0000/romfs")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("0000/romfs/a")).unwrap();
+    let new = dir.path().join("new.bin");
+    std::fs::write(&new, b"NEW!!").unwrap();
+    let path = Path::new("0000/romfs/a/g");
+    run(&[
+        Path::new("replace"),
+        path,
+        Path::new("0000"),
+        &new,
+        Path::new("--project"),
+        dir.path(),
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("outside the project"));
+    let folder = dir.path().join("entries");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("0000"), b"NEW!!").unwrap();
+    run(&[
+        Path::new("build"),
+        &folder,
+        path,
+        Path::new("--project"),
+        dir.path(),
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("outside the project"));
+    assert_eq!(std::fs::read(outside.path().join("g")).unwrap(), garc());
+    assert!(!outside.path().join(".citrus").exists());
+}
+
+#[test]
+fn list_marks_lz11_once() {
+    use citrustool_archive::testing::pack_bytes;
+    let packed = lz11::compress(&pack_bytes(b"PC", 4, &[b"aaaa", b"bbbb"]));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("p.garc");
+    std::fs::write(&file, garc_bytes(0x0400, 4, &[one(packed)])).unwrap();
+    run(&[Path::new("list"), &file])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("LZ11"))
+        .stdout(predicate::str::contains("LZ11, LZ11").not());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_loose_file_in_a_folder_not_writable_is_staged_nowhere_else() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, file) = loose();
+    let ro = d.path().join("ro");
+    std::fs::create_dir(&ro).unwrap();
+    let inside = ro.join("a.garc");
+    std::fs::rename(&file, &inside).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // run as root, the folder stays writable: nothing to check then
+    if std::fs::write(ro.join("probe"), b"").is_ok() {
+        let _ = std::fs::remove_file(ro.join("probe"));
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let new = d.path().join("new.bin");
+    std::fs::write(&new, b"NEW!!").unwrap();
+    let refused = run(&[
+        Path::new("replace"),
+        &inside,
+        Path::new("0000"),
+        &new,
+        Path::new("--in-place"),
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("not writable"));
+    drop(refused);
+    // beside a writable -o it works
+    let out = d.path().join("o.garc");
+    run(&[
+        Path::new("replace"),
+        &inside,
+        Path::new("0000"),
+        &new,
+        Path::new("-o"),
+        &out,
+    ])
+    .assert()
+    .success();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(std::fs::read(&inside).unwrap(), garc());
+    assert!(std::fs::read(&out).unwrap() != garc());
+}

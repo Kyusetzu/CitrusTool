@@ -1450,7 +1450,11 @@ impl GuiState {
                         &written,
                     );
                     let loaded = citrus_core::project::LoadedProject::load(&project, cancel)?;
-                    let mut tree = citrustool::front::files::file_tree(&loaded);
+                    let mut tree = citrustool::front::files::file_tree_until(&loaded, cancel);
+                    // a tree whose archive compares stopped is not kept
+                    if cancel.is_cancelled() {
+                        return Err(citrus_core::extract::ExtractError::Cancelled.into());
+                    }
                     let (kinds_read, archive_problems, kinds_keys) =
                         crate::archive::read_again(&project, &mut tree, &kinds_read);
                     let archives = citrustool::front::files::flatten(&tree)

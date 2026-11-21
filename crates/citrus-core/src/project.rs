@@ -480,7 +480,8 @@ pub fn read_manifest_text(root: &Path) -> Result<String, BuildError> {
 
 /// Files that operating systems and editors leave in folders: Finder (`.DS_Store`, `._*`),
 /// Explorer (`Thumbs.db`, `desktop.ini`), editor backups (`*~`) and swap files (`.*.swp`,
-/// `.*.swo`). A project ignores them unless its manifest lists them.
+/// `.*.swo`), and CitrusTool's own rewrite of an archive cut off midway (`.*.citrus-new`, removed
+/// by the next write of that archive). A project ignores them unless its manifest lists them.
 pub fn is_os_or_editor_file(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     [".DS_Store", "Thumbs.db", "desktop.ini"]
@@ -488,7 +489,8 @@ pub fn is_os_or_editor_file(path: &str) -> bool {
         .any(|junk| name.eq_ignore_ascii_case(junk))
         || name.starts_with("._")
         || name.ends_with('~')
-        || (name.starts_with('.') && (name.ends_with(".swp") || name.ends_with(".swo")))
+        || (name.starts_with('.')
+            && (name.ends_with(".swp") || name.ends_with(".swo") || name.ends_with(".citrus-new")))
 }
 
 /// Moves the OS and editor files of `files` that `known` does not list into `ignored`, as
@@ -1172,10 +1174,11 @@ mod tests {
             "x~",
             ".x.swp",
             "d/.x.swo",
+            "a/0/.8.citrus-new",
         ] {
             assert!(is_os_or_editor_file(name), "{name}");
         }
-        for name in ["DS_Store", "a.swp", "x.bin", "~x", "_x"] {
+        for name in ["DS_Store", "a.swp", "x.bin", "~x", "_x", "x.citrus-new"] {
             assert!(!is_os_or_editor_file(name), "{name}");
         }
     }

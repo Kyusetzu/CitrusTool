@@ -7,17 +7,19 @@
 //!
 //! A loose file is worked on as a one-file project in a hidden folder beside the file (or beside
 //! the `-o` file), so a large archive is linked, not copied, and the result is published by a
-//! link or a rename. The folder is removed when the command ends.
+//! link or a rename. No original is kept there (the user's file is the original), the system's
+//! temp folder is never used, and a folder that is not writable is refused. The folder is
+//! removed when the command ends.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use citrus_core::output::Cancel;
-use citrustool_archive::members::{self, MAX_MEMBER};
+use citrustool_archive::members::{self, Keep, MAX_MEMBER};
 use citrustool_archive::{lz11, read_sub};
 
-use crate::front::archive_folder::{FolderImport, entry_names, from_folder, to_folder};
+use crate::front::archive_folder::{FolderImport, entry_names, from_folder_keeping, to_folder};
 use crate::front::archives::archive_kinds;
 use crate::front::text::count;
 
@@ -48,15 +50,11 @@ impl Target {
             let path = file
                 .to_str()
                 .with_context(|| format!("{} is not valid text", file.display()))?;
-            if path.is_empty()
-                || path.contains('\\')
-                || path.starts_with('/')
-                || path
-                    .split('/')
-                    .any(|c| c.is_empty() || c == "." || c == "..")
-            {
+            if path.is_empty() {
                 bail!("{path} is no path inside the project");
             }
+            // the rule every write through an archive's members follows, checked before any work
+            members::inside(root, path)?;
             return Ok(Target {
                 root: root.to_path_buf(),
                 path: path.to_string(),
@@ -67,10 +65,26 @@ impl Target {
         let shown = file.display().to_string();
         let real = std::fs::canonicalize(file).with_context(|| shown.clone())?;
         let beside = parent_of(output.unwrap_or(&real));
+        // never the system's temp folder (often in memory, too small for a 1 GB archive)
         let stage = tempfile::Builder::new()
             .prefix(".citrustool-")
             .tempdir_in(&beside)
-            .or_else(|_| tempfile::tempdir())?;
+            .map_err(|e| {
+                let hint = if output.is_some() {
+                    "choose -o in a writable folder"
+                } else {
+                    "copy it to a writable folder, or use -o in one"
+                };
+                anyhow::anyhow!(
+                    "{} is not writable ({e}): a loose archive is worked on beside {}; {hint}",
+                    beside.display(),
+                    if output.is_some() {
+                        "the -o file"
+                    } else {
+                        "it"
+                    },
+                )
+            })?;
         let staged = stage.path().join(STAGED);
         // a link costs nothing; a copy where the folders are on other file systems
         std::fs::hard_link(&real, &staged)
@@ -172,6 +186,16 @@ impl Target {
         copied
     }
 
+    /// Whether a change keeps the archive's original: a project's file does, a loose file's
+    /// stand-in does not (the user's file is the original).
+    fn keep(&self) -> Keep {
+        if self.loose.is_some() {
+            Keep::Nothing
+        } else {
+            Keep::Original
+        }
+    }
+
     fn address(&self, address: &str) -> Result<String> {
         let text = format!("{}::{}", self.path, address.trim_start_matches("::"));
         match citrustool_archive::parse(&text) {
@@ -208,10 +232,11 @@ fn list_inner(target: &Target) -> Result<String> {
                 None => k.format.to_string(),
             })
             .unwrap_or_else(|| "-".into());
-        // sub-files past the size every tool refuses are not read just for the mark
-        let packed = size <= MAX_MEMBER
-            && is_packed(&mut file, &read.garc, e, s)?
-            && !what.starts_with("LZ11");
+        // a known kind carries the mark in its detail already; sub-files past the size every
+        // tool refuses are not read just for the mark
+        let packed = !what.ends_with("LZ11")
+            && size <= MAX_MEMBER
+            && is_packed(&mut file, &read.garc, e, s)?;
         let packed = if packed { ", LZ11" } else { "" };
         out.push_str(&format!("{name:<10} {size:>10} bytes  {what}{packed}\n"));
         for (m, member) in kind.iter().flat_map(|k| k.members.iter()).enumerate() {
@@ -302,7 +327,7 @@ fn replace_inner(
     let destination = target.destination(output, in_place)?;
     let full = target.address(address)?;
     let bytes = std::fs::read(new).with_context(|| new.display().to_string())?;
-    let changed = members::write(&target.root, &full, &bytes)?;
+    let changed = members::write_keeping(&target.root, &full, &bytes, target.keep())?;
     target.finish(destination.clone(), changed)?;
     Ok(match (changed, destination) {
         (true, Some(to)) => format!("Replaced {address}, wrote {}\n", to.display()),
@@ -354,7 +379,14 @@ fn build_inner(
     } else {
         None
     };
-    let report = from_folder(&target.root, &target.path, dir, apply, &Cancel::default())?;
+    let report = from_folder_keeping(
+        &target.root,
+        &target.path,
+        dir,
+        apply,
+        &Cancel::default(),
+        target.keep(),
+    )?;
     let refused = !report.refused.is_empty();
     let mut out = summary(&report, apply && !refused);
     for (name, why) in &report.refused {
@@ -467,6 +499,25 @@ mod tests {
             text,
             format!("{}: archive.garc is named twice", file.display())
         );
+    }
+
+    #[test]
+    fn a_loose_change_keeps_no_original_in_the_stand_in() {
+        let (d, file) = loose();
+        let out = d.path().join("o.garc");
+        let target = Target::open(&file, None, Some(&out)).unwrap();
+        let new = d.path().join("new.bin");
+        std::fs::write(&new, b"NEW").unwrap();
+        let root = target.root.clone();
+        let original = std::fs::read(&file).unwrap();
+        // the stand-in stays until `target` is dropped: what it holds can be looked at
+        let destination = target.destination(Some(&out), false).unwrap();
+        let full = target.address("0000").unwrap();
+        assert!(members::write_keeping(&root, &full, b"NEW", target.keep()).unwrap());
+        target.finish(destination, true).unwrap();
+        assert!(!root.join(".citrus").exists(), "no copy of the original");
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_ne!(std::fs::read(&out).unwrap(), original);
     }
 
     #[test]

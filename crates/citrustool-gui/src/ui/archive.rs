@@ -8,7 +8,7 @@ use super::editor::{
     Pick, action_head, card as card_frame, output_row, path_row, primary_button_unless,
 };
 use super::files::{Rows, file_row, hold_arrows};
-use super::{filled, segmented};
+use super::{filled, outlined, segmented};
 use crate::archive::{ArchiveTask, import_line};
 use crate::state::{GuiState, Status};
 use crate::theme::Palette;
@@ -376,6 +376,11 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         .map(|v| v.archives.clone())
         .unwrap_or_default();
     let chosen = state.card_archive();
+    // what an Apply would let go of, asked at the click
+    let unsaved = match (&project, &chosen) {
+        (Some(project), Some(archive)) => state.unsaved_in_archive(project, archive),
+        _ => Vec::new(),
+    };
     let mut run = false;
     let mut apply = false;
     let card = &mut state.archive_card;
@@ -520,14 +525,44 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                         && *folder == card.folder.trim()
                     {
                         ui.add_space(6.0);
-                        if ui
+                        if let Some(files) = card.ask_apply.clone() {
+                            let names = files
+                                .iter()
+                                .map(|f| f.rsplit('/').next().unwrap_or(f))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            ui.label(
+                                RichText::new(format!(
+                                    "Unsaved edits in {names} are discarded when the archive is written."
+                                ))
+                                .color(p.warn),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(idle, filled(p, "Apply and discard edits"))
+                                    .clicked()
+                                {
+                                    card.ask_apply = None;
+                                    apply = true;
+                                }
+                                if ui.add(outlined(p, "Keep editing")).clicked() {
+                                    card.ask_apply = None;
+                                }
+                            });
+                        } else if ui
                             .add_enabled(idle, filled(p, "Apply"))
                             .on_hover_text(
-                                "Write the changed entries into the archive; its original is kept",
+                                "Write the changed entries into the archive; its original is kept. \
+                                 Unsaved edits of its files in open panes are discarded: you are \
+                                 asked first",
                             )
                             .clicked()
                         {
-                            apply = true;
+                            if unsaved.is_empty() {
+                                apply = true;
+                            } else {
+                                card.ask_apply = Some(unsaved.clone());
+                            }
                         }
                     }
                 }
@@ -1265,6 +1300,117 @@ mod tests {
             !holds(&h, "0000") && !holds(&h, "0001"),
             "no pane keeps the old bytes"
         );
+    }
+
+    #[test]
+    fn apply_asks_before_it_drops_unsaved_edits() {
+        let f = garc_fixture(&sample_garc());
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        press(&mut h, "0000", egui::Key::Enter);
+        settle(&mut h);
+        let model_open = |h: &H| {
+            h.state()
+                .model_panes
+                .iter()
+                .any(|m| m.open.as_ref().is_some_and(|o| o.path == at("0000")))
+        };
+        assert!(model_open(&h));
+        // an edit shown, not saved: leaving the file view keeps it
+        {
+            let st = h.state_mut();
+            let pane = st
+                .model_panes
+                .iter_mut()
+                .find(|m| m.open.is_some())
+                .unwrap();
+            let open = pane.open.as_mut().unwrap();
+            open.edits.shown.push(("mesh".into(), false));
+        }
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("entries");
+        let root = f.dir.path().join("project");
+        citrustool::front::archive_folder::to_folder(
+            &root,
+            GARC,
+            &folder,
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        std::fs::write(folder.join("0002"), b"abcdefgh").unwrap();
+        h.get_by_label("Back to the path").click();
+        settle(&mut h);
+        h.get_by_label("Archives (R)").click();
+        h.run();
+        h.get_by_label("Folder to archive").click();
+        h.run();
+        h.state_mut().archive_card.archive = GARC.into();
+        h.state_mut().archive_card.folder = folder.display().to_string();
+        h.run();
+        h.get_by_label("Check").click();
+        settle(&mut h);
+        let before = std::fs::read(root.join(GARC)).unwrap();
+        h.get_by_label("Apply").click();
+        settle(&mut h);
+        // asked, nothing written, the edit still there
+        assert!(
+            h.query_all_by_label_contains("are discarded when the archive is written")
+                .next()
+                .is_some()
+        );
+        assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before);
+        assert!(model_open(&h));
+        h.get_by_label("Keep editing").click();
+        settle(&mut h);
+        assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before);
+        assert!(model_open(&h), "the edit is kept");
+        h.get_by_label("Apply").click();
+        settle(&mut h);
+        h.get_by_label("Apply and discard edits").click();
+        settle(&mut h);
+        assert!(
+            h.query_all_by_label_contains("1 entry written")
+                .next()
+                .is_some()
+        );
+        assert!(!model_open(&h));
+    }
+
+    #[test]
+    fn a_sound_edit_not_written_counts_as_unsaved() {
+        let f = garc_fixture(&text_and_sound_garc());
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        get(&h, "0001").click();
+        settle(&mut h);
+        let root = f.dir.path().join("project");
+        assert!(h.state().unsaved_in_archive(&root, GARC).is_empty());
+        {
+            let st = h.state_mut();
+            let pane = st
+                .audio_panes
+                .iter_mut()
+                .find(|a| a.open.is_some())
+                .unwrap();
+            pane.form().unwrap();
+        }
+        assert!(
+            h.state().unsaved_in_archive(&root, GARC).is_empty(),
+            "a form only filled is no edit"
+        );
+        {
+            let st = h.state_mut();
+            let pane = st
+                .audio_panes
+                .iter_mut()
+                .find(|a| a.open.is_some())
+                .unwrap();
+            pane.form().unwrap().gain_db = -3.0;
+        }
+        assert_eq!(h.state().unsaved_in_archive(&root, GARC), [at("0001")]);
     }
 
     #[test]

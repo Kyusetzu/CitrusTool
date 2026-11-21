@@ -195,7 +195,13 @@ pub fn children(root: &Path, path: &str) -> Vec<FileNode> {
 /// differ from the archive's kept original as changed; nothing when no original is kept or the
 /// comparison fails (the archive itself still shows its own state).
 pub fn mark_changed(root: &Path, path: &str, nodes: &mut [FileNode]) {
-    let Ok(Some(changes)) = citrustool_archive::members::changes(root, path) else {
+    mark_changed_until(root, path, nodes, &Cancel::default());
+}
+
+/// [`mark_changed`], the compare stopping (and marking nothing) once `cancel` is set.
+pub fn mark_changed_until(root: &Path, path: &str, nodes: &mut [FileNode], cancel: &Cancel) {
+    let stop = || cancel.is_cancelled();
+    let Ok(Some(changes)) = citrustool_archive::members::changes_until(root, path, &stop) else {
         return;
     };
     if changes.is_empty() {
@@ -1106,6 +1112,35 @@ mod tests {
         let after = tree(&project);
         assert_eq!(state(&after, "0002"), FileState::Changed);
         assert_eq!(state(&after, "0000"), FileState::Unchanged);
+    }
+
+    #[test]
+    fn same_size_and_grown_edits_are_both_marked_and_a_stop_marks_none() {
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[
+                one(b"aaaa".to_vec()),
+                one(b"bbbb".to_vec()),
+                one(b"cc".to_vec()),
+            ],
+        );
+        let (_f, project) = project_with(&garc);
+        let at = |e: &str| format!("{GARC}::{e}");
+        // the same size: the tables stay as they were, only the bytes tell
+        citrustool_archive::members::write(&project, &at("0000"), b"AAAA").unwrap();
+        citrustool_archive::members::write(&project, &at("0002"), b"grown longer").unwrap();
+        let state = |nodes: &[FileNode], e: &str| find(nodes, &at(e)).unwrap().state;
+        let mut nodes = children(&project, GARC);
+        mark_changed(&project, GARC, &mut nodes);
+        assert_eq!(state(&nodes, "0000"), FileState::Changed);
+        assert_eq!(state(&nodes, "0001"), FileState::Unchanged);
+        assert_eq!(state(&nodes, "0002"), FileState::Changed);
+        let stopped = Cancel::default();
+        stopped.cancel();
+        let mut nodes = children(&project, GARC);
+        mark_changed_until(&project, GARC, &mut nodes, &stopped);
+        assert!(nodes.iter().all(|n| n.state == FileState::Unchanged));
     }
 
     #[test]
