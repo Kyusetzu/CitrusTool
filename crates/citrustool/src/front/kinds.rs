@@ -187,8 +187,17 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
 }
 
 /// `kind` (an archive or a pack) with how many of its slots are empty in its detail, before an
-/// LZ11 mark ("AD · 3 members · 2 empty · LZ11"); as it is when none are.
+/// LZ11 mark ("AD · 3 members · 2 empty · LZ11"); none when none are. A count already there is
+/// replaced, so counting again never doubles it.
 pub fn count_empty(mut kind: FileKind, empty: usize) -> FileKind {
+    let is_count = |part: &str| {
+        part.strip_suffix(" empty")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    kind.detail = kind.detail.and_then(|detail| {
+        let parts: Vec<&str> = detail.split(" · ").filter(|p| !is_count(p)).collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    });
     if empty == 0 {
         return kind;
     }
@@ -240,7 +249,9 @@ fn footer(tail: &[u8], len: u64) -> Option<&[u8]> {
     (tail.len() == TAIL as usize && u64::from(size) == len).then(|| &tail[..4])
 }
 
-/// A CIA: its header size (0x2020) and sections that fit in the `len` bytes of the file.
+/// A CIA: its header size (0x2020) and sections that fit in the `len` bytes of the file. A GARC
+/// entry's kind probe reads only 4 KiB, which does not reach the end of a CIA header, so a CIA
+/// inside a GARC entry stays untagged; loose CIAs (64 KiB read) are tagged.
 fn is_cia(head: &[u8], len: u64) -> bool {
     use citrus_core::formats::cia::{CiaHeader, CiaLayout};
     u32_at(head, 0) == Some(0x2020)
@@ -805,7 +816,7 @@ mod tests {
 
     #[test]
     fn ctpk_only_by_magic() {
-        let k = kind("tex.cptk", b"CTPK\x01\x00").unwrap();
+        let k = kind("tex.bin", b"CTPK\x01\x00").unwrap();
         assert_eq!((k.category, k.format), (Category::Texture, "CTPK"));
         // a .ctpk that is a NARC
         let k = kind("tex.ctpk", b"NARC\xfe\xff\x00\x01").unwrap();

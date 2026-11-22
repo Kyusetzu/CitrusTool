@@ -151,7 +151,7 @@ fn take_in(view: &mut FilesView, path: &str, arrived: Arrived) {
     let Some(node) = find_mut(&mut view.tree, path) else {
         return;
     };
-    node.children = nodes;
+    citrustool::front::files::set_entries(node, nodes);
     view.changes = citrustool::front::files::changes_only(&view.tree);
     view.categories = crate::state::categories(&view.tree);
     view.kinds_read.insert(path.to_string());
@@ -257,7 +257,7 @@ pub fn read_again(
         }
         match read_entries(project, path, &node.children) {
             Ok(arrived) => {
-                node.children = arrived.nodes;
+                citrustool::front::files::set_entries(node, arrived.nodes);
                 if let Some(why) = arrived.problem {
                     problems.insert(path.clone(), why);
                 }

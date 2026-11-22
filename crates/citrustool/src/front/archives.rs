@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 use crate::front::files::{FileNode, FileState};
 use crate::front::kinds::{Category, FileKind, count_empty, detect_bytes, known_format, settled};
 
+/// The version of the kind rules: a cache made with other rules (or none) is read again. 1: kinds
+/// by content (footer sizes, SARC/NARC/CTPK/CIA), Empty slots, the BCH note.
+const RULES: u32 = 1;
+
 /// Where the kind cache lives, below the project.
 pub const KINDS: &str = citrustool_archive::members::KINDS;
 
@@ -684,6 +688,9 @@ fn cache_path(root: &Path, path: &str) -> Option<PathBuf> {
 
 #[derive(Serialize, Deserialize)]
 struct Cache {
+    /// The kind rules the cache was made with ([`RULES`]); none in a cache from before them.
+    #[serde(default)]
+    rules: u32,
     size: u64,
     modified: u64,
     nanos: u32,
@@ -791,7 +798,7 @@ pub fn cached(root: &Path, path: &str, g: &Garc) -> Option<ArchiveKinds> {
 /// The kinds a cache text holds, when it was made for `key` and has the shape of `g`.
 fn decode(text: &str, key: Key, g: &Garc) -> Option<ArchiveKinds> {
     let cache: Cache = toml::from_str(text).ok()?;
-    if (cache.size, cache.modified, cache.nanos) != key {
+    if cache.rules != RULES || (cache.size, cache.modified, cache.nanos) != key {
         return None;
     }
     let listed: usize = cache.sub.iter().map(|s| s.member.len()).sum();
@@ -850,6 +857,7 @@ fn encode(key: Key, kinds: &ArchiveKinds) -> Result<String> {
         }
     }
     let cache = Cache {
+        rules: RULES,
         size: key.0,
         modified: key.1,
         nanos: key.2,
@@ -1210,6 +1218,28 @@ mod tests {
         let tree = tree(&project);
         let entry = find(&tree, &format!("{GARC}::0002")).unwrap();
         assert_eq!(entry.kind.as_ref().unwrap().format, "MSBT");
+    }
+
+    #[test]
+    fn a_cache_of_other_rules_is_read_again() {
+        let garc = garc_bytes(0x0400, 4, &[one(msbt())]);
+        let (_f, project) = project_with(&garc);
+        let cancel = Cancel::default();
+        let first = archive_kinds(&project, GARC, &cancel).unwrap().kinds;
+        let cache = project.join(KINDS).join(format!("{GARC}.toml"));
+        let text = std::fs::read_to_string(&cache).unwrap();
+        assert!(text.starts_with(&format!("rules = {RULES}\n")), "{text}");
+        // a cache from before the rules (no field) or of other rules holds old-rule tags
+        let tagged = text.replace("\"MSBT\"", "\"BCH\"");
+        for old in [
+            tagged.replacen(&format!("rules = {RULES}\n"), "", 1),
+            tagged.replacen(&format!("rules = {RULES}\n"), "rules = 0\n", 1),
+        ] {
+            std::fs::write(&cache, &old).unwrap();
+            let read = archive_kinds(&project, GARC, &cancel).unwrap();
+            assert_eq!(read.kinds, first);
+            assert_eq!(std::fs::read_to_string(&cache).unwrap(), text, "rebuilt");
+        }
     }
 
     #[test]
@@ -1671,7 +1701,8 @@ mod tests {
             "Pack · AD · 3 members · 2 empty · LZ11"
         );
         assert_eq!(entry.children[1].kind, empty);
-        // an old cache (no kind for the slots, a bare size for the members) reads the same
+        // a cache of these rules written without Empty (no kind for the slots, a bare size for
+        // the members) is settled on read
         let cache = project.join(KINDS).join(format!("{GARC}.toml"));
         let text = std::fs::read_to_string(&cache).unwrap();
         assert!(text.contains("\"Empty\""), "{text}");

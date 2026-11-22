@@ -753,6 +753,22 @@ mod tests {
     }
 
     #[test]
+    fn a_bch_entry_opens_in_hex_with_the_note() {
+        let garc = garc_bytes(0x0400, 4, &[one(b"BCH\0ABCDEFGH".to_vec())]);
+        let f = garc_fixture(&garc);
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        get(&h, "0000").click();
+        settle(&mut h);
+        assert!(h.state().hex.is_some(), "the entry is in the hex editor");
+        assert!(
+            h.query_by_label("Model cannot read BCH yet; it opens in hex.")
+                .is_some()
+        );
+    }
+
+    #[test]
     fn empty_slots_are_hidden_and_counted() {
         let pack = pack_bytes(b"AD", 4, &[b"abcd", b""]);
         let garc = garc_bytes(

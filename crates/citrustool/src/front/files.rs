@@ -132,16 +132,8 @@ fn attach_archives(root: &std::path::Path, nodes: &mut [FileNode], cancel: &Canc
         if node.dir {
             attach_archives(root, &mut node.children, cancel);
         } else if is_garc(node) && node.state != FileState::Removed {
-            node.children = crate::front::archives::children(root, &node.path);
-            let empty = node
-                .children
-                .iter()
-                .filter(|c| crate::front::archives::is_empty(c))
-                .count();
-            node.kind = node
-                .kind
-                .take()
-                .map(|kind| crate::front::kinds::count_empty(kind, empty));
+            let children = crate::front::archives::children(root, &node.path);
+            set_entries(node, children);
             crate::front::archives::mark_changed_until(
                 root,
                 &node.path,
@@ -150,6 +142,20 @@ fn attach_archives(root: &std::path::Path, nodes: &mut [FileNode], cancel: &Canc
             );
         }
     }
+}
+
+/// Puts `children` (its entries) below the archive `node`, its detail counting their empty slots
+/// anew ("3 entries · 2 empty").
+pub fn set_entries(node: &mut FileNode, children: Vec<FileNode>) {
+    let empty = children
+        .iter()
+        .filter(|c| crate::front::archives::is_empty(c))
+        .count();
+    node.children = children;
+    node.kind = node
+        .kind
+        .take()
+        .map(|kind| crate::front::kinds::count_empty(kind, empty));
 }
 
 /// The tree without its empty archive slots (kind Empty), as the GUI shows it: their parents'
@@ -417,6 +423,35 @@ mod tests {
             kind: None,
             children,
         }
+    }
+
+    #[test]
+    fn set_entries_counts_empty_slots_anew() {
+        let mut garc = leaf("a/garc", Some(Category::Archive));
+        garc.kind.as_mut().unwrap().detail = Some("3 entries".into());
+        let empty = |path: &str| FileNode {
+            kind: Some(FileKind::empty()),
+            ..leaf(path, None)
+        };
+        let two = vec![
+            empty("a/garc::0000"),
+            empty("a/garc::0001"),
+            leaf("a/garc::0002", None),
+        ];
+        set_entries(&mut garc, two.clone());
+        set_entries(&mut garc, two);
+        assert_eq!(
+            garc.kind.as_ref().unwrap().describe(),
+            "x · 3 entries · 2 empty"
+        );
+        set_entries(&mut garc, vec![empty("a/garc::0000")]);
+        assert_eq!(
+            garc.kind.as_ref().unwrap().describe(),
+            "x · 3 entries · 1 empty"
+        );
+        set_entries(&mut garc, Vec::new());
+        assert_eq!(garc.kind.as_ref().unwrap().describe(), "x · 3 entries");
+        assert!(garc.children.is_empty());
     }
 
     fn sample() -> Vec<FileNode> {
