@@ -70,7 +70,7 @@ impl Category {
     }
 }
 
-/// A file's category, format ("CGFX") and a summary of its content ("2 models · 5 textures").
+/// A file's category, format ("CGFX") and a summary of its content ("2 models, 5 textures").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileKind {
     pub category: Category,
@@ -102,18 +102,12 @@ impl FileKind {
         FileKind::new(Category::Empty, "Empty")
     }
 
-    /// "CGFX · 2 models · 5 textures".
+    /// "CGFX, 2 models, 5 textures".
     pub fn describe(&self) -> String {
         match &self.detail {
-            Some(detail) => format!("{} · {detail}", self.format),
+            Some(detail) => format!("{}, {detail}", self.format),
             None => self.format.to_string(),
         }
-    }
-
-    /// [`FileKind::describe`] as a list with commas, for the GUI's details line ("CGFX, 2
-    /// models"); the CLI keeps its dots.
-    pub fn describe_list(&self) -> String {
-        self.describe().replace(" · ", ", ")
     }
 }
 
@@ -134,7 +128,40 @@ pub fn detect(path: &Path) -> Option<FileKind> {
         file.take(TAIL).read_to_end(&mut tail).ok()?;
     }
     let name = path.file_name()?.to_str()?;
-    detect_bytes(name, &head, &tail, len)
+    loose_packed(&head, len).or_else(|| detect_bytes(name, &head, &tail, len))
+}
+
+/// The kind of a loose LZ10- or LZ11-packed file of `len` bytes starting with `head`, whatever
+/// its name: what its unpacked start is, marked with the codec ("MSBT, LZ10"). None when the head
+/// is no packed start or what it unpacks to is not known; the name then decides ("LZ").
+fn loose_packed(head: &[u8], len: u64) -> Option<FileKind> {
+    let len = usize::try_from(len).ok()?;
+    // a stream makes at least 8 bytes of 9 stored: a cut head makes that much for sure
+    let limit = if head.len() >= len {
+        usize::MAX
+    } else {
+        (head.len() * 8 / 9).saturating_sub(16)
+    };
+    let (wrap, plain) = citrustool_archive::wrap::head(head, len, limit)?;
+    let short = u32_at(head, 0)? >> 8;
+    let size = if short == 0 { u32_at(head, 4)? } else { short };
+    // the tail only when the head unpacked to the whole file
+    let tail = if plain.len() == size as usize {
+        &plain[plain.len().saturating_sub(TAIL as usize)..]
+    } else {
+        &[]
+    };
+    detect_bytes("", &plain, tail, u64::from(size)).map(|kind| packed(kind, wrap))
+}
+
+/// `kind` marked as stored packed with `wrap`.
+pub(crate) fn packed(mut kind: FileKind, wrap: citrustool_archive::wrap::Wrap) -> FileKind {
+    let name = wrap.name();
+    kind.detail = Some(match kind.detail {
+        Some(detail) => format!("{detail}, {name}"),
+        None => name.into(),
+    });
+    kind
 }
 
 /// The kind of a file named `name` of `len` bytes from its first bytes (`head`) and its last 0x28
@@ -187,7 +214,7 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
 }
 
 /// `kind` (an archive or a pack) with how many of its slots are empty in its detail, before an
-/// LZ11 mark ("AD · 3 members · 2 empty · LZ11"); none when none are. A count already there is
+/// LZ11 mark ("AD, 3 members, 2 empty, LZ11"); none when none are. A count already there is
 /// replaced, so counting again never doubles it.
 pub fn count_empty(mut kind: FileKind, empty: usize) -> FileKind {
     let is_count = |part: &str| {
@@ -195,8 +222,8 @@ pub fn count_empty(mut kind: FileKind, empty: usize) -> FileKind {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
     kind.detail = kind.detail.and_then(|detail| {
-        let parts: Vec<&str> = detail.split(" · ").filter(|p| !is_count(p)).collect();
-        (!parts.is_empty()).then(|| parts.join(" · "))
+        let parts: Vec<&str> = detail.split(", ").filter(|p| !is_count(p)).collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
     });
     if empty == 0 {
         return kind;
@@ -208,9 +235,9 @@ pub fn count_empty(mut kind: FileKind, empty: usize) -> FileKind {
             .into_iter()
             .find_map(|lz| Some((detail.strip_suffix(lz)?, lz)))
         {
-            Some(("", lz)) => format!("{count} · {lz}"),
-            Some((rest, lz)) if rest.ends_with(" · ") => format!("{rest}{count} · {lz}"),
-            _ => format!("{detail} · {count}"),
+            Some(("", lz)) => format!("{count}, {lz}"),
+            Some((rest, lz)) if rest.ends_with(", ") => format!("{rest}{count}, {lz}"),
+            _ => format!("{detail}, {count}"),
         },
     });
     kind
@@ -239,7 +266,7 @@ pub fn with_notes(mut kind: FileKind) -> FileKind {
             .is_some_and(|d| d.starts_with(BCH_NOTE))
     {
         kind.detail = Some(match kind.detail {
-            Some(detail) => format!("{BCH_NOTE} · {detail}"),
+            Some(detail) => format!("{BCH_NOTE}, {detail}"),
             None => BCH_NOTE.into(),
         });
     }
@@ -332,14 +359,14 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
-/// "2 models · 1 texture": the non-zero counts.
+/// "2 models, 1 texture": the non-zero counts.
 fn counts(parts: &[(u32, &str, &str)]) -> Option<String> {
     let words: Vec<String> = parts
         .iter()
         .filter(|(n, ..)| *n > 0)
         .map(|&(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
         .collect();
-    (!words.is_empty()).then(|| words.join(" · "))
+    (!words.is_empty()).then(|| words.join(", "))
 }
 
 /// How a CGFX's detail counts its textures ("1 texture", "2 textures").
@@ -349,7 +376,7 @@ const TEXTURE: (&str, &str) = ("texture", "textures");
 pub fn holds_textures(kind: &FileKind) -> bool {
     kind.format == "CGFX"
         && kind.detail.as_deref().is_some_and(|d| {
-            d.split(" · ").any(|part| {
+            d.split(", ").any(|part| {
                 part.ends_with(&format!(" {}", TEXTURE.0))
                     || part.ends_with(&format!(" {}", TEXTURE.1))
             })
@@ -515,9 +542,44 @@ fn lz(lower: &str, head: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use citrustool_archive::wrap::Wrap;
 
     fn kind(name: &str, head: &[u8]) -> Option<FileKind> {
         detect_bytes(name, head, &[], head.len() as u64)
+    }
+
+    #[test]
+    fn a_loose_packed_file_shows_its_inner_kind_whatever_its_name() {
+        use citrustool_archive::{lz10, lz11};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str, bytes: Vec<u8>| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            detect(&path).map(|k| k.describe())
+        };
+        let font = b"CFNT\xff\xfe\x14\x00 and a font goes on".to_vec();
+        let darc = darc_bytes(&[("timg", true), ("a.bclim", false)]);
+        let mut big = b"MsgStdBn".to_vec();
+        big.extend((0..200_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8));
+        assert_eq!(
+            at("a.bcfnz", lz11::compress(&font)).as_deref(),
+            Some("BCFNT, LZ11")
+        );
+        assert_eq!(
+            at("b.arz", lz10::compress(&darc)),
+            kind("x", &darc).map(|k| packed(k, Wrap::Lz10).describe())
+        );
+        assert_eq!(
+            at("c.cmp", lz10::compress(&big)).as_deref(),
+            Some("MSBT, LZ10")
+        );
+        // what unpacks to nothing known: the name decides
+        assert_eq!(
+            at("d_LZ.bin", lz11::compress(&[7; 300])).as_deref(),
+            Some("LZ")
+        );
+        assert_eq!(at("e.bin", lz11::compress(&[7; 300])), None);
+        assert_eq!(at("f.bin", vec![0x10; 64]), None);
     }
 
     /// A CGFX with the given dictionary counts.
@@ -551,9 +613,9 @@ mod tests {
     fn textures_are_told_from_the_detail() {
         let mut k = FileKind::new(Category::Model, "CGFX");
         assert!(!holds_textures(&k));
-        k.detail = Some("1 model · 2 textures · LZ11".into());
+        k.detail = Some("1 model, 2 textures, LZ11".into());
         assert!(holds_textures(&k));
-        k.detail = Some("1 model · 1 texture".into());
+        k.detail = Some("1 model, 1 texture".into());
         assert!(holds_textures(&k));
         k.detail = Some("1 model".into());
         assert!(!holds_textures(&k));
@@ -622,9 +684,7 @@ mod tests {
         c[9] = 1;
         let k = kind("a.bcres", &cgfx_bytes(c)).unwrap();
         assert_eq!(k.category, Category::Model);
-        assert_eq!(k.describe(), "CGFX · 2 models · 5 textures · 1 animation");
-        // the GUI's details line lists with commas
-        assert_eq!(k.describe_list(), "CGFX, 2 models, 5 textures, 1 animation");
+        assert_eq!(k.describe(), "CGFX, 2 models, 5 textures, 1 animation");
         let mut t = [0; 16];
         t[1] = 1;
         let k = kind("t.bcres", &cgfx_bytes(t)).unwrap();
@@ -688,8 +748,7 @@ mod tests {
         let layout = darc_bytes(&[("blyt", true), ("menu.bclyt", false), ("bg.bclim", false)]);
         let k = kind("menu.arc", &layout).unwrap();
         assert_eq!(k.category, Category::Layout);
-        assert_eq!(k.describe(), "DARC · 2 files");
-        assert_eq!(k.describe_list(), "DARC, 2 files");
+        assert_eq!(k.describe(), "DARC, 2 files");
         let plain = darc_bytes(&[("a.bin", false)]);
         let icons = darc_bytes(&[("timg", true), ("a.bclim", false), ("b.BCLIM", false)]);
         assert_eq!(
@@ -699,7 +758,7 @@ mod tests {
         let k = kind("data.arc", &plain).unwrap();
         assert_eq!(
             (k.category, k.describe()),
-            (Category::Archive, "DARC · 1 file".into())
+            (Category::Archive, "DARC, 1 file".into())
         );
         // a table past what was read: an archive without a count
         let k = kind("cut.arc", &layout[..0x24]).unwrap();
@@ -734,7 +793,7 @@ mod tests {
         let k = kind("ui.szs", &sarc_bytes(&["blyt/top.bflyt", "timg/a.bflim"])).unwrap();
         assert_eq!(
             (k.category, k.describe()),
-            (Category::Layout, "SARC · 2 files".into())
+            (Category::Layout, "SARC, 2 files".into())
         );
         let k = kind("x.sarc", &sarc_bytes(&["a.bin"])).unwrap();
         assert_eq!(k.category, Category::Archive);
@@ -882,12 +941,12 @@ mod tests {
     fn bch_says_not_readable_yet() {
         let k = kind("a.bch", b"BCH\0").unwrap();
         assert_eq!((k.category, k.format), (Category::Model, "BCH"));
-        assert_eq!(k.describe(), "BCH · not readable yet");
+        assert_eq!(k.describe(), "BCH, not readable yet");
         let mut old = FileKind::new(Category::Model, "BCH");
         old.detail = Some("LZ11".into());
         assert_eq!(
             with_notes(old).detail.as_deref(),
-            Some("not readable yet · LZ11")
+            Some("not readable yet, LZ11")
         );
     }
 

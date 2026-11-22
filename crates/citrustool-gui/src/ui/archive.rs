@@ -796,7 +796,7 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(
-            archive.kind.as_ref().unwrap().describe_list(),
+            archive.kind.as_ref().unwrap().describe(),
             "GARC, 3 entries, 1 empty"
         );
     }

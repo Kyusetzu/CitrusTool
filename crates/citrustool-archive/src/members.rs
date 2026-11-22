@@ -974,6 +974,25 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_write_to_a_packed_entry_is_stored_empty() {
+        for packed in [
+            lz10::compress(b"loose loose"),
+            lz11::compress(b"loose loose"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let full = root.join(GARC);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, garc_bytes(0x0400, 4, &[vec![(0, packed, 0)]])).unwrap();
+            assert!(write(root, &at("0000"), b"").unwrap());
+            let mut r = BufReader::new(File::open(&full).unwrap());
+            let g = garc::read_tables(&mut r).unwrap();
+            assert!(garc::read_sub(&mut r, &g, 0, 0).unwrap().is_empty());
+            assert_eq!(read(root, &at("0000")).unwrap(), b"");
+        }
+    }
+
+    #[test]
     fn a_member_written_rebuilds_pack_and_archive() {
         let dir = project();
         let root = dir.path();

@@ -2627,6 +2627,25 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_particle_file_under_another_name_shows_its_emitters() {
+        let f = super::super::tests::fixture();
+        let path = "0000/romfs/Particle/a.ptc";
+        let file = f.dir.path().join("project").join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, citrustool_texture::testing::ptcl_bytes()).unwrap();
+        let mut h = super::super::tests::harness(super::super::tests::state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("a.ptc").click();
+        h.run();
+        h.get_by_label("2 textures, Particle images");
+        h.get_by_label("Emitters").click();
+        h.run();
+        h.get_by_label("3 emitters");
+        assert_eq!(h.state().emitters.as_ref().unwrap().list.len(), 3);
+    }
+
+    #[test]
     fn a_shader_saved_keeps_what_another_tool_changed_since() {
         let f = super::super::tests::fixture();
         let path = "0000/romfs/shader/a.shbin";

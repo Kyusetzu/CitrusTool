@@ -45,8 +45,14 @@ pub fn by_type(b: &[u8]) -> Option<Wrap> {
 }
 
 /// How the file whose first bytes are `head` and whose length is `len` seems packed, and its
-/// first `limit` unpacked bytes: for a classifier that has only the start of a file. A file that
-/// passes is packed or not by what the unpacked bytes are; the caller checks their magic.
+/// first `limit` unpacked bytes: for a classifier that has only the start of a file. While
+/// listing this is a bounded prefix decode of `head` alone (at most `limit` bytes out), as the
+/// LZ11 checks did before; a file that passes is packed or not by what the unpacked bytes are,
+/// and the caller checks their magic.
+///
+/// LZ10 must first pass [`lz10::looks_lz10`]. LZ11 has no size bound worth checking: one
+/// reference of 4 bytes makes up to 0x10110, so any size fits any length, and a claimed size of
+/// 0 or a broken start unpacks to no magic. The inner magic is its plausibility check.
 pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
     match head.first() {
         Some(0x11) => lz11::decompress_prefix(head, limit)
@@ -88,8 +94,12 @@ pub fn rewrap(wrap: Option<Wrap>, original: &[u8], plain: Vec<u8>) -> Vec<u8> {
     }
 }
 
-/// `plain` packed with `wrap`.
+/// `plain` packed with `wrap`. Nothing stays nothing: a packed empty stream would read back as
+/// raw bytes (a size of 0 is no stream), so an empty file or entry is stored as zero bytes.
 pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Vec<u8> {
+    if plain.is_empty() {
+        return plain;
+    }
     match wrap {
         Wrap::Lz11 => lz11::compress(&plain),
         Wrap::Lz10 => lz10::compress(&plain),
@@ -127,6 +137,16 @@ mod tests {
         assert_eq!(unwrap(b"CGFX").unwrap(), (None, b"CGFX".to_vec()));
         assert_eq!(again(b"raw", b"new".to_vec()), b"new");
         assert_eq!(Wrap::Lz10.name(), "LZ10");
+    }
+
+    #[test]
+    fn nothing_is_stored_as_nothing() {
+        for wrap in [Wrap::Lz10, Wrap::Lz11] {
+            assert!(pack(wrap, Vec::new()).is_empty());
+            let packed = pack(wrap, b"some some some".to_vec());
+            assert!(rewrap(Some(wrap), &packed, Vec::new()).is_empty());
+        }
+        assert_eq!(unwrap(&[]).unwrap(), (None, Vec::new()));
     }
 
     #[test]

@@ -55,20 +55,40 @@ pub enum Holder {
 impl Holder {
     /// What the file of `bytes` (all of them) is; None for a file without textures.
     pub fn of(name: &str, bytes: &[u8]) -> Option<Holder> {
-        let tail = &bytes[bytes.len().saturating_sub(CLIM_FOOTER)..];
-        Holder::by_content(name, bytes, tail, bytes.len() as u64)
+        let tail = || bytes[bytes.len().saturating_sub(CLIM_FOOTER)..].to_vec();
+        Holder::by_content(name, bytes, bytes.len() as u64, tail)
     }
 
-    /// What the file at `path` is, from its first and last bytes and its length.
+    /// What the file at `path` is, from its first bytes and its length, and its last bytes only
+    /// when neither its magic nor a packed head tell (one open of the file).
     pub fn of_file(name: &str, path: &Path) -> Option<Holder> {
-        let (head, tail, len) = ends_of(path);
-        Holder::by_content(name, &head, &tail, len)
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(path).ok()?;
+        let len = f.metadata().map_or(0, |m| m.len());
+        let mut head = Vec::new();
+        (&mut f).take(0x40).read_to_end(&mut head).ok()?;
+        let tail = || {
+            let mut tail = Vec::new();
+            if len >= CLIM_FOOTER as u64
+                && f.seek(SeekFrom::Start(len - CLIM_FOOTER as u64)).is_ok()
+            {
+                let _ = f.take(CLIM_FOOTER as u64).read_to_end(&mut tail);
+            }
+            tail
+        };
+        Holder::by_content(name, &head, len, tail)
     }
 
     /// What a file is by its content: its magic (after unpacking LZ10 or LZ11) or a BCLIM footer
-    /// whose size is the file's. `head` is its start, `tail` its last bytes, `len` its length.
-    /// The name only tells the formats without a magic: patterns, raw images.
-    fn by_content(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Holder> {
+    /// whose size is the file's. `head` is its start, `len` its length, `tail` gives its last
+    /// bytes when they are needed. The name only tells the formats without a magic: patterns, raw
+    /// images.
+    fn by_content(
+        name: &str,
+        head: &[u8],
+        len: u64,
+        tail: impl FnOnce() -> Vec<u8>,
+    ) -> Option<Holder> {
         let lower = name.to_ascii_lowercase();
         let by_magic = |b: &[u8]| match b.get(..4)? {
             b"SPBD" => Some(Holder::Ptcl),
@@ -113,7 +133,7 @@ impl Holder {
                 return Some(Holder::PackedRawImage);
             }
         }
-        clim_footer(tail, len).then_some(Holder::Clim)
+        clim_footer(&tail(), len).then_some(Holder::Clim)
     }
 
     /// Whether it holds textures by name in a CGFX.
@@ -311,26 +331,8 @@ fn head_of(path: &Path, len: u64) -> Vec<u8> {
     head
 }
 
-pub(crate) fn head(path: &Path) -> Vec<u8> {
-    head_of(path, 0x40)
-}
-
 /// The length of a BCLIM's footer (its CLIM header and its imag block).
 const CLIM_FOOTER: usize = 0x28;
-
-/// The first 0x40 and the last [`CLIM_FOOTER`] bytes of the file at `path`, and its length.
-fn ends_of(path: &Path) -> (Vec<u8>, Vec<u8>, u64) {
-    use std::io::{Read, Seek, SeekFrom};
-    let len = std::fs::metadata(path).map_or(0, |m| m.len());
-    let mut tail = Vec::new();
-    if let Ok(mut f) = std::fs::File::open(path)
-        && len >= CLIM_FOOTER as u64
-        && f.seek(SeekFrom::Start(len - CLIM_FOOTER as u64)).is_ok()
-    {
-        let _ = f.take(CLIM_FOOTER as u64).read_to_end(&mut tail);
-    }
-    (head(path), tail, len)
-}
 
 /// Whether `tail`, the last bytes of a file of `len`, is a BCLIM footer that gives the file's size.
 fn clim_footer(tail: &[u8], len: u64) -> bool {

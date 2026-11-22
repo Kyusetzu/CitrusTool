@@ -3,7 +3,8 @@
 //! reference of two bytes (length 3 to 18, distance 1 to 4096).
 //!
 //! A first byte of 0x10 says little, so [`is_lz10`] asks for more without decoding the stream:
-//! a size above 0 and no larger than 8 times the stored bytes, and a first flag block whose
+//! a size above 0 and no larger than the codec can make of the stored bytes (see [`max_made`]),
+//! and a first flag block whose
 //! references stay inside the output made so far.
 
 use thiserror::Error;
@@ -15,9 +16,14 @@ pub struct LzError(pub &'static str);
 
 /// The largest size this reads.
 const MAX: usize = 64 << 20;
-/// The longest reference [`compress`] writes: 16 of the 18 possible, so 17 stored bytes make at
-/// most 128 and everything it writes passes the 8-times rule of [`is_lz10`].
-const WRITE_MAX_LEN: usize = 16;
+/// The longest reference: 18 bytes.
+const MAX_LEN: usize = 18;
+
+/// The most bytes `stored` bytes of stream can make: a flag byte and 8 references of 2 bytes make
+/// 8 × 18 = 144 per 17 stored, about 8.47 times, plus one more block's worth of slack.
+pub fn max_made(stored: usize) -> usize {
+    stored.saturating_mul(144) / 17 + MAX_LEN
+}
 /// The most bytes after the stream that still count as LZ10: padding to 4 bytes.
 const SLACK: usize = 3;
 
@@ -35,13 +41,13 @@ fn header(b: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Whether `head`, the first bytes of a file of `len` bytes, starts as LZ10 does: the type byte,
-/// a size above 0 and no larger than 8 times the bytes after the header, and a first flag block
+/// a size above 0 and no larger than [`max_made`] of the bytes after the header, and a first flag block
 /// whose references stay inside the output so far. Nothing is decoded beyond that block.
 pub fn looks_lz10(head: &[u8], len: usize) -> bool {
     let Some((size, at)) = header(head) else {
         return false;
     };
-    if size == 0 || size > MAX || size > len.saturating_sub(at).saturating_mul(8) {
+    if size == 0 || size > MAX || size > max_made(len.saturating_sub(at)) {
         return false;
     }
     let Some(&flags) = head.get(at) else {
@@ -154,7 +160,6 @@ fn run(b: &[u8], limit: usize, mut out: Option<&mut Vec<u8>>) -> Result<usize, L
 }
 
 /// `data` compressed (greedy: the longest match in the last 4 KiB, hash chains on 3 bytes).
-/// References are kept to 16 bytes, see [`WRITE_MAX_LEN`].
 pub fn compress(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() / 2 + 16);
     if data.len() < 1 << 24 && !data.is_empty() {
@@ -191,7 +196,7 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
                 let mut cand = head[hash(i)];
                 let mut tries = 0;
                 while cand != usize::MAX && i - cand <= WINDOW && tries < 64 {
-                    let limit = (data.len() - i).min(WRITE_MAX_LEN);
+                    let limit = (data.len() - i).min(MAX_LEN);
                     let mut len = 0;
                     while len < limit && data[cand + len] == data[i + len] {
                         len += 1;
@@ -249,6 +254,7 @@ mod tests {
             b"a".to_vec(),
             b"abcabcabcabcabcabcabcabc".to_vec(),
             vec![7u8; 4096],
+            vec![0u8; 100_000],
             noise(3000, 1),
             mixed,
         ] {
@@ -263,6 +269,8 @@ mod tests {
             );
         }
         assert!(compress(&[1u8; 4096]).len() < 4096 / 7);
+        // full 18-byte references: zeros pack tighter than 8 times, and are still found
+        assert!(compress(&[0u8; 100_000]).len() * 8 < 100_000);
         // the long header form for 16 MiB and more decodes too
         let big = vec![0u8; 1 << 24];
         let packed = compress(&big);
@@ -283,10 +291,10 @@ mod tests {
         assert!(rejected >= 195, "{rejected}");
         // a plausible size, but a first reference before the start
         assert!(!is_lz10(&[0x10, 8, 0, 0, 0x80, 0x00, 0x00, 1, 2]));
-        // a size of 0, or more than 8 times the data
+        // a size of 0, or more than the data can make (9 bytes make at most 94)
         assert!(!is_lz10(&[0x10, 0, 0, 0, 0, 0, 0, 0, 0, b'a']));
-        assert!(is_lz10(&[0x10, 0x48, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]));
-        assert!(!is_lz10(&[0x10, 0x49, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]));
+        assert!(is_lz10(&[0x10, 0x5E, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]));
+        assert!(!is_lz10(&[0x10, 0x5F, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]));
         assert!(!is_lz10(b"\x11\x04\x00\x00\x00abcd"));
         // a stream with raw data after it is not a whole stream
         let mut packed = compress(b"hello hello hello");

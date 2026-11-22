@@ -897,3 +897,58 @@ fn msbt_as_dat_opens_in_text() {
         [Token::Text("Changed".into())]
     );
 }
+
+#[test]
+fn loose_packed_msbt_and_msbf_open_and_save() {
+    let msbt = msbt_bytes(&[("001", "Hello")]);
+    type Pack = fn(&[u8]) -> Vec<u8>;
+    let packs: [(&str, Pack); 2] = [
+        ("LZ10", citrustool_archive::lz10::compress),
+        ("LZ11", citrustool_archive::lz11::compress),
+    ];
+    for (codec, pack) in packs {
+        let (a, b) = ("0000/romfs/Message/a.msbt", "0000/romfs/Message/b.dat");
+        let flow = "0000/romfs/Message/c.bin";
+        let dir = project_with(&[
+            (a, pack(&msbt)),
+            (b, pack(&msbt)),
+            (flow, pack(b"MsgFlwBn")),
+        ]);
+        let project = TextProject::open(dir.path(), None).unwrap();
+        let files = project.files();
+        let listed: Vec<(&str, Option<&str>)> = files
+            .iter()
+            .map(|f| (f.romfs.as_str(), f.class.as_ref().map(|c| c.id.as_str())))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("Message/a.msbt", Some("messages")),
+                ("Message/b.dat", Some("messages")),
+                ("Message/c.bin", Some("flow")),
+            ],
+            "{codec}"
+        );
+        for path in [a, b] {
+            let before = std::fs::read(dir.path().join(path)).unwrap();
+            let file = project.load(path).unwrap();
+            assert_eq!(
+                file.parts[0].labels[0].as_deref(),
+                Some("001"),
+                "{codec} {path}"
+            );
+            // unchanged: the very bytes
+            project.save(path, &file).unwrap();
+            assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), before);
+            let mut file = file;
+            file.parts[0].messages[0].set_tokens(vec![Token::Text("Changed".into())]);
+            project.save(path, &file).unwrap();
+            let now = std::fs::read(dir.path().join(path)).unwrap();
+            assert_eq!(now[0], before[0], "{codec} {path} keeps its codec");
+            assert_eq!(
+                project.load(path).unwrap().parts[0].messages[0].tokens(),
+                [Token::Text("Changed".into())]
+            );
+        }
+    }
+}

@@ -194,11 +194,7 @@ fn simple(
         {
             super::model::shader_pane(ui, p, state, &node.path)
         }
-        Some(node)
-            if !node.dir
-                && is_texture(&node.path)
-                && node.path.to_ascii_lowercase().ends_with(".ptcl") =>
-        {
+        Some(node) if !node.dir && is_texture(&node.path) && is_ptcl(node) => {
             let tabs = [(false, "Images"), (true, "Emitters")];
             if let Some(choice) = super::segmented(ui, p, &tabs, Some(state.emitter_tab)) {
                 state.emitter_tab = choice;
@@ -332,6 +328,15 @@ fn simple(
 /// The tool whose pane shows `node`: the same decisions, in the same order, as [`simple`]
 /// makes. Of the sub-tabs only the archive's (text or images) changes the tool; the others
 /// pick the expert view ([`mode_of`]).
+/// Whether the file is a PTCL (particle effects): by its kind, which its magic gives, whatever
+/// its name; by its name while its kind is not known yet.
+fn is_ptcl(node: &FileNode) -> bool {
+    match &node.kind {
+        Some(kind) => kind.format == "PTCL",
+        None => node.path.to_ascii_lowercase().ends_with(".ptcl"),
+    }
+}
+
 pub(super) fn view_kind(view: &FilesView, node: &FileNode, text: Option<&TextPane>) -> View {
     if node.dir {
         return View::Bytes;
@@ -351,7 +356,7 @@ pub(super) fn view_kind(view: &FilesView, node: &FileNode, text: Option<&TextPan
         .is_some_and(|k| k.category == Category::Shader)
     {
         View::Model
-    } else if texture && path.to_ascii_lowercase().ends_with(".ptcl") {
+    } else if texture && is_ptcl(node) {
         View::Texture
     } else if view.support_files.contains(path) && !texture {
         View::Model
@@ -422,7 +427,7 @@ pub(super) fn mode_of(
         }
         View::Texture => {
             let icon = path.ends_with("/exefs/icon.bin");
-            let emitters = lower.ends_with(".ptcl") && state.emitter_tab;
+            let emitters = is_ptcl(node) && state.emitter_tab;
             (!icon && !emitters).then_some(View::Texture)
         }
         View::Model => {

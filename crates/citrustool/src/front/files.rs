@@ -145,7 +145,7 @@ fn attach_archives(root: &std::path::Path, nodes: &mut [FileNode], cancel: &Canc
 }
 
 /// Puts `children` (its entries) below the archive `node`, its detail counting their empty slots
-/// anew ("3 entries · 2 empty").
+/// anew ("3 entries, 2 empty").
 pub fn set_entries(node: &mut FileNode, children: Vec<FileNode>) {
     let empty = children
         .iter()
@@ -442,15 +442,15 @@ mod tests {
         set_entries(&mut garc, two);
         assert_eq!(
             garc.kind.as_ref().unwrap().describe(),
-            "x · 3 entries · 2 empty"
+            "x, 3 entries, 2 empty"
         );
         set_entries(&mut garc, vec![empty("a/garc::0000")]);
         assert_eq!(
             garc.kind.as_ref().unwrap().describe(),
-            "x · 3 entries · 1 empty"
+            "x, 3 entries, 1 empty"
         );
         set_entries(&mut garc, Vec::new());
-        assert_eq!(garc.kind.as_ref().unwrap().describe(), "x · 3 entries");
+        assert_eq!(garc.kind.as_ref().unwrap().describe(), "x, 3 entries");
         assert!(garc.children.is_empty());
     }
 

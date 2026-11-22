@@ -51,14 +51,32 @@ fn listed_ext(name: &str) -> bool {
     ext.is_some_and(|e| EXTENSIONS.contains(&e.as_str()))
 }
 
-/// The first 8 bytes of the file at `path`.
-fn head8(path: &Path) -> Vec<u8> {
+/// The extension the content of the file at `path` gives it, plain or LZ10/LZ11-packed: from its
+/// first 0x40 bytes (a bounded prefix decode for a packed one), with one open of the file.
+fn sniff_ext(path: &Path) -> Option<&'static str> {
     use std::io::Read;
+    let f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().map_or(0, |m| m.len());
     let mut head = Vec::new();
-    if let Ok(f) = std::fs::File::open(path) {
-        let _ = f.take(8).read_to_end(&mut head);
+    f.take(0x40).read_to_end(&mut head).ok()?;
+    content_ext(&head).or_else(|| {
+        let (_, inner) = wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 8)?;
+        content_ext(&inner)
+    })
+}
+
+/// Whether `bytes` (a whole loose file) are an LZ10- or LZ11-packed text file.
+fn packed_text(bytes: &[u8]) -> bool {
+    content_ext(bytes).is_none()
+        && wrap::head(bytes, bytes.len(), 8).is_some_and(|(_, inner)| content_ext(&inner).is_some())
+}
+
+/// `rel` named by its content: `ext` added when the content gave one.
+fn with_ext(rel: &str, ext: Option<&str>) -> String {
+    match ext {
+        Some(ext) => format!("{rel}.{ext}"),
+        None => rel.to_string(),
     }
-    head
 }
 
 /// An archive's bytes, unpacked when LZ10- or LZ11-packed; `None` for anything else.
@@ -129,8 +147,9 @@ struct Content {
     folder: String,
 }
 
-/// A text file inside an archive: content, archive, path inside, size.
-type Member = (String, String, String, u64);
+/// A text file inside an archive: content, archive, path inside, size, and the path inside as
+/// named by its content (see [`TextProject::named`]).
+type Member = (String, String, String, u64, String);
 
 /// An unpacked project seen as game text.
 #[derive(Debug, Clone)]
@@ -235,11 +254,11 @@ impl TextProject {
             let romfs = format!("{folder}/romfs");
             let mut found = Vec::new();
             walk(&self.root.join(&romfs), "", &mut found);
-            for (rel, size) in found {
+            for (rel, size, ext) in found {
                 let path = format!("{romfs}/{rel}");
                 let changed = self.differs_from_original(&path);
                 out.push(TextEntry {
-                    class: self.class_of(&path).cloned(),
+                    class: self.profile.class_of(&with_ext(&rel, ext)).cloned(),
                     path,
                     romfs: rel,
                     changed,
@@ -248,7 +267,7 @@ impl TextProject {
             }
         }
         let mut changed_in: HashMap<String, HashSet<String>> = HashMap::new();
-        for (folder, archive, member, size) in self.in_archives.get().into_iter().flatten() {
+        for (folder, archive, member, size, named) in self.in_archives.get().into_iter().flatten() {
             let rel = format!("{archive}{IN_ARCHIVE}{member}");
             let path = format!("{folder}/romfs/{rel}");
             let container = format!("{folder}/romfs/{archive}");
@@ -256,8 +275,9 @@ impl TextProject {
                 .entry(container)
                 .or_insert_with_key(|c| self.changed_inside(c))
                 .contains(member);
+            let named = format!("{archive}{IN_ARCHIVE}{named}");
             out.push(TextEntry {
-                class: self.class_of(&path).cloned(),
+                class: self.profile.class_of(&named).cloned(),
                 changed,
                 path,
                 romfs: rel,
@@ -301,9 +321,16 @@ impl TextProject {
                         continue;
                     };
                     for f in darc::files(&archive).unwrap_or_default() {
-                        if listed_ext(&f.path) || content_ext(&archive[f.offset..]).is_some() {
-                            out.push((folder.clone(), rel.clone(), f.path, f.size as u64));
-                        }
+                        let ext = if listed_ext(&f.path) {
+                            None
+                        } else {
+                            match content_ext(&archive[f.offset..]) {
+                                Some(ext) => Some(ext),
+                                None => continue,
+                            }
+                        };
+                        let named = with_ext(&f.path, ext);
+                        out.push((folder.clone(), rel.clone(), f.path, f.size as u64, named));
                     }
                 }
             }
@@ -439,7 +466,15 @@ impl TextProject {
             return Ok(members::read(base, path)?);
         }
         match member {
-            None => read_bounded(&full, MAX_TEXT_FILE),
+            // a loose packed text file reads unpacked
+            None => {
+                let bytes = read_bounded(&full, MAX_TEXT_FILE)?;
+                if !packed_text(&bytes) {
+                    return Ok(bytes);
+                }
+                lz11::decompress(&bytes)
+                    .map_err(|e| TextError::format("packed file", e.to_string()))
+            }
             Some(member) => {
                 let archive = self.unpacked(&full, path)?;
                 member_of(&archive, member).map_err(|_| TextError::NotText(path.to_string()))
@@ -639,6 +674,8 @@ impl TextProject {
             )));
         }
         let new = match member {
+            // packed again with its codec; unchanged, its very bytes
+            None if packed_text(&current) => lz11::repack(&current, bytes.to_vec()),
             None => bytes.to_vec(),
             Some(member) => with_member(&current, member, bytes, path)?,
         };
@@ -896,13 +933,10 @@ impl TextProject {
         let (container, member) = split_member(path);
         let head = match self.inside(&self.root.join(container), path) {
             Err(_) => Vec::new(),
-            Ok(full) if member.is_none() => head8(&full),
+            Ok(full) if member.is_none() => return with_ext(path, sniff_ext(&full)),
             Ok(_) => self.bytes_at(&self.root, path).unwrap_or_default(),
         };
-        match content_ext(&head) {
-            Some(ext) => format!("{path}.{ext}"),
-            None => path.to_string(),
-        }
+        with_ext(path, content_ext(&head))
     }
 
     /// The font a class's text box is measured with, from the first content that has it.
@@ -1049,9 +1083,10 @@ fn write(target: &Path, bytes: &[u8], force: bool) -> Result<(), TextError> {
     Ok(())
 }
 
-/// Collects the text files below `dir` as (relative path, size), without following links: by
-/// their extension, or by their magic under another name.
-fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, u64)>) {
+/// Collects the text files below `dir` as (relative path, size, the extension their content gives
+/// them), without following links: by their extension (no extension added, the file not read), or
+/// by their magic under another name, plain or packed.
+fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, u64, Option<&'static str>)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -1071,11 +1106,17 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, u64)>) {
         };
         if kind.is_dir() {
             walk(&entry.path(), &rel, out);
-        } else if kind.is_file()
-            && (listed_ext(&name) || content_ext(&head8(&entry.path())).is_some())
-        {
+        } else if kind.is_file() {
+            let ext = if listed_ext(&name) {
+                None
+            } else {
+                match sniff_ext(&entry.path()) {
+                    Some(ext) => Some(ext),
+                    None => continue,
+                }
+            };
             let size = entry.metadata().map_or(0, |m| m.len());
-            out.push((rel, size));
+            out.push((rel, size, ext));
         }
     }
 }

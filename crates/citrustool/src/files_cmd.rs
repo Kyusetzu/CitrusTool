@@ -168,8 +168,8 @@ mod tests {
         let all = list_files(&project, None, false, true).unwrap();
         assert!(
             all.contains(
-                "Archive      0000/romfs/a/0/1  GARC · 2 entries, new\n\
-                 Text         0000/romfs/a/0/1::0000  MSBT · LZ11\n\
+                "Archive      0000/romfs/a/0/1  GARC, 2 entries, new\n\
+                 Text         0000/romfs/a/0/1::0000  MSBT, LZ11\n\
                  -            0000/romfs/a/0/1::0001\n\
                  Sound        0000/romfs/a/0/1::0001.1  BCSTM\n"
             ),
@@ -184,7 +184,7 @@ mod tests {
         let skipped = list_files(&project, None, false, false).unwrap();
         assert!(!skipped.contains("::"), "{skipped}");
         assert!(
-            skipped.contains("0000/romfs/a/0/1  GARC · 2 entries, new\n"),
+            skipped.contains("0000/romfs/a/0/1  GARC, 2 entries, new\n"),
             "{skipped}"
         );
     }
@@ -208,7 +208,7 @@ mod tests {
         let all = list_files(&project, None, false, true).unwrap();
         assert!(
             all.contains(
-                "Archive      0000/romfs/g/1  GARC · 3 entries · 2 empty, new\n\
+                "Archive      0000/romfs/g/1  GARC, 3 entries, 2 empty, new\n\
                  Sound        0000/romfs/g/1::0000  BCSTM\n\
                  Empty        0000/romfs/g/1::0001  Empty\n\
                  Empty        0000/romfs/g/1::0002  Empty\n"

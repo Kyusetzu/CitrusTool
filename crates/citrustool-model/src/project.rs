@@ -218,9 +218,7 @@ pub fn cgfx_bytes(name: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
         let out = lz11::decompress(&banner.parts.first()?.bytes).ok()?;
         return out.starts_with(b"CGFX").then_some(out);
     }
-    if wrap::by_type(&bytes).is_some()
-        && lz11::decompress_prefix(&bytes, 4).is_ok_and(|b| b.starts_with(b"CGFX"))
-    {
+    if wrap::head(&bytes, bytes.len(), 4).is_some_and(|(_, inner)| inner.starts_with(b"CGFX")) {
         return lz11::decompress(&bytes).ok();
     }
     None

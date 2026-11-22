@@ -14,11 +14,14 @@ use citrustool_archive::{Address, Garc, Pack, Sub, lz10, lz11, pack_head, read_t
 use serde::{Deserialize, Serialize};
 
 use crate::front::files::{FileNode, FileState};
-use crate::front::kinds::{Category, FileKind, count_empty, detect_bytes, known_format, settled};
+use crate::front::kinds::{
+    Category, FileKind, count_empty, detect_bytes, known_format, packed, settled,
+};
 
 /// The version of the kind rules: a cache made with other rules (or none) is read again. 1: kinds
-/// by content (footer sizes, SARC/NARC/CTPK/CIA), Empty slots, the BCH note. 2: LZ10.
-const RULES: u32 = 2;
+/// by content (footer sizes, SARC/NARC/CTPK/CIA), Empty slots, the BCH note. 2: LZ10. 3: loose
+/// packed files by their inner kind, details with commas.
+const RULES: u32 = 3;
 
 /// Where the kind cache lives, below the project.
 pub const KINDS: &str = citrustool_archive::members::KINDS;
@@ -643,16 +646,6 @@ fn member_kind(head: &[u8], last: &[u8], size: usize, align: usize) -> Option<Fi
     detect_bytes("", head, tail, len as u64)
 }
 
-/// `kind` marked as stored LZ11-packed.
-fn packed(mut kind: FileKind, wrap: Wrap) -> FileKind {
-    let name = wrap.name();
-    kind.detail = Some(match kind.detail {
-        Some(detail) => format!("{detail} · {name}"),
-        None => name.into(),
-    });
-    kind
-}
-
 /// A pack's kind and its members' (each told by `member`), unless the members would pass the
 /// member limit: then the pack is listed without them and the limit counts as reached.
 fn pack_kind(
@@ -666,7 +659,7 @@ fn pack_kind(
         category: Category::Archive,
         format: "Pack",
         detail: Some(format!(
-            "{magic} · {n} {}",
+            "{magic}, {n} {}",
             if n == 1 { "member" } else { "members" }
         )),
     };
@@ -1076,7 +1069,7 @@ mod tests {
         let k = |e: usize| kinds.entries[e][0].kind.clone();
         let msbt = k(0).unwrap();
         assert_eq!((msbt.category, msbt.format), (Category::Text, "MSBT"));
-        assert_eq!(msbt.describe(), "MSBT · LZ11");
+        assert_eq!(msbt.describe(), "MSBT, LZ11");
         assert_eq!(k(1).unwrap().format, "BCSTM");
         assert_eq!(k(1).unwrap().detail, None);
         assert_eq!(k(2), None, "a 0x11 start that is no stream");
@@ -1085,7 +1078,7 @@ mod tests {
             (packed.category, packed.format),
             (Category::Compressed, "LZ11")
         );
-        assert_eq!(k(4).unwrap().describe(), "BCSTM · LZ11");
+        assert_eq!(k(4).unwrap().describe(), "BCSTM, LZ11");
         assert_eq!(k(5), None);
     }
 
@@ -1118,14 +1111,14 @@ mod tests {
             .unwrap()
             .kinds;
         let k = |e: usize| kinds.entries[e][0].kind.clone();
-        assert_eq!(k(0).unwrap().describe(), "MSBT · LZ10");
+        assert_eq!(k(0).unwrap().describe(), "MSBT, LZ10");
         assert_eq!(k(1), None, "a 0x10 start that is no stream");
         let packed = k(2).unwrap();
         assert_eq!(
             (packed.category, packed.format),
             (Category::Compressed, "LZ10")
         );
-        assert_eq!(k(3).unwrap().describe(), "BCSTM · LZ10");
+        assert_eq!(k(3).unwrap().describe(), "BCSTM, LZ10");
         assert!(k(4).unwrap().describe().ends_with("LZ10"), "{:?}", k(4));
         assert_eq!(kinds.entries[4][0].members.len(), 2);
     }
@@ -1148,7 +1141,7 @@ mod tests {
         let entry = find(&tree, &format!("{GARC}::0000")).unwrap();
         assert_eq!(
             entry.kind.as_ref().unwrap().describe(),
-            "Pack · AD · 3 members · 1 empty · LZ11"
+            "Pack, AD, 3 members, 1 empty, LZ11"
         );
         let rows: Vec<(&str, &str, Option<u64>, Option<&str>)> = entry
             .children
@@ -1181,10 +1174,7 @@ mod tests {
             ]
         );
         let raw = find(&tree, &format!("{GARC}::0001")).unwrap();
-        assert_eq!(
-            raw.kind.as_ref().unwrap().describe(),
-            "Pack · BM · 1 member"
-        );
+        assert_eq!(raw.kind.as_ref().unwrap().describe(), "Pack, BM, 1 member");
         assert_eq!(raw.children[0].kind.as_ref().unwrap().format, "BCSTM");
     }
 
@@ -1692,7 +1682,7 @@ mod tests {
                 kind: Some(FileKind {
                     category: Category::Model,
                     format: "CGFX",
-                    detail: Some("2 models · a:b".into()),
+                    detail: Some("2 models, a:b".into()),
                 }),
             },
         ] {
@@ -1752,7 +1742,7 @@ mod tests {
         let node = find(&first, GARC).unwrap();
         assert_eq!(
             node.kind.as_ref().unwrap().describe(),
-            "GARC · 4 entries · 2 empty"
+            "GARC, 4 entries, 2 empty"
         );
         assert_eq!(find(&first, &format!("{GARC}::0001")).unwrap().kind, empty);
         assert_eq!(find(&first, &format!("{GARC}::0002")).unwrap().kind, empty);
@@ -1763,7 +1753,7 @@ mod tests {
         let entry = find(&read_tree, &format!("{GARC}::0003")).unwrap();
         assert_eq!(
             entry.kind.as_ref().unwrap().describe(),
-            "Pack · AD · 3 members · 2 empty · LZ11"
+            "Pack, AD, 3 members, 2 empty, LZ11"
         );
         assert_eq!(entry.children[1].kind, empty);
         // a cache of these rules written without Empty (no kind for the slots, a bare size for

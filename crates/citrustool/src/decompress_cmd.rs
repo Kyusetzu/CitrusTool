@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail};
 use citrus_core::formats::blz::{MAX_CODE, MAX_COMPRESSED_CODE, blz_decompress};
 use citrus_core::io::{FileSource, ReadAt, read_bounded};
 use citrus_core::output::{WriteOptions, write_file_atomic};
-use citrustool_archive::wrap::{self, Wrap};
+use citrustool_archive::wrap;
 
 /// The largest LZ10/LZ11 file read (as the tools read them).
 const MAX_LZ: u64 = 64 << 20;
@@ -33,10 +33,7 @@ pub(crate) fn decompress_text(input: &Path, output: &Path, force: bool) -> Resul
     )?;
     // LZ first: a packed file's last bytes may look like a BLZ footer, BLZ has no header
     let (codec, code) = match wrap::detect(&compressed) {
-        Some(_) => {
-            let (wrap, plain) = wrap::unwrap(&compressed)?;
-            (wrap.map_or("BLZ", Wrap::name), plain)
-        }
+        Some(found) => (found.name(), wrap::unwrap(&compressed)?.1),
         None if compressed.len() as u64 <= MAX_COMPRESSED_CODE => {
             let code = blz_decompress(&compressed, MAX_CODE).map_err(|err| {
                 anyhow!(

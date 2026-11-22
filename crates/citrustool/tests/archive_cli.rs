@@ -598,7 +598,7 @@ fn list_marks_empty_slots() {
         .stdout(predicate::str::contains(
             "0001                0 bytes  Empty\n",
         ))
-        .stdout(predicate::str::contains("AD · 2 members · 1 empty"))
+        .stdout(predicate::str::contains("AD, 2 members, 1 empty"))
         .stdout(predicate::str::contains(
             "  ::1                0 bytes  Empty\n",
         ))

@@ -691,11 +691,7 @@ pub(super) fn details(
             .small(),
     );
     if let Some(kind) = &node.kind {
-        ui.label(format!(
-            "{}, {}",
-            kind.category.label(),
-            kind.describe_list()
-        ));
+        ui.label(format!("{}, {}", kind.category.label(), kind.describe()));
         // the panes above took all a tool can open
         if citrustool::front::files::is_garc(node) {
             ui.add(
