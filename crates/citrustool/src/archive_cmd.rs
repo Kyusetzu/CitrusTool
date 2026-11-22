@@ -24,6 +24,7 @@ use crate::front::archive_folder::{
     FolderImport, entry_names, file_to_folder, from_folder_keeping, to_folder,
 };
 use crate::front::archives::{archive_kinds, file_kinds};
+use crate::front::kinds::{Category, count_empty};
 use crate::front::text::count;
 
 /// The name a loose file has inside its stand-in project.
@@ -244,7 +245,7 @@ impl Target {
 }
 
 fn print(text: String) -> Result<()> {
-    io::stdout().write_all(text.as_bytes())?;
+    crate::stdout().write_all(text.as_bytes())?;
     Ok(())
 }
 
@@ -262,12 +263,23 @@ fn list_inner(target: &Target) -> Result<String> {
     let full = target.root.join(&target.path);
     let mut file = std::io::BufReader::new(std::fs::File::open(&full)?);
     let mut out = String::new();
-    let mut total = 0;
+    let (mut total, mut empty) = (0, 0);
     for (name, (e, s)) in entry_names(&read.garc) {
         let size = read.garc.sub(e, s).map_or(0, |sub| sub.length);
         let kind = read.kinds.entries.get(e).and_then(|k| k.get(s));
+        let empty_members = kind.map_or(0, |k| {
+            k.members
+                .iter()
+                .filter(|m| {
+                    m.kind
+                        .as_ref()
+                        .is_some_and(|k| k.category == Category::Empty)
+                })
+                .count()
+        });
         let what = kind
-            .and_then(|k| k.kind.as_ref())
+            .and_then(|k| k.kind.clone())
+            .map(|k| count_empty(k, empty_members))
             .map(|k| match &k.detail {
                 Some(d) => format!("{}, {d}", k.format),
                 None => k.format.to_string(),
@@ -287,9 +299,20 @@ fn list_inner(target: &Target) -> Result<String> {
                 .map_or_else(|| "-".to_string(), |k| k.format.to_string());
             out.push_str(&format!("  ::{m:<7} {:>10} bytes  {what}\n", member.size));
         }
-        total += 1;
+        if kind
+            .and_then(|k| k.kind.as_ref())
+            .is_some_and(|k| k.category == Category::Empty)
+        {
+            empty += 1;
+        } else {
+            total += 1;
+        }
     }
-    out.push_str(&format!("{}\n", count(total, "file", "files")));
+    out.push_str(&count(total, "file", "files"));
+    if empty > 0 {
+        out.push_str(&format!(", {empty} empty"));
+    }
+    out.push('\n');
     if let Some(problem) = read.kinds.problem(&target.path) {
         out.push_str(&format!("{problem}\n"));
     }

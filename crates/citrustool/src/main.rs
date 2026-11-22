@@ -6,8 +6,8 @@ use clap::{Parser, Subcommand};
 use citrustool::keys_cmd::ExportFormat;
 use citrustool::{
     audio_cmd, build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, files_cmd, hex_cmd,
-    info_cmd, is_cancelled, keys_cmd, layeredfs_cmd, layout_cmd, model_cmd, new_cmd, send_cmd,
-    signals, text_cmd, texture_cmd, verify_cmd,
+    info_cmd, is_cancelled, is_stdout_closed, keys_cmd, layeredfs_cmd, layout_cmd, model_cmd,
+    new_cmd, send_cmd, signals, text_cmd, texture_cmd, verify_cmd,
 };
 
 #[derive(Parser)]
@@ -1889,6 +1889,8 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        // the reader of the output has seen enough (`citrustool files | head`)
+        Err(err) if is_stdout_closed(&err) => ExitCode::SUCCESS,
         Err(err) => {
             // Top-level message only: core errors already include their cause.
             eprintln!("error: {err}");

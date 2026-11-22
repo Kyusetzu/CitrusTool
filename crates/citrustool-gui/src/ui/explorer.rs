@@ -144,6 +144,8 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
             };
             state.explorer_filters += 1;
             let found = citrustool::front::files::filter_tree(base, &query, None);
+            // empty archive slots stay out of sight: their archive's details count them
+            let found = citrustool::front::files::hide_empty(found);
             // the chip in the GUI's rows, which know what an archive holds besides its kind
             super::files::chip_filter(state, &project, found)
         }

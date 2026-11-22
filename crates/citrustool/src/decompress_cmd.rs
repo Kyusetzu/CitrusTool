@@ -1,6 +1,6 @@
 //! `citrustool decompress`: BLZ-compressed code (`.code`, ctrtool's "LZSS") to plain code.
 
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Result, anyhow};
@@ -11,7 +11,7 @@ use citrus_core::output::{WriteOptions, write_file_atomic};
 /// Decompresses the BLZ-compressed code at `input` into `output` (atomically; the input is never
 /// replaced).
 pub fn run_decompress(input: &Path, output: &Path, force: bool) -> Result<()> {
-    io::stdout().write_all(decompress_text(input, output, force)?.as_bytes())?;
+    crate::stdout().write_all(decompress_text(input, output, force)?.as_bytes())?;
     Ok(())
 }
 

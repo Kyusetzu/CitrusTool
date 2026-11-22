@@ -2366,6 +2366,8 @@ pub(crate) fn categories(
     let present: std::collections::BTreeSet<_> = citrustool::front::files::flatten_all(tree)
         .into_iter()
         .filter_map(|(node, _)| node.kind.as_ref().map(|k| k.category))
+        // the explorer hides empty slots, so no chip shows them
+        .filter(|c| *c != citrustool::front::kinds::Category::Empty)
         .collect();
     present.into_iter().collect()
 }

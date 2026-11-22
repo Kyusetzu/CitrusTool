@@ -155,6 +155,24 @@ mod tests {
     }
 
     #[test]
+    fn a_bch_opens_in_hex_with_a_note() {
+        let f = fixture();
+        let file = f.dir.path().join("project/0000/romfs/Model/a.bch");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"BCH\0ABCD").unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("a.bch").click();
+        h.run();
+        assert!(
+            h.query_by_label("Model cannot read BCH yet; it opens in hex.")
+                .is_some()
+        );
+        assert!(h.query_by_label_contains("00000000  42 43 48").is_some());
+    }
+
+    #[test]
     fn a_file_no_tool_reads_opens_in_the_hex_editor() {
         let f = fixture();
         let file = f.dir.path().join("project/0000/romfs/Param/a.bin");

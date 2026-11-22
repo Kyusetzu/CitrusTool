@@ -27,6 +27,50 @@ pub mod text_cmd;
 pub mod texture_cmd;
 pub mod verify_cmd;
 
+/// Standard output closed early (EPIPE, as `citrustool files | head` does): the command stops
+/// there and the CLI exits quietly with status 0.
+#[derive(Debug, thiserror::Error)]
+#[error("standard output was closed")]
+pub struct StdoutClosed;
+
+/// Standard output for the CLI's reports: every command writes through it, so a closed pipe
+/// ends the command as [`StdoutClosed`] instead of a "Broken pipe" error or a panic.
+pub struct Stdout(std::io::Stdout);
+
+/// The CLI's [`Stdout`].
+pub fn stdout() -> Stdout {
+    Stdout(std::io::stdout())
+}
+
+fn closed(err: std::io::Error) -> std::io::Error {
+    if err.kind() == std::io::ErrorKind::BrokenPipe {
+        std::io::Error::other(StdoutClosed)
+    } else {
+        err
+    }
+}
+
+impl std::io::Write for Stdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf).map_err(closed)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush().map_err(closed)
+    }
+}
+
+/// Whether `err` is [`StdoutClosed`], on its own or inside an I/O error.
+pub fn is_stdout_closed(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.is::<StdoutClosed>()
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .and_then(|e| e.get_ref())
+                .is_some_and(|inner| inner.is::<StdoutClosed>())
+    })
+}
+
 /// Whether `err` is a cancellation by Ctrl+C or SIGTERM.
 pub fn is_cancelled(err: &anyhow::Error) -> bool {
     use citrus_core::error::ReadError;

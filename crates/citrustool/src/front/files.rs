@@ -133,6 +133,15 @@ fn attach_archives(root: &std::path::Path, nodes: &mut [FileNode], cancel: &Canc
             attach_archives(root, &mut node.children, cancel);
         } else if is_garc(node) && node.state != FileState::Removed {
             node.children = crate::front::archives::children(root, &node.path);
+            let empty = node
+                .children
+                .iter()
+                .filter(|c| crate::front::archives::is_empty(c))
+                .count();
+            node.kind = node
+                .kind
+                .take()
+                .map(|kind| crate::front::kinds::count_empty(kind, empty));
             crate::front::archives::mark_changed_until(
                 root,
                 &node.path,
@@ -141,6 +150,18 @@ fn attach_archives(root: &std::path::Path, nodes: &mut [FileNode], cancel: &Canc
             );
         }
     }
+}
+
+/// The tree without its empty archive slots (kind Empty), as the GUI shows it: their parents'
+/// details count them.
+pub fn hide_empty(tree: Vec<FileNode>) -> Vec<FileNode> {
+    tree.into_iter()
+        .filter(|node| !crate::front::archives::is_empty(node))
+        .map(|node| FileNode {
+            children: hide_empty(node.children),
+            ..node
+        })
+        .collect()
 }
 
 /// Whether `node` is a GARC archive (its entries are its children).

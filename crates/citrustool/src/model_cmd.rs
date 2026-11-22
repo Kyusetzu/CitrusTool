@@ -1,6 +1,6 @@
 //! `citrustool model`: list a project's models, look into them, draw them and export them.
 
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -23,7 +23,7 @@ use crate::front::restore_line;
 use crate::front::text::count;
 
 fn print(text: String) -> Result<()> {
-    io::stdout().write_all(text.as_bytes())?;
+    crate::stdout().write_all(text.as_bytes())?;
     Ok(())
 }
 
@@ -686,7 +686,7 @@ pub fn shader_lines(dir: &Path, file: Option<&str>) -> Result<String> {
 }
 
 pub fn run_shader_list(dir: &Path, file: Option<&str>) -> Result<()> {
-    io::stdout().write_all(shader_lines(dir, file)?.as_bytes())?;
+    crate::stdout().write_all(shader_lines(dir, file)?.as_bytes())?;
     Ok(())
 }
 
@@ -695,7 +695,7 @@ pub fn run_shader_show(dir: &Path, file: &str, program: usize) -> Result<()> {
     let bytes = ModelProject::open(dir)?.shader_bytes(file)?;
     let programs = shader::programs(&bytes);
     let p = program_of(&programs, file, program)?;
-    io::stdout().write_all(shader::listing(&bytes, p).as_bytes())?;
+    crate::stdout().write_all(shader::listing(&bytes, p).as_bytes())?;
     Ok(())
 }
 
@@ -716,7 +716,7 @@ pub fn run_shader_import(
     let mut new = bytes.clone();
     shader::write_listing(&mut new, p, &listing)?;
     let changed = bytes.iter().zip(&new).filter(|(a, b)| a != b).count();
-    let mut out = io::stdout();
+    let mut out = crate::stdout();
     if changed == 0 {
         writeln!(out, "{file}: nothing changes")?;
     } else if apply {
@@ -751,7 +751,7 @@ pub fn run_emitter_list(dir: &Path, file: &str, emitter: Option<usize>) -> Resul
                 names.len()
             )
         });
-        io::stdout().write_all(out.as_bytes())?;
+        crate::stdout().write_all(out.as_bytes())?;
         return Ok(());
     }
     let project = citrustool_texture::project::TextureProject::open(dir)?;
@@ -778,7 +778,7 @@ pub fn run_emitter_list(dir: &Path, file: &str, emitter: Option<usize>) -> Resul
             out.push_str(&format!("{} emitters\n", list.len()));
         }
     }
-    io::stdout().write_all(out.as_bytes())?;
+    crate::stdout().write_all(out.as_bytes())?;
     Ok(())
 }
 
@@ -811,7 +811,7 @@ pub fn run_emitter_set(
     let now = *words
         .get(word)
         .ok_or_else(|| anyhow!("an emitter has {} words", words.len()))?;
-    let mut out = io::stdout();
+    let mut out = crate::stdout();
     if now == value {
         writeln!(out, "word {word}: nothing changes")?;
     } else if apply {

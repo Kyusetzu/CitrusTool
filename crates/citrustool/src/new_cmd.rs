@@ -1,6 +1,6 @@
 //! `citrustool new`: an ARM ELF (homebrew) as a new CXI project, without RSF.
 
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -34,7 +34,7 @@ pub fn run_new(elf: &Path, output: &Path, options: NewOptions) -> Result<()> {
     let cancel = Cancel::default();
     crate::signals::install(&cancel)?;
     let text = new_text(elf, output, &options, &cancel)?;
-    io::stdout().write_all(text.as_bytes())?;
+    crate::stdout().write_all(text.as_bytes())?;
     Ok(())
 }
 

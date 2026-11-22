@@ -1,5 +1,5 @@
 use std::fmt;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
@@ -68,7 +68,7 @@ pub fn run_import(file: &Path, force: bool) -> Result<()> {
     // `keys import` has no `--keys` flag: it always writes the default key file.
     let target = default_key_file().ok_or_else(|| no_config_dir(false))?;
     let (warnings, count) = import_into(file, &target, force)?;
-    let mut stdout = io::stdout();
+    let mut stdout = crate::stdout();
     stdout.write_all(warnings.as_bytes())?;
     writeln!(stdout, "Imported {count} keys into {}", target.display())?;
     Ok(())
@@ -107,7 +107,7 @@ pub fn run_export(
     keys: Option<&Path>,
     force: bool,
 ) -> Result<()> {
-    export_into(&mut io::stdout(), output, format, keys, force)
+    export_into(&mut crate::stdout(), output, format, keys, force)
 }
 
 /// Exports like [`run_export`], writing the key file's warnings, the count and the format (never
@@ -155,7 +155,7 @@ pub fn run_derive(dump_dir: &Path, force: bool) -> Result<()> {
     // `keys derive` has no `--keys` flag: it always writes the default key file.
     let target = default_key_file().ok_or_else(|| no_config_dir(false))?;
     let count = derive_into(dump_dir, &target, force)?;
-    let mut stdout = io::stdout();
+    let mut stdout = crate::stdout();
     writeln!(stdout, "Derived {count} keys into {}:", target.display())?;
     for name in DERIVED_KEYS {
         writeln!(stdout, "  {name}")?;

@@ -20,10 +20,12 @@ pub enum Category {
     Code,
     System,
     Compressed,
+    /// A zero-length slot of an archive.
+    Empty,
 }
 
 impl Category {
-    pub const ALL: [Category; 13] = [
+    pub const ALL: [Category; 14] = [
         Category::Text,
         Category::Model,
         Category::Texture,
@@ -37,6 +39,7 @@ impl Category {
         Category::Code,
         Category::System,
         Category::Compressed,
+        Category::Empty,
     ];
 
     /// The word a front end shows ("Model").
@@ -55,6 +58,7 @@ impl Category {
             Category::Code => "Code",
             Category::System => "System",
             Category::Compressed => "Compressed",
+            Category::Empty => "Empty",
         }
     }
 
@@ -93,6 +97,11 @@ impl FileKind {
         FileKind::new(Category::Code, "ExeFS code")
     }
 
+    /// A zero-length slot of an archive (a GARC sub-file or a pack member).
+    pub fn empty() -> FileKind {
+        FileKind::new(Category::Empty, "Empty")
+    }
+
     /// "CGFX · 2 models · 5 textures".
     pub fn describe(&self) -> String {
         match &self.detail {
@@ -125,18 +134,23 @@ pub fn detect(path: &Path) -> Option<FileKind> {
         file.take(TAIL).read_to_end(&mut tail).ok()?;
     }
     let name = path.file_name()?.to_str()?;
-    detect_bytes(name, &head, &tail)
+    detect_bytes(name, &head, &tail, len)
 }
 
-/// The kind of a file named `name` from its first bytes (`head`) and its last 0x28 (`tail`).
-pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8]) -> Option<FileKind> {
+/// The kind of a file named `name` of `len` bytes from its first bytes (`head`) and its last 0x28
+/// (`tail`).
+pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<FileKind> {
     let lower = name.to_ascii_lowercase();
     let ext = lower.rsplit_once('.').map_or("", |(_, ext)| ext);
     let magic = head.get(..4).unwrap_or_default();
     let kind = match magic {
         b"CGFX" => cgfx(head),
         b"darc" => darc(head),
-        b"SARC" => sarc(head),
+        b"SARC" => sarc(head)?,
+        b"NARC" if matches!(head.get(4..6), Some([0xFE, 0xFF] | [0xFF, 0xFE])) => {
+            FileKind::new(Category::Archive, "NARC")
+        }
+        b"CTPK" => FileKind::new(Category::Texture, "CTPK"),
         b"MsgS" => FileKind::new(Category::Text, "MSBT"),
         b"MsgF" => FileKind::new(Category::Text, "MSBF"),
         b"CFNT" | b"CFNU" => FileKind::new(Category::Font, "BCFNT"),
@@ -149,16 +163,19 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8]) -> Option<FileKind> {
         b"CSEQ" => FileKind::new(Category::Sound, "BCSEQ"),
         b"CGRP" => FileKind::new(Category::Sound, "BCGRP"),
         b"CWSD" => FileKind::new(Category::Sound, "BCWSD"),
-        b"BCH\0" => FileKind::new(Category::Model, "BCH"),
+        b"BCH\0" => with_notes(FileKind::new(Category::Model, "BCH")),
         b"DVLB" => FileKind::new(Category::Shader, "SHBIN"),
         b"SPBD" => FileKind::new(Category::Effect, "PTCL"),
         b"Yaz0" => FileKind::new(Category::Compressed, "Yaz0"),
         b"CRAG" => garc(head),
-        _ => match (tail.get(..4), ext) {
+        _ if is_cia(head, len) => FileKind::new(Category::Archive, "CIA"),
+        _ => match (footer(tail, len), ext) {
             (Some(b"CLIM"), _) => FileKind::new(Category::Texture, "BCLIM"),
             (Some(b"FLIM"), _) => FileKind::new(Category::Texture, "BFLIM"),
+            _ if lower == "cup_list" && len > 0 && len % 8 == 0 => {
+                FileKind::new(Category::System, "cup_list")
+            }
             (_, "umsbt") => FileKind::new(Category::Text, "UMSBT"),
-            (_, "ctpk") => FileKind::new(Category::Texture, "CTPK"),
             (_, "cro") => FileKind::new(Category::Code, "CRO"),
             (_, "crs") => FileKind::new(Category::Code, "CRS"),
             (_, "crr") => FileKind::new(Category::Code, "CRR"),
@@ -167,6 +184,70 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8]) -> Option<FileKind> {
         },
     };
     Some(kind)
+}
+
+/// `kind` (an archive or a pack) with how many of its slots are empty in its detail, before an
+/// LZ11 mark ("AD · 3 members · 2 empty · LZ11"); as it is when none are.
+pub fn count_empty(mut kind: FileKind, empty: usize) -> FileKind {
+    if empty == 0 {
+        return kind;
+    }
+    let count = format!("{empty} empty");
+    kind.detail = Some(match kind.detail {
+        None => count,
+        Some(detail) => match detail.strip_suffix("LZ11") {
+            Some("") => format!("{count} · LZ11"),
+            Some(rest) if rest.ends_with(" · ") => format!("{rest}{count} · LZ11"),
+            _ => format!("{detail} · {count}"),
+        },
+    });
+    kind
+}
+
+/// What a slot of `size` bytes is, from its `kind` as read or cached: Empty when it holds
+/// nothing, else the kind with this version's notes.
+pub fn settled(kind: Option<FileKind>, size: u64) -> Option<FileKind> {
+    if size == 0 {
+        Some(FileKind::empty())
+    } else {
+        kind.map(with_notes)
+    }
+}
+
+/// Why a BCH opens in hex only, as its kind's detail says.
+const BCH_NOTE: &str = "not readable yet";
+
+/// `kind` with the notes this version adds, also to what an older kind cache holds: a BCH's
+/// detail starts with "not readable yet".
+pub fn with_notes(mut kind: FileKind) -> FileKind {
+    if kind.format == "BCH"
+        && !kind
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with(BCH_NOTE))
+    {
+        kind.detail = Some(match kind.detail {
+            Some(detail) => format!("{BCH_NOTE} · {detail}"),
+            None => BCH_NOTE.into(),
+        });
+    }
+    kind
+}
+
+/// A CLIM/FLIM footer's magic, when its file-size field (at 0x0C) says the file is `len` long.
+fn footer(tail: &[u8], len: u64) -> Option<&[u8]> {
+    let size = u32_at(tail, 0x0C)?;
+    (tail.len() == TAIL as usize && u64::from(size) == len).then(|| &tail[..4])
+}
+
+/// A CIA: its header size (0x2020) and sections that fit in the `len` bytes of the file.
+fn is_cia(head: &[u8], len: u64) -> bool {
+    use citrus_core::formats::cia::{CiaHeader, CiaLayout};
+    u32_at(head, 0) == Some(0x2020)
+        && CiaHeader::parse(head)
+            .ok()
+            .and_then(|h| CiaLayout::compute(&h).ok())
+            .is_some_and(|layout| layout.end <= len)
 }
 
 /// Every format [`detect_bytes`] and the archive readers name, to read a cached kind back.
@@ -193,6 +274,10 @@ pub const FORMATS: &[&str] = &[
     "PTCL",
     "Yaz0",
     "GARC",
+    "NARC",
+    "CIA",
+    "cup_list",
+    "Empty",
     "BCLIM",
     "BFLIM",
     "UMSBT",
@@ -360,9 +445,22 @@ fn darc(head: &[u8]) -> FileKind {
     archive("DARC", files)
 }
 
-/// A SARC: SFAT (count at 0x1A, 16-byte nodes whose attribute holds the name offset / 4 when
-/// bit 24 is set), then SFNT with the names.
-fn sarc(head: &[u8]) -> FileKind {
+/// A SARC: a byte-order mark at 6, the SFAT at the header size (at 4), its count at 0x1A, 16-byte
+/// nodes whose attribute holds the name offset / 4 when bit 24 is set, then SFNT with the names.
+/// None without the mark or the SFAT. The names are read for a little-endian SARC only.
+fn sarc(head: &[u8]) -> Option<FileKind> {
+    let header = match head.get(4..8)? {
+        [a, b, 0xFF, 0xFE] => u16::from_le_bytes([*a, *b]),
+        [a, b, 0xFE, 0xFF] => u16::from_be_bytes([*a, *b]),
+        _ => return None,
+    };
+    let sfat = usize::from(header);
+    if head.get(sfat..sfat + 4)? != b"SFAT" {
+        return None;
+    }
+    if head[6] == 0xFE {
+        return Some(archive("SARC", None));
+    }
     let files = (|| {
         let sfat = usize::from(u16_at(head, 4)?);
         if head.get(sfat..sfat + 4)? != b"SFAT" {
@@ -389,7 +487,7 @@ fn sarc(head: &[u8]) -> FileKind {
         }
         Some((u32::try_from(count).ok()?, seen))
     })();
-    archive("SARC", files)
+    Some(archive("SARC", files))
 }
 
 /// LZ10/LZ11 has no magic of its own: only a name that says so ("_LZ.bin", ".lz") with the
@@ -404,7 +502,7 @@ mod tests {
     use super::*;
 
     fn kind(name: &str, head: &[u8]) -> Option<FileKind> {
-        detect_bytes(name, head, &[])
+        detect_bytes(name, head, &[], head.len() as u64)
     }
 
     /// A CGFX with the given dictionary counts.
@@ -448,10 +546,9 @@ mod tests {
 
     #[test]
     fn known_formats_cover_detection() {
-        let heads: [&[u8]; 22] = [
+        let heads: [&[u8]; 23] = [
             b"CGFX",
             b"darc",
-            b"SARC",
             b"MsgStdBn",
             b"MsgFlwBn",
             b"CFNT",
@@ -470,6 +567,8 @@ mod tests {
             b"SPBD",
             b"Yaz0",
             b"CRAG",
+            b"CTPK",
+            b"NARC\xff\xfe",
             b"\x11\x00\x00\x00",
         ];
         let mut kinds: Vec<FileKind> = heads
@@ -477,12 +576,16 @@ mod tests {
             .map(|head| kind("x_LZ.bin", head).unwrap())
             .collect();
         for tail in [b"CLIM", b"FLIM"] {
-            kinds.push(detect_bytes("x", b"", tail).unwrap());
+            kinds.push(detect_bytes("x", b"", &footer(tail, 0x28), 0x28).unwrap());
         }
-        for name in ["a.umsbt", "a.ctpk", "a.cro", "a.crs", "a.crr"] {
+        for name in ["a.umsbt", "a.cro", "a.crs", "a.crr"] {
             kinds.push(kind(name, b"").unwrap());
         }
-        kinds.extend([FileKind::system(), FileKind::code()]);
+        kinds.push(kind("x", &sarc_bytes(&[])).unwrap());
+        kinds.push(kind("cup_list", &[0; 0x800]).unwrap());
+        let cia = cia_head(0xA00, 0x350, 0xB34, 0x100, 0);
+        kinds.push(detect_bytes("x", &cia, &[], 0x4000).unwrap());
+        kinds.extend([FileKind::system(), FileKind::code(), FileKind::empty()]);
         for k in &kinds {
             assert_eq!(known_format(k.format), Some(k.format));
         }
@@ -642,15 +745,10 @@ mod tests {
 
     #[test]
     fn names_and_tails_cover_formats_without_a_magic() {
-        let mut tail = b"CLIM".to_vec();
-        tail.extend([0; 0x24]);
-        let k = detect_bytes("a.bclim", &[0; 8], &tail).unwrap();
+        let k = detect_bytes("a.bclim", &[0; 8], &footer(b"CLIM", 0x30), 0x30).unwrap();
         assert_eq!((k.category, k.format), (Category::Texture, "BCLIM"));
         assert_eq!(kind("T.umsbt", &[0x30, 0, 0, 0]).unwrap().format, "UMSBT");
-        assert_eq!(
-            kind("icon.ctpk", &[0xff; 4]).unwrap().category,
-            Category::Texture
-        );
+        assert_eq!(kind("icon.ctpk", &[0xff; 4]), None);
         assert_eq!(
             kind("Module.cro", &[1; 4]).unwrap().category,
             Category::Code
@@ -662,6 +760,128 @@ mod tests {
         // the type byte alone is not enough
         assert_eq!(kind("data.bin", &[0x11, 0, 1, 0]), None);
         assert_eq!(kind("empty.bin", &[]), None);
+    }
+
+    /// A CLIM/FLIM footer (0x28 bytes) whose file-size field says `size`.
+    fn footer(magic: &[u8; 4], size: u32) -> Vec<u8> {
+        let mut t = magic.to_vec();
+        t.extend(b"\xff\xfe\x14\x00");
+        t.extend(0x0202_0000u32.to_le_bytes());
+        t.extend(size.to_le_bytes());
+        t.resize(0x28, 0);
+        t
+    }
+
+    #[test]
+    fn bclim_footer_needs_matching_size() {
+        for (magic, format) in [(b"CLIM", "BCLIM"), (b"FLIM", "BFLIM")] {
+            let k = detect_bytes("a.bin", &[0; 8], &footer(magic, 0x200), 0x200).unwrap();
+            assert_eq!((k.category, k.format), (Category::Texture, format));
+            assert_eq!(
+                detect_bytes("a.bclim", &[0; 8], &footer(magic, 0x200), 0x240),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn sarc_needs_bom_and_sfat() {
+        let good = sarc_bytes(&["a.bin"]);
+        assert_eq!(kind("x.sarc", &good).unwrap().format, "SARC");
+        // big-endian: header size in its byte order
+        let mut be = b"SARC\x00\x14\xfe\xff".to_vec();
+        be.extend([0; 12]);
+        be.extend(b"SFAT\x00\x0c\x00\x00");
+        assert_eq!(kind("x.sarc", &be).unwrap().format, "SARC");
+        // no byte-order mark
+        let mut no_bom = good.clone();
+        no_bom[6..8].copy_from_slice(&[0, 0]);
+        assert_eq!(kind("x.sarc", &no_bom), None);
+        // no SFAT where the header says
+        let mut no_sfat = good.clone();
+        no_sfat[0x14..0x18].copy_from_slice(b"XXXX");
+        assert_eq!(kind("x.sarc", &no_sfat), None);
+    }
+
+    #[test]
+    fn ctpk_only_by_magic() {
+        let k = kind("tex.cptk", b"CTPK\x01\x00").unwrap();
+        assert_eq!((k.category, k.format), (Category::Texture, "CTPK"));
+        // a .ctpk that is a NARC
+        let k = kind("tex.ctpk", b"NARC\xfe\xff\x00\x01").unwrap();
+        assert_eq!(k.format, "NARC");
+    }
+
+    #[test]
+    fn narc_by_magic() {
+        for bom in [[0xFE, 0xFF], [0xFF, 0xFE]] {
+            let mut b = b"NARC".to_vec();
+            b.extend(bom);
+            b.resize(0x40, 0);
+            // a tail that looks like a CLIM footer of the right size stays NARC
+            let k = detect_bytes("a.narc", &b, &footer(b"CLIM", 0x40), 0x40).unwrap();
+            assert_eq!((k.category, k.format), (Category::Archive, "NARC"));
+        }
+        assert_eq!(kind("a.narc", b"NARC\x00\x00"), None);
+    }
+
+    #[test]
+    fn raw_icon_not_tagged() {
+        // a headerless 48x48 RGB565 icon named .ctpk
+        let icon: Vec<u8> = (0..48 * 48 * 2).map(|i| (i * 7 % 251) as u8).collect();
+        assert_eq!(kind("icon.ctpk", &icon), None);
+    }
+
+    #[test]
+    fn cup_list_is_system() {
+        let k = kind("cup_list", &[0; 0x800]).unwrap();
+        assert_eq!((k.category, k.format), (Category::System, "cup_list"));
+        assert_eq!(kind("cup_list", &[0; 5]), None);
+    }
+
+    /// A CIA header with the given section sizes.
+    fn cia_head(cert: u32, ticket: u32, tmd: u32, content: u64, meta: u32) -> Vec<u8> {
+        let mut h = vec![0u8; 0x2020];
+        h[0..4].copy_from_slice(&0x2020u32.to_le_bytes());
+        h[8..12].copy_from_slice(&cert.to_le_bytes());
+        h[12..16].copy_from_slice(&ticket.to_le_bytes());
+        h[16..20].copy_from_slice(&tmd.to_le_bytes());
+        h[20..24].copy_from_slice(&meta.to_le_bytes());
+        h[24..32].copy_from_slice(&content.to_le_bytes());
+        h
+    }
+
+    #[test]
+    fn update_cia_tagged() {
+        let head = cia_head(0xA00, 0x350, 0xB34, 0x10_0000, 0x3AC0);
+        // header 0x2040, cert to 0x2A40, ticket 0x2DC0, TMD 0x3900, content 0x103900, meta 0x1073C0
+        let k = detect_bytes("0004000e00000000.cia", &head, &[], 0x10_73C0).unwrap();
+        assert_eq!((k.category, k.format), (Category::Archive, "CIA"));
+        assert_eq!(detect_bytes("x", &head, &[], 0x10_73BF), None);
+        assert_eq!(detect_bytes("x", &head[..0x100], &[], 0x10_73C0), None);
+        let huge = cia_head(0xA00, 0x350, 0xB34, u64::MAX - 8, 0);
+        assert_eq!(detect_bytes("x", &huge, &[], u64::MAX), None);
+    }
+
+    #[test]
+    fn bch_says_not_readable_yet() {
+        let k = kind("a.bch", b"BCH\0").unwrap();
+        assert_eq!((k.category, k.format), (Category::Model, "BCH"));
+        assert_eq!(k.describe(), "BCH · not readable yet");
+        let mut old = FileKind::new(Category::Model, "BCH");
+        old.detail = Some("LZ11".into());
+        assert_eq!(
+            with_notes(old).detail.as_deref(),
+            Some("not readable yet · LZ11")
+        );
+    }
+
+    #[test]
+    fn empty_kind_reads_back() {
+        let k = FileKind::empty();
+        assert_eq!((k.category, k.format), (Category::Empty, "Empty"));
+        assert_eq!(Category::parse("empty"), Some(Category::Empty));
+        assert_eq!(known_format("Empty"), Some("Empty"));
     }
 
     #[test]
@@ -677,8 +897,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.bclim");
         let mut bytes = vec![0u8; 100];
-        bytes.extend(b"CLIM");
-        bytes.extend([0; 0x24]);
+        bytes.extend(footer(b"CLIM", 140));
         std::fs::write(&path, bytes).unwrap();
         assert_eq!(detect(&path).unwrap().format, "BCLIM");
         assert_eq!(detect(&dir.path().join("missing")), None);

@@ -80,6 +80,6 @@ pub fn text(command: Hex) -> Result<String> {
 }
 
 pub fn run(command: Hex) -> Result<()> {
-    std::io::stdout().write_all(text(command)?.as_bytes())?;
+    crate::stdout().write_all(text(command)?.as_bytes())?;
     Ok(())
 }

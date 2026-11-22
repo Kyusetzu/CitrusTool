@@ -6,7 +6,7 @@ use anyhow::Result;
 use citrus_core::output::Cancel;
 use citrus_core::project::LoadedProject;
 
-use crate::front::archives::expand;
+use crate::front::archives::{expand, is_empty};
 use crate::front::files::{
     FileNode, FileState, file_tree, flatten_all, is_garc, text_classes, word,
 };
@@ -28,14 +28,16 @@ pub fn list_files(
     open_archives(dir, &mut tree, archives, &mut notes);
     let classes = text_classes(dir);
     let mut out = String::new();
-    let (mut files, mut entries) = (0, 0);
+    let (mut files, mut entries, mut empty) = (0, 0, 0);
     for (node, inside) in flatten_all(&tree) {
         if kind.is_some_and(|k| node.kind.as_ref().is_none_or(|n| n.category != k))
             || (changed && node.state == FileState::Unchanged)
         {
             continue;
         }
-        if inside {
+        if is_empty(node) {
+            empty += 1;
+        } else if inside {
             entries += 1;
         } else {
             files += 1;
@@ -53,6 +55,9 @@ pub fn list_files(
             ", {}",
             count(entries, "archive entry", "archive entries")
         ));
+    }
+    if empty > 0 {
+        out.push_str(&format!(", {empty} empty"));
     }
     out.push('\n');
     for problem in &notes.problems {
@@ -113,7 +118,8 @@ pub fn run_files(dir: &Path, kind: Option<&str>, changed: bool, archives: bool) 
         })?),
         None => None,
     };
-    print!("{}", list_files(dir, kind, changed, archives)?);
+    use std::io::Write;
+    crate::stdout().write_all(list_files(dir, kind, changed, archives)?.as_bytes())?;
     Ok(())
 }
 
@@ -181,6 +187,37 @@ mod tests {
             skipped.contains("0000/romfs/a/0/1  GARC · 2 entries, new\n"),
             "{skipped}"
         );
+    }
+
+    #[test]
+    fn files_cmd_marks_empty_slots() {
+        use citrustool_archive::testing::garc_bytes;
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[
+                vec![(0, b"CSTM----".to_vec(), 0)],
+                vec![(0, Vec::new(), 0)],
+                vec![(0, Vec::new(), 0)],
+            ],
+        );
+        std::fs::create_dir_all(project.join("0000/romfs/g")).unwrap();
+        std::fs::write(project.join("0000/romfs/g/1"), garc).unwrap();
+        let all = list_files(&project, None, false, true).unwrap();
+        assert!(
+            all.contains(
+                "Archive      0000/romfs/g/1  GARC · 3 entries · 2 empty, new\n\
+                 Sound        0000/romfs/g/1::0000  BCSTM\n\
+                 Empty        0000/romfs/g/1::0001  Empty\n\
+                 Empty        0000/romfs/g/1::0002  Empty\n"
+            ),
+            "{all}"
+        );
+        assert!(all.contains(", 1 archive entry, 2 empty\n"), "{all}");
+        let empty = list_files(&project, Some(Category::Empty), false, true).unwrap();
+        assert!(empty.ends_with("0 files, 2 empty\n"), "{empty}");
     }
 
     #[test]

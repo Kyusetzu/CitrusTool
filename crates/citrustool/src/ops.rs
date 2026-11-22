@@ -64,7 +64,7 @@ pub fn print(outcome: Outcome) -> Result<()> {
     for line in &outcome.notes {
         eprintln!("{line}");
     }
-    std::io::stdout().write_all(outcome.text.as_bytes())?;
+    crate::stdout().write_all(outcome.text.as_bytes())?;
     match outcome.failure {
         Some(failure) => Err(failure),
         None => Ok(()),

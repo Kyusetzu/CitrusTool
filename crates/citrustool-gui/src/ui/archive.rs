@@ -753,6 +753,44 @@ mod tests {
     }
 
     #[test]
+    fn empty_slots_are_hidden_and_counted() {
+        let pack = pack_bytes(b"AD", 4, &[b"abcd", b""]);
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[one(b"first".to_vec()), one(Vec::new()), one(pack)],
+        );
+        let f = garc_fixture(&garc);
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        get(&h, "0000");
+        get(&h, "0002");
+        assert!(row(&h, "0001").is_none(), "the empty entry is hidden");
+        h.get_by_label("Unfold 0002").click();
+        h.run();
+        h.run();
+        get(&h, "::0");
+        assert!(row(&h, "::1").is_none(), "the empty member is hidden");
+        let view = h.state().files.as_ref().unwrap();
+        assert!(
+            !view
+                .categories
+                .contains(&citrustool::front::kinds::Category::Empty),
+            "no Empty chip"
+        );
+        let archive = citrustool::front::files::flatten_all(&view.tree)
+            .into_iter()
+            .find(|(n, _)| n.path.ends_with("arc/7"))
+            .unwrap()
+            .0;
+        assert_eq!(
+            archive.kind.as_ref().unwrap().describe_list(),
+            "GARC, 3 entries, 1 empty"
+        );
+    }
+
+    #[test]
     fn kinds_fill_in_from_the_background() {
         let f = garc_fixture(&sample_garc());
         let mut state = state_at(&f, "project/");

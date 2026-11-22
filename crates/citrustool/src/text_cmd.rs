@@ -24,7 +24,7 @@ pub enum Which {
 }
 
 fn print(text: String) -> Result<()> {
-    io::stdout().write_all(text.as_bytes())?;
+    crate::stdout().write_all(text.as_bytes())?;
     Ok(())
 }
 
@@ -528,7 +528,7 @@ pub fn run_title(
     names: [Option<String>; 3],
     apply: bool,
 ) -> Result<()> {
-    std::io::stdout().write_all(title(dir, language, names, apply)?.as_bytes())?;
+    crate::stdout().write_all(title(dir, language, names, apply)?.as_bytes())?;
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 //! `citrustool texture layout`: list, draw and change a project's layouts.
 
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -17,7 +17,7 @@ use crate::front::texture::open;
 const FRAMES_PER_SECOND: u16 = 60;
 
 fn print(text: String) -> Result<()> {
-    io::stdout().write_all(text.as_bytes())?;
+    crate::stdout().write_all(text.as_bytes())?;
     Ok(())
 }
 

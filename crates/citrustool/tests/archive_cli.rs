@@ -580,3 +580,27 @@ fn list_and_extract_read_a_loose_file_in_a_read_only_folder() {
     assert_eq!(std::fs::read(out.join("0001")).unwrap(), vec![7u8; 300]);
     assert_eq!(left, 1, "nothing made beside the file");
 }
+
+#[test]
+fn list_marks_empty_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("e.garc");
+    let pack = citrustool_archive::testing::pack_bytes(b"AD", 4, &[b"abcd", b""]);
+    let garc = garc_bytes(
+        0x0400,
+        4,
+        &[one(b"first".to_vec()), one(Vec::new()), one(pack)],
+    );
+    std::fs::write(&file, garc).unwrap();
+    run(&[Path::new("list"), &file])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "0001                0 bytes  Empty\n",
+        ))
+        .stdout(predicate::str::contains("AD · 2 members · 1 empty"))
+        .stdout(predicate::str::contains(
+            "  ::1                0 bytes  Empty\n",
+        ))
+        .stdout(predicate::str::ends_with("2 files, 1 empty\n"));
+}

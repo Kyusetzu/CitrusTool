@@ -1,6 +1,6 @@
 //! `citrustool texture`: list, export and import a project's textures, and restore files.
 
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Result, bail};
@@ -12,7 +12,7 @@ use crate::front::text::count;
 use crate::front::texture::{export_summary, holder_word, import_summary, open};
 
 fn print(text: String) -> Result<()> {
-    io::stdout().write_all(text.as_bytes())?;
+    crate::stdout().write_all(text.as_bytes())?;
     Ok(())
 }
 

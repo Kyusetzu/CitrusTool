@@ -1,6 +1,6 @@
 //! `citrustool export-elf`: the game code of a project, a CXI or a CIA as an ARM ELF.
 
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
@@ -20,7 +20,7 @@ pub fn run_export_elf(input: &Path, output: &Path, keys: Option<&Path>, force: b
     let cancel = Cancel::default();
     crate::signals::install(&cancel)?;
     let text = export_elf_text(input, output, keys, force, &cancel)?;
-    io::stdout().write_all(text.as_bytes())?;
+    crate::stdout().write_all(text.as_bytes())?;
     Ok(())
 }
 

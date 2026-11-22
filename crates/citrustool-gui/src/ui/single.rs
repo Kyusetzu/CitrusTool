@@ -296,6 +296,9 @@ fn simple(
             .as_ref()
             .filter(|n| !n.dir && n.path.contains("/romfs/"))
         {
+            if let Some(note) = hex_note(node) {
+                ui.label(RichText::new(note).color(p.on_surface_variant).small());
+            }
             super::hex::pane(ui, p, state, &project, &node.path);
         }
         // the game's code; unpacking it here would leave its output in the project
@@ -738,6 +741,14 @@ fn nothing_chosen(ui: &mut Ui, p: &crate::theme::Palette, state: &GuiState) {
                 .wrap(),
         );
     }
+}
+
+/// Why a file a tool will read one day opens in hex for now.
+fn hex_note(node: &FileNode) -> Option<&'static str> {
+    node.kind
+        .as_ref()
+        .is_some_and(|k| k.format == "BCH")
+        .then_some("Model cannot read BCH yet; it opens in hex.")
 }
 
 #[cfg(test)]

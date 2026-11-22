@@ -13,7 +13,7 @@ use citrustool_archive::{Address, Garc, Pack, Sub, lz11, pack_head, read_tables}
 use serde::{Deserialize, Serialize};
 
 use crate::front::files::{FileNode, FileState};
-use crate::front::kinds::{Category, FileKind, detect_bytes, known_format};
+use crate::front::kinds::{Category, FileKind, count_empty, detect_bytes, known_format, settled};
 
 /// Where the kind cache lives, below the project.
 pub const KINDS: &str = citrustool_archive::members::KINDS;
@@ -146,7 +146,7 @@ pub fn nodes(path: &str, g: &Garc, kinds: Option<&ArchiveKinds>) -> Vec<FileNode
             });
             let name = at.rsplit_once("::").map_or("", |(_, n)| n).to_string();
             let known = kinds.and_then(|k| k.entries.get(e)?.get(s));
-            let children = known
+            let children: Vec<FileNode> = known
                 .map(|k| {
                     k.members
                         .iter()
@@ -155,13 +155,16 @@ pub fn nodes(path: &str, g: &Garc, kinds: Option<&ArchiveKinds>) -> Vec<FileNode
                         .collect()
                 })
                 .unwrap_or_default();
+            let empty = children.iter().filter(|c| is_empty(c)).count();
+            let kind = settled(known.and_then(|k| k.kind.clone()), sub.length)
+                .map(|kind| count_empty(kind, empty));
             out.push(FileNode {
                 path: at,
                 name,
                 dir: false,
                 state: FileState::Unchanged,
                 size: Some(sub.length),
-                kind: known.and_then(|k| k.kind.clone()),
+                kind,
                 children,
             });
         }
@@ -176,9 +179,16 @@ fn leaf(path: String, name: String, member: &MemberKind) -> FileNode {
         dir: false,
         state: FileState::Unchanged,
         size: Some(member.size),
-        kind: member.kind.clone(),
+        kind: settled(member.kind.clone(), member.size),
         children: Vec::new(),
     }
+}
+
+/// Whether `node` is an empty slot.
+pub fn is_empty(node: &FileNode) -> bool {
+    node.kind
+        .as_ref()
+        .is_some_and(|k| k.category == Category::Empty)
 }
 
 /// The nodes below the GARC `path` of the project at `root`, with the cached kinds when the cache
@@ -457,6 +467,9 @@ fn grow(r: &mut Reader, at: u64, len: usize, head: Vec<u8>) -> std::io::Result<V
 }
 
 fn sub_kind(r: &mut Reader, base: u64, sub: &Sub) -> std::io::Result<SubKind> {
+    if sub.length == 0 {
+        return Ok(known(FileKind::empty()));
+    }
     let at = base + sub.start;
     let len = usize::try_from(sub.length).map_err(std::io::Error::other)?;
     let head = r.read(at, len.min(PROBE))?;
@@ -475,7 +488,7 @@ fn sub_kind(r: &mut Reader, base: u64, sub: &Sub) -> std::io::Result<SubKind> {
     } else {
         r.read(at + (len - TAIL) as u64, TAIL)?
     };
-    Ok(detect_bytes("", &head, &tail)
+    Ok(detect_bytes("", &head, &tail, len as u64)
         .map(known)
         .unwrap_or_default())
 }
@@ -522,7 +535,7 @@ fn lz_kind(r: &mut Reader, at: u64, len: usize, size: usize) -> std::io::Result<
     } else {
         &[]
     };
-    let kind = match detect_bytes("", &plain, tail) {
+    let kind = match detect_bytes("", &plain, tail, size as u64) {
         Some(kind) => packed(kind),
         None => FileKind {
             category: Category::Compressed,
@@ -580,6 +593,9 @@ fn pack_align(p: &Pack) -> usize {
 /// is looked for before the padding: a CLIM/FLIM footer counts where its file size says the
 /// member ends.
 fn member_kind(head: &[u8], last: &[u8], size: usize, align: usize) -> Option<FileKind> {
+    if size == 0 {
+        return Some(FileKind::empty());
+    }
     if head.is_empty() {
         return None;
     }
@@ -591,10 +607,10 @@ fn member_kind(head: &[u8], last: &[u8], size: usize, align: usize) -> Option<Fi
             let bytes = &last[foot..foot + TAIL];
             let named = matches!(&bytes[..4], b"CLIM" | b"FLIM");
             let length = u32::from_le_bytes(bytes[0x0C..0x10].try_into().ok()?) as usize;
-            (named && length == size - pad).then_some(bytes)
+            (named && length == size - pad).then_some((bytes, length))
         });
-    let tail = footer.unwrap_or(&last[last.len().saturating_sub(TAIL)..]);
-    detect_bytes("", head, tail)
+    let (tail, len) = footer.unwrap_or((&last[last.len().saturating_sub(TAIL)..], size));
+    detect_bytes("", head, tail, len as u64)
 }
 
 /// `kind` marked as stored LZ11-packed.
@@ -788,13 +804,19 @@ fn decode(text: &str, key: Key, g: &Garc) -> Option<ArchiveKinds> {
             if (r.entry, r.sub) != (e, s) {
                 return None;
             }
+            // an older cache has no Empty and no BCH note
             let members = r
                 .member
                 .iter()
-                .map(|m| member_back(m))
+                .map(|m| {
+                    member_back(m).map(|m| MemberKind {
+                        kind: settled(m.kind, m.size),
+                        ..m
+                    })
+                })
                 .collect::<Option<Vec<_>>>()?;
             subs.push(SubKind {
-                kind: back(&r.kind).ok()?,
+                kind: settled(back(&r.kind).ok()?, entry.subs[s].length),
                 members,
             });
         }
@@ -1050,7 +1072,7 @@ mod tests {
         let entry = find(&tree, &format!("{GARC}::0000")).unwrap();
         assert_eq!(
             entry.kind.as_ref().unwrap().describe(),
-            "Pack · AD · 3 members · LZ11"
+            "Pack · AD · 3 members · 1 empty · LZ11"
         );
         let rows: Vec<(&str, &str, Option<u64>, Option<&str>)> = entry
             .children
@@ -1079,7 +1101,7 @@ mod tests {
                     Some(0x80),
                     Some("BCSTM")
                 ),
-                ("::2", &*format!("{GARC}::0000::2"), Some(0), None),
+                ("::2", &*format!("{GARC}::0000::2"), Some(0), Some("Empty")),
             ]
         );
         let raw = find(&tree, &format!("{GARC}::0001")).unwrap();
@@ -1580,6 +1602,66 @@ mod tests {
         }
         assert_eq!(member_back("x"), None);
         assert_eq!(member_back("1:Model:NOPE"), None);
+    }
+
+    #[test]
+    fn empty_slot_kind_and_hidden_count() {
+        let pack = pack_bytes(b"AD", 4, &[&msbt(), b"", b""]);
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[
+                one(msbt()),
+                one(Vec::new()),
+                vec![(0, Vec::new(), 0), (1, cstm(), 0)],
+                one(lz11::compress(&pack)),
+            ],
+        );
+        let (_f, project) = project_with(&garc);
+        let empty = Some(FileKind::empty());
+        // from the tables alone: the slots are Empty and the archive counts them
+        let first = tree(&project);
+        let node = find(&first, GARC).unwrap();
+        assert_eq!(
+            node.kind.as_ref().unwrap().describe(),
+            "GARC · 4 entries · 2 empty"
+        );
+        assert_eq!(find(&first, &format!("{GARC}::0001")).unwrap().kind, empty);
+        assert_eq!(find(&first, &format!("{GARC}::0002")).unwrap().kind, empty);
+        // read: the pack counts its empty members before its LZ11 mark
+        let read = archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+        assert_eq!(read.kinds.entries[1][0].kind, empty);
+        let read_tree = tree(&project);
+        let entry = find(&read_tree, &format!("{GARC}::0003")).unwrap();
+        assert_eq!(
+            entry.kind.as_ref().unwrap().describe(),
+            "Pack · AD · 3 members · 2 empty · LZ11"
+        );
+        assert_eq!(entry.children[1].kind, empty);
+        // an old cache (no kind for the slots, a bare size for the members) reads the same
+        let cache = project.join(KINDS).join(format!("{GARC}.toml"));
+        let text = std::fs::read_to_string(&cache).unwrap();
+        assert!(text.contains("\"Empty\""), "{text}");
+        let old = text
+            .replace("\"0:Empty:Empty\"", "\"0\"")
+            .replace("[sub.kind]\ncategory = \"Empty\"\nformat = \"Empty\"\n", "");
+        assert!(!old.contains("Empty"), "{old}");
+        std::fs::write(&cache, &old).unwrap();
+        let again = archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+        assert_eq!(again.kinds, read.kinds);
+        assert_eq!(
+            std::fs::read_to_string(&cache).unwrap(),
+            old,
+            "the old cache was read"
+        );
+        assert_eq!(tree(&project), read_tree);
+        // the GUI's tree leaves them out
+        let shown = crate::front::files::hide_empty(read_tree.clone());
+        let node = find(&shown, GARC).unwrap();
+        let names: Vec<&str> = node.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["0000", "0002.1", "0003"]);
+        assert_eq!(node.children[2].children.len(), 1);
+        assert!(node.kind.as_ref().unwrap().describe().ends_with("2 empty"));
     }
 
     /// A v4 GARC whose two entries of 1.5 GB each lie in a sparse file (nothing on disk).
