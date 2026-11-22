@@ -325,9 +325,6 @@ fn simple(
     }
 }
 
-/// The tool whose pane shows `node`: the same decisions, in the same order, as [`simple`]
-/// makes. Of the sub-tabs only the archive's (text or images) changes the tool; the others
-/// pick the expert view ([`mode_of`]).
 /// Whether the file is a PTCL (particle effects): by its kind, which its magic gives, whatever
 /// its name; by its name while its kind is not known yet.
 fn is_ptcl(node: &FileNode) -> bool {
@@ -337,6 +334,9 @@ fn is_ptcl(node: &FileNode) -> bool {
     }
 }
 
+/// The tool whose pane shows `node`: the same decisions, in the same order, as [`simple`]
+/// makes. Of the sub-tabs only the archive's (text or images) changes the tool; the others
+/// pick the expert view ([`mode_of`]).
 pub(super) fn view_kind(view: &FilesView, node: &FileNode, text: Option<&TextPane>) -> View {
     if node.dir {
         return View::Bytes;
