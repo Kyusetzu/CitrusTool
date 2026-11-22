@@ -591,7 +591,7 @@ fn list_marks_empty_slots() {
         4,
         &[one(b"first".to_vec()), one(Vec::new()), one(pack)],
     );
-    std::fs::write(&file, garc).unwrap();
+    std::fs::write(&file, &garc).unwrap();
     run(&[Path::new("list"), &file])
         .assert()
         .success()
@@ -603,4 +603,42 @@ fn list_marks_empty_slots() {
             "  ::1                0 bytes  Empty\n",
         ))
         .stdout(predicate::str::ends_with("2 files, 1 empty\n"));
+    // extract writes the slots as zero-byte files, and they build back byte-identical
+    let out = dir.path().join("out");
+    run(&[
+        Path::new("extract"),
+        &file,
+        Path::new("-o"),
+        &out,
+        Path::new("--packs"),
+    ])
+    .assert()
+    .success();
+    assert_eq!(std::fs::read(out.join("0001")).unwrap(), b"");
+    assert_eq!(std::fs::read(out.join("0002.members/1")).unwrap(), b"");
+    let built = dir.path().join("b.garc");
+    run(&[Path::new("build"), &out, &file, Path::new("-o"), &built])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&built).unwrap(), garc);
+    // replace fills a slot, which then is no longer Empty
+    let new = dir.path().join("new.bin");
+    std::fs::write(&new, b"CSTM----").unwrap();
+    let filled = dir.path().join("f.garc");
+    run(&[
+        Path::new("replace"),
+        &file,
+        Path::new("0001"),
+        &new,
+        Path::new("-o"),
+        &filled,
+    ])
+    .assert()
+    .success();
+    run(&[Path::new("list"), &filled])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "0001                8 bytes  BCSTM\n",
+        ));
 }

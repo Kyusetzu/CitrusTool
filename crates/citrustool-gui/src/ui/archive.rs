@@ -773,12 +773,7 @@ mod tests {
         get(&h, "::0");
         assert!(row(&h, "::1").is_none(), "the empty member is hidden");
         let view = h.state().files.as_ref().unwrap();
-        assert!(
-            !view
-                .categories
-                .contains(&citrustool::front::kinds::Category::Empty),
-            "no Empty chip"
-        );
+        assert!(h.query_by_label("Empty files").is_none(), "no Empty chip");
         let archive = citrustool::front::files::flatten_all(&view.tree)
             .into_iter()
             .find(|(n, _)| n.path.ends_with("arc/7"))

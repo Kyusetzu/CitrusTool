@@ -82,7 +82,14 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
         // the chips: every category the project has
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-            let choices = std::iter::once(None).chain(view.categories.iter().copied().map(Some));
+            // empty slots are hidden below, so they get no chip
+            let choices = std::iter::once(None).chain(
+                view.categories
+                    .iter()
+                    .copied()
+                    .filter(|c| *c != citrustool::front::kinds::Category::Empty)
+                    .map(Some),
+            );
             for choice in choices.collect::<Vec<_>>() {
                 let (shown, name) = match choice {
                     None => ("All".to_string(), "All files".to_string()),

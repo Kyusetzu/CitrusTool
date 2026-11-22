@@ -391,12 +391,15 @@ pub fn detect_kinds(
             if cancel.is_cancelled() {
                 bail!("cancelled");
             }
-            let kind = if r.hit {
+            // an empty slot is Empty past a limit too: nothing of it needs reading
+            let kind = if sub.length == 0 {
+                known(FileKind::empty())
+            } else if r.hit {
                 SubKind::default()
             } else {
                 sub_kind(&mut r, g.data_offset(), sub).unwrap_or_default()
             };
-            kinds.limited += usize::from(r.hit);
+            kinds.limited += usize::from(r.hit && sub.length != 0);
             subs.push(kind);
         }
         kinds.entries.push(subs);
@@ -569,7 +572,7 @@ fn raw_pack(r: &mut Reader, at: u64, p: &Pack) -> std::io::Result<SubKind> {
         })();
         members.push(MemberKind {
             size: size as u64,
-            kind: found.unwrap_or_default(),
+            kind: settled(found.unwrap_or_default(), size as u64),
         });
     }
     Ok(SubKind {
@@ -1602,6 +1605,36 @@ mod tests {
         }
         assert_eq!(member_back("x"), None);
         assert_eq!(member_back("1:Model:NOPE"), None);
+    }
+
+    #[test]
+    fn empty_slots_are_empty_past_the_limits() {
+        let pack = pack_bytes(b"AD", 4, &[&cstm(), b""]);
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[one(cstm()), one(Vec::new()), one(pack), one(Vec::new())],
+        );
+        let (_f, project) = project_with(&garc);
+        let file = project.join(GARC);
+        let g = tables(&file).unwrap();
+        let tiny = Limits {
+            read: 8,
+            members: usize::MAX,
+        };
+        let k = detect_kinds(&file, &g, &Cancel::default(), tiny).unwrap();
+        assert_eq!(k.entries[1][0].kind, Some(FileKind::empty()));
+        assert_eq!(k.entries[3][0].kind, Some(FileKind::empty()));
+        assert_eq!(k.limited, 2, "only the slots with data count as not read");
+        // fresh and cached agree
+        let fresh = archive_kinds(&project, GARC, &Cancel::default())
+            .unwrap()
+            .kinds;
+        let cached = archive_kinds(&project, GARC, &Cancel::default())
+            .unwrap()
+            .kinds;
+        assert_eq!(fresh, cached);
+        assert_eq!(fresh.entries[2][0].members[1].kind, Some(FileKind::empty()));
     }
 
     #[test]
