@@ -65,10 +65,38 @@ pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
     }
 }
 
+/// How the whole of `b` is packed when it carries its own zero padding up to `align` (a pack
+/// member: the stream may be followed by fewer than `align` zero bytes), if it is.
+pub fn detect_padded(b: &[u8], align: usize) -> Option<Wrap> {
+    if let Some(w) = detect(b) {
+        return Some(w);
+    }
+    let padding = |used: usize| {
+        let rest = &b[used..];
+        rest.len() < align && rest.iter().all(|&c| c == 0)
+    };
+    match b.first() {
+        Some(0x11) => lz11::validate(b).is_ok_and(padding).then_some(Wrap::Lz11),
+        Some(0x10) if lz10::is_lz10(b) => {
+            lz10::validate(b).is_ok_and(padding).then_some(Wrap::Lz10)
+        }
+        _ => None,
+    }
+}
+
 /// The plain bytes of `b` and how it was packed (None and `b` itself when it is not packed).
 pub fn unwrap(b: &[u8]) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
+    unpack_as(detect(b), b)
+}
+
+/// [`unwrap`] as [`detect_padded`] sees `b`.
+pub fn unwrap_padded(b: &[u8], align: usize) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
+    unpack_as(detect_padded(b, align), b)
+}
+
+fn unpack_as(wrap: Option<Wrap>, b: &[u8]) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
     let refuse = |e: String| ArchiveError::format("packed file", e);
-    Ok(match detect(b) {
+    Ok(match wrap {
         Some(Wrap::Lz11) => (
             Some(Wrap::Lz11),
             lz11::decompress(b).map_err(|e| refuse(e.to_string()))?,
@@ -155,5 +183,29 @@ mod tests {
         raw.extend(b"and the raw file goes on with its own data");
         assert_eq!(detect(&raw), None);
         assert_eq!(unwrap(&raw).unwrap(), (None, raw.clone()));
+    }
+
+    #[test]
+    fn a_padded_member_is_seen_up_to_its_alignment() {
+        let plain = b"padded padded padded".to_vec();
+        for (wrap, mut packed) in [
+            (Wrap::Lz10, lz10::compress(&plain)),
+            (Wrap::Lz11, lz11::compress(&plain)),
+        ] {
+            packed.resize(packed.len() + 0x7F, 0);
+            assert_eq!(detect(&packed), None);
+            assert_eq!(detect_padded(&packed, 0x80), Some(wrap));
+            assert_eq!(detect_padded(&packed, 0x7F), None);
+            assert_eq!(
+                unwrap_padded(&packed, 0x80).unwrap(),
+                (Some(wrap), plain.clone())
+            );
+            packed.push(1);
+            assert_eq!(detect_padded(&packed, 0x1000), None, "padding is zeros");
+        }
+        assert_eq!(
+            unwrap_padded(b"raw", 0x80).unwrap(),
+            (None, b"raw".to_vec())
+        );
     }
 }

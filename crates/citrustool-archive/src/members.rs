@@ -1,22 +1,27 @@
-//! Files inside a project's GARC archives, read and written by their address
-//! (`0000/romfs/a/0/8/0::0012`, `…::0012.1`, `…::0012::3`).
+//! Files inside a project's containers, read and written by their address: the top file's path
+//! and one `::` segment per container level (`0000/romfs/a/0/8/0::0012`, `…::0012.1`,
+//! `…::0012::3`, `…::0012::3::message/b.msbt`), up to [`container::MAX_DEPTH`] levels.
 //!
-//! A member reads as plain bytes: an entry stored LZ10- or LZ11-packed is unpacked (judged with the
-//! strict [`wrap::detect`] over its whole stored bytes), a pack member is its range of the pack, trailing
-//! padding included. A write packs again what was packed, rebuilds the pack and streams the GARC
-//! into a file beside it, which then takes its place. The first change of any member keeps the
-//! whole archive once under the caller's originals folder; a restore takes the member from there
-//! and drops the kept archive once every sub-file equals it again.
+//! A member reads as plain bytes: at every level the member is unpacked if it is LZ10- or
+//! LZ11-packed (judged with the strict [`wrap::detect`] over its whole stored bytes), and the
+//! container found in it is asked for the next segment. A pack member is its range of the pack,
+//! trailing padding included. A write rebuilds bottom-up: each container takes its new member, is
+//! packed again if it was, and becomes the new member of the container above; the top file is
+//! written into a file beside it (a GARC streamed, never loaded whole), which then takes its
+//! place. The first change of any member at any depth keeps the whole top file once under the
+//! caller's originals folder; a restore takes the member from there and drops the kept file once
+//! the file equals it again.
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::ArchiveError;
 use crate::address::{self, Address};
+use crate::container::{self, Edit, Kind, Level};
 use crate::garc::{self, Garc};
-use crate::pack::{pack, rebuild_pack, rebuilt_len};
+use crate::pack::pack;
 use crate::wrap::{self, Wrap};
 
 const WHAT: &str = "archive member";
@@ -74,20 +79,21 @@ fn refuse(why: impl Into<String>) -> ArchiveError {
     ArchiveError::format(WHAT, why)
 }
 
-/// The address of `path` when it names a member of a GARC under `root`: it parses as one and the
-/// file before the first `::` starts with `CRAG`. Anything else (a DARC's `::` members among it)
-/// is not one.
+/// The address of `path` in the older two-level form ([`address::parse`]) when it names a member
+/// of a GARC under `root` (see [`is_member`]).
 pub fn address_of(root: &Path, path: &str) -> Option<Address> {
     let a = address::parse(path)?;
-    let full = checked(root, &a.file).ok()?;
-    let mut magic = [0u8; 4];
-    File::open(full).ok()?.read_exact(&mut magic).ok()?;
-    (&magic == b"CRAG").then_some(a)
+    is_member(root, path).then_some(a)
 }
 
-/// Whether `path` names a member of a GARC under `root` (see [`address_of`]).
+/// Whether `path` names a member, at any depth, of a GARC under `root`: it has at least one
+/// segment and its top file starts with `CRAG`. Anything else (a DARC's `::` members among it,
+/// which Text and Texture walk themselves) is not one.
 pub fn is_member(root: &Path, path: &str) -> bool {
-    address_of(root, path).is_some()
+    let Some(p) = address::split(path).filter(|p| !p.segments.is_empty()) else {
+        return false;
+    };
+    checked(root, &p.file).is_ok_and(|full| starts_as_garc(&full))
 }
 
 /// `root/file`, refused when `file` is not a plain relative path or the file is a link.
@@ -202,25 +208,25 @@ fn first_original(root: &Path, file: &str) -> Result<Option<PathBuf>, ArchiveErr
     original_of(root, file, &tools)
 }
 
-fn parse(address: &str) -> Result<Address, ArchiveError> {
-    address::parse(address).ok_or_else(|| refuse(format!("{address} is no member address")))
+/// The top file and segments of a member address, refused beyond [`container::MAX_DEPTH`]
+/// levels before anything is read.
+fn member_path(address: &str) -> Result<address::Path, ArchiveError> {
+    let p = address::split(address)
+        .filter(|p| !p.segments.is_empty())
+        .ok_or_else(|| refuse(format!("{address} is no member address")))?;
+    if p.segments.len() > container::MAX_DEPTH {
+        return Err(refuse(format!(
+            "{address} is nested deeper than {} levels",
+            container::MAX_DEPTH
+        )));
+    }
+    Ok(p)
 }
 
 fn open(full: &Path) -> Result<(BufReader<File>, Garc), ArchiveError> {
     let mut r = BufReader::new(File::open(full)?);
     let g = garc::read_tables(&mut r)?;
     Ok((r, g))
-}
-
-/// The stored bytes of the addressed sub-file, bounded by [`MAX_MEMBER`].
-fn stored(r: &mut BufReader<File>, g: &Garc, a: &Address) -> Result<Vec<u8>, ArchiveError> {
-    let s = g
-        .sub(a.entry, a.sub)
-        .ok_or_else(|| refuse(format!("no entry {}.{}", a.entry, a.sub)))?;
-    if s.length > MAX_MEMBER {
-        return Err(refuse("the entry is larger than 64 MiB"));
-    }
-    garc::read_sub(r, g, a.entry, a.sub)
 }
 
 /// Stored bytes as plain ones, and how they were packed.
@@ -231,77 +237,132 @@ fn unpack(stored: Vec<u8>) -> Result<(Vec<u8>, Option<Wrap>), ArchiveError> {
     }
 }
 
-/// Plain bytes stored the way `wrap` says: packed again if they were packed. A plain entry must
-/// read back as written, not as unpacked data.
-fn repack(wrap: Option<Wrap>, plain: Vec<u8>, at: &str) -> Result<Vec<u8>, ArchiveError> {
-    match wrap {
-        Some(w) => Ok(wrap::pack(w, plain)),
-        None => match wrap::detect(&plain) {
-            Some(w) => Err(refuse(format!(
-                "{at}these bytes would read as {}-packed; a plain entry cannot hold them",
-                w.name()
-            ))),
-            None => Ok(plain),
-        },
+/// What a top file is read from: the file itself, or its unpacked bytes.
+enum Source {
+    File(BufReader<File>),
+    Bytes(Cursor<Vec<u8>>),
+}
+
+impl Read for Source {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Source::File(f) => f.read(buf),
+            Source::Bytes(b) => b.read(buf),
+        }
     }
 }
 
-/// The pack member `m` of `plain`.
-fn member<'a>(plain: &'a [u8], m: usize, a: &Address) -> Result<&'a [u8], ArchiveError> {
-    let p = pack(plain).ok_or_else(|| refuse(format!("entry {} holds no pack", a.entry)))?;
-    let range = p
-        .members
-        .get(m)
-        .ok_or_else(|| refuse(format!("the pack has no member {m}")))?;
-    Ok(&plain[range.clone()])
+impl Seek for Source {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Source::File(f) => f.seek(to),
+            Source::Bytes(b) => b.seek(to),
+        }
+    }
 }
 
-/// `plain` (a pack) with member `m` replaced by `bytes`.
-fn with_member(plain: &[u8], m: usize, bytes: &[u8], a: &Address) -> Result<Vec<u8>, ArchiveError> {
-    let p = pack(plain).ok_or_else(|| refuse(format!("entry {} holds no pack", a.entry)))?;
-    if m >= p.members.len() {
-        return Err(refuse(format!("the pack has no member {m}")));
-    }
-    if rebuilt_len(&p, &BTreeMap::from([(m, bytes.len() as u64)])) > MAX_MEMBER {
-        return Err(refuse("the entry would be larger than 64 MiB"));
-    }
-    Ok(rebuild_pack(
-        plain,
-        &p,
-        &BTreeMap::from([(m, bytes.to_vec())]),
-    ))
+/// The top file of an address opened as a container.
+struct Top {
+    kind: Kind,
+    src: Source,
+    /// The container's length (unpacked).
+    len: u64,
+    /// When the file is packed: how, and its bytes as stored.
+    packed: Option<(Wrap, Vec<u8>)>,
 }
 
-/// `plain` (a pack) with the members in `replace` swapped in, the pack built once.
-fn with_members(
-    plain: &[u8],
-    replace: &BTreeMap<usize, Vec<u8>>,
-    a: &Address,
-) -> Result<Vec<u8>, ArchiveError> {
-    let p = pack(plain).ok_or_else(|| refuse(format!("entry {} holds no pack", a.entry)))?;
-    if let Some(m) = replace.keys().find(|&&m| m >= p.members.len()) {
-        return Err(refuse(format!("the pack has no member {m}")));
+/// The file at `full` (named `file`) as a container: read in place when its first bytes show one
+/// (a GARC is never loaded whole), else unpacked in memory when it is a packed container of at
+/// most [`MAX_MEMBER`] bytes.
+fn open_top(full: &Path, file: &str) -> Result<Top, ArchiveError> {
+    let mut f = BufReader::new(File::open(full)?);
+    let len = f.seek(SeekFrom::End(0))?;
+    f.seek(SeekFrom::Start(0))?;
+    let mut head = Vec::new();
+    (&mut f)
+        .take(container::HEAD as u64)
+        .read_to_end(&mut head)?;
+    if let Some(kind) = container::detect(&head, len) {
+        return Ok(Top {
+            kind,
+            src: Source::File(f),
+            len,
+            packed: None,
+        });
     }
-    let lens = replace.iter().map(|(m, b)| (*m, b.len() as u64)).collect();
-    if rebuilt_len(&p, &lens) > MAX_MEMBER {
-        return Err(refuse(format!(
-            "entry {} would be larger than 64 MiB",
-            address::format(a)
-        )));
+    let none = || refuse(format!("{file} holds no container"));
+    if len > MAX_MEMBER || wrap::by_type(&head).is_none() {
+        return Err(none());
     }
-    Ok(rebuild_pack(plain, &p, replace))
+    let mut bytes = head;
+    f.read_to_end(&mut bytes)?;
+    let (Some(w), plain) = wrap::unwrap(&bytes)? else {
+        return Err(none());
+    };
+    let kind = container::detect(&plain, plain.len() as u64).ok_or_else(none)?;
+    Ok(Top {
+        kind,
+        len: plain.len() as u64,
+        src: Source::Bytes(Cursor::new(plain)),
+        packed: Some((w, bytes)),
+    })
+}
+
+/// The top file `top` written to `w` with the members in `replace` (stored bytes, by segment)
+/// swapped in, packed again if it was packed. Only a GARC may grow past [`MAX_MEMBER`].
+fn write_top(
+    top: Top,
+    replace: &BTreeMap<String, Vec<u8>>,
+    w: &mut impl Write,
+) -> Result<(), ArchiveError> {
+    let Top {
+        kind,
+        mut src,
+        packed,
+        ..
+    } = top;
+    match packed {
+        None => {
+            let max = if kind == Kind::Garc {
+                u64::MAX
+            } else {
+                MAX_MEMBER
+            };
+            container::rebuild_within(kind, &mut src, replace, w, max)
+        }
+        Some((wrap, bytes)) => {
+            let mut plain = Vec::new();
+            container::rebuild_within(kind, &mut src, replace, &mut plain, MAX_MEMBER)?;
+            w.write_all(&wrap::rewrap(Some(wrap), &bytes, plain))?;
+            Ok(())
+        }
+    }
+}
+
+/// The top file at `full` and the members `p` names in it, level by level.
+fn open_levels(full: &Path, p: &address::Path) -> Result<(Top, Vec<Level>), ArchiveError> {
+    let mut top = open_top(full, &p.file)?;
+    let levels = container::open(
+        top.kind,
+        &mut top.src,
+        top.len,
+        &p.segments,
+        MAX_MEMBER,
+        &p.file,
+    )?;
+    Ok((top, levels))
 }
 
 /// The plain bytes of the member at `address` in the project at `root`. Reading below the
 /// originals folder (`root.join(originals)`) gives the member as unpacked.
 pub fn read(root: &Path, address: &str) -> Result<Vec<u8>, ArchiveError> {
-    let a = parse(address)?;
-    let (mut r, g) = open(&checked(root, &a.file)?)?;
-    let (plain, _) = unpack(stored(&mut r, &g, &a)?)?;
-    match a.member {
-        None => Ok(plain),
-        Some(m) => Ok(member(&plain, m, &a)?.to_vec()),
-    }
+    let p = member_path(address)?;
+    let (_, levels) = open_levels(&checked(root, &p.file)?, &p)?;
+    Ok(levels
+        .into_iter()
+        .last()
+        .map(|l| l.plain)
+        .unwrap_or_default())
 }
 
 /// A file name beside `full` for writing it anew.
@@ -370,22 +431,19 @@ pub enum Keep {
     Nothing,
 }
 
-/// The archive at `full` rewritten from `r` (read as `g`) with `stored` in place: the new file
-/// is written first, then the original is kept (`keep`, on the first change only), then the new
-/// file takes the archive's place. A rewrite that fails keeps nothing; an original made here is
-/// removed again when the new file cannot take its place.
+/// The top file at `full` rewritten from `top` with `replace` in place: the new file is written
+/// first, then the original is kept (`keep`, on the first change only), then the new file takes
+/// the file's place. A rewrite that fails keeps nothing; an original made here is removed again
+/// when the new file cannot take its place.
 fn rewrite_kept(
     root: &Path,
     file: &str,
     full: &Path,
-    mut r: BufReader<File>,
-    g: &Garc,
-    stored: &BTreeMap<(usize, usize), Vec<u8>>,
+    top: Top,
+    replace: &BTreeMap<String, Vec<u8>>,
     keep: Keep,
 ) -> Result<(), ArchiveError> {
-    let temp = stage(full, |w| garc::rewrite(&mut r, g, stored, w));
-    drop(r);
-    let temp = temp?;
+    let temp = stage(full, |w| write_top(top, replace, w))?;
     let made = (|| -> Result<Option<PathBuf>, ArchiveError> {
         // one original per archive: a tool's whole-file backup made earlier is the true one
         if keep == Keep::Nothing || first_original(root, file)?.is_some() {
@@ -441,21 +499,6 @@ fn keep_original(target: &Path, backup: &Path) -> Result<(), ArchiveError> {
     })
 }
 
-/// Streams the GARC at `full` (read as `g` from `r`) again with `stored` in place of sub-file
-/// `(entry, sub)`.
-fn rewrite_one(
-    full: &Path,
-    mut r: BufReader<File>,
-    g: &Garc,
-    a: &Address,
-    stored: Vec<u8>,
-) -> Result<(), ArchiveError> {
-    let replace = BTreeMap::from([((a.entry, a.sub), stored)]);
-    let written = replace_file(full, |w| garc::rewrite(&mut r, g, &replace, w));
-    drop(r);
-    written
-}
-
 /// A writer that compares what it is given with the bytes of `other`, in order.
 struct SameAs<R: Read> {
     other: R,
@@ -481,116 +524,134 @@ impl<R: Read> std::io::Write for SameAs<R> {
     }
 }
 
-/// Whether the archive at `full` is, byte for byte, the kept one at `backup` with only the
-/// sub-files of `replace` stored as given (as member writes leave it): the kept archive
-/// rewritten that way, streamed against the archive, nothing written.
+/// Whether the top file at `full` is, byte for byte, the kept one (`backup`, opened) with only
+/// the members of `replace` stored as given (as member writes leave it): the kept file rewritten
+/// that way, streamed against the file, nothing written.
 fn only_these_differ(
     full: &Path,
-    backup: &Path,
-    replace: &BTreeMap<(usize, usize), Vec<u8>>,
+    backup: Top,
+    replace: &BTreeMap<String, Vec<u8>>,
 ) -> Result<bool, ArchiveError> {
-    let (mut rb, gb) = open(backup)?;
     let mut cmp = SameAs {
         other: BufReader::new(File::open(full)?),
         same: true,
         piece: Vec::new(),
     };
-    // a kept archive this writer cannot rewrite (overlapping slots) is not taken whole
-    if garc::rewrite(&mut rb, &gb, replace, &mut cmp).is_err() || !cmp.same {
+    // a kept file this writer cannot rewrite (overlapping slots) is not taken whole
+    if write_top(backup, replace, &mut cmp).is_err() || !cmp.same {
         return Ok(false);
     }
     let mut rest = [0u8; 1];
     Ok(cmp.other.read(&mut rest)? == 0)
 }
 
-/// Writes `bytes` (plain) as the member at `address`: packed again if the entry is LZ11, into its
-/// pack if it is a pack member. The first change of the archive keeps it as it was under
-/// [`ORIGINALS`]. False when the member holds these bytes already.
+/// Writes `bytes` (plain) as the member at `address`, at any depth: packed again where it was
+/// packed, rebuilt into every container above it. The first change of the top file keeps it as
+/// it was under [`ORIGINALS`]. False when the member holds these bytes already.
 pub fn write(root: &Path, address: &str, bytes: &[u8]) -> Result<bool, ArchiveError> {
     write_keeping(root, address, bytes, Keep::Original)
 }
 
-/// [`write`], keeping the archive's original as `keep` says.
+/// [`write`], keeping the top file's original as `keep` says.
 pub fn write_keeping(
     root: &Path,
     address: &str,
     bytes: &[u8],
     keep: Keep,
 ) -> Result<bool, ArchiveError> {
-    let a = parse(address)?;
-    let full = checked(root, &a.file)?;
-    drop_stale_kinds(root, &a.file);
-    kept(root, &a.file)?;
+    let p = member_path(address)?;
     if bytes.len() as u64 > MAX_MEMBER {
         return Err(refuse("the member would be larger than 64 MiB"));
     }
-    let (mut r, g) = open(&full)?;
-    let (plain, lz) = unpack(stored(&mut r, &g, &a)?)?;
-    let new = match a.member {
-        None => bytes.to_vec(),
-        Some(m) => with_member(&plain, m, bytes, &a)?,
-    };
-    // packing again may give other bytes for the same content: the content decides
-    if new == plain {
-        return Ok(false);
-    }
-    let new = repack(lz, new, "")?;
-    let replace = BTreeMap::from([((a.entry, a.sub), new)]);
-    rewrite_kept(root, &a.file, &full, r, &g, &replace, keep)?;
-    Ok(true)
+    let mut edit = Edit::default();
+    edit.set(&p.segments, bytes.to_vec());
+    Ok(write_edit(root, &p.file, &edit.members, keep)? > 0)
 }
 
-/// Puts the member at `address` back from the archive's one original ([`original_of`]: kept
-/// under [`ORIGINALS`] or as a tool's whole-file backup); once every sub-file of
-/// the archive equals the kept one, the kept archive itself goes back in place (byte for byte,
-/// padding included) and is no longer kept. False when nothing was kept or nothing changes.
+/// Makes `edits` (by segment of the top file `file`) in one rewrite of the file, keeping its
+/// original as `keep` says; how many of the top file's own members changed.
+fn write_edit(
+    root: &Path,
+    file: &str,
+    edits: &BTreeMap<String, Edit>,
+    keep: Keep,
+) -> Result<usize, ArchiveError> {
+    let full = checked(root, file)?;
+    drop_stale_kinds(root, file);
+    kept(root, file)?;
+    if edits.is_empty() {
+        return Ok(0);
+    }
+    let mut top = open_top(&full, file)?;
+    let replace =
+        container::apply_members(top.kind, &mut top.src, top.len, edits, 1, MAX_MEMBER, file)?;
+    if replace.is_empty() {
+        return Ok(0);
+    }
+    rewrite_kept(root, file, &full, top, &replace, keep)?;
+    Ok(replace.len())
+}
+
+/// Puts the member at `address` back from the top file's one original ([`original_of`]: kept
+/// under [`ORIGINALS`] or as a tool's whole-file backup), rebuilding every container above it
+/// and taking the original's bytes wherever a level comes out as it was. Once the file equals
+/// the kept one, the kept file itself goes back in place (byte for byte, padding included) and is
+/// no longer kept. False when nothing was kept or nothing changes.
 pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
-    let a = parse(address)?;
-    let full = checked(root, &a.file)?;
-    drop_stale_kinds(root, &a.file);
-    let Some(backup) = first_original(root, &a.file)? else {
+    let p = member_path(address)?;
+    let full = checked(root, &p.file)?;
+    drop_stale_kinds(root, &p.file);
+    let Some(backup) = first_original(root, &p.file)? else {
         return Ok(false);
     };
-    let (mut br, bg) = open(&backup)?;
-    let then_stored = stored(&mut br, &bg, &a)?;
-    drop(br);
-    let then_whole = then_stored.clone();
-    let (mut r, g) = open(&full)?;
-    let now_stored = stored(&mut r, &g, &a)?;
-    let new = match a.member {
-        None => then_stored,
-        Some(m) => {
-            let (then_plain, lz) = unpack(then_stored.clone())?;
-            let (now_plain, _) = unpack(now_stored.clone())?;
-            let rebuilt = with_member(&now_plain, m, member(&then_plain, m, &a)?, &a)?;
-            if rebuilt == then_plain {
-                then_stored
-            } else if rebuilt == now_plain {
-                now_stored.clone()
-            } else if let Some(w) = lz {
-                wrap::pack(w, rebuilt)
-            } else {
-                rebuilt
+    let (_, then) = open_levels(&backup, &p)?;
+    let (top, now) = open_levels(&full, &p)?;
+    let n = now.len();
+    let mut new = then[n - 1].stored.clone();
+    for i in (1..n).rev() {
+        let (holder_now, holder_then) = (&now[i - 1], &then[i - 1]);
+        let plain = if new == now[i].stored {
+            holder_now.plain.clone()
+        } else {
+            let replace = BTreeMap::from([(p.segments[i].clone(), new)]);
+            let mut out = Vec::new();
+            let inner = &mut Cursor::new(holder_now.plain.as_slice());
+            container::rebuild_within(now[i].kind, inner, &replace, &mut out, MAX_MEMBER)?;
+            out
+        };
+        new = if plain == holder_then.plain {
+            holder_then.stored.clone()
+        } else if plain == holder_now.plain {
+            holder_now.stored.clone()
+        } else {
+            // a rebuilt container never reads as packed: no refusal needed
+            match holder_now.wrap {
+                Some(w) => wrap::pack(w, plain),
+                None => plain,
             }
-        }
-    };
-    // the last change taken back: the kept archive goes back as it is, no rewrite needed. Only
-    // when the archive differs from it in this sub-file alone, as a member write makes it (a
-    // whole-file edit elsewhere, in padding or the header, stays)
-    let only = if now_stored == then_whole {
-        BTreeMap::new()
-    } else {
-        BTreeMap::from([((a.entry, a.sub), now_stored.clone())])
-    };
-    if new == then_whole && only_these_differ(&full, &backup, &only)? {
-        drop(r);
-        std::fs::rename(&backup, &full)?;
-        prune(root, &backup, &a.file);
-        return Ok(true);
+        };
     }
-    let changed = new != now_stored;
+    let (now_stored, then_stored) = (&now[0].stored, &then[0].stored);
+    // the last change taken back: the kept file goes back as it is, no rewrite needed. Only when
+    // the file differs from it in this member alone, as a member write makes it (a whole-file
+    // edit elsewhere, in padding or the header, stays)
+    if new == *then_stored {
+        let only = if now_stored == then_stored {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([(p.segments[0].clone(), now_stored.clone())])
+        };
+        if only_these_differ(&full, open_top(&backup, &p.file)?, &only)? {
+            drop(top);
+            std::fs::rename(&backup, &full)?;
+            prune(root, &backup, &p.file);
+            return Ok(true);
+        }
+    }
+    let changed = new != *now_stored;
     if changed {
-        rewrite_one(&full, r, &g, &a, new)?;
+        let replace = BTreeMap::from([(p.segments[0].clone(), new)]);
+        replace_file(&full, |w| write_top(top, &replace, w))?;
     }
     Ok(changed)
 }
@@ -610,35 +671,27 @@ pub fn restore_archive(root: &Path, file: &str) -> Result<bool, ArchiveError> {
     Ok(true)
 }
 
-/// Whether the member at `address` differs from the archive kept under [`ORIGINALS`]: its stored
-/// bytes, or for a pack member its range of the unpacked pack. False when nothing is kept.
+/// Whether the member at `address` differs from the top file's one original ([`original_of`]):
+/// its content, unpacked (packed anew, the same content can be other bytes). A member found on
+/// one side only has changed. False when nothing is kept.
 pub fn changed(root: &Path, address: &str) -> Result<bool, ArchiveError> {
-    let a = parse(address)?;
-    let full = checked(root, &a.file)?;
-    let Some(backup) = first_original(root, &a.file)? else {
+    let p = member_path(address)?;
+    let full = checked(root, &p.file)?;
+    let Some(backup) = first_original(root, &p.file)? else {
         return Ok(false);
     };
-    let sub = |path: &Path| -> Result<Option<Vec<u8>>, ArchiveError> {
-        let (mut r, g) = open(path)?;
-        if g.sub(a.entry, a.sub).is_none() {
-            return Ok(None);
-        }
-        stored(&mut r, &g, &a).map(Some)
+    // a member missing on a side (or not readable as the address says) is absent there; a
+    // fault reading the files is an error
+    let last = |path: &Path| match open_levels(path, &p) {
+        Ok((_, mut levels)) => Ok(levels.pop()),
+        Err(ArchiveError::Io(e)) => Err(ArchiveError::Io(e)),
+        Err(_) => Ok(None),
     };
-    let (now, then) = (sub(&full)?, sub(&backup)?);
-    let (Some(now), Some(then)) = (now, then) else {
-        return Ok(true);
-    };
-    match a.member {
-        // packed anew, the same content can be other bytes
-        None if now == then => Ok(false),
-        None => Ok(unpack(now)?.0 != unpack(then)?.0),
-        Some(m) => {
-            let (now, _) = unpack(now)?;
-            let (then, _) = unpack(then)?;
-            Ok(member(&now, m, &a).ok() != member(&then, m, &a).ok())
-        }
-    }
+    Ok(match (last(&full)?, last(&backup)?) {
+        (Some(now), Some(then)) => now.stored != then.stored && now.plain != then.plain,
+        (None, None) => false,
+        _ => true,
+    })
 }
 
 /// Whether the GARC `file` differs from the one kept under [`ORIGINALS`], compared in pieces
@@ -754,7 +807,7 @@ pub fn changes_until(
 }
 
 /// Writes the plain bytes of several sub-files of the GARC `file` at once (keyed by entry and
-/// sub-file): each packed again if it was LZ11, the archive rewritten once and kept once under
+/// sub-file): each packed again if it was packed, the archive rewritten once and kept once under
 /// [`ORIGINALS`] on its first change (as [`write`] does for one member). Sub-files that hold
 /// these bytes already are left as they are. Returns how many changed.
 pub fn write_many(
@@ -786,45 +839,51 @@ pub fn write_many_keeping(
     members: &BTreeMap<(usize, usize), BTreeMap<usize, Vec<u8>>>,
     keep: Keep,
 ) -> Result<usize, ArchiveError> {
-    let full = checked(root, file)?;
-    drop_stale_kinds(root, file);
-    kept(root, file)?;
-    let (mut r, g) = open(&full)?;
-    let mut stored_new = BTreeMap::new();
-    let keys: std::collections::BTreeSet<(usize, usize)> =
-        replace.keys().chain(members.keys()).copied().collect();
-    for (entry, sub) in keys {
-        let a = Address {
-            file: file.to_string(),
-            entry,
-            sub,
-            member: None,
-        };
-        let (plain, lz) = unpack(stored(&mut r, &g, &a)?)?;
-        let mut bytes = replace
-            .get(&(entry, sub))
-            .cloned()
-            .unwrap_or_else(|| plain.clone());
-        if let Some(ms) = members.get(&(entry, sub)) {
-            bytes = with_members(&bytes, ms, &a)?;
+    let mut edits: BTreeMap<String, Edit> = BTreeMap::new();
+    for (&(entry, sub), bytes) in replace {
+        edits
+            .entry(address::garc_segment(entry, sub))
+            .or_default()
+            .bytes = Some(bytes.clone());
+    }
+    for (&(entry, sub), ms) in members {
+        let edit = edits.entry(address::garc_segment(entry, sub)).or_default();
+        for (m, bytes) in ms {
+            edit.set(&[m.to_string()], bytes.clone());
         }
-        if bytes.len() as u64 > MAX_MEMBER {
+    }
+    write_edit(root, file, &edits, keep)
+}
+
+/// Writes the plain bytes of several members of one top file at once, each keyed by its full
+/// address (at any depth): every container on the way rebuilt once, the top file rewritten once
+/// and kept once under [`ORIGINALS`] on its first change, as `keep` says. Returns how many of the
+/// top file's own members changed; the addresses must share one top file.
+pub fn write_all(
+    root: &Path,
+    writes: &BTreeMap<String, Vec<u8>>,
+    keep: Keep,
+) -> Result<usize, ArchiveError> {
+    let mut file: Option<String> = None;
+    let mut edit = Edit::default();
+    for (at, bytes) in writes {
+        let p = member_path(at)?;
+        if file.as_ref().is_some_and(|f| *f != p.file) {
             return Err(refuse(format!(
-                "entry {} would be larger than 64 MiB",
-                address::format(&a)
+                "{at} is not in {}",
+                file.unwrap_or_default()
             )));
         }
-        if bytes == plain {
-            continue;
+        if bytes.len() as u64 > MAX_MEMBER {
+            return Err(refuse(format!("{at} would be larger than 64 MiB")));
         }
-        let new = repack(lz, bytes, &format!("{}: ", address::format(&a)))?;
-        stored_new.insert((entry, sub), new);
+        edit.set(&p.segments, bytes.clone());
+        file = Some(p.file);
     }
-    if stored_new.is_empty() {
-        return Ok(0);
+    match file {
+        Some(file) => write_edit(root, &file, &edit.members, keep),
+        None => Ok(0),
     }
-    rewrite_kept(root, file, &full, r, &g, &stored_new, keep)?;
-    Ok(stored_new.len())
 }
 
 fn starts_as_garc(path: &Path) -> bool {
@@ -878,7 +937,7 @@ fn same_range_until(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{garc_bytes, pack_bytes};
+    use crate::testing::{darc_bytes, garc_bytes, pack_bytes};
     use crate::{lz10, lz11};
 
     const GARC: &str = "0000/romfs/a/0/0/0";
@@ -1364,5 +1423,294 @@ mod tests {
         assert!(write_many(root, GARC, &lz).is_err());
         assert!(write_many(root, GARC, &BTreeMap::from([((9, 0), b"x".to_vec())])).is_err());
         assert_eq!(write_many(root, GARC, &BTreeMap::new()).unwrap(), 0);
+    }
+
+    /// Every file below `dir`, at any depth.
+    fn files_below(dir: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for e in entries.flatten() {
+            if e.file_type().unwrap().is_dir() {
+                out.extend(files_below(&e.path()));
+            } else {
+                out.push(e.path());
+            }
+        }
+        out
+    }
+
+    /// A project holding `bytes` as the GARC [`GARC`].
+    fn project_with(entries: &[Vec<crate::testing::SubSpec>]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let full = dir.path().join(GARC);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, garc_bytes(0x0400, 4, entries)).unwrap();
+        dir
+    }
+
+    /// A project holding `bytes` as the loose file `name` under its romfs.
+    fn loose(name: &str, bytes: &[u8]) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = format!("0000/romfs/{name}");
+        let full = dir.path().join(&file);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, bytes).unwrap();
+        (dir, file)
+    }
+
+    fn stored_sub(root: &Path, entry: usize) -> Vec<u8> {
+        let (mut r, g) = open(&root.join(GARC)).unwrap();
+        garc::read_sub(&mut r, &g, entry, 0).unwrap()
+    }
+
+    #[test]
+    fn nested_pack_reads_and_writes() {
+        let inner = pack_bytes(b"IN", 4, &[b"x", b"yy"]);
+        let outer = pack_bytes(b"PK", 4, &[b"a", &inner]);
+        let dir = project_with(&[vec![(0, outer.clone(), 0)]]);
+        let root = dir.path();
+        let before = std::fs::read(root.join(GARC)).unwrap();
+        assert!(is_member(root, &at("0000::1::1")));
+        assert_eq!(read(root, &at("0000::1")).unwrap(), inner);
+        assert_eq!(read(root, &at("0000::1::1")).unwrap(), b"yy\0\0");
+        assert!(
+            !write(root, &at("0000::1::1"), b"yy\0\0").unwrap(),
+            "no change"
+        );
+        assert!(write(root, &at("0000::1::1"), b"a longer member").unwrap());
+        assert_eq!(read(root, &at("0000::1::1")).unwrap(), b"a longer member\0");
+        assert_eq!(read(root, &at("0000::1::0")).unwrap(), b"x\0\0\0");
+        assert_eq!(read(root, &at("0000::0")).unwrap(), b"a\0\0\0");
+        let now = read(root, &at("0000")).unwrap();
+        let p = pack(&now).expect("the outer pack is whole");
+        assert!(pack(&now[p.members[1].clone()]).is_some(), "the inner too");
+        assert!(read(root, &at("0000::1::2")).is_err());
+        assert!(read(root, &at("0000::0::0")).is_err(), "no container there");
+        assert!(restore(root, &at("0000::1::1")).unwrap());
+        assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before);
+        assert!(!root.join(ORIGINALS).join(GARC).exists());
+    }
+
+    #[test]
+    fn lz11_pack_member_opens() {
+        // a 0x80 pack: the packed member carries up to 0x7F bytes of zeros after its stream
+        let inner = pack_bytes(b"IN", 4, &[b"p", b"q"]);
+        let outer = pack_bytes(b"PK", 0x80, &[b"first", &lz11::compress(&inner)]);
+        let dir = project_with(&[vec![(0, outer, 0)]]);
+        let root = dir.path();
+        assert_eq!(read(root, &at("0000::1")).unwrap(), inner);
+        assert_eq!(read(root, &at("0000::1::0")).unwrap(), b"p\0\0\0");
+        assert!(write(root, &at("0000::1::0"), b"changed").unwrap());
+        assert_eq!(read(root, &at("0000::1::0")).unwrap(), b"changed\0");
+        assert_eq!(read(root, &at("0000::1::1")).unwrap(), b"q\0\0\0");
+        let now = read(root, &at("0000")).unwrap();
+        let p = pack(&now).unwrap();
+        let member = &now[p.members[1].clone()];
+        assert_eq!(wrap::detect_padded(member, 0x80), Some(Wrap::Lz11));
+        assert_eq!(p.members[1].start % 0x80, 0, "alignment kept");
+        // a plain member never takes bytes that would read as packed
+        assert!(write(root, &at("0000::0"), &lz11::compress(b"sneaky sneaky")).is_err());
+    }
+
+    #[test]
+    fn three_levels_write_fixes_every_parent() {
+        let inner = pack_bytes(b"IN", 4, &[b"i0", b"i1"]);
+        let outer = pack_bytes(b"PK", 4, &[b"first", &literal_lz11(&inner), b"third"]);
+        let dir = project_with(&[
+            vec![(0, b"untouched".to_vec(), 0)],
+            vec![(0, literal_lz11(&outer), 0)],
+            vec![(0, b"tail".to_vec(), 0)],
+        ]);
+        let root = dir.path();
+        let before = std::fs::read(root.join(GARC)).unwrap();
+        let (e0, e2) = (stored_sub(root, 0), stored_sub(root, 2));
+        assert!(write(root, &at("0001::1::0"), b"a new inner member, longer").unwrap());
+        assert_eq!(files_below(&root.join(".citrus")).len(), 1, "one original");
+        assert_eq!(
+            read(root, &at("0001::1::0")).unwrap(),
+            b"a new inner member, longer\0\0"
+        );
+        assert_eq!(read(root, &at("0001::1::1")).unwrap(), b"i1\0\0");
+        assert_eq!(read(root, &at("0001::0")).unwrap(), b"first\0\0\0");
+        assert_eq!(read(root, &at("0001::2")).unwrap(), b"third\0\0\0");
+        // every parent's sizes and offsets read back; the others are the very bytes
+        assert_eq!(
+            (stored_sub(root, 0), stored_sub(root, 2)),
+            (e0.clone(), e2.clone())
+        );
+        let entry = stored_sub(root, 1);
+        assert!(lz11::is_lz11(&entry), "the entry packed again");
+        let outer_now = read(root, &at("0001")).unwrap();
+        let p = pack(&outer_now).expect("the pack's offsets end at its length");
+        assert_eq!(p.members.last().unwrap().end, outer_now.len());
+        assert_eq!(&outer_now[p.members[0].clone()], b"first\0\0\0");
+        assert!(
+            lz11::is_lz11(&outer_now[p.members[1].clone()]),
+            "the inner pack too"
+        );
+        // a second change under the same entry; restoring one rebuilds, the last puts all back
+        assert!(write(root, &at("0001::1::1"), b"second change").unwrap());
+        assert!(restore(root, &at("0001::1::0")).unwrap());
+        assert_eq!(read(root, &at("0001::1::0")).unwrap(), b"i0\0\0");
+        assert_eq!(
+            read(root, &at("0001::1::1")).unwrap(),
+            b"second change\0\0\0"
+        );
+        assert!(changed(root, &at("0001::1::1")).unwrap());
+        assert!(!changed(root, &at("0001::1::0")).unwrap());
+        assert_eq!(files_below(&root.join(".citrus")).len(), 1, "still kept");
+        assert!(restore(root, &at("0001::1::1")).unwrap());
+        assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before);
+        assert!(files_below(&root.join(".citrus")).is_empty());
+        assert!(!restore(root, &at("0001::1::1")).unwrap());
+    }
+
+    #[test]
+    fn depth_limit_and_self_containing_stop() {
+        // a DARC whose one file is the whole DARC: every level opens the same container
+        let mut darc = darc_bytes(&[("a", vec![7; 8])]);
+        let file = 0x1C + 12;
+        let len = darc.len() as u32;
+        darc[file + 4..file + 8].copy_from_slice(&0u32.to_le_bytes());
+        darc[file + 8..file + 12].copy_from_slice(&len.to_le_bytes());
+        let (dir, name) = loose("self.arc", &darc);
+        let root = dir.path();
+        let deep = |n: usize| format!("{name}{}", "::a".repeat(n));
+        assert_eq!(read(root, &deep(8)).unwrap(), darc);
+        for err in [
+            read(root, &deep(9)).unwrap_err(),
+            write(root, &deep(9), b"x").unwrap_err(),
+            restore(root, &deep(9)).unwrap_err(),
+            changed(root, &deep(9)).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("deeper than 8 levels"), "{err}");
+        }
+        let nine = BTreeMap::from([(deep(9), b"x".to_vec())]);
+        assert!(write_all(root, &nine, Keep::Original).is_err());
+        assert_eq!(std::fs::read(root.join(&name)).unwrap(), darc);
+    }
+
+    #[test]
+    fn old_garc_addresses_still_work() {
+        let dir = project();
+        let root = dir.path();
+        for a in ["0001", "1", "0001::2", "0002.1", "0002.0", "0001::2::0"] {
+            assert!(is_member(root, &at(a)), "{a}");
+        }
+        assert_eq!(
+            read(root, &at("1")).unwrap(),
+            read(root, &at("0001")).unwrap()
+        );
+        assert_eq!(read(root, &at("0002.0")).unwrap(), b"sub zero");
+        assert_eq!(read(root, &at("01::02")).unwrap(), b"third\0\0\0");
+        assert!(write(root, &at("2.1"), b"changed").unwrap());
+        assert_eq!(read(root, &at("0002.1")).unwrap(), b"changed");
+        assert!(changed(root, &at("0002.1")).unwrap());
+        assert!(restore(root, &at("0002.1")).unwrap());
+        assert!(!root.join(ORIGINALS).join(GARC).exists());
+    }
+
+    #[test]
+    fn darc_addresses_unchanged() {
+        let darc = darc_bytes(&[
+            ("message/b.msbt", b"MsgStdBn text".to_vec()),
+            ("c.bin", vec![3; 9]),
+        ]);
+        let packed = lz11::compress(&darc);
+        let (dir, file) = loose("a_LZ.bin.en", &packed);
+        let root = dir.path();
+        let at = format!("{file}::message/b.msbt");
+        let p = address::split(&at).unwrap();
+        assert_eq!(
+            (p.file.as_str(), p.segments.as_slice()),
+            (file.as_str(), &["message/b.msbt".to_string()][..])
+        );
+        assert_eq!(address::join(&p), at);
+        assert_eq!(address::top(&at), file);
+        assert!(
+            !is_member(root, &at),
+            "Text and Texture walk DARCs themselves"
+        );
+        assert_eq!(read(root, &at).unwrap(), b"MsgStdBn text");
+        assert!(write(root, &at, b"MsgStdBn a longer text").unwrap());
+        assert!(
+            lz11::is_lz11(&std::fs::read(root.join(&file)).unwrap()),
+            "packed again"
+        );
+        assert_eq!(read(root, &at).unwrap(), b"MsgStdBn a longer text");
+        assert_eq!(read(root, &format!("{file}::c.bin")).unwrap(), vec![3; 9]);
+        assert_eq!(
+            std::fs::read(root.join(ORIGINALS).join(&file)).unwrap(),
+            packed
+        );
+        assert!(restore(root, &at).unwrap());
+        assert_eq!(std::fs::read(root.join(&file)).unwrap(), packed);
+        assert!(files_below(&root.join(".citrus")).is_empty());
+    }
+
+    #[test]
+    fn one_original_per_top_file() {
+        let dir = project();
+        let root = dir.path();
+        let before = std::fs::read(root.join(GARC)).unwrap();
+        assert!(write(root, &at("0001::1"), b"one").unwrap());
+        assert!(write(root, &at("0000"), b"two").unwrap());
+        let all = BTreeMap::from([
+            (at("0001::2"), b"three".to_vec()),
+            (at("0002.1"), b"four".to_vec()),
+            (at("0002"), b"sub zero".to_vec()),
+        ]);
+        assert_eq!(write_all(root, &all, Keep::Original).unwrap(), 2);
+        assert_eq!(read(root, &at("0001::2")).unwrap(), b"three\0\0\0");
+        assert_eq!(read(root, &at("0002.1")).unwrap(), b"four");
+        let kept = files_below(&root.join(".citrus"));
+        assert_eq!(kept, [root.join(ORIGINALS).join(GARC)]);
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), before);
+        let other = BTreeMap::from([
+            (at("0000"), b"x".to_vec()),
+            ("other::0000".into(), b"y".to_vec()),
+        ]);
+        assert!(
+            write_all(root, &other, Keep::Original).is_err(),
+            "one top file"
+        );
+    }
+
+    #[test]
+    fn segment_named_like_a_number_stays_a_name() {
+        let darc = darc_bytes(&[
+            ("12", b"twelve".to_vec()),
+            ("0012", b"zero twelve".to_vec()),
+        ]);
+        let dir = project_with(&[vec![(0, darc, 0)]]);
+        let root = dir.path();
+        assert_eq!(read(root, &at("0000::0012")).unwrap(), b"zero twelve");
+        assert_eq!(read(root, &at("0000::12")).unwrap(), b"twelve");
+        assert!(read(root, &at("0000::012")).is_err());
+        assert!(write(root, &at("0000::0012"), b"changed, and longer").unwrap());
+        assert_eq!(
+            read(root, &at("0000::0012")).unwrap(),
+            b"changed, and longer"
+        );
+        assert_eq!(read(root, &at("0000::12")).unwrap(), b"twelve");
+    }
+
+    #[test]
+    fn name_with_double_colon_not_addressable() {
+        let darc = darc_bytes(&[
+            ("a::b.bin", b"hidden".to_vec()),
+            ("c.bin", b"seen".to_vec()),
+        ]);
+        let (dir, file) = loose("x.arc", &darc);
+        let root = dir.path();
+        let listed =
+            container::list(Kind::Darc, &mut Cursor::new(&darc), darc.len() as u64).unwrap();
+        assert_eq!(listed[0].segment, "a::b.bin");
+        assert!(!listed[0].is_addressable());
+        assert!(listed[1].is_addressable());
+        assert!(read(root, &format!("{file}::a::b.bin")).is_err());
+        assert_eq!(read(root, &format!("{file}::c.bin")).unwrap(), b"seen");
     }
 }

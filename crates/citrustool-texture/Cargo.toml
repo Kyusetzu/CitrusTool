@@ -8,7 +8,7 @@ description = "CitrusTool-Texture: game textures (CGFX, BCLIM, DARC, LZ11) for C
 
 [features]
 # synthetic files for other crates' tests
-test-support = []
+test-support = ["citrustool-archive/test-support"]
 
 [dependencies]
 citrustool-archive.workspace = true

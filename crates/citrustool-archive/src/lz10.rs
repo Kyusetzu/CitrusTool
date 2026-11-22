@@ -95,6 +95,12 @@ pub fn is_whole(b: &[u8]) -> bool {
         })
 }
 
+/// Checks the whole stream without making the output (nothing is allocated); the number of input
+/// bytes it takes.
+pub fn validate(b: &[u8]) -> Result<usize, LzError> {
+    run(b, usize::MAX, None)
+}
+
 /// The decompressed bytes.
 pub fn decompress(b: &[u8]) -> Result<Vec<u8>, LzError> {
     let mut out = Vec::new();

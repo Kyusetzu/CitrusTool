@@ -38,6 +38,16 @@ fn table_end(count: usize) -> usize {
     4 + 4 * (count + 1)
 }
 
+/// How many first bytes of a pack [`pack_head`] needs (its offset table), from its first four;
+/// `None` when they are no pack's start.
+pub fn head_len(head: &[u8]) -> Option<usize> {
+    let b = head.get(..4)?;
+    if !b[..2].iter().all(u8::is_ascii_uppercase) {
+        return None;
+    }
+    Some(table_end(usize::from(u16::from_le_bytes([b[2], b[3]]))))
+}
+
 /// `b` read as a pack, or `None` when it is not one (anything not fitting the layout exactly).
 pub fn pack(b: &[u8]) -> Option<Pack> {
     pack_head(b, b.len())
