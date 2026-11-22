@@ -152,7 +152,14 @@ fn unpack_within(
     }
     b.budget.take(n, at)?;
     match wrap::unpack(w, stored) {
-        Ok(plain) => Ok((Some(w), Some(plain))),
+        Ok(plain) if plain.len() as u64 == n => Ok((Some(w), Some(plain))),
+        Ok(_) => {
+            b.budget.give(n);
+            Err(ArchiveError::format(
+                WHAT,
+                format!("{at} unpacks to a size its header does not give"),
+            ))
+        }
         Err(e) => {
             b.budget.give(n);
             Err(e)

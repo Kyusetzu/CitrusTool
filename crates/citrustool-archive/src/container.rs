@@ -374,9 +374,7 @@ pub fn lookup(
         let g = garc::read_tables(src)?;
         let mut out = Vec::with_capacity(segments.len());
         for &segment in segments {
-            let (e, k) = address::garc_entry(segment)
-                .filter(|&(e, k)| g.sub(e, k).is_some())
-                .ok_or_else(|| missing(segment))?;
+            let (e, k) = address::garc_entry(segment).ok_or_else(|| missing(segment))?;
             let s = g.sub(e, k).ok_or_else(|| missing(segment))?;
             let start = g.data_offset() + s.start;
             out.push(Member {
