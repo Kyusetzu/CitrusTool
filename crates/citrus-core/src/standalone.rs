@@ -93,6 +93,7 @@ pub fn verify_exefs<S: ReadAt + ?Sized>(
         signatures: Vec::new(),
         hashes: Vec::new(),
         findings: Vec::new(),
+        notes: Vec::new(),
     };
     for (name, _, good) in exefs_checks(source, cancel)? {
         let region = format!("ExeFS {name}");
@@ -204,6 +205,7 @@ pub fn verify_romfs_file<S: ReadAt + ?Sized>(
         signatures: Vec::new(),
         hashes: Vec::new(),
         findings: Vec::new(),
+        notes: Vec::new(),
     };
     let tree = match kind {
         FileKind::Ivfc => match verify_ivfc(source, cancel) {
@@ -339,6 +341,7 @@ pub fn verify_firm<S: ReadAt + ?Sized>(
         }],
         hashes: Vec::new(),
         findings: Vec::new(),
+        notes: Vec::new(),
     };
     match firm_checks(source, cancel) {
         Ok(checks) => {
@@ -412,6 +415,7 @@ pub fn verify_crr<S: ReadAt + ?Sized>(source: &S) -> Result<VerifyReport, ReadEr
         signatures: Vec::new(),
         hashes: Vec::new(),
         findings: Vec::new(),
+        notes: Vec::new(),
     };
     match crr_signatures(&bytes) {
         Ok(checks) => report.signatures.extend(checks),

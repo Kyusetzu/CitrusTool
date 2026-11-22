@@ -50,6 +50,8 @@ pub struct VerifyReport {
     /// Every hash checked, with its outcome; `Locked` ones could not be checked for lack of keys.
     pub hashes: Vec<(String, CheckOutcome)>,
     pub findings: Vec<Finding>,
+    /// What the file holds beyond its known parts, for information: notes never fail it.
+    pub notes: Vec<String>,
 }
 
 impl VerifyReport {
@@ -87,6 +89,7 @@ pub fn verify_cia<S: ReadAt>(
         signatures: Vec::new(),
         hashes: Vec::new(),
         findings: Vec::new(),
+        notes: Vec::new(),
     };
     let finding = |report: &mut VerifyReport, kind, message: String| {
         report.findings.push(Finding { kind, message })
@@ -296,6 +299,7 @@ pub fn verify_ncch<S: ReadAt>(
         signatures: Vec::new(),
         hashes: Vec::new(),
         findings: Vec::new(),
+        notes: Vec::new(),
     };
     verify_ncch_into(&mut report, "NCCH", "", ncch, cancel)?;
     let mut signatures = check_ncch_signatures("", Ok(ncch))?;
@@ -315,6 +319,7 @@ pub fn verify_cci<S: ReadAt>(
         signatures: Vec::new(),
         hashes: Vec::new(),
         findings: Vec::new(),
+        notes: Vec::new(),
     };
     let consistency = |report: &mut VerifyReport, message: String| {
         report.findings.push(Finding {
@@ -360,6 +365,12 @@ pub fn verify_cci<S: ReadAt>(
             kind: FindingKind::Structure,
             message: format!("the CCI's {region} ({bytes} bytes) is not all {fill:#04x}"),
         });
+    }
+    if let Some(tail) = cci.tail(fill, cancel)? {
+        report.notes.push(format!(
+            "data after the last partition ({} bytes)",
+            tail.end - tail.start
+        ));
     }
     for partition in cci.partitions() {
         let name = format!("partition {}", partition.index);
@@ -561,16 +572,42 @@ mod tests {
 
     #[test]
     fn mixed_fill_is_a_structure_finding() {
-        let mut image = build_cci(&CciSpec::sample(&dummy_keys()));
-        let at = image.len() - 0x10;
-        image[at] = 0x00;
+        let mut spec = CciSpec::sample(&dummy_keys());
+        spec.gap_blocks = 1;
+        let mut image = build_cci(&spec);
+        image[0x4000] = 0x00;
         let report = cci_report(&image);
         assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
         assert_eq!(report.findings[0].kind, FindingKind::Structure);
         assert!(
-            report.findings[0].message.contains("tail"),
+            report.findings[0]
+                .message
+                .contains("gap before partition 0"),
             "{:?}",
             report.findings
+        );
+    }
+
+    #[test]
+    fn verify_reports_the_tail() {
+        let mut image = build_cci(&CciSpec::sample(&dummy_keys()));
+        let used = crate::reader::CciReader::open(&image[..])
+            .unwrap()
+            .header()
+            .used_end();
+        let tail = image.len() as u64 - used;
+        let at = image.len() - 0x10;
+        image[at] = 0x00;
+        let report = cci_report(&image);
+        assert!(report.ok(), "{:?}", report.findings);
+        assert_eq!(
+            report.notes,
+            [format!("data after the last partition ({tail} bytes)")]
+        );
+        assert!(
+            cci_report(&build_cci(&CciSpec::sample(&dummy_keys())))
+                .notes
+                .is_empty()
         );
     }
 

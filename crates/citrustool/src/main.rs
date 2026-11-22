@@ -75,6 +75,9 @@ enum Command {
         /// What to build: the project's own kind, or (for a CCI or NCCH project) an installable CIA
         #[arg(long = "as", value_enum, default_value = "same", value_name = "KIND")]
         as_kind: BuildAs,
+        /// Write a CCI's data after the last partition (cci-tail.bin) as blank fill instead
+        #[arg(long)]
+        drop_cci_tail: bool,
     },
     /// Export a project's changes as a Luma3DS game-patching folder (luma/titles/<TitleID>/), or
     /// put them straight into AzaharPlus, onto an SD card or onto a 3DS
@@ -1789,6 +1792,7 @@ fn main() -> ExitCode {
             no_crypto,
             keep_crypto,
             as_kind,
+            drop_cci_tail,
         } => build_cmd::run_build(
             &project,
             &output,
@@ -1800,6 +1804,7 @@ fn main() -> ExitCode {
                 keep_crypto,
                 as_cia: as_kind == BuildAs::Cia,
                 as_cci: as_kind == BuildAs::Cci,
+                drop_cci_tail,
             },
         ),
         Command::Verify { file, keys } => verify_cmd::run_verify(&file, keys.as_deref()),

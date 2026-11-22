@@ -92,9 +92,16 @@ pub struct Manifest {
 pub struct CciPart {
     /// `.citrus/cci/header.bin`: the whole 0x4000-byte header (it holds key material).
     pub header: Blob,
-    /// The byte every gap and the tail consist of (0xFF for retail images).
+    /// The byte every gap and a blank tail consist of (0xFF for retail images).
     pub fill: u8,
+    /// [`CCI_TAIL_FILE`]: the bytes after the last partition, present only when they are not all
+    /// `fill`. It starts where the last partition ends and runs to the end of the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<Blob>,
 }
+
+/// The project file that keeps a CCI's non-blank tail.
+pub const CCI_TAIL_FILE: &str = "cci-tail.bin";
 
 /// The kind of file a project was extracted from and builds back into.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -655,6 +662,9 @@ impl LoadedProject {
         let mut seen = Seen::new();
         if let Some(cci) = &manifest.cci {
             check_blob(&mut seen, root, &cci.header, cancel)?;
+            if let Some(tail) = &cci.tail {
+                check_blob(&mut seen, root, tail, cancel)?;
+            }
         }
         if let Some(cia) = &manifest.cia {
             for blob in [
@@ -1322,6 +1332,7 @@ mod tests {
                 sha256: "ab".repeat(32),
             },
             fill: 0xFF,
+            tail: None,
         });
         manifest
     }
@@ -1358,7 +1369,11 @@ mod tests {
             Manifest::from_toml(&std::fs::read_to_string(root.join(MANIFEST)).unwrap()).unwrap();
         let header = manifest.cia.take().unwrap().header;
         manifest.container = Container::Cci;
-        manifest.cci = Some(CciPart { header, fill: 0xFF });
+        manifest.cci = Some(CciPart {
+            header,
+            fill: 0xFF,
+            tail: None,
+        });
         manifest.content[1].index = 8;
         manifest.content[1].folder = "0008".into();
         with_manifest(&root, &manifest);

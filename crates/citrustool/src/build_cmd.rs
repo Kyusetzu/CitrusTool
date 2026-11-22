@@ -28,6 +28,8 @@ pub struct BuildOptions {
     pub as_cia: bool,
     /// Build a CIA project of a game as a CCI instead of a CIA.
     pub as_cci: bool,
+    /// Write a CCI project's kept tail as the fill byte instead.
+    pub drop_cci_tail: bool,
 }
 
 /// Verifies the CIA or NCCH just built at `output`. A cancel now still exits as cancelled, but
@@ -84,13 +86,26 @@ pub(crate) fn build_outcome(
 ) -> Result<(String, Option<anyhow::Error>)> {
     let loaded = LoadedProject::load(project, cancel)?;
     note_ignored(&loaded);
+    if options.drop_cci_tail && loaded.manifest.container != Container::Cci {
+        bail!("--drop-cci-tail needs a CCI project");
+    }
+    // a CIA holds partitions only, so --as cia leaves the tail out anyway
+    let drops_tail = options.drop_cci_tail
+        && !options.as_cia
+        && loaded
+            .manifest
+            .cci
+            .as_ref()
+            .is_some_and(|cci| cci.tail.is_some());
     let mode = if options.no_crypto || (!loaded.is_unchanged() && !options.keep_crypto) {
         Some(CryptoMode::NoCrypto)
-    } else if loaded.is_unchanged() {
+    } else if loaded.is_unchanged() && !drops_tail {
         None
     } else {
         Some(CryptoMode::KeepCrypto)
     };
+    // an unchanged project rebuilt without its tail needs only the keys its NCCHs need
+    let unchanged_without_tail = drops_tail && loaded.is_unchanged() && !options.no_crypto;
 
     // An unencrypted build needs no keys: without a usable key file it is still built.
     let OptionalKeys {
@@ -100,8 +115,8 @@ pub(crate) fn build_outcome(
         keys,
         match mode {
             Some(CryptoMode::NoCrypto) => false,
-            Some(CryptoMode::KeepCrypto) => true,
-            None => loaded.needs_keys(),
+            Some(CryptoMode::KeepCrypto) if !unchanged_without_tail => true,
+            _ => loaded.needs_keys(),
         },
         if mode.is_none() {
             "the project is not encrypted, so the build needs none"
@@ -142,9 +157,16 @@ pub(crate) fn build_outcome(
         (Container::Cci, None) => {
             build_cci_file(&loaded, &key_set, output, &inputs, force, cancel)?
         }
-        (Container::Cci, Some(mode)) => {
-            build_modified_cci_file(&loaded, mode, &key_set, output, &inputs, force, cancel)?
-        }
+        (Container::Cci, Some(mode)) => build_modified_cci_file(
+            &loaded,
+            mode,
+            options.drop_cci_tail,
+            &key_set,
+            output,
+            &inputs,
+            force,
+            cancel,
+        )?,
     };
     let mut out = String::new();
     let crypto = |mode: CryptoMode| match mode {
@@ -183,6 +205,12 @@ pub(crate) fn build_outcome(
                     output.display(),
                     summary.bytes,
                     crypto(mode.expect("only identical builds have no mode"))
+                )?;
+            }
+            if drops_tail {
+                writeln!(
+                    out,
+                    "the data after the last partition is left out (--drop-cci-tail)"
                 )?;
             }
             if !summary.broken_signatures.is_empty() {

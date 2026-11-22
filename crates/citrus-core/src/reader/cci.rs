@@ -77,44 +77,62 @@ impl<S: ReadAt> CciReader<S> {
         Ok(byte[0])
     }
 
-    /// The first gap (`"gap before partition N"`) or the tail (`"tail"`) that is not entirely
-    /// `fill`, with its length in bytes; `None` when every one is.
+    /// The first gap between partitions (`"gap before partition N"`) that is not entirely `fill`,
+    /// with its length in bytes; `None` when every one is. The tail is not a gap: see
+    /// [`CciReader::tail`].
     pub fn bad_fill(&self, fill: u8, cancel: &Cancel) -> Result<Option<(String, u64)>, ReadError> {
         let used = self.header.used_end();
         let partitions = self.partitions();
-        let mut buf = vec![0u8; CHUNK_LEN];
-        for gap in self.gaps()? {
-            let mut at = gap.start;
-            while at < gap.end {
-                if cancel.is_cancelled() {
-                    return Err(ReadError::Io {
-                        what: "CCI",
-                        source: io::Error::new(io::ErrorKind::Interrupted, "cancelled"),
-                    });
-                }
-                let n = (gap.end - at).min(CHUNK_LEN as u64) as usize;
-                self.source
-                    .read_exact_at(at, &mut buf[..n])
-                    .map_err(|source| ReadError::Io {
-                        what: "CCI",
-                        source,
-                    })?;
-                if buf[..n].iter().any(|&b| b != fill) {
-                    let region = if gap.start >= used {
-                        "tail".to_string()
-                    } else {
-                        let next = partitions
-                            .iter()
-                            .find(|p| p.offset == gap.end)
-                            .map_or(0, |p| p.index);
-                        format!("gap before partition {next}")
-                    };
-                    return Ok(Some((region, gap.end - gap.start)));
-                }
-                at += n as u64;
+        for gap in self.gaps()?.into_iter().filter(|gap| gap.start < used) {
+            if !self.all_fill(&gap, fill, cancel)? {
+                let next = partitions
+                    .iter()
+                    .find(|p| p.offset == gap.end)
+                    .map_or(0, |p| p.index);
+                return Ok(Some((
+                    format!("gap before partition {next}"),
+                    gap.end - gap.start,
+                )));
             }
         }
         Ok(None)
+    }
+
+    /// The bytes after the last partition when they are not entirely `fill` (data a build must
+    /// keep); `None` for a trimmed image or a blank tail.
+    pub fn tail(&self, fill: u8, cancel: &Cancel) -> Result<Option<Range<u64>>, ReadError> {
+        let tail = self.header.used_end().min(self.source.len())..self.source.len();
+        if tail.is_empty() || self.all_fill(&tail, fill, cancel)? {
+            Ok(None)
+        } else {
+            Ok(Some(tail))
+        }
+    }
+
+    /// Whether every byte of `range` is `fill`.
+    fn all_fill(&self, range: &Range<u64>, fill: u8, cancel: &Cancel) -> Result<bool, ReadError> {
+        let mut buf = vec![0u8; CHUNK_LEN];
+        let mut at = range.start;
+        while at < range.end {
+            if cancel.is_cancelled() {
+                return Err(ReadError::Io {
+                    what: "CCI",
+                    source: io::Error::new(io::ErrorKind::Interrupted, "cancelled"),
+                });
+            }
+            let n = (range.end - at).min(CHUNK_LEN as u64) as usize;
+            self.source
+                .read_exact_at(at, &mut buf[..n])
+                .map_err(|source| ReadError::Io {
+                    what: "CCI",
+                    source,
+                })?;
+            if buf[..n].iter().any(|&b| b != fill) {
+                return Ok(false);
+            }
+            at += n as u64;
+        }
+        Ok(true)
     }
 
     /// Every byte range of `[0x4000, file length)` that no partition covers.

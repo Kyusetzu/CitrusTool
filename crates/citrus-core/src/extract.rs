@@ -19,13 +19,13 @@ use crate::formats::exheader::ExHeader;
 use crate::formats::ivfc::MASTER_HASH_OFFSET;
 use crate::formats::ncsd::CCI_HEADER_LEN;
 use crate::formats::romfs::{MAX_ROMFS_META, RomFsHeader, RomFsTree};
-use crate::io::{CHUNK_LEN, ReadAt, copy_range, read_bounded};
+use crate::io::{CHUNK_LEN, ReadAt, Window, copy_range, read_bounded};
 use crate::keys::{KeyName, KeySet};
 use crate::output::{Cancel, DirWriter, OutputError};
 use crate::project::{
-    Blob, CciPart, CiaPart, Container, ContentPart, ExeFsFilePart, ExeFsPart, MANIFEST, Manifest,
-    NcchPart, RomFsFilePart, RomFsIndex, RomFsPart, SCHEMA, Source, content_folder,
-    exefs_file_name, gaps,
+    Blob, CCI_TAIL_FILE, CciPart, CiaPart, Container, ContentPart, ExeFsFilePart, ExeFsPart,
+    MANIFEST, Manifest, NcchPart, RomFsFilePart, RomFsIndex, RomFsPart, SCHEMA, Source,
+    content_folder, exefs_file_name, gaps,
 };
 use crate::reader::cia::{CERT_CHAIN_CAP, META_CAP, TICKET_CAP, TMD_CAP};
 use crate::reader::ivfc::{MAX_HASH_LEVEL, verify_ivfc};
@@ -416,8 +416,9 @@ pub fn extract_ncch_file<S: ReadAt>(
 }
 
 /// Extracts the game card image `cci` into a project at `target`: the 0x4000-byte header as a
-/// blob, every partition as a content (folder = partition index). Every gap and the tail must
-/// consist of the fill byte (the byte at 0x1500), which the build restores.
+/// blob, every partition as a content (folder = partition index). Every gap between partitions
+/// must consist of the fill byte (the byte at 0x1500), which the build restores; a tail that is
+/// not all fill goes to [`CCI_TAIL_FILE`] as it is.
 pub fn extract_cci<S: ReadAt>(
     cci: &CciReader<S>,
     keys: &KeySet,
@@ -442,19 +443,21 @@ pub fn extract_cci<S: ReadAt>(
     let source = cci.source();
     let header = read_bounded(source, 0, CCI_HEADER_LEN, CCI_HEADER_LEN, "CCI header")?;
     let fill = cci.fill_byte()?;
-    if let Some((region, bytes)) = cci.bad_fill(fill, cancel).map_err(|err| {
+    let cancelled = |err: ReadError| {
         if cancel.is_cancelled() {
             ExtractError::Cancelled
         } else {
             err.into()
         }
-    })? {
+    };
+    if let Some((region, bytes)) = cci.bad_fill(fill, cancel).map_err(cancelled)? {
         return Err(ExtractError::CciFill {
             region,
             bytes,
             fill,
         });
     }
+    let tail = cci.tail(fill, cancel).map_err(cancelled)?;
     let source_sha = hash_range(source, 0, source.len(), cancel)?;
     let mut out = Out {
         writer: DirWriter::create(target, inputs, force)?,
@@ -484,6 +487,13 @@ pub fn extract_cci<S: ReadAt>(
         .map_err(|err| in_partition(partition.index, err))?;
         contents.push(part);
     }
+    let tail = match tail {
+        Some(range) => Some(out.copy_blob(
+            CCI_TAIL_FILE,
+            &Window::new(source, range.start, range.end - range.start, "CCI tail")?,
+        )?),
+        None => None,
+    };
     out.dir("patches")?;
     let manifest = Manifest {
         schema: SCHEMA,
@@ -498,6 +508,7 @@ pub fn extract_cci<S: ReadAt>(
         cci: Some(CciPart {
             header: header_blob,
             fill,
+            tail,
         }),
         content: contents,
     };
@@ -1112,19 +1123,44 @@ mod tests {
     }
 
     #[test]
-    fn mixed_fill_is_refused() {
+    fn cci_tail_kept_on_extract() {
         let keys = dummy_keys();
         let mut image = build_cci(&CciSpec::sample(&keys));
-        let reader = CciReader::open(&image[..]).unwrap();
-        let used = reader.header().used_end();
-        let tail = image.len() as u64 - used;
+        let used = CciReader::open(&image[..]).unwrap().header().used_end() as usize;
+        let at = image.len() - 0x10;
+        image[at] = 0x00;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("p");
+        run_cci(&image, &keys, &target).unwrap();
+        assert!(std::fs::read(target.join(CCI_TAIL_FILE)).unwrap() == image[used..]);
+        let manifest =
+            Manifest::from_toml(&std::fs::read_to_string(target.join(MANIFEST)).unwrap()).unwrap();
+        let cci = manifest.cci.unwrap();
+        assert_eq!(cci.tail.unwrap().file, CCI_TAIL_FILE);
+        // a blank tail is not kept
+        let blank = build_cci(&CciSpec::sample(&keys));
+        let other = dir.path().join("q");
+        run_cci(&blank, &keys, &other).unwrap();
+        assert!(!other.join(CCI_TAIL_FILE).exists());
+        let text = std::fs::read_to_string(other.join(MANIFEST)).unwrap();
+        assert!(!text.contains("tail"), "{text}");
+    }
+
+    #[test]
+    fn gap_still_refused() {
+        let keys = dummy_keys();
+        let mut spec = CciSpec::sample(&keys);
+        spec.gap_blocks = 1;
+        let mut image = build_cci(&spec);
+        let offset = CciReader::open(&image[..]).unwrap().partitions()[1].offset as usize;
+        image[offset - 0x10] = 0x00;
         let at = image.len() - 0x10;
         image[at] = 0x00;
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("p");
         let err = run_cci(&image, &keys, &target).unwrap_err();
         assert!(
-            matches!(&err, ExtractError::CciFill { region, bytes, fill: 0xFF } if region == "tail" && *bytes == tail),
+            matches!(&err, ExtractError::CciFill { region, bytes: 0x200, fill: 0xFF } if region == "gap before partition 1"),
             "{err:?}"
         );
         assert!(!target.exists());

@@ -316,6 +316,7 @@ impl BuildRequest {
             keep_crypto: self.mode == BuildMode::KeepCrypto,
             as_cia: self.kind == BuildKind::Cia,
             as_cci: self.kind == BuildKind::Cci,
+            drop_cci_tail: false,
         }
     }
 

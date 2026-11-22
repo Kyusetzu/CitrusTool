@@ -246,3 +246,39 @@ fn as_cci_on_a_cci_project_is_refused() {
     .failure()
     .stderr(predicate::str::contains("--as cci needs a CIA project"));
 }
+
+#[test]
+fn drop_cci_tail_writes_blank_fill() {
+    let setup = setup();
+    let mut image = fs::read(&setup.cci).unwrap();
+    let tail_start = image.len() - 0x10;
+    image[tail_start..].fill(0x5A);
+    fs::write(&setup.cci, &image).unwrap();
+    let project = extract(&setup);
+    assert!(project.join("cci-tail.bin").is_file());
+    let kept = setup.dir.path().join("kept.3ds");
+    run(&setup, &["build".as_ref(), &project, "-o".as_ref(), &kept])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("identical to the source"))
+        .stdout(predicate::str::contains("data after the last partition"));
+    assert!(fs::read(&kept).unwrap() == image);
+    let dropped = setup.dir.path().join("dropped.3ds");
+    run(
+        &setup,
+        &[
+            "build".as_ref(),
+            &project,
+            "-o".as_ref(),
+            &dropped,
+            "--drop-cci-tail".as_ref(),
+        ],
+    )
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("left out (--drop-cci-tail)"))
+    .stdout(predicate::str::contains("Notes").not());
+    let built = fs::read(&dropped).unwrap();
+    assert_eq!(built.len(), image.len());
+    assert!(built[tail_start..].iter().all(|&b| b == 0xFF));
+}

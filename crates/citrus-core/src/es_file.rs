@@ -68,6 +68,7 @@ pub fn verify_es_file<S: ReadAt + ?Sized>(
         signatures: Vec::new(),
         hashes: Vec::new(),
         findings: Vec::new(),
+        notes: Vec::new(),
     };
     let finding = |report: &mut VerifyReport, kind, message: String| {
         report.findings.push(Finding { kind, message })

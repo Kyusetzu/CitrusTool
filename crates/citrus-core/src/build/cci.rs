@@ -5,7 +5,7 @@ use std::path::Path;
 use super::modified::{self, CryptoMode};
 use super::{
     BuildError, BuildSummary, Stop, broken_ncch_signatures, build_ncch_image, is_inside,
-    ncch_suspects, read_all, read_error, write_image,
+    ncch_suspects, open_lazy, read_all, read_error, write_image,
 };
 use crate::formats::ncsd::{CCI_HEADER_LEN, NcsdHeader, patch_ncsd_layout};
 use crate::io::{Composite, ReadAt, Repeat, Segment};
@@ -55,14 +55,33 @@ fn require_every_partition(project: &LoadedProject, ncsd: &NcsdHeader) -> Result
     Ok(())
 }
 
+/// A piece of the image: its offset, its size and its bytes.
+type Part = (u64, u64, Box<dyn ReadAt + Send>);
+
+/// The kept tail of `cci` as a part at `start` (where the source's last partition ended), or
+/// `None` when the source had a blank tail or none.
+fn tail_part(
+    project: &LoadedProject,
+    cci: &CciPart,
+    start: u64,
+) -> Result<Option<Part>, BuildError> {
+    let Some(blob) = &cci.tail else {
+        return Ok(None);
+    };
+    let tail = open_lazy(&project.root, &blob.file)?;
+    let len = tail.len();
+    if start.checked_add(len) != Some(project.manifest.source.size) {
+        return Err(BuildError::Manifest(format!(
+            "{} does not run from the last partition to the end of the source",
+            blob.file
+        )));
+    }
+    Ok(Some((start, len, Box::new(tail))))
+}
+
 /// The image of `len` bytes: `header` at 0, each `(offset, image)` in place, `fill` everywhere
 /// else (a partition's own padding inside its block stays zero).
-fn compose(
-    len: u64,
-    header: Vec<u8>,
-    parts: Vec<(u64, u64, Box<dyn ReadAt + Send>)>,
-    fill: u8,
-) -> Result<Composite, BuildError> {
+fn compose(len: u64, header: Vec<u8>, parts: Vec<Part>, fill: u8) -> Result<Composite, BuildError> {
     let mut spans = Vec::with_capacity(parts.len() + 1);
     spans.push(0..CCI_HEADER_LEN);
     spans.extend(parts.iter().map(|(offset, size, _)| *offset..offset + size));
@@ -123,6 +142,7 @@ pub fn build_cci_file(
             "the source size is smaller than the CCI's partitions".to_string(),
         ));
     }
+    parts.extend(tail_part(project, cci, ncsd.used_end())?);
     let image = compose(size, header, parts, cci.fill)?;
     let expected = project.manifest.source.sha256.clone();
     let bytes = super::write_image(&image, target, inputs, force, cancel, &mut |hash| {
@@ -161,10 +181,14 @@ pub fn build_cci_file(
 /// Builds the changed CCI `project` (or, with `NoCrypto`, an unencrypted copy of an unchanged
 /// one) at `target`. Partitions keep their offsets unless the one before now reaches them; the
 /// result must fit the media and, on Card2, end before the card's save area. A trimmed source
-/// gives a trimmed output, a full one is padded with the fill byte to its original size.
+/// gives a trimmed output, a full one is padded with the fill byte to its original size. A kept
+/// tail stays where it was, so the partitions must still end before it; `drop_tail` writes the
+/// fill byte there instead.
+#[allow(clippy::too_many_arguments)]
 pub fn build_modified_cci_file(
     project: &LoadedProject,
     mode: CryptoMode,
+    drop_tail: bool,
     keys: &KeySet,
     target: &Path,
     inputs: &[&Path],
@@ -257,6 +281,19 @@ pub fn build_modified_cci_file(
     if header[0x100..0x200] != original[0x100..0x200] {
         broken.insert(0, "NCSD header".to_string());
     }
+    let tail = if drop_tail {
+        None
+    } else {
+        tail_part(project, cci, ncsd.used_end())?
+    };
+    if let Some((start, _, _)) = &tail
+        && used > *start
+    {
+        return Err(BuildError::Invalid(format!(
+            "the modified title ends at {used:#x}, past the CCI's tail data at {start:#x}; build with --drop-cci-tail to leave the tail out"
+        )));
+    }
+    parts.extend(tail);
     let trimmed = project.manifest.source.size == ncsd.used_end();
     let size = if trimmed {
         used

@@ -1609,7 +1609,11 @@ mod tests {
 
     /// Writes the CCI of `spec` and extracts it into `<dir>/project`; returns the image too.
     fn extracted_cci(spec: &CciSpec) -> (tempfile::TempDir, Vec<u8>, PathBuf) {
-        let image = build_cci(spec);
+        extracted_cci_image(build_cci(spec))
+    }
+
+    /// Extracts the CCI `image` into `<dir>/project`; returns the image too.
+    fn extracted_cci_image(image: Vec<u8>) -> (tempfile::TempDir, Vec<u8>, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
         crate::extract::extract_cci(
@@ -1630,9 +1634,19 @@ mod tests {
         target: &std::path::Path,
         mode: CryptoMode,
     ) -> Result<BuildSummary, BuildError> {
+        build_cci_modified_tail(root, target, mode, false)
+    }
+
+    fn build_cci_modified_tail(
+        root: &std::path::Path,
+        target: &std::path::Path,
+        mode: CryptoMode,
+        drop_tail: bool,
+    ) -> Result<BuildSummary, BuildError> {
         build_modified_cci_file(
             &load_project(root),
             mode,
+            drop_tail,
             &KeySet::new(),
             target,
             &[],
@@ -1663,6 +1677,94 @@ mod tests {
                 "trimmed: {trimmed}"
             );
         }
+    }
+
+    /// The sample CCI with data in the last 0x10 bytes of its tail, and where the tail starts.
+    fn cci_with_tail() -> (Vec<u8>, usize) {
+        let mut image = build_cci(&CciSpec::sample(&dummy_keys()));
+        let used = NcsdHeader::parse(&image[..0x4000]).unwrap().used_end() as usize;
+        let at = image.len() - 0x10;
+        image[at..].fill(0x5A);
+        (image, used)
+    }
+
+    #[test]
+    fn unchanged_build_with_tail_is_identical() {
+        let (dir, image, root) = extracted_cci_image(cci_with_tail().0);
+        let target = dir.path().join("rebuilt.3ds");
+        let summary = build_cci_file(
+            &load_project(&root),
+            &dummy_keys(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert!(summary.identical);
+        assert!(std::fs::read(&target).unwrap() == image);
+        // a tail that no longer matches the manifest stops the build at load
+        std::fs::write(root.join(crate::project::CCI_TAIL_FILE), b"x").unwrap();
+        assert!(LoadedProject::load(&root, &Cancel::default()).is_err());
+    }
+
+    #[test]
+    fn changed_build_keeps_the_tail() {
+        let (image, used) = cci_with_tail();
+        let (dir, _image, root) = extracted_cci_image(image.clone());
+        let target = dir.path().join("plain.3ds");
+        build_cci_modified(&root, &target, CryptoMode::NoCrypto).unwrap();
+        let built = std::fs::read(&target).unwrap();
+        assert_eq!(built.len(), image.len());
+        assert!(built[used..] == image[used..]);
+        assert!(cci_all_good(&target));
+    }
+
+    #[test]
+    fn drop_cci_tail_flag() {
+        let (image, used) = cci_with_tail();
+        let (dir, _image, root) = extracted_cci_image(image.clone());
+        for mode in [CryptoMode::KeepCrypto, CryptoMode::NoCrypto] {
+            let target = dir.path().join(format!("{mode:?}.3ds"));
+            build_modified_cci_file(
+                &load_project(&root),
+                mode,
+                true,
+                &dummy_keys(),
+                &target,
+                &[],
+                false,
+                &Cancel::default(),
+            )
+            .unwrap();
+            let built = std::fs::read(&target).unwrap();
+            assert_eq!(built.len(), image.len());
+            assert!(built[used..].iter().all(|&b| b == 0xFF), "{mode:?}");
+            if mode == CryptoMode::KeepCrypto {
+                assert!(built[..used] == image[..used]);
+            }
+        }
+    }
+
+    #[test]
+    fn grown_partitions_do_not_overwrite_the_tail() {
+        let (image, used) = cci_with_tail();
+        let (dir, _image, root) = extracted_cci_image(image);
+        // the image ends right after the last partition's data: a bigger file needs more room
+        let romfs = root.join("0007/romfs");
+        let file = std::fs::read_dir(&romfs)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::write(&file, vec![0u8; 0x8000]).unwrap();
+        let target = dir.path().join("grown.3ds");
+        let err = build_cci_modified(&root, &target, CryptoMode::NoCrypto).unwrap_err();
+        assert!(err.to_string().contains("--drop-cci-tail"), "{err}");
+        assert!(!target.exists());
+        build_cci_modified_tail(&root, &target, CryptoMode::NoCrypto, true).unwrap();
+        assert!(std::fs::metadata(&target).unwrap().len() > used as u64);
     }
 
     fn cci_all_good(path: &std::path::Path) -> bool {

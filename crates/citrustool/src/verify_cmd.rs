@@ -46,7 +46,7 @@ pub(crate) fn verify_parts(
     Ok((render_report(&report), failure, summary))
 }
 
-/// The text report: signatures, hashes, findings, then the result line. A check row is the object
+/// The text report: signatures, hashes, findings, notes, then the result line. A check row is the object
 /// padded to 32 columns, two spaces and the status, so even a long object stays apart from it.
 pub fn render_report(report: &VerifyReport) -> String {
     let mut out = String::from("Signatures\n");
@@ -61,6 +61,12 @@ pub fn render_report(report: &VerifyReport) -> String {
         out += "Problems\n";
         for finding in &report.findings {
             out += &format!("  {}: {}\n", finding.kind, finding.message);
+        }
+    }
+    if !report.notes.is_empty() {
+        out += "Notes\n";
+        for note in &report.notes {
+            out += &format!("  {note}\n");
         }
     }
     if report.ok() && report.skipped() > 0 {
@@ -90,6 +96,7 @@ mod tests {
             )],
             signatures: Vec::new(),
             findings: Vec::new(),
+            notes: Vec::new(),
         };
         let text = render_report(&report);
         assert!(
@@ -100,6 +107,7 @@ mod tests {
             hashes: vec![("content 0".to_string(), CheckOutcome::Good)],
             signatures: Vec::new(),
             findings: Vec::new(),
+            notes: Vec::new(),
         };
         // short objects keep the status in the column the CLI always used
         assert!(render_report(&short).contains(&format!("  {:<34}good", "content 0")));
