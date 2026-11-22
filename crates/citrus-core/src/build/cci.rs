@@ -292,8 +292,8 @@ pub fn build_cci_file(
 /// one) at `target`. Partitions keep their offsets unless the one before now reaches them; the
 /// result must fit the media and, on Card2, end before the card's save area. A trimmed source
 /// gives a trimmed output, a full one is padded with the fill byte to its original size. A kept
-/// tail stays where it was, so the partitions must still end before it; `options.drop_tail` writes the
-/// fill byte there instead.
+/// tail stays where it was, so the partitions must still end before it; `options.drop_tail`
+/// writes the fill byte there instead.
 pub fn build_modified_cci_file(
     project: &LoadedProject,
     options: CciBuildOptions,
