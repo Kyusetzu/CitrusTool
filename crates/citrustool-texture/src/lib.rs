@@ -68,6 +68,12 @@ impl From<citrustool_archive::lz10::LzError> for TextureError {
     }
 }
 
+impl From<citrustool_archive::yaz0::Yaz0Error> for TextureError {
+    fn from(e: citrustool_archive::yaz0::Yaz0Error) -> TextureError {
+        TextureError::format("Yaz0", e.0)
+    }
+}
+
 impl From<citrustool_archive::lz11::Lz11Error> for TextureError {
     fn from(e: citrustool_archive::lz11::Lz11Error) -> TextureError {
         TextureError::format("LZ11", e.0)

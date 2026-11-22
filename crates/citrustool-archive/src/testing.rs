@@ -225,3 +225,83 @@ pub fn darc_bytes(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
     }
     b
 }
+
+/// A SARC (hash multiplier 0x65) of `files` (name, bytes), little- or big-endian: nodes sorted by
+/// hash, names in the SFNT on 4-byte steps, the data and each file on `align`. A name starting
+/// with `#` is stored nameless, hashed as the rest of it.
+pub fn sarc_bytes(big: bool, step: usize, files: &[(&str, &[u8])]) -> Vec<u8> {
+    let put16 = |b: &mut Vec<u8>, v: u16| {
+        b.extend(if big {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        })
+    };
+    let put32 = |b: &mut Vec<u8>, v: u32| {
+        b.extend(if big {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        })
+    };
+    let hash = |name: &[u8]| {
+        name.iter().fold(0u32, |h, &c| {
+            h.wrapping_mul(0x65).wrapping_add(c as i8 as u32)
+        })
+    };
+    let mut nodes: Vec<(u32, Option<&str>, &[u8])> = files
+        .iter()
+        .map(|&(name, data)| match name.strip_prefix('#') {
+            Some(rest) => (hash(rest.as_bytes()), None, data),
+            None => (hash(name.as_bytes()), Some(name), data),
+        })
+        .collect();
+    nodes.sort_by_key(|n| n.0);
+    let mut names = Vec::new();
+    let mut attrs = Vec::new();
+    for (_, name, _) in &nodes {
+        attrs.push(match name {
+            Some(name) => {
+                let at = names.len() as u32 / 4;
+                names.extend(name.as_bytes());
+                names.push(0);
+                names.resize(align(names.len(), 4), 0);
+                0x0100_0000 | at
+            }
+            None => 0,
+        });
+    }
+    let prefix = 0x14 + 0xC + 16 * nodes.len() + 8 + names.len();
+    let data_off = align(prefix, step);
+    let mut data = Vec::new();
+    let mut ranges = Vec::new();
+    for (_, _, bytes) in &nodes {
+        data.resize(align(data_off + data.len(), step) - data_off, 0);
+        ranges.push((data.len() as u32, (data.len() + bytes.len()) as u32));
+        data.extend(*bytes);
+    }
+    let mut b = b"SARC".to_vec();
+    put16(&mut b, 0x14);
+    b.extend(if big { [0xFE, 0xFF] } else { [0xFF, 0xFE] });
+    put32(&mut b, (data_off + data.len()) as u32);
+    put32(&mut b, data_off as u32);
+    put16(&mut b, 0x0100);
+    put16(&mut b, 0);
+    b.extend(b"SFAT");
+    put16(&mut b, 0xC);
+    put16(&mut b, nodes.len() as u16);
+    put32(&mut b, 0x65);
+    for (k, (h, _, _)) in nodes.iter().enumerate() {
+        put32(&mut b, *h);
+        put32(&mut b, attrs[k]);
+        put32(&mut b, ranges[k].0);
+        put32(&mut b, ranges[k].1);
+    }
+    b.extend(b"SFNT");
+    put16(&mut b, 8);
+    put16(&mut b, 0);
+    b.extend(names);
+    b.resize(data_off, 0);
+    b.extend(data);
+    b
+}

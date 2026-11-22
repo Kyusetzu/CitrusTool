@@ -1,17 +1,18 @@
-//! LZ10 and LZ11, shared with the other tools in `citrustool-archive`; this module keeps texture's
-//! names and its error type. A file the classifiers judged packed (its unpacked start holds a
-//! known magic) is unpacked with the codec its type byte names, and packed again with it.
+//! LZ10, LZ11 and Yaz0, shared with the other tools in `citrustool-archive`; this module keeps
+//! texture's names and its error type. A file the classifiers judged packed (its unpacked start
+//! holds a known magic) is unpacked with the codec its type byte names, and packed again with it.
 
-use citrustool_archive::{lz10, wrap};
+use citrustool_archive::{lz10, wrap, yaz0};
 
 use crate::TextureError;
 
 pub use citrustool_archive::lz11::{Lz11Error, again, compress, is_lz11, packed_name};
 
-/// The decompressed bytes: LZ10 for a type byte of 0x10, LZ11 otherwise.
+/// The decompressed bytes: LZ10 for a type byte of 0x10, Yaz0 for its magic, LZ11 otherwise.
 pub fn decompress(b: &[u8]) -> Result<Vec<u8>, TextureError> {
     Ok(match wrap::by_type(b) {
         Some(wrap::Wrap::Lz10) => lz10::decompress(b)?,
+        Some(wrap::Wrap::Yaz0) => yaz0::decompress(b)?,
         _ => citrustool_archive::lz11::decompress(b)?,
     })
 }
@@ -21,6 +22,7 @@ pub fn decompress(b: &[u8]) -> Result<Vec<u8>, TextureError> {
 pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, TextureError> {
     Ok(match wrap::by_type(b) {
         Some(wrap::Wrap::Lz10) => lz10::decompress_prefix(b, limit)?,
+        Some(wrap::Wrap::Yaz0) => yaz0::decompress_prefix(b, limit)?,
         _ => citrustool_archive::lz11::decompress_prefix(b, limit)?,
     })
 }

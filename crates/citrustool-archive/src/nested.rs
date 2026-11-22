@@ -409,21 +409,27 @@ fn apply(
     if *new == *plain {
         return Ok(None);
     }
-    store(wrap, new.into_owned(), padding, b, at).map(Some)
+    store(wrap, stored, new.into_owned(), padding, b, at).map(Some)
 }
 
-/// Plain bytes stored the way `wrap` says: packed again if they were packed. A plain member must
+/// Plain bytes stored the way `wrap` says: packed again if they were packed, keeping the header
+/// bytes of `original` (the old stored bytes) the codec keeps. A plain member must
 /// read back as written, so bytes that would read as packed (with the container's `padding`) are
 /// refused for it.
 fn store(
     wrap: Option<Wrap>,
+    original: &[u8],
     plain: Vec<u8>,
     padding: usize,
     b: &Bounds,
     at: &str,
 ) -> Result<Vec<u8>, ArchiveError> {
     match wrap {
-        Some(w) => wrap::pack_with(w, plain, b.progress),
+        Some(w) => Ok(wrap::keep_header(
+            w,
+            original,
+            wrap::pack_with(w, plain, b.progress)?,
+        )),
         None => match container::member_wrap(padding, &plain) {
             Some(w) => Err(ArchiveError::format(
                 WHAT,

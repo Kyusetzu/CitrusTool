@@ -1,4 +1,4 @@
-//! One container model over GARC, Game Freak packs and DARC (SARC and NARC follow): each lists
+//! One container model over GARC, Game Freak packs, DARC and SARC (NARC follows): each lists
 //! its members, reads one and rebuilds itself with some of them replaced, keeping every other
 //! member's bytes, order, gaps and padding. An unchanged container rebuilds byte-identical.
 //!
@@ -10,7 +10,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use crate::wrap::{self, Wrap};
-use crate::{ArchiveError, address, darc, garc, pack};
+use crate::{ArchiveError, address, darc, garc, pack, sarc};
 
 const WHAT: &str = "container";
 
@@ -19,7 +19,6 @@ const WHAT: &str = "container";
 pub enum Kind {
     Garc,
     Pack,
-    /// Read from Task 5 on; [`detect`] does not return it yet.
     Sarc,
     /// Read from Task 6 on; [`detect`] does not return it yet.
     Narc,
@@ -42,7 +41,8 @@ impl Kind {
 /// One member of a container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
-    /// The member as an address writes it: `0012`/`0012.1` (GARC), `3` (pack), its path (DARC).
+    /// The member as an address writes it: `0012`/`0012.1` (GARC), `3` (pack), its path (DARC,
+    /// SARC; a nameless SARC member `#` and its hash in 8 hex digits).
     pub segment: String,
     /// Its stored bytes in the container (absolute offsets); a pack member's range carries its
     /// trailing padding.
@@ -76,7 +76,8 @@ pub const MAX_DEPTH: usize = 8;
 pub const HEAD: usize = 4 + 4 * 0x10000;
 
 /// The container whose first bytes are `head` and whose whole length is `len`, if it is one: GARC
-/// and DARC by their magic (DARC with its byte-order mark), a pack by a table that fits it exactly
+/// and DARC by their magic (DARC with its byte-order mark), SARC by its magic, byte-order mark and
+/// SFAT ([`sarc::is_sarc`]), a pack by a table that fits it exactly
 /// (`head` must hold the table: up to [`HEAD`] bytes, or the whole file).
 pub fn detect(head: &[u8], len: u64) -> Option<Kind> {
     if head.starts_with(b"CRAG") {
@@ -84,6 +85,9 @@ pub fn detect(head: &[u8], len: u64) -> Option<Kind> {
     }
     if head.starts_with(b"darc") && head.get(4..6) == Some(&[0xFF, 0xFE][..]) {
         return Some(Kind::Darc);
+    }
+    if sarc::is_sarc(head) {
+        return Some(Kind::Sarc);
     }
     let len = usize::try_from(len).ok()?;
     pack::pack_head(head, len).map(|_| Kind::Pack)
@@ -130,7 +134,7 @@ fn read_all(kind: Kind, r: &mut (impl Read + Seek), max: u64) -> Result<Vec<u8>,
 
 /// The members of the container `kind` read from `r` (`len` bytes long). Only the header and
 /// tables are read; GARC sub-files come in entry order, pack members in index order, DARC files
-/// in table order.
+/// in table order, SARC files in SFAT (hash) order.
 pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Member>, ArchiveError> {
     let first = |r: &mut _, n: u64| read_range(r, 0..n.min(len));
     match kind {
@@ -179,13 +183,28 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                 })
                 .collect())
         }
-        Kind::Sarc | Kind::Narc => Err(unsupported(kind)),
+        Kind::Sarc => {
+            let bad = || ArchiveError::format("SARC", "no SARC header");
+            let n = sarc::head_len(&first(r, sarc::HEADER as u64)?).ok_or_else(bad)?;
+            let head = first(r, n.min(sarc::MAX_HEAD) as u64)?;
+            let whole = usize::try_from(len).map_err(|_| bad())?;
+            let s = sarc::read_head(&head, whole)?;
+            Ok(s.nodes
+                .iter()
+                .map(|n| Member {
+                    segment: n.segment(),
+                    range: s.range(n),
+                    name: n.shown_name(),
+                })
+                .collect())
+        }
+        Kind::Narc => Err(unsupported(kind)),
     }
 }
 
 /// The member of `members` (as [`list`] gave them for `kind`) that `segment` names: a GARC
 /// segment by its entry and sub-file (`12`, `0012` and `0012.0` name the same), a pack's by its
-/// index, a DARC's by its exact path.
+/// index, a DARC's by its exact path, a SARC's by its exact name or a `#` hash in any case.
 pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a Member> {
     match kind {
         Kind::Garc => {
@@ -202,14 +221,18 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
         Kind::Narc if members.iter().all(|m| m.name.is_none()) => {
             members.get(address::number(segment)?)
         }
-        Kind::Darc | Kind::Sarc | Kind::Narc => members.iter().find(|m| m.segment == segment),
+        Kind::Sarc => members.iter().find(|m| m.segment == segment).or_else(|| {
+            let want = sarc::hash_segment(sarc::segment_hash(segment)?);
+            members.iter().find(|m| m.segment == want)
+        }),
+        Kind::Darc | Kind::Narc => members.iter().find(|m| m.segment == segment),
     }
 }
 
 /// The stored bytes of `m` (a member [`list`] gave for `kind`) from `r`.
 pub fn read(kind: Kind, r: &mut (impl Read + Seek), m: &Member) -> Result<Vec<u8>, ArchiveError> {
     match kind {
-        Kind::Sarc | Kind::Narc => Err(unsupported(kind)),
+        Kind::Narc => Err(unsupported(kind)),
         _ => read_range(r, m.range.clone()),
     }
 }
@@ -249,8 +272,9 @@ impl<W: Write> Write for Limited<'_, W> {
 }
 
 /// [`rebuild`], refused when the result would be larger than `max`. A GARC streams its untouched
-/// data from `src`; a pack or DARC (at most `max` bytes) is read whole. A pack's size is checked
-/// before it is built. A key naming no member is an error.
+/// data from `src`; a pack, DARC or SARC (at most `max` bytes) is read whole. A pack's size is
+/// checked before it is built. A key naming no member is an error (a new SARC member is added by
+/// [`sarc::rebuild`]).
 pub fn rebuild_within(
     kind: Kind,
     src: &mut (impl Read + Seek),
@@ -318,7 +342,16 @@ pub fn rebuild_within(
             out.write_all(&b)?;
             Ok(())
         }
-        Kind::Sarc | Kind::Narc => Err(unsupported(kind)),
+        Kind::Sarc => {
+            let b = read_all(kind, src, max)?;
+            let new = sarc::rebuild(&b, replace, &BTreeMap::new())?;
+            if new.len() as u64 > max {
+                return Err(too_large(max));
+            }
+            out.write_all(&new)?;
+            Ok(())
+        }
+        Kind::Narc => Err(unsupported(kind)),
     }
 }
 
@@ -400,7 +433,7 @@ pub fn lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{darc_bytes, garc_bytes, pack_bytes};
+    use crate::testing::{darc_bytes, garc_bytes, pack_bytes, sarc_bytes};
     use std::io::Cursor;
 
     fn listed(kind: Kind, b: &[u8]) -> Vec<Member> {
@@ -434,6 +467,10 @@ mod tests {
             (
                 Kind::Darc,
                 darc_bytes(&[("x/0012", vec![1; 5]), ("12", vec![2; 7])]),
+            ),
+            (
+                Kind::Sarc,
+                sarc_bytes(true, 4, &[("x/0012", &[1; 5]), ("12", &[2; 7])]),
             ),
         ]
     }

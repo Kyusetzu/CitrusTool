@@ -131,9 +131,9 @@ pub fn detect(path: &Path) -> Option<FileKind> {
     loose_packed(&head, len).or_else(|| detect_bytes(name, &head, &tail, len))
 }
 
-/// The kind of a loose LZ10- or LZ11-packed file of `len` bytes starting with `head`, whatever
-/// its name: what its unpacked start is, marked with the codec ("MSBT, LZ10"). None when the head
-/// is no packed start or what it unpacks to is not known; the name then decides ("LZ").
+/// The kind of a loose LZ10-, LZ11- or Yaz0-packed file of `len` bytes starting with `head`,
+/// whatever its name: what its unpacked start is, marked with the codec ("MSBT, LZ10"). None when
+/// the head is no packed start or what it unpacks to is not known; the name then decides ("LZ").
 fn loose_packed(head: &[u8], len: u64) -> Option<FileKind> {
     let len = usize::try_from(len).ok()?;
     // a stream makes at least 8 bytes of 9 stored: a cut head makes that much for sure
@@ -143,8 +143,7 @@ fn loose_packed(head: &[u8], len: u64) -> Option<FileKind> {
         (head.len() * 8 / 9).saturating_sub(16)
     };
     let (wrap, plain) = citrustool_archive::wrap::head(head, len, limit)?;
-    let short = u32_at(head, 0)? >> 8;
-    let size = if short == 0 { u32_at(head, 4)? } else { short };
+    let size = u32::try_from(citrustool_archive::wrap::plain_len(head)?).ok()?;
     // the tail only when the head unpacked to the whole file
     let tail = if plain.len() == size as usize {
         &plain[plain.len().saturating_sub(TAIL as usize)..]
@@ -491,13 +490,7 @@ fn darc(head: &[u8]) -> FileKind {
 /// nodes whose attribute holds the name offset / 4 when bit 24 is set, then SFNT with the names.
 /// None without the mark or the SFAT. The names are read for a little-endian SARC only.
 fn sarc(head: &[u8]) -> Option<FileKind> {
-    let header = match head.get(4..8)? {
-        [a, b, 0xFF, 0xFE] => u16::from_le_bytes([*a, *b]),
-        [a, b, 0xFE, 0xFF] => u16::from_be_bytes([*a, *b]),
-        _ => return None,
-    };
-    let sfat = usize::from(header);
-    if head.get(sfat..sfat + 4)? != b"SFAT" {
+    if !citrustool_archive::sarc::is_sarc(head) {
         return None;
     }
     if head[6] == 0xFE {
