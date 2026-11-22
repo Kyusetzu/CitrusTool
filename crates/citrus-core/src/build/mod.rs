@@ -5,7 +5,7 @@ mod cci;
 mod convert;
 pub mod modified;
 
-pub use cci::{build_cci_file, build_modified_cci_file};
+pub use cci::{CciBuildOptions, build_cci_file, build_modified_cci_file};
 pub use convert::{build_cci_from_cia_project, build_cia_from_project};
 pub use modified::CryptoMode;
 
@@ -73,6 +73,10 @@ pub enum BuildError {
     Unreadable { path: String, source: io::Error },
     #[error("{} lies inside the project; write the output somewhere else", .target.display())]
     TargetInsideProject { target: std::path::PathBuf },
+    #[error(
+        "the changed partitions would overwrite the data after the last partition ({bytes} bytes); build with --drop-cci-tail to leave it out"
+    )]
+    TailInTheWay { bytes: u64 },
     #[error("cancelled")]
     Cancelled,
 }
@@ -1645,8 +1649,7 @@ mod tests {
     ) -> Result<BuildSummary, BuildError> {
         build_modified_cci_file(
             &load_project(root),
-            mode,
-            drop_tail,
+            CciBuildOptions { mode, drop_tail },
             &KeySet::new(),
             target,
             &[],
@@ -1664,6 +1667,7 @@ mod tests {
             let target = dir.path().join("rebuilt.3ds");
             let summary = build_cci_file(
                 &load_project(&root),
+                false,
                 &dummy_keys(),
                 &target,
                 &[],
@@ -1694,6 +1698,7 @@ mod tests {
         let target = dir.path().join("rebuilt.3ds");
         let summary = build_cci_file(
             &load_project(&root),
+            false,
             &dummy_keys(),
             &target,
             &[],
@@ -1728,8 +1733,10 @@ mod tests {
             let target = dir.path().join(format!("{mode:?}.3ds"));
             build_modified_cci_file(
                 &load_project(&root),
-                mode,
-                true,
+                CciBuildOptions {
+                    mode,
+                    drop_tail: true,
+                },
                 &dummy_keys(),
                 &target,
                 &[],
@@ -1747,8 +1754,55 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_build_drops_the_tail_behind_the_gate() {
+        let (image, used) = cci_with_tail();
+        let (dir, _image, root) = extracted_cci_image(image.clone());
+        let target = dir.path().join("dropped.3ds");
+        let summary = build_cci_file(
+            &load_project(&root),
+            true,
+            &dummy_keys(),
+            &target,
+            &[],
+            false,
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert!(!summary.identical);
+        let built = std::fs::read(&target).unwrap();
+        assert_eq!(built.len(), image.len());
+        assert!(built[..used] == image[..used]);
+        assert!(built[used..].iter().all(|&b| b == 0xFF));
+        // a partition that does not rebuild like the original is refused, as without the flag
+        let x = |slot| crate::keys::KeyName::Slot {
+            slot,
+            kind: crate::keys::KeyKind::X,
+        };
+        let mut wrong = dummy_keys();
+        wrong
+            .insert(x(0x2C), crate::keys::AesKey::from_bytes([0x99; 16]))
+            .unwrap();
+        let other = dir.path().join("wrong.3ds");
+        let result = build_cci_file(
+            &load_project(&root),
+            true,
+            &wrong,
+            &other,
+            &[],
+            false,
+            &Cancel::default(),
+        );
+        assert!(
+            matches!(result, Err(BuildError::WrongKeys { ref what, .. }) if what == "partition 0"),
+            "{result:?}"
+        );
+        assert!(!other.exists());
+    }
+
+    #[test]
     fn grown_partitions_do_not_overwrite_the_tail() {
         let (image, used) = cci_with_tail();
+        let image_len = image.len();
         let (dir, _image, root) = extracted_cci_image(image);
         // the image ends right after the last partition's data: a bigger file needs more room
         let romfs = root.join("0007/romfs");
@@ -1761,6 +1815,11 @@ mod tests {
         std::fs::write(&file, vec![0u8; 0x8000]).unwrap();
         let target = dir.path().join("grown.3ds");
         let err = build_cci_modified(&root, &target, CryptoMode::NoCrypto).unwrap_err();
+        let tail = image_len as u64 - used as u64;
+        assert!(
+            matches!(err, BuildError::TailInTheWay { bytes } if bytes == tail),
+            "{err:?}"
+        );
         assert!(err.to_string().contains("--drop-cci-tail"), "{err}");
         assert!(!target.exists());
         build_cci_modified_tail(&root, &target, CryptoMode::NoCrypto, true).unwrap();
@@ -1849,6 +1908,7 @@ mod tests {
         let project = load_project(&root);
         let identical = build_cci_file(
             &project,
+            false,
             &dummy_keys(),
             &target,
             &[],

@@ -647,9 +647,12 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
     let built = state.built.clone();
     let console_set = state.settings.console.is_some();
     let targets = state.targets.clone();
+    let ask = state.drop_tail_here().cloned();
     let mut chosen_target = None;
     let mut run = false;
     let mut send = false;
+    let mut answer = None;
+    let mut output_changed = false;
     let Some(Form::Build(request)) = &mut state.form else {
         return;
     };
@@ -679,6 +682,7 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
                 let (changed, entered) = output_row(ui, p, &mut request.output, &browse_dir, true);
                 request.edited |= changed;
                 run |= entered;
+                output_changed |= changed;
                 ui.label("");
                 ui.checkbox(&mut request.replace, "Replace if it exists");
                 ui.end_row();
@@ -689,8 +693,34 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
         egui::CollapsingHeader::new(RichText::new("Advanced").color(p.on_surface_variant))
             .id_salt("build-advanced")
             .show(ui, |ui| advanced(ui, p, request));
+        if let Some(ask) = &ask {
+            ui.add_space(10.0);
+            Frame::new()
+                .fill(p.container)
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Leave the extra data out?")
+                            .color(p.warn)
+                            .family(FontFamily::Name(MEDIUM.into())),
+                    );
+                    ui.add(egui::Label::new(ask.text()).wrap());
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(filled(p, "Build without it")).clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.add(outlined(p, "Cancel")).clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+        }
         ui.add_space(8.0);
-        if primary_button(ui, p, "Build", "Build the project (Ctrl+Enter)", idle) {
+        let ready = idle && ask.is_none();
+        if primary_button(ui, p, "Build", "Build the project (Ctrl+Enter)", ready) {
             run = true;
         }
         // the build's result, or "Created" right after New project made this project
@@ -711,7 +741,16 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
     if send {
         state.choose_action(QuickAction::Send);
     }
-    if run {
+    if output_changed {
+        // the question was about the old output
+        state.drop_tail_ask = None;
+    }
+    match answer {
+        Some(true) => state.build_without_tail(),
+        Some(false) => state.cancel_drop_tail(),
+        None => {}
+    }
+    if run && state.drop_tail_here().is_none() {
         state.run_form();
     }
 }

@@ -426,7 +426,10 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
     if std::mem::take(&mut state.popups_stale) {
         egui::Popup::close_all(ui.ctx());
     }
-    let blocked = state.sheet.is_some() || state.menu_open || state.confirm.is_some();
+    let blocked = state.sheet.is_some()
+        || state.menu_open
+        || state.confirm.is_some()
+        || state.drop_tail_ask.is_some();
     // Esc answers the undo question with Cancel (the mod question keeps its own buttons)
     if state.sheet.is_none()
         && !state.menu_open
@@ -2715,6 +2718,97 @@ pub(crate) mod tests {
         state.tick();
         assert!(state.report.is_some());
         assert_eq!(state.pane, crate::state::Pane::Report);
+    }
+
+    /// A CCI with data after its last partition, extracted into `card/` with a grown partition 7;
+    /// returns where the tail starts and how long it is.
+    fn grown_tail_project(f: &Fixture) -> (usize, u64) {
+        use citrus_core::test_support::cci::{CciSpec, build_cci};
+        let mut image = build_cci(&CciSpec::sample(
+            &citrus_core::test_support::ncch::dummy_keys(),
+        ));
+        let start = image.len() - 0x10;
+        image[start..].fill(0x5A);
+        let cci = f.dir.path().join("card.3ds");
+        std::fs::write(&cci, &image).unwrap();
+        let project = f.dir.path().join("card");
+        citrustool::ops::extract(
+            &cci,
+            &project,
+            Some(&f.keys),
+            false,
+            &citrus_core::output::Cancel::default(),
+        )
+        .unwrap();
+        let romfs = project.join("0007/romfs");
+        let file = std::fs::read_dir(&romfs)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::write(&file, vec![0u8; 0x8000]).unwrap();
+        let used = citrus_core::reader::CciReader::open(&image[..])
+            .unwrap()
+            .header()
+            .used_end() as usize;
+        (used, (image.len() - used) as u64)
+    }
+
+    #[test]
+    fn a_build_that_would_overwrite_the_tail_asks_and_builds_without_it() {
+        let f = fixture();
+        let (start, tail) = grown_tail_project(&f);
+        let mut state = state_at(&f, "card/");
+        state.sync_form();
+        state.choose_action(citrustool::front::actions::QuickAction::Build);
+        state.choose_target(Target::GameCard);
+        state.run_form();
+        state.tick();
+        let ask = state.drop_tail_ask.clone().expect("a question");
+        assert_eq!(ask.bytes, tail);
+        let output = match &state.form {
+            Some(Form::Build(r)) => r.output_in(f.dir.path()),
+            _ => panic!("a build form"),
+        };
+        assert!(!output.exists());
+        let mut h = harness(state);
+        h.get_by_label_contains(&format!(
+            "The data after the last partition ({tail} bytes) would be overwritten"
+        ));
+        h.get_by_label("Build without it").click_accesskit();
+        h.run();
+        h.state_mut().tick();
+        h.run();
+        assert!(h.state().drop_tail_ask.is_none());
+        let built = std::fs::read(&output).unwrap();
+        assert!(built.len() > start);
+        assert!(
+            matches!(&h.state().form, Some(Form::Build(r)) if !r.drop_cci_tail),
+            "the yes counts for this build only"
+        );
+    }
+
+    #[test]
+    fn cancelling_the_tail_question_builds_nothing() {
+        let f = fixture();
+        grown_tail_project(&f);
+        let mut state = state_at(&f, "card/");
+        state.sync_form();
+        state.choose_action(citrustool::front::actions::QuickAction::Build);
+        state.choose_target(Target::GameCard);
+        state.run_form();
+        state.tick();
+        assert!(state.drop_tail_ask.is_some());
+        let mut h = harness(state);
+        h.get_by_label("Cancel").click_accesskit();
+        h.run();
+        assert!(h.state().drop_tail_ask.is_none());
+        let output = match &h.state().form {
+            Some(Form::Build(r)) => r.output_in(f.dir.path()),
+            _ => panic!("a build form"),
+        };
+        assert!(!output.exists());
     }
 
     #[test]

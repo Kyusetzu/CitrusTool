@@ -241,6 +241,25 @@ pub struct Confirm {
     pub output: String,
 }
 
+/// A build of a CCI would overwrite the data after its last partition; it goes on only without it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropTailAsk {
+    /// The tail's length.
+    pub bytes: u64,
+    /// The project and output the build was for; the answer only counts for them.
+    pub project: PathBuf,
+    pub output: String,
+}
+
+impl DropTailAsk {
+    pub fn text(&self) -> String {
+        format!(
+            "The data after the last partition ({} bytes) would be overwritten. Build without it?",
+            self.bytes
+        )
+    }
+}
+
 /// A settings sheet of the CitrusTool menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sheet {
@@ -517,6 +536,8 @@ pub struct GuiState {
     pub sd_cards: Vec<PathBuf>,
     /// A replace waiting for the user's yes.
     pub confirm: Option<Confirm>,
+    /// The question after a CCI build that would overwrite its tail.
+    pub drop_tail_ask: Option<DropTailAsk>,
     /// Where Code for Ghidra writes the ELF, as typed.
     pub elf_output: String,
     /// Code for Ghidra may replace an existing ELF.
@@ -724,6 +745,7 @@ impl GuiState {
             mount_roots: Vec::new(),
             sd_cards: Vec::new(),
             confirm: None,
+            drop_tail_ask: None,
             elf_output: String::new(),
             elf_replace: false,
             keys_format: citrustool::keys_cmd::ExportFormat::Azahar,
@@ -834,8 +856,9 @@ impl GuiState {
         }
         self.pane = Pane::Job;
         self.mod_preview = None;
-        // a question about another item's mod is dropped with the selection
+        // a question about another item's mod or build is dropped with the selection
         self.confirm = None;
+        self.drop_tail_ask = None;
         self.action = citrustool::front::path::first_action(&entry.kind);
         self.elf_output = ExportElfRequest::new(&entry.path)
             .output
@@ -1081,6 +1104,43 @@ impl GuiState {
         } else {
             self.status = Some(Status::Info("nothing was replaced".into()));
         }
+    }
+
+    /// The user agreed to leave the tail out: builds the form once more without it. Only for the
+    /// project and output the question was about.
+    pub fn build_without_tail(&mut self) {
+        let Some(ask) = self.drop_tail_ask.take() else {
+            return;
+        };
+        let same = matches!(&self.form,
+            Some(Form::Build(r)) if r.project == ask.project && r.output == ask.output);
+        if !same {
+            self.status = Some(Status::Info("nothing was built".into()));
+            return;
+        }
+        if let Some(Form::Build(request)) = &mut self.form {
+            request.drop_cci_tail = true;
+        }
+        self.run_form();
+        // the yes was for this build only
+        if let Some(Form::Build(request)) = &mut self.form {
+            request.drop_cci_tail = false;
+        }
+    }
+
+    /// The user kept the tail: nothing is built.
+    pub fn cancel_drop_tail(&mut self) {
+        if self.drop_tail_ask.take().is_some() {
+            self.status = Some(Status::Info("nothing was built".into()));
+        }
+    }
+
+    /// The tail question waiting for the selected project, if any.
+    pub fn drop_tail_here(&self) -> Option<&DropTailAsk> {
+        self.drop_tail_ask.as_ref().filter(|ask| {
+            matches!(&self.form,
+                Some(Form::Build(r)) if r.project == ask.project && r.output == ask.output)
+        })
     }
 
     /// The question waiting for the selected project, if any.
@@ -1813,6 +1873,32 @@ impl GuiState {
                     text,
                     project: building_project.unwrap_or_default(),
                     destination,
+                    output,
+                });
+            }
+            Err(err)
+                if card_job
+                    && matches!(
+                        err.downcast_ref::<citrus_core::build::BuildError>(),
+                        Some(citrus_core::build::BuildError::TailInTheWay { .. })
+                    ) =>
+            {
+                let bytes = match err.downcast_ref::<citrus_core::build::BuildError>() {
+                    Some(citrus_core::build::BuildError::TailInTheWay { bytes }) => *bytes,
+                    _ => 0,
+                };
+                self.select_after = None;
+                self.status = Some(Status::Info(format!(
+                    "{}: waiting for your answer",
+                    job.what
+                )));
+                let output = match &self.form {
+                    Some(Form::Build(r)) => r.output.clone(),
+                    _ => String::new(),
+                };
+                self.drop_tail_ask = Some(DropTailAsk {
+                    bytes,
+                    project: building_project.unwrap_or_default(),
                     output,
                 });
             }

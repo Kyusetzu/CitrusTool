@@ -5,8 +5,9 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 use citrus_core::build::{
-    CryptoMode, build_cci_file, build_cci_from_cia_project, build_cia, build_cia_from_project,
-    build_modified_cci_file, build_modified_cia, build_modified_ncch_file, build_ncch_file,
+    CciBuildOptions, CryptoMode, build_cci_file, build_cci_from_cia_project, build_cia,
+    build_cia_from_project, build_modified_cci_file, build_modified_cia, build_modified_ncch_file,
+    build_ncch_file,
 };
 use citrus_core::keys::KeySet;
 use citrus_core::output::Cancel;
@@ -99,13 +100,11 @@ pub(crate) fn build_outcome(
             .is_some_and(|cci| cci.tail.is_some());
     let mode = if options.no_crypto || (!loaded.is_unchanged() && !options.keep_crypto) {
         Some(CryptoMode::NoCrypto)
-    } else if loaded.is_unchanged() && !drops_tail {
+    } else if loaded.is_unchanged() {
         None
     } else {
         Some(CryptoMode::KeepCrypto)
     };
-    // an unchanged project rebuilt without its tail needs only the keys its NCCHs need
-    let unchanged_without_tail = drops_tail && loaded.is_unchanged() && !options.no_crypto;
 
     // An unencrypted build needs no keys: without a usable key file it is still built.
     let OptionalKeys {
@@ -115,8 +114,8 @@ pub(crate) fn build_outcome(
         keys,
         match mode {
             Some(CryptoMode::NoCrypto) => false,
-            Some(CryptoMode::KeepCrypto) if !unchanged_without_tail => true,
-            _ => loaded.needs_keys(),
+            Some(CryptoMode::KeepCrypto) => true,
+            None => loaded.needs_keys(),
         },
         if mode.is_none() {
             "the project is not encrypted, so the build needs none"
@@ -154,13 +153,15 @@ pub(crate) fn build_outcome(
         (Container::Ncch, Some(mode)) => {
             build_modified_ncch_file(&loaded, mode, &key_set, output, &inputs, force, cancel)?
         }
-        (Container::Cci, None) => {
-            build_cci_file(&loaded, &key_set, output, &inputs, force, cancel)?
-        }
+        (Container::Cci, None) => build_cci_file(
+            &loaded, drops_tail, &key_set, output, &inputs, force, cancel,
+        )?,
         (Container::Cci, Some(mode)) => build_modified_cci_file(
             &loaded,
-            mode,
-            options.drop_cci_tail,
+            CciBuildOptions {
+                mode,
+                drop_tail: options.drop_cci_tail,
+            },
             &key_set,
             output,
             &inputs,
@@ -183,6 +184,12 @@ pub(crate) fn build_outcome(
         None
     };
     match (mode, converted) {
+        (None, None) if drops_tail => writeln!(
+            out,
+            "built {} ({} bytes), rebuilt without the data after the last partition",
+            output.display(),
+            summary.bytes
+        )?,
         (None, None) => writeln!(
             out,
             "built {} ({} bytes), identical to the source",

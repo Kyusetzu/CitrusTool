@@ -1,6 +1,9 @@
 //! Building a CCI project back into a game card image.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use sha2::{Digest, Sha256};
 
 use super::modified::{self, CryptoMode};
 use super::{
@@ -12,6 +15,14 @@ use crate::io::{Composite, ReadAt, Repeat, Segment};
 use crate::keys::KeySet;
 use crate::output::Cancel;
 use crate::project::{CciPart, Container, LoadedProject};
+
+/// How a changed CCI is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CciBuildOptions {
+    pub mode: CryptoMode,
+    /// Write the fill byte where the kept tail was.
+    pub drop_tail: bool,
+}
 
 /// The CCI part of `project`, after the checks every CCI build makes first.
 fn cci_project<'a>(
@@ -79,6 +90,79 @@ fn tail_part(
     Ok(Some((start, len, Box::new(tail))))
 }
 
+/// What a [`Hashed`] part saw: the bytes read in order from 0, hashed.
+struct HashState {
+    next: u64,
+    hasher: Sha256,
+    in_order: bool,
+}
+
+/// A part that hashes what the image writer reads from it; the writer reads every part once, in
+/// order, so the hash covers exactly the bytes written.
+struct Hashed {
+    inner: Box<dyn ReadAt + Send>,
+    state: Arc<Mutex<HashState>>,
+}
+
+impl Hashed {
+    fn new(inner: Box<dyn ReadAt + Send>) -> (Hashed, Arc<Mutex<HashState>>) {
+        let state = Arc::new(Mutex::new(HashState {
+            next: 0,
+            hasher: Sha256::new(),
+            in_order: true,
+        }));
+        (
+            Hashed {
+                inner,
+                state: state.clone(),
+            },
+            state,
+        )
+    }
+}
+
+impl ReadAt for Hashed {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.inner.read_exact_at(offset, buf)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| std::io::Error::other("poisoned"))?;
+        if state.in_order && offset == state.next {
+            state.hasher.update(&*buf);
+            state.next += buf.len() as u64;
+        } else {
+            state.in_order = false;
+        }
+        Ok(())
+    }
+}
+
+/// Whether the part behind `state`, `len` bytes in a slot of `size` (the rest stays zero), was
+/// read whole and hashes to `sha256` (hex).
+fn hashes_to(state: &Mutex<HashState>, len: u64, size: u64, sha256: &str) -> bool {
+    let Ok(state) = state.lock() else {
+        return false;
+    };
+    if !state.in_order || state.next != len || len > size {
+        return false;
+    }
+    let mut hasher = state.hasher.clone();
+    let zeros = [0u8; 0x200];
+    let mut left = size - len;
+    while left > 0 {
+        let n = left.min(zeros.len() as u64) as usize;
+        hasher.update(&zeros[..n]);
+        left -= n as u64;
+    }
+    let hash: [u8; 32] = hasher.finalize().into();
+    hash.iter().map(|b| format!("{b:02x}")).collect::<String>() == sha256
+}
+
 /// The image of `len` bytes: `header` at 0, each `(offset, image)` in place, `fill` everywhere
 /// else (a partition's own padding inside its block stays zero).
 fn compose(len: u64, header: Vec<u8>, parts: Vec<Part>, fill: u8) -> Result<Composite, BuildError> {
@@ -104,9 +188,11 @@ fn compose(len: u64, header: Vec<u8>, parts: Vec<Part>, fill: u8) -> Result<Comp
 }
 
 /// Builds the CCI of the unchanged CCI `project` at `target`, encrypted like the original. The
-/// file appears only when its SHA-256 equals the source's.
+/// file appears only when its SHA-256 equals the source's. With `drop_tail` a kept tail is
+/// written as the fill byte instead, and every partition must hash like the original.
 pub fn build_cci_file(
     project: &LoadedProject,
+    drop_tail: bool,
     keys: &KeySet,
     target: &Path,
     inputs: &[&Path],
@@ -120,7 +206,9 @@ pub fn build_cci_file(
     let header = read_all(&project.root, &cci.header.file, CCI_HEADER_LEN)?;
     let ncsd = NcsdHeader::parse(&header)?;
     require_every_partition(project, &ncsd)?;
-    let mut parts = Vec::new();
+    let drops = drop_tail && cci.tail.is_some();
+    let mut parts: Vec<Part> = Vec::new();
+    let mut hashed = Vec::new();
     for content in &project.manifest.content {
         let partition = ncsd.partitions[usize::from(content.index)]
             .filter(|p| p.size == content.size)
@@ -130,11 +218,14 @@ pub fn build_cci_file(
                     content.index
                 ))
             })?;
-        parts.push((
-            partition.offset,
-            partition.size,
-            build_ncch_image(project, content, keys, cancel)?,
-        ));
+        let mut image = build_ncch_image(project, content, keys, cancel)?;
+        if drops {
+            let len = image.len();
+            let (part, state) = Hashed::new(image);
+            hashed.push((content, len, state));
+            image = Box::new(part);
+        }
+        parts.push((partition.offset, partition.size, image));
     }
     let size = project.manifest.source.size;
     if size < ncsd.used_end() {
@@ -142,11 +233,30 @@ pub fn build_cci_file(
             "the source size is smaller than the CCI's partitions".to_string(),
         ));
     }
-    parts.extend(tail_part(project, cci, ncsd.used_end())?);
+    if !drops {
+        parts.extend(tail_part(project, cci, ncsd.used_end())?);
+    }
     let image = compose(size, header, parts, cci.fill)?;
     let expected = project.manifest.source.sha256.clone();
     let bytes = super::write_image(&image, target, inputs, force, cancel, &mut |hash| {
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        if drops {
+            // the header is the pristine blob and the gaps are fill: the partitions decide
+            let wrong = hashed.iter().find(|(content, len, state)| {
+                !hashes_to(state, *len, content.size, &content.sha256)
+            });
+            return wrong.map(|(content, _, _)| {
+                let keys = ncch_suspects(project, content);
+                if keys.is_empty() {
+                    Stop::NotIdentical
+                } else {
+                    Stop::WrongKeys {
+                        what: format!("partition {}", content.index),
+                        keys,
+                    }
+                }
+            });
+        }
         if hex == expected {
             None
         } else {
@@ -173,7 +283,7 @@ pub fn build_cci_file(
     })?;
     Ok(BuildSummary {
         bytes,
-        identical: true,
+        identical: !drops,
         broken_signatures: Vec::new(),
     })
 }
@@ -182,13 +292,11 @@ pub fn build_cci_file(
 /// one) at `target`. Partitions keep their offsets unless the one before now reaches them; the
 /// result must fit the media and, on Card2, end before the card's save area. A trimmed source
 /// gives a trimmed output, a full one is padded with the fill byte to its original size. A kept
-/// tail stays where it was, so the partitions must still end before it; `drop_tail` writes the
+/// tail stays where it was, so the partitions must still end before it; `options.drop_tail` writes the
 /// fill byte there instead.
-#[allow(clippy::too_many_arguments)]
 pub fn build_modified_cci_file(
     project: &LoadedProject,
-    mode: CryptoMode,
-    drop_tail: bool,
+    options: CciBuildOptions,
     keys: &KeySet,
     target: &Path,
     inputs: &[&Path],
@@ -233,7 +341,7 @@ pub fn build_modified_cci_file(
             } else {
                 &[]
             },
-            mode,
+            options.mode,
             keys,
             cancel,
         )?;
@@ -281,17 +389,15 @@ pub fn build_modified_cci_file(
     if header[0x100..0x200] != original[0x100..0x200] {
         broken.insert(0, "NCSD header".to_string());
     }
-    let tail = if drop_tail {
+    let tail = if options.drop_tail {
         None
     } else {
         tail_part(project, cci, ncsd.used_end())?
     };
-    if let Some((start, _, _)) = &tail
+    if let Some((start, bytes, _)) = &tail
         && used > *start
     {
-        return Err(BuildError::Invalid(format!(
-            "the modified title ends at {used:#x}, past the CCI's tail data at {start:#x}; build with --drop-cci-tail to leave the tail out"
-        )));
+        return Err(BuildError::TailInTheWay { bytes: *bytes });
     }
     parts.extend(tail);
     let trimmed = project.manifest.source.size == ncsd.used_end();

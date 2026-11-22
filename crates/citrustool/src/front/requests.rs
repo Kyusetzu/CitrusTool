@@ -189,6 +189,8 @@ pub struct BuildRequest {
     pub destination: ModDestination,
     /// What a mod transfer reports its progress to.
     pub progress: Progress,
+    /// Write a CCI's kept tail as blank fill (after the user agreed to leave it out).
+    pub drop_cci_tail: bool,
 }
 
 impl BuildRequest {
@@ -218,6 +220,7 @@ impl BuildRequest {
             target: Target::Emulator,
             destination: ModDestination::Folder,
             progress: Progress::default(),
+            drop_cci_tail: false,
         };
         request.default_output();
         Ok(request)
@@ -316,7 +319,7 @@ impl BuildRequest {
             keep_crypto: self.mode == BuildMode::KeepCrypto,
             as_cia: self.kind == BuildKind::Cia,
             as_cci: self.kind == BuildKind::Cci,
-            drop_cci_tail: false,
+            drop_cci_tail: self.drop_cci_tail,
         }
     }
 

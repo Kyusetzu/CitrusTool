@@ -276,9 +276,48 @@ fn drop_cci_tail_writes_blank_fill() {
     )
     .assert()
     .success()
-    .stdout(predicate::str::contains("left out (--drop-cci-tail)"))
+    .stdout(predicate::str::contains(
+        "rebuilt without the data after the last partition",
+    ))
+    .stdout(predicate::str::contains("modified").not())
     .stdout(predicate::str::contains("Notes").not());
     let built = fs::read(&dropped).unwrap();
     assert_eq!(built.len(), image.len());
     assert!(built[tail_start..].iter().all(|&b| b == 0xFF));
+}
+
+#[test]
+fn growing_into_the_tail_names_the_flag() {
+    let setup = setup();
+    let mut image = fs::read(&setup.cci).unwrap();
+    let tail_start = image.len() - 0x10;
+    image[tail_start..].fill(0x5A);
+    fs::write(&setup.cci, &image).unwrap();
+    let project = extract(&setup);
+    let romfs = project.join("0007/romfs");
+    let file = fs::read_dir(&romfs)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(&file, vec![0u8; 0x8000]).unwrap();
+    let out = setup.dir.path().join("grown.3ds");
+    run(&setup, &["build".as_ref(), &project, "-o".as_ref(), &out])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--drop-cci-tail"));
+    run(
+        &setup,
+        &[
+            "build".as_ref(),
+            &project,
+            "-o".as_ref(),
+            &out,
+            "--drop-cci-tail".as_ref(),
+        ],
+    )
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("left out (--drop-cci-tail)"));
 }

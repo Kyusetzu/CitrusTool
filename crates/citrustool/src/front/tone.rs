@@ -4,7 +4,7 @@
 /// The tone of one report row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
-    /// An ordinary row (headings, good hashes, valid signatures, info text).
+    /// An ordinary row (headings, good hashes, valid signatures, notes, info text).
     Plain,
     /// A check that did not pass cleanly but is not a problem: an untrusted signer, a signature
     /// that needs patches, a check skipped for a missing key.
@@ -19,13 +19,14 @@ pub enum Tone {
 
 /// The tones of the rows of a verify report, one per line of `lines`.
 pub fn verify_tones<S: AsRef<str>>(lines: &[S]) -> Vec<Tone> {
-    let mut in_problems = false;
+    let (mut in_problems, mut in_notes) = (false, false);
     lines
         .iter()
         .map(|line| {
             let line = line.as_ref();
             if !line.starts_with(' ') {
                 in_problems = line == "Problems";
+                in_notes = line == "Notes";
                 return if line.starts_with("result: ok") {
                     Tone::Ok
                 } else if line.starts_with("result: ") {
@@ -36,6 +37,10 @@ pub fn verify_tones<S: AsRef<str>>(lines: &[S]) -> Vec<Tone> {
             }
             if in_problems {
                 return Tone::Error;
+            }
+            // notes are information, never a check
+            if in_notes {
+                return Tone::Plain;
             }
             // check rows are "  <object padded to 32>  <status>"; objects never hold two spaces
             let status = line
@@ -130,6 +135,21 @@ mod tests {
         assert_eq!(exception_suffix(0), "");
         assert_eq!(exception_suffix(1), ", 1 exception");
         assert_eq!(exception_suffix(3), ", 3 exceptions");
+    }
+
+    #[test]
+    fn notes_are_plain() {
+        let lines = [
+            "Notes".to_string(),
+            "  data after the last partition (16 bytes)".to_string(),
+            // a note is free text: two spaces in it do not make a status
+            "  a note  with BAD spacing".to_string(),
+            "result: ok".into(),
+        ];
+        assert_eq!(
+            verify_tones(&lines),
+            [Tone::Plain, Tone::Plain, Tone::Plain, Tone::Ok]
+        );
     }
 
     #[test]
