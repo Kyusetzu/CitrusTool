@@ -835,3 +835,58 @@ fn a_darc_member_with_a_numeric_name_still_reads_from_the_darc() {
     let bytes = member_of(&archive, "0000").unwrap();
     assert!(bytes.starts_with(b"MsgStdBn"));
 }
+
+#[test]
+fn msbt_as_dat_opens_in_text() {
+    const DAT: &str = "0000/romfs/Message/menu.dat";
+    let archive = citrustool_texture::testing::darc_bytes(&[(
+        "message/inner.bin",
+        msbt_bytes(&[("001", "Inside")]),
+    )]);
+    let dir = project_with(&[
+        (DAT, msbt_bytes(&[("001", "Hello")])),
+        ("0000/romfs/Message/flow.dat", b"MsgFlwBn".to_vec()),
+        ("0000/romfs/Message/other.dat", b"no text here".to_vec()),
+        (
+            "0000/romfs/Message/pack.cmp",
+            citrustool_archive::lz10::compress(&archive),
+        ),
+    ]);
+    let project = TextProject::open(dir.path(), None).unwrap();
+    let files = project.files();
+    let listed: Vec<(&str, Option<&str>)> = files
+        .iter()
+        .map(|f| (f.romfs.as_str(), f.class.as_ref().map(|c| c.id.as_str())))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("Message/flow.dat", Some("flow")),
+            ("Message/menu.dat", Some("messages")),
+            ("Message/pack.cmp::message/inner.bin", Some("messages")),
+        ]
+    );
+    let file = project.load(DAT).unwrap();
+    assert_eq!(file.parts[0].labels[0].as_deref(), Some("001"));
+    assert!(project.load("0000/romfs/Message/flow.dat").is_err());
+    // saved back, the packed archive keeps its codec
+    let inner = "0000/romfs/Message/pack.cmp::message/inner.bin";
+    let mut file = project.load(inner).unwrap();
+    file.parts[0].messages[0].set_tokens(vec![Token::Text("Changed".into())]);
+    project.save(inner, &file).unwrap();
+    let now = std::fs::read(dir.path().join("0000/romfs/Message/pack.cmp")).unwrap();
+    assert_eq!(
+        citrustool_archive::wrap::detect(&now),
+        Some(citrustool_archive::wrap::Wrap::Lz10)
+    );
+    assert_eq!(
+        TextProject::open(dir.path(), None)
+            .unwrap()
+            .load(inner)
+            .unwrap()
+            .parts[0]
+            .messages[0]
+            .tokens(),
+        [Token::Text("Changed".into())]
+    );
+}

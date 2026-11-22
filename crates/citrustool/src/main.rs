@@ -137,9 +137,10 @@ enum Command {
         #[arg(long)]
         no_archives: bool,
     },
-    /// Decompress BLZ-compressed code (an ExeFS `.code`, ctrtool's "LZSS") into plain code
+    /// Decompress BLZ-compressed code (an ExeFS `.code`, ctrtool's "LZSS") into plain code, or a
+    /// loose LZ10- or LZ11-packed file into its plain bytes
     Decompress {
-        /// The compressed code
+        /// The compressed code or packed file
         #[arg(value_name = "INPUT")]
         input: PathBuf,
         /// The file to write

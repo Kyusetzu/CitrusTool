@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use citrustool_archive::members;
+use citrustool_archive::{members, wrap};
 use serde::Deserialize;
 
 use crate::pica::{self, Format, Rgba};
@@ -26,9 +26,9 @@ pub enum Holder {
     Cgfx,
     /// A DARC `.arc`: BCLIM images by path.
     Darc,
-    /// An LZ11-packed DARC.
+    /// An LZ10- or LZ11-packed DARC.
     PackedDarc,
-    /// An LZ11-packed CGFX, as Tomodachi Life keeps its models.
+    /// An LZ10- or LZ11-packed CGFX, as Tomodachi Life keeps its models.
     PackedCgfx,
     /// The title's icon in the ExeFS: two images, and its names for CitrusTool-Text.
     Icon,
@@ -40,61 +40,80 @@ pub enum Holder {
     Ptcl,
     /// One image in a BCLIM of its own.
     Clim,
+    /// An LZ10- or LZ11-packed font (`.bcfnz`).
+    PackedFont,
     /// A `.ctpk` with no header: one square image of RGB565 and nothing else, as ACNL has them.
     RawImage,
-    /// An LZ11-packed SMDH, as Tomodachi Life keeps its save data's icon.
+    /// An LZ10- or LZ11-packed SMDH, as Tomodachi Life keeps its save data's icon.
     PackedIcon,
-    /// An LZ11-packed square RGB565 image, as Tomodachi Life keeps a few icons.
+    /// An LZ10- or LZ11-packed square RGB565 image, as Tomodachi Life keeps a few icons.
     PackedRawImage,
     /// One of ACNL's patterns: 32 × 128 colours from the game's table.
     Pattern,
 }
 
 impl Holder {
-    /// What the file is, by its name and first bytes; None for a file without textures.
-    pub fn of(name: &str, head: &[u8]) -> Option<Holder> {
+    /// What the file of `bytes` (all of them) is; None for a file without textures.
+    pub fn of(name: &str, bytes: &[u8]) -> Option<Holder> {
+        let tail = &bytes[bytes.len().saturating_sub(CLIM_FOOTER)..];
+        Holder::by_content(name, bytes, tail, bytes.len() as u64)
+    }
+
+    /// What the file at `path` is, from its first and last bytes and its length.
+    pub fn of_file(name: &str, path: &Path) -> Option<Holder> {
+        let (head, tail, len) = ends_of(path);
+        Holder::by_content(name, &head, &tail, len)
+    }
+
+    /// What a file is by its content: its magic (after unpacking LZ10 or LZ11) or a BCLIM footer
+    /// whose size is the file's. `head` is its start, `tail` its last bytes, `len` its length.
+    /// The name only tells the formats without a magic: patterns, raw images.
+    fn by_content(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Holder> {
         let lower = name.to_ascii_lowercase();
+        let by_magic = |b: &[u8]| match b.get(..4)? {
+            b"SPBD" => Some(Holder::Ptcl),
+            b"CFNT" => Some(Holder::Font),
+            b"SMDH" => Some(Holder::Icon),
+            b"CBMD" => Some(Holder::Banner),
+            b"CGFX" => Some(Holder::Cgfx),
+            b"darc" => Some(Holder::Darc),
+            _ => None,
+        };
         if lower.starts_with("myd_") && lower.ends_with(".bin") {
-            Some(Holder::Pattern)
-        } else if lower.ends_with(".bclim") {
-            Some(Holder::Clim)
-        } else if lower.ends_with(".ctpk") && !head.starts_with(b"CTPK") {
-            Some(Holder::RawImage)
-        } else if lower.ends_with(".ptcl") && head.starts_with(b"SPBD") {
-            Some(Holder::Ptcl)
-        } else if lower.ends_with(".bcfnt") && head.starts_with(b"CFNT") {
-            Some(Holder::Font)
-        } else if lower == "icon.bin" && head.starts_with(b"SMDH") {
-            Some(Holder::Icon)
-        } else if lower == "banner.bin" && head.starts_with(b"CBMD") {
-            Some(Holder::Banner)
-        } else if lower.ends_with(".bcres") && head.starts_with(b"CGFX") {
-            Some(Holder::Cgfx)
-        } else if lower.ends_with(".arc") && head.starts_with(b"darc") {
-            Some(Holder::Darc)
-        } else if lz11::packed_name(&lower) && head.first() == Some(&0x11) {
-            // what is inside shows in its first bytes, and its size in the head
-            let inner = lz11::decompress_prefix(head, 4).unwrap_or_default();
-            let size = head
+            return Some(Holder::Pattern);
+        }
+        if lower.ends_with(".ctpk") && !head.starts_with(b"CTPK") {
+            return Some(Holder::RawImage);
+        }
+        if let Some(holder) = by_magic(head) {
+            return Some(holder);
+        }
+        // packed first: a packed file's last bytes may look like a footer
+        let size = usize::try_from(len).unwrap_or(usize::MAX);
+        if let Some((_, inner)) = wrap::head(head, size, 4) {
+            let packed = match by_magic(&inner) {
+                Some(Holder::Icon) => Some(Holder::PackedIcon),
+                Some(Holder::Cgfx) => Some(Holder::PackedCgfx),
+                Some(Holder::Darc) => Some(Holder::PackedDarc),
+                Some(Holder::Font) => Some(Holder::PackedFont),
+                _ => None,
+            };
+            if packed.is_some() {
+                return packed;
+            }
+            // a raw image has no magic: its size, and a name that says packed image
+            let claimed = head
                 .get(1..4)
                 .map_or(0, |s| u64::from(u32::from_le_bytes([s[0], s[1], s[2], 0])));
-            if inner.starts_with(b"SMDH") {
-                Some(Holder::PackedIcon)
-            } else if !inner.starts_with(b"CGFX")
-                && !inner.starts_with(b"darc")
-                && raw_side(size).is_some()
+            if lz11::packed_name(&lower)
+                && raw_side(claimed).is_some()
                 // tables can have an image's size: the name has to say image too
                 && (lower.contains("texture") || lower.contains("icon"))
             {
-                Some(Holder::PackedRawImage)
-            } else if inner.starts_with(b"CGFX") {
-                Some(Holder::PackedCgfx)
-            } else {
-                Some(Holder::PackedDarc)
+                return Some(Holder::PackedRawImage);
             }
-        } else {
-            None
         }
+        clim_footer(tail, len).then_some(Holder::Clim)
     }
 
     /// Whether it holds textures by name in a CGFX.
@@ -270,7 +289,7 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
         Holder::Clim => read_bounded(path).is_ok_and(|b| clim::read(&b).is_ok()),
         Holder::RawImage => std::fs::metadata(path).is_ok_and(|m| raw_side(m.len()).is_some()),
         // the head said so already
-        Holder::PackedIcon => true,
+        Holder::PackedIcon | Holder::PackedFont => true,
         // the whole stream has to give the size the head promises
         Holder::PackedRawImage => read_bounded(path)
             .and_then(|b| lz11::decompress(&b))
@@ -296,6 +315,31 @@ pub(crate) fn head(path: &Path) -> Vec<u8> {
     head_of(path, 0x40)
 }
 
+/// The length of a BCLIM's footer (its CLIM header and its imag block).
+const CLIM_FOOTER: usize = 0x28;
+
+/// The first 0x40 and the last [`CLIM_FOOTER`] bytes of the file at `path`, and its length.
+fn ends_of(path: &Path) -> (Vec<u8>, Vec<u8>, u64) {
+    use std::io::{Read, Seek, SeekFrom};
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
+    let mut tail = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(path)
+        && len >= CLIM_FOOTER as u64
+        && f.seek(SeekFrom::Start(len - CLIM_FOOTER as u64)).is_ok()
+    {
+        let _ = f.take(CLIM_FOOTER as u64).read_to_end(&mut tail);
+    }
+    (head(path), tail, len)
+}
+
+/// Whether `tail`, the last bytes of a file of `len`, is a BCLIM footer that gives the file's size.
+fn clim_footer(tail: &[u8], len: u64) -> bool {
+    tail.len() == CLIM_FOOTER
+        && tail.starts_with(b"CLIM")
+        && &tail[0x14..0x18] == b"imag"
+        && u64::from(u32::from_le_bytes([tail[12], tail[13], tail[14], tail[15]])) == len
+}
+
 /// Where a CLIM followed by zero padding (a pack member's) ends: its footer's file size says so.
 fn clim_end(b: &[u8]) -> Option<usize> {
     const FOOTER: usize = 0x28;
@@ -312,12 +356,15 @@ fn clim_end(b: &[u8]) -> Option<usize> {
         })
 }
 
-/// The bytes for the disk of a file of `holder`: packed again if it was.
-pub(crate) fn lz11_again(holder: Holder, bytes: Vec<u8>) -> Vec<u8> {
+/// The bytes for the disk of a file of `holder` stored as `original`: packed again with its codec
+/// if it was packed.
+pub(crate) fn lz_again(holder: Holder, original: &[u8], bytes: Vec<u8>) -> Vec<u8> {
     match holder {
-        Holder::PackedDarc | Holder::PackedCgfx | Holder::PackedIcon | Holder::PackedRawImage => {
-            lz11::compress(&bytes)
-        }
+        Holder::PackedDarc
+        | Holder::PackedCgfx
+        | Holder::PackedIcon
+        | Holder::PackedFont
+        | Holder::PackedRawImage => lz11::repack(original, bytes),
         _ => bytes,
     }
 }
@@ -387,7 +434,7 @@ impl TextureProject {
                 let name = path.rsplit('/').next().unwrap_or(&path);
                 let full = self.root.join(&path);
                 if let Some(holder) =
-                    Holder::of(name, &head(&full)).filter(|&h| has_textures(&full, h))
+                    Holder::of_file(name, &full).filter(|&h| has_textures(&full, h))
                 {
                     out.push(TextureFile {
                         changed: self.changed(&path),
@@ -421,7 +468,7 @@ impl TextureProject {
         }
         let full = self.checked_path(path)?;
         let name = path.rsplit('/').next().unwrap_or(path);
-        Holder::of(name, &head(&full)).ok_or_else(|| TextureError::NotTexture(path.to_string()))
+        Holder::of_file(name, &full).ok_or_else(|| TextureError::NotTexture(path.to_string()))
     }
 
     /// The file at `path`, if the path is one of the RomFS and stays in the project.
@@ -486,16 +533,8 @@ impl TextureProject {
         if let Some(end) = clim_end(&bytes) {
             bytes.truncate(end);
         }
-        let name = match bytes.get(..4) {
-            Some(b"CGFX") => "member.bcres",
-            Some(b"darc") => "member.arc",
-            Some(b"SPBD") => "member.ptcl",
-            Some(b"CFNT") => "member.bcfnt",
-            _ if clim::read(&bytes).is_ok() => "member.bclim",
-            _ => "",
-        };
         let holder =
-            Holder::of(name, &bytes).ok_or_else(|| TextureError::NotTexture(path.to_string()))?;
+            Holder::of("", &bytes).ok_or_else(|| TextureError::NotTexture(path.to_string()))?;
         Ok((holder, bytes))
     }
 
@@ -505,6 +544,7 @@ impl TextureProject {
             Holder::PackedDarc
             | Holder::PackedCgfx
             | Holder::PackedIcon
+            | Holder::PackedFont
             | Holder::PackedRawImage => lz11::decompress(&bytes),
             _ => Ok(bytes),
         }
@@ -514,6 +554,7 @@ impl TextureProject {
     fn unpacked(holder: Holder, bytes: Vec<u8>) -> Result<(Holder, Vec<u8>), TextureError> {
         Ok(match holder {
             Holder::PackedIcon => (Holder::Icon, lz11::decompress(&bytes)?),
+            Holder::PackedFont => (Holder::Font, lz11::decompress(&bytes)?),
             Holder::PackedRawImage => (Holder::RawImage, lz11::decompress(&bytes)?),
             _ => (holder, bytes),
         })
@@ -752,7 +793,11 @@ impl TextureProject {
         let (holder, bytes) = self.read(path)?;
         let packed = matches!(
             holder,
-            Holder::PackedDarc | Holder::PackedCgfx | Holder::PackedIcon | Holder::PackedRawImage
+            Holder::PackedDarc
+                | Holder::PackedCgfx
+                | Holder::PackedIcon
+                | Holder::PackedFont
+                | Holder::PackedRawImage
         );
         let (holder, bytes) = Self::unpacked(holder, bytes)?;
         let bytes = Self::archive(holder, bytes)?;
@@ -860,7 +905,7 @@ impl TextureProject {
         let (holder, plain) = Self::unpacked(holder, bytes.clone())?;
         let out = match holder {
             // unpacked above
-            Holder::PackedIcon | Holder::PackedRawImage => {
+            Holder::PackedIcon | Holder::PackedFont | Holder::PackedRawImage => {
                 return Err(TextureError::NotTexture(path.to_string()));
             }
             Holder::Icon => {
@@ -946,7 +991,7 @@ impl TextureProject {
                     out = cgfx::replace(&out, t, &data)?;
                 }
                 if holder == Holder::PackedCgfx {
-                    lz11::compress(&out)
+                    lz11::repack(&bytes, out)
                 } else {
                     out
                 }
@@ -965,14 +1010,16 @@ impl TextureProject {
                     archive = darc::replace(&archive, f, &new)?;
                 }
                 if holder == Holder::PackedDarc {
-                    lz11::compress(&archive)
+                    lz11::repack(&bytes, archive)
                 } else {
                     archive
                 }
             }
         };
         let out = match packed {
-            Holder::PackedIcon | Holder::PackedRawImage => lz11::compress(&out),
+            Holder::PackedIcon | Holder::PackedFont | Holder::PackedRawImage => {
+                lz11::repack(&bytes, out)
+            }
             _ => out,
         };
         if out.len() as u64 > MAX_FILE {
@@ -1031,7 +1078,7 @@ impl TextureProject {
         if out == plain_before {
             return Ok(false);
         }
-        let out = lz11_again(packed, out);
+        let out = lz_again(packed, &bytes, out);
         self.store(path, &bytes, &out)
     }
 
@@ -1064,12 +1111,13 @@ impl TextureProject {
         Ok(true)
     }
 
+    /// The font at `path`, unpacked when it is packed.
     fn font(&self, path: &str) -> Result<Vec<u8>, TextureError> {
-        let (holder, bytes) = self.read(path)?;
-        if holder != Holder::Font {
-            return Err(TextureError::NotTexture(path.to_string()));
+        match self.read(path)? {
+            (Holder::Font, bytes) => Ok(bytes),
+            (Holder::PackedFont, bytes) => lz11::decompress(&bytes),
+            _ => Err(TextureError::NotTexture(path.to_string())),
         }
-        Ok(bytes)
     }
 
     /// The characters of the font at `path`: (character, glyph, widths).
@@ -1108,7 +1156,18 @@ impl TextureProject {
 
     /// Writes what `font_with_widths` or `font_with_character` made.
     pub fn save_font(&self, path: &str, old: &[u8], new: &[u8]) -> Result<bool, TextureError> {
-        self.store(path, old, new)
+        match self.read(path)? {
+            (Holder::PackedFont, stored) => {
+                if lz11::decompress(&stored)? != old {
+                    return Err(TextureError::format(
+                        "font",
+                        format!("{path} changed meanwhile"),
+                    ));
+                }
+                self.store(path, &stored, &lz11::repack(&stored, new.to_vec()))
+            }
+            _ => self.store(path, old, new),
+        }
     }
 
     /// The emitters of the PTCL at `path`, with their words.
@@ -1746,5 +1805,109 @@ pub(crate) mod tests {
         let now = citrustool_archive::members::read(dir.path(), &path).unwrap();
         assert_eq!(now.len(), clim.len());
         assert_eq!(&now[clim.len() - 8..], [0u8; 8]);
+    }
+
+    /// A project with one file at `path`, and what the tool makes of it: its holder and textures.
+    fn opens(path: &str, bytes: Vec<u8>) -> (Holder, Vec<TextureEntry>) {
+        let dir = project_with(&[(path, bytes)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let files = p.files();
+        assert_eq!(files.len(), 1, "{path} listed: {files:?}");
+        assert_eq!(files[0].path, path);
+        let entries = p.entries(path).unwrap();
+        assert!(!entries.is_empty(), "{path} has textures");
+        assert!(p.images(path).is_ok(), "{path} decodes");
+        (files[0].holder, entries)
+    }
+
+    #[test]
+    fn cgfx_as_bctex_opens_in_texture() {
+        let cgfx = cgfx_bytes(&[("tex", 16, 8, Format::Rgba8, 1)], &[]);
+        let (holder, entries) = opens("0000/romfs/a/b.bctex", cgfx.clone());
+        assert_eq!((holder, entries[0].name.as_str()), (Holder::Cgfx, "tex"));
+        // packed with either codec, under any name
+        for packed in [
+            lz11::compress(&cgfx),
+            citrustool_archive::lz10::compress(&cgfx),
+        ] {
+            assert_eq!(opens("0000/romfs/a/b.bin", packed).0, Holder::PackedCgfx);
+        }
+    }
+
+    fn image_darc() -> Vec<u8> {
+        darc_bytes(&[("timg/x.bclim", clim_bytes(8, 8, Format::Rgba4))])
+    }
+
+    #[test]
+    fn darc_as_bcma_opens() {
+        let (holder, entries) = opens("0000/romfs/a.bcma", image_darc());
+        assert_eq!((holder, entries[0].name.as_str()), (Holder::Darc, "x"));
+    }
+
+    #[test]
+    fn darc_as_arz_opens() {
+        let packed = citrustool_archive::lz10::compress(&image_darc());
+        assert_eq!(opens("0000/romfs/a.arz", packed).0, Holder::PackedDarc);
+        let packed = lz11::compress(&image_darc());
+        assert_eq!(opens("0000/romfs/b.arz", packed).0, Holder::PackedDarc);
+    }
+
+    #[test]
+    fn bcfnz_lz_packed_font_opens() {
+        let font = crate::testing::font_bytes(0x41);
+        for packed in [
+            lz11::compress(&font),
+            citrustool_archive::lz10::compress(&font),
+        ] {
+            let (holder, entries) = opens("0000/romfs/font/a.bcfnz", packed);
+            assert_eq!(holder, Holder::PackedFont);
+            assert_eq!(entries[0].name, sheet_name(0));
+        }
+        assert_eq!(opens("0000/romfs/font/a.dat", font).0, Holder::Font);
+    }
+
+    #[test]
+    fn ptcl_as_ptc_opens() {
+        let (holder, _) = opens("0000/romfs/effect/a.ptc", crate::testing::ptcl_bytes());
+        assert_eq!(holder, Holder::Ptcl);
+    }
+
+    #[test]
+    fn bclim_by_footer_any_name() {
+        let clim = clim_bytes(8, 8, Format::Rgba4);
+        let (holder, _) = opens("0000/romfs/ui/a.bin", clim.clone());
+        assert_eq!(holder, Holder::Clim);
+        // a footer whose size does not match the file is no BCLIM
+        let mut longer = clim;
+        longer.extend([1, 2, 3, 4]);
+        let dir = project_with(&[("0000/romfs/ui/a.bin", longer)]);
+        assert!(TextureProject::open(dir.path()).unwrap().files().is_empty());
+    }
+
+    #[test]
+    fn smdh_as_icn_opens() {
+        let (holder, entries) = opens("0000/romfs/icon/a.icn", crate::testing::smdh_bytes());
+        assert_eq!(holder, Holder::Icon);
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn a_packed_file_written_back_keeps_its_codec() {
+        let path = "0000/romfs/a.arz";
+        let packed = citrustool_archive::lz10::compress(&image_darc());
+        let dir = project_with(&[(path, packed.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let (entry, mut image) = p.images(path).unwrap().remove(0);
+        // the same picture again changes nothing on disk
+        p.replace(path, &[(entry.clone(), image.clone())]).unwrap();
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), packed);
+        image.pixels[0] = [255, 0, 0, 255];
+        p.replace(path, &[(entry, image.clone())]).unwrap();
+        let now = std::fs::read(dir.path().join(path)).unwrap();
+        assert_eq!(
+            citrustool_archive::wrap::detect(&now),
+            Some(citrustool_archive::wrap::Wrap::Lz10)
+        );
+        assert_eq!(p.images(path).unwrap()[0].1, image);
     }
 }

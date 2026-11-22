@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use citrustool_archive::members;
+use citrustool_archive::{members, wrap};
 use citrustool_texture::{TextureError, darc, lz11};
 use serde::Deserialize;
 
@@ -34,14 +34,39 @@ fn split_member(path: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// An archive's bytes, unpacked when packed; `None` for anything else.
+/// The extension a file's magic gives it, for a text file under another name (an MSBT as `.dat`).
+fn content_ext(head: &[u8]) -> Option<&'static str> {
+    match head.get(..8)? {
+        b"MsgStdBn" => Some("msbt"),
+        b"MsgFlwBn" => Some("msbf"),
+        b"MsgPrjBn" => Some("msbp"),
+        h if h.starts_with(b"CFNT") => Some("bcfnt"),
+        _ => None,
+    }
+}
+
+/// Whether a name's extension is one of [`EXTENSIONS`].
+fn listed_ext(name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    ext.is_some_and(|e| EXTENSIONS.contains(&e.as_str()))
+}
+
+/// The first 8 bytes of the file at `path`.
+fn head8(path: &Path) -> Vec<u8> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.take(8).read_to_end(&mut head);
+    }
+    head
+}
+
+/// An archive's bytes, unpacked when LZ10- or LZ11-packed; `None` for anything else.
 fn archive_of(bytes: Vec<u8>) -> Option<Vec<u8>> {
     if bytes.starts_with(b"darc") {
         return Some(bytes);
     }
-    if bytes.first() != Some(&0x11) {
-        return None;
-    }
+    wrap::by_type(&bytes)?;
     // a look at the start first: a packed model is large, and no archive
     if !lz11::decompress_prefix(&bytes, 4).is_ok_and(|b| b.starts_with(b"darc")) {
         return None;
@@ -49,15 +74,16 @@ fn archive_of(bytes: Vec<u8>) -> Option<Vec<u8>> {
     lz11::decompress(&bytes).ok()
 }
 
-/// Whether a file starts as an archive does, packed or not.
+/// Whether a file starts as an archive does, packed (LZ10 or LZ11) or not.
 fn looks_like_archive(path: &Path) -> bool {
     use std::io::Read;
     let mut head = Vec::new();
     let read = std::fs::File::open(path).and_then(|f| f.take(64).read_to_end(&mut head));
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
     read.is_ok()
         && (head.starts_with(b"darc")
-            || (head.first() == Some(&0x11)
-                && lz11::decompress_prefix(&head, 4).is_ok_and(|b| b.starts_with(b"darc"))))
+            || wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 4)
+                .is_some_and(|(_, b)| b.starts_with(b"darc")))
 }
 
 /// One file the text view lists.
@@ -213,7 +239,7 @@ impl TextProject {
                 let path = format!("{romfs}/{rel}");
                 let changed = self.differs_from_original(&path);
                 out.push(TextEntry {
-                    class: self.profile.class_of(&rel).cloned(),
+                    class: self.class_of(&path).cloned(),
                     path,
                     romfs: rel,
                     changed,
@@ -231,7 +257,7 @@ impl TextProject {
                 .or_insert_with_key(|c| self.changed_inside(c))
                 .contains(member);
             out.push(TextEntry {
-                class: self.profile.class_of(&rel).cloned(),
+                class: self.class_of(&path).cloned(),
                 changed,
                 path,
                 romfs: rel,
@@ -275,8 +301,7 @@ impl TextProject {
                         continue;
                     };
                     for f in darc::files(&archive).unwrap_or_default() {
-                        let ext = f.path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-                        if ext.is_some_and(|e| EXTENSIONS.contains(&e.as_str())) {
+                        if listed_ext(&f.path) || content_ext(&archive[f.offset..]).is_some() {
                             out.push((folder.clone(), rel.clone(), f.path, f.size as u64));
                         }
                     }
@@ -346,10 +371,13 @@ impl TextProject {
         if members::is_member(&self.root, path) {
             return Ok(rel);
         }
-        let flow = rel.to_ascii_lowercase().ends_with(".msbf") || is_plain_name(rel);
+        // what the content says it is, for a file under another name
+        let named = self.named(path);
+        let named = &named[path.len() - rel.len()..];
+        let flow = named.to_ascii_lowercase().ends_with(".msbf") || is_plain_name(rel);
         if !flow
-            && (!self.profile.class_of(rel).is_some_and(|c| c.editable)
-                || umsbt_or_msbt(rel).is_none())
+            && (!self.profile.class_of(named).is_some_and(|c| c.editable)
+                || umsbt_or_msbt(named).is_none())
         {
             return Err(refuse());
         }
@@ -439,7 +467,7 @@ impl TextProject {
     /// The messages of the text file at `path` (project-relative).
     pub fn load(&self, path: &str) -> Result<TextFile, TextError> {
         // a flow and a plain file have their own ways in
-        if path.to_ascii_lowercase().ends_with(".msbf") || is_plain_name(path) {
+        if self.named(path).to_ascii_lowercase().ends_with(".msbf") || is_plain_name(path) {
             return Err(TextError::NotText(path.to_string()));
         }
         let bytes = self.read(path)?;
@@ -484,7 +512,11 @@ impl TextProject {
         files.sort_by_key(|entry| entry.path.contains(IN_ARCHIVE));
         files
             .into_iter()
-            .filter(|entry| entry.path.to_ascii_lowercase().ends_with(".msbp"))
+            .filter(|entry| {
+                self.named(&entry.path)
+                    .to_ascii_lowercase()
+                    .ends_with(".msbp")
+            })
             .find_map(|entry| match self.bytes_at(&self.root, &entry.path) {
                 Ok(bytes) => crate::msbp::catalogue(&bytes).err().map(|e| e.to_string()),
                 Err(e) => Some(e.to_string()),
@@ -498,7 +530,11 @@ impl TextProject {
         files.sort_by_key(|entry| entry.path.contains(IN_ARCHIVE));
         files
             .into_iter()
-            .filter(|entry| entry.path.to_ascii_lowercase().ends_with(".msbp"))
+            .filter(|entry| {
+                self.named(&entry.path)
+                    .to_ascii_lowercase()
+                    .ends_with(".msbp")
+            })
             .find_map(|entry| {
                 let bytes = self.bytes_at(&self.root, &entry.path).ok()?;
                 read(&bytes)
@@ -649,7 +685,7 @@ impl TextProject {
         std::fs::File::open(self.root.join(path))
             .and_then(|f| f.take(64).read_to_end(&mut head))
             .is_ok()
-            && head.first() == Some(&0x11)
+            && wrap::by_type(&head).is_some()
             && citrustool_texture::lz11::decompress_prefix(&head, 5).is_ok_and(|b| b == b"<?xml")
     }
 
@@ -670,12 +706,12 @@ impl TextProject {
         }
         let raw = self.read(path)?;
         // a member of an archive comes unpacked already
-        let packed = raw.first() == Some(&0x11)
+        let packed = wrap::by_type(&raw).is_some()
             && !path.contains(IN_ARCHIVE)
             && path.to_ascii_lowercase().ends_with("_lz.bin");
         let bytes = if packed {
             citrustool_texture::lz11::decompress(&raw)
-                .map_err(|e| TextError::format("LZ11", e.to_string()))?
+                .map_err(|e| TextError::format("packed file", e.to_string()))?
         } else {
             raw
         };
@@ -717,7 +753,7 @@ impl TextProject {
         }
         let bytes = crate::plain::encode_keeping(text, encoding, &now, &old)?;
         let bytes = if packed {
-            citrustool_texture::lz11::compress(&bytes)
+            citrustool_texture::lz11::repack(&self.read(path)?, bytes)
         } else {
             bytes
         };
@@ -840,13 +876,33 @@ impl TextProject {
         self.save(path, &file)
     }
 
-    /// The class of a project-relative path.
+    /// The class of a project-relative path (by its content for a text file under another name).
     pub fn class_of(&self, path: &str) -> Option<&'static FileClass> {
+        let named = self.named(path);
         let rel = self
             .folders
             .iter()
-            .find_map(|folder| path.strip_prefix(folder.as_str())?.strip_prefix("/romfs/"))?;
+            .find_map(|folder| named.strip_prefix(folder.as_str())?.strip_prefix("/romfs/"))?;
         self.profile.class_of(rel)
+    }
+
+    /// `path` as the tools name it: with the extension its magic gives it added when its own
+    /// extension is no text file's (`Message/a.dat` holding an MSBT is `Message/a.dat.msbt`). A
+    /// GARC member says what it is by its content elsewhere.
+    fn named(&self, path: &str) -> String {
+        if listed_ext(path) || members::is_member(&self.root, path) {
+            return path.to_string();
+        }
+        let (container, member) = split_member(path);
+        let head = match self.inside(&self.root.join(container), path) {
+            Err(_) => Vec::new(),
+            Ok(full) if member.is_none() => head8(&full),
+            Ok(_) => self.bytes_at(&self.root, path).unwrap_or_default(),
+        };
+        match content_ext(&head) {
+            Some(ext) => format!("{path}.{ext}"),
+            None => path.to_string(),
+        }
     }
 
     /// The font a class's text box is measured with, from the first content that has it.
@@ -905,7 +961,11 @@ fn with_member(
             "{path}: the archive would be larger than 64 MiB unpacked"
         )));
     }
-    Ok(if packed { lz11::compress(&new) } else { new })
+    Ok(if packed {
+        lz11::repack(current, new)
+    } else {
+        new
+    })
 }
 
 /// Whether a path names a plain text file: `.txt`, or a packed file that holds XML.
@@ -989,7 +1049,8 @@ fn write(target: &Path, bytes: &[u8], force: bool) -> Result<(), TextError> {
     Ok(())
 }
 
-/// Collects the text files below `dir` as (relative path, size), without following links.
+/// Collects the text files below `dir` as (relative path, size), without following links: by
+/// their extension, or by their magic under another name.
 fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, u64)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -1010,12 +1071,11 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, u64)>) {
         };
         if kind.is_dir() {
             walk(&entry.path(), &rel, out);
-        } else if kind.is_file() {
-            let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-            if ext.is_some_and(|e| EXTENSIONS.contains(&e.as_str())) {
-                let size = entry.metadata().map_or(0, |m| m.len());
-                out.push((rel, size));
-            }
+        } else if kind.is_file()
+            && (listed_ext(&name) || content_ext(&head8(&entry.path())).is_some())
+        {
+            let size = entry.metadata().map_or(0, |m| m.len());
+            out.push((rel, size));
         }
     }
 }

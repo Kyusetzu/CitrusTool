@@ -24,6 +24,7 @@ pub fn holder_word(holder: Holder) -> &'static str {
         Holder::Clim => "Image",
         Holder::RawImage => "Raw image",
         Holder::PackedIcon => "Packed icon",
+        Holder::PackedFont => "Packed font",
         Holder::PackedRawImage => "Packed raw image",
         Holder::Pattern => "Pattern",
         Holder::Darc => "Layout images",

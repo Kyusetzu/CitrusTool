@@ -38,21 +38,16 @@ pub enum Holder {
 }
 
 impl Holder {
-    /// What the file is, by its name and first bytes; None for a file without audio.
+    /// What the file is, by its magic whatever its name (the banner by both); None for a file
+    /// without audio.
     pub fn of(name: &str, head: &[u8]) -> Option<Holder> {
-        let lower = name.to_ascii_lowercase();
-        if lower == "banner.bin" && head.starts_with(b"CBMD") {
-            Some(Holder::Banner)
-        } else if lower.ends_with(".bcwav") && head.starts_with(b"CWAV") {
-            Some(Holder::Wave)
-        } else if lower.ends_with(".bcwar") && head.starts_with(b"CWAR") {
-            Some(Holder::WaveArchive)
-        } else if lower.ends_with(".bcstm") && head.starts_with(b"CSTM") {
-            Some(Holder::Stream)
-        } else if lower.ends_with(".bcsar") && head.starts_with(b"CSAR") {
-            Some(Holder::Archive)
-        } else {
-            None
+        match head.get(..4)? {
+            b"CBMD" if name.eq_ignore_ascii_case("banner.bin") => Some(Holder::Banner),
+            b"CWAV" => Some(Holder::Wave),
+            b"CWAR" => Some(Holder::WaveArchive),
+            b"CSTM" => Some(Holder::Stream),
+            b"CSAR" => Some(Holder::Archive),
+            _ => None,
         }
     }
 }
@@ -1055,6 +1050,45 @@ pub(crate) mod tests {
             rate,
             channels: vec![c.clone(), c],
             looping: None,
+        }
+    }
+
+    #[test]
+    fn sound_by_magic_any_name() {
+        let dir = sample();
+        let (stream, archive) = (
+            std::fs::read(dir.path().join(STREAM)).unwrap(),
+            std::fs::read(dir.path().join(ARCHIVE)).unwrap(),
+        );
+        let w = crate::cwav::write(
+            0x0201_0000,
+            16_000,
+            &[tone(800, 16_000, 300.0, 9000.0)],
+            None,
+        )
+        .unwrap();
+        for (rel, bytes, holder) in [
+            ("0000/romfs/x/a.stm", stream, Holder::Stream),
+            ("0000/romfs/x/b.sar", archive, Holder::Archive),
+            ("0000/romfs/x/c.wav", w.clone(), Holder::Wave),
+            (
+                "0000/romfs/x/d.bin",
+                crate::testing::cwar_bytes(&[w]),
+                Holder::WaveArchive,
+            ),
+        ] {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            let p = AudioProject::open(dir.path()).unwrap();
+            assert!(
+                p.files()
+                    .iter()
+                    .any(|f| f.path == rel && f.holder == holder),
+                "{rel}"
+            );
+            assert_eq!(p.holder(rel).unwrap(), holder);
+            assert!(!p.items(rel).unwrap().is_empty(), "{rel}");
         }
     }
 

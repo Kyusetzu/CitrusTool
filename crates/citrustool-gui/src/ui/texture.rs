@@ -333,7 +333,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     });
     ui.add_space(6.0);
     // above the sheets, of which a font may have a hundred
-    if holder == Some(Holder::Font) {
+    if matches!(holder, Some(Holder::Font | Holder::PackedFont)) {
         font_section(ui, p, pane, path);
         ui.add_space(6.0);
     }
@@ -428,7 +428,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     }
     if let Some((_, texture)) = open.pane_big.clone() {
         // a font's characters follow, and have to stay on screen
-        let height = if holder == Some(Holder::Font) {
+        let height = if matches!(holder, Some(Holder::Font | Holder::PackedFont)) {
             128.0
         } else {
             320.0
@@ -473,7 +473,14 @@ pub(super) fn image_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &
         .and_then(|o| o.holder);
     if matches!(
         holder,
-        Some(Holder::Font | Holder::Icon | Holder::PackedIcon | Holder::Ptcl | Holder::Banner)
+        Some(
+            Holder::Font
+                | Holder::PackedFont
+                | Holder::Icon
+                | Holder::PackedIcon
+                | Holder::Ptcl
+                | Holder::Banner
+        )
     ) {
         return self::pane(ui, p, state, path);
     }

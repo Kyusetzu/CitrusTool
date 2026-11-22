@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use citrus_core::output::Cancel;
 use citrustool_archive::members::{self, Keep, MAX_MEMBER};
-use citrustool_archive::{lz11, read_sub};
+use citrustool_archive::read_sub;
+use citrustool_archive::wrap::{self, Wrap};
 
 use crate::front::archive_folder::{
     FolderImport, entry_names, file_to_folder, from_folder_keeping, to_folder,
@@ -287,10 +288,12 @@ fn list_inner(target: &Target) -> Result<String> {
             .unwrap_or_else(|| "-".into());
         // a known kind carries the mark in its detail already; sub-files past the size every
         // tool refuses are not read just for the mark
-        let packed = !what.ends_with("LZ11")
-            && size <= MAX_MEMBER
-            && is_packed(&mut file, &read.garc, e, s)?;
-        let packed = if packed { ", LZ11" } else { "" };
+        let packed = if what.ends_with("LZ10") || what.ends_with("LZ11") || size > MAX_MEMBER {
+            String::new()
+        } else {
+            packing(&mut file, &read.garc, e, s)?
+                .map_or_else(String::new, |w| format!(", {}", w.name()))
+        };
         out.push_str(&format!("{name:<10} {size:>10} bytes  {what}{packed}\n"));
         for (m, member) in kind.iter().flat_map(|k| k.members.iter()).enumerate() {
             let what = member
@@ -319,24 +322,28 @@ fn list_inner(target: &Target) -> Result<String> {
     Ok(out)
 }
 
-/// Whether the sub-file reads as LZ11: only its first byte is read, and the whole sub-file only
-/// when that byte is the LZ11 marker (the strict check needs the whole stream).
-pub fn is_packed<R: io::Read + io::Seek>(
+/// How the sub-file is packed, if it is: only its first byte is read, and the whole sub-file only
+/// when that byte is an LZ10 or LZ11 type byte (the strict check needs the whole stream).
+pub fn packing<R: io::Read + io::Seek>(
     r: &mut R,
     g: &citrustool_archive::Garc,
     e: usize,
     s: usize,
-) -> Result<bool> {
+) -> Result<Option<Wrap>> {
     let Some(sub) = g.sub(e, s) else {
-        return Ok(false);
+        return Ok(None);
     };
     if sub.length == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     r.seek(io::SeekFrom::Start(g.data_offset() + sub.start))?;
     let mut first = [0u8; 1];
     r.read_exact(&mut first)?;
-    Ok(first[0] == 0x11 && lz11::is_lz11(&read_sub(r, g, e, s)?))
+    Ok(if matches!(first[0], 0x10 | 0x11) {
+        wrap::detect(&read_sub(r, g, e, s)?)
+    } else {
+        None
+    })
 }
 
 pub fn run_list(file: &Path, project: Option<&Path>) -> Result<()> {
@@ -536,13 +543,13 @@ mod tests {
     #[test]
     fn the_lz11_mark_reads_only_the_first_byte_of_a_plain_entry() {
         let big = vec![0u8; 1 << 20];
-        let packed = lz11::compress(&[7u8; 300]);
+        let packed = citrustool_archive::lz11::compress(&[7u8; 300]);
         let bytes = garc_bytes(0x0400, 4, &[vec![(0, big, 0)], vec![(0, packed, 0)]]);
         let g = citrustool_archive::read_tables(&mut io::Cursor::new(&bytes)).unwrap();
         let mut r = Counting(io::Cursor::new(bytes), 0);
-        assert!(!is_packed(&mut r, &g, 0, 0).unwrap());
+        assert_eq!(packing(&mut r, &g, 0, 0).unwrap(), None);
         assert!(r.1 <= 16, "{} bytes read", r.1);
-        assert!(is_packed(&mut r, &g, 1, 0).unwrap());
+        assert_eq!(packing(&mut r, &g, 1, 0).unwrap(), Some(Wrap::Lz11));
     }
 
     fn loose() -> (tempfile::TempDir, PathBuf) {

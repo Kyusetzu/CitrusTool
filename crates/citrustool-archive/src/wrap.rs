@@ -1,0 +1,139 @@
+//! The packing around a file or member: LZ10 or LZ11 (Yaz0 follows). A wrapper is seen by a strict
+//! check, never by a trial decode while listing: LZ11 by [`lz11::is_lz11`], LZ10 by
+//! [`lz10::is_lz10`] and a stream that takes the whole file. A changed file is packed again with
+//! the codec it had; an unchanged one keeps its bytes.
+
+use crate::{ArchiveError, lz10, lz11};
+
+/// How a file is packed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Wrap {
+    Lz10,
+    Lz11,
+    /// Recognised from Task 5 on; [`detect`] does not return it yet.
+    Yaz0,
+}
+
+impl Wrap {
+    /// The codec's name, as the CLI and the GUI show it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Wrap::Lz10 => "LZ10",
+            Wrap::Lz11 => "LZ11",
+            Wrap::Yaz0 => "Yaz0",
+        }
+    }
+}
+
+/// How the whole of `b` is packed, if it is.
+pub fn detect(b: &[u8]) -> Option<Wrap> {
+    match b.first() {
+        Some(0x11) if lz11::is_lz11(b) => Some(Wrap::Lz11),
+        Some(0x10) if lz10::is_whole(b) => Some(Wrap::Lz10),
+        _ => None,
+    }
+}
+
+/// The codec the type byte of `b` names (0x10 LZ10, 0x11 LZ11), for content already judged packed
+/// (by [`head`] and the magic inside): no check of the stream.
+pub fn by_type(b: &[u8]) -> Option<Wrap> {
+    match b.first() {
+        Some(0x10) => Some(Wrap::Lz10),
+        Some(0x11) => Some(Wrap::Lz11),
+        _ => None,
+    }
+}
+
+/// How the file whose first bytes are `head` and whose length is `len` seems packed, and its
+/// first `limit` unpacked bytes: for a classifier that has only the start of a file. A file that
+/// passes is packed or not by what the unpacked bytes are; the caller checks their magic.
+pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
+    match head.first() {
+        Some(0x11) => lz11::decompress_prefix(head, limit)
+            .ok()
+            .map(|p| (Wrap::Lz11, p)),
+        Some(0x10) if lz10::looks_lz10(head, len) => lz10::decompress_prefix(head, limit)
+            .ok()
+            .map(|p| (Wrap::Lz10, p)),
+        _ => None,
+    }
+}
+
+/// The plain bytes of `b` and how it was packed (None and `b` itself when it is not packed).
+pub fn unwrap(b: &[u8]) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
+    let refuse = |e: String| ArchiveError::format("packed file", e);
+    Ok(match detect(b) {
+        Some(Wrap::Lz11) => (
+            Some(Wrap::Lz11),
+            lz11::decompress(b).map_err(|e| refuse(e.to_string()))?,
+        ),
+        Some(Wrap::Lz10) => (
+            Some(Wrap::Lz10),
+            lz10::decompress(b).map_err(|e| refuse(e.to_string()))?,
+        ),
+        Some(Wrap::Yaz0) => return Err(ArchiveError::Unsupported("Yaz0".into())),
+        None => (None, b.to_vec()),
+    })
+}
+
+/// `plain` packed the way `original` was (`wrap` is what [`detect`] said of it): `original`
+/// itself when `plain` is what it unpacks to, so untouched packed data keeps its bytes.
+pub fn rewrap(wrap: Option<Wrap>, original: &[u8], plain: Vec<u8>) -> Vec<u8> {
+    let unchanged = |unpacked: Option<Vec<u8>>| unpacked.is_some_and(|u| u == plain);
+    match wrap {
+        None => plain,
+        Some(Wrap::Lz11) if unchanged(lz11::decompress(original).ok()) => original.to_vec(),
+        Some(Wrap::Lz10) if unchanged(lz10::decompress(original).ok()) => original.to_vec(),
+        Some(w) => pack(w, plain),
+    }
+}
+
+/// `plain` packed with `wrap`.
+pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Vec<u8> {
+    match wrap {
+        Wrap::Lz11 => lz11::compress(&plain),
+        Wrap::Lz10 => lz10::compress(&plain),
+        // nothing returns Yaz0 before Task 5
+        Wrap::Yaz0 => plain,
+    }
+}
+
+/// [`rewrap`] with the codec [`detect`] sees in `original`.
+pub fn again(original: &[u8], plain: Vec<u8>) -> Vec<u8> {
+    rewrap(detect(original), original, plain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_codecs_are_seen_and_kept() {
+        let plain = b"CGFX and more, and more, and more".to_vec();
+        for (wrap, packed) in [
+            (Wrap::Lz10, lz10::compress(&plain)),
+            (Wrap::Lz11, lz11::compress(&plain)),
+        ] {
+            assert_eq!(detect(&packed), Some(wrap));
+            assert_eq!(unwrap(&packed).unwrap(), (Some(wrap), plain.clone()));
+            let (w, p) = head(&packed[..16], packed.len(), 4).unwrap();
+            assert_eq!((w, p.as_slice()), (wrap, b"CGFX".as_slice()));
+            // unchanged: the very bytes; changed: the same codec
+            assert_eq!(rewrap(Some(wrap), &packed, plain.clone()), packed);
+            let new = again(&packed, b"new new new new".to_vec());
+            assert_eq!(detect(&new), Some(wrap));
+            assert_eq!(unwrap(&new).unwrap().1, b"new new new new");
+        }
+        assert_eq!(unwrap(b"CGFX").unwrap(), (None, b"CGFX".to_vec()));
+        assert_eq!(again(b"raw", b"new".to_vec()), b"new");
+        assert_eq!(Wrap::Lz10.name(), "LZ10");
+    }
+
+    #[test]
+    fn a_raw_file_starting_like_lz10_stays_raw() {
+        let mut raw = vec![0x10, 4, 0, 0, 0, b'a', b'b', b'c', b'd'];
+        raw.extend(b"and the raw file goes on with its own data");
+        assert_eq!(detect(&raw), None);
+        assert_eq!(unwrap(&raw).unwrap(), (None, raw.clone()));
+    }
+}

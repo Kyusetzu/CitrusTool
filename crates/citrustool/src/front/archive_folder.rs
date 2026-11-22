@@ -1,5 +1,5 @@
 //! A GARC of a project to a folder of numbered files and back: each sub-file is written as its
-//! plain bytes (LZ11 unpacked) under the name the explorer gives it (`0012`, `0012.1`), and a
+//! plain bytes (LZ10 and LZ11 unpacked) under the name the explorer gives it (`0012`, `0012.1`), and a
 //! folder made that way goes back with a dry run first. Only what differs is written, packed
 //! again where the archive packs it, in one rewrite of the archive that keeps its original once.
 //!
@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use citrus_core::output::Cancel;
 use citrustool_archive::members::{self, Keep, MAX_MEMBER, write_many_keeping};
-use citrustool_archive::{Address, Garc, lz11, pack, read_sub, rebuild_pack, rebuilt_len};
+use citrustool_archive::wrap;
+use citrustool_archive::{Address, Garc, pack, read_sub, rebuild_pack, rebuilt_len};
 
 /// The folder of a pack entry's members is named after it with this suffix.
 pub const MEMBERS: &str = ".members";
@@ -79,14 +80,14 @@ fn open(root: &Path, path: &str) -> Result<(BufReader<File>, Garc)> {
     Ok((r, g))
 }
 
-/// Plain bytes of stored ones: LZ11 unpacked (strictly judged), else as they are; and whether
-/// they were packed.
+/// Plain bytes of stored ones: LZ10 or LZ11 unpacked (strictly judged), else as they are; and
+/// whether they were packed.
 fn plain(stored: Vec<u8>) -> Result<(Vec<u8>, bool)> {
-    if lz11::is_lz11(&stored) {
-        Ok((lz11::decompress(&stored)?, true))
-    } else {
-        Ok((stored, false))
+    if wrap::detect(&stored).is_none() {
+        return Ok((stored, false));
     }
+    let (wrap, plain) = wrap::unwrap(&stored)?;
+    Ok((plain, wrap.is_some()))
 }
 
 /// Writes every sub-file of the GARC `path` into `out` (new or empty, outside the project) as
@@ -357,10 +358,13 @@ pub fn from_folder_keeping(
             }
         } else if new == now {
             report.unchanged += 1;
-        } else if !packed && lz11::is_lz11(&new) {
+        } else if let Some(w) = wrap::detect(&new).filter(|_| !packed) {
             report.refused.push((
                 name,
-                "it would read as LZ11-packed; this entry is stored plain".into(),
+                format!(
+                    "it would read as {}-packed; this entry is stored plain",
+                    w.name()
+                ),
             ));
         } else {
             report.changes.push(name);
@@ -429,7 +433,7 @@ mod tests {
             4,
             &[
                 one(b"first".to_vec()),
-                one(lz11::compress(&[7u8; 300])),
+                one(citrustool_archive::lz11::compress(&[7u8; 300])),
                 vec![(0, b"zero".to_vec(), 0), (2, b"two".to_vec(), 0)],
             ],
         );

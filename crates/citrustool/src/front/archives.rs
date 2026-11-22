@@ -9,15 +9,16 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
 use citrus_core::output::Cancel;
-use citrustool_archive::{Address, Garc, Pack, Sub, lz11, pack_head, read_tables};
+use citrustool_archive::wrap::{self, Wrap};
+use citrustool_archive::{Address, Garc, Pack, Sub, lz10, lz11, pack_head, read_tables};
 use serde::{Deserialize, Serialize};
 
 use crate::front::files::{FileNode, FileState};
 use crate::front::kinds::{Category, FileKind, count_empty, detect_bytes, known_format, settled};
 
 /// The version of the kind rules: a cache made with other rules (or none) is read again. 1: kinds
-/// by content (footer sizes, SARC/NARC/CTPK/CIA), Empty slots, the BCH note.
-const RULES: u32 = 1;
+/// by content (footer sizes, SARC/NARC/CTPK/CIA), Empty slots, the BCH note. 2: LZ10.
+const RULES: u32 = 2;
 
 /// Where the kind cache lives, below the project.
 pub const KINDS: &str = citrustool_archive::members::KINDS;
@@ -411,12 +412,16 @@ pub fn detect_kinds(
     Ok(kinds)
 }
 
-/// The unpacked size an LZ11 header claims, when the stored length can be a stream of it: a
-/// stream stores at most 9 bytes per 8 it makes, plus its header and a slot's padding.
-fn lz_size(b: &[u8], len: usize) -> Option<usize> {
-    if b.first() != Some(&0x11) {
-        return None;
-    }
+/// How an entry starting with `b` of `len` stored bytes seems packed, and the unpacked size its
+/// header claims, when the stored length can be a stream of it: a stream stores at most 9 bytes
+/// per 8 it makes, plus its header and a slot's padding. LZ10 also has to pass
+/// [`lz10::looks_lz10`]: no trial decode beyond the head.
+fn lz_size(b: &[u8], len: usize) -> Option<(Wrap, usize)> {
+    let wrap = match b.first() {
+        Some(0x11) => Wrap::Lz11,
+        Some(0x10) if lz10::looks_lz10(b, len) => Wrap::Lz10,
+        _ => return None,
+    };
     let short = u32::from_le_bytes([*b.get(1)?, *b.get(2)?, *b.get(3)?, 0]);
     let size = if short == 0 {
         u32::from_le_bytes(b.get(4..8)?.try_into().ok()?)
@@ -424,21 +429,30 @@ fn lz_size(b: &[u8], len: usize) -> Option<usize> {
         short
     };
     let size = usize::try_from(size).ok().filter(|&s| s > 0)?;
-    (size.saturating_add(size / 8).saturating_add(16) >= len).then_some(size)
+    (size.saturating_add(size / 8).saturating_add(16) >= len).then_some((wrap, size))
 }
 
-/// The first `limit` unpacked bytes of an LZ11 entry of `len` stored bytes at `at`, claiming
+/// The first `limit` unpacked bytes of `b`, packed with `wrap`.
+fn prefix(wrap: Wrap, b: &[u8], limit: usize) -> Option<Vec<u8>> {
+    match wrap {
+        Wrap::Lz10 => lz10::decompress_prefix(b, limit).ok(),
+        Wrap::Lz11 => lz11::decompress_prefix(b, limit).ok(),
+        Wrap::Yaz0 => None,
+    }
+}
+
+/// The first `limit` unpacked bytes of a packed entry of `len` stored bytes at `at`, claiming
 /// `size`: a stream makes at least 8 bytes per 9 it stores, so that many stored bytes suffice.
 fn unpacked(
     r: &mut Reader,
     at: u64,
     len: usize,
-    size: usize,
+    (wrap, size): (Wrap, usize),
     limit: usize,
 ) -> std::io::Result<Option<Vec<u8>>> {
     let want = limit.min(size);
     let stored = r.read(at, len.min(want + want / 8 + 16))?;
-    Ok(lz11::decompress_prefix(&stored, want).ok())
+    Ok(prefix(wrap, &stored, want))
 }
 
 fn known(kind: FileKind) -> SubKind {
@@ -480,9 +494,9 @@ fn sub_kind(r: &mut Reader, base: u64, sub: &Sub) -> std::io::Result<SubKind> {
     let at = base + sub.start;
     let len = usize::try_from(sub.length).map_err(std::io::Error::other)?;
     let head = r.read(at, len.min(PROBE))?;
-    // LZ11 first: a packed file's last stored bytes may look like a texture's footer
-    if let Some(size) = lz_size(&head, len)
-        && let Some(kind) = lz_kind(r, at, len, size)?
+    // LZ first: a packed file's last stored bytes may look like a texture's footer
+    if let Some(claim) = lz_size(&head, len)
+        && let Some(kind) = lz_kind(r, at, len, claim)?
     {
         return Ok(kind);
     }
@@ -500,21 +514,28 @@ fn sub_kind(r: &mut Reader, base: u64, sub: &Sub) -> std::io::Result<SubKind> {
         .unwrap_or_default())
 }
 
-/// The kind of an LZ11 entry of `len` stored bytes claiming `size`, or none when it is no stream
-/// after all.
-fn lz_kind(r: &mut Reader, at: u64, len: usize, size: usize) -> std::io::Result<Option<SubKind>> {
-    let plain = if len <= HEAD {
+/// The kind of a packed entry of `len` stored bytes with the claim of [`lz_size`], or none when
+/// it is no stream after all.
+fn lz_kind(
+    r: &mut Reader,
+    at: u64,
+    len: usize,
+    claim: (Wrap, usize),
+) -> std::io::Result<Option<SubKind>> {
+    let (wrap, size) = claim;
+    let whole = len <= HEAD;
+    let plain = if whole {
         // read whole, the stream must take every byte
         let whole = r.read(at, len)?;
-        if !lz11::is_lz11(&whole) {
+        if wrap::detect(&whole) != Some(wrap) {
             return Ok(None);
         }
-        lz11::decompress_prefix(&whole, size.min(HEAD)).ok()
+        prefix(wrap, &whole, size.min(HEAD))
     } else {
         // read in part, its start must unpack
-        match unpacked(r, at, len, size, PROBE)? {
+        match unpacked(r, at, len, claim, PROBE)? {
             Some(plain) if wanted(&plain).min(size) > plain.len() => {
-                unpacked(r, at, len, size, wanted(&plain))?
+                unpacked(r, at, len, claim, wanted(&plain))?
             }
             plain => plain,
         }
@@ -523,7 +544,7 @@ fn lz_kind(r: &mut Reader, at: u64, len: usize, size: usize) -> std::io::Result<
         return Ok(None);
     };
     if let Some(p) = pack_head(&plain, size) {
-        let view = unpacked(r, at, len, size, PACK_VIEW)?.unwrap_or(plain);
+        let view = unpacked(r, at, len, claim, PACK_VIEW)?.unwrap_or(plain);
         let mut kind = pack_kind(r, &p, |m| {
             let end = m.end.min(view.len());
             let head = &view[m.start.min(end)..end.min(m.start.saturating_add(HEAD))];
@@ -534,7 +555,7 @@ fn lz_kind(r: &mut Reader, at: u64, len: usize, size: usize) -> std::io::Result<
             };
             member_kind(head, last, m.len(), pack_align(&p))
         });
-        kind.kind = kind.kind.map(packed);
+        kind.kind = kind.kind.map(|k| packed(k, wrap));
         return Ok(Some(kind));
     }
     let tail = if plain.len() == size {
@@ -543,10 +564,12 @@ fn lz_kind(r: &mut Reader, at: u64, len: usize, size: usize) -> std::io::Result<
         &[]
     };
     let kind = match detect_bytes("", &plain, tail, size as u64) {
-        Some(kind) => packed(kind),
+        Some(kind) => packed(kind, wrap),
+        // only its head was looked at: a false LZ10 stays unknown, never a wrong kind
+        None if wrap == Wrap::Lz10 && !whole => return Ok(None),
         None => FileKind {
             category: Category::Compressed,
-            format: "LZ11",
+            format: wrap.name(),
             detail: None,
         },
     };
@@ -621,10 +644,11 @@ fn member_kind(head: &[u8], last: &[u8], size: usize, align: usize) -> Option<Fi
 }
 
 /// `kind` marked as stored LZ11-packed.
-fn packed(mut kind: FileKind) -> FileKind {
+fn packed(mut kind: FileKind, wrap: Wrap) -> FileKind {
+    let name = wrap.name();
     kind.detail = Some(match kind.detail {
-        Some(detail) => format!("{detail} · LZ11"),
-        None => "LZ11".into(),
+        Some(detail) => format!("{detail} · {name}"),
+        None => name.into(),
     });
     kind
 }
@@ -1063,6 +1087,47 @@ mod tests {
         );
         assert_eq!(k(4).unwrap().describe(), "BCSTM · LZ11");
         assert_eq!(k(5), None);
+    }
+
+    #[test]
+    fn kinds_from_content_after_lz10() {
+        use citrustool_archive::lz10;
+        let mut big = b"CSTM".to_vec();
+        big.extend(noise(200_000, 7));
+        // the type byte and a fitting size, but a first reference before the start
+        let mut fake = vec![0x10, 0x08, 0, 0, 0x80, 0, 0];
+        fake.extend(noise(40, 3));
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[
+                one(lz10::compress(&msbt())),
+                one(fake),
+                one(lz10::compress(&noise(500, 9))),
+                one(lz10::compress(&big)),
+                one(lz10::compress(&pack_bytes(
+                    b"AD",
+                    0x80,
+                    &[&msbt(), &cstm()],
+                ))),
+            ],
+        );
+        assert!(lz10::compress(&big).len() > HEAD + HEAD / 8 + 16);
+        let (_f, project) = project_with(&garc);
+        let kinds = archive_kinds(&project, GARC, &Cancel::default())
+            .unwrap()
+            .kinds;
+        let k = |e: usize| kinds.entries[e][0].kind.clone();
+        assert_eq!(k(0).unwrap().describe(), "MSBT · LZ10");
+        assert_eq!(k(1), None, "a 0x10 start that is no stream");
+        let packed = k(2).unwrap();
+        assert_eq!(
+            (packed.category, packed.format),
+            (Category::Compressed, "LZ10")
+        );
+        assert_eq!(k(3).unwrap().describe(), "BCSTM · LZ10");
+        assert!(k(4).unwrap().describe().ends_with("LZ10"), "{:?}", k(4));
+        assert_eq!(kinds.entries[4][0].members.len(), 2);
     }
 
     #[test]

@@ -204,9 +204,12 @@ pub fn count_empty(mut kind: FileKind, empty: usize) -> FileKind {
     let count = format!("{empty} empty");
     kind.detail = Some(match kind.detail {
         None => count,
-        Some(detail) => match detail.strip_suffix("LZ11") {
-            Some("") => format!("{count} · LZ11"),
-            Some(rest) if rest.ends_with(" · ") => format!("{rest}{count} · LZ11"),
+        Some(detail) => match ["LZ10", "LZ11"]
+            .into_iter()
+            .find_map(|lz| Some((detail.strip_suffix(lz)?, lz)))
+        {
+            Some(("", lz)) => format!("{count} · {lz}"),
+            Some((rest, lz)) if rest.ends_with(" · ") => format!("{rest}{count} · {lz}"),
             _ => format!("{detail} · {count}"),
         },
     });
@@ -297,6 +300,7 @@ pub const FORMATS: &[&str] = &[
     "CRS",
     "CRR",
     "LZ",
+    "LZ10",
     "LZ11",
     "Pack",
 ];
@@ -600,11 +604,11 @@ mod tests {
         for k in &kinds {
             assert_eq!(known_format(k.format), Some(k.format));
         }
-        // every listed format is one detection or the archives (LZ11, Pack) name
+        // every listed format is one detection or the archives (LZ10, LZ11, Pack) name
         let seen: std::collections::BTreeSet<&str> = kinds
             .iter()
             .map(|k| k.format)
-            .chain(["LZ11", "Pack"])
+            .chain(["LZ10", "LZ11", "Pack"])
             .collect();
         assert_eq!(seen, FORMATS.iter().copied().collect());
         assert_eq!(known_format("nope"), None);

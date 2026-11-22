@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use citrus_core::output::{Cancel, lies_inside};
-use citrustool_archive::members;
+use citrustool_archive::{members, wrap};
 use citrustool_texture::{cbmd, cgfx as texture_cgfx, lz11, pica};
 use serde::Deserialize;
 
@@ -206,8 +206,8 @@ pub struct ModelProject {
 const BANNER: &str = "exefs/banner.bin";
 const BANNER_HEAD: usize = 0x88;
 
-/// A CGFX file's bytes: as it is, unpacked from LZ11 (Tomodachi Life's `_LZ.bin`), or the first
-/// part of a banner.
+/// A CGFX file's bytes: as it is, unpacked from LZ10 or LZ11 (Tomodachi Life's `_LZ.bin`) under
+/// any name, or the first part of a banner.
 pub fn cgfx_bytes(name: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
     if bytes.starts_with(b"CGFX") {
         return Some(bytes);
@@ -218,9 +218,10 @@ pub fn cgfx_bytes(name: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
         let out = lz11::decompress(&banner.parts.first()?.bytes).ok()?;
         return out.starts_with(b"CGFX").then_some(out);
     }
-    if lz11::packed_name(name) && bytes.first() == Some(&0x11) {
-        let out = lz11::decompress(&bytes).ok()?;
-        return out.starts_with(b"CGFX").then_some(out);
+    if wrap::by_type(&bytes).is_some()
+        && lz11::decompress_prefix(&bytes, 4).is_ok_and(|b| b.starts_with(b"CGFX"))
+    {
+        return lz11::decompress(&bytes).ok();
     }
     None
 }
@@ -229,12 +230,10 @@ fn is_banner(name: &str, head: &[u8]) -> bool {
     name.eq_ignore_ascii_case("banner.bin") && head.starts_with(b"CBMD")
 }
 
-/// Whether a file's name and first bytes say it may hold a CGFX file.
+/// Whether a file's name and first bytes say it may hold a CGFX file: whatever its extension
+/// (`.bcres`, `.bcmdl`, `.bcsdr` and others hold the same format), plain or LZ10/LZ11-packed.
 pub fn may_hold_cgfx(name: &str, head: &[u8]) -> bool {
-    // `.bcres`, and `.bcsdr` and others that hold the same format
-    is_banner(name, head)
-        || head.starts_with(b"CGFX")
-        || (lz11::packed_name(name) && head.first() == Some(&0x11))
+    is_banner(name, head) || head.starts_with(b"CGFX") || wrap::by_type(head).is_some()
 }
 
 fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
@@ -612,7 +611,7 @@ impl ModelProject {
             part.bytes = lz11::compress(cgfx);
             banner.write().map_err(refuse)?
         } else {
-            lz11::compress(cgfx)
+            lz11::repack(&raw, cgfx.to_vec())
         };
         // what could not be read again must not be written: packing has a limit of its own
         if out.len() as u64 > MAX_FILE || cgfx.len() as u64 > MAX_FILE {
@@ -926,8 +925,11 @@ fn head_of(path: &Path, name: &str) -> Option<Vec<u8>> {
     if is_banner(name, &bytes) {
         // the first part starts right behind the banner's head
         bytes.drain(..BANNER_HEAD.min(bytes.len()));
+        let out = lz11::decompress_prefix(&bytes, 4096).ok()?;
+        return out.starts_with(b"CGFX").then_some(out);
     }
-    let out = lz11::decompress_prefix(&bytes, 4096).ok()?;
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
+    let (_, out) = wrap::head(&bytes, usize::try_from(len).unwrap_or(usize::MAX), 4096)?;
     out.starts_with(b"CGFX").then_some(out)
 }
 
@@ -1571,5 +1573,37 @@ mod tests {
             p.save_shader(&format!("{outside}::0000"), b"DVLBxxxx")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn cgfx_as_bcmdl_opens_in_model() {
+        let lz10 = citrustool_archive::lz10::compress(&cgfx_model());
+        let dir = project(&BTreeMap::from([
+            ("0000/romfs/a/thing.bcmdl", cgfx_model()),
+            ("0000/romfs/b/thing.cmp", lz10.clone()),
+            ("0000/romfs/b/other.bin", vec![0x10; 32]),
+        ]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert_eq!(
+            p.files(),
+            ["0000/romfs/a/thing.bcmdl", "0000/romfs/b/thing.cmp"]
+        );
+        for path in p.files() {
+            assert_eq!(p.model_names(&path).unwrap(), ["thing"], "{path}");
+        }
+        // written back with the codec it had; the same model leaves the bytes alone
+        let path = "0000/romfs/b/thing.cmp";
+        let cgfx = p.read(path).unwrap();
+        p.save(path, &cgfx).unwrap();
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), lz10);
+        let mut changed = cgfx.clone();
+        changed.extend([0u8; 16]);
+        p.save(path, &changed).unwrap();
+        let now = std::fs::read(dir.path().join(path)).unwrap();
+        assert_eq!(
+            citrustool_archive::wrap::detect(&now),
+            Some(citrustool_archive::wrap::Wrap::Lz10)
+        );
+        assert_eq!(p.read(path).unwrap(), changed);
     }
 }

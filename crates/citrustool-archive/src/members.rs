@@ -1,8 +1,8 @@
 //! Files inside a project's GARC archives, read and written by their address
 //! (`0000/romfs/a/0/8/0::0012`, `…::0012.1`, `…::0012::3`).
 //!
-//! A member reads as plain bytes: an entry stored LZ11-packed is unpacked (judged with the strict
-//! [`lz11::is_lz11`] over its whole stored bytes), a pack member is its range of the pack, trailing
+//! A member reads as plain bytes: an entry stored LZ10- or LZ11-packed is unpacked (judged with the
+//! strict [`wrap::detect`] over its whole stored bytes), a pack member is its range of the pack, trailing
 //! padding included. A write packs again what was packed, rebuilds the pack and streams the GARC
 //! into a file beside it, which then takes its place. The first change of any member keeps the
 //! whole archive once under the caller's originals folder; a restore takes the member from there
@@ -13,10 +13,11 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::ArchiveError;
 use crate::address::{self, Address};
 use crate::garc::{self, Garc};
 use crate::pack::{pack, rebuild_pack, rebuilt_len};
-use crate::{ArchiveError, lz11};
+use crate::wrap::{self, Wrap};
 
 const WHAT: &str = "archive member";
 /// Where the first change of a GARC through its members keeps the archive, project-relative:
@@ -222,13 +223,26 @@ fn stored(r: &mut BufReader<File>, g: &Garc, a: &Address) -> Result<Vec<u8>, Arc
     garc::read_sub(r, g, a.entry, a.sub)
 }
 
-/// Stored bytes as plain ones, and whether they were LZ11.
-fn unpack(stored: Vec<u8>) -> Result<(Vec<u8>, bool), ArchiveError> {
-    if lz11::is_lz11(&stored) {
-        let plain = lz11::decompress(&stored).map_err(|e| refuse(e.to_string()))?;
-        Ok((plain, true))
-    } else {
-        Ok((stored, false))
+/// Stored bytes as plain ones, and how they were packed.
+fn unpack(stored: Vec<u8>) -> Result<(Vec<u8>, Option<Wrap>), ArchiveError> {
+    match wrap::detect(&stored) {
+        None => Ok((stored, None)),
+        Some(_) => wrap::unwrap(&stored).map(|(w, plain)| (plain, w)),
+    }
+}
+
+/// Plain bytes stored the way `wrap` says: packed again if they were packed. A plain entry must
+/// read back as written, not as unpacked data.
+fn repack(wrap: Option<Wrap>, plain: Vec<u8>, at: &str) -> Result<Vec<u8>, ArchiveError> {
+    match wrap {
+        Some(w) => Ok(wrap::pack(w, plain)),
+        None => match wrap::detect(&plain) {
+            Some(w) => Err(refuse(format!(
+                "{at}these bytes would read as {}-packed; a plain entry cannot hold them",
+                w.name()
+            ))),
+            None => Ok(plain),
+        },
     }
 }
 
@@ -520,13 +534,7 @@ pub fn write_keeping(
     if new == plain {
         return Ok(false);
     }
-    // what a plain entry holds must read back as written, not as unpacked LZ11
-    if !lz && lz11::is_lz11(&new) {
-        return Err(refuse(
-            "these bytes would read as LZ11-packed; a plain entry cannot hold them",
-        ));
-    }
-    let new = if lz { lz11::compress(&new) } else { new };
+    let new = repack(lz, new, "")?;
     let replace = BTreeMap::from([((a.entry, a.sub), new)]);
     rewrite_kept(root, &a.file, &full, r, &g, &replace, keep)?;
     Ok(true)
@@ -559,8 +567,8 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
                 then_stored
             } else if rebuilt == now_plain {
                 now_stored.clone()
-            } else if lz {
-                lz11::compress(&rebuilt)
+            } else if let Some(w) = lz {
+                wrap::pack(w, rebuilt)
             } else {
                 rebuilt
             }
@@ -809,13 +817,7 @@ pub fn write_many_keeping(
         if bytes == plain {
             continue;
         }
-        if !lz && lz11::is_lz11(&bytes) {
-            return Err(refuse(format!(
-                "{}: these bytes would read as LZ11-packed; a plain entry cannot hold them",
-                address::format(&a)
-            )));
-        }
-        let new = if lz { lz11::compress(&bytes) } else { bytes };
+        let new = repack(lz, bytes, &format!("{}: ", address::format(&a)))?;
         stored_new.insert((entry, sub), new);
     }
     if stored_new.is_empty() {
@@ -877,6 +879,7 @@ fn same_range_until(
 mod tests {
     use super::*;
     use crate::testing::{garc_bytes, pack_bytes};
+    use crate::{lz10, lz11};
 
     const GARC: &str = "0000/romfs/a/0/0/0";
 
@@ -932,6 +935,42 @@ mod tests {
             assert!(read(root, &at(bad)).is_err(), "{bad}");
         }
         assert!(read(root, "../x::0000").is_err());
+    }
+
+    #[test]
+    fn a_packed_member_written_back_keeps_its_codec() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[
+                vec![(0, lz10::compress(&pack_plain()), 0)],
+                vec![(0, lz10::compress(b"loose loose loose"), 0)],
+            ],
+        );
+        let full = root.join(GARC);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, &garc).unwrap();
+        assert_eq!(read(root, &at("0000::1")).unwrap(), b"second!\0");
+        assert_eq!(read(root, &at("0001")).unwrap(), b"loose loose loose");
+        // the same content is no change, a new one is LZ10 again
+        assert!(!write(root, &at("0001"), b"loose loose loose").unwrap());
+        assert_eq!(std::fs::read(&full).unwrap(), garc);
+        assert!(write(root, &at("0000::1"), b"a much longer member").unwrap());
+        assert!(write(root, &at("0001"), b"changed changed").unwrap());
+        let mut r = BufReader::new(File::open(&full).unwrap());
+        let g = garc::read_tables(&mut r).unwrap();
+        for entry in [0, 1] {
+            let stored = garc::read_sub(&mut r, &g, entry, 0).unwrap();
+            assert_eq!(wrap::detect(&stored), Some(Wrap::Lz10), "entry {entry}");
+        }
+        assert_eq!(read(root, &at("0000::1")).unwrap(), b"a much longer member");
+        assert_eq!(read(root, &at("0001")).unwrap(), b"changed changed");
+        // a plain entry never takes bytes that would read as LZ10
+        let dir = project();
+        let sneaky = lz10::compress(b"sneaky sneaky");
+        assert!(write(dir.path(), &at("0000"), &sneaky).is_err());
     }
 
     #[test]
