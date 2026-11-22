@@ -19,8 +19,9 @@ use std::path::{Path, PathBuf};
 
 use crate::ArchiveError;
 use crate::address::{self, Address};
-use crate::container::{self, Edit, Kind, Level};
+use crate::container::{self, Kind};
 use crate::garc::{self, Garc};
+use crate::nested::{self, Bounds, Budget, Edit, Level};
 use crate::pack::pack;
 use crate::wrap::{self, Wrap};
 
@@ -290,7 +291,7 @@ fn open_top(full: &Path, file: &str) -> Result<Top, ArchiveError> {
             packed: None,
         });
     }
-    let none = || refuse(format!("{file} holds no container"));
+    let none = || ArchiveError::Missing(format!("{file} holds no container"));
     if len > MAX_MEMBER || wrap::by_type(&head).is_none() {
         return Err(none());
     }
@@ -309,11 +310,13 @@ fn open_top(full: &Path, file: &str) -> Result<Top, ArchiveError> {
 }
 
 /// The top file `top` written to `w` with the members in `replace` (stored bytes, by segment)
-/// swapped in, packed again if it was packed. Only a GARC may grow past [`MAX_MEMBER`].
+/// swapped in, packed again if it was packed (reporting to `progress`). Only a GARC may grow past
+/// [`MAX_MEMBER`].
 fn write_top(
     top: Top,
     replace: &BTreeMap<String, Vec<u8>>,
     w: &mut impl Write,
+    progress: wrap::Progress,
 ) -> Result<(), ArchiveError> {
     let Top {
         kind,
@@ -333,36 +336,51 @@ fn write_top(
         Some((wrap, bytes)) => {
             let mut plain = Vec::new();
             container::rebuild_within(kind, &mut src, replace, &mut plain, MAX_MEMBER)?;
-            w.write_all(&wrap::rewrap(Some(wrap), &bytes, plain))?;
+            w.write_all(&wrap::rewrap_with(Some(wrap), &bytes, plain, progress)?)?;
             Ok(())
         }
     }
 }
 
-/// The top file at `full` and the members `p` names in it, level by level.
-fn open_levels(full: &Path, p: &address::Path) -> Result<(Top, Vec<Level>), ArchiveError> {
+/// What the levels of one walk may hold together in memory.
+const HELD: u64 = 2 * MAX_MEMBER;
+
+/// The bounds of a walk over `budget`.
+fn bounds<'a>(budget: &'a Budget, progress: wrap::Progress<'a>) -> Bounds<'a> {
+    Bounds {
+        max: MAX_MEMBER,
+        budget,
+        progress,
+    }
+}
+
+/// The top file at `full` and the members `p` names in it, level by level, counted against
+/// `budget`.
+fn open_levels(
+    full: &Path,
+    p: &address::Path,
+    budget: &Budget,
+) -> Result<(Top, Vec<Level>), ArchiveError> {
     let mut top = open_top(full, &p.file)?;
-    let levels = container::open(
-        top.kind,
-        &mut top.src,
-        top.len,
-        &p.segments,
-        MAX_MEMBER,
-        &p.file,
-    )?;
+    let b = bounds(budget, &wrap::no_progress);
+    let levels = nested::open(top.kind, &mut top.src, top.len, &p.segments, &b, &p.file)?;
     Ok((top, levels))
+}
+
+/// The last member `p` names in the top file at `full`, each level dropped once the next is open.
+fn open_member(full: &Path, p: &address::Path) -> Result<Level, ArchiveError> {
+    let mut top = open_top(full, &p.file)?;
+    let budget = Budget::new(HELD);
+    let b = bounds(&budget, &wrap::no_progress);
+    nested::open_last(top.kind, &mut top.src, top.len, &p.segments, &b, &p.file)?
+        .ok_or_else(|| refuse(format!("{} names no member", address::join(p))))
 }
 
 /// The plain bytes of the member at `address` in the project at `root`. Reading below the
 /// originals folder (`root.join(originals)`) gives the member as unpacked.
 pub fn read(root: &Path, address: &str) -> Result<Vec<u8>, ArchiveError> {
     let p = member_path(address)?;
-    let (_, levels) = open_levels(&checked(root, &p.file)?, &p)?;
-    Ok(levels
-        .into_iter()
-        .last()
-        .map(|l| l.plain)
-        .unwrap_or_default())
+    Ok(open_member(&checked(root, &p.file)?, &p)?.into_plain())
 }
 
 /// A file name beside `full` for writing it anew.
@@ -442,8 +460,9 @@ fn rewrite_kept(
     top: Top,
     replace: &BTreeMap<String, Vec<u8>>,
     keep: Keep,
+    progress: wrap::Progress,
 ) -> Result<(), ArchiveError> {
-    let temp = stage(full, |w| write_top(top, replace, w))?;
+    let temp = stage(full, |w| write_top(top, replace, w, progress))?;
     let made = (|| -> Result<Option<PathBuf>, ArchiveError> {
         // one original per archive: a tool's whole-file backup made earlier is the true one
         if keep == Keep::Nothing || first_original(root, file)?.is_some() {
@@ -538,7 +557,7 @@ fn only_these_differ(
         piece: Vec::new(),
     };
     // a kept file this writer cannot rewrite (overlapping slots) is not taken whole
-    if write_top(backup, replace, &mut cmp).is_err() || !cmp.same {
+    if write_top(backup, replace, &mut cmp, &wrap::no_progress).is_err() || !cmp.same {
         return Ok(false);
     }
     let mut rest = [0u8; 1];
@@ -559,22 +578,36 @@ pub fn write_keeping(
     bytes: &[u8],
     keep: Keep,
 ) -> Result<bool, ArchiveError> {
+    write_with(root, address, bytes, keep, &wrap::no_progress)
+}
+
+/// [`write_keeping`], reporting the packing and the members done to `progress` (false cancels
+/// with [`ArchiveError::Cancelled`], the file left as it was).
+pub fn write_with(
+    root: &Path,
+    address: &str,
+    bytes: &[u8],
+    keep: Keep,
+    progress: wrap::Progress,
+) -> Result<bool, ArchiveError> {
     let p = member_path(address)?;
     if bytes.len() as u64 > MAX_MEMBER {
         return Err(refuse("the member would be larger than 64 MiB"));
     }
     let mut edit = Edit::default();
     edit.set(&p.segments, bytes.to_vec());
-    Ok(write_edit(root, &p.file, &edit.members, keep)? > 0)
+    Ok(write_edit(root, &p.file, &edit.members, keep, progress)? > 0)
 }
 
 /// Makes `edits` (by segment of the top file `file`) in one rewrite of the file, keeping its
-/// original as `keep` says; how many of the top file's own members changed.
+/// original as `keep` says, reporting to `progress`; how many of the top file's own members
+/// changed.
 fn write_edit(
     root: &Path,
     file: &str,
     edits: &BTreeMap<String, Edit>,
     keep: Keep,
+    progress: wrap::Progress,
 ) -> Result<usize, ArchiveError> {
     let full = checked(root, file)?;
     drop_stale_kinds(root, file);
@@ -583,12 +616,13 @@ fn write_edit(
         return Ok(0);
     }
     let mut top = open_top(&full, file)?;
-    let replace =
-        container::apply_members(top.kind, &mut top.src, top.len, edits, 1, MAX_MEMBER, file)?;
+    let budget = Budget::new(HELD);
+    let b = bounds(&budget, progress);
+    let replace = nested::apply_members(top.kind, &mut top.src, top.len, edits, 1, &b, file)?;
     if replace.is_empty() {
         return Ok(0);
     }
-    rewrite_kept(root, file, &full, top, &replace, keep)?;
+    rewrite_kept(root, file, &full, top, &replace, keep, progress)?;
     Ok(replace.len())
 }
 
@@ -604,24 +638,26 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     let Some(backup) = first_original(root, &p.file)? else {
         return Ok(false);
     };
-    let (_, then) = open_levels(&backup, &p)?;
-    let (top, now) = open_levels(&full, &p)?;
+    // both walks share one budget: what they hold together is bounded
+    let budget = Budget::new(2 * HELD);
+    let (_, then) = open_levels(&backup, &p, &budget)?;
+    let (top, now) = open_levels(&full, &p, &budget)?;
     let n = now.len();
     let mut new = then[n - 1].stored.clone();
     for i in (1..n).rev() {
         let (holder_now, holder_then) = (&now[i - 1], &then[i - 1]);
         let plain = if new == now[i].stored {
-            holder_now.plain.clone()
+            holder_now.plain().to_vec()
         } else {
             let replace = BTreeMap::from([(p.segments[i].clone(), new)]);
             let mut out = Vec::new();
-            let inner = &mut Cursor::new(holder_now.plain.as_slice());
+            let inner = &mut Cursor::new(holder_now.plain());
             container::rebuild_within(now[i].kind, inner, &replace, &mut out, MAX_MEMBER)?;
             out
         };
-        new = if plain == holder_then.plain {
+        new = if plain == holder_then.plain() {
             holder_then.stored.clone()
-        } else if plain == holder_now.plain {
+        } else if plain == holder_now.plain() {
             holder_now.stored.clone()
         } else {
             // a rebuilt container never reads as packed: no refusal needed
@@ -651,7 +687,7 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     let changed = new != *now_stored;
     if changed {
         let replace = BTreeMap::from([(p.segments[0].clone(), new)]);
-        replace_file(&full, |w| write_top(top, &replace, w))?;
+        replace_file(&full, |w| write_top(top, &replace, w, &wrap::no_progress))?;
     }
     Ok(changed)
 }
@@ -680,15 +716,15 @@ pub fn changed(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     let Some(backup) = first_original(root, &p.file)? else {
         return Ok(false);
     };
-    // a member missing on a side (or not readable as the address says) is absent there; a
-    // fault reading the files is an error
-    let last = |path: &Path| match open_levels(path, &p) {
-        Ok((_, mut levels)) => Ok(levels.pop()),
-        Err(ArchiveError::Io(e)) => Err(ArchiveError::Io(e)),
-        Err(_) => Ok(None),
+    // a member missing on a side (or a member there that holds no container to go into) is
+    // absent there; any other fault is an error
+    let last = |path: &Path| match open_member(path, &p) {
+        Ok(level) => Ok(Some(level)),
+        Err(ArchiveError::Missing(_)) => Ok(None),
+        Err(e) => Err(e),
     };
     Ok(match (last(&full)?, last(&backup)?) {
-        (Some(now), Some(then)) => now.stored != then.stored && now.plain != then.plain,
+        (Some(now), Some(then)) => now.stored != then.stored && now.plain() != then.plain(),
         (None, None) => false,
         _ => true,
     })
@@ -852,17 +888,19 @@ pub fn write_many_keeping(
             edit.set(&[m.to_string()], bytes.clone());
         }
     }
-    write_edit(root, file, &edits, keep)
+    write_edit(root, file, &edits, keep, &wrap::no_progress)
 }
 
 /// Writes the plain bytes of several members of one top file at once, each keyed by its full
 /// address (at any depth): every container on the way rebuilt once, the top file rewritten once
 /// and kept once under [`ORIGINALS`] on its first change, as `keep` says. Returns how many of the
-/// top file's own members changed; the addresses must share one top file.
+/// top file's own members changed; the addresses must share one top file, and two spellings of
+/// one member are refused. `progress` hears of the packing and the members done (false cancels).
 pub fn write_all(
     root: &Path,
     writes: &BTreeMap<String, Vec<u8>>,
     keep: Keep,
+    progress: wrap::Progress,
 ) -> Result<usize, ArchiveError> {
     let mut file: Option<String> = None;
     let mut edit = Edit::default();
@@ -881,7 +919,7 @@ pub fn write_all(
         file = Some(p.file);
     }
     match file {
-        Some(file) => write_edit(root, &file, &edit.members, keep),
+        Some(file) => write_edit(root, &file, &edit.members, keep, progress),
         None => Ok(0),
     }
 }
@@ -1588,7 +1626,7 @@ mod tests {
             assert!(err.to_string().contains("deeper than 8 levels"), "{err}");
         }
         let nine = BTreeMap::from([(deep(9), b"x".to_vec())]);
-        assert!(write_all(root, &nine, Keep::Original).is_err());
+        assert!(write_all(root, &nine, Keep::Original, &wrap::no_progress).is_err());
         assert_eq!(std::fs::read(root.join(&name)).unwrap(), darc);
     }
 
@@ -1662,7 +1700,10 @@ mod tests {
             (at("0002.1"), b"four".to_vec()),
             (at("0002"), b"sub zero".to_vec()),
         ]);
-        assert_eq!(write_all(root, &all, Keep::Original).unwrap(), 2);
+        assert_eq!(
+            write_all(root, &all, Keep::Original, &wrap::no_progress).unwrap(),
+            2
+        );
         assert_eq!(read(root, &at("0001::2")).unwrap(), b"three\0\0\0");
         assert_eq!(read(root, &at("0002.1")).unwrap(), b"four");
         let kept = files_below(&root.join(".citrus"));
@@ -1673,7 +1714,7 @@ mod tests {
             ("other::0000".into(), b"y".to_vec()),
         ]);
         assert!(
-            write_all(root, &other, Keep::Original).is_err(),
+            write_all(root, &other, Keep::Original, &wrap::no_progress).is_err(),
             "one top file"
         );
     }
@@ -1712,5 +1753,46 @@ mod tests {
         assert!(listed[1].is_addressable());
         assert!(read(root, &format!("{file}::a::b.bin")).is_err());
         assert_eq!(read(root, &format!("{file}::c.bin")).unwrap(), b"seen");
+    }
+
+    #[test]
+    fn two_spellings_of_one_member_are_refused() {
+        let dir = project();
+        let root = dir.path();
+        let before = std::fs::read(root.join(GARC)).unwrap();
+        let both = BTreeMap::from([
+            (at("0001::2"), b"one".to_vec()),
+            (at("1::2"), b"two".to_vec()),
+        ]);
+        let err = write_all(root, &both, Keep::Original, &wrap::no_progress).unwrap_err();
+        assert!(err.to_string().contains("same member"), "{err}");
+        assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before);
+        let deep = BTreeMap::from([
+            (at("0001::02"), b"one".to_vec()),
+            (at("0001::2"), b"two".to_vec()),
+        ]);
+        assert!(write_all(root, &deep, Keep::Original, &wrap::no_progress).is_err());
+    }
+
+    #[test]
+    fn changed_reports_faults_and_not_only_absence() {
+        let dir = project();
+        let root = dir.path();
+        assert!(write(root, &at("0000"), b"changed").unwrap());
+        // a member missing on both sides is unchanged, on one side changed
+        assert!(!changed(root, &at("0009")).unwrap());
+        assert!(
+            !changed(root, &at("0000::0")).unwrap(),
+            "no container on both"
+        );
+        // a kept original this crate cannot read is a fault, not an absent member
+        let kept = root.join(ORIGINALS).join(GARC);
+        let mut b = std::fs::read(&kept).unwrap();
+        b[10..12].copy_from_slice(&0x0500u16.to_le_bytes());
+        std::fs::write(&kept, b).unwrap();
+        assert!(matches!(
+            changed(root, &at("0000")),
+            Err(ArchiveError::Unsupported(_))
+        ));
     }
 }

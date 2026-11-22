@@ -30,14 +30,13 @@ pub fn resized(b: &[u8], file: &DarcFile, data: &[u8]) -> Result<Vec<u8>, Textur
 }
 
 #[cfg(test)]
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::darc_bytes;
+
+    fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    }
 
     #[test]
     fn files_have_their_folders_in_the_path() {

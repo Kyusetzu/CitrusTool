@@ -95,19 +95,33 @@ pub fn unwrap_padded(b: &[u8], align: usize) -> Result<(Option<Wrap>, Vec<u8>), 
 }
 
 fn unpack_as(wrap: Option<Wrap>, b: &[u8]) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
-    let refuse = |e: String| ArchiveError::format("packed file", e);
     Ok(match wrap {
-        Some(Wrap::Lz11) => (
-            Some(Wrap::Lz11),
-            lz11::decompress(b).map_err(|e| refuse(e.to_string()))?,
-        ),
-        Some(Wrap::Lz10) => (
-            Some(Wrap::Lz10),
-            lz10::decompress(b).map_err(|e| refuse(e.to_string()))?,
-        ),
-        Some(Wrap::Yaz0) => return Err(ArchiveError::Unsupported("Yaz0".into())),
+        Some(w) => (Some(w), unpack(w, b)?),
         None => (None, b.to_vec()),
     })
+}
+
+/// `b` unpacked as `wrap` (what [`detect`] or [`detect_padded`] said of it).
+pub fn unpack(wrap: Wrap, b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    let refuse = |e: String| ArchiveError::format("packed file", e);
+    match wrap {
+        Wrap::Lz11 => lz11::decompress(b).map_err(|e| refuse(e.to_string())),
+        Wrap::Lz10 => lz10::decompress(b).map_err(|e| refuse(e.to_string())),
+        Wrap::Yaz0 => Err(ArchiveError::Unsupported("Yaz0".into())),
+    }
+}
+
+/// The plain length the header of `b` states (LZ10 and LZ11: a 24-bit size, or 32 bits after
+/// a zero one), read before anything is unpacked.
+pub fn plain_len(b: &[u8]) -> Option<u64> {
+    if !matches!(b.first(), Some(0x10 | 0x11)) {
+        return None;
+    }
+    let short = u32::from_le_bytes([*b.get(1)?, *b.get(2)?, *b.get(3)?, 0]);
+    if short != 0 {
+        return Some(u64::from(short));
+    }
+    Some(u64::from(u32::from_le_bytes(b.get(4..8)?.try_into().ok()?)))
 }
 
 /// `plain` packed the way `original` was (`wrap` is what [`detect`] said of it): `original`
@@ -133,6 +147,43 @@ pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Vec<u8> {
         Wrap::Lz10 => lz10::compress(&plain),
         // nothing returns Yaz0 before Task 5
         Wrap::Yaz0 => plain,
+    }
+}
+
+/// What reports a long job's progress: called with the bytes done and the total, it says
+/// whether to go on (false stops the job with [`ArchiveError::Cancelled`]).
+pub type Progress<'a> = &'a dyn Fn(u64, u64) -> bool;
+
+/// A [`Progress`] that never stops.
+pub fn no_progress(_done: u64, _total: u64) -> bool {
+    true
+}
+
+/// [`pack`] reporting to `progress` before and after (Yaz0 reports as it goes from Task 5 on).
+pub fn pack_with(wrap: Wrap, plain: Vec<u8>, progress: Progress) -> Result<Vec<u8>, ArchiveError> {
+    let total = plain.len() as u64;
+    if !progress(0, total) {
+        return Err(ArchiveError::Cancelled);
+    }
+    let packed = pack(wrap, plain);
+    if !progress(total, total) {
+        return Err(ArchiveError::Cancelled);
+    }
+    Ok(packed)
+}
+
+/// [`rewrap`] packing with [`pack_with`].
+pub fn rewrap_with(
+    wrap: Option<Wrap>,
+    original: &[u8],
+    plain: Vec<u8>,
+    progress: Progress,
+) -> Result<Vec<u8>, ArchiveError> {
+    let unchanged = |unpacked: Option<Vec<u8>>| unpacked.is_some_and(|u| u == plain);
+    match wrap {
+        None => Ok(plain),
+        Some(w) if unchanged(unpack(w, original).ok()) => Ok(original.to_vec()),
+        Some(w) => pack_with(w, plain, progress),
     }
 }
 
@@ -206,6 +257,23 @@ mod tests {
         assert_eq!(
             unwrap_padded(b"raw", 0x80).unwrap(),
             (None, b"raw".to_vec())
+        );
+    }
+
+    #[test]
+    fn sizes_are_read_from_the_header_and_progress_can_stop() {
+        assert_eq!(plain_len(&lz11::compress(&[7; 300])), Some(300));
+        assert_eq!(plain_len(&[0x10, 0, 0, 0, 0, 0, 0, 1]), Some(1 << 24));
+        assert_eq!(plain_len(b"CGFX"), None);
+        let stop = |_: u64, _: u64| false;
+        assert!(matches!(
+            pack_with(Wrap::Lz11, vec![1; 9], &stop),
+            Err(ArchiveError::Cancelled)
+        ));
+        let packed = pack_with(Wrap::Lz10, vec![1; 9], &no_progress).unwrap();
+        assert_eq!(
+            rewrap_with(Some(Wrap::Lz10), &packed, vec![1; 9], &stop).unwrap(),
+            packed
         );
     }
 }

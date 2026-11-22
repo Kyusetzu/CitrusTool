@@ -13,6 +13,7 @@ pub mod garc;
 pub mod lz10;
 pub mod lz11;
 pub mod members;
+pub mod nested;
 pub mod pack;
 #[cfg(feature = "test-support")]
 pub mod testing;
@@ -31,6 +32,9 @@ pub enum ArchiveError {
     /// The bytes are not the format they claim to be, or end too early.
     #[error("{what}: {why}")]
     Format { what: &'static str, why: String },
+    /// An address names no member there, or a member that holds no container to go into.
+    #[error("{0}")]
+    Missing(String),
     /// A format feature this crate does not handle.
     #[error("{0} is not supported")]
     Unsupported(String),

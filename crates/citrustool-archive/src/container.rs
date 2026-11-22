@@ -2,15 +2,11 @@
 //! its members, reads one and rebuilds itself with some of them replaced, keeping every other
 //! member's bytes, order, gaps and padding. An unchanged container rebuilds byte-identical.
 //!
-//! Containers nest: a member, unpacked if it is LZ10- or LZ11-packed, may be a container again.
-//! [`open`] follows an address's segments level by level, each segment read against the container
-//! actually found at that level (so a DARC member named `0012` stays a name). [`apply`] writes
-//! bottom-up: the innermost container rebuilds with its new member, is packed again if it was
-//! packed, and becomes the replaced member of the container above. Nesting stops at
-//! [`MAX_DEPTH`] container levels, which also stops a container that contains itself.
+//! Containers nest: a member, unpacked if it is packed ([`unwrap_member`]), may be a container
+//! again. [`crate::nested`] walks and writes through the levels.
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use crate::wrap::{self, Wrap};
@@ -97,19 +93,12 @@ fn unsupported(kind: Kind) -> ArchiveError {
     ArchiveError::Unsupported(format!("a {}", kind.name()))
 }
 
-fn no_member(at: &str) -> ArchiveError {
-    ArchiveError::format(WHAT, format!("{at} is no member"))
-}
-
-fn too_deep(at: &str) -> ArchiveError {
-    ArchiveError::format(
-        WHAT,
-        format!("{at} is nested deeper than {MAX_DEPTH} levels"),
-    )
+pub(crate) fn no_member(at: &str) -> ArchiveError {
+    ArchiveError::Missing(format!("{at} is no member"))
 }
 
 /// `n` bytes as MiB, for messages.
-fn mib(n: u64) -> String {
+pub(crate) fn mib(n: u64) -> String {
     format!("{} MiB", n.div_ceil(1 << 20))
 }
 
@@ -209,6 +198,10 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
             members.get(at)
         }
         Kind::Pack => members.get(address::number(segment)?),
+        // a nameless NARC is numbered like a pack (Task 6)
+        Kind::Narc if members.iter().all(|m| m.name.is_none()) => {
+            members.get(address::number(segment)?)
+        }
         Kind::Darc | Kind::Sarc | Kind::Narc => members.iter().find(|m| m.segment == segment),
     }
 }
@@ -329,10 +322,10 @@ pub fn rebuild_within(
     }
 }
 
-/// How far past its stream a packed member of a `kind` container may carry zero padding: a pack
-/// member runs to the next one, so up to the pack's alignment (0 where [`wrap::detect`]'s own
-/// slack applies).
-fn padding(kind: Kind, members: &[Member]) -> usize {
+/// How far past its stream a packed member of a `kind` container (listed as `members`) may carry
+/// zero padding: a pack member runs to the next one, so up to the pack's alignment (real packs
+/// use 4 or 0x80); 0 where [`wrap::detect`]'s own slack of three bytes applies.
+pub fn padding(kind: Kind, members: &[Member]) -> usize {
     match kind {
         Kind::Pack => members
             .iter()
@@ -343,268 +336,74 @@ fn padding(kind: Kind, members: &[Member]) -> usize {
     }
 }
 
-/// A member's stored bytes unpacked, as its container's [`padding`] allows.
-fn unwrap_in(padding: usize, stored: &[u8]) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
+/// How a member stored as `stored` in a container whose members carry `padding` bytes
+/// ([`padding`]) is packed: the one rule the walk and the kind pass share.
+pub fn member_wrap(padding: usize, stored: &[u8]) -> Option<Wrap> {
     if padding > 4 {
-        wrap::unwrap_padded(stored, padding)
+        wrap::detect_padded(stored, padding)
     } else {
-        wrap::unwrap(stored)
+        wrap::detect(stored)
     }
 }
 
-/// A member opened along an address: one per level.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Level {
-    /// The container holding the member.
-    pub kind: Kind,
-    pub member: Member,
-    /// Its bytes as the container stores them.
-    pub stored: Vec<u8>,
-    /// How they are packed.
-    pub wrap: Option<Wrap>,
-    /// Its bytes unpacked: the container of the next level, or what the address names.
-    pub plain: Vec<u8>,
+/// A member's stored bytes unpacked by [`member_wrap`]'s rule: `None` when it is not packed (its
+/// plain bytes are `stored` itself, nothing copied).
+pub fn unwrap_member(
+    padding: usize,
+    stored: &[u8],
+) -> Result<Option<(Wrap, Vec<u8>)>, ArchiveError> {
+    match member_wrap(padding, stored) {
+        Some(w) => Ok(Some((w, wrap::unpack(w, stored)?))),
+        None => Ok(None),
+    }
 }
 
-/// The member `segment` of the container `kind` read from `src` (`len` bytes), its stored bytes
-/// at most `max` long; `at` names it in errors.
-fn open_member(
+/// The members `segments` name in the container `kind` read from `src` (`len` bytes), each as
+/// [`list`] gives it (so with its own spelling of the segment), and the container's
+/// [`padding`]. A GARC's sub-files come straight from its tables, never listed one by one. `at`
+/// names the container in errors; a segment naming nothing is [`ArchiveError::Missing`].
+pub fn lookup(
     kind: Kind,
     src: &mut (impl Read + Seek),
     len: u64,
-    segment: &str,
-    max: u64,
+    segments: &[&str],
     at: &str,
-) -> Result<Level, ArchiveError> {
-    let (member, padding) = match kind {
-        // one sub-file straight from the tables: a GARC may hold 300,000 of them
-        Kind::Garc => {
-            let g = garc::read_tables(src)?;
-            let (e, k) = address::garc_entry(segment).ok_or_else(|| no_member(at))?;
-            let s = g.sub(e, k).ok_or_else(|| no_member(at))?;
+) -> Result<(Vec<Member>, usize), ArchiveError> {
+    let missing = |segment: &str| no_member(&format!("{at}{}{segment}", address::JOIN));
+    if kind == Kind::Garc {
+        let g = garc::read_tables(src)?;
+        let mut out = Vec::with_capacity(segments.len());
+        for &segment in segments {
+            let (e, k) = address::garc_entry(segment)
+                .filter(|&(e, k)| g.sub(e, k).is_some())
+                .ok_or_else(|| missing(segment))?;
+            let s = g.sub(e, k).ok_or_else(|| missing(segment))?;
             let start = g.data_offset() + s.start;
-            let member = Member {
+            out.push(Member {
                 segment: address::garc_segment(e, k),
                 range: start..start + s.length,
                 name: None,
-            };
-            (member, 0)
+            });
         }
-        _ => {
-            let members = list(kind, src, len)?;
-            let member = find(kind, &members, segment).ok_or_else(|| no_member(at))?;
-            (member.clone(), padding(kind, &members))
-        }
-    };
-    if member.len() > max {
-        return Err(ArchiveError::format(
-            WHAT,
-            format!("{at} is larger than {}", mib(max)),
-        ));
-    }
-    let stored = read(kind, src, &member)?;
-    let (wrap, plain) = unwrap_in(padding, &stored)?;
-    Ok(Level {
-        kind,
-        member,
-        stored,
-        wrap,
-        plain,
-    })
-}
-
-/// The members `segments` name, level by level, from the container `kind` read from `src` (`len`
-/// bytes): each member's stored bytes at most `max` long, each level's container the plain bytes
-/// of the level before. `at` (the top file) names them in errors. Only the members on the way
-/// are held.
-pub fn open(
-    kind: Kind,
-    src: &mut (impl Read + Seek),
-    len: u64,
-    segments: &[String],
-    max: u64,
-    at: &str,
-) -> Result<Vec<Level>, ArchiveError> {
-    let mut here = at.to_string();
-    let mut levels: Vec<Level> = Vec::new();
-    for (depth, segment) in segments.iter().enumerate() {
-        let up = here.clone();
-        here = format!("{here}{}{segment}", address::JOIN);
-        if depth >= MAX_DEPTH {
-            return Err(too_deep(&here));
-        }
-        let next = match levels.last() {
-            None => open_member(kind, src, len, segment, max, &here)?,
-            Some(prev) => {
-                let n = prev.plain.len() as u64;
-                let inner = detect(&prev.plain, n).ok_or_else(|| {
-                    ArchiveError::format(WHAT, format!("{up} holds no container"))
-                })?;
-                open_member(
-                    inner,
-                    &mut Cursor::new(prev.plain.as_slice()),
-                    n,
-                    segment,
-                    max,
-                    &here,
-                )?
-            }
-        };
-        levels.push(next);
-    }
-    Ok(levels)
-}
-
-/// Changes below one member: its new plain bytes, and changes to its own members (made on top of
-/// the new bytes, if there are any).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Edit {
-    pub bytes: Option<Vec<u8>>,
-    pub members: BTreeMap<String, Edit>,
-}
-
-impl Edit {
-    /// Sets the new plain bytes of the member that `segments` name below this one (this one
-    /// itself when there are none).
-    pub fn set(&mut self, segments: &[String], bytes: Vec<u8>) {
-        match segments.split_first() {
-            None => self.bytes = Some(bytes),
-            Some((first, rest)) => self
-                .members
-                .entry(first.clone())
-                .or_default()
-                .set(rest, bytes),
-        }
-    }
-}
-
-/// The new stored bytes of the members that `edits` change in the container `kind` read from
-/// `src` (`len` bytes), keyed by segment; members whose content stays are left out. `depth` is
-/// this container's level (1 for the top file), `max` bounds every member and every rebuilt
-/// container below, `at` names the container in errors.
-pub fn apply_members(
-    kind: Kind,
-    src: &mut (impl Read + Seek),
-    len: u64,
-    edits: &BTreeMap<String, Edit>,
-    depth: usize,
-    max: u64,
-    at: &str,
-) -> Result<BTreeMap<String, Vec<u8>>, ArchiveError> {
-    let mut out = BTreeMap::new();
-    if edits.is_empty() {
-        return Ok(out);
-    }
-    let first = format!(
-        "{at}{}{}",
-        address::JOIN,
-        edits.keys().next().unwrap_or(&String::new())
-    );
-    if depth > MAX_DEPTH {
-        return Err(too_deep(&first));
+        return Ok((out, 0));
     }
     let members = list(kind, src, len)?;
-    let padding = padding(kind, &members);
-    for (segment, edit) in edits {
-        let here = format!("{at}{}{segment}", address::JOIN);
-        let m = find(kind, &members, segment).ok_or_else(|| no_member(&here))?;
-        if m.len() > max {
-            return Err(ArchiveError::format(
-                WHAT,
-                format!("{here} is larger than {}", mib(max)),
-            ));
-        }
-        let stored = read(kind, src, m)?;
-        if let Some(new) = apply(&stored, padding, edit, depth, max, &here)? {
-            out.insert(segment.clone(), new);
-        }
-    }
-    Ok(out)
-}
-
-/// The new stored bytes of a member stored as `stored` (in a container at level `depth`, whose
-/// members carry up to `padding` bytes) once `edit` is made, packed again as it was; `None` when
-/// its content stays (packing anew may give other bytes for the same content, so the content
-/// decides). `at` names it in errors.
-fn apply(
-    stored: &[u8],
-    padding: usize,
-    edit: &Edit,
-    depth: usize,
-    max: u64,
-    at: &str,
-) -> Result<Option<Vec<u8>>, ArchiveError> {
-    let (wrap, plain) = unwrap_in(padding, stored)?;
-    let mut new = match &edit.bytes {
-        Some(b) if b.len() as u64 > max => {
-            return Err(ArchiveError::format(
-                WHAT,
-                format!("{at} would be larger than {}", mib(max)),
-            ));
-        }
-        Some(b) => b.clone(),
-        None => plain.clone(),
-    };
-    if !edit.members.is_empty() {
-        let len = new.len() as u64;
-        let kind = detect(&new, len)
-            .ok_or_else(|| ArchiveError::format(WHAT, format!("{at} holds no container")))?;
-        let replace = apply_members(
-            kind,
-            &mut Cursor::new(new.as_slice()),
-            len,
-            &edit.members,
-            depth + 1,
-            max,
-            at,
-        )?;
-        if !replace.is_empty() {
-            let mut out = Vec::new();
-            rebuild_within(
-                kind,
-                &mut Cursor::new(new.as_slice()),
-                &replace,
-                &mut out,
-                max,
-            )?;
-            new = out;
-        }
-    }
-    if new == plain {
-        return Ok(None);
-    }
-    store(wrap, new, padding, at).map(Some)
-}
-
-/// Plain bytes stored the way `wrap` says: packed again if they were packed. A plain member must
-/// read back as written, so bytes that would read as packed (with the container's `padding`) are
-/// refused for it.
-fn store(
-    wrap: Option<Wrap>,
-    plain: Vec<u8>,
-    padding: usize,
-    at: &str,
-) -> Result<Vec<u8>, ArchiveError> {
-    match wrap {
-        Some(w) => Ok(wrap::pack(w, plain)),
-        None => match wrap::detect_padded(&plain, padding) {
-            Some(w) => Err(ArchiveError::format(
-                WHAT,
-                format!(
-                    "{at}: these bytes would read as {}-packed; a plain member cannot hold them",
-                    w.name()
-                ),
-            )),
-            None => Ok(plain),
-        },
-    }
+    let found = segments
+        .iter()
+        .map(|&segment| {
+            find(kind, &members, segment)
+                .cloned()
+                .ok_or_else(|| missing(segment))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((found, padding(kind, &members)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::{darc_bytes, garc_bytes, pack_bytes};
-    use crate::{lz10, lz11};
+    use std::io::Cursor;
 
     fn listed(kind: Kind, b: &[u8]) -> Vec<Member> {
         list(kind, &mut Cursor::new(b), b.len() as u64).unwrap()
@@ -703,74 +502,5 @@ mod tests {
         let big = BTreeMap::from([("0000".to_string(), vec![0u8; 100])]);
         let err = rebuild_within(Kind::Garc, &mut Cursor::new(&garc), &big, &mut out, 64);
         assert!(err.unwrap_err().to_string().contains("larger than"));
-    }
-
-    #[test]
-    fn open_and_apply_walk_nested_and_packed_levels() {
-        let inner = darc_bytes(&[("a.bin", b"deep".to_vec())]);
-        let pack = pack_bytes(b"PK", 4, &[b"first", &lz10::compress(&inner)]);
-        let top = garc_bytes(0x0400, 4, &[vec![(0, lz11::compress(&pack), 0)]]);
-        let segs = ["0000", "1", "a.bin"].map(String::from);
-        let len = top.len() as u64;
-        let levels = open(Kind::Garc, &mut Cursor::new(&top), len, &segs, 1 << 20, "f").unwrap();
-        assert_eq!(levels.len(), 3);
-        assert_eq!(levels[0].wrap, Some(Wrap::Lz11));
-        assert_eq!(levels[1].kind, Kind::Pack);
-        assert_eq!(levels[2].kind, Kind::Darc);
-        assert_eq!(levels[2].plain, b"deep");
-        let mut edit = Edit::default();
-        edit.set(&segs, b"deeper and longer".to_vec());
-        let replace = apply_members(
-            Kind::Garc,
-            &mut Cursor::new(&top),
-            len,
-            &edit.members,
-            1,
-            1 << 20,
-            "f",
-        )
-        .unwrap();
-        let mut out = Vec::new();
-        rebuild(Kind::Garc, &mut Cursor::new(&top), &replace, &mut out).unwrap();
-        let new = open(
-            Kind::Garc,
-            &mut Cursor::new(&out),
-            out.len() as u64,
-            &segs,
-            1 << 20,
-            "f",
-        )
-        .unwrap();
-        assert_eq!(new[2].plain, b"deeper and longer");
-        assert_eq!(new[1].wrap, Some(Wrap::Lz10), "packed again with its codec");
-        // the same content is no change
-        let mut same = Edit::default();
-        same.set(&segs, b"deep".to_vec());
-        let none = apply_members(
-            Kind::Garc,
-            &mut Cursor::new(&top),
-            len,
-            &same.members,
-            1,
-            1 << 20,
-            "f",
-        )
-        .unwrap();
-        assert!(none.is_empty());
-        // a member that holds no container cannot be walked into
-        let wrong = ["0000", "0", "x"].map(String::from);
-        let err = open(
-            Kind::Garc,
-            &mut Cursor::new(&top),
-            len,
-            &wrong,
-            1 << 20,
-            "f",
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("f::0000::0 holds no container"),
-            "{err}"
-        );
     }
 }
