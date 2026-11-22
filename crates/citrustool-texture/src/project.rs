@@ -940,7 +940,8 @@ impl TextureProject {
                 out
             }
             Holder::Font => {
-                let mut out = bytes.clone();
+                // a packed font's, unpacked above
+                let mut out = plain.clone();
                 for (entry, image) in changes {
                     let index = (0..bcfnt::sheets(&out)?.count)
                         .find(|&i| sheet_name(i) == entry.name)
@@ -1859,9 +1860,22 @@ pub(crate) mod tests {
             lz11::compress(&font),
             citrustool_archive::lz10::compress(&font),
         ] {
-            let (holder, entries) = opens("0000/romfs/font/a.bcfnz", packed);
+            let path = "0000/romfs/font/a.bcfnz";
+            let (holder, entries) = opens(path, packed.clone());
             assert_eq!(holder, Holder::PackedFont);
             assert_eq!(entries[0].name, sheet_name(0));
+            // a sheet replaced: packed again with its codec, and it reads back
+            let dir = project_with(&[(path, packed.clone())]);
+            let p = TextureProject::open(dir.path()).unwrap();
+            let (entry, mut image) = p.images(path).unwrap().remove(0);
+            p.replace(path, &[]).unwrap();
+            assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), packed);
+            image.pixels[0] = [255, 255, 255, 255];
+            p.replace(path, &[(entry, image.clone())]).unwrap();
+            let now = std::fs::read(dir.path().join(path)).unwrap();
+            assert_eq!(now[0], packed[0]);
+            assert_eq!(p.holder(path).unwrap(), Holder::PackedFont);
+            assert_eq!(p.images(path).unwrap()[0].1, image);
         }
         assert_eq!(opens("0000/romfs/font/a.dat", font).0, Holder::Font);
     }

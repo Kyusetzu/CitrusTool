@@ -315,8 +315,10 @@ pub(super) fn editable_text(pane: Option<&TextPane>, path: &str) -> bool {
 }
 
 /// The editable text files inside the archive at `path`.
-fn is_flow(path: &str) -> bool {
+/// Whether the file is a flow: by its extension, or by its class (a flow under another name).
+fn is_flow(path: &str, entry: &citrustool_text::project::TextEntry) -> bool {
     path.to_ascii_lowercase().ends_with(".msbf")
+        || entry.class.as_ref().is_some_and(|c| c.id == "flow")
 }
 
 pub(super) fn members_of(pane: Option<&TextPane>, path: &str) -> Vec<String> {
@@ -325,7 +327,9 @@ pub(super) fn members_of(pane: Option<&TextPane>, path: &str) -> Vec<String> {
         pane.entries
             .range(prefix.clone()..)
             .take_while(|(k, _)| k.starts_with(&prefix))
-            .filter(|(k, e)| e.editable() || is_flow(k) || k.to_ascii_lowercase().ends_with(".rst"))
+            .filter(|(k, e)| {
+                e.editable() || is_flow(k, e) || k.to_ascii_lowercase().ends_with(".rst")
+            })
             .map(|(k, _)| k.clone())
             .collect()
     })
@@ -414,7 +418,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         .as_ref()
         .map_or("Text file", |c| c.label.as_str());
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
-    if is_flow(path) {
+    if is_flow(path, &entry) {
         super::flow::pane(ui, p, pane, path);
         return true;
     }

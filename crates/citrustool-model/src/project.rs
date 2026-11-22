@@ -1050,13 +1050,24 @@ pub fn romfs_path(path: &str) -> &str {
     path.split_once("/romfs/").map_or(path, |(_, rest)| rest)
 }
 
+/// Whether the file at `path` may hold a CGFX file: [`may_hold_cgfx`], and for a packed one a
+/// first unpacked CGFX magic (read from its first bytes, the whole file only later).
 fn path_may_hold(path: &Path, name: &str) -> bool {
     use std::io::Read;
-    let mut head = [0u8; 4];
-    std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut head))
-        .is_ok()
-        && may_hold_cgfx(name, &head)
+    let mut head = Vec::new();
+    if std::fs::File::open(path)
+        .and_then(|f| f.take(0x40).read_to_end(&mut head))
+        .is_err()
+        || !may_hold_cgfx(name, &head)
+    {
+        return false;
+    }
+    if is_banner(name, &head) || head.starts_with(b"CGFX") {
+        return true;
+    }
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
+    wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 4)
+        .is_some_and(|(_, inner)| inner.starts_with(b"CGFX"))
 }
 
 #[cfg(test)]
@@ -1582,8 +1593,15 @@ mod tests {
             ("0000/romfs/a/thing.bcmdl", cgfx_model()),
             ("0000/romfs/b/thing.cmp", lz10.clone()),
             ("0000/romfs/b/other.bin", vec![0x10; 32]),
+            ("0000/romfs/b/more.bin", vec![0x11; 32]),
         ]));
         let p = ModelProject::open(dir.path()).unwrap();
+        for raw in ["0000/romfs/b/other.bin", "0000/romfs/b/more.bin"] {
+            let full = dir.path().join(raw);
+            assert!(!path_may_hold(&full, "other.bin"), "{raw}");
+        }
+        assert!(p.support_files().is_empty());
+        assert!(p.cgfx_with_shaders().is_empty());
         assert_eq!(
             p.files(),
             ["0000/romfs/a/thing.bcmdl", "0000/romfs/b/thing.cmp"]

@@ -869,6 +869,13 @@ fn msbt_as_dat_opens_in_text() {
     let file = project.load(DAT).unwrap();
     assert_eq!(file.parts[0].labels[0].as_deref(), Some("001"));
     assert!(project.load("0000/romfs/Message/flow.dat").is_err());
+    let mut file = project.load(DAT).unwrap();
+    file.parts[0].messages[0].set_tokens(vec![Token::Text("Hi".into())]);
+    project.save(DAT, &file).unwrap();
+    assert_eq!(
+        project.load(DAT).unwrap().parts[0].messages[0].tokens(),
+        [Token::Text("Hi".into())]
+    );
     // saved back, the packed archive keeps its codec
     let inner = "0000/romfs/Message/pack.cmp::message/inner.bin";
     let mut file = project.load(inner).unwrap();
