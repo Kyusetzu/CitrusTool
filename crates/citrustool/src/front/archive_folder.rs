@@ -11,17 +11,22 @@
 //! (or as the members rebuild it) or it is refused.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use citrus_core::output::Cancel;
 use citrustool_archive::container::{self, Kind, MAX_DEPTH, Member};
 use citrustool_archive::members::{self, Keep, MAX_MEMBER};
+use citrustool_archive::nested::{self, Bounds, Budget, Edit};
 use citrustool_archive::wrap::{self, Wrap};
-use citrustool_archive::{Address, Garc, address, pack, rebuild_pack, rebuilt_len};
+use citrustool_archive::{address, pack, rebuilt_len};
 
 /// The folder of a container member's members is named after it with this suffix.
 pub const MEMBERS: &str = ".members";
+
+/// What the levels of one export or import may hold in memory together.
+const HELD: u64 = 2 * MAX_MEMBER;
 
 /// What [`to_folder`] wrote.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -31,6 +36,8 @@ pub struct Exported {
     pub members: usize,
     /// How many of those are pack members.
     pub in_packs: usize,
+    /// Members left out because no address can name them (a name holding `::`).
+    pub hidden: usize,
 }
 
 /// What a folder would change in its container, or changed once applied.
@@ -60,29 +67,38 @@ fn cancelled() -> anyhow::Error {
     citrus_core::extract::ExtractError::Cancelled.into()
 }
 
-/// The name of every sub-file of `g` with its entry and sub-file, as the explorer names them.
-pub fn entry_names(g: &Garc) -> Vec<(String, (usize, usize))> {
-    let mut out = Vec::new();
-    for (e, entry) in g.entries.iter().enumerate() {
-        for s in 0..entry.subs.len() {
-            let at = citrustool_archive::format(&Address {
-                file: String::new(),
-                entry: e,
-                sub: s,
-                member: None,
-            });
-            out.push((at.trim_start_matches("::").to_string(), (e, s)));
-        }
+/// What a member of a `kind` container is called in messages.
+fn noun(kind: Kind) -> &'static str {
+    if kind == Kind::Garc {
+        "entry"
+    } else {
+        "member"
     }
-    out
+}
+
+/// Why a file named after no member of a `kind` container is refused.
+fn named_nothing(kind: Kind) -> String {
+    match kind {
+        Kind::Garc => "no entry of the archive has this name".into(),
+        _ => format!("no member of the {} has this name", kind.name()),
+    }
+}
+
+/// Why a member file beside its changed members folder is refused.
+fn differs(name: &str, inner: &str) -> String {
+    format!(
+        "differs from the {inner} although {name}{MEMBERS} is present: change the members, or remove the folder to replace the whole {inner}"
+    )
 }
 
 /// How a member's stored bytes are read.
 type ReadMember<'a> = Box<dyn FnMut(&Member) -> Result<Vec<u8>> + 'a>;
 
-/// A container being read: its kind, members, padding and how a member's stored bytes are read.
+/// A container being read: its kind, length, members, padding and how a member's stored bytes
+/// are read.
 struct Level<'a> {
     kind: Kind,
+    len: u64,
     members: Vec<Member>,
     padding: usize,
     read: ReadMember<'a>,
@@ -93,10 +109,11 @@ impl Level<'_> {
     fn open(root: &Path, address: &str) -> Result<Level<'static>> {
         // the archive crate's errors name the address already
         let mut c = members::open_container(root, address)?;
-        let (kind, padding) = (c.kind, c.padding);
+        let (kind, len, padding) = (c.kind, c.len, c.padding);
         let members = std::mem::take(&mut c.members);
         Ok(Level {
             kind,
+            len,
             members,
             padding,
             read: Box::new(move |m| Ok(c.stored(m)?)),
@@ -105,10 +122,12 @@ impl Level<'_> {
 
     /// The `kind` container held in `plain`.
     fn of(kind: Kind, plain: &[u8]) -> Result<Level<'_>> {
-        let members = container::list(kind, &mut std::io::Cursor::new(plain), plain.len() as u64)?;
+        let len = plain.len() as u64;
+        let members = container::list(kind, &mut Cursor::new(plain), len)?;
         let padding = container::padding(kind, &members);
         Ok(Level {
             kind,
+            len,
             members,
             padding,
             read: Box::new(move |m: &Member| {
@@ -117,41 +136,45 @@ impl Level<'_> {
         })
     }
 
-    /// The plain bytes of `m` and how it is packed (no more than 64 MiB unpacked).
-    fn plain(&mut self, m: &Member) -> Result<(Option<Wrap>, Vec<u8>)> {
+    /// The plain bytes of `m` and how it is packed, unpacking to no more than `max`
+    /// ([`container::plain_member`]).
+    fn plain(&mut self, m: &Member, max: u64) -> Result<(Option<Wrap>, Vec<u8>)> {
         if m.len() > MAX_MEMBER {
             bail!("{} is larger than 64 MiB", m.segment);
         }
         let stored = (self.read)(m)?;
-        let Some(w) = container::member_wrap(self.padding, &stored) else {
-            return Ok((None, stored));
-        };
-        if wrap::plain_len(&stored).unwrap_or(0) > MAX_MEMBER {
-            bail!("{} unpacks to more than 64 MiB", m.segment);
-        }
-        Ok((Some(w), wrap::unpack(w, &stored)?))
+        container::plain_member(self.padding, stored, max).with_context(|| m.segment.clone())
     }
 
-    /// The members an address can name (a name with `::` cannot be told from two levels).
-    fn shown(&self) -> Vec<Member> {
-        self.members
+    /// The members an address can name, and how many others there are (a name with `::`
+    /// cannot be told from two levels).
+    fn shown(&self) -> (Vec<Member>, usize) {
+        let shown: Vec<Member> = self
+            .members
             .iter()
             .filter(|m| m.is_addressable())
             .cloned()
-            .collect()
+            .collect();
+        let hidden = self.members.len() - shown.len();
+        (shown, hidden)
     }
+}
+
+/// What may still be unpacked below levels holding `held` bytes, within `cap`.
+fn room(cap: u64, held: u64) -> u64 {
+    cap.saturating_sub(held).min(MAX_MEMBER)
 }
 
 /// Refuses member names that cannot be files of a folder made here and read back the same: a
 /// path that leaves the folder or is not plain (`..`, `.`, an empty part, a backslash, a part
 /// starting with `.`, which a build skips), one that ends like a members folder, one named
-/// twice, or a file that another member's path needs as a folder. `at` names the container.
+/// twice, or a file that another member's path needs as a folder. `at` names the container;
+/// `members` are addressable ones ([`Level::shown`]).
 fn check_names(members: &[Member], at: &str) -> Result<()> {
     let mut files = BTreeSet::new();
     for m in members {
         let name = &m.segment;
         let bad = name.contains('\\')
-            || name.contains(address::JOIN)
             || name.starts_with('/')
             || name
                 .split('/')
@@ -177,7 +200,8 @@ fn check_names(members: &[Member], at: &str) -> Result<()> {
 
 /// Writes every member of the container `address` (a top file or a member, project-relative)
 /// into `out` (new or empty, outside the project) as its plain bytes; with `nested`, a member
-/// holding a container also gets its members in `<name>.members/`, at every level.
+/// holding a container also gets its members in `<name>.members/`, at every level. On a failure
+/// what this call wrote is removed again.
 pub fn to_folder(
     root: &Path,
     address: &str,
@@ -185,17 +209,7 @@ pub fn to_folder(
     nested: bool,
     cancel: &Cancel,
 ) -> Result<Exported> {
-    write_folder(root, address, out, nested, cancel, Some(root))
-}
-
-/// [`to_folder`] for a loose container at `file` (outside any project), only read.
-pub fn file_to_folder(file: &Path, out: &Path, nested: bool, cancel: &Cancel) -> Result<Exported> {
-    let root = file.parent().context("no folder")?;
-    let name = file
-        .file_name()
-        .and_then(|n| n.to_str())
-        .context("no file name")?;
-    write_folder(root, name, out, nested, cancel, None)
+    write_folder(root, address, out, nested, cancel, Some(root), HELD)
 }
 
 /// [`to_folder`] for the container `address` of a loose file under `root` (not a project).
@@ -206,11 +220,11 @@ pub fn loose_to_folder(
     nested: bool,
     cancel: &Cancel,
 ) -> Result<Exported> {
-    write_folder(root, address, out, nested, cancel, None)
+    write_folder(root, address, out, nested, cancel, None, HELD)
 }
 
 /// Writes the members of the container `address` into `out`, refused inside the project at
-/// `project` when there is one.
+/// `project` when there is one; the levels hold at most `cap` bytes together.
 fn write_folder(
     root: &Path,
     address: &str,
@@ -218,12 +232,13 @@ fn write_folder(
     nested: bool,
     cancel: &Cancel,
     project: Option<&Path>,
+    cap: u64,
 ) -> Result<Exported> {
     let mut level = Level::open(root, address)?;
-    let shown = level.shown();
-    // refused before anything is written: no half folder
+    let (shown, hidden) = level.shown();
+    // refused before anything is written
     if let Some(m) = shown.iter().find(|m| m.len() > MAX_MEMBER) {
-        bail!("entry {} is larger than 64 MiB", m.segment);
+        bail!("{} {} is larger than 64 MiB", noun(level.kind), m.segment);
     }
     check_names(&shown, address)?;
     // checked before anything is made: a folder that does not exist yet is judged by the
@@ -236,80 +251,119 @@ fn write_folder(
             out.display()
         );
     }
-    if out.exists() {
-        if std::fs::read_dir(out)?.next().is_some() {
-            bail!(
-                "{} is not empty: choose a new or empty folder",
-                out.display()
-            );
-        }
-    } else {
+    let made = !out.exists();
+    if made {
         std::fs::create_dir_all(out).with_context(|| out.display().to_string())?;
+    } else if std::fs::read_dir(out)?.next().is_some() {
+        bail!(
+            "{} is not empty: choose a new or empty folder",
+            out.display()
+        );
     }
-    let mut done = Exported::default();
+    let mut done = Exported {
+        hidden,
+        ..Exported::default()
+    };
     let depth = address::split(address).map_or(0, |p| p.segments.len());
-    write_level(
-        &mut level, &shown, out, address, nested, depth, cancel, &mut done, true,
-    )?;
+    let mut w = Writer {
+        nested,
+        cancel,
+        cap,
+        done: &mut done,
+    };
+    let written = w.level(&mut level, &shown, out, address, depth, true, 0);
+    if let Err(e) = written {
+        // no half folder: what this call wrote goes again (the folder was new or empty)
+        if made {
+            let _ = std::fs::remove_dir_all(out);
+        } else if let Ok(entries) = std::fs::read_dir(out) {
+            for e in entries.flatten() {
+                let path = e.path();
+                let _ = if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+            }
+        }
+        return Err(e);
+    }
     Ok(done)
 }
 
-/// Writes `shown` (members of `level`, the container `at` that many levels deep) into `dir`.
-#[allow(clippy::too_many_arguments)]
-fn write_level(
-    level: &mut Level,
-    shown: &[Member],
-    dir: &Path,
-    at: &str,
+/// An export under way.
+struct Writer<'a> {
     nested: bool,
-    depth: usize,
-    cancel: &Cancel,
-    done: &mut Exported,
-    top: bool,
-) -> Result<()> {
-    for m in shown {
-        if cancel.is_cancelled() {
-            return Err(cancelled());
-        }
-        let here = format!("{at}{}{}", address::JOIN, m.segment);
-        let (_, bytes) = level.plain(m).with_context(|| here.clone())?;
-        let file = dir.join(&m.segment);
-        if let Some(parent) = file.parent() {
-            std::fs::create_dir_all(parent).with_context(|| m.segment.clone())?;
-        }
-        std::fs::write(&file, &bytes).with_context(|| m.segment.clone())?;
-        if top {
-            done.files += 1;
-        } else {
-            done.members += 1;
-            done.in_packs += usize::from(level.kind == Kind::Pack);
-        }
-        let inner = container::detect(&bytes, bytes.len() as u64);
-        if let Some(kind) = inner.filter(|_| nested && depth + 1 < MAX_DEPTH) {
-            let mut below = Level::of(kind, &bytes).with_context(|| here.clone())?;
-            let inner_shown = below.shown();
+    cancel: &'a Cancel,
+    cap: u64,
+    done: &'a mut Exported,
+}
+
+impl Writer<'_> {
+    /// Writes `shown` (members of `level`, the container `at`, `depth` levels deep, below levels
+    /// holding `held` bytes) into `dir`.
+    #[allow(clippy::too_many_arguments)]
+    fn level(
+        &mut self,
+        level: &mut Level,
+        shown: &[Member],
+        dir: &Path,
+        at: &str,
+        depth: usize,
+        top: bool,
+        held: u64,
+    ) -> Result<()> {
+        for m in shown {
+            if self.cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            let here = format!("{at}{}{}", address::JOIN, m.segment);
+            let (_, bytes) = level
+                .plain(m, room(self.cap, held))
+                .with_context(|| here.clone())?;
+            let file = dir.join(&m.segment);
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent).with_context(|| m.segment.clone())?;
+            }
+            std::fs::write(&file, &bytes).with_context(|| m.segment.clone())?;
+            if top {
+                self.done.files += 1;
+            } else {
+                self.done.members += 1;
+                self.done.in_packs += usize::from(level.kind == Kind::Pack);
+            }
+            let inner = container::detect(&bytes, bytes.len() as u64);
+            let Some(kind) = inner.filter(|_| self.nested && depth + 1 < MAX_DEPTH) else {
+                continue;
+            };
+            // a member that does not list after all is a plain file, as the kind pass says
+            let Ok(mut below) = Level::of(kind, &bytes) else {
+                continue;
+            };
+            let (inner_shown, hidden) = below.shown();
             check_names(&inner_shown, &here)?;
+            self.done.hidden += hidden;
             let sub = dir.join(format!("{}{MEMBERS}", m.segment));
             std::fs::create_dir(&sub).with_context(|| m.segment.clone())?;
-            write_level(
+            let more = held + bytes.len() as u64;
+            self.level(
                 &mut below,
                 &inner_shown,
                 &sub,
                 &here,
-                nested,
                 depth + 1,
-                cancel,
-                done,
                 false,
+                more,
             )?;
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// What the folder `dir` (made by [`to_folder`]) changes in the container `address`; with
 /// `apply` the changes are written. A file named after no member, larger than 64 MiB, or holding
 /// bytes that would read as packed in a member stored plain is refused; nothing is written then.
+/// A dry run judges exactly as the write does.
 pub fn from_folder(
     root: &Path,
     address: &str,
@@ -321,7 +375,7 @@ pub fn from_folder(
 }
 
 /// The files and members folders of a folder level, by member segment: plain files (not
-/// starting with `.`), and for a named container its subfolders' files too.
+/// starting with `.`, no links), and for a named container its subfolders' files too.
 struct Found {
     files: Vec<(String, PathBuf)>,
     folders: BTreeMap<String, PathBuf>,
@@ -366,13 +420,17 @@ fn found(dir: &Path, named: bool) -> Result<Found> {
 }
 
 /// What [`import`] gathers over every level.
-struct Gather {
+struct Gather<'a> {
     report: FolderImport,
-    /// The member files to write, by full address (read again when they are written).
+    /// The member files that differ, by full address: recorded by a dry run as by a write, and
+    /// read only when they are written (or a container is rebuilt to be compared).
     writes: BTreeMap<String, PathBuf>,
+    /// How much a container changed through its members grows (unpacked), by full address.
+    grown: BTreeMap<String, i64>,
     /// The member files of containers changed through their members, by full address.
     refresh: Vec<(String, PathBuf, String)>,
-    apply: bool,
+    cancel: &'a Cancel,
+    cap: u64,
 }
 
 /// [`from_folder`], keeping the top file's original as `keep` says.
@@ -384,15 +442,43 @@ pub fn from_folder_keeping(
     cancel: &Cancel,
     keep: Keep,
 ) -> Result<FolderImport> {
+    import_within(root, address, dir, apply, cancel, keep, HELD)
+}
+
+/// [`from_folder_keeping`] with the levels holding at most `cap` bytes together.
+fn import_within(
+    root: &Path,
+    address: &str,
+    dir: &Path,
+    apply: bool,
+    cancel: &Cancel,
+    keep: Keep,
+    cap: u64,
+) -> Result<FolderImport> {
     let mut level = Level::open(root, address)?;
     let mut g = Gather {
         report: FolderImport::default(),
         writes: BTreeMap::new(),
+        grown: BTreeMap::new(),
         refresh: Vec::new(),
-        apply,
+        cancel,
+        cap,
     };
     let depth = address::split(address).map_or(0, |p| p.segments.len());
-    import(&mut level, address, "", "", dir, depth, cancel, &mut g)?;
+    let grown = import(&mut level, address, "", "", dir, depth, &mut g, 0)?;
+    // a GARC top streams and may grow; any other top file is rebuilt in memory
+    if let Some(grown) = grown
+        && level.kind != Kind::Garc
+        && level.len as i64 + grown > MAX_MEMBER as i64
+    {
+        g.report.refused.push((
+            address.to_string(),
+            format!(
+                "the {} these files make would be larger than 64 MiB",
+                level.kind.name()
+            ),
+        ));
+    }
     drop(level);
     let Gather {
         mut report,
@@ -429,19 +515,58 @@ pub fn from_folder_keeping(
     Ok(report)
 }
 
-/// The numbered members of the pack `at` that `writes` write directly, with their files.
-fn direct<'a>(writes: &'a BTreeMap<String, PathBuf>, at: &str) -> Vec<(usize, &'a PathBuf)> {
-    let below = format!("{at}{}", address::JOIN);
-    writes
-        .range(below.clone()..)
-        .take_while(|(n, _)| n.starts_with(&below))
-        .filter_map(|(n, f)| Some((address::number(&n[below.len()..])?, f)))
+/// The writes below the container `at`, keyed by the rest of their address.
+fn below<'a, T>(map: &'a BTreeMap<String, T>, at: &str) -> Vec<(&'a str, &'a T)> {
+    let prefix = format!("{at}{}", address::JOIN);
+    map.range(prefix.clone()..)
+        .take_while(|(n, _)| n.starts_with(&prefix))
+        .map(|(n, v)| (&n[prefix.len()..], v))
         .collect()
 }
 
+/// Drops everything recorded below the container `at`.
+fn forget(g: &mut Gather, at: &str) {
+    let prefix = format!("{at}{}", address::JOIN);
+    g.writes.retain(|a, _| !a.starts_with(&prefix));
+    g.grown.retain(|a, _| !a.starts_with(&prefix));
+}
+
+/// The `kind` container held in `now` (at `at`, level `depth`) rebuilt in memory with the
+/// writes recorded below it; none when it does not rebuild within 64 MiB.
+fn rebuilt(kind: Kind, now: &[u8], at: &str, depth: usize, g: &Gather) -> Result<Option<Vec<u8>>> {
+    let mut edit = Edit::default();
+    for (rest, file) in below(&g.writes, at) {
+        let segments: Vec<String> = rest.split(address::JOIN).map(str::to_string).collect();
+        edit.set(&segments, std::fs::read(file)?);
+    }
+    let budget = Budget::new(HELD);
+    let b = Bounds {
+        max: MAX_MEMBER,
+        budget: &budget,
+        progress: &wrap::no_progress,
+    };
+    let len = now.len() as u64;
+    let Ok(replace) = nested::apply_members(
+        kind,
+        &mut Cursor::new(now),
+        len,
+        &edit.members,
+        depth,
+        &b,
+        at,
+    ) else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    let made =
+        container::rebuild_within(kind, &mut Cursor::new(now), &replace, &mut out, MAX_MEMBER);
+    Ok(made.ok().map(|_| out))
+}
+
 /// Compares the folder `dir` (shown as `shown`, `""` at the top) with the members of `level`,
-/// the container `at` (`depth` levels deep, named `rel` below the container worked on), into
-/// `g`. True when something below changes.
+/// the container `at` (`depth` levels deep, named `rel` below the container worked on, below
+/// levels holding `held` bytes), into `g`. How much the container grows (unpacked) when
+/// something below changes.
 #[allow(clippy::too_many_arguments)]
 fn import(
     level: &mut Level,
@@ -450,117 +575,126 @@ fn import(
     shown: &str,
     dir: &Path,
     depth: usize,
-    cancel: &Cancel,
     g: &mut Gather,
-) -> Result<bool> {
+    held: u64,
+) -> Result<Option<i64>> {
     let top = rel.is_empty();
     let named = matches!(level.kind, Kind::Sarc | Kind::Narc | Kind::Darc);
     let here = found(dir, named)?;
     let members: BTreeMap<String, Member> = level
         .shown()
+        .0
         .into_iter()
         .map(|m| (m.segment.clone(), m))
         .collect();
     let mut changed_below: BTreeSet<String> = BTreeSet::new();
-    let mut any = false;
+    let mut grown: Option<i64> = None;
     for (name, folder) in &here.folders {
-        if cancel.is_cancelled() {
+        if g.cancel.is_cancelled() {
             return Err(cancelled());
         }
         let label = format!("{shown}{name}{MEMBERS}");
         let Some(m) = members.get(name) else {
-            g.report
-                .refused
-                .push((label, "no entry of the archive has this name".into()));
+            g.report.refused.push((label, named_nothing(level.kind)));
             continue;
         };
         if m.len() > MAX_MEMBER {
             g.report.refused.push((label, "larger than 64 MiB".into()));
             continue;
         }
-        let (_, now) = level.plain(m)?;
-        let inner = container::detect(&now, now.len() as u64).filter(|_| depth + 1 < MAX_DEPTH);
-        let Some(kind) = inner else {
-            let what = if top { "this entry" } else { "this member" };
+        let (_, now) = level.plain(m, room(g.cap, held))?;
+        let what = noun(level.kind);
+        if depth + 1 >= MAX_DEPTH {
+            g.report.refused.push((
+                label,
+                format!("this {what} is nested deeper than {MAX_DEPTH} levels"),
+            ));
+            continue;
+        }
+        let inner = container::detect(&now, now.len() as u64);
+        let Some((kind, mut below_level)) =
+            inner.and_then(|k| Level::of(k, &now).ok().map(|l| (k, l)))
+        else {
             g.report
                 .refused
-                .push((label, format!("{what} holds no container")));
+                .push((label, format!("this {what} holds no container")));
             continue;
         };
         let member_at = format!("{at}{}{name}", address::JOIN);
         let member_rel = format!("{rel}{name}{}", address::JOIN);
-        let mut below = Level::of(kind, &now)?;
         let changed = import(
-            &mut below,
+            &mut below_level,
             &member_at,
             &member_rel,
             &format!("{label}/"),
             folder,
             depth + 1,
-            cancel,
             g,
+            held + now.len() as u64,
         )?;
-        drop(below);
-        if !changed {
+        drop(below_level);
+        let Some(delta) = changed else {
             continue;
-        }
-        // sized before anything is built: each member is bounded, a pack's sum is not
-        if kind == Kind::Pack
-            && let Some(p) = pack(&now)
-        {
-            let mut lens = BTreeMap::new();
-            for (m, file) in direct(&g.writes, &member_at) {
-                lens.insert(m, std::fs::metadata(file)?.len());
+        };
+        // sized before anything is built: each member is bounded, their sum is not
+        let too_large = match pack(&now).filter(|_| kind == Kind::Pack) {
+            Some(p) => {
+                let mut lens = BTreeMap::new();
+                for (rest, file) in below(&g.writes, &member_at) {
+                    if let Some(n) = address::number(rest) {
+                        lens.insert(n, std::fs::metadata(file)?.len());
+                    }
+                }
+                // a member changed through its own folder grows by what its members add
+                for (rest, d) in below(&g.grown, &member_at) {
+                    if let Some(n) = address::number(rest)
+                        && let Some(r) = p.members.get(n)
+                    {
+                        lens.insert(n, (r.len() as i64 + d).max(0) as u64);
+                    }
+                }
+                rebuilt_len(&p, &lens) > MAX_MEMBER
             }
-            if rebuilt_len(&p, &lens) > MAX_MEMBER {
-                g.report.refused.push((
-                    label,
-                    "the pack these members make would be larger than 64 MiB".into(),
-                ));
-                g.writes.retain(|a, _| !a.starts_with(&member_at));
-                continue;
-            }
+            None => now.len() as i64 + delta > MAX_MEMBER as i64,
+        };
+        if too_large {
+            g.report.refused.push((
+                label,
+                format!(
+                    "the {} these members make would be larger than 64 MiB",
+                    kind.name()
+                ),
+            ));
+            forget(g, &member_at);
+            continue;
         }
         // the member file beside the folder must still be the container, or what the members
         // make of it
         let file = dir.join(name);
         let file_name = format!("{shown}{name}");
-        if let Ok(held) = std::fs::read(&file)
-            && held != now
+        if let Ok(held_bytes) = std::fs::read(&file)
+            && held_bytes != now
+            && rebuilt(kind, &now, &member_at, depth + 2, g)?.as_deref() != Some(&held_bytes[..])
         {
-            let rebuilt = || -> Result<Option<Vec<u8>>> {
-                let Some(p) = pack(&now).filter(|_| kind == Kind::Pack) else {
-                    return Ok(None);
-                };
-                let mut bytes = BTreeMap::new();
-                for (m, f) in direct(&g.writes, &member_at) {
-                    bytes.insert(m, std::fs::read(f)?);
-                }
-                Ok(Some(rebuild_pack(&now, &p, &bytes)))
-            };
-            if rebuilt()?.is_none_or(|r| r != held) {
-                g.report.refused.push((
-                    file_name,
-                    format!(
-                        "differs from the pack although {name}{MEMBERS} is present: change the members, or remove the folder to replace the whole pack"
-                    ),
-                ));
-                continue;
-            }
+            g.report
+                .refused
+                .push((file_name, differs(name, kind.name())));
+            continue;
         }
         changed_below.insert(name.clone());
-        g.refresh.push((file_name, file, member_at));
-        any = true;
+        g.refresh.push((file_name, file, member_at.clone()));
+        g.grown.insert(member_at, delta);
+        *grown.get_or_insert(0) += delta;
     }
     for (name, file) in &here.files {
-        if cancel.is_cancelled() {
+        if g.cancel.is_cancelled() {
             return Err(cancelled());
         }
         let file_name = format!("{shown}{name}");
         let Some(m) = members.get(name) else {
             g.report
                 .refused
-                .push((file_name, "no entry of the archive has this name".into()));
+                .push((file_name, named_nothing(level.kind)));
             continue;
         };
         if std::fs::metadata(file)?.len() > MAX_MEMBER || m.len() > MAX_MEMBER {
@@ -570,7 +704,7 @@ fn import(
             continue;
         }
         let new = std::fs::read(file).with_context(|| file_name.clone())?;
-        let (packed, now) = level.plain(m)?;
+        let (packed, now) = level.plain(m, room(g.cap, held))?;
         let count_unchanged = |r: &mut FolderImport| {
             if top {
                 r.unchanged += 1;
@@ -588,10 +722,9 @@ fn import(
             } else if !changed_below.contains(name)
                 && !g.report.refused.iter().any(|(n, _)| *n == file_name)
             {
-                let why = format!(
-                    "differs from the pack although {name}{MEMBERS} is present: change the members, or remove the folder to replace the whole pack"
-                );
-                g.report.refused.push((file_name, why));
+                let inner =
+                    container::detect(&now, now.len() as u64).map_or("container", |k| k.name());
+                g.report.refused.push((file_name, differs(name, inner)));
             }
         } else if new == now {
             count_unchanged(&mut g.report);
@@ -601,22 +734,21 @@ fn import(
             g.report.refused.push((
                 file_name,
                 format!(
-                    "it would read as {}-packed; this entry is stored plain",
-                    w.name()
+                    "it would read as {}-packed; this {} is stored plain",
+                    w.name(),
+                    noun(level.kind)
                 ),
             ));
         } else {
             g.report.changes.push(format!("{rel}{name}"));
             g.report.in_packs += usize::from(!top && level.kind == Kind::Pack);
-            // a dry run keeps no bytes: the file is read again when it is written
-            if g.apply {
-                g.writes
-                    .insert(format!("{at}{}{name}", address::JOIN), file.clone());
-            }
-            any = true;
+            // a dry run records what a write would: the path, never the bytes
+            g.writes
+                .insert(format!("{at}{}{name}", address::JOIN), file.clone());
+            *grown.get_or_insert(0) += new.len() as i64 - now.len() as i64;
         }
     }
-    Ok(any)
+    Ok(grown)
 }
 
 #[cfg(test)]
@@ -926,6 +1058,140 @@ mod tests {
         let to = out.path().join("n");
         assert!(to_folder(root, "n.sarc", &to, true, &cancel).is_err());
         assert!(!out.path().join("up").exists());
-        assert!(!to.join("in.sarc.members").exists());
+        assert!(!to.exists(), "what the refused call wrote is gone again");
+    }
+
+    /// The GARC of `entries` at [`GARC`] in a new project.
+    fn garc_project(entries: &[Vec<SubSpec>]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let full = dir.path().join(GARC);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, garc_bytes(0x0400, 4, entries)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_dry_run_judges_as_the_write_does() {
+        use citrustool_archive::testing::pack_bytes;
+        let cancel = Cancel::default();
+        // a pack growing past 64 MiB through its members is refused in the dry run too
+        let dir = garc_project(&[one(pack_bytes(b"PC", 4, &[b"aaaa", b"bbbb"]))]);
+        let root = dir.path();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("f");
+        to_folder(root, GARC, &folder, true, &cancel).unwrap();
+        let big = vec![1u8; 40 << 20];
+        std::fs::write(folder.join("0000.members/0"), &big).unwrap();
+        std::fs::write(folder.join("0000.members/1"), &big).unwrap();
+        let dry = from_folder(root, GARC, &folder, false, &cancel).unwrap();
+        assert!(
+            dry.refused
+                .iter()
+                .any(|(n, why)| n == "0000.members" && why.contains("64 MiB")),
+            "{:?}",
+            dry.refused
+        );
+        // a member file beside its folder that holds what the members make is taken by both,
+        // also when the change is a level further down
+        use citrustool_archive::testing::sarc_bytes;
+        let sarc = sarc_bytes(false, 4, &[("x.bin", b"xxxx")]);
+        let pack = pack_bytes(b"PC", 4, &[&sarc, b"bbbb"]);
+        let dir = garc_project(&[one(pack)]);
+        let root = dir.path();
+        let folder = out.path().join("g");
+        to_folder(root, GARC, &folder, true, &cancel).unwrap();
+        std::fs::write(folder.join("0000.members/0.members/x.bin"), b"XXXX").unwrap();
+        // what a write would leave in the folder, here without writing
+        let rebuilt_sarc = sarc_bytes(false, 4, &[("x.bin", b"XXXX")]);
+        let rebuilt = pack_bytes(b"PC", 4, &[&rebuilt_sarc, b"bbbb"]);
+        std::fs::write(folder.join("0000.members/0"), &rebuilt_sarc).unwrap();
+        std::fs::write(folder.join("0000"), &rebuilt).unwrap();
+        let dry = from_folder(root, GARC, &folder, false, &cancel).unwrap();
+        assert!(dry.refused.is_empty(), "{:?}", dry.refused);
+        assert_eq!(dry.changes, ["0000::0::x.bin"]);
+        let done = from_folder(root, GARC, &folder, true, &cancel).unwrap();
+        assert!(done.refused.is_empty() && done.written == 1, "{done:?}");
+    }
+
+    #[test]
+    fn refusals_name_their_container() {
+        use citrustool_archive::testing::sarc_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("s.sarc"), sarc_bytes(false, 4, &[("a", b"aaaa")])).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("f");
+        let cancel = Cancel::default();
+        to_folder(root, "s.sarc", &folder, true, &cancel).unwrap();
+        std::fs::write(folder.join("stray"), b"x").unwrap();
+        std::fs::create_dir(folder.join("a.members")).unwrap();
+        let dry = from_folder(root, "s.sarc", &folder, false, &cancel).unwrap();
+        assert_eq!(
+            dry.refused,
+            [
+                (
+                    "a.members".to_string(),
+                    "this member holds no container".to_string()
+                ),
+                (
+                    "stray".to_string(),
+                    "no member of the SARC has this name".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_bombs_stop_at_what_the_levels_may_hold() {
+        use citrustool_archive::lz11;
+        use citrustool_archive::testing::sarc_bytes;
+        let cancel = Cancel::default();
+        let inner = sarc_bytes(false, 4, &[("b", &[7u8; 4000])]);
+        let mid = sarc_bytes(false, 4, &[("a", &lz11::compress(&inner))]);
+        let dir = garc_project(&[one(lz11::compress(&mid))]);
+        let root = dir.path();
+        let out = tempfile::tempdir().unwrap();
+        // the levels fit the cap with the top entry, not with the one below it
+        let cap = mid.len() as u64 + 100;
+        let to = out.path().join("x");
+        let err = write_folder(root, GARC, &to, true, &cancel, Some(root), cap).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unpacks to more than"),
+            "{err:#}"
+        );
+        assert!(!to.exists(), "nothing left of it");
+        // a folder made with room to spare is refused the same way on the way back
+        let folder = out.path().join("f");
+        to_folder(root, GARC, &folder, true, &cancel).unwrap();
+        std::fs::write(folder.join("0000.members/a.members/b"), [8u8; 4000]).unwrap();
+        let err =
+            import_within(root, GARC, &folder, false, &cancel, Keep::Original, cap).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unpacks to more than"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn members_no_address_names_are_counted_and_a_member_that_does_not_list_is_a_file() {
+        use citrustool_archive::testing::sarc_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // a SARC whose tables point past its end: it looks like one, it does not list
+        let mut broken = sarc_bytes(false, 4, &[("z", b"zzzz")]);
+        broken[0x0C..0x10].copy_from_slice(&0x7FFF_FFF0u32.to_le_bytes());
+        assert!(container::detect(&broken, broken.len() as u64).is_some());
+        let sarc = sarc_bytes(
+            false,
+            4,
+            &[("a::b", b"aaaa"), ("c", b"cccc"), ("d", &broken)],
+        );
+        std::fs::write(root.join("s.sarc"), sarc).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let to = out.path().join("x");
+        let done = to_folder(root, "s.sarc", &to, true, &Cancel::default()).unwrap();
+        assert_eq!((done.files, done.hidden), (2, 1));
+        assert_eq!(std::fs::read(to.join("d")).unwrap(), broken);
+        assert!(!to.join("d.members").exists());
     }
 }

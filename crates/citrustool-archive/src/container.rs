@@ -455,13 +455,39 @@ pub fn rebuild_within(
 /// use 4 or 0x80); 0 where [`wrap::detect`]'s own slack of three bytes applies.
 pub fn padding(kind: Kind, members: &[Member]) -> usize {
     match kind {
-        Kind::Pack => members
-            .iter()
-            .map(|m| 1usize << m.range.start.trailing_zeros().min(12))
-            .min()
-            .unwrap_or(0),
+        Kind::Pack => padding_of(members.iter().map(|m| m.range.start)),
         _ => 0,
     }
+}
+
+/// The padding the members of a pack starting at `starts` may carry: the largest power of two
+/// (up to 0x1000) every start is a multiple of; 0 for no members.
+pub fn padding_of(starts: impl IntoIterator<Item = u64>) -> usize {
+    starts
+        .into_iter()
+        .map(|s| 1usize << s.trailing_zeros().min(12))
+        .min()
+        .unwrap_or(0)
+}
+
+/// A member's stored bytes as plain ones and how they were packed, by [`member_wrap`]'s rule
+/// (`padding` as [`padding`] gives it): its claimed size checked against `max` before anything is
+/// unpacked, so a header claiming 4 GiB allocates nothing.
+pub fn plain_member(
+    padding: usize,
+    stored: Vec<u8>,
+    max: u64,
+) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
+    let Some(w) = member_wrap(padding, &stored) else {
+        return Ok((None, stored));
+    };
+    if wrap::plain_len(&stored).unwrap_or(0) > max {
+        return Err(ArchiveError::format(
+            WHAT,
+            format!("the member unpacks to more than {}", mib(max)),
+        ));
+    }
+    Ok((Some(w), wrap::unpack(w, &stored)?))
 }
 
 /// How a member stored as `stored` in a container whose members carry `padding` bytes

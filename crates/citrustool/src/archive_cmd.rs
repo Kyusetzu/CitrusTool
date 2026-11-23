@@ -311,7 +311,7 @@ fn list_inner(target: &Target) -> Result<String> {
     let kind = match (&read.garc, read.nested.get(&at)) {
         (Some(_), _) => Kind::Garc,
         (None, Some(c)) => c.kind,
-        (None, None) => bail!("{at}: no container found (GARC, pack, SARC, NARC or DARC)"),
+        (None, None) => return Err(citrustool_archive::container::none_found(&at).into()),
     };
     let mut out = format!("Container: {}\n", kind.name());
     let nodes = nodes_of(&at, &read);
@@ -353,6 +353,14 @@ fn list_inner(target: &Target) -> Result<String> {
         out.push_str(&format!(", {empty} empty"));
     }
     out.push('\n');
+    let below = format!("{at}{}", address::JOIN);
+    let hidden: usize = read
+        .nested
+        .iter()
+        .filter(|(a, _)| **a == at || a.starts_with(&below))
+        .map(|(_, c)| c.hidden)
+        .sum();
+    out.push_str(&left_out(hidden));
     if let Some(problem) = read.problem(&at) {
         out.push_str(&format!("{problem}\n"));
     }
@@ -427,7 +435,18 @@ pub fn extract_archive(target: &Target, out: &Path, nested: bool) -> Result<Stri
         let (one, many) = members_word(done.members == done.in_packs);
         line.push_str(&format!(", {}", count(done.members, one, many)));
     }
-    Ok(format!("{line}\n"))
+    Ok(format!("{line}\n{}", left_out(done.hidden)))
+}
+
+/// The line on members no address can name, which are left out; none when there are none.
+fn left_out(hidden: usize) -> String {
+    if hidden == 0 {
+        return String::new();
+    }
+    format!(
+        "{} not addressable (a name holding ::), left out\n",
+        count(hidden, "member", "members")
+    )
 }
 
 pub fn run_extract(file: &Path, project: Option<&Path>, out: &Path, nested: bool) -> Result<()> {

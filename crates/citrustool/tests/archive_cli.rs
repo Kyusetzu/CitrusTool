@@ -835,3 +835,26 @@ fn no_container_message() {
         .stderr(predicate::str::contains(named));
     assert!(!to.exists());
 }
+
+#[test]
+fn members_no_address_names_are_said_to_be_left_out() {
+    use citrustool_archive::testing::sarc_bytes;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("s.sarc");
+    std::fs::write(
+        &file,
+        sarc_bytes(false, 4, &[("a::b", b"aaaa"), ("c", b"cccc")]),
+    )
+    .unwrap();
+    let line = "1 member not addressable (a name holding ::), left out\n";
+    run(&[Path::new("list"), &file])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 file\n"))
+        .stdout(predicate::str::contains(line));
+    let out = dir.path().join("out");
+    run(&[Path::new("extract"), &file, Path::new("-o"), &out])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(line));
+}

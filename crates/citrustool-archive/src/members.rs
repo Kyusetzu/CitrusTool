@@ -901,16 +901,7 @@ impl Opened {
 /// `stored` (a member of a container whose members carry `padding` bytes) unpacked when it is
 /// packed, its claimed size checked against [`MAX_MEMBER`] before anything is unpacked.
 fn plain_of(padding: usize, stored: Vec<u8>) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
-    if container::member_wrap(padding, &stored).is_none() {
-        return Ok((None, stored));
-    }
-    if wrap::plain_len(&stored).unwrap_or(0) > MAX_MEMBER {
-        return Err(refuse("the member unpacks to more than 64 MiB"));
-    }
-    Ok(match container::unwrap_member(padding, &stored)? {
-        Some((w, plain)) => (Some(w), plain),
-        None => (None, stored),
-    })
+    container::plain_member(padding, stored, MAX_MEMBER)
 }
 
 /// The container at `address` and its members, as [`open_container`] gives them, but a top
@@ -980,6 +971,18 @@ pub fn changed_addresses_until(
     file: &str,
     stop: &dyn Fn() -> bool,
 ) -> Result<Option<BTreeSet<String>>, ArchiveError> {
+    changed_within(root, file, stop, 2 * HELD)
+}
+
+/// [`changed_addresses_until`] with the levels of both sides holding at most `cap` bytes
+/// together: a member that would unpack past it counts as changed when its stored bytes differ,
+/// and is not gone into.
+fn changed_within(
+    root: &Path,
+    file: &str,
+    stop: &dyn Fn() -> bool,
+    cap: u64,
+) -> Result<Option<BTreeSet<String>>, ArchiveError> {
     let full = checked(root, file)?;
     let Some(backup) = first_original(root, file)? else {
         return Ok(None);
@@ -1000,10 +1003,20 @@ pub fn changed_addresses_until(
             if sn.length > MAX_MEMBER || sb.length > MAX_MEMBER {
                 continue;
             }
-            let now = plain_of(0, garc::read_sub(&mut rn, &gn, e, k)?);
-            let then = plain_of(0, garc::read_sub(&mut rb, &gb, e, k)?);
-            if let (Ok((_, now)), Ok((_, then))) = (now, then) {
-                diff_plain(&now, &then, &here, 2, &mut out, stop)?;
+            let now = container::plain_member(0, garc::read_sub(&mut rn, &gn, e, k)?, cap);
+            let Ok((_, now)) = now else {
+                continue;
+            };
+            let room = cap.saturating_sub(now.len() as u64);
+            let then = container::plain_member(0, garc::read_sub(&mut rb, &gb, e, k)?, room);
+            if let Ok((_, then)) = then {
+                let held = (now.len() + then.len()) as u64;
+                let mut d = Diff {
+                    out: &mut out,
+                    stop,
+                    cap,
+                };
+                d.plain(&now, &then, &here, 2, held)?;
             }
         }
         return Ok(Some(out));
@@ -1013,104 +1026,124 @@ pub fn changed_addresses_until(
     };
     if now.kind == then.kind {
         let (kind, an, bn) = (now.kind, now.len, then.len);
-        diff_members(
-            kind,
-            (&mut now.src, an),
-            (&mut then.src, bn),
-            file,
-            1,
-            &mut out,
+        // a packed top file is held in memory on both sides
+        let held = [&now, &then]
+            .iter()
+            .filter(|t| t.packed.is_some())
+            .map(|t| t.len)
+            .sum();
+        let mut d = Diff {
+            out: &mut out,
             stop,
-        )?;
+            cap,
+        };
+        d.members(kind, (&mut now.src, an), (&mut then.src, bn), file, 1, held)?;
     }
     Ok(Some(out))
 }
 
-/// [`diff_members`] of two members' plain bytes, when both hold a container of the same kind.
-fn diff_plain(
-    now: &[u8],
-    then: &[u8],
-    at: &str,
-    depth: usize,
-    out: &mut BTreeSet<String>,
-    stop: &dyn Fn() -> bool,
-) -> Result<(), ArchiveError> {
-    let (an, bn) = (now.len() as u64, then.len() as u64);
-    match (container::detect(now, an), container::detect(then, bn)) {
-        (Some(a), Some(b)) if a == b => diff_members(
-            a,
-            (&mut Cursor::new(now), an),
-            (&mut Cursor::new(then), bn),
-            at,
-            depth,
-            out,
-            stop,
-        ),
-        _ => Ok(()),
-    }
+/// A compare of two sides member by member: the changed addresses, the stop asked between
+/// members, and what the levels of both sides may hold together.
+struct Diff<'a> {
+    out: &'a mut BTreeSet<String>,
+    stop: &'a dyn Fn() -> bool,
+    cap: u64,
 }
 
-/// Adds the address of every member of the `kind` container `at` (level `depth`) that differs
-/// between `now` and `then` (each a reader and its length) to `out`, going into the members that
-/// are containers on both sides. A member on one side only has changed; a member that does not
-/// read (too large, or not unpacking) counts as changed when its stored bytes differ.
-fn diff_members(
-    kind: Kind,
-    now: (&mut (impl Read + Seek), u64),
-    then: (&mut (impl Read + Seek), u64),
-    at: &str,
-    depth: usize,
-    out: &mut BTreeSet<String>,
-    stop: &dyn Fn() -> bool,
-) -> Result<(), ArchiveError> {
-    if depth > container::MAX_DEPTH {
-        return Ok(());
-    }
-    let (rn, ln) = now;
-    let (rb, lb) = then;
-    let (Ok(mn), Ok(mb)) = (container::list(kind, rn, ln), container::list(kind, rb, lb)) else {
-        return Ok(());
-    };
-    let (pn, pb) = (container::padding(kind, &mn), container::padding(kind, &mb));
-    let before: BTreeMap<&str, &Member> = mb.iter().map(|m| (m.segment.as_str(), m)).collect();
-    let here = |segment: &str| format!("{at}{}{segment}", address::JOIN);
-    for m in mn.iter().filter(|m| m.is_addressable()) {
-        if stop() {
-            return Err(ArchiveError::Cancelled);
+impl Diff<'_> {
+    /// [`Diff::members`] of two members' plain bytes, when both hold a container of the same
+    /// kind; `held` counts what the levels above and these two hold.
+    fn plain(
+        &mut self,
+        now: &[u8],
+        then: &[u8],
+        at: &str,
+        depth: usize,
+        held: u64,
+    ) -> Result<(), ArchiveError> {
+        let (an, bn) = (now.len() as u64, then.len() as u64);
+        match (container::detect(now, an), container::detect(then, bn)) {
+            (Some(a), Some(b)) if a == b => self.members(
+                a,
+                (&mut Cursor::new(now), an),
+                (&mut Cursor::new(then), bn),
+                at,
+                depth,
+                held,
+            ),
+            _ => Ok(()),
         }
-        let Some(b) = before.get(m.segment.as_str()) else {
-            out.insert(here(&m.segment));
-            continue;
+    }
+
+    /// Adds the address of every member of the `kind` container `at` (level `depth`) that
+    /// differs between `now` and `then` (each a reader and its length), going into the members
+    /// that are containers on both sides while the levels hold no more than the cap (`held` so
+    /// far). A member on one side only has changed; a member that does not read (too large, or
+    /// not unpacking within the cap) counts as changed when its stored bytes differ.
+    fn members(
+        &mut self,
+        kind: Kind,
+        now: (&mut (impl Read + Seek), u64),
+        then: (&mut (impl Read + Seek), u64),
+        at: &str,
+        depth: usize,
+        held: u64,
+    ) -> Result<(), ArchiveError> {
+        if depth > container::MAX_DEPTH {
+            return Ok(());
+        }
+        let (rn, ln) = now;
+        let (rb, lb) = then;
+        let (Ok(mn), Ok(mb)) = (container::list(kind, rn, ln), container::list(kind, rb, lb))
+        else {
+            return Ok(());
         };
-        if m.len() != b.len() && (m.len() > MAX_MEMBER || b.len() > MAX_MEMBER) {
-            out.insert(here(&m.segment));
-            continue;
+        let (pn, pb) = (container::padding(kind, &mn), container::padding(kind, &mb));
+        let before: BTreeMap<&str, &Member> = mb.iter().map(|m| (m.segment.as_str(), m)).collect();
+        let here = |segment: &str| format!("{at}{}{segment}", address::JOIN);
+        for m in mn.iter().filter(|m| m.is_addressable()) {
+            if (self.stop)() {
+                return Err(ArchiveError::Cancelled);
+            }
+            let Some(b) = before.get(m.segment.as_str()) else {
+                self.out.insert(here(&m.segment));
+                continue;
+            };
+            if m.len() != b.len() && (m.len() > MAX_MEMBER || b.len() > MAX_MEMBER) {
+                self.out.insert(here(&m.segment));
+                continue;
+            }
+            if m.len() > MAX_MEMBER {
+                continue;
+            }
+            let sn = container::read(kind, rn, m)?;
+            let sb = container::read(kind, rb, b)?;
+            if sn == sb {
+                continue;
+            }
+            let room = self.cap.saturating_sub(held).min(MAX_MEMBER);
+            let x = container::plain_member(pn, sn, room);
+            let left = room.saturating_sub(x.as_ref().map_or(0, |(_, x)| x.len() as u64));
+            let y = container::plain_member(pb, sb, left);
+            let (Ok((_, x)), Ok((_, y))) = (x, y) else {
+                self.out.insert(here(&m.segment));
+                continue;
+            };
+            if x == y {
+                continue;
+            }
+            self.out.insert(here(&m.segment));
+            let more = held + (x.len() + y.len()) as u64;
+            self.plain(&x, &y, &here(&m.segment), depth + 1, more)?;
         }
-        if m.len() > MAX_MEMBER {
-            continue;
+        let segments: BTreeSet<&str> = mn.iter().map(|m| m.segment.as_str()).collect();
+        for b in mb.iter().filter(|b| b.is_addressable()) {
+            if !segments.contains(b.segment.as_str()) {
+                self.out.insert(here(&b.segment));
+            }
         }
-        let sn = container::read(kind, rn, m)?;
-        let sb = container::read(kind, rb, b)?;
-        if sn == sb {
-            continue;
-        }
-        let (Ok((_, x)), Ok((_, y))) = (plain_of(pn, sn), plain_of(pb, sb)) else {
-            out.insert(here(&m.segment));
-            continue;
-        };
-        if x == y {
-            continue;
-        }
-        out.insert(here(&m.segment));
-        diff_plain(&x, &y, &here(&m.segment), depth + 1, out, stop)?;
+        Ok(())
     }
-    let segments: BTreeSet<&str> = mn.iter().map(|m| m.segment.as_str()).collect();
-    for b in mb.iter().filter(|b| b.is_addressable()) {
-        if !segments.contains(b.segment.as_str()) {
-            out.insert(here(&b.segment));
-        }
-    }
-    Ok(())
 }
 
 /// Writes the plain bytes of several sub-files of the GARC `file` at once (keyed by entry and
@@ -2173,5 +2206,25 @@ mod tests {
         assert_eq!(got, want);
         let stop = changed_addresses_until(root, GARC, &|| true);
         assert!(matches!(stop, Err(ArchiveError::Cancelled)));
+    }
+
+    #[test]
+    fn change_marks_hold_no_more_than_the_cap_across_levels() {
+        use crate::testing::sarc_bytes;
+        // each level packed: a bomb of levels each unpacking anew
+        let inner = sarc_bytes(false, 4, &[("b", &[7u8; 4000])]);
+        let mid = sarc_bytes(false, 4, &[("a", &lz11::compress(&inner))]);
+        let dir = project_with(&[vec![(0, lz11::compress(&mid), 0)]]);
+        let root = dir.path();
+        assert!(write(root, &at("0000::a::b"), &[8u8; 4000]).unwrap());
+        let all = changed_within(root, GARC, &|| false, 2 * HELD)
+            .unwrap()
+            .unwrap();
+        assert_eq!(all.len(), 3, "{all:?}");
+        // the top entry fits, the level below would pass the cap: marked, not gone into
+        let cap = 2 * mid.len() as u64 + 100;
+        let some = changed_within(root, GARC, &|| false, cap).unwrap().unwrap();
+        let want: BTreeSet<String> = ["0000", "0000::a"].iter().map(|r| at(r)).collect();
+        assert_eq!(some, want);
     }
 }
