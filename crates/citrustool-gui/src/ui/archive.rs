@@ -1145,6 +1145,9 @@ mod tests {
         use citrustool_texture::pica::Format;
         let image = citrustool_texture::testing::clim_bytes(8, 8, Format::Rgba4);
         let flim = citrustool_texture::testing::flim_bytes(5, 20, Format::Rgba4, 4);
+        let mut bad = flim.clone();
+        let swizzle = bad.len() - 0x14 + 15;
+        bad[swizzle] = 1;
         let model = citrustool_model::testing::cgfx_model();
         let sarc = citrustool_archive::testing::sarc_bytes(
             false,
@@ -1152,6 +1155,7 @@ mod tests {
             &[
                 ("timg/i.bclim", &image),
                 ("timg/f.bflim", &flim),
+                ("timg/bad.bflim", &bad),
                 ("m.bcres", &model),
             ],
         );
@@ -1169,6 +1173,10 @@ mod tests {
             view.texture_files.contains(&at("timg/f.bflim")),
             "a BFLIM opens in CitrusTool-Texture: {:?}",
             view.texture_files
+        );
+        assert!(
+            !view.texture_files.contains(&at("timg/bad.bflim")),
+            "one Texture cannot read stays in hex"
         );
         assert!(
             view.model_files.contains(&at("m.bcres")),

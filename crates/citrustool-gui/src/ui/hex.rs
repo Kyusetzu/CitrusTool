@@ -173,6 +173,28 @@ mod tests {
     }
 
     #[test]
+    fn a_bflim_texture_cannot_read_opens_in_hex_with_a_note() {
+        use citrustool_texture::pica::Format;
+        let f = fixture();
+        let file = f.dir.path().join("project/0000/romfs/ui/a.bflim");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut bad = citrustool_texture::testing::flim_bytes(8, 8, Format::L8, 0);
+        let at = bad.len() - 0x14 + 15;
+        bad[at] = 1;
+        std::fs::write(&file, &bad).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("a.bflim").click();
+        h.run();
+        assert!(
+            h.query_by_label("Texture cannot read this BFLIM; it opens in hex.")
+                .is_some()
+        );
+        assert!(h.state().hex.is_some(), "it is in the hex editor");
+    }
+
+    #[test]
     fn a_file_no_tool_reads_opens_in_the_hex_editor() {
         let f = fixture();
         let file = f.dir.path().join("project/0000/romfs/Param/a.bin");

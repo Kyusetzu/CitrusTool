@@ -46,8 +46,9 @@ fn footer(tail: &[u8], len: u64) -> Option<[u8; 4]> {
 }
 
 /// Calls `visit` with the whole bytes of every BFLIM (and, with `clims`, BCLIM) of the projects,
-/// loose ones and members; the number of loose ones, None without the variable.
-fn every_image(clims: bool, visit: &mut dyn FnMut(&[u8])) -> Option<usize> {
+/// loose ones and members, and whether it is a DARC's own member; the number of loose ones, None
+/// without the variable.
+fn every_image(clims: bool, visit: &mut dyn FnMut(&[u8], bool)) -> Option<usize> {
     let dir = std::env::var_os("CITRUSTOOL_PROJECTS_DIR")?;
     let wanted = |m: [u8; 4]| &m == b"FLIM" || (clims && &m == b"CLIM");
     let mut loose = 0;
@@ -67,7 +68,7 @@ fn every_image(clims: bool, visit: &mut dyn FnMut(&[u8])) -> Option<usize> {
                 f.read_exact(&mut tail).unwrap();
                 if footer(&tail, len).is_some_and(wanted) {
                     loose += 1;
-                    visit(&std::fs::read(&path).unwrap());
+                    visit(&std::fs::read(&path).unwrap(), false);
                 }
             }
             if !members::may_walk(&path) {
@@ -78,14 +79,24 @@ fn every_image(clims: bool, visit: &mut dyn FnMut(&[u8])) -> Option<usize> {
                 .unwrap()
                 .to_string_lossy()
                 .into_owned();
+            let mut darcs = BTreeSet::new();
+            let mut magic = [0u8; 4];
+            f.seek(SeekFrom::Start(0)).unwrap();
+            if f.read_exact(&mut magic).is_ok() && &magic == b"darc" {
+                darcs.insert(rel.clone());
+            }
             let _ = members::walk(&root, &rel, &mut |m| {
                 if !footer(m.tail, m.len).is_some_and(wanted) {
+                    if m.head.starts_with(b"darc") {
+                        darcs.insert(m.address.to_string());
+                    }
                     return members::Step::Enter;
                 }
                 if !m.whole {
                     return members::Step::Whole;
                 }
-                visit(m.head);
+                let parent = m.address.rsplit_once("::").map_or("", |(p, _)| p);
+                visit(m.head, darcs.contains(parent));
                 members::Step::Skip
             });
         }
@@ -113,13 +124,16 @@ struct Counts {
     lossless_exact: usize,
     lossless_replaced: usize,
     refused: BTreeMap<String, usize>,
+    in_darc: usize,
+    refused_in_darc: usize,
 }
 
 #[test]
 fn every_bflim_counts_and_decodes() {
     let mut c = Counts::default();
-    let loose = every_image(false, &mut |b| {
+    let loose = every_image(false, &mut |b, in_darc| {
         c.files += 1;
+        c.in_darc += usize::from(in_darc);
         let f = &b[b.len() - FOOTER..];
         let le16 = |o: usize| u16::from_le_bytes([f[o], f[o + 1]]);
         count(&mut c.bom, format!("{:02X}{:02X}", f[4], f[5]));
@@ -142,6 +156,7 @@ fn every_bflim_counts_and_decodes() {
                     .chars()
                     .filter(|c| !c.is_ascii_digit())
                     .collect();
+                c.refused_in_darc += usize::from(in_darc);
                 return count(&mut c.refused, why);
             }
         };
@@ -193,9 +208,12 @@ fn swizzle_readings_match_unturned_images() {
     let mut plain: HashSet<u64> = HashSet::new();
     // per turned image whose readings differ: each reading's hash
     let mut readings: Vec<(Key, u64)> = Vec::new();
-    let found = every_image(true, &mut |b| {
+    // a check of the DARC tracking: BCLIMs do sit in DARCs
+    let mut clims_in_darc = 0;
+    let found = every_image(true, &mut |b, in_darc| {
         let f = &b[b.len() - FOOTER..];
         if &f[..4] == b"CLIM" {
+            clims_in_darc += usize::from(in_darc);
             if let Ok(image) = clim::decode(b) {
                 plain.insert(hash_of(image.width, image.height, &|x, y| image.get(x, y)));
             }
@@ -237,7 +255,10 @@ fn swizzle_readings_match_unturned_images() {
         eprintln!("no CITRUSTOOL_PROJECTS_DIR; skipped");
         return;
     }
-    eprintln!("unturned images: {}", plain.len());
+    eprintln!(
+        "unturned images: {}; BCLIMs in a DARC: {clims_in_darc}",
+        plain.len()
+    );
     let mut by_reading: BTreeMap<(u8, &str), (usize, usize)> = BTreeMap::new();
     let mut by_format: BTreeMap<Key, (usize, usize)> = BTreeMap::new();
     for ((swizzle, name, format, version), hs) in &readings {

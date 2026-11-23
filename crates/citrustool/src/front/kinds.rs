@@ -203,7 +203,7 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
         _ if is_cia(head, len) => FileKind::new(Category::Archive, "CIA"),
         _ => match (footer(tail, len), ext) {
             (Some(b"CLIM"), _) => FileKind::new(Category::Texture, "BCLIM"),
-            (Some(b"FLIM"), _) => FileKind::new(Category::Texture, "BFLIM"),
+            (Some(b"FLIM"), _) => bflim(tail, len),
             _ if lower == "cup_list" && len > 0 && len % 8 == 0 => {
                 FileKind::new(Category::System, "cup_list")
             }
@@ -256,6 +256,26 @@ pub fn settled(kind: Option<FileKind>, size: u64) -> Option<FileKind> {
     } else {
         kind.map(with_notes)
     }
+}
+
+/// Why a BFLIM opens in hex: CitrusTool-Texture refuses its footer.
+pub const FLIM_NOTE: &str = "Texture cannot read it";
+
+/// A BFLIM's kind: noted when CitrusTool-Texture cannot read it (its footer alone tells).
+fn bflim(tail: &[u8], len: u64) -> FileKind {
+    let mut kind = FileKind::new(Category::Texture, "BFLIM");
+    let reads = usize::try_from(len)
+        .is_ok_and(|len| citrustool_texture::flim::read_footer(tail, len).is_ok());
+    if !reads {
+        kind.detail = Some(FLIM_NOTE.into());
+    }
+    kind
+}
+
+/// Whether CitrusTool-Texture reads a file of `kind` that the kind gives to it: a BFLIM only
+/// when its footer reads.
+pub fn texture_reads(kind: &FileKind) -> bool {
+    !(kind.format == "BFLIM" && kind.detail.as_deref() == Some(FLIM_NOTE))
 }
 
 /// Why a BCH opens in hex only, as its kind's detail says.
@@ -858,6 +878,25 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn a_bflim_texture_cannot_read_says_so() {
+        use citrustool_texture::pica::Format;
+        let of = |b: &[u8]| detect_bytes("a.bflim", &b[..8], &b[b.len() - 0x28..], b.len() as u64);
+        let good = citrustool_texture::testing::flim_bytes(5, 20, Format::Rgba4, 4);
+        let k = of(&good).unwrap();
+        assert_eq!((k.format, k.detail.as_deref()), ("BFLIM", None));
+        assert!(texture_reads(&k));
+        let mut bad = good.clone();
+        let at = bad.len() - 0x14 + 15;
+        bad[at] = 1;
+        let k = of(&bad).unwrap();
+        assert_eq!((k.category, k.format), (Category::Texture, "BFLIM"));
+        assert_eq!(k.detail.as_deref(), Some(FLIM_NOTE));
+        assert!(!texture_reads(&k));
+        let clim = citrustool_texture::testing::clim_bytes(8, 8, Format::Rgba4);
+        assert!(texture_reads(&of(&clim).unwrap()));
     }
 
     #[test]

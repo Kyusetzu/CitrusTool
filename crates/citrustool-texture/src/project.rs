@@ -162,12 +162,22 @@ pub struct StoredFile {
 }
 
 /// Where one image's pixels lie: level 0 at `offset`, `width`×`height` as stored (whole tiles,
-/// a BCLIM's padded size), the smaller levels right after it.
+/// a BCLIM's padded size, a turned BFLIM's padded height × padded width), the smaller levels
+/// right after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoredImage {
     pub offset: usize,
     pub width: usize,
     pub height: usize,
+    /// How a BFLIM's stored image is turned against the visible one (None for all others).
+    pub swizzle: flim::Swizzle,
+}
+
+impl StoredImage {
+    /// Where the visible pixel (x, y) lies in the stored image.
+    pub fn stored_at(&self, x: usize, y: usize) -> (usize, usize) {
+        self.swizzle.stored_at(self.width, x, y)
+    }
 }
 
 /// One texture of the project.
@@ -412,6 +422,7 @@ struct LayoutImage {
     format: Format,
     stored_width: usize,
     stored_height: usize,
+    swizzle: flim::Swizzle,
 }
 
 fn is_flim(b: &[u8]) -> bool {
@@ -427,6 +438,7 @@ fn layout_image(b: &[u8]) -> Result<LayoutImage, TextureError> {
             format: f.format,
             stored_width: f.stored_width,
             stored_height: f.stored_height,
+            swizzle: f.swizzle,
         }
     } else {
         let c = clim::read(b)?;
@@ -436,6 +448,7 @@ fn layout_image(b: &[u8]) -> Result<LayoutImage, TextureError> {
             format: c.format,
             stored_width: c.stored_width,
             stored_height: c.stored_height,
+            swizzle: flim::Swizzle::None,
         }
     })
 }
@@ -506,7 +519,12 @@ fn darc_images(bytes: &[u8]) -> Result<Vec<DarcImage>, TextureError> {
         .into_iter()
         .filter(|m| {
             let name = m.segment.to_ascii_lowercase();
-            name.ends_with(".bclim") || name.ends_with(".bflim")
+            // a BFLIM Texture cannot read leaves the archive's other images readable
+            name.ends_with(".bclim")
+                || (name.ends_with(".bflim")
+                    && bytes
+                        .get(m.range.start as usize..m.range.end as usize)
+                        .is_some_and(|b| flim::read(b).is_ok()))
         })
         .map(|m| DarcImage {
             path: m.segment.clone(),
@@ -1037,6 +1055,7 @@ impl TextureProject {
                     offset: 0,
                     width: c.stored_width,
                     height: c.stored_height,
+                    swizzle: c.swizzle,
                 })]
             }
             Holder::RawImage => {
@@ -1045,6 +1064,7 @@ impl TextureProject {
                     offset: 0,
                     width: side,
                     height: side,
+                    swizzle: flim::Swizzle::None,
                 })]
             }
             Holder::Cgfx | Holder::PackedCgfx => cgfx::textures(&bytes)?
@@ -1054,6 +1074,7 @@ impl TextureProject {
                         offset: t.offset,
                         width: t.width,
                         height: t.height,
+                        swizzle: flim::Swizzle::None,
                     })
                 })
                 .collect(),
@@ -1065,6 +1086,7 @@ impl TextureProject {
                         offset: f.offset,
                         width: c.stored_width,
                         height: c.stored_height,
+                        swizzle: c.swizzle,
                     })
                 })
                 .collect(),
@@ -2424,7 +2446,8 @@ pub(crate) mod tests {
             [Some(StoredImage {
                 offset: 0,
                 width: 32,
-                height: 8
+                height: 8,
+                swizzle: flim::Swizzle::Rotate,
             })]
         );
         // the same image writes nothing; a lossy one keeps its bytes too
@@ -2491,5 +2514,28 @@ pub(crate) mod tests {
         edited.1.pixels.swap(0, 99);
         p.replace(file, &[edited.clone()]).unwrap();
         assert_eq!(p.images(file).unwrap()[1].1, edited.1);
+    }
+
+    #[test]
+    fn a_refused_bflim_leaves_the_rest_of_its_darc() {
+        let mut bad = crate::testing::flim_bytes(5, 20, Format::La8, 4);
+        let at = bad.len() - 0x14 + 15;
+        bad[at] = 1;
+        let darc = darc_bytes(&[
+            ("timg/a.bclim", clim_bytes(8, 8, Format::Rgba4)),
+            ("timg/b.bflim", bad),
+        ]);
+        let file = "0000/romfs/ui/both.arc";
+        let dir = project_with(&[(file, darc)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let files: Vec<String> = p.files().into_iter().map(|f| f.path).collect();
+        assert_eq!(files, [file.to_string()]);
+        let entries = p.entries(file).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "a");
+        let change = white(&p, file);
+        p.replace(file, std::slice::from_ref(&change)).unwrap();
+        assert_eq!(p.images(file).unwrap()[0].1, change.1);
+        assert_eq!(p.stored(file).unwrap().images.len(), 1);
     }
 }

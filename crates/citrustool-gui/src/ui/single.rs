@@ -750,10 +750,14 @@ fn nothing_chosen(ui: &mut Ui, p: &crate::theme::Palette, state: &GuiState) {
 
 /// Why a file a tool will read one day opens in hex for now.
 fn hex_note(node: &FileNode) -> Option<&'static str> {
-    node.kind
-        .as_ref()
-        .is_some_and(|k| k.format == "BCH")
-        .then_some("Model cannot read BCH yet; it opens in hex.")
+    let kind = node.kind.as_ref()?;
+    if kind.format == "BCH" {
+        Some("Model cannot read BCH yet; it opens in hex.")
+    } else if !citrustool::front::kinds::texture_reads(kind) {
+        Some("Texture cannot read this BFLIM; it opens in hex.")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

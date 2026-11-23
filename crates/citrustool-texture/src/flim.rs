@@ -13,6 +13,15 @@
 //!
 //! The readings of 4 and 8 are the only ones of the candidates that give images the samples also
 //! ship unturned (BFLIM swizzle 0 or BCLIM). Other values are refused.
+//!
+//! Confirmed by those matches (format, footer version, swizzle): LA4 and L4 with 0x07020100 and
+//! swizzle 4; ETC1 with 0x07020100 and swizzle 8. Assumed alike, since the padding of every
+//! turned image sits where these readings put it: the other formats with swizzle 4 (RGBA8, RGB8,
+//! RGBA5551, RGB565, RGBA4, LA8, L8, A8, A4), ETC1A4 with swizzle 8, and every format with
+//! version 0x07010000. Swizzle 0 reads as a BCLIM.
+//!
+//! The samples' footers all have a header size of 0x14, one block and an `imag` block of 0x10
+//! bytes; a footer that does not is refused.
 
 use crate::TextureError;
 use crate::pica::{self, Format, Rgba};
@@ -41,6 +50,16 @@ impl Swizzle {
         }
     }
 
+    /// Where the visible pixel (x, y) lies in a stored image `stored_width` wide (for a turned
+    /// one, the padded height).
+    pub fn stored_at(self, stored_width: usize, x: usize, y: usize) -> (usize, usize) {
+        match self {
+            Swizzle::None => (x, y),
+            Swizzle::Rotate => (stored_width - 1 - y, x),
+            Swizzle::Transpose => (y, x),
+        }
+    }
+
     pub fn value(self) -> u8 {
         match self {
             Swizzle::None => 0,
@@ -65,23 +84,26 @@ pub struct Flim {
 impl Flim {
     /// Where the visible pixel (x, y) lies in the stored image.
     pub fn stored_at(&self, x: usize, y: usize) -> (usize, usize) {
-        match self.swizzle {
-            Swizzle::None => (x, y),
-            // stored_width is the padded height here
-            Swizzle::Rotate => (self.stored_width - 1 - y, x),
-            Swizzle::Transpose => (y, x),
-        }
+        self.swizzle.stored_at(self.stored_width, x, y)
     }
 }
 
 /// The BFLIM's facts from its footer.
 pub fn read(b: &[u8]) -> Result<Flim, TextureError> {
-    let bad = |why: String| TextureError::format(WHAT, why);
     if b.len() < FOOTER {
+        return Err(TextureError::format(WHAT, "shorter than its footer"));
+    }
+    read_footer(&b[b.len() - FOOTER..], b.len())
+}
+
+/// The facts from the footer `f` (the last 0x28 bytes) of a BFLIM of `len` bytes: everything
+/// [`read`] checks needs only these, so a file's kind can tell whether Texture reads it.
+pub fn read_footer(f: &[u8], len: usize) -> Result<Flim, TextureError> {
+    let bad = |why: String| TextureError::format(WHAT, why);
+    if f.len() != FOOTER || len < FOOTER {
         return Err(bad("shorter than its footer".into()));
     }
-    let data_len = b.len() - FOOTER;
-    let f = &b[data_len..];
+    let data_len = len - FOOTER;
     let u16_at = |o: usize| usize::from(u16::from_le_bytes([f[o], f[o + 1]]));
     let u32_at = |o: usize| u32::from_le_bytes([f[o], f[o + 1], f[o + 2], f[o + 3]]) as usize;
     if &f[..4] != b"FLIM" {
@@ -92,16 +114,27 @@ pub fn read(b: &[u8]) -> Result<Flim, TextureError> {
             "a big-endian footer (a Wii U one, not a 3DS one), or no byte order mark".into(),
         ));
     }
-    if u32_at(0x0C) != b.len() {
+    if u16_at(6) != 0x14 {
+        return Err(bad(format!("a header size of {:#x}, not 0x14", u16_at(6))));
+    }
+    if u32_at(0x0C) != len {
         return Err(bad(format!(
-            "a file size of {} in its footer for {} bytes",
-            u32_at(0x0C),
-            b.len()
+            "a file size of {} in its footer for {len} bytes",
+            u32_at(0x0C)
         )));
+    }
+    if u16_at(0x10) != 1 {
+        return Err(bad(format!("{} blocks, not one", u16_at(0x10))));
     }
     let imag = 0x14;
     if &f[imag..imag + 4] != b"imag" {
         return Err(bad("no imag block".into()));
+    }
+    if u32_at(imag + 4) != 0x10 {
+        return Err(bad(format!(
+            "an imag size of {:#x}, not 0x10",
+            u32_at(imag + 4)
+        )));
     }
     let (width, height) = (u16_at(imag + 8), u16_at(imag + 10));
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
@@ -159,7 +192,8 @@ pub fn decode(b: &[u8]) -> Result<Rgba, TextureError> {
 
 /// The BFLIM with its visible image replaced by `image` (the same size). The padding keeps what
 /// it showed, and every 8×8 tile whose pixels stay keeps its bytes (a lossy format's too), so
-/// the same image gives the same bytes; the footer stays.
+/// the same image gives the same bytes; the footer stays. A lossy format re-encodes each changed
+/// tile whole, so its unchanged pixels may shift a little too.
 pub fn replace(b: &[u8], image: &Rgba) -> Result<Vec<u8>, TextureError> {
     let f = read(b)?;
     if (image.width, image.height) != (f.width, f.height) {
@@ -347,6 +381,9 @@ mod tests {
         assert!(broken(4, &[0xFE, 0xFF]).contains("big-endian"));
         assert!(broken(0x0C, &1u32.to_le_bytes()).contains("size"));
         assert!(broken(0x14, b"xxxx").contains("imag"));
+        assert!(broken(6, &0x10u16.to_le_bytes()).contains("header size"));
+        assert!(broken(0x10, &2u16.to_le_bytes()).contains("block"));
+        assert!(broken(0x14 + 4, &0x14u32.to_le_bytes()).contains("imag size"));
         assert!(broken(0x14 + 14, &[14]).contains("format"));
         assert!(broken(0x14 + 8, &0u16.to_le_bytes()).contains("size"));
         assert!(broken(0x14 + 8, &5000u16.to_le_bytes()).contains("size"));

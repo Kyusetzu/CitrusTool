@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use citrustool::front::text::count;
+use citrustool_texture::flim::Swizzle;
 use citrustool_texture::folder::{self, Filter, ImportReport};
 use citrustool_texture::inspect::{Candidate, Histogram, PixelSource, Section};
 use citrustool_texture::pica::{self, Format, Rgba};
@@ -583,12 +584,13 @@ impl TexturePane {
     /// Pixel (`x`, `y`) of the chosen level as stored: None when the file keeps its pixels in
     /// a way the view does not trace (icons, fonts, particles, banners, patterns).
     pub fn pixel(&mut self, x: usize, y: usize) -> Option<PinnedPixel> {
-        let (selected, level, format) = self.open.as_ref().and_then(|o| {
+        let (selected, level, format, visible) = self.open.as_ref().and_then(|o| {
             o.images.get(o.selected).map(|(e, _)| {
                 (
                     o.selected,
                     o.level.min(e.levels.saturating_sub(1)),
                     e.format,
+                    (e.width, e.height),
                 )
             })
         })?;
@@ -601,6 +603,15 @@ impl TexturePane {
         };
         let start = image.offset + before;
         let (w, h) = pica::level_size(image.width, image.height, level);
+        // the grid shows the visible image: a turned BFLIM (one level) keeps that pixel elsewhere
+        let (x, y) = if image.swizzle == Swizzle::None {
+            (x, y)
+        } else {
+            if x >= visible.0 || y >= visible.1 {
+                return None;
+            }
+            image.stored_at(x, y)
+        };
         let source = citrustool_texture::inspect::pixel_source(
             format,
             stored.bytes.get(start..)?,
@@ -1160,6 +1171,36 @@ impl GuiState {
                 }
                 self.texture_card.import = Some((project, folder_path, report, applied));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use citrustool_texture::testing::{flim_bytes, project_with};
+
+    /// For a turned BFLIM the pinned pixel is the visible one: its colour, offset and bytes all
+    /// describe the pixel the grid shows at (x, y).
+    #[test]
+    fn a_turned_bflims_pinned_pixel_is_the_visible_one() {
+        for swizzle in [4, 8] {
+            let path = "0000/romfs/ui/a.bflim";
+            let dir = project_with(&[(path, flim_bytes(5, 20, Format::Rgba8, swizzle))]);
+            let mut pane = TexturePane::open(dir.path()).unwrap();
+            pane.choose(path);
+            let image = pane.open.as_ref().unwrap().images[0].1.clone();
+            let bytes = std::fs::read(dir.path().join(path)).unwrap();
+            for (x, y) in [(0, 0), (4, 0), (0, 19), (3, 11)] {
+                let pinned = pane.pixel(x, y).unwrap();
+                assert_eq!(pinned.source.rgba, image.get(x, y), "{swizzle} ({x}, {y})");
+                let at = pinned.file_offset;
+                assert_eq!(&bytes[at..at + 4], &pinned.source.bytes[..], "{swizzle}");
+                let [r, g, b, a] = image.get(x, y);
+                // RGBA8 is stored A, B, G, R
+                assert_eq!(pinned.source.bytes, [a, b, g, r], "{swizzle} ({x}, {y})");
+            }
+            assert!(pane.pixel(5, 0).is_none(), "outside the visible image");
         }
     }
 }

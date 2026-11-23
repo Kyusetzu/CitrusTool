@@ -194,6 +194,7 @@ fn route_one(view: &mut FilesView, node: &FileNode, darcs: &BTreeSet<String>) {
             }
             _ => {}
         },
+        "BFLIM" if !citrustool::front::kinds::texture_reads(kind) => {}
         "BCLIM" | "BFLIM" | "BCFNT" | "PTCL" => {
             view.texture_files.insert(path);
         }
