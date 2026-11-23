@@ -394,7 +394,7 @@ fn tool_text(state: &GuiState, action: QuickAction) -> Option<String> {
         QuickAction::Models => Category::Model,
         QuickAction::Elf => Category::Code,
         QuickAction::Archives => {
-            let n = state.files_here()?.archives.len();
+            let n = state.files_here()?.containers.len();
             return Some(format!("{}, {n}", action.label()));
         }
         _ => return None,

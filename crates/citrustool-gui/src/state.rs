@@ -335,6 +335,10 @@ pub struct FilesView {
     pub file_count: usize,
     /// The project's GARC archives (project-relative), in tree order.
     pub archives: Vec<String>,
+    /// The project's files that are containers of any kind (GARC, pack, SARC, NARC, DARC, plain
+    /// or packed), in tree order: the Archives card's choices (shared, the card reads them every
+    /// frame).
+    pub containers: std::sync::Arc<Vec<String>>,
     /// The archives whose entries' kinds are read in this view.
     pub kinds_read: std::collections::BTreeSet<String>,
     /// What could not be read of an archive's entries, by archive.
@@ -673,6 +677,9 @@ pub struct GuiState {
     /// Reads of archives wait while this is set (tests hold them with it).
     #[cfg(test)]
     pub(crate) archive_pause: crate::archive::Pause,
+    /// A save running as a job waits at its progress while this is set (tests hold it with it).
+    #[cfg(test)]
+    pub(crate) save_pause: crate::archive::Pause,
     /// Members of archives written since the files were read (their kind caches take them).
     pub(crate) written_members: Vec<String>,
     /// The pack entries of archives unfolded in the explorer.
@@ -683,6 +690,11 @@ pub struct GuiState {
     pub archive_card: crate::archive::ArchiveCard,
     /// The running action is an Archives card job.
     pub(crate) archive_job: bool,
+    /// The running action is the hex editor's save through a Yaz0 level.
+    pub(crate) hex_job: bool,
+    /// Where a running hex save puts the project and member it wrote and whether it changed.
+    pub(crate) hex_slot:
+        std::sync::Arc<std::sync::Mutex<Option<(std::path::PathBuf, String, bool)>>>,
     /// Where a running Archives card job puts its result.
     pub(crate) archive_slot: std::sync::Arc<std::sync::Mutex<Option<crate::archive::ArchiveDone>>>,
     /// The Audio card's fields and results.
@@ -815,11 +827,15 @@ impl GuiState {
             archive_threads: false,
             #[cfg(test)]
             archive_pause: Default::default(),
+            #[cfg(test)]
+            save_pause: Default::default(),
             written_members: Vec::new(),
             open_packs: Default::default(),
             open_packs_version: 0,
             archive_card: Default::default(),
             archive_job: false,
+            hex_job: false,
+            hex_slot: Default::default(),
             archive_slot: Default::default(),
             audio_card: Default::default(),
             audio_job: false,
@@ -1578,6 +1594,13 @@ impl GuiState {
                         })
                         .map(|n| n.path.clone())
                         .collect();
+                    let containers = std::sync::Arc::new(
+                        citrustool::front::files::flatten(&tree)
+                            .into_iter()
+                            .filter(|n| citrustool::front::files::is_container(n))
+                            .map(|n| n.path.clone())
+                            .collect(),
+                    );
                     let file_names: Vec<(String, String)> =
                         citrustool::front::files::flatten(&tree)
                             .into_iter()
@@ -1608,6 +1631,7 @@ impl GuiState {
                         file_count: file_names.len(),
                         file_names,
                         archives,
+                        containers,
                         kinds_read,
                         archive_problems,
                         kinds_keys,
@@ -1828,7 +1852,8 @@ impl GuiState {
         let audio_job = std::mem::take(&mut self.audio_job);
         let model_job = std::mem::take(&mut self.model_job);
         let archive_job = std::mem::take(&mut self.archive_job);
-        if text_job || texture_job || audio_job || model_job || archive_job {
+        let hex_job = std::mem::take(&mut self.hex_job);
+        if text_job || texture_job || audio_job || model_job || archive_job || hex_job {
             // a Text card job shows its result in the card and the status line, never a report
             self.status = Some(match &result {
                 Ok(outcome) => Status::Info(outcome.text.trim().to_string()),
@@ -1840,6 +1865,15 @@ impl GuiState {
             if archive_job {
                 let failed = result.as_ref().err().map(|e| format!("{e:#}"));
                 self.archive_done(failed);
+            } else if hex_job {
+                let failed = result.as_ref().err().map(|e| {
+                    if job.is_cancelled() && citrustool::is_cancelled(e) {
+                        None
+                    } else {
+                        Some(format!("{e:#}"))
+                    }
+                });
+                self.hex_done(failed);
             } else if text_job {
                 self.text_done();
             } else if texture_job {

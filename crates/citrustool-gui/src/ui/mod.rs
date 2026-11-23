@@ -615,7 +615,7 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
             };
             let progress = state
                 .progress()
-                .map(|p| format!(" · {p}"))
+                .map(|p| format!(", {p}"))
                 .unwrap_or_default();
             ui.label(format!(
                 "{what} … {}s{progress}{closing}",

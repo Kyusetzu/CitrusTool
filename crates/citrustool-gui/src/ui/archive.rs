@@ -1,6 +1,6 @@
-//! GARC archives in the explorer and in step 2: an archive unfolds like a folder into its
-//! numbered entries (and a pack entry into its members), drawn only as far as they show, and the
-//! Archives card writes an archive to a folder and back.
+//! Containers in the explorer and in step 2: a GARC, pack, SARC, NARC or DARC unfolds like a
+//! folder into its members (and a member holding a container into its own, at any depth), drawn
+//! only as far as they show, and the Archives card writes a container to a folder and back.
 
 use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, UiBuilder};
 
@@ -14,11 +14,21 @@ use crate::state::{GuiState, Status};
 use crate::theme::Palette;
 use citrustool::front::files::{FileNode, FileState};
 
-/// An entry of an archive, or a member of a pack entry: indices into the archive's children.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Line {
-    entry: usize,
-    member: Option<usize>,
+/// A member of an archive at any depth: its index among the archive's children, then among
+/// that member's children, and so on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Line(Vec<usize>);
+
+impl Line {
+    /// How far in the member sits: 0 for the archive's own.
+    fn depth(&self) -> usize {
+        self.0.len() - 1
+    }
+
+    /// The line of the container that holds this member; none for the archive's own.
+    fn parent(&self) -> Option<Line> {
+        (self.0.len() > 1).then(|| Line(self.0[..self.0.len() - 1].to_vec()))
+    }
 }
 
 /// The archive's row and, unfolded, its entries.
@@ -123,11 +133,8 @@ impl Lines {
 
     fn get(&self, k: usize) -> Line {
         match self {
-            Lines::Entries(_) => Line {
-                entry: k,
-                member: None,
-            },
-            Lines::Listed(list) => list[k],
+            Lines::Entries(_) => Line(vec![k]),
+            Lines::Listed(list) => list[k].clone(),
         }
     }
 
@@ -135,7 +142,7 @@ impl Lines {
     fn position(&self, archive: &FileNode, path: &str) -> Option<usize> {
         match self {
             Lines::Entries(_) => archive.children.iter().position(|n| n.path == path),
-            Lines::Listed(list) => list.iter().position(|l| node_of(archive, *l).path == path),
+            Lines::Listed(list) => list.iter().position(|l| node_of(archive, l).path == path),
         }
     }
 }
@@ -169,33 +176,34 @@ fn lines(ui: &Ui, archive: &FileNode, rows: &Rows) -> Lines {
     {
         return Lines::Listed(list);
     }
-    let mut out = Vec::with_capacity(archive.children.len());
-    for (e, entry) in archive.children.iter().enumerate() {
-        out.push(Line {
-            entry: e,
-            member: None,
-        });
-        if !entry.children.is_empty()
-            && (rows.open_all || rows.archives.open_packs.contains(&entry.path))
-        {
-            out.extend((0..entry.children.len()).map(|m| Line {
-                entry: e,
-                member: Some(m),
-            }));
+    // each member, and below a member holding a container that is unfolded its members, at
+    // any depth
+    fn walk(nodes: &[FileNode], at: &mut Vec<usize>, rows: &Rows, out: &mut Vec<Line>) {
+        for (i, node) in nodes.iter().enumerate() {
+            at.push(i);
+            out.push(Line(at.clone()));
+            if !node.children.is_empty()
+                && (rows.open_all || rows.archives.open_packs.contains(&node.path))
+            {
+                walk(&node.children, at, rows, out);
+            }
+            at.pop();
         }
     }
+    let mut out = Vec::with_capacity(archive.children.len());
+    walk(&archive.children, &mut Vec::new(), rows, &mut out);
     let list = std::sync::Arc::new(out);
     ui.data_mut(|d| d.insert_temp(id, (key, list.clone())));
     Lines::Listed(list)
 }
 
 /// The node of `line` in `archive`.
-fn node_of(archive: &FileNode, line: Line) -> &FileNode {
-    let entry = &archive.children[line.entry];
-    match line.member {
-        None => entry,
-        Some(m) => &entry.children[m],
+fn node_of<'a>(archive: &'a FileNode, line: &Line) -> &'a FileNode {
+    let mut node = archive;
+    for &i in &line.0 {
+        node = &node.children[i];
     }
+    node
 }
 
 /// The archive's entries, one fixed-height line each. Only the lines in view are drawn (and the
@@ -240,7 +248,7 @@ fn entries(
     let mut focused_at = None;
     for &k in &drawn {
         let line = lines.get(k);
-        let node = node_of(archive, line);
+        let node = node_of(archive, &line);
         // ids of their own, whichever lines are drawn before them: the focus stays on a line
         let id = ui.make_persistent_id(("entry", &node.path));
         let mut child = ui.new_child(
@@ -250,9 +258,7 @@ fn entries(
                 .scope_id(id),
         );
         child.set_clip_rect(clip.intersect(line_rect(k)));
-        if line.member.is_some() {
-            child.add_space(18.0);
-        }
+        child.add_space(18.0 * line.depth() as f32);
         if !node.children.is_empty() {
             pack_toggle(&mut child, node, rows);
         } else {
@@ -284,41 +290,45 @@ fn entries(
         return;
     };
     let line = lines.get(k);
-    let node = node_of(archive, line);
+    let node = node_of(archive, &line);
     let pressed = |ui: &Ui, key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
     let to = if k + 1 < n && pressed(ui, egui::Key::ArrowDown) {
         Some(k + 1)
     } else if k > 0 && pressed(ui, egui::Key::ArrowUp) {
         Some(k - 1)
-    } else if line.member.is_some() && pressed(ui, egui::Key::ArrowLeft) {
-        // Left from a member goes to its pack
-        lines.position(archive, &archive.children[line.entry].path)
     } else {
-        if !node.children.is_empty() {
-            let open = rows.archives.open_packs.contains(&node.path);
-            if !open && pressed(ui, egui::Key::ArrowRight) {
-                rows.archives
-                    .toggles
-                    .borrow_mut()
-                    .push((node.path.clone(), true));
-            } else if open && pressed(ui, egui::Key::ArrowLeft) {
-                rows.archives
-                    .toggles
-                    .borrow_mut()
-                    .push((node.path.clone(), false));
-            }
+        // Right unfolds and Left folds a member holding a container; Left from any other
+        // member goes to its container
+        let open = !node.children.is_empty() && rows.archives.open_packs.contains(&node.path);
+        if !node.children.is_empty() && !open && pressed(ui, egui::Key::ArrowRight) {
+            rows.archives
+                .toggles
+                .borrow_mut()
+                .push((node.path.clone(), true));
+            None
+        } else if open && pressed(ui, egui::Key::ArrowLeft) {
+            rows.archives
+                .toggles
+                .borrow_mut()
+                .push((node.path.clone(), false));
+            None
+        } else if let Some(parent) = line.parent()
+            && pressed(ui, egui::Key::ArrowLeft)
+        {
+            lines.position(archive, &node_of(archive, &parent).path)
+        } else {
+            None
         }
-        None
     };
     if let Some(to) = to {
-        let path = node_of(archive, lines.get(to)).path.clone();
+        let path = node_of(archive, &lines.get(to)).path.clone();
         ui.data_mut(|d| d.insert_temp(pending_key, path));
         ui.scroll_to_rect(line_rect(to), None);
         ui.ctx().request_repaint();
     }
 }
 
-/// The triangle that folds or unfolds a pack entry.
+/// The triangle that folds or unfolds a member holding a container.
 fn pack_toggle(ui: &mut Ui, node: &FileNode, rows: &Rows) {
     let open = rows.open_all || rows.archives.open_packs.contains(&node.path);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::click());
@@ -373,9 +383,12 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let read = read || state.files_here().is_some();
     let archives = state
         .files_here()
-        .map(|v| v.archives.clone())
+        .map(|v| v.containers.clone())
         .unwrap_or_default();
     let chosen = state.card_archive();
+    let garc = chosen.as_deref().is_some_and(|a| state.is_garc_file(a));
+    // a container held as a member is a choice while the explorer has it open
+    let member = chosen.clone().filter(|a| a.contains("::"));
     // what an Apply would let go of, asked at the click
     let unsaved = match (&project, &chosen) {
         (Some(project), Some(archive)) => state.unsaved_in_archive(project, archive),
@@ -386,9 +399,9 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let card = &mut state.archive_card;
     card_frame(ui, p, |ui| {
         let purpose = if read && archives.is_empty() {
-            "Write an archive's entries into a folder of numbered files and bring changed files back. This project has no GARC archives."
+            "Write an archive's members into a folder and bring changed files back. This project has no archives."
         } else {
-            "Write an archive's entries into a folder of numbered files, change them with any program, and bring the changed files back."
+            "Write an archive's members into a folder, change them with any program, and bring the changed files back."
         };
         action_head(ui, p, "Archives", purpose);
         if !read {
@@ -419,15 +432,25 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     .selected_text(shown)
                     .width(260.0)
                     .show_ui(ui, |ui| {
-                        for archive in &archives {
-                            let on = chosen.as_deref() == Some(archive.as_str());
-                            if ui
-                                .selectable_label(on, super::path::ellipsised(archive, 48))
-                                .clicked()
-                            {
-                                card.archive = archive.clone();
-                            }
-                        }
+                        // thousands in a large project: only the lines in view are drawn
+                        let choices: Vec<&String> = member.iter().chain(archives.iter()).collect();
+                        let height = ui.spacing().interact_size.y;
+                        egui::ScrollArea::vertical().max_height(320.0).show_rows(
+                            ui,
+                            height,
+                            choices.len(),
+                            |ui, range| {
+                                for archive in &choices[range] {
+                                    let on = chosen.as_deref() == Some(archive.as_str());
+                                    if ui
+                                        .selectable_label(on, super::path::ellipsised(archive, 48))
+                                        .clicked()
+                                    {
+                                        card.archive = (*archive).clone();
+                                    }
+                                }
+                            },
+                        );
                     })
                     .response
                     .labelled_by(label.id);
@@ -454,9 +477,9 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         let (label, hint) = match card.task {
             ArchiveTask::ToFolder => (
                 "Write files",
-                "Write every entry as a numbered file, unpacked (a new or empty folder)",
+                "Write every member as a file, unpacked (a new or empty folder)",
             ),
-            ArchiveTask::FromFolder => ("Check", "Show which entries the changed files replace"),
+            ArchiveTask::FromFolder => ("Check", "Show which members the changed files replace"),
         };
         let why = if !idle {
             Some("An action is running")
@@ -503,15 +526,16 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     } else {
                         p.warn
                     };
-                    ui.label(RichText::new(import_line(report, *applied)).color(tone));
+                    ui.label(RichText::new(import_line(report, *applied, garc)).color(tone));
                     egui::ScrollArea::vertical()
                         .id_salt("archive-import")
                         .max_height(200.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            let word = if garc { "Entry" } else { "Member" };
                             for name in &report.changes {
-                                ui.label(format!("Entry {name}"));
+                                ui.label(format!("{word} {name}"));
                             }
                             for (name, why) in &report.refused {
                                 ui.label(
@@ -552,7 +576,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                         } else if ui
                             .add_enabled(idle, filled(p, "Apply"))
                             .on_hover_text(
-                                "Write the changed entries into the archive; its original is kept. \
+                                "Write the changed members into the archive; its original is kept. \
                                  Unsaved edits of its files in open panes are discarded: you are \
                                  asked first",
                             )
@@ -1649,7 +1673,7 @@ mod tests {
                 .is_some(),
             "the card says why it waits"
         );
-        assert!(h.query_by_label_contains("no GARC archives").is_none());
+        assert!(h.query_by_label_contains("no archives").is_none());
     }
 
     #[test]
@@ -1861,6 +1885,424 @@ mod tests {
             &citrustool_archive::read_sub(&mut r, &g, 0, 0).unwrap()
         ));
         assert!(beside(&h, "0000", "Model"));
+    }
+
+    /// A SARC of a few bytes no tool reads (`a.bin`) and a SARC (`in.sarc`) holding eight such
+    /// bytes (`deep.bin`) and a BFLIM (`f.bflim`).
+    fn nested_sarc() -> Vec<u8> {
+        use citrustool_texture::pica::Format;
+        let flim = citrustool_texture::testing::flim_bytes(5, 20, Format::Rgba4, 4);
+        let inner = citrustool_archive::testing::sarc_bytes(
+            false,
+            0x80,
+            &[("deep.bin", b"ABCDEFGH"), ("f.bflim", &flim)],
+        );
+        citrustool_archive::testing::sarc_bytes(
+            false,
+            0x80,
+            &[("a.bin", b"abcd"), ("in.sarc", &inner)],
+        )
+    }
+
+    /// Unfolds the archive `7` and its member `in.sarc`.
+    fn unfold_nested(h: &mut H) {
+        press(h, "7", egui::Key::ArrowRight);
+        settle(h);
+        h.get_by_label("Unfold in.sarc").click();
+        h.run();
+        h.run();
+    }
+
+    #[test]
+    fn sarc_opens_like_a_folder() {
+        for light in [false, true] {
+            let f = garc_fixture(&nested_sarc());
+            let mut h = files(state_at(&f, "project/"));
+            if light {
+                to_light(&mut h);
+            }
+            assert!(beside(&h, "7", "Archive"), "the SARC's tag");
+            assert!(row(&h, "a.bin").is_none(), "folded");
+            h.get_by_label("Unfold 7");
+            press(&mut h, "7", egui::Key::ArrowRight);
+            settle(&mut h);
+            get(&h, "a.bin");
+            get(&h, "in.sarc");
+            assert!(beside(&h, "in.sarc", "Archive"), "the inner SARC's tag");
+            // the SARC inside unfolds too, its members further in
+            assert!(row(&h, "deep.bin").is_none());
+            h.get_by_label("Unfold in.sarc").click();
+            h.run();
+            h.run();
+            let inner = get(&h, "in.sarc").rect();
+            let deep = get(&h, "deep.bin").rect();
+            assert!(deep.top() > inner.bottom() - 1.0 && deep.left() > inner.left());
+            // Left from a member goes to its container, and Left there folds it
+            press(&mut h, "deep.bin", egui::Key::ArrowLeft);
+            assert!(get(&h, "in.sarc").accesskit_node().is_focused());
+            h.key_press(egui::Key::ArrowLeft);
+            h.run();
+            h.run();
+            assert!(row(&h, "deep.bin").is_none(), "Left folds it again");
+            if light {
+                assert_reads_in_light(&h, &["7", "a.bin", "Archive"]);
+            }
+        }
+    }
+
+    #[test]
+    fn bflim_in_sarc_opens_in_texture() {
+        let f = garc_fixture(&nested_sarc());
+        let mut h = files(state_at(&f, "project/"));
+        unfold_nested(&mut h);
+        // Enter opens the member in its tool
+        press(&mut h, "f.bflim", egui::Key::Enter);
+        settle(&mut h);
+        let address = at("in.sarc::f.bflim");
+        let selected = h.state().files.as_ref().unwrap().selected.clone();
+        assert_eq!(selected.as_deref(), Some(address.as_str()));
+        let open = h.state().open.clone().unwrap();
+        let (view, _) = super::super::single::mode_at(h.state(), &open.project, &address);
+        assert_eq!(view, citrustool::front::path::View::Texture);
+        assert!(h.state().hex.is_none(), "not the hex editor");
+        let failed = h
+            .state()
+            .texture_panes
+            .iter()
+            .any(|t| t.load_error.is_some());
+        assert!(!failed, "Texture reads it");
+    }
+
+    /// The archive file `7` is a GARC whose one entry is [`nested_sarc`].
+    fn garc_of_nested() -> Vec<u8> {
+        garc_bytes(0x0400, 4, &[one(nested_sarc())])
+    }
+
+    #[test]
+    fn hex_edit_two_levels_deep_marks_parents() {
+        let f = garc_fixture(&garc_of_nested());
+        let root = f.dir.path().join("project");
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        h.get_by_label("Unfold 0000").click();
+        h.run();
+        h.run();
+        h.get_by_label("Unfold in.sarc").click();
+        h.run();
+        h.run();
+        get(&h, "deep.bin").click();
+        settle(&mut h);
+        assert!(!beside(&h, "in.sarc", "changed"));
+        write_bytes(&mut h);
+        assert_eq!(
+            citrustool_archive::members::read(&root, &at("0000::in.sarc::deep.bin")).unwrap(),
+            b"ABzzEFGH"
+        );
+        // every level on the way says so, the others do not
+        for name in ["7", "0000", "in.sarc", "deep.bin"] {
+            assert!(beside(&h, name, "changed"), "{name} is changed");
+        }
+        assert!(!beside(&h, "a.bin", "changed"));
+        assert!(!beside(&h, "f.bflim", "changed"));
+        assert_eq!(h.state().files.as_ref().unwrap().changed, 1);
+    }
+
+    #[test]
+    fn restore_nested_member() {
+        let f = garc_fixture(&nested_sarc());
+        let root = f.dir.path().join("project");
+        let before = std::fs::read(root.join(GARC)).unwrap();
+        let mut h = files(state_at(&f, "project/"));
+        unfold_nested(&mut h);
+        get(&h, "deep.bin").click();
+        settle(&mut h);
+        write_bytes(&mut h);
+        for name in ["7", "in.sarc", "deep.bin"] {
+            assert!(beside(&h, name, "changed"), "{name} is changed");
+        }
+        h.get_by_label("Restore original").click();
+        h.run();
+        settle(&mut h);
+        assert_eq!(
+            std::fs::read(root.join(GARC)).unwrap(),
+            before,
+            "byte for byte"
+        );
+        for name in ["7", "in.sarc", "deep.bin"] {
+            assert!(!beside(&h, name, "changed"), "{name} is as it was");
+        }
+        assert!(
+            !root
+                .join(citrustool_archive::members::ORIGINALS)
+                .join(GARC)
+                .exists(),
+            "no original kept"
+        );
+        assert_eq!(h.state().files.as_ref().unwrap().changed, 0);
+    }
+
+    #[test]
+    fn empty_slots_hidden_with_count() {
+        let narc = citrustool_archive::testing::narc_bytes(
+            false,
+            false,
+            4,
+            &[("a", b"first"), ("b", b""), ("c", b"third")],
+        );
+        let f = garc_fixture(&narc);
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        get(&h, "0");
+        get(&h, "2");
+        assert!(row(&h, "1").is_none(), "the empty member is hidden");
+        assert!(h.query_by_label("Empty files").is_none(), "no Empty chip");
+        let view = h.state().files.as_ref().unwrap();
+        let archive = citrustool::front::files::flatten_all(&view.tree)
+            .into_iter()
+            .find(|(n, _)| n.path == GARC)
+            .unwrap()
+            .0;
+        assert_eq!(archive.kind.as_ref().unwrap().describe(), "NARC, 1 empty");
+    }
+
+    #[test]
+    fn archives_action_takes_narc() {
+        for light in [false, true] {
+            let narc = citrustool_archive::testing::narc_bytes(
+                false,
+                false,
+                4,
+                &[("a", b"first"), ("b", b"second"), ("c", b"third")],
+            );
+            let f = garc_fixture(&narc);
+            let root = f.dir.path().join("project");
+            let before = std::fs::read(root.join(GARC)).unwrap();
+            let mut state = state_at(&f, "project/");
+            state.sync_form();
+            state.load_files();
+            let mut h = harness_sized(state, 0.25, egui::vec2(1440.0, 900.0));
+            settle(&mut h);
+            if light {
+                to_light(&mut h);
+            }
+            // step 2's Archives counts it
+            assert_eq!(*h.state().files_here().unwrap().containers, [GARC]);
+            h.get_by_label("Archives (R)").click();
+            h.run();
+            assert_eq!(h.state().card_archive().as_deref(), Some(GARC));
+            let out = tempfile::tempdir().unwrap();
+            let folder = out.path().join("members");
+            h.state_mut().archive_card.output = folder.display().to_string();
+            h.run();
+            h.get_by_label("Write files").click();
+            settle(&mut h);
+            assert!(
+                h.query_all_by_label_contains("3 files written to")
+                    .next()
+                    .is_some()
+            );
+            std::fs::write(folder.join("1"), b"SECOND").unwrap();
+            h.get_by_label("Folder to archive").click();
+            h.run();
+            h.state_mut().archive_card.folder = folder.display().to_string();
+            h.run();
+            h.get_by_label("Check").click();
+            settle(&mut h);
+            assert!(
+                h.query_all_by_label_contains("1 member would change")
+                    .next()
+                    .is_some(),
+                "the dry run names the members"
+            );
+            h.get_by_label("Member 1");
+            assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before, "a dry run");
+            if light {
+                assert_reads_in_light(&h, &["1 member would change", "Apply"]);
+            }
+            h.get_by_label("Apply").click();
+            settle(&mut h);
+            assert!(
+                h.query_all_by_label_contains("1 member written")
+                    .next()
+                    .is_some()
+            );
+            assert_eq!(
+                citrustool_archive::members::read(&root, &at("1")).unwrap(),
+                b"SECOND"
+            );
+        }
+    }
+
+    /// A container held as a member is the card's when the explorer selects it.
+    #[test]
+    fn archives_action_takes_a_member_container() {
+        let f = garc_fixture(&garc_of_nested());
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        h.get_by_label("Unfold 0000").click();
+        h.run();
+        h.run();
+        get(&h, "in.sarc").click();
+        settle(&mut h);
+        assert_eq!(
+            h.state().card_archive().as_deref(),
+            Some(at("0000::in.sarc").as_str())
+        );
+        get(&h, "a.bin").click();
+        settle(&mut h);
+        assert_eq!(
+            h.state().card_archive().as_deref(),
+            Some(at("0000").as_str()),
+            "a member's container"
+        );
+    }
+
+    #[test]
+    fn yaz0_save_shows_progress_and_cancels() {
+        let szs = citrustool_archive::yaz0::compress(&nested_sarc());
+        let f = garc_fixture(&szs);
+        let root = f.dir.path().join("project");
+        let before = std::fs::read(root.join(GARC)).unwrap();
+        let mut h = files(state_at(&f, "project/"));
+        unfold_nested(&mut h);
+        get(&h, "deep.bin").click();
+        settle(&mut h);
+        // the save runs as a job, held at its first progress until the test lets it go
+        h.state_mut().run_now = false;
+        h.state()
+            .save_pause
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let open = h.state_mut().hex.as_mut().unwrap();
+            open.offset = 2;
+            open.input = "7a 7a".into();
+        }
+        h.run();
+        h.get_by_label("Write").click();
+        for _ in 0..200 {
+            h.run_steps(2);
+            if h.state().progress().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // drawn once more: the progress may have come after the last frame
+        h.run_steps(2);
+        assert!(h.state().running().is_some(), "a job");
+        let progress = h.state().progress().expect("its progress");
+        assert!(
+            h.query_all_by_label_contains(&progress).next().is_some(),
+            "shown with the job"
+        );
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel")
+            .click();
+        h.run_steps(2);
+        h.state()
+            .save_pause
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // the app ticks the job each frame
+        for _ in 0..400 {
+            h.state_mut().tick();
+            if h.state().running().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        settle(&mut h);
+        assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before, "untouched");
+        assert!(
+            !root
+                .join(citrustool_archive::members::ORIGINALS)
+                .join(GARC)
+                .exists(),
+            "no original kept"
+        );
+        assert!(
+            h.query_all_by_label_contains("Cancelled: nothing was written")
+                .next()
+                .is_some(),
+            "{:?}",
+            h.state().hex.as_ref().map(|o| o.status.clone())
+        );
+        assert_eq!(h.state().files.as_ref().unwrap().changed, 0);
+        // let go, the save writes and the levels say so
+        h.get_by_label("Write").click();
+        h.run_steps(2);
+        for _ in 0..400 {
+            h.state_mut().tick();
+            if h.state().running().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.state_mut().run_now = true;
+        settle(&mut h);
+        settle(&mut h);
+        assert_eq!(
+            citrustool_archive::members::read(&root, &at("in.sarc::deep.bin")).unwrap(),
+            b"ABzzEFGH"
+        );
+        assert!(citrustool_archive::yaz0::is_yaz0(
+            &std::fs::read(root.join(GARC)).unwrap()
+        ));
+        for name in ["7", "in.sarc", "deep.bin"] {
+            assert!(beside(&h, name, "changed"), "{name} is changed");
+        }
+    }
+
+    /// The explorer with a SARC holding a SARC, both unfolded, a member two levels deep changed
+    /// and open, at 1440 x 900 in both looks, into `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by
+    /// hand with `-- --ignored`).
+    #[test]
+    #[ignore = "renders a PNG on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_explorer_with_a_nested_sarc() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        for (theme, look, name) in [
+            (
+                egui::ThemePreference::Dark,
+                egui::Theme::Dark,
+                "sarc-explorer-dark.png",
+            ),
+            (
+                egui::ThemePreference::Light,
+                egui::Theme::Light,
+                "sarc-explorer-light.png",
+            ),
+        ] {
+            let f = garc_fixture(&nested_sarc());
+            let root = f.dir.path().join("project");
+            citrustool_archive::members::write(&root, &at("in.sarc::deep.bin"), b"ABzzEFGH")
+                .unwrap();
+            let mut state = state_at(&f, "project/");
+            state.theme = theme;
+            state.open_packs.insert(at("in.sarc"));
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(1440.0, 900.0))
+                .with_step_dt(0.25)
+                .wgpu()
+                .with_accessibility_check(false)
+                .with_context_setup(move |ctx| {
+                    crate::theme::install_fonts(ctx, false);
+                    crate::theme::install_style(ctx, theme);
+                })
+                .build_ui_state(
+                    |ui, state: &mut GuiState| super::super::draw(ui, state),
+                    state,
+                );
+            h.ctx.set_theme(look);
+            h.run_steps(8);
+            h.get_by_label("Files (F)").click();
+            h.run();
+            open_folders(&mut h);
+            settle(&mut h);
+            get(&h, "deep.bin").click();
+            settle(&mut h);
+            h.run_steps(4);
+            h.render().unwrap().save(dir.join(name)).unwrap();
+        }
     }
 
     /// The explorer with the archive unfolded (a pack open, an entry changed, the model entry

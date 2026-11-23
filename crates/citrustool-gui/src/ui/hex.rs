@@ -70,6 +70,11 @@ pub(super) fn pane(
         });
     let mut write = false;
     let mut restore = false;
+    let idle = state.job_idle();
+    let yaz0 = packs_with_yaz0(state, path);
+    let Some(open) = state.hex.as_mut() else {
+        return;
+    };
     ui.horizontal(|ui| {
         let name = ui.label("At");
         ui.add(
@@ -86,17 +91,39 @@ pub(super) fn pane(
     });
     // on a line of their own: the column can be narrow
     ui.horizontal(|ui| {
+        let hint = if idle {
+            "Write these bytes at this place; the file's original is kept"
+        } else {
+            "An action is running"
+        };
         if ui
-            .add(outlined(p, "Write"))
-            .on_hover_text("Write these bytes at this place; the file's original is kept")
+            .add_enabled(idle, outlined(p, "Write"))
+            .on_hover_text(hint)
+            .on_disabled_hover_text(hint)
             .clicked()
         {
             write = true;
         }
-        if ui.add(outlined(p, "Restore original")).clicked() {
+        if ui
+            .add_enabled(idle, outlined(p, "Restore original"))
+            .on_disabled_hover_text("An action is running")
+            .clicked()
+        {
             restore = true;
         }
     });
+    if write && yaz0 {
+        // packing Yaz0 again can take a while: a job with progress and Cancel
+        match hex::parse_bytes(&open.input) {
+            Ok(new) => {
+                let (project, at, offset) = (open.project.clone(), open.path.clone(), open.offset);
+                open.status = None;
+                state.start_hex_save(project, at, offset, new);
+            }
+            Err(err) => open.status = Some(Status::Error(format!("Not written: {err}"))),
+        }
+        return;
+    }
     if write {
         let result = hex::parse_bytes(&open.input)
             .and_then(|new| hex::save(&open.project, &open.path, open.offset, &new));
@@ -130,6 +157,118 @@ pub(super) fn pane(
     if let Some(path) = wrote_path {
         state.files_wrote = true;
         state.wrote_member(&path);
+    }
+}
+
+/// Whether writing the member at `path` packs Yaz0 again: it or a container holding it is
+/// stored Yaz0-packed, as the files read tell.
+fn packs_with_yaz0(state: &GuiState, path: &str) -> bool {
+    let Some(view) = state.files.as_ref() else {
+        return false;
+    };
+    let yaz0 = |p: &str| {
+        crate::archive::find(&view.tree, p)
+            .and_then(|n| n.kind.as_ref())
+            .is_some_and(|k| {
+                k.format == "Yaz0"
+                    || k.detail
+                        .as_deref()
+                        .is_some_and(|d| d.split(", ").any(|w| w == "Yaz0"))
+            })
+    };
+    let mut at = Some(path).filter(|p| p.contains(citrustool_archive::address::JOIN));
+    while let Some(p) = at {
+        if yaz0(p) {
+            return true;
+        }
+        at = citrustool_archive::address::parent(p);
+    }
+    false
+}
+
+impl GuiState {
+    /// Whether no action runs, so a save may start one.
+    pub(crate) fn job_idle(&self) -> bool {
+        self.running().is_none()
+    }
+
+    /// Writes `new` at `offset` of the member `path` of `project` as a job, its packing shown
+    /// as progress; a Cancel leaves the file as it was.
+    pub(crate) fn start_hex_save(
+        &mut self,
+        project: std::path::PathBuf,
+        path: String,
+        offset: usize,
+        new: Vec<u8>,
+    ) {
+        if !self.job_idle() {
+            return;
+        }
+        let progress = citrustool::deliver::Progress::default();
+        let shown = progress.clone();
+        let slot = self.hex_slot.clone();
+        #[cfg(test)]
+        let pause = self.save_pause.clone();
+        self.hex_job = true;
+        let file = citrustool_archive::address::top(&path).to_string();
+        self.start_with(
+            format!("write the bytes into {file}"),
+            Some(shown),
+            move |cancel| {
+                let report = |done: u64, total: u64| {
+                    progress.set_share(done, total);
+                    #[cfg(test)]
+                    while pause.load(std::sync::atomic::Ordering::SeqCst) && !cancel.is_cancelled()
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    !cancel.is_cancelled()
+                };
+                let wrote = hex::save_with(&project, &path, offset, &new, &report)?;
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some((project.clone(), path.clone(), wrote));
+                }
+                Ok(citrustool::ops::Outcome {
+                    text: if wrote {
+                        format!("{file} written")
+                    } else {
+                        format!("{file} holds these bytes")
+                    },
+                    ..Default::default()
+                })
+            },
+        );
+    }
+
+    /// Takes a finished hex save (from [`GuiState::tick`]): `None` when it ended, `Some(None)`
+    /// when it was cancelled, else why it failed.
+    pub(crate) fn hex_done(&mut self, failed: Option<Option<String>>) {
+        let done = self.hex_slot.lock().ok().and_then(|mut s| s.take());
+        let wrote = done.as_ref().is_some_and(|(_, _, wrote)| *wrote);
+        // the line goes to the pane while it still shows that member (or any, without a result)
+        if let Some(open) = self.hex.as_mut().filter(|o| {
+            done.as_ref()
+                .is_none_or(|(project, path, _)| o.project == *project && o.path == *path)
+        }) {
+            open.status = Some(match &failed {
+                None if wrote => {
+                    Status::Info("Written; Restore original brings the file back".into())
+                }
+                None => Status::Info("Nothing changes: the file holds these bytes".into()),
+                Some(None) => {
+                    Status::Info("Cancelled: nothing was written, the file is as it was".into())
+                }
+                Some(Some(why)) => Status::Error(format!("Not written: {why}")),
+            });
+            if wrote && let Ok(bytes) = hex::read(&open.project, &open.path) {
+                open.bytes = bytes;
+            }
+        }
+        // the files are read again whichever file the pane shows now
+        if let Some((_, path, true)) = done {
+            self.files_wrote = true;
+            self.wrote_member(&path);
+        }
     }
 }
 

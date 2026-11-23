@@ -515,7 +515,7 @@ fn tree_row(
     if !rows.shows(node) {
         return;
     }
-    if citrustool::front::files::is_garc(node) && !node.children.is_empty() {
+    if citrustool::front::files::is_container(node) && !node.children.is_empty() {
         super::archive::archive_row(ui, p, node, selected, chosen, rows);
         return;
     }
@@ -693,16 +693,14 @@ pub(super) fn details(
     if let Some(kind) = &node.kind {
         ui.label(format!("{}, {}", kind.category.label(), kind.describe()));
         // the panes above took all a tool can open
-        if citrustool::front::files::is_garc(node) {
+        if citrustool::front::files::is_container(node) {
+            let line = if citrustool::front::files::is_garc(node) {
+                "An archive of numbered entries: unfold it on the left to open them, or use Archives in step 2 to write them to a folder and back."
+            } else {
+                "An archive: unfold it on the left to open its members, or use Archives in step 2 to write them to a folder and back."
+            };
             ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "An archive of numbered entries: unfold it on the left to open them, or use Archives in step 2 to write them to a folder and back.",
-                    )
-                    .color(p.on_surface_variant)
-                    .small(),
-                )
-                .wrap(),
+                egui::Label::new(RichText::new(line).color(p.on_surface_variant).small()).wrap(),
             );
         } else if !node.dir {
             ui.label(

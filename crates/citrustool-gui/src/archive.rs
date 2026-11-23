@@ -476,12 +476,7 @@ impl GuiState {
         project: &std::path::Path,
         archive: &str,
     ) -> Vec<String> {
-        let inside = |path: &str| {
-            path == archive
-                || path
-                    .strip_prefix(archive)
-                    .is_some_and(|rest| rest.starts_with("::"))
-        };
+        let inside = |path: &str| touched_by(path, archive);
         let models = self
             .model_panes
             .iter()
@@ -558,12 +553,7 @@ impl GuiState {
     /// Lets go of what the panes hold of the archive `archive` of `project` (its entries' bytes):
     /// it changed on disk, so a pane reads it again when shown.
     pub(crate) fn forget_archive(&mut self, project: &std::path::Path, archive: &str) {
-        let inside = |path: &str| {
-            path == archive
-                || path
-                    .strip_prefix(archive)
-                    .is_some_and(|rest| rest.starts_with("::"))
-        };
+        let inside = |path: &str| touched_by(path, archive);
         if self
             .hex
             .as_ref()
@@ -622,6 +612,13 @@ impl GuiState {
     }
 }
 
+/// Whether writing the container `archive` changes what `path` holds: the container itself, a
+/// member of it at any depth, or a container holding it (rebuilt around it).
+fn touched_by(path: &str, archive: &str) -> bool {
+    let below = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|rest| rest.starts_with("::"));
+    path == archive || below(path, archive) || below(archive, path)
+}
+
 /// Whether the hex pane holds bytes typed and not written: they parse and would change the
 /// file at the offset, or do not parse at all.
 fn hex_typed(h: &crate::ui::OpenHex) -> bool {
@@ -678,22 +675,31 @@ pub fn entries_text(n: usize) -> String {
 }
 
 impl GuiState {
-    /// The archive the card works on: the one chosen, or the explorer's open GARC (or the
-    /// archive of its open entry), or the project's first.
+    /// The container the card works on: the one chosen, or the explorer's open container (a
+    /// file or a member holding one), or the nearest container holding the open member, or the
+    /// project's first.
     pub fn card_archive(&self) -> Option<String> {
         let view = self.files_here()?;
+        let container =
+            |path: &str| find(&view.tree, path).is_some_and(citrustool::front::files::is_container);
         let chosen = self.archive_card.archive.trim();
-        if !chosen.is_empty() && view.archives.iter().any(|a| a == chosen) {
+        if !chosen.is_empty() && container(chosen) {
             return Some(chosen.to_string());
         }
-        let selected = view
-            .selected
-            .as_deref()
-            .map(|s| s.split("::").next().unwrap_or(s));
-        selected
-            .filter(|s| view.archives.iter().any(|a| a == s))
-            .map(str::to_string)
-            .or_else(|| view.archives.first().cloned())
+        let mut at = view.selected.as_deref();
+        while let Some(path) = at {
+            if container(path) {
+                return Some(path.to_string());
+            }
+            at = citrustool_archive::address::parent(path);
+        }
+        view.containers.first().cloned()
+    }
+
+    /// Whether `archive` is a GARC of the files read: its members are numbered entries.
+    pub fn is_garc_file(&self, archive: &str) -> bool {
+        self.files_here()
+            .is_some_and(|v| v.archives.iter().any(|a| a == archive))
     }
 
     fn archive_start(
@@ -702,6 +708,9 @@ impl GuiState {
         work: impl FnOnce(&Cancel) -> anyhow::Result<ArchiveDone> + Send + 'static,
     ) {
         let slot = self.archive_slot.clone();
+        let garc = self
+            .card_archive()
+            .is_some_and(|archive| self.is_garc_file(&archive));
         self.archive_job = true;
         self.start(what, move |cancel| {
             let done = work(cancel)?;
@@ -709,7 +718,9 @@ impl GuiState {
                 ArchiveDone::Exported(_, _, Status::Info(line) | Status::Error(line)) => {
                     line.clone()
                 }
-                ArchiveDone::Imported(_, _, _, report, applied) => import_line(report, *applied),
+                ArchiveDone::Imported(_, _, _, report, applied) => {
+                    import_line(report, *applied, garc)
+                }
             };
             if let Ok(mut slot) = slot.lock() {
                 *slot = Some(done);
@@ -824,14 +835,22 @@ impl GuiState {
     }
 }
 
-/// The line of a check or an import: "3 entries would change" or "3 entries written".
-pub fn import_line(report: &FolderImport, applied: bool) -> String {
+/// The line of a check or an import: "3 entries would change" or "3 entries written" for a
+/// GARC (`garc`), "1 member would change" for any other container.
+pub fn import_line(report: &FolderImport, applied: bool, garc: bool) -> String {
+    let count = |n| {
+        if garc {
+            entries_text(n)
+        } else {
+            citrustool::front::text::count(n, "member", "members")
+        }
+    };
     let mut line = if applied {
-        format!("{} written", entries_text(report.written))
+        format!("{} written", count(report.written))
     } else if report.changes.is_empty() {
         "Nothing would change".to_string()
     } else {
-        format!("{} would change", entries_text(report.changes.len()))
+        format!("{} would change", count(report.changes.len()))
     };
     if !report.refused.is_empty() {
         line.push_str(&format!(", {} refused", report.refused.len()));
