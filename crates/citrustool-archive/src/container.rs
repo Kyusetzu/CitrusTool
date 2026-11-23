@@ -96,6 +96,13 @@ pub fn detect(head: &[u8], len: u64) -> Option<Kind> {
     pack::pack_head(head, len).map(|_| Kind::Pack)
 }
 
+/// What a file or member that holds no container says: `at` names it.
+pub fn none_found(at: &str) -> ArchiveError {
+    ArchiveError::Missing(format!(
+        "{at}: no container found (GARC, pack, SARC, NARC or DARC)"
+    ))
+}
+
 pub(crate) fn no_member(at: &str) -> ArchiveError {
     ArchiveError::Missing(format!("{at} is no member"))
 }

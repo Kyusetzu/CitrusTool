@@ -224,7 +224,7 @@ fn walk(
                     let plain = prev.plain();
                     let n = plain.len() as u64;
                     match container::detect(plain, n) {
-                        None => Err(ArchiveError::Missing(format!("{up} holds no container"))),
+                        None => Err(container::none_found(&up)),
                         Some(inner) => {
                             open_member(inner, &mut Cursor::new(plain), n, segment, b, &up)
                         }
@@ -386,8 +386,7 @@ fn apply(
     let mut _rebuilt_hold = None;
     if !edit.members.is_empty() {
         let len = new.len() as u64;
-        let kind = container::detect(&new, len)
-            .ok_or_else(|| ArchiveError::Missing(format!("{at} holds no container")))?;
+        let kind = container::detect(&new, len).ok_or_else(|| container::none_found(at))?;
         let replace = apply_members(
             kind,
             &mut Cursor::new(&new[..]),
@@ -532,7 +531,9 @@ mod tests {
         // a member that holds no container cannot be walked into
         let wrong = segs(&["0000", "0", "x"]);
         let err = open(Kind::Garc, &mut Cursor::new(&top), len, &wrong, &b, "f").unwrap_err();
-        assert!(matches!(&err, ArchiveError::Missing(m) if m == "f::0000::0 holds no container"));
+        assert!(
+            matches!(&err, ArchiveError::Missing(m) if m == "f::0000::0: no container found (GARC, pack, SARC, NARC or DARC)")
+        );
         assert_eq!(
             budget.left(),
             1 << 20,

@@ -12,14 +12,14 @@
 //! caller's originals folder; a restore takes the member from there and drops the kept file once
 //! the file equals it again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::ArchiveError;
 use crate::address::{self, Address};
-use crate::container::{self, Kind};
+use crate::container::{self, Kind, Member};
 use crate::garc::{self, Garc};
 use crate::nested::{self, Bounds, Budget, Edit, Level};
 use crate::pack::pack;
@@ -291,7 +291,7 @@ fn open_top(full: &Path, file: &str) -> Result<Top, ArchiveError> {
             packed: None,
         });
     }
-    let none = || ArchiveError::Missing(format!("{file} holds no container"));
+    let none = || container::none_found(file);
     if len > MAX_MEMBER || wrap::by_type(&head).is_none() {
         return Err(none());
     }
@@ -692,14 +692,14 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     Ok(changed)
 }
 
-/// Puts the GARC `file` back whole as kept under [`ORIGINALS`] (moved, not read, so its
-/// size does not matter): the way back for a whole archive changed through its members. False when
-/// no GARC is kept for `file` (then the caller's own restore applies).
+/// Puts the top file `file` back whole as kept under [`ORIGINALS`] (moved, not read, so its
+/// size does not matter): the way back for a whole container changed through its members. False
+/// when nothing is kept there for `file` (then the caller's own restore applies).
 pub fn restore_archive(root: &Path, file: &str) -> Result<bool, ArchiveError> {
     let full = checked(root, file)?;
     drop_stale_kinds(root, file);
     let backup = kept(root, file)?;
-    if !starts_as_garc(&backup) {
+    if !starts_as_container(&backup) {
         return Ok(false);
     }
     std::fs::rename(&backup, &full)?;
@@ -730,12 +730,12 @@ pub fn changed(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     })
 }
 
-/// Whether the GARC `file` differs from the one kept under [`ORIGINALS`], compared in pieces
-/// (an archive can be over 1 GB). False when no GARC is kept for it.
+/// Whether the top file `file` differs from the one kept under [`ORIGINALS`], compared in
+/// pieces (a GARC can be over 1 GB). False when nothing is kept there for it.
 pub fn archive_changed(root: &Path, file: &str) -> Result<bool, ArchiveError> {
     let full = checked(root, file)?;
     let backup = kept(root, file)?;
-    if !starts_as_garc(&backup) {
+    if !starts_as_container(&backup) {
         return Ok(false);
     }
     let (a, b) = (std::fs::metadata(&full)?, std::fs::metadata(&backup)?);
@@ -842,6 +842,277 @@ pub fn changes_until(
     Ok(Some(out))
 }
 
+/// The container at `address` (a top file, or a member at any depth): its kind, its members as
+/// [`container::list`] gives them and their [`container::padding`]. A top file is read in place
+/// (a packed one unpacked whole, at most [`MAX_MEMBER`]); a member is read and unpacked whole.
+/// One that holds no container is [`container::none_found`].
+pub fn open_container(root: &Path, address: &str) -> Result<Opened, ArchiveError> {
+    let p = address::split(address).ok_or_else(|| refuse(format!("{address} is no address")))?;
+    let full = checked(root, &p.file)?;
+    let (kind, len, mut src) = if p.segments.is_empty() {
+        let top = open_top(&full, &p.file)?;
+        (top.kind, top.len, top.src)
+    } else {
+        let p = member_path(address)?;
+        let plain = open_member(&full, &p)?.into_plain();
+        let len = plain.len() as u64;
+        let kind = container::detect(&plain, len).ok_or_else(|| container::none_found(address))?;
+        (kind, len, Source::Bytes(Cursor::new(plain)))
+    };
+    let members = container::list(kind, &mut src, len)?;
+    let padding = container::padding(kind, &members);
+    Ok(Opened {
+        kind,
+        len,
+        members,
+        padding,
+        src,
+    })
+}
+
+/// A container opened by [`open_container`], its members read one by one.
+pub struct Opened {
+    pub kind: Kind,
+    /// Its length (unpacked).
+    pub len: u64,
+    pub members: Vec<Member>,
+    /// The padding its members may carry ([`container::padding`]).
+    pub padding: usize,
+    src: Source,
+}
+
+impl Opened {
+    /// The stored bytes of `m` (one of [`Opened::members`]), refused past [`MAX_MEMBER`].
+    pub fn stored(&mut self, m: &Member) -> Result<Vec<u8>, ArchiveError> {
+        if m.len() > MAX_MEMBER {
+            return Err(refuse(format!("{} is larger than 64 MiB", m.segment)));
+        }
+        container::read(self.kind, &mut self.src, m)
+    }
+
+    /// The plain bytes of `m` and how they were packed: unpacked by
+    /// [`container::unwrap_member`]'s rule, its claimed size checked first.
+    pub fn plain(&mut self, m: &Member) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
+        let stored = self.stored(m)?;
+        plain_of(self.padding, stored)
+    }
+}
+
+/// `stored` (a member of a container whose members carry `padding` bytes) unpacked when it is
+/// packed, its claimed size checked against [`MAX_MEMBER`] before anything is unpacked.
+fn plain_of(padding: usize, stored: Vec<u8>) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
+    if container::member_wrap(padding, &stored).is_none() {
+        return Ok((None, stored));
+    }
+    if wrap::plain_len(&stored).unwrap_or(0) > MAX_MEMBER {
+        return Err(refuse("the member unpacks to more than 64 MiB"));
+    }
+    Ok(match container::unwrap_member(padding, &stored)? {
+        Some((w, plain)) => (Some(w), plain),
+        None => (None, stored),
+    })
+}
+
+/// The container at `address` and its members, as [`open_container`] gives them, but a top
+/// file is read from its header and tables only: a packed one is unpacked only as far as its
+/// tables run.
+pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveError> {
+    let p = address::split(address).ok_or_else(|| refuse(format!("{address} is no address")))?;
+    if !p.segments.is_empty() {
+        let opened = open_container(root, address)?;
+        return Ok((opened.kind, opened.members));
+    }
+    let full = checked(root, &p.file)?;
+    let none = || container::none_found(&p.file);
+    let mut f = BufReader::new(File::open(&full)?);
+    let len = f.seek(SeekFrom::End(0))?;
+    f.seek(SeekFrom::Start(0))?;
+    let mut stored = Vec::new();
+    (&mut f)
+        .take(container::HEAD as u64)
+        .read_to_end(&mut stored)?;
+    if let Some(kind) = container::detect(&stored, len) {
+        f.seek(SeekFrom::Start(0))?;
+        return Ok((kind, container::list(kind, &mut f, len)?));
+    }
+    let n = wrap::plain_len(&stored).filter(|&n| n > 0 && n <= MAX_MEMBER);
+    let (Some(n), true, Ok(whole)) = (n, wrap::by_type(&stored).is_some(), usize::try_from(len))
+    else {
+        return Err(none());
+    };
+    // a stream makes at most 9 stored bytes per 8 it unpacks, plus its header
+    let mut limit = 64usize << 10;
+    loop {
+        let want = limit.saturating_add(limit / 8 + 16).min(whole);
+        if stored.len() < want {
+            f.seek(SeekFrom::Start(stored.len() as u64))?;
+            (&mut f)
+                .take((want - stored.len()) as u64)
+                .read_to_end(&mut stored)?;
+        }
+        let (_, plain) = wrap::head(&stored, whole, limit).ok_or_else(none)?;
+        let all = plain.len() as u64 >= n;
+        if let Some(kind) = container::detect(&plain, n) {
+            match container::list(kind, &mut Cursor::new(&plain), n) {
+                Ok(members) => return Ok((kind, members)),
+                Err(e) if all => return Err(e),
+                Err(_) => {}
+            }
+        } else if all {
+            return Err(none());
+        }
+        if limit as u64 >= n {
+            return Err(none());
+        }
+        limit = limit.saturating_mul(4);
+    }
+}
+
+/// Every member, at any depth, whose content differs from the top file `file`'s one original
+/// ([`original_of`]), by its full address: a changed member's containers are in it too, up to
+/// the top file's own members. `None` when nothing is kept. A GARC's own sub-files are found as
+/// [`changes_until`] finds them (tables first, a large archive never loaded); below that,
+/// containers of the same kind on both sides are compared member by member, each at most
+/// [`MAX_MEMBER`], down to [`container::MAX_DEPTH`] levels. Stops with
+/// [`ArchiveError::Cancelled`] once `stop` says so.
+pub fn changed_addresses_until(
+    root: &Path,
+    file: &str,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<BTreeSet<String>>, ArchiveError> {
+    let full = checked(root, file)?;
+    let Some(backup) = first_original(root, file)? else {
+        return Ok(None);
+    };
+    let mut out = BTreeSet::new();
+    if starts_as_garc(&full) && starts_as_garc(&backup) {
+        let Some(subs) = changes_until(root, file, stop)? else {
+            return Ok(None);
+        };
+        let (mut rn, gn) = open(&full)?;
+        let (mut rb, gb) = open(&backup)?;
+        for &(e, k) in subs.keys() {
+            let here = format!("{file}{}{}", address::JOIN, address::garc_segment(e, k));
+            out.insert(here.clone());
+            let (Some(sn), Some(sb)) = (gn.sub(e, k), gb.sub(e, k)) else {
+                continue;
+            };
+            if sn.length > MAX_MEMBER || sb.length > MAX_MEMBER {
+                continue;
+            }
+            let now = plain_of(0, garc::read_sub(&mut rn, &gn, e, k)?);
+            let then = plain_of(0, garc::read_sub(&mut rb, &gb, e, k)?);
+            if let (Ok((_, now)), Ok((_, then))) = (now, then) {
+                diff_plain(&now, &then, &here, 2, &mut out, stop)?;
+            }
+        }
+        return Ok(Some(out));
+    }
+    let (Ok(mut now), Ok(mut then)) = (open_top(&full, file), open_top(&backup, file)) else {
+        return Ok(Some(out));
+    };
+    if now.kind == then.kind {
+        let (kind, an, bn) = (now.kind, now.len, then.len);
+        diff_members(
+            kind,
+            (&mut now.src, an),
+            (&mut then.src, bn),
+            file,
+            1,
+            &mut out,
+            stop,
+        )?;
+    }
+    Ok(Some(out))
+}
+
+/// [`diff_members`] of two members' plain bytes, when both hold a container of the same kind.
+fn diff_plain(
+    now: &[u8],
+    then: &[u8],
+    at: &str,
+    depth: usize,
+    out: &mut BTreeSet<String>,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), ArchiveError> {
+    let (an, bn) = (now.len() as u64, then.len() as u64);
+    match (container::detect(now, an), container::detect(then, bn)) {
+        (Some(a), Some(b)) if a == b => diff_members(
+            a,
+            (&mut Cursor::new(now), an),
+            (&mut Cursor::new(then), bn),
+            at,
+            depth,
+            out,
+            stop,
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Adds the address of every member of the `kind` container `at` (level `depth`) that differs
+/// between `now` and `then` (each a reader and its length) to `out`, going into the members that
+/// are containers on both sides. A member on one side only has changed; a member that does not
+/// read (too large, or not unpacking) counts as changed when its stored bytes differ.
+fn diff_members(
+    kind: Kind,
+    now: (&mut (impl Read + Seek), u64),
+    then: (&mut (impl Read + Seek), u64),
+    at: &str,
+    depth: usize,
+    out: &mut BTreeSet<String>,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), ArchiveError> {
+    if depth > container::MAX_DEPTH {
+        return Ok(());
+    }
+    let (rn, ln) = now;
+    let (rb, lb) = then;
+    let (Ok(mn), Ok(mb)) = (container::list(kind, rn, ln), container::list(kind, rb, lb)) else {
+        return Ok(());
+    };
+    let (pn, pb) = (container::padding(kind, &mn), container::padding(kind, &mb));
+    let before: BTreeMap<&str, &Member> = mb.iter().map(|m| (m.segment.as_str(), m)).collect();
+    let here = |segment: &str| format!("{at}{}{segment}", address::JOIN);
+    for m in mn.iter().filter(|m| m.is_addressable()) {
+        if stop() {
+            return Err(ArchiveError::Cancelled);
+        }
+        let Some(b) = before.get(m.segment.as_str()) else {
+            out.insert(here(&m.segment));
+            continue;
+        };
+        if m.len() != b.len() && (m.len() > MAX_MEMBER || b.len() > MAX_MEMBER) {
+            out.insert(here(&m.segment));
+            continue;
+        }
+        if m.len() > MAX_MEMBER {
+            continue;
+        }
+        let sn = container::read(kind, rn, m)?;
+        let sb = container::read(kind, rb, b)?;
+        if sn == sb {
+            continue;
+        }
+        let (Ok((_, x)), Ok((_, y))) = (plain_of(pn, sn), plain_of(pb, sb)) else {
+            out.insert(here(&m.segment));
+            continue;
+        };
+        if x == y {
+            continue;
+        }
+        out.insert(here(&m.segment));
+        diff_plain(&x, &y, &here(&m.segment), depth + 1, out, stop)?;
+    }
+    let segments: BTreeSet<&str> = mn.iter().map(|m| m.segment.as_str()).collect();
+    for b in mb.iter().filter(|b| b.is_addressable()) {
+        if !segments.contains(b.segment.as_str()) {
+            out.insert(here(&b.segment));
+        }
+    }
+    Ok(())
+}
+
 /// Writes the plain bytes of several sub-files of the GARC `file` at once (keyed by entry and
 /// sub-file): each packed again if it was packed, the archive rewritten once and kept once under
 /// [`ORIGINALS`] on its first change (as [`write`] does for one member). Sub-files that hold
@@ -922,6 +1193,33 @@ pub fn write_all(
         Some(file) => write_edit(root, &file, &edit.members, keep, progress),
         None => Ok(0),
     }
+}
+
+/// Whether the file at `path` starts as a container, plain or packed (from its first bytes; a
+/// packed one unpacked only that far).
+fn starts_as_container(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let mut head = Vec::new();
+    if (&mut f)
+        .take(container::HEAD as u64)
+        .read_to_end(&mut head)
+        .is_err()
+    {
+        return false;
+    }
+    if container::detect(&head, len).is_some() {
+        return true;
+    }
+    let (Some(n), Ok(whole)) = (wrap::plain_len(&head), usize::try_from(len)) else {
+        return false;
+    };
+    wrap::head(&head, whole, container::HEAD)
+        .is_some_and(|(_, plain)| container::detect(&plain, n).is_some())
 }
 
 fn starts_as_garc(path: &Path) -> bool {
@@ -1816,5 +2114,64 @@ mod tests {
         let stored = &darc[f.offset..f.offset + f.size];
         assert_eq!(wrap::detect(stored), Some(Wrap::Yaz0));
         assert_eq!(&stored[8..16], &header, "the Yaz0 header kept");
+    }
+
+    #[test]
+    fn list_reads_a_packed_top_file_only_as_far_as_its_tables() {
+        use crate::testing::sarc_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let big = vec![0x5Au8; 3 << 20];
+        let sarc = sarc_bytes(false, 4, &[("big.bin", &big), ("s.bin", b"small")]);
+        let szs = crate::yaz0::compress(&sarc);
+        // cut after its tables: the data is not there, the listing needs none of it
+        std::fs::write(root.join("a.szs"), &szs[..szs.len() / 2]).unwrap();
+        let (kind, members) = list(root, "a.szs").unwrap();
+        assert_eq!(kind, Kind::Sarc);
+        let names: Vec<&str> = members.iter().map(|m| m.segment.as_str()).collect();
+        assert_eq!(names, ["big.bin", "s.bin"]);
+        assert!(open_container(root, "a.szs").is_err());
+        std::fs::write(root.join("t.bin"), b"plain text, no container").unwrap();
+        let err = list(root, "t.bin").unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "t.bin: no container found (GARC, pack, SARC, NARC or DARC)"
+        );
+    }
+
+    #[test]
+    fn changed_addresses_go_every_level_deep() {
+        use crate::testing::sarc_bytes;
+        let pack = pack_bytes(b"PC", 4, &[b"aaaa", b"bbbb"]);
+        let sarc = sarc_bytes(false, 4, &[("p.bin", &pack), ("x.bin", b"xxxx")]);
+        let dir = project_with(&[
+            vec![(0, lz11::compress(&sarc), 0)],
+            vec![(0, b"plain".to_vec(), 0)],
+        ]);
+        let root = dir.path();
+        let none = changed_addresses_until(root, GARC, &|| false).unwrap();
+        assert_eq!(none, None, "nothing kept");
+        assert!(write(root, &at("0000::p.bin::1"), b"BBBB").unwrap());
+        let got = changed_addresses_until(root, GARC, &|| false)
+            .unwrap()
+            .unwrap();
+        let want: BTreeSet<String> = ["0000", "0000::p.bin", "0000::p.bin::1"]
+            .iter()
+            .map(|r| at(r))
+            .collect();
+        assert_eq!(got, want);
+        // a top SARC the same way
+        std::fs::write(root.join("0000/romfs/s.sarc"), &sarc).unwrap();
+        assert!(write(root, "0000/romfs/s.sarc::p.bin::0", b"AAAA").unwrap());
+        let got = changed_addresses_until(root, "0000/romfs/s.sarc", &|| false)
+            .unwrap()
+            .unwrap();
+        let want: BTreeSet<String> = ["s.sarc::p.bin", "s.sarc::p.bin::0"]
+            .iter()
+            .map(|r| format!("0000/romfs/{r}"))
+            .collect();
+        assert_eq!(got, want);
+        let stop = changed_addresses_until(root, GARC, &|| true);
+        assert!(matches!(stop, Err(ArchiveError::Cancelled)));
     }
 }
