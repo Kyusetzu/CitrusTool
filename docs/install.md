@@ -76,7 +76,8 @@ exported file as private as the key file itself.
 Select a homebrew `.elf` (as devkitARM links it) and press **Create project** (CLI:
 `citrustool new`). That makes a project you can build For the emulator or For the console like any
 other. Icon, banner, RomFS folder and the ExHeader values are optional. Compressed code (an ExeFS
-`.code`) gets **Decompress** instead (CLI: `citrustool decompress`).
+`.code`) gets **Decompress** instead (CLI: `citrustool decompress`, which also unpacks a loose LZ10- or
+LZ11-packed file).
 
 ## Sending to the 3DS
 
