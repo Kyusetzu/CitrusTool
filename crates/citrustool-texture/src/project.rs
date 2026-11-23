@@ -6,11 +6,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use citrustool_archive::container::{self, Kind};
 use citrustool_archive::{members, wrap};
 use serde::Deserialize;
 
 use crate::pica::{self, Format, Rgba};
-use crate::{TextureError, cgfx, clim, darc, lz11};
+use crate::{TextureError, cgfx, clim, lz11};
 use crate::{bcfnt, cbmd, pattern, ptcl, smdh};
 
 /// Where the files as unpacked are kept, relative to the project.
@@ -289,16 +290,6 @@ pub(crate) fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
 /// empty, an archive with a BCLIM. (Model-only CGFX files and archives of layouts alone are
 /// left out.)
 fn has_textures(path: &Path, holder: Holder) -> bool {
-    /// A dictionary count that is not 0 in the first bytes of a CGFX.
-    fn cgfx_has(head: &[u8]) -> bool {
-        let data = head
-            .get(6..8)
-            .map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
-        head.get(data..data + 4) == Some(b"DATA".as_slice())
-            && head
-                .get(data + 16..data + 20)
-                .is_some_and(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) > 0)
-    }
     match holder {
         Holder::Cgfx => cgfx_has(&head_of(path, 0x40)),
         // enough packed bytes for the first of the unpacked ones
@@ -320,6 +311,59 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
             .and_then(|archive| darc_images(&archive))
             .is_ok_and(|images| !images.is_empty()),
     }
+}
+
+/// A dictionary count that is not 0 in the first bytes of a CGFX.
+fn cgfx_has(head: &[u8]) -> bool {
+    let data = head
+        .get(6..8)
+        .map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+    head.get(data..data + 4) == Some(b"DATA".as_slice())
+        && head
+            .get(data + 16..data + 20)
+            .is_some_and(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) > 0)
+}
+
+/// [`has_textures`] for a file whose bytes are at hand (a member of a container).
+fn holds_textures(bytes: &[u8], holder: Holder) -> bool {
+    match holder {
+        Holder::Cgfx => cgfx_has(bytes),
+        Holder::PackedCgfx => lz11::decompress_prefix(bytes, 0x40).is_ok_and(|h| cgfx_has(&h)),
+        Holder::Clim => clim::read(bytes).is_ok(),
+        Holder::RawImage => raw_side(bytes.len() as u64).is_some(),
+        Holder::PackedRawImage => {
+            lz11::decompress(bytes).is_ok_and(|d| raw_side(d.len() as u64).is_some())
+        }
+        Holder::Pattern => bytes.len() == pattern::LEN,
+        Holder::Darc | Holder::PackedDarc => TextureProject::archive(holder, bytes.to_vec())
+            .and_then(|archive| darc_images(&archive))
+            .is_ok_and(|images| !images.is_empty()),
+        _ => true,
+    }
+}
+
+/// What a member of a container (named `name`, its plain bytes `bytes`) is, and its bytes as the
+/// tool reads them: a CLIM in a pack without the pack's padding after it.
+fn member_holder(name: &str, mut bytes: Vec<u8>) -> Option<(Holder, Vec<u8>)> {
+    if let Some(end) = clim_end(&bytes) {
+        bytes.truncate(end);
+    }
+    Some((Holder::of(name, &bytes)?, bytes))
+}
+
+/// Whether a file starts as a container whose members the tool lists (a DARC, SARC or NARC),
+/// packed or not: by its magic, from its first bytes.
+fn looks_like_container(path: &Path) -> bool {
+    let magic = |b: &[u8]| {
+        [&b"darc"[..], b"SARC", b"NARC"]
+            .iter()
+            .any(|m| b.starts_with(m))
+    };
+    let head = head_of(path, 0x40);
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
+    magic(&head)
+        || wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 4)
+            .is_some_and(|(_, b)| magic(&b))
 }
 
 fn head_of(path: &Path, len: u64) -> Vec<u8> {
@@ -390,12 +434,44 @@ fn sheet_name(index: usize) -> String {
     format!("sheet_{index:03}")
 }
 
-/// The BCLIM images of a DARC as (path in the archive, file entry).
-fn darc_images(bytes: &[u8]) -> Result<Vec<darc::DarcFile>, TextureError> {
-    Ok(darc::files(bytes)?
+/// A BCLIM image of a DARC: its path in the archive and where its bytes lie.
+struct DarcImage {
+    path: String,
+    offset: usize,
+    size: usize,
+}
+
+/// The BCLIM images of a DARC, as the archive crate lists the DARC's members.
+fn darc_images(bytes: &[u8]) -> Result<Vec<DarcImage>, TextureError> {
+    let len = bytes.len() as u64;
+    if container::detect(bytes, len) != Some(Kind::Darc) {
+        return Err(TextureError::format("DARC", "no darc header"));
+    }
+    let list = container::list(Kind::Darc, &mut std::io::Cursor::new(bytes), len)?;
+    Ok(list
         .into_iter()
-        .filter(|f| f.path.to_ascii_lowercase().ends_with(".bclim"))
+        .filter(|m| m.segment.to_ascii_lowercase().ends_with(".bclim"))
+        .map(|m| DarcImage {
+            path: m.segment.clone(),
+            offset: m.range.start as usize,
+            size: m.len() as usize,
+        })
         .collect())
+}
+
+/// The DARC `archive` with its file `inner` holding `bytes`, rebuilt as the archive crate
+/// rebuilds a DARC: every other byte stays.
+fn darc_with(archive: &[u8], inner: &str, bytes: Vec<u8>) -> Result<Vec<u8>, TextureError> {
+    let replace = BTreeMap::from([(inner.to_string(), bytes)]);
+    let mut out = Vec::new();
+    container::rebuild_within(
+        Kind::Darc,
+        &mut std::io::Cursor::new(archive),
+        &replace,
+        &mut out,
+        MAX_FILE,
+    )?;
+    Ok(out)
 }
 
 fn image_name(inner: &str) -> String {
@@ -440,13 +516,41 @@ impl TextureProject {
                 {
                     out.push(TextureFile {
                         changed: self.changed(&path),
-                        path,
+                        path: path.clone(),
                         holder,
                     });
+                }
+                if looks_like_container(&full) {
+                    self.files_inside(&path, &full, &mut out);
                 }
             }
         }
         out
+    }
+
+    /// The texture files inside the container `path` (at `full`), at any depth, by address. A
+    /// DARC's own images are its entries and a DARC inside is one file: neither is gone into.
+    fn files_inside(&self, path: &str, full: &Path, out: &mut Vec<TextureFile>) {
+        let Ok(top) = read_bounded(full).and_then(|b| Ok(members::top_plain(path, b)?)) else {
+            return;
+        };
+        let darc = container::detect(&top, top.len() as u64) == Some(Kind::Darc);
+        members::walk_in(path, &top, &mut |at, bytes| {
+            let inner = &at[path.len() + 2..];
+            let name = inner.rsplit("::").next().unwrap_or(inner);
+            let Some((holder, bytes)) = member_holder(name, bytes.to_vec()) else {
+                return !darc || inner.contains("::");
+            };
+            let own_image = darc && !inner.contains("::") && holder == Holder::Clim;
+            if !own_image && holds_textures(&bytes, holder) {
+                out.push(TextureFile {
+                    path: at.to_string(),
+                    holder,
+                    changed: self.changed(at),
+                });
+            }
+            !matches!(holder, Holder::Darc | Holder::PackedDarc)
+        });
     }
 
     /// Whether the file at `path` was changed since unpacking (its original is kept).
@@ -466,7 +570,7 @@ impl TextureProject {
     /// How the file at `path` holds its textures, if it is one of the project's texture files.
     pub fn holder(&self, path: &str) -> Result<Holder, TextureError> {
         if members::is_member(&self.root, path) {
-            return Ok(self.garc_member(path)?.0);
+            return Ok(self.read_member(path)?.0);
         }
         let full = self.checked_path(path)?;
         let name = path.rsplit('/').next().unwrap_or(path);
@@ -512,14 +616,14 @@ impl TextureProject {
 
     pub(crate) fn read(&self, path: &str) -> Result<(Holder, Vec<u8>), TextureError> {
         if members::is_member(&self.root, path) {
-            return self.garc_member(path);
+            return self.read_member(path);
         }
         let holder = self.holder(path)?;
         let bytes = read_bounded(&self.inside(&self.root.join(path), path)?)?;
         Ok((holder, bytes))
     }
 
-    /// Checks the GARC of the member at `path` and where its original is kept as plain paths.
+    /// Checks the top file of the member at `path` and where its original is kept as plain paths.
     fn garc_paths(&self, path: &str) -> Result<(), TextureError> {
         let file = path.split_once("::").map_or(path, |(f, _)| f);
         self.checked_path(file)?;
@@ -527,17 +631,14 @@ impl TextureProject {
         Ok(())
     }
 
-    /// A GARC member's holder and plain bytes. A member has no name, so its content tells what it
-    /// is; a CLIM in a pack comes without the pack's padding after it.
-    fn garc_member(&self, path: &str) -> Result<(Holder, Vec<u8>), TextureError> {
+    /// A member's holder and plain bytes, at any depth of any container: its content (and, for
+    /// the formats without a magic, its name) tells what it is; a CLIM in a pack comes without
+    /// the pack's padding after it.
+    fn read_member(&self, path: &str) -> Result<(Holder, Vec<u8>), TextureError> {
         self.garc_paths(path)?;
-        let mut bytes = members::read(&self.root, path)?;
-        if let Some(end) = clim_end(&bytes) {
-            bytes.truncate(end);
-        }
-        let holder =
-            Holder::of("", &bytes).ok_or_else(|| TextureError::NotTexture(path.to_string()))?;
-        Ok((holder, bytes))
+        let name = path.rsplit("::").next().unwrap_or(path);
+        member_holder(name, members::read(&self.root, path)?)
+            .ok_or_else(|| TextureError::NotTexture(path.to_string()))
     }
 
     /// The DARC bytes of a file (unpacked when it is LZ11-packed).
@@ -1010,7 +1111,7 @@ impl TextureProject {
                             TextureError::NotTexture(format!("{path}: {}", entry.name))
                         })?;
                     let new = clim::replace(&archive[f.offset..f.offset + f.size], image)?;
-                    archive = darc::replace(&archive, f, &new)?;
+                    archive = darc_with(&archive, &f.path, new)?;
                 }
                 if holder == Holder::PackedDarc {
                     lz11::repack(&bytes, archive)
@@ -1107,7 +1208,8 @@ impl TextureProject {
             return Ok(members::write(&self.root, path, &out)?);
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
-        if members::original_of(&self.root, path, &[ORIGINALS])?.is_none() {
+        // one original per file, whichever tool changed it first
+        if members::first_original(&self.root, path)?.is_none() {
             write(&backup, bytes, false)?;
         }
         write(&self.inside(&self.root.join(path), path)?, out, true)?;
@@ -1250,6 +1352,7 @@ impl TextureProject {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::darc;
     use crate::testing::{cgfx_bytes, clim_bytes, darc_bytes};
 
     pub(crate) fn project_with(files: &[(&str, Vec<u8>)]) -> tempfile::TempDir {
@@ -1808,6 +1911,124 @@ pub(crate) mod tests {
         let now = citrustool_archive::members::read(dir.path(), &path).unwrap();
         assert_eq!(now.len(), clim.len());
         assert_eq!(&now[clim.len() - 8..], [0u8; 8]);
+    }
+
+    const NARC: &str = "0000/romfs/n.narc";
+
+    /// A nameless NARC: an unknown file as member 0, a Yaz0-packed SARC as member 1 with an
+    /// image and a file of no texture in it.
+    fn nested_project() -> tempfile::TempDir {
+        use citrustool_archive::testing::{narc_bytes, sarc_bytes};
+        let clim = clim_bytes(8, 8, Format::Rgba4);
+        let sarc = sarc_bytes(false, 0x10, &[("timg/i.bclim", &clim), ("x.bin", b"plain")]);
+        let packed = citrustool_archive::yaz0::compress(&sarc);
+        let narc = narc_bytes(
+            false,
+            false,
+            4,
+            &[("0", b"unknown data".as_slice()), ("1", &packed)],
+        );
+        project_with(&[(NARC, narc)])
+    }
+
+    #[test]
+    fn texture_lists_images_in_sarc() {
+        let sarc = citrustool_archive::testing::sarc_bytes(
+            false,
+            0x10,
+            &[
+                ("timg/i.bclim", &clim_bytes(8, 8, Format::Rgba4)),
+                ("x.bin", b"plain"),
+            ],
+        );
+        let file = "0000/romfs/a.szs";
+        let dir = project_with(&[(file, citrustool_archive::yaz0::compress(&sarc))]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let files: Vec<(String, Holder)> =
+            p.files().into_iter().map(|f| (f.path, f.holder)).collect();
+        assert_eq!(files, [(format!("{file}::timg/i.bclim"), Holder::Clim)]);
+        let dir = nested_project();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let files: Vec<String> = p.files().into_iter().map(|f| f.path).collect();
+        assert_eq!(
+            files,
+            [format!("{NARC}::1::timg/i.bclim")],
+            "nested at any depth"
+        );
+    }
+
+    #[test]
+    fn texture_reads_a_nested_member() {
+        let dir = nested_project();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let path = format!("{NARC}::1::timg/i.bclim");
+        assert_eq!(p.holder(&path).unwrap(), Holder::Clim);
+        assert_eq!(p.images(&path).unwrap()[0].1.width, 8);
+        assert!(
+            matches!(
+                p.holder(&format!("{NARC}::0")),
+                Err(TextureError::NotTexture(_))
+            ),
+            "a file of no texture"
+        );
+        assert!(matches!(
+            p.holder(&format!("{NARC}::1::x.bin")),
+            Err(TextureError::NotTexture(_))
+        ));
+    }
+
+    #[test]
+    fn texture_saves_two_levels_deep() {
+        let dir = nested_project();
+        let before = std::fs::read(dir.path().join(NARC)).unwrap();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let path = format!("{NARC}::1::timg/i.bclim");
+        let change = white(&p, &path);
+        p.replace(&path, &[change]).unwrap();
+        let again = TextureProject::open(dir.path()).unwrap();
+        assert_eq!(again.images(&path).unwrap()[0].1.get(0, 0), [255; 4]);
+        let read = |at: &str| citrustool_archive::members::read(dir.path(), at).unwrap();
+        assert_eq!(read(&format!("{NARC}::0")), b"unknown data");
+        assert_eq!(read(&format!("{NARC}::1::x.bin")), b"plain");
+        let kept = dir
+            .path()
+            .join(citrustool_archive::members::ORIGINALS)
+            .join(NARC);
+        assert_eq!(
+            std::fs::read(kept).unwrap(),
+            before,
+            "one original, kept whole"
+        );
+        assert!(!dir.path().join(ORIGINALS).join(NARC).exists());
+        assert!(again.changed(&path));
+    }
+
+    #[test]
+    fn texture_restores_a_nested_member() {
+        let dir = nested_project();
+        let before = std::fs::read(dir.path().join(NARC)).unwrap();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let path = format!("{NARC}::1::timg/i.bclim");
+        assert!(!p.restore(&path).unwrap(), "nothing kept yet");
+        let change = white(&p, &path);
+        p.replace(&path, &[change]).unwrap();
+        assert!(p.restore(&path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(NARC)).unwrap(), before);
+        assert!(!p.changed(&path));
+    }
+
+    #[test]
+    fn a_darc_image_goes_in_as_the_archive_crate_rebuilds_it() {
+        // the bytes the DARC walk of this crate made (darc::replace) and those of the shared
+        // container rebuild are the same
+        let darc = darc_bytes(&[
+            ("timg/a.bclim", clim_bytes(8, 8, Format::Rgba4)),
+            ("timg/b.bclim", clim_bytes(8, 8, Format::Rgba4)),
+        ]);
+        let f = darc::files(&darc).unwrap().remove(1);
+        let new = vec![7u8; f.size];
+        let old_way = darc::replace(&darc, &f, &new).unwrap();
+        assert_eq!(darc_with(&darc, &f.path, new).unwrap(), old_way);
     }
 
     /// A project with one file at `path`, and what the tool makes of it: its holder and textures.

@@ -87,14 +87,15 @@ pub fn address_of(root: &Path, path: &str) -> Option<Address> {
     is_member(root, path).then_some(a)
 }
 
-/// Whether `path` names a member, at any depth, of a GARC under `root`: it has at least one
-/// segment and its top file starts with `CRAG`. Anything else (a DARC's `::` members among it,
-/// which Text and Texture walk themselves) is not one.
+/// Whether `path` names a member, at any depth, of a container under `root`: it has at least
+/// one segment and its top file starts as a container, plain or packed (a GARC, a pack, a SARC,
+/// a NARC or a DARC, as [`container::detect`] tells them; a packed one unpacked only as far as
+/// its head). Whether the member itself is there is for the read to tell.
 pub fn is_member(root: &Path, path: &str) -> bool {
     let Some(p) = address::split(path).filter(|p| !p.segments.is_empty()) else {
         return false;
     };
-    checked(root, &p.file).is_ok_and(|full| starts_as_garc(&full))
+    checked(root, &p.file).is_ok_and(|full| starts_as_container(&full))
 }
 
 /// `root/file`, refused when `file` is not a plain relative path or the file is a link.
@@ -202,8 +203,10 @@ pub fn original_of(
     Ok(None)
 }
 
-/// [`original_of`] over every tool's folder.
-fn first_original(root: &Path, file: &str) -> Result<Option<PathBuf>, ArchiveError> {
+/// The one original kept of the top file `file`, wherever it is kept: [`original_of`] over
+/// [`ORIGINALS`] and every tool's folder ([`tool_originals`]). A tool that keeps a whole-file
+/// backup of its own asks this first, so a file changed by several tools is kept once.
+pub fn first_original(root: &Path, file: &str) -> Result<Option<PathBuf>, ArchiveError> {
     let tools = tool_originals(root);
     let tools: Vec<&str> = tools.iter().map(String::as_str).collect();
     original_of(root, file, &tools)
@@ -291,22 +294,106 @@ fn open_top(full: &Path, file: &str) -> Result<Top, ArchiveError> {
             packed: None,
         });
     }
-    let none = || container::none_found(file);
     if len > MAX_MEMBER || wrap::by_type(&head).is_none() {
-        return Err(none());
+        return Err(container::none_found(file));
     }
     let mut bytes = head;
     f.read_to_end(&mut bytes)?;
-    let (Some(w), plain) = wrap::unwrap(&bytes)? else {
-        return Err(none());
-    };
-    let kind = container::detect(&plain, plain.len() as u64).ok_or_else(none)?;
+    let (kind, w, plain) = packed_top(file, &bytes)?;
     Ok(Top {
         kind,
         len: plain.len() as u64,
         src: Source::Bytes(Cursor::new(plain)),
         packed: Some((w, bytes)),
     })
+}
+
+/// A packed top file's container (its whole stored bytes `bytes`, named `file`): how it is
+/// packed and its plain bytes, refused when it unpacks to no container.
+fn packed_top(file: &str, bytes: &[u8]) -> Result<(Kind, Wrap, Vec<u8>), ArchiveError> {
+    let none = || container::none_found(file);
+    let (Some(w), plain) = wrap::unwrap(bytes)? else {
+        return Err(none());
+    };
+    let kind = container::detect(&plain, plain.len() as u64).ok_or_else(none)?;
+    Ok((kind, w, plain))
+}
+
+/// The top file `file` (its whole stored bytes, at most [`MAX_MEMBER`]) as a container's plain
+/// bytes, as every read of its members sees it: as it is when it starts as a container, else
+/// unpacked when it is a packed one. For a caller that keeps a top file in memory and reads
+/// several members from it with [`read_in`]; a larger file is read with [`read`], in place.
+pub fn top_plain(file: &str, bytes: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
+    if bytes.len() as u64 > MAX_MEMBER {
+        return Err(refuse(format!("{file} is larger than 64 MiB")));
+    }
+    let head = &bytes[..bytes.len().min(container::HEAD)];
+    if container::detect(head, bytes.len() as u64).is_some() {
+        return Ok(bytes);
+    }
+    if wrap::by_type(&bytes).is_none() {
+        return Err(container::none_found(file));
+    }
+    Ok(packed_top(file, &bytes)?.2)
+}
+
+/// The plain bytes of the member at `address`, read from its top file's plain bytes `top` (as
+/// [`top_plain`] gives them) with the walk and bounds of [`read`].
+pub fn read_in(address: &str, top: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    let p = member_path(address)?;
+    let len = top.len() as u64;
+    let kind = container::detect(top, len).ok_or_else(|| container::none_found(&p.file))?;
+    let budget = Budget::new(HELD);
+    let b = bounds(&budget, &wrap::no_progress);
+    let level = nested::open_last(kind, &mut Cursor::new(top), len, &p.segments, &b, &p.file)?
+        .ok_or_else(|| refuse(format!("{address} names no member")))?;
+    Ok(level.into_plain())
+}
+
+/// Every addressable member with bytes, at any depth, of the container whose plain bytes are
+/// `top` (the top file `file`, as [`top_plain`] gives it), in order: `visit` gets each one's
+/// address and plain bytes, and says whether to go into it when it holds a container of its
+/// own (a pack is not gone into: its table is too weak a sign inside another container). A
+/// member that cannot be read or unpacked within [`MAX_MEMBER`] is left out, and the levels on
+/// the way hold at most [`HELD`] bytes together: deeper ones are left out past it.
+pub fn walk_in(file: &str, top: &[u8], visit: &mut dyn FnMut(&str, &[u8]) -> bool) {
+    walk_level(file, top, 1, top.len() as u64, visit);
+}
+
+fn walk_level(
+    at: &str,
+    plain: &[u8],
+    depth: usize,
+    held: u64,
+    visit: &mut dyn FnMut(&str, &[u8]) -> bool,
+) {
+    let len = plain.len() as u64;
+    let Some(kind) = container::detect(plain, len) else {
+        return;
+    };
+    let src = &mut Cursor::new(plain);
+    let Ok(list) = container::list(kind, src, len) else {
+        return;
+    };
+    let padding = container::padding(kind, &list);
+    for m in list
+        .iter()
+        .filter(|m| m.is_addressable() && !m.is_empty() && m.len() <= MAX_MEMBER)
+    {
+        let Ok(stored) = container::read(kind, src, m) else {
+            continue;
+        };
+        let Ok((_, inner)) = container::plain_member(padding, stored, MAX_MEMBER) else {
+            continue;
+        };
+        let here = format!("{at}{}{}", address::JOIN, m.segment);
+        let go_in = visit(&here, &inner);
+        let size = inner.len() as u64;
+        let nested = container::detect(&inner, size).filter(|&k| k != Kind::Pack);
+        if go_in && nested.is_some() && depth < container::MAX_DEPTH && held + size <= HELD {
+            walk_level(&here, &inner, depth + 1, held + size, visit);
+        }
+    }
 }
 
 /// The top file `top` written to `w` with the members in `replace` (stored bytes, by segment)
@@ -1527,7 +1614,8 @@ mod tests {
         let dir = project();
         let root = dir.path();
         std::fs::write(root.join("0000/romfs/x.arc"), b"darc\xff\xfe\x1c\x00").unwrap();
-        assert!(!is_member(root, "0000/romfs/x.arc::0000"));
+        // Task 8 ruling: a DARC member goes through `members` too (it was no member before)
+        assert!(is_member(root, "0000/romfs/x.arc::0000"));
         assert!(read(root, "0000/romfs/x.arc::0000").is_err());
     }
 
@@ -1982,6 +2070,51 @@ mod tests {
     }
 
     #[test]
+    fn read_in_and_walk_in_see_nested_members_in_memory() {
+        use crate::testing::{narc_bytes, sarc_bytes};
+        use crate::yaz0;
+        let sarc = sarc_bytes(false, 0x10, &[("a/i.bclim", b"CLIM deep"), ("b.txt", b"x")]);
+        let narc = narc_bytes(
+            false,
+            false,
+            4,
+            &[("0", b"first".as_slice()), ("1", &yaz0::compress(&sarc))],
+        );
+        let file = "0000/romfs/n.narc";
+        let packed = lz11::compress(&narc);
+        let top = top_plain(file, packed).unwrap();
+        assert_eq!(top, narc, "unpacked as a read sees it");
+        assert_eq!(
+            read_in(&format!("{file}::1::a/i.bclim"), &top).unwrap(),
+            b"CLIM deep"
+        );
+        assert!(read_in(&format!("{file}::1::none"), &top).is_err());
+        let mut seen = Vec::new();
+        walk_in(file, &top, &mut |at, bytes| {
+            seen.push((at.to_string(), bytes.len()));
+            true
+        });
+        let at: Vec<&str> = seen.iter().map(|(a, _)| a.as_str()).collect();
+        assert_eq!(
+            at,
+            [
+                format!("{file}::0"),
+                format!("{file}::1"),
+                format!("{file}::1::a/i.bclim"),
+                format!("{file}::1::b.txt"),
+            ]
+        );
+        assert_eq!(seen[1].1, sarc.len(), "a member comes unpacked");
+        let mut shallow = 0;
+        walk_in(file, &top, &mut |_, _| {
+            shallow += 1;
+            false
+        });
+        assert_eq!(shallow, 2, "not gone into when the visitor says so");
+        assert!(top_plain(file, b"no container".to_vec()).is_err());
+    }
+
+    #[test]
     fn darc_addresses_unchanged() {
         let darc = darc_bytes(&[
             ("message/b.msbt", b"MsgStdBn text".to_vec()),
@@ -1998,10 +2131,8 @@ mod tests {
         );
         assert_eq!(address::join(&p), at);
         assert_eq!(address::top(&at), file);
-        assert!(
-            !is_member(root, &at),
-            "Text and Texture walk DARCs themselves"
-        );
+        // Task 8 ruling: the tools reach DARC members through `members` (it was no member before)
+        assert!(is_member(root, &at));
         assert_eq!(read(root, &at).unwrap(), b"MsgStdBn text");
         assert!(write(root, &at, b"MsgStdBn a longer text").unwrap());
         assert!(

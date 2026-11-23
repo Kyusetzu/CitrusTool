@@ -825,14 +825,16 @@ fn a_darc_member_with_a_numeric_name_still_reads_from_the_darc() {
     let darc = darc_bytes(&[("0000", msbt)]);
     let dir = project_with(&[("0000/romfs/x.arc", darc)]);
     let project = TextProject::open(dir.path(), None).unwrap();
-    assert!(!citrustool_archive::members::is_member(
+    // Task 8 ruling: a DARC member goes through `members` too (it was no member before)
+    assert!(citrustool_archive::members::is_member(
         dir.path(),
         "0000/romfs/x.arc::0000"
     ));
     let archive = project
         .unpacked(&dir.path().join("0000/romfs/x.arc"), "0000/romfs/x.arc")
         .unwrap();
-    let bytes = member_of(&archive, "0000").unwrap();
+    // the member read from the unpacked archive by its name, as `member_of` read it
+    let bytes = citrustool_archive::members::read_in("0000/romfs/x.arc::0000", &archive).unwrap();
     assert!(bytes.starts_with(b"MsgStdBn"));
 }
 
@@ -951,4 +953,146 @@ fn loose_packed_msbt_and_msbf_open_and_save() {
             );
         }
     }
+}
+
+const NARC: &str = "0000/romfs/n.narc";
+
+/// A nameless NARC: messages as member 0, a Yaz0-packed SARC as member 1 with messages and an
+/// image in it.
+fn nested_project() -> (tempfile::TempDir, TextProject) {
+    use citrustool_archive::testing::{narc_bytes, sarc_bytes};
+    let msbt = msbt_bytes(&[("001", "Top"), ("002", "Bye")]);
+    let deep = msbt_bytes(&[("001", "Deep"), ("002", "Bye")]);
+    let sarc = sarc_bytes(
+        false,
+        0x10,
+        &[("m.msbt", &deep), ("i.bclim", b"CLIM image")],
+    );
+    let packed = citrustool_archive::yaz0::compress(&sarc);
+    let narc = narc_bytes(false, false, 4, &[("0", &msbt), ("1", &packed)]);
+    let dir = project_with(&[(NARC, narc)]);
+    let project = TextProject::open(dir.path(), None).unwrap();
+    (dir, project)
+}
+
+#[test]
+fn text_lists_msbt_in_narc() {
+    let (_dir, project) = nested_project();
+    let paths: Vec<String> = project.files().into_iter().map(|f| f.path).collect();
+    assert_eq!(
+        paths,
+        [format!("{NARC}::0"), format!("{NARC}::1::m.msbt")],
+        "the image and the SARC itself stay out"
+    );
+}
+
+#[test]
+fn text_reads_a_nested_member() {
+    let (_dir, project) = nested_project();
+    assert_eq!(first_message(&project, &format!("{NARC}::0")), "Top");
+    assert_eq!(
+        first_message(&project, &format!("{NARC}::1::m.msbt")),
+        "Deep"
+    );
+    assert!(
+        matches!(
+            project.load(&format!("{NARC}::1::i.bclim")),
+            Err(TextError::NotText(_))
+        ),
+        "an image is no text"
+    );
+}
+
+#[test]
+fn text_saves_two_levels_deep() {
+    let (dir, project) = nested_project();
+    let before = std::fs::read(dir.path().join(NARC)).unwrap();
+    let path = format!("{NARC}::1::m.msbt");
+    let mut file = project.load(&path).unwrap();
+    file.parts[0].messages[0].set_tokens(vec![Token::Text("Deeper and longer".into())]);
+    project.save(&path, &file).unwrap();
+    let again = TextProject::open(dir.path(), None).unwrap();
+    assert_eq!(first_message(&again, &path), "Deeper and longer");
+    assert_eq!(first_message(&again, &format!("{NARC}::0")), "Top");
+    let image = citrustool_archive::members::read(dir.path(), &format!("{NARC}::1::i.bclim"));
+    assert_eq!(image.unwrap(), b"CLIM image");
+    let kept = dir
+        .path()
+        .join(citrustool_archive::members::ORIGINALS)
+        .join(NARC);
+    assert_eq!(
+        std::fs::read(kept).unwrap(),
+        before,
+        "one original, kept whole"
+    );
+    assert!(!dir.path().join(ORIGINALS).join(NARC).exists());
+    let changed: Vec<String> = again
+        .files()
+        .into_iter()
+        .filter(|f| f.changed)
+        .map(|f| f.path)
+        .collect();
+    assert_eq!(changed, [path]);
+}
+
+#[test]
+fn text_restores_a_nested_member() {
+    let (dir, project) = nested_project();
+    let before = std::fs::read(dir.path().join(NARC)).unwrap();
+    let path = format!("{NARC}::1::m.msbt");
+    assert!(!project.restore_file(&path).unwrap(), "nothing kept yet");
+    let mut file = project.load(&path).unwrap();
+    file.parts[0].messages[1].set_tokens(vec![Token::Text("Later".into())]);
+    project.save(&path, &file).unwrap();
+    assert_eq!(
+        project.original(&path).unwrap().unwrap().parts[0].messages[1].plain_text(),
+        "Bye"
+    );
+    assert!(project.restore_file(&path).unwrap());
+    assert_eq!(std::fs::read(dir.path().join(NARC)).unwrap(), before);
+    assert!(
+        !dir.path()
+            .join(citrustool_archive::members::ORIGINALS)
+            .join(NARC)
+            .exists()
+    );
+}
+
+#[test]
+fn a_darc_changed_by_text_then_texture_keeps_one_original() {
+    use citrustool_texture::{project::TextureProject, testing::darc_bytes};
+    let file = "0000/romfs/a.arc";
+    let image =
+        citrustool_texture::testing::clim_bytes(8, 8, citrustool_texture::pica::Format::Rgba8);
+    let darc = darc_bytes(&[
+        ("m.msbt", msbt_bytes(&[("001", "Hello")])),
+        ("timg/i.bclim", image),
+    ]);
+    let dir = project_with(&[(file, darc.clone())]);
+    let text = TextProject::open(dir.path(), None).unwrap();
+    let path = format!("{file}::m.msbt");
+    let mut msg = text.load(&path).unwrap();
+    msg.parts[0].messages[0].set_tokens(vec![Token::Text("Changed".into())]);
+    text.save(&path, &msg).unwrap();
+    let kept = dir.path().join(ORIGINALS).join(file);
+    assert_eq!(
+        std::fs::read(&kept).unwrap(),
+        darc,
+        "Text keeps it where it did"
+    );
+    let texture = TextureProject::open(dir.path()).unwrap();
+    let (entry, mut image) = texture.images(file).unwrap().remove(0);
+    image.pixels[0] = [1, 2, 3, 255];
+    texture.replace(file, &[(entry, image)]).unwrap();
+    let originals: Vec<std::path::PathBuf> = [
+        ORIGINALS,
+        citrustool_texture::project::ORIGINALS,
+        citrustool_archive::members::ORIGINALS,
+    ]
+    .iter()
+    .map(|base| dir.path().join(base).join(file))
+    .filter(|p| p.exists())
+    .collect();
+    assert_eq!(originals, std::slice::from_ref(&kept), "one original for the file");
+    assert_eq!(std::fs::read(&kept).unwrap(), darc);
 }

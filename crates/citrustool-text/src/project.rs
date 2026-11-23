@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use citrustool_archive::{members, wrap};
-use citrustool_texture::{TextureError, darc, lz11};
+use citrustool_archive::{address, container, members, wrap};
+use citrustool_texture::lz11;
 use serde::Deserialize;
 
 use crate::TextError;
@@ -79,29 +79,31 @@ fn with_ext(rel: &str, ext: Option<&str>) -> String {
     }
 }
 
-/// An archive's bytes, unpacked when LZ10- or LZ11-packed; `None` for anything else.
-fn archive_of(bytes: Vec<u8>) -> Option<Vec<u8>> {
-    if bytes.starts_with(b"darc") {
-        return Some(bytes);
-    }
-    wrap::by_type(&bytes)?;
-    // a look at the start first: a packed model is large, and no archive
-    if !lz11::decompress_prefix(&bytes, 4).is_ok_and(|b| b.starts_with(b"darc")) {
-        return None;
-    }
-    lz11::decompress(&bytes).ok()
-}
-
-/// Whether a file starts as an archive does, packed (LZ10 or LZ11) or not.
+/// Whether a file starts as an archive whose members the text view lists does (a DARC, SARC or
+/// NARC), packed (LZ10, LZ11 or Yaz0) or not: by its magic, a look at its start only. Whether it
+/// is one is for its read to tell.
 fn looks_like_archive(path: &Path) -> bool {
     use std::io::Read;
+    let magic = |b: &[u8]| {
+        [&b"darc"[..], b"SARC", b"NARC"]
+            .iter()
+            .any(|m| b.starts_with(m))
+    };
     let mut head = Vec::new();
     let read = std::fs::File::open(path).and_then(|f| f.take(64).read_to_end(&mut head));
     let len = std::fs::metadata(path).map_or(0, |m| m.len());
     read.is_ok()
-        && (head.starts_with(b"darc")
+        && (magic(&head)
             || wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 4)
-                .is_some_and(|(_, b)| b.starts_with(b"darc")))
+                .is_some_and(|(_, b)| magic(&b)))
+}
+
+/// Whether the last segment of a member's address is a number (a GARC sub-file, a pack or
+/// nameless NARC member, a DARC file named so): such a member is a text file by its content alone.
+fn numbered(path: &str) -> bool {
+    path.rsplit(IN_ARCHIVE).next().is_some_and(|segment| {
+        address::garc_entry(segment).is_some() || address::number(segment).is_some()
+    })
 }
 
 /// One file the text view lists.
@@ -266,15 +268,23 @@ impl TextProject {
                 });
             }
         }
-        let mut changed_in: HashMap<String, HashSet<String>> = HashMap::new();
-        for (folder, archive, member, size, named) in self.in_archives.get().into_iter().flatten() {
+        let listed = self.in_archives.get().map_or(&[][..], Vec::as_slice);
+        let mut inside: HashMap<String, Vec<&str>> = HashMap::new();
+        for (folder, archive, member, ..) in listed {
+            let container = format!("{folder}/romfs/{archive}");
+            inside.entry(container).or_default().push(member);
+        }
+        let changed_in: HashMap<&String, HashSet<String>> = inside
+            .iter()
+            .map(|(container, names)| (container, self.changed_inside(container, names)))
+            .collect();
+        for (folder, archive, member, size, named) in listed {
             let rel = format!("{archive}{IN_ARCHIVE}{member}");
             let path = format!("{folder}/romfs/{rel}");
             let container = format!("{folder}/romfs/{archive}");
             let changed = changed_in
-                .entry(container)
-                .or_insert_with_key(|c| self.changed_inside(c))
-                .contains(member);
+                .get(&container)
+                .is_some_and(|c| c.contains(member));
             let named = format!("{archive}{IN_ARCHIVE}{named}");
             out.push(TextEntry {
                 class: self.profile.class_of(&named).cloned(),
@@ -301,7 +311,8 @@ impl TextProject {
         self.in_archives.get().is_some()
     }
 
-    /// The text files inside the project's archives.
+    /// The text files inside the project's archives (DARC, SARC and NARC files, packed or not,
+    /// and the archives inside them at any depth; a GARC's members come from the file tree).
     fn archive_members(&self) -> &[Member] {
         self.in_archives.get_or_init(|| {
             let mut out = Vec::new();
@@ -317,42 +328,55 @@ impl TextProject {
                     let Ok(bytes) = read_bounded(&romfs.join(&rel), MAX_ARCHIVE) else {
                         continue;
                     };
-                    let Some(archive) = archive_of(bytes) else {
+                    let Ok(top) = members::top_plain(&rel, bytes) else {
                         continue;
                     };
-                    for f in darc::files(&archive).unwrap_or_default() {
-                        let ext = if listed_ext(&f.path) {
+                    members::walk_in(&rel, &top, &mut |at, bytes| {
+                        let member = &at[rel.len() + IN_ARCHIVE.len()..];
+                        let name = member.rsplit(IN_ARCHIVE).next().unwrap_or(member);
+                        let ext = if listed_ext(name) {
                             None
                         } else {
-                            match content_ext(&archive[f.offset..]) {
+                            match content_ext(bytes) {
                                 Some(ext) => Some(ext),
-                                None => continue,
+                                None => return true,
                             }
                         };
-                        let named = with_ext(&f.path, ext);
-                        out.push((folder.clone(), rel.clone(), f.path, f.size as u64, named));
-                    }
+                        let named = with_ext(member, ext);
+                        let size = bytes.len() as u64;
+                        out.push((folder.clone(), rel.clone(), member.to_string(), size, named));
+                        true
+                    });
                 }
             }
             out
         })
     }
 
-    /// The files inside the archive `container` that differ from its original. It takes unpacking
-    /// the archive twice, so a listing asks once per archive.
-    fn changed_inside(&self, container: &str) -> HashSet<String> {
-        let backup = self.root.join(ORIGINALS).join(container);
-        if !backup.is_file() {
+    /// Which of `names` (members of the archive `container`, at any depth) differ from its one
+    /// original. It takes unpacking the archive twice, so a listing asks once per archive.
+    fn changed_inside(&self, container: &str, names: &[&str]) -> HashSet<String> {
+        let Ok(Some(backup)) = members::first_original(&self.root, container) else {
             return HashSet::new();
-        }
+        };
         let unpacked = |file: &Path| self.unpacked(file, container).ok();
         let (then, now) = (unpacked(&backup), unpacked(&self.root.join(container)));
-        let (then, now) = (contents(then.as_deref()), contents(now.as_deref()));
-        then.keys()
-            .chain(now.keys())
-            .filter(|name| then.get(*name) != now.get(*name))
-            .cloned()
+        let read = |top: &Option<Arc<Vec<u8>>>, at: &str| {
+            top.as_ref().and_then(|t| members::read_in(at, t).ok())
+        };
+        names
+            .iter()
+            .filter(|name| {
+                let at = format!("{container}{IN_ARCHIVE}{name}");
+                read(&then, &at) != read(&now, &at)
+            })
+            .map(|name| name.to_string())
             .collect()
+    }
+
+    /// Whether the member at `path` is a text file by its content alone: a numbered member.
+    fn by_content(&self, path: &str) -> bool {
+        numbered(path) && members::is_member(&self.root, path)
     }
 
     fn differs_from_original(&self, path: &str) -> bool {
@@ -394,8 +418,8 @@ impl TextProject {
             .iter()
             .find_map(|folder| path.strip_prefix(folder.as_str())?.strip_prefix("/romfs/"))
             .ok_or_else(refuse)?;
-        // a GARC member has no name: its content says what it is (see `read`)
-        if members::is_member(&self.root, path) {
+        // a numbered member has no name: its content says what it is (see `read`)
+        if self.by_content(path) {
             return Ok(rel);
         }
         // what the content says it is, for a file under another name
@@ -414,8 +438,8 @@ impl TextProject {
     fn read(&self, path: &str) -> Result<Vec<u8>, TextError> {
         self.romfs_of(path)?;
         let bytes = self.bytes_at(&self.root, path)?;
-        // a GARC member is messages or a flow only by its content
-        if members::is_member(&self.root, path)
+        // a numbered member is messages or a flow only by its content
+        if self.by_content(path)
             && !(bytes.starts_with(b"MsgStdBn") || bytes.starts_with(b"MsgFlwBn"))
         {
             return Err(TextError::NotText(path.to_string()));
@@ -437,8 +461,9 @@ impl TextProject {
         {
             return Ok(last.bytes.clone());
         }
-        let bytes = archive_of(read_bounded(full, MAX_ARCHIVE)?)
-            .ok_or_else(|| TextError::NotText(path.to_string()))?;
+        let top = split_member(path).0;
+        let bytes = members::top_plain(top, read_bounded(full, MAX_ARCHIVE)?)
+            .map_err(|_| TextError::NotText(path.to_string()))?;
         #[cfg(test)]
         self.unpacks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -458,11 +483,13 @@ impl TextProject {
         Ok(bytes)
     }
 
-    /// The bytes of `path` below `base`: the project, or where its originals are kept.
+    /// The bytes of `path` below `base`: the project, or where its originals are kept. A member
+    /// is read from its archive kept unpacked ([`Self::unpacked`]); one of a file larger than
+    /// that keeps is read in place.
     fn bytes_at(&self, base: &Path, path: &str) -> Result<Vec<u8>, TextError> {
         let (container, member) = split_member(path);
         let full = self.inside(&base.join(container), path)?;
-        if members::is_member(&self.root, path) {
+        if member.is_some() && std::fs::metadata(&full).is_ok_and(|m| m.len() > MAX_ARCHIVE) {
             return Ok(members::read(base, path)?);
         }
         match member {
@@ -475,9 +502,14 @@ impl TextProject {
                 lz11::decompress(&bytes)
                     .map_err(|e| TextError::format("packed file", e.to_string()))
             }
-            Some(member) => {
+            Some(_) => {
                 let archive = self.unpacked(&full, path)?;
-                member_of(&archive, member).map_err(|_| TextError::NotText(path.to_string()))
+                members::read_in(path, &archive).map_err(|e| match e {
+                    citrustool_archive::ArchiveError::Missing(_) => {
+                        TextError::NotText(path.to_string())
+                    }
+                    e => e.into(),
+                })
             }
         }
     }
@@ -511,17 +543,18 @@ impl TextProject {
 
     fn original_bytes(&self, path: &str) -> Result<Option<Vec<u8>>, TextError> {
         self.romfs_of(path)?;
-        // a GARC member's original is kept with the whole archive, for every tool
-        let base = if members::is_member(&self.root, path) {
-            self.root.join(members::ORIGINALS)
-        } else {
-            self.root.join(ORIGINALS)
+        let (container, member) = split_member(path);
+        // a member's is its archive's one original, wherever a tool kept it
+        let backup = match member {
+            Some(_) => members::first_original(&self.root, container)?,
+            None => Some(self.inside(&self.root.join(ORIGINALS).join(path), path)?),
         };
-        let backup = self.inside(&base.join(split_member(path).0), path)?;
-        if !backup.is_file() {
+        let Some(backup) = backup.filter(|b| b.is_file()) else {
             return Ok(None);
-        }
-        self.bytes_at(&base, path).map(Some)
+        };
+        let levels = container.split('/').count();
+        let base = backup.ancestors().nth(levels).unwrap_or(&self.root);
+        self.bytes_at(base, path).map(Some)
     }
 
     /// The colours of the project's first MSBP (empty without one, or when it cannot be read): a
@@ -649,42 +682,57 @@ impl TextProject {
     /// keeps the original.
     fn write_file(&self, path: &str, bytes: &[u8]) -> Result<(), TextError> {
         self.read(path)?;
-        let (container, member) = split_member(path);
-        if members::is_member(&self.root, path) {
-            self.inside(&self.root.join(container), path)?;
-            self.inside(&self.root.join(members::ORIGINALS).join(container), path)?;
-            if bytes.len() as u64 > MAX_TEXT_FILE {
-                return Err(TextError::Project(format!(
-                    "{path} would be larger than 32 MiB"
-                )));
-            }
-            members::write(&self.root, path, bytes)?;
-            return Ok(());
-        }
-        let target = self.inside(&self.root.join(container), path)?;
-        let current = read_bounded(&target, MAX_ARCHIVE)?;
-        let backup = self.inside(&self.root.join(ORIGINALS).join(container), path)?;
-        if members::original_of(&self.root, container, &[ORIGINALS])?.is_none() {
-            write(&backup, &current, false)?;
-        }
         // what could not be read again must not be written
         if bytes.len() as u64 > MAX_TEXT_FILE {
             return Err(TextError::Project(format!(
                 "{path} would be larger than 32 MiB"
             )));
         }
-        let new = match member {
-            // packed again with its codec; unchanged, its very bytes
-            None if packed_text(&current) => lz11::repack(&current, bytes.to_vec()),
-            None => bytes.to_vec(),
-            Some(member) => with_member(&current, member, bytes, path)?,
-        };
-        if new.len() as u64 > MAX_ARCHIVE {
-            return Err(TextError::Project(format!(
-                "{container} would be larger than 64 MiB"
-            )));
+        let (container, member) = split_member(path);
+        let target = self.inside(&self.root.join(container), path)?;
+        if member.is_some() {
+            self.inside(&self.root.join(members::ORIGINALS).join(container), path)?;
+            let own = self.keep_darc(container, &target, path)?;
+            let done = members::write(&self.root, path, bytes);
+            // a backup made for a write that changed nothing is no original
+            if let Some(own) = own.filter(|_| !matches!(done, Ok(true))) {
+                let _ = std::fs::remove_file(own);
+            }
+            done?;
+            return Ok(());
         }
+        let current = read_bounded(&target, MAX_ARCHIVE)?;
+        let backup = self.inside(&self.root.join(ORIGINALS).join(container), path)?;
+        if members::first_original(&self.root, container)?.is_none() {
+            write(&backup, &current, false)?;
+        }
+        let new = if packed_text(&current) {
+            // packed again with its codec; unchanged, its very bytes
+            lz11::repack(&current, bytes.to_vec())
+        } else {
+            bytes.to_vec()
+        };
         write(&target, &new, true)
+    }
+
+    /// Before the first change of a member of the DARC `container` (at `target`): the file kept
+    /// whole under this tool's [`ORIGINALS`], where Text has always kept a DARC (other
+    /// containers are kept by [`members::write`] under [`members::ORIGINALS`]). The backup made
+    /// here, if any; none when the file is kept somewhere already.
+    fn keep_darc(
+        &self,
+        container: &str,
+        target: &Path,
+        path: &str,
+    ) -> Result<Option<PathBuf>, TextError> {
+        let darc = members::list(&self.root, container)
+            .is_ok_and(|(kind, _)| kind == container::Kind::Darc);
+        if !darc || members::first_original(&self.root, container)?.is_some() {
+            return Ok(None);
+        }
+        let backup = self.inside(&self.root.join(ORIGINALS).join(container), path)?;
+        write(&backup, &read_bounded(target, MAX_ARCHIVE)?, false)?;
+        Ok(Some(backup))
     }
 
     /// The plain text files: loose `.txt`, and packed XML. This looks into each packed file's head.
@@ -830,55 +878,31 @@ impl TextProject {
                 return Ok(true);
             }
         }
-        if members::is_member(&self.root, path) {
+        let (container, member) = split_member(path);
+        if member.is_some() {
             self.romfs_of(path)?;
-            let container = split_member(path).0;
-            self.inside(&self.root.join(container), path)?;
+            let target = self.inside(&self.root.join(container), path)?;
             self.inside(&self.root.join(members::ORIGINALS).join(container), path)?;
-            return Ok(members::restore(&self.root, path)?);
+            if members::is_member(&self.root, path) {
+                return Ok(members::restore(&self.root, path)?);
+            }
+            // an archive that no longer reads as one goes back whole, whatever else was
+            // changed in it
+            let Some(backup) = members::first_original(&self.root, container)? else {
+                return Ok(false);
+            };
+            std::fs::rename(&backup, &target).map_err(|source| TextError::Io {
+                path: backup,
+                source,
+            })?;
+            return Ok(true);
         }
         let Some(original) = self.original_bytes(path)? else {
             return Ok(false);
         };
-        let (container, member) = split_member(path);
         let target = self.inside(&self.root.join(container), path)?;
         let backup = self.root.join(ORIGINALS).join(container);
-        if let Some(member) = member {
-            let then = read_bounded(&backup, MAX_ARCHIVE)?;
-            // an archive that cannot be read goes back whole, whatever else was changed in it
-            let current = read_bounded(&target, MAX_ARCHIVE).ok();
-            let Some(new) = current.and_then(|c| with_member(&c, member, &original, path).ok())
-            else {
-                write(&target, &then, true)?;
-                std::fs::remove_file(&backup).map_err(|source| TextError::Io {
-                    path: backup,
-                    source,
-                })?;
-                return Ok(true);
-            };
-            // others inside may be changed still: then the archive's original stays
-            let (a, b) = (archive_of(new.clone()), archive_of(then.clone()));
-            let same = |a: &Option<Vec<u8>>, b: &Option<Vec<u8>>| match (a, b) {
-                (Some(a), Some(b)) => {
-                    let list = |x: &[u8]| {
-                        darc::files(x).map(|f| {
-                            f.into_iter()
-                                .map(|m| (m.path, x[m.offset..m.offset + m.size].to_vec()))
-                                .collect::<Vec<_>>()
-                        })
-                    };
-                    list(a).ok() == list(b).ok()
-                }
-                _ => false,
-            };
-            if !same(&a, &b) {
-                write(&target, &new, true)?;
-                return Ok(true);
-            }
-            write(&target, &then, true)?;
-        } else {
-            write(&target, &original, true)?;
-        }
+        write(&target, &original, true)?;
         std::fs::remove_file(&backup).map_err(|source| TextError::Io {
             path: backup,
             source,
@@ -927,7 +951,7 @@ impl TextProject {
     /// extension is no text file's (`Message/a.dat` holding an MSBT is `Message/a.dat.msbt`). A
     /// GARC member says what it is by its content elsewhere.
     fn named(&self, path: &str) -> String {
-        if listed_ext(path) || members::is_member(&self.root, path) {
+        if listed_ext(path) || self.by_content(path) {
             return path.to_string();
         }
         let (container, member) = split_member(path);
@@ -954,54 +978,6 @@ impl TextProject {
 }
 
 /// Some(true) for a UMSBT, Some(false) for an MSBT, None otherwise.
-/// The bytes of a file inside an archive.
-fn member_of(archive: &[u8], member: &str) -> Result<Vec<u8>, TextureError> {
-    let f = darc::files(archive)?
-        .into_iter()
-        .find(|f| f.path == member)
-        .ok_or_else(|| TextureError::NotTexture(member.to_string()))?;
-    Ok(archive[f.offset..f.offset + f.size].to_vec())
-}
-
-/// The files inside an archive, by name; nothing for one that cannot be read.
-fn contents(archive: Option<&Vec<u8>>) -> HashMap<String, &[u8]> {
-    archive.map_or_else(HashMap::new, |a| {
-        darc::files(a)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|f| (f.path, &a[f.offset..f.offset + f.size]))
-            .collect()
-    })
-}
-
-/// An archive as on disk with one file changed, packed again if it was.
-fn with_member(
-    current: &[u8],
-    member: &str,
-    data: &[u8],
-    path: &str,
-) -> Result<Vec<u8>, TextError> {
-    let refuse = || TextError::NotText(path.to_string());
-    let packed = !current.starts_with(b"darc");
-    let archive = archive_of(current.to_vec()).ok_or_else(refuse)?;
-    let file = darc::files(&archive)
-        .map_err(|_| refuse())?
-        .into_iter()
-        .find(|f| f.path == member)
-        .ok_or_else(refuse)?;
-    let new = darc::resized(&archive, &file, data).map_err(|_| refuse())?;
-    if new.len() as u64 > MAX_ARCHIVE {
-        return Err(TextError::Project(format!(
-            "{path}: the archive would be larger than 64 MiB unpacked"
-        )));
-    }
-    Ok(if packed {
-        lz11::repack(current, new)
-    } else {
-        new
-    })
-}
-
 /// Whether a path names a plain text file: `.txt`, or a packed file that holds XML.
 fn is_plain_name(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
