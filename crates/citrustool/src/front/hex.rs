@@ -200,6 +200,10 @@ pub fn restore(root: &Path, path: &str) -> Result<bool> {
             }
             dir = d.parent();
         }
+    } else if let Some(other) = members::tool_original(root, path)? {
+        // another tool kept the one original: putting it back undoes its changes too
+        members::put_back(root, path, &other)?;
+        return Ok(true);
     }
     Ok(members::restore_archive(root, path)? || own)
 }
@@ -207,9 +211,7 @@ pub fn restore(root: &Path, path: &str) -> Result<bool> {
 /// [`restore`], said as every tool says a restore: the other tool keeping an original is
 /// asked after the restore, which may have put that original back too.
 pub fn restore_said(root: &Path, path: &str) -> Result<String> {
-    let restored = restore(root, path)?;
-    let also = super::other_original(root, path, "the hex editor");
-    Ok(super::restore_line(path, restored, also))
+    super::restore_said_by(root, path, "the hex editor", || restore(root, path))
 }
 
 #[cfg(test)]
@@ -378,6 +380,30 @@ mod tests {
             !dir.path().join(ORIGINALS).join(file).exists(),
             "one original"
         );
+    }
+
+    #[test]
+    fn a_restore_puts_back_the_original_another_tool_kept_and_says_so() {
+        let dir = project();
+        let other = dir
+            .path()
+            .join(citrustool_texture::project::ORIGINALS)
+            .join(FILE);
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, [0u8, 1, 2, 3, 4]).unwrap();
+        assert!(save(dir.path(), FILE, 0, &[9]).unwrap());
+        assert!(
+            !dir.path().join(ORIGINALS).join(FILE).exists(),
+            "one original"
+        );
+        let line = restore_said(dir.path(), FILE).unwrap();
+        assert!(line.contains("CitrusTool-Texture"), "{line}");
+        assert!(line.contains("undone"), "{line}");
+        assert_eq!(
+            std::fs::read(dir.path().join(FILE)).unwrap(),
+            [0u8, 1, 2, 3, 4]
+        );
+        assert!(!other.exists());
     }
 
     #[test]

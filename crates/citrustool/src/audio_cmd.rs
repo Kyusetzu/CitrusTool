@@ -14,7 +14,6 @@ use citrustool_audio::project::{Others, Placement, Target};
 use crate::front::audio::{
     export_summary, holder_word, import_summary, open, parse_range, tracks_line,
 };
-use crate::front::restore_line;
 use crate::front::text::count;
 
 fn print(text: String) -> Result<()> {
@@ -245,10 +244,12 @@ pub fn run_replace(dir: &Path, item: &str, source: Option<&Path>, flags: &EditFl
 /// Puts a changed file back.
 pub fn restore_audio(dir: &Path, file: &str) -> Result<String> {
     let project = open(dir)?;
-    let restored = project.restore(file)?;
-    // asked after the restore, which may have put that tool's original back too
-    let also = crate::front::other_original(dir, file, "CitrusTool-Audio");
-    Ok(restore_line(file, restored, also))
+    Ok(crate::front::restore_said_by(
+        dir,
+        file,
+        "CitrusTool-Audio",
+        || project.restore(file),
+    )?)
 }
 
 pub fn run_restore(dir: &Path, file: &str) -> Result<()> {

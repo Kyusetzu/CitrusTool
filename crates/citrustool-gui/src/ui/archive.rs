@@ -1138,6 +1138,37 @@ mod tests {
         assert!(get(&h, "0059").accesskit_node().is_focused());
     }
 
+    /// The members of a SARC reach the tools from the file tree's kinds: no tool walks the
+    /// container while the project loads.
+    #[test]
+    fn sarc_members_reach_their_tools_from_the_tree() {
+        use citrustool_texture::pica::Format;
+        let image = citrustool_texture::testing::clim_bytes(8, 8, Format::Rgba4);
+        let model = citrustool_model::testing::cgfx_model();
+        let sarc = citrustool_archive::testing::sarc_bytes(
+            false,
+            0x80,
+            &[("timg/i.bclim", &image), ("m.bcres", &model)],
+        );
+        let f = garc_fixture(&sarc);
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        let view = h.state().files.as_ref().unwrap();
+        assert!(
+            view.texture_files.contains(&at("timg/i.bclim")),
+            "{:?}",
+            view.texture_files
+        );
+        assert!(
+            view.model_files.contains(&at("m.bcres")),
+            "{:?}",
+            view.model_files
+        );
+        assert_eq!(view.own_files.0, 0, "the tools listed no member themselves");
+        assert_eq!(view.own_files.2, 0);
+    }
+
     /// Every kind routed to a tool opens there: no "cannot be read", not the hex editor.
     #[test]
     fn every_routed_kind_opens_in_its_tool() {

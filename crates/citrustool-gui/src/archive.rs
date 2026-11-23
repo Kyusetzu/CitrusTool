@@ -41,8 +41,18 @@ pub fn read_entries(
     path: &str,
     old: &[FileNode],
 ) -> Result<Arrived, String> {
-    let (mut nodes, read) = citrustool::front::archives::expand(project, path, &Cancel::default())
-        .map_err(|e| format!("{e:#}"))?;
+    read_entries_until(project, path, old, &Cancel::default())
+}
+
+/// [`read_entries`], stopping once `cancel` says so.
+fn read_entries_until(
+    project: &std::path::Path,
+    path: &str,
+    old: &[FileNode],
+    cancel: &Cancel,
+) -> Result<Arrived, String> {
+    let (mut nodes, read) =
+        citrustool::front::archives::expand(project, path, cancel).map_err(|e| format!("{e:#}"))?;
     let changed: BTreeSet<&str> = old
         .iter()
         .filter(|n| n.state != FileState::Unchanged)
@@ -75,6 +85,63 @@ pub fn read_entries(
         problem,
         key,
     })
+}
+
+/// The kinds of the members of every container of `tree` but a GARC (whose entries are read when
+/// it is unfolded: it can hold thousands), read by the core kind pass and kept in its cache (a
+/// fresh cache is taken as it is): the tools take those members by their kinds ([`route`])
+/// instead of each walking the containers. Stops once `cancel` says so. The containers read,
+/// their problems and their cache keys, as [`read_again`] gives them.
+pub fn read_containers(
+    project: &std::path::Path,
+    tree: &mut [FileNode],
+    cancel: &Cancel,
+) -> (
+    BTreeSet<String>,
+    BTreeMap<String, String>,
+    BTreeMap<String, KindsKey>,
+) {
+    let paths: Vec<String> = flatten_all(tree)
+        .into_iter()
+        .filter(|(n, inside)| {
+            !inside
+                && citrustool::front::files::is_container(n)
+                && !citrustool::front::files::is_garc(n)
+        })
+        .map(|(n, _)| n.path.clone())
+        .collect();
+    let (mut done, mut problems, mut keys) = (BTreeSet::new(), BTreeMap::new(), BTreeMap::new());
+    for path in paths {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if citrustool::front::archives::fresh(project, &path) {
+            done.insert(path.clone());
+            if let Some(key) = kinds_key(project, &path) {
+                keys.insert(path, key);
+            }
+            continue;
+        }
+        let Some(node) = find_mut(tree, &path) else {
+            continue;
+        };
+        match read_entries_until(project, &path, &node.children, cancel) {
+            Ok(arrived) => {
+                citrustool::front::files::set_entries(node, arrived.nodes);
+                if let Some(why) = arrived.problem {
+                    problems.insert(path.clone(), why);
+                }
+                if let Some(key) = arrived.key {
+                    keys.insert(path.clone(), key);
+                }
+                done.insert(path);
+            }
+            Err(why) => {
+                problems.insert(path, why);
+            }
+        }
+    }
+    (done, problems, keys)
 }
 
 /// The tool sets of `view` take the entries of every archive in `tree` by what they hold, as the

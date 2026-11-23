@@ -1519,30 +1519,46 @@ impl GuiState {
                     if cancel.is_cancelled() {
                         return Err(citrus_core::extract::ExtractError::Cancelled.into());
                     }
-                    let (kinds_read, archive_problems, kinds_keys) =
+                    let (mut kinds_read, mut archive_problems, mut kinds_keys) =
                         crate::archive::read_again(&project, &mut tree, &kinds_read);
+                    let (read, problems, keys) =
+                        crate::archive::read_containers(&project, &mut tree, cancel);
+                    if cancel.is_cancelled() {
+                        return Err(citrus_core::extract::ExtractError::Cancelled.into());
+                    }
+                    kinds_read.extend(read);
+                    archive_problems.extend(problems);
+                    kinds_keys.extend(keys);
                     let archives = citrustool::front::files::flatten(&tree)
                         .into_iter()
                         .filter(|n| citrustool::front::files::is_garc(n))
                         .map(|n| n.path.clone())
                         .collect();
+                    // the tools list their own files; the members inside containers come from
+                    // the tree, by the kinds it has for them (see `archive::route` below)
                     let textures = citrustool_texture::project::TextureProject::open(&project);
                     let texture_files = textures
                         .as_ref()
-                        .map(|t| t.files().into_iter().map(|f| f.path).collect())
+                        .map(|t| t.loose_files().into_iter().map(|f| f.path).collect())
                         .unwrap_or_default();
+                    if cancel.is_cancelled() {
+                        return Err(citrus_core::extract::ExtractError::Cancelled.into());
+                    }
                     let layout_files = textures
                         .as_ref()
                         .map(|t| t.layout_files().into_iter().map(|f| f.path).collect())
                         .unwrap_or_default();
                     let audio_files = citrustool_audio::project::AudioProject::open(&project)
-                        .map(|a| a.files().into_iter().map(|f| f.path).collect())
+                        .map(|a| a.loose_files().into_iter().map(|f| f.path).collect())
                         .unwrap_or_default();
                     let models = citrustool_model::project::ModelProject::open(&project);
                     let model_files = models
                         .as_ref()
-                        .map(|m| m.files().into_iter().collect())
+                        .map(|m| m.loose_files().into_iter().collect())
                         .unwrap_or_default();
+                    if cancel.is_cancelled() {
+                        return Err(citrus_core::extract::ExtractError::Cancelled.into());
+                    }
                     let support_files = models
                         .as_ref()
                         .map(|m| m.support_files().into_iter().collect())
@@ -1578,6 +1594,7 @@ impl GuiState {
                         model_files,
                         support_files,
                         plain_files: citrustool_text::project::TextProject::open(&project, None)
+                            .map(|t| t.leave_nested_to_tree())
                             .map(|t| t.plain_files().into_iter().collect())
                             .unwrap_or_default(),
                         changes,

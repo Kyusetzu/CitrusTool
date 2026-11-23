@@ -764,7 +764,10 @@ impl ExpertView {
 
 impl TextPane {
     pub fn open(project: &Path) -> Result<TextPane, String> {
-        let text = citrustool::front::text::open(project).map_err(|e| e.to_string())?;
+        // the members of SARC and NARC files come from the file tree, by their kinds
+        let text = citrustool::front::text::open(project)
+            .map_err(|e| e.to_string())?
+            .leave_nested_to_tree();
         let mut pane = TextPane {
             project: project.to_path_buf(),
             text,

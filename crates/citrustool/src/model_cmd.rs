@@ -19,7 +19,6 @@ use citrustool_model::render::{
 use citrustool_model::scene::Model;
 
 use crate::front::model::{batch_summary, describe, export_summary, facts, import_summary};
-use crate::front::restore_line;
 use crate::front::text::count;
 
 fn print(text: String) -> Result<()> {
@@ -475,10 +474,12 @@ pub fn run_import(
 /// Puts a changed file back.
 pub fn restore_model(dir: &Path, file: &str) -> Result<String> {
     let project = ModelProject::open(dir)?;
-    let restored = project.restore(file)?;
-    // asked after the restore, which may have put that tool's original back too
-    let also = crate::front::other_original(dir, file, "CitrusTool-Model");
-    Ok(restore_line(file, restored, also))
+    Ok(crate::front::restore_said_by(
+        dir,
+        file,
+        "CitrusTool-Model",
+        || project.restore(file),
+    )?)
 }
 
 pub fn run_restore(dir: &Path, file: &str) -> Result<()> {

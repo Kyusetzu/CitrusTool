@@ -1350,16 +1350,13 @@ impl LayoutPane {
             return;
         };
         self.wrote = true;
-        let restored = self.textures.restore(&path);
-        // asked after the restore, which may have put that tool's original back too
-        let also =
-            citrustool::front::other_original(&self.textures.root, &path, "CitrusTool-Texture");
-        let status = match restored {
-            Ok(done) => Status::Info(
-                citrustool::front::restore_line(&path, done, also)
-                    .trim()
-                    .to_string(),
-            ),
+        let textures = &self.textures;
+        let said =
+            citrustool::front::restore_said_by(&textures.root, &path, "CitrusTool-Texture", || {
+                textures.restore(&path)
+            });
+        let status = match said {
+            Ok(line) => Status::Info(line.trim().to_string()),
             Err(err) => Status::Error(format!("Not restored: {err}")),
         };
         if let Some(open) = self.open.as_mut() {

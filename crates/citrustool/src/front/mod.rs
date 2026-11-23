@@ -17,9 +17,8 @@ pub fn restore_line(file: &str, restored: bool, also: Option<&str>) -> String {
     }
 }
 
-/// Which other tool changed the file too and keeps an original of its own: a banner goes through
-/// three of them, a model file through two.
-pub fn other_original(root: &std::path::Path, file: &str, own: &str) -> Option<&'static str> {
+/// The tools that keep originals, and where.
+fn keepers() -> [(&'static str, &'static str); 6] {
     [
         ("CitrusTool-Texture", citrustool_texture::project::ORIGINALS),
         ("CitrusTool-Model", citrustool_model::project::ORIGINALS),
@@ -28,9 +27,43 @@ pub fn other_original(root: &std::path::Path, file: &str, own: &str) -> Option<&
         ("the hex editor", hex::ORIGINALS),
         (undo::GARC_MEMBERS, citrustool_archive::members::ORIGINALS),
     ]
-    .into_iter()
-    .find(|(tool, originals)| *tool != own && root.join(originals).join(file).is_file())
-    .map(|(tool, _)| tool)
+}
+
+/// Which other tool changed the file too and keeps an original of its own: a banner goes through
+/// three of them, a model file through two.
+pub fn other_original(root: &std::path::Path, file: &str, own: &str) -> Option<&'static str> {
+    keepers()
+        .into_iter()
+        .find(|(tool, originals)| *tool != own && root.join(originals).join(file).is_file())
+        .map(|(tool, _)| tool)
+}
+
+/// What a tool's `restore` of `file` (by the tool `own`) says: [`restore_line`], or, when the tool
+/// kept no original of its own and put back the one another tool kept as a whole-file backup,
+/// that this undid that tool's changes too.
+pub fn restore_said_by<E>(
+    root: &std::path::Path,
+    file: &str,
+    own: &str,
+    restore: impl FnOnce() -> Result<bool, E>,
+) -> Result<String, E> {
+    let kept_here = keepers()
+        .into_iter()
+        .any(|(tool, originals)| tool == own && root.join(originals).join(file).is_file());
+    // an archive's original from member changes goes back with a whole restore, as it always did
+    let before =
+        other_original(root, file, own).filter(|tool| !kept_here && *tool != undo::GARC_MEMBERS);
+    let restored = restore()?;
+    let also = other_original(root, file, own);
+    Ok(
+        match before.filter(|tool| restored && also != Some(*tool)) {
+            Some(tool) => format!(
+                "restored {file} as unpacked from the original {} kept: its changes are undone too\n",
+                undo::display_name(tool)
+            ),
+            None => restore_line(file, restored, also),
+        },
+    )
 }
 
 pub mod actions;

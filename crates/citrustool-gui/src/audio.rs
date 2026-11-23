@@ -960,15 +960,13 @@ impl AudioPane {
             return;
         };
         self.wrote = true;
-        let restored = self.audio.restore(&path);
-        // asked after the restore, which may have put that tool's original back too
-        let also = citrustool::front::other_original(&self.project, &path, "CitrusTool-Audio");
-        self.status = Some(match restored {
-            Ok(done) => Status::Info(
-                citrustool::front::restore_line(&path, done, also)
-                    .trim()
-                    .to_string(),
-            ),
+        let audio = &self.audio;
+        let said =
+            citrustool::front::restore_said_by(&self.project, &path, "CitrusTool-Audio", || {
+                audio.restore(&path)
+            });
+        self.status = Some(match said {
+            Ok(line) => Status::Info(line.trim().to_string()),
             Err(err) => Status::Error(format!("Not restored: {err}")),
         });
         self.reload();
@@ -1085,7 +1083,7 @@ pub fn stream_users(project: &std::path::Path) -> StreamUsers {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for file in audio.files() {
+    for file in audio.loose_files() {
         if file.holder != Holder::Archive {
             continue;
         }

@@ -80,11 +80,7 @@ fn restore_through(project: &Path, file: &str, tool: &str) -> anyhow::Result<Str
             let also = other_original(project, file, tool);
             Ok(super::restore_line(file, restored, also))
         }
-        _ => {
-            let restored = super::hex::restore(project, file)?;
-            let also = other_original(project, file, tool);
-            Ok(super::restore_line(file, restored, also))
-        }
+        _ => super::hex::restore_said(project, file),
     }
 }
 
@@ -154,6 +150,71 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         dir
+    }
+
+    /// An old Tomodachi-style address (an LZ11-packed DARC, `_LZ.bin`): its kinds, its undo
+    /// entry and its restore are as before members took DARCs over.
+    #[test]
+    fn a_packed_darc_member_edit_undoes_as_before() {
+        use citrustool_text::lms::Token;
+        let file = "0000/romfs/msg/talk_LZ.bin";
+        let darc = citrustool_texture::testing::darc_bytes(&[
+            (
+                "message/a.msbt",
+                citrustool_text::testing::msbt_bytes(&[("1", "Hello")]),
+            ),
+            (
+                "message/b.msbt",
+                citrustool_text::testing::msbt_bytes(&[("2", "World")]),
+            ),
+        ]);
+        let packed = citrustool_texture::lz11::compress(&darc);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("citrus.toml"), MANIFEST).unwrap();
+        put(root, Path::new(file), &packed);
+        let cancel = citrus_core::output::Cancel::default();
+        let kinds = |root: &Path| {
+            let (nodes, _) = crate::front::archives::expand(root, file, &cancel).unwrap();
+            nodes
+                .iter()
+                .map(|n| (n.path.clone(), n.kind.as_ref().map(|k| k.format)))
+                .collect::<Vec<_>>()
+        };
+        let before = kinds(root);
+        assert_eq!(before.len(), 2, "{before:?}");
+        assert!(
+            crate::front::archives::fresh(root, file),
+            "the kinds are cached"
+        );
+        // the edit, as the text view saves it
+        let text = citrustool_text::project::TextProject::open(root, None).unwrap();
+        let path = format!("{file}::message/a.msbt");
+        let mut msg = text.load(&path).unwrap();
+        msg.parts[0].messages[0].set_tokens(vec![Token::Text("Changed".into())]);
+        text.save(&path, &msg).unwrap();
+        // the undo entry: the whole file, kept by CitrusTool-Text where it always was
+        assert_eq!(undo_owner(root, file), Some("CitrusTool-Text"));
+        assert_eq!(
+            std::fs::read(root.join(citrustool_text::project::ORIGINALS).join(file)).unwrap(),
+            packed
+        );
+        assert!(
+            !root
+                .join(citrustool_archive::members::ORIGINALS)
+                .join(file)
+                .exists()
+        );
+        let line = undo_change(root, file).unwrap();
+        assert!(line.contains(file), "{line}");
+        assert_eq!(std::fs::read(root.join(file)).unwrap(), packed);
+        assert_eq!(undo_owner(root, file), None);
+        assert_eq!(kinds(root), before, "the same kinds");
+        // and the member's own restore (the editor's "Restore original") after a second edit
+        text.save(&path, &msg).unwrap();
+        assert!(text.restore_file(&path).unwrap());
+        assert_eq!(std::fs::read(root.join(file)).unwrap(), packed);
+        assert_eq!(undo_owner(root, file), None);
     }
 
     fn put(base: &Path, file: &Path, bytes: &[u8]) {

@@ -442,8 +442,16 @@ pub fn restore_text(
         .plain_files()
         .into_iter()
         .find(|p| p == file.trim_start_matches("./"));
+    // an archive whose messages Text changed is kept whole by Text: it goes back whole
+    let kept_archive = which.is_none()
+        && dir
+            .join(citrustool_text::project::ORIGINALS)
+            .join(file)
+            .is_file()
+        && citrustool_archive::members::list(dir, file).is_ok();
     let path = match (which, plain) {
         (None, Some(plain)) => plain,
+        _ if kept_archive => file.to_string(),
         _ => project.find(file)?,
     };
     match which {

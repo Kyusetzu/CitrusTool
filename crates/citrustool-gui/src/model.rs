@@ -1356,15 +1356,15 @@ impl ModelPane {
             return;
         };
         self.wrote = true;
-        let restored = self.models.restore(&open.path);
-        // asked after the restore, which may have put that tool's original back too
-        let also = citrustool::front::other_original(&self.project, &open.path, "CitrusTool-Model");
-        open.status = Some(match restored {
-            Ok(done) => Status::Info(
-                citrustool::front::restore_line(&open.path, done, also)
-                    .trim()
-                    .to_string(),
-            ),
+        let models = &self.models;
+        let said = citrustool::front::restore_said_by(
+            &self.project,
+            &open.path,
+            "CitrusTool-Model",
+            || models.restore(&open.path),
+        );
+        open.status = Some(match said {
+            Ok(line) => Status::Info(line.trim().to_string()),
             Err(e) => Status::Error(format!("Cannot put it back: {e}")),
         });
         open.edits = Edits::default();
