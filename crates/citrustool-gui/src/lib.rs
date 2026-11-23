@@ -4,6 +4,7 @@
 pub mod archive;
 pub mod audio;
 pub mod icon;
+pub mod icons;
 pub mod layout;
 pub mod look;
 pub mod model;

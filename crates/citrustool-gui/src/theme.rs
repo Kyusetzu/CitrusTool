@@ -220,8 +220,18 @@ pub fn input_selection(theme: Theme) -> egui::style::Selection {
     }
 }
 
-/// The named font family for medium-weight titles and buttons.
+/// The named font family for body text (Roboto Flex 400).
+pub const REGULAR: &str = "regular";
+/// The named font family for medium-weight titles and buttons (Roboto Flex 500).
 pub const MEDIUM: &str = "medium";
+/// The named font family for emphasis (Roboto Flex 600).
+pub const SEMIBOLD: &str = "semibold";
+/// The named font family for names and numbers that line up (egui's monospace).
+pub const MONO: &str = "mono";
+/// The named font family of the outlined Material Symbols (see [`crate::icons`]).
+pub const SYMBOLS: &str = "symbols";
+/// The named font family of the filled Material Symbols, for an active or selected state.
+pub const SYMBOLS_FILLED: &str = "symbols-filled";
 
 /// The egui style of `theme`: the palette, Material shapes and spacing, and the type scale.
 pub fn style(theme: Theme) -> egui::Style {
@@ -337,23 +347,71 @@ pub fn style(theme: Theme) -> egui::Style {
     style
 }
 
-/// Font definitions with the [`MEDIUM`] family (egui's proportional fonts, so the style works
-/// without system fonts); [`install`] puts the platform's UI face in front where it finds one.
+/// The embedded fonts: Roboto Flex at 400, 500 and 600 (SIL OFL) and Material Symbols Rounded
+/// outlined and filled (Apache 2.0), cut by `assets/fonts/cut.py`.
+const EMBEDDED: [(&str, &[u8]); 5] = [
+    (
+        "roboto-flex-400",
+        include_bytes!("../assets/fonts/RobotoFlex-Regular.ttf"),
+    ),
+    (
+        "roboto-flex-500",
+        include_bytes!("../assets/fonts/RobotoFlex-Medium.ttf"),
+    ),
+    (
+        "roboto-flex-600",
+        include_bytes!("../assets/fonts/RobotoFlex-SemiBold.ttf"),
+    ),
+    (
+        "symbols-outlined",
+        include_bytes!("../assets/fonts/MaterialSymbolsRounded-Outlined.ttf"),
+    ),
+    (
+        "symbols-filled",
+        include_bytes!("../assets/fonts/MaterialSymbolsRounded-Filled.ttf"),
+    ),
+];
+
+/// Font definitions without system fonts: Roboto Flex leads every text family with egui's own
+/// fonts behind it for the glyphs it lacks; the symbol families hold only their symbol font.
+/// [`install_fonts`] adds the platform's faces after Roboto Flex where it finds them.
 pub fn fonts() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
-    let proportional = fonts.families[&FontFamily::Proportional].clone();
+    for (name, bytes) in EMBEDDED {
+        fonts
+            .font_data
+            .insert(name.into(), egui::FontData::from_static(bytes).into());
+    }
+    let fallback = fonts.families[&FontFamily::Proportional].clone();
+    let led_by = |first: &str| {
+        std::iter::once(first.to_string())
+            .chain(fallback.iter().cloned())
+            .collect::<Vec<_>>()
+    };
+    let regular = led_by("roboto-flex-400");
     fonts
         .families
-        .insert(FontFamily::Name(MEDIUM.into()), proportional);
+        .insert(FontFamily::Proportional, regular.clone());
+    for (family, list) in [
+        (REGULAR, regular),
+        (MEDIUM, led_by("roboto-flex-500")),
+        (SEMIBOLD, led_by("roboto-flex-600")),
+        (MONO, fonts.families[&FontFamily::Monospace].clone()),
+        (SYMBOLS, vec!["symbols-outlined".into()]),
+        (SYMBOLS_FILLED, vec!["symbols-filled".into()]),
+    ] {
+        fonts.families.insert(FontFamily::Name(family.into()), list);
+    }
     fonts
 }
 
-/// Gives `ctx` the fonts the styles need (with the platform's UI face when `system_fonts`).
+/// Gives `ctx` the fonts the styles need (with the platform's faces as fallbacks when
+/// `system_fonts`).
 /// They apply from the next pass, so [`install_style`] follows once a pass has run.
 pub fn install_fonts(ctx: &egui::Context, system_fonts: bool) {
     let mut fonts = fonts();
     if system_fonts {
-        add_system_ui_font(&mut fonts);
+        add_system_fonts(&mut fonts);
     }
     ctx.set_fonts(fonts);
 }
@@ -366,21 +424,27 @@ pub fn install_style(ctx: &egui::Context, preference: ThemePreference) {
     ctx.set_theme(preference);
 }
 
-/// Puts the platform's UI face (regular for text, medium for titles and buttons) in front of
-/// egui's own fonts, which stay as the fallback for glyphs it lacks.
-fn add_system_ui_font(fonts: &mut egui::FontDefinitions) {
+/// Puts the platform's faces right after Roboto Flex, in front of egui's own fonts, as fallbacks
+/// for what Roboto Flex lacks: the UI face (regular for text, its heavier face for titles and
+/// emphasis) and a Japanese face for game text, which the monospace families get too.
+fn add_system_fonts(fonts: &mut egui::FontDefinitions) {
     use fontique::{
         Attributes, Collection, CollectionOptions, FontStyle, FontWeight, FontWidth, GenericFamily,
-        QueryFamily, QueryStatus, SourceCache,
+        QueryFamily, QueryStatus, Script, SourceCache,
     };
     let mut collection = Collection::new(CollectionOptions {
         shared: false,
         system_fonts: true,
     });
     let mut cache = SourceCache::default();
-    let mut find = |family: GenericFamily, weight: FontWeight| {
+    // the families the platform falls back to for Japanese (kana and kanji)
+    let japanese: Vec<QueryFamily<'static>> = collection
+        .fallback_families((Script::from_bytes(*b"Hira"), "ja"))
+        .map(QueryFamily::Id)
+        .collect();
+    let mut find = |families: &[QueryFamily<'_>], weight: FontWeight| {
         let mut query = collection.query(&mut cache);
-        query.set_families([QueryFamily::Generic(family)]);
+        query.set_families(families.iter().copied());
         query.set_attributes(Attributes::new(
             FontWidth::NORMAL,
             FontStyle::Normal,
@@ -401,13 +465,15 @@ fn add_system_ui_font(fonts: &mut egui::FontDefinitions) {
     )> = [GenericFamily::SystemUi, GenericFamily::SansSerif]
         .into_iter()
         .map(|family| {
+            let family = [QueryFamily::Generic(family)];
             (
-                find(family, FontWeight::NORMAL),
+                find(&family, FontWeight::NORMAL),
                 [FontWeight::MEDIUM, FontWeight::SEMI_BOLD, FontWeight::BOLD]
-                    .map(|weight| find(family, weight)),
+                    .map(|weight| find(&family, weight)),
             )
         })
         .collect();
+    let japanese = find(&japanese, FontWeight::NORMAL);
     // fonts are told apart by their file and index, without copying them
     let key = |font: &fontique::QueryFont| (font.blob.id(), font.index);
     let keys: Vec<_> = families
@@ -419,9 +485,6 @@ fn add_system_ui_font(fonts: &mut egui::FontDefinitions) {
             )
         })
         .collect();
-    let Some((regular_key, heavier_key)) = pick_faces(&keys) else {
-        return;
-    };
     let all: Vec<&fontique::QueryFont> = families
         .iter()
         .flat_map(|(regular, heavier)| regular.iter().chain(heavier.iter().flatten()))
@@ -431,27 +494,54 @@ fn add_system_ui_font(fonts: &mut egui::FontDefinitions) {
             .find(|font| key(font) == wanted)
             .map(|f| (*f).clone())
     };
-    let regular = face(regular_key);
-    let heavier = heavier_key.and_then(face);
-    let medium = FontFamily::Name(MEDIUM.into());
-    // without a heavier face, titles stay in the text face rather than egui's bundled one
-    let regular_families = if heavier.is_some() {
-        vec![FontFamily::Proportional]
-    } else {
-        vec![FontFamily::Proportional, medium.clone()]
+    let (regular, heavier) = match pick_faces(&keys) {
+        Some((regular, heavier)) => (face(regular), heavier.and_then(face)),
+        None => (None, None),
     };
+    // the Japanese face only where it adds a face the UI faces are not already
+    let japanese = japanese.filter(|j| {
+        [&regular, &heavier]
+            .into_iter()
+            .flatten()
+            .all(|f| key(f) != key(j))
+    });
+    let named = |name: &str| FontFamily::Name(name.into());
+    let text = [FontFamily::Proportional, named(REGULAR)];
+    let titles = [named(MEDIUM), named(SEMIBOLD)];
+    let mono = [FontFamily::Monospace, named(MONO)];
+    // without a heavier face, titles fall back to the text face rather than egui's bundled one
+    let regular_families: Vec<FontFamily> = if heavier.is_some() {
+        text.to_vec()
+    } else {
+        text.iter().chain(&titles).cloned().collect()
+    };
+    let everything: Vec<FontFamily> = text.iter().chain(&titles).chain(&mono).cloned().collect();
+    // in this order, each right after the families' lead font and the faces added before it
+    let mut added: Vec<(FontFamily, usize)> = Vec::new();
     for (name, font, families) in [
         ("system-ui", regular, regular_families),
-        ("system-ui-medium", heavier, vec![medium]),
+        ("system-ui-medium", heavier, titles.to_vec()),
+        ("system-japanese", japanese, everything),
     ] {
         let Some(font) = font else { continue };
         let mut data = egui::FontData::from_owned(font.blob.as_ref().to_vec());
         data.index = font.index;
         fonts.font_data.insert(name.into(), data.into());
         for family in families {
-            if let Some(list) = fonts.families.get_mut(&family) {
-                list.insert(0, name.into());
-            }
+            let Some(list) = fonts.families.get_mut(&family) else {
+                continue;
+            };
+            let at = match added.iter_mut().find(|(f, _)| *f == family) {
+                Some((_, n)) => {
+                    *n += 1;
+                    *n
+                }
+                None => {
+                    added.push((family.clone(), 1));
+                    1
+                }
+            };
+            list.insert(at, name.into());
         }
     }
 }
@@ -927,6 +1017,95 @@ mod tests {
         assert_eq!(pick_faces(&[variable, static_faces]), Some((2, Some(3))));
         assert_eq!(pick_faces(&[variable]), Some((1, None)));
         assert_eq!(pick_faces::<u8>(&[(None, [None, None, None])]), None);
+    }
+
+    /// A context with the fonts from [`install_fonts`] active.
+    fn fonts_context(system_fonts: bool) -> egui::Context {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, system_fonts);
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
+        ctx
+    }
+
+    /// Every family text is set in.
+    fn text_families() -> Vec<FontFamily> {
+        let mut families = vec![FontFamily::Proportional, FontFamily::Monospace];
+        families.extend([REGULAR, MEDIUM, SEMIBOLD, MONO].map(|n| FontFamily::Name(n.into())));
+        families
+    }
+
+    #[test]
+    fn fonts_are_embedded() {
+        let fonts = fonts();
+        for name in [
+            "roboto-flex-400",
+            "roboto-flex-500",
+            "roboto-flex-600",
+            "symbols-outlined",
+            "symbols-filled",
+        ] {
+            let data = fonts
+                .font_data
+                .get(name)
+                .unwrap_or_else(|| panic!("{name}"));
+            let font: &[u8] = (*data.font).as_ref();
+            // a static TrueType font: the sfnt version, and no variation axes left
+            assert_eq!(font[..4], [0, 1, 0, 0], "{name}");
+            let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+            let tags: Vec<&[u8]> = (0..tables).map(|i| &font[12 + 16 * i..][..4]).collect();
+            assert!(tags.contains(&&b"glyf"[..]), "{name}");
+            assert!(!tags.contains(&&b"fvar"[..]), "{name}");
+        }
+        let first = |family: FontFamily| fonts.families[&family][0].clone();
+        assert_eq!(first(FontFamily::Proportional), "roboto-flex-400");
+        assert_eq!(first(FontFamily::Name(REGULAR.into())), "roboto-flex-400");
+        assert_eq!(first(FontFamily::Name(MEDIUM.into())), "roboto-flex-500");
+        assert_eq!(first(FontFamily::Name(SEMIBOLD.into())), "roboto-flex-600");
+        assert_eq!(
+            fonts.families[&FontFamily::Name(MONO.into())],
+            fonts.families[&FontFamily::Monospace]
+        );
+        // the symbol families hold their own font alone, so a missing symbol shows as missing
+        assert_eq!(
+            fonts.families[&FontFamily::Name(SYMBOLS.into())],
+            ["symbols-outlined"]
+        );
+        assert_eq!(
+            fonts.families[&FontFamily::Name(SYMBOLS_FILLED.into())],
+            ["symbols-filled"]
+        );
+        // the outlined and filled cuts differ
+        let bytes = |name: &str| (*fonts.font_data[name].font).as_ref().to_vec();
+        assert_ne!(bytes("symbols-outlined"), bytes("symbols-filled"));
+    }
+
+    #[test]
+    fn japanese_and_accented_text_render() {
+        // accented Latin, Greek and Cyrillic come with the embedded fonts alone
+        let ctx = fonts_context(false);
+        for family in text_families() {
+            let font = FontId::new(14.0, family.clone());
+            for sample in ["Ünïcödé àéîõü ÄÖÜß ñç", "Ωμέγα", "Кириллица"]
+            {
+                assert!(
+                    ctx.fonts_mut(|f| f.has_glyphs(&font, sample)),
+                    "{family:?}: {sample}"
+                );
+            }
+        }
+        // Japanese game text comes through the system fallback (needs a CJK font installed)
+        let ctx = fonts_context(true);
+        for family in text_families() {
+            let font = FontId::new(14.0, family.clone());
+            for sample in ["あいうえお", "カタカナ", "漢字の村", "ＡＢＣ　！？"]
+            {
+                assert!(
+                    ctx.fonts_mut(|f| f.has_glyphs(&font, sample)),
+                    "{family:?}: {sample}"
+                );
+            }
+        }
     }
 
     #[test]
