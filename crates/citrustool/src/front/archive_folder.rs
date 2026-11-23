@@ -91,7 +91,8 @@ struct Level<'a> {
 impl Level<'_> {
     /// The container at `address` under `root` ([`members::open_container`]).
     fn open(root: &Path, address: &str) -> Result<Level<'static>> {
-        let mut c = members::open_container(root, address).with_context(|| address.to_string())?;
+        // the archive crate's errors name the address already
+        let mut c = members::open_container(root, address)?;
         let (kind, padding) = (c.kind, c.padding);
         let members = std::mem::take(&mut c.members);
         Ok(Level {
@@ -339,12 +340,13 @@ fn found(dir: &Path, named: bool) -> Result<Found> {
                 continue;
             }
             let rel = format!("{prefix}{name}");
+            // links are not followed: a refresh never writes through one
             let Ok(t) = e.file_type() else {
                 continue;
             };
-            if t.is_file() || (t.is_symlink() && e.path().is_file()) {
+            if t.is_file() {
                 out.files.push((rel, e.path()));
-            } else if e.path().is_dir() {
+            } else if t.is_dir() {
                 if let Some(member) = rel.strip_suffix(MEMBERS) {
                     out.folders.insert(member.to_string(), e.path());
                 } else if named {

@@ -807,4 +807,31 @@ fn no_container_message() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(message));
+    // a loose file worked on beside itself is named as the user named it
+    let named = format!("{}: {message}", file.display());
+    let new = dir.path().join("new.bin");
+    std::fs::write(&new, b"x").unwrap();
+    let to = dir.path().join("o.bin");
+    run(&[
+        Path::new("replace"),
+        &file,
+        Path::new("0"),
+        &new,
+        Path::new("-o"),
+        &to,
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains(named.clone()));
+    let folder = dir.path().join("f");
+    std::fs::create_dir(&folder).unwrap();
+    run(&[Path::new("build"), &folder, &file, Path::new("-o"), &to])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(named.clone()));
+    run(&[Path::new("list"), &file])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(named));
+    assert!(!to.exists());
 }

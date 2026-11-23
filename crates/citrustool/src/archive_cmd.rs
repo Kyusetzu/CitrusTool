@@ -173,15 +173,21 @@ impl Target {
         let Some((real, shown)) = &self.loose else {
             return err;
         };
+        // a message that starts with the file's own name in the folder (an address in it) names
+        // the user's file instead
+        let named = |text: String| match text.strip_prefix(self.path.as_str()) {
+            Some(rest) if rest.starts_with(':') => format!("{shown}{rest}"),
+            _ => text,
+        };
         if self.in_place().is_some() {
             let real = real.display().to_string();
-            return anyhow::anyhow!("{}", format!("{err:#}").replace(&real, shown));
+            return anyhow::anyhow!("{}", named(format!("{err:#}").replace(&real, shown)));
         }
         if crate::is_cancelled(&err) {
             return err;
         }
         let staged = self.root.join(STAGED).display().to_string();
-        anyhow::anyhow!("{}", format!("{err:#}").replace(&staged, shown))
+        anyhow::anyhow!("{}", named(format!("{err:#}").replace(&staged, shown)))
     }
 
     /// Where a change goes: none for a project (its file is changed), the chosen file for a

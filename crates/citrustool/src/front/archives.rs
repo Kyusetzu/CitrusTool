@@ -426,10 +426,15 @@ fn kinds_of(root: &Path, path: &str, cancel: &Cancel, cache: bool) -> Result<Kin
     let (garc, kinds, nested) = match tables(&file) {
         Ok(g) => {
             let cached = text.as_deref().and_then(|t| decode(t, before, &g));
-            let kinds = match cached.clone() {
+            let mut kinds = match cached.clone() {
                 Some(kinds) => kinds,
                 None => detect_kinds(&file, &g, cancel, Limits::of(&g))?,
             };
+            // a cache from before the nested records told pack members without unpacking them:
+            // its packs are read again once, everything else is kept
+            if cached.is_some() && had.is_none() {
+                repack_kinds(&file, &g, &mut kinds, cancel)?;
+            }
             // the nested records of a fresh GARC record are topped up, never read again
             let have = if cached.is_some() {
                 have
@@ -437,7 +442,9 @@ fn kinds_of(root: &Path, path: &str, cancel: &Cancel, cache: bool) -> Result<Kin
                 Nested::new()
             };
             let nested = garc_nested(&file, path, &g, &kinds, have, cancel)?;
-            if cached.is_some() && had.as_ref().is_some_and(|h| h.containers == nested) {
+            if cached.as_ref() == Some(&kinds)
+                && had.as_ref().is_some_and(|h| h.containers == nested)
+            {
                 return Ok(KindsRead {
                     garc: Some(g),
                     kinds,
@@ -574,6 +581,29 @@ pub fn kinds_after_write(
     }
     store(root, path, now, &kinds, &nested)?;
     Ok(true)
+}
+
+/// The pack sub-files of the GARC at `file` (read as `g`) told again in `kinds`, as
+/// [`kinds_after_write`] tells a written one.
+fn repack_kinds(file: &Path, g: &Garc, kinds: &mut ArchiveKinds, cancel: &Cancel) -> Result<()> {
+    let mut r = Reader {
+        f: File::open(file).with_context(|| format!("{}", file.display()))?,
+        left: kinds.limits.read,
+        members: kinds.limits.members,
+        hit: false,
+    };
+    for (e, subs) in kinds.entries.iter_mut().enumerate() {
+        for (s, slot) in subs.iter_mut().enumerate() {
+            if cancel.is_cancelled() {
+                bail!("cancelled");
+            }
+            let pack = slot.kind.as_ref().is_some_and(|k| k.format == "Pack");
+            if let (true, Some(sub)) = (pack, g.sub(e, s)) {
+                *slot = sub_kind(&mut r, g.data_offset(), sub).unwrap_or_default();
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The formats of the containers the kind pass goes into.
@@ -2770,7 +2800,16 @@ mod tests {
     fn old_kind_cache_still_read() {
         use citrustool_archive::testing::sarc_bytes;
         let sarc = sarc_bytes(false, 4, &[("a.bcstm", &cstm())]);
-        let garc = garc_bytes(0x0400, 4, &[one(sarc), one(cstm())]);
+        // a pack holding a pack and an LZ11 member: the version before told neither
+        let inner = pack_bytes(b"PK", 4, &[b"aaaa", b"bbbb"]);
+        let outer = pack_bytes(b"PO", 4, &[&inner, &lz11::compress(&msbt())]);
+        let sizes: Vec<usize> = citrustool_archive::pack(&outer)
+            .unwrap()
+            .members
+            .iter()
+            .map(|m| m.len())
+            .collect();
+        let garc = garc_bytes(0x0400, 4, &[one(sarc), one(cstm()), one(outer)]);
         let (_f, project) = project_with(&garc);
         let (size, modified, nanos) = key(&project.join(GARC)).unwrap();
         // as the version before nested containers wrote it; entry 1 claims a kind its bytes
@@ -2781,7 +2820,10 @@ mod tests {
              [[sub]]\nentry = 0\nsub = 0\n\n[sub.kind]\ncategory = \"Archive\"\n\
              format = \"SARC\"\ndetail = \"1 file\"\n\n\
              [[sub]]\nentry = 1\nsub = 0\n\n[sub.kind]\ncategory = \"Model\"\n\
-             format = \"CGFX\"\n"
+             format = \"CGFX\"\n\n\
+             [[sub]]\nentry = 2\nsub = 0\nmember = [\"{}\", \"{}\"]\n\n[sub.kind]\n\
+             category = \"Archive\"\nformat = \"Pack\"\ndetail = \"PO, 2 members\"\n",
+            sizes[0], sizes[1]
         );
         let cache = project.join(KINDS).join(format!("{GARC}.toml"));
         std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
@@ -2804,6 +2846,62 @@ mod tests {
             describe(&t, &format!("{GARC}::0000::a.bcstm")).unwrap(),
             "BCSTM"
         );
+        // its packs are told again once, as the members walk reads them
+        let p = format!("{GARC}::0002");
+        assert_eq!(
+            describe(&t, &format!("{p}::0")).unwrap(),
+            "Pack, PK, 2 members"
+        );
+        assert!(find(&t, &format!("{p}::0::1")).is_some());
+        assert_eq!(describe(&t, &format!("{p}::1")).unwrap(), "MSBT, LZ11");
+    }
+
+    #[test]
+    fn nesting_stops_at_eight_levels_and_a_huge_claim_is_not_unpacked() {
+        use citrustool_archive::testing::sarc_bytes;
+        // a Yaz0 header claiming 4 GiB with nothing behind it
+        let mut claim = b"Yaz0".to_vec();
+        claim.extend(u32::MAX.to_be_bytes());
+        claim.extend([0u8; 24]);
+        let mut level = sarc_bytes(false, 4, &[("f", b"leaf"), ("y", &claim)]);
+        for _ in 0..9 {
+            level = sarc_bytes(false, 4, &[("n", &level)]);
+        }
+        let (_f, project) = project_with(&garc_bytes(0x0400, 4, &[one(Vec::new())]));
+        let top = "0000/romfs/deep.sarc";
+        std::fs::write(project.join(top), &level).unwrap();
+        let started = std::time::Instant::now();
+        archive_kinds(&project, top, &Cancel::default()).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let t = tree(&project);
+        let at = |n: usize| format!("{top}{}", "::n".repeat(n));
+        assert!(find(&t, &at(8)).is_some(), "eight levels");
+        assert!(find(&t, &at(9)).is_none(), "not nine");
+        // extract stops there too, without an error
+        let out = tempfile::tempdir().unwrap();
+        let to = out.path().join("x");
+        crate::front::archive_folder::to_folder(&project, top, &to, true, &Cancel::default())
+            .unwrap();
+        let deepest = format!("{}n", "n.members/".repeat(7));
+        assert!(to.join(&deepest).is_file(), "{deepest}");
+        assert!(
+            !to.join(format!(
+                "{deepest}{}",
+                crate::front::archive_folder::MEMBERS
+            ))
+            .exists()
+        );
+        // the claim one level up is not unpacked: its kind is told, or not, but never read
+        let near = format!("{top}::n::y");
+        std::fs::write(
+            project.join("0000/romfs/near.sarc"),
+            sarc_bytes(false, 4, &[("y", &claim)]),
+        )
+        .unwrap();
+        archive_kinds(&project, "0000/romfs/near.sarc", &Cancel::default()).unwrap();
+        let t = tree(&project);
+        let y = find(&t, "0000/romfs/near.sarc::y").unwrap();
+        assert!(y.children.is_empty(), "{near}");
     }
 }
 
