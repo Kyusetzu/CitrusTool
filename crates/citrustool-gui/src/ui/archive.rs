@@ -7,7 +7,9 @@ use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, UiBuilder};
 use super::editor::{
     Pick, action_head, card as card_frame, output_row, path_row, primary_button_unless,
 };
-use super::files::{Rows, file_chips, file_name, file_row, hold_arrows};
+use super::files::{
+    Rows, file_name, file_row, hold_arrows, name_width, small_width, state_chip, tag_chip, tag_of,
+};
 use super::{filled, outlined, segmented};
 use crate::archive::{ArchiveTask, import_line};
 use crate::state::{GuiState, Status};
@@ -112,8 +114,17 @@ pub(super) fn archive_row(
     }
 }
 
-/// The width a member's name keeps at least, its indent given up first.
-const NAME_ROOM: f32 = 48.0;
+/// The indent of a member line per level, and in a tight line.
+const INDENT: f32 = 18.0;
+const TIGHT_INDENT: f32 = 12.0;
+/// The margin beside a member's name in a tight line.
+const TIGHT_PADDING: f32 = 4.0;
+/// The gap beside a member's triangle in a tight line.
+const TIGHT_GAP: f32 = 4.0;
+/// The indent a level keeps at least, so a member stays right of its container.
+const LEAST_STEP: f32 = 4.0;
+/// The characters a member's name keeps before the indent gives way for them.
+const NAME_CHARS: usize = 8;
 
 /// The lines of an archive as the explorer shows them: its entries one by one, or with packs
 /// unfolded (or a search) a list made once and kept until the tree or the packs change.
@@ -223,7 +234,8 @@ fn entries(
         return;
     }
     let height = ui.spacing().interact_size.y;
-    let width = ui.available_width();
+    // the right-aligned chips stay clear of a scroll bar floating over the lines
+    let width = ui.available_width() - bar_overlay(&ui.spacing().scroll);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, n as f32 * height), Sense::hover());
     let line_rect = |k: usize| {
         egui::Rect::from_min_size(
@@ -246,34 +258,98 @@ fn entries(
     let pending: Option<String> = ui.data(|d| d.get_temp(pending_key));
     let focused = ui.memory(|m| m.focused());
     let mut focused_at = None;
-    for &k in &drawn {
+    // what gives way when lines are tight: the kind tag first (still named on hover and to a
+    // screen reader), then the indent to 12 px a level (the folders' above the archive too),
+    // then the name, cut down to 8 characters before anything else; the change mark always
+    // stays whole. Indent and shift are the same for every line drawn, so a member stays right
+    // of its container.
+    let gap = ui.spacing().item_spacing.x;
+    let fits: Vec<Fit> = drawn
+        .iter()
+        .map(|&k| {
+            let line = lines.get(k);
+            fit(
+                ui,
+                node_of(archive, &line),
+                line.depth(),
+                line_rect(k).width(),
+                rows,
+            )
+        })
+        .collect();
+    let tight = fits.iter().any(|f| f.tight);
+    // the folders above the archive and the archive's own body
+    let folders = (archive.path.matches('/').count() + 1) as f32;
+    // and the name's button a narrower margin, the triangle a narrower gap
+    let (gained, mut per, padding, name_gap) = if tight {
+        (
+            folders * (ui.spacing().indent - TIGHT_INDENT).max(0.0),
+            TIGHT_INDENT,
+            TIGHT_PADDING,
+            TIGHT_GAP,
+        )
+    } else {
+        (0.0, INDENT, ui.spacing().button_padding.x, gap)
+    };
+    let toggle = 14.0 + 2.0 * name_gap;
+    for (&k, f) in drawn.iter().zip(&fits) {
+        let line = lines.get(k);
+        if line.depth() == 0 {
+            continue;
+        }
+        // the name keeps its 8 characters, the indent giving way for them (with a spacing's
+        // slack: the cut is made glyph by glyph against the button's width)
+        let least = name_width(ui, &node_of(archive, &line).name, NAME_CHARS, padding) + gap;
+        let left = f.room + gained - f.tag_room - toggle - least;
+        per = per.min(left / line.depth() as f32).max(LEAST_STEP);
+    }
+    for (&k, f) in drawn.iter().zip(fits) {
         let line = lines.get(k);
         let node = node_of(archive, &line);
         // ids of their own, whichever lines are drawn before them: the focus stays on a line
         let id = ui.make_persistent_id(("entry", &node.path));
+        let Fit { tag, show_tag, .. } = f;
+        let whole_line = line_rect(k);
+        let indent = per * line.depth() as f32;
+        let mut drawn_line = whole_line;
+        drawn_line.min.x -= gained;
         let mut child = ui.new_child(
             UiBuilder::new()
-                .max_rect(line_rect(k))
+                .max_rect(drawn_line)
                 .layout(Layout::right_to_left(Align::Center))
                 .scope_id(id),
         );
-        child.set_clip_rect(clip.intersect(line_rect(k)));
-        // the tag and the state on the right, always whole; the name takes what is left and is
-        // cut with an ellipsis
-        file_chips(&mut child, p, node, rows, true);
+        child.set_clip_rect(clip.intersect(drawn_line));
+        state_chip(&mut child, p, node);
+        if show_tag {
+            tag_chip(&mut child, p, node, rows);
+        } else if let Some((word, _)) = &tag {
+            let (_, hidden) = child.allocate_exact_size(egui::vec2(0.0, 1.0), Sense::hover());
+            hidden.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::accesskit::Role::Label, true, word.as_str())
+            });
+        }
+        let hidden_tag = tag.filter(|_| !show_tag).map(|(w, _)| w);
         let name = child
             .with_layout(Layout::left_to_right(Align::Center), |ui| {
-                // deep lines in a narrow explorer give up indent before the name its room
-                let gap = ui.spacing().item_spacing.x;
-                let room = ui.available_width() - 14.0 - 2.0 * gap - NAME_ROOM;
-                ui.add_space((18.0 * line.depth() as f32).min(room).max(0.0));
+                ui.spacing_mut().button_padding.x = padding;
+                ui.spacing_mut().item_spacing.x = name_gap;
+                ui.add_space(indent);
                 if !node.children.is_empty() {
                     pack_toggle(ui, node, rows);
                 } else {
                     // as far in as a pack's name beside its triangle
-                    ui.add_space(14.0 + gap);
+                    ui.add_space(14.0 + name_gap);
                 }
-                file_name(ui, node, selected, chosen, rows, true)
+                file_name(
+                    ui,
+                    node,
+                    selected,
+                    chosen,
+                    rows,
+                    true,
+                    hidden_tag.as_deref(),
+                )
             })
             .inner;
         if pending.as_deref() == Some(node.path.as_str()) {
@@ -335,6 +411,46 @@ fn entries(
         ui.scroll_to_rect(line_rect(to), None);
         ui.ctx().request_repaint();
     }
+}
+
+/// How a member line fits its width: its kind tag and whether it is drawn, whether the line is
+/// tight without it, the room beside the change mark and what a drawn tag takes of it.
+struct Fit {
+    tag: Option<(String, f32)>,
+    show_tag: bool,
+    tight: bool,
+    room: f32,
+    tag_room: f32,
+}
+
+fn fit(ui: &Ui, node: &FileNode, depth: usize, width: f32, rows: &Rows) -> Fit {
+    let gap = ui.spacing().item_spacing.x;
+    let state_w = node.state.word().map_or(0.0, |w| small_width(ui, w) + gap);
+    let room = width - state_w - gap;
+    let toggle = 14.0 + 2.0 * gap;
+    let depth = depth as f32;
+    let whole = name_width(ui, &node.name, usize::MAX, ui.spacing().button_padding.x);
+    let tag = tag_of(ui, node, rows);
+    let show_tag = tag
+        .as_ref()
+        .is_some_and(|(_, w)| INDENT * depth + toggle + whole + gap + w <= room);
+    let tag_room = if show_tag {
+        tag.as_ref().map_or(0.0, |(_, w)| w + gap)
+    } else {
+        0.0
+    };
+    Fit {
+        tight: INDENT * depth + toggle + whole + tag_room > room,
+        tag,
+        show_tag,
+        room,
+        tag_room,
+    }
+}
+
+/// How far a floating scroll bar reaches over the content at its right edge.
+fn bar_overlay(s: &egui::style::ScrollStyle) -> f32 {
+    (s.bar_inner_margin + s.bar_width + s.bar_outer_margin - s.allocated_width()).max(0.0)
 }
 
 /// The triangle that folds or unfolds a member holding a container.
@@ -2454,22 +2570,22 @@ mod tests {
         assert_eq!(h.state().files.as_ref().unwrap().changed, 1);
     }
 
-    /// The texts painted on screen: each with its drawn rectangle and the clip it is drawn in.
+    /// The texts painted on screen: each as its glyphs are drawn (a cut text ends in `…`), its
+    /// drawn rectangle and the clip it is drawn in.
     fn painted_texts(h: &H) -> Vec<(String, egui::Rect, egui::Rect)> {
         use egui::epaint::Shape;
         fn walk(shape: &Shape, clip: egui::Rect, out: &mut Vec<(String, egui::Rect, egui::Rect)>) {
             match shape {
                 Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, out)),
-                // a text cut with an ellipsis keeps its whole text: the ellipsis marks it
-                Shape::Text(t) => out.push((
-                    if t.galley.elided {
-                        format!("{}…", t.galley.text())
-                    } else {
-                        t.galley.text().to_string()
-                    },
-                    t.galley.rect.translate(t.pos.to_vec2()),
-                    clip,
-                )),
+                Shape::Text(t) => {
+                    let shown: String = t
+                        .galley
+                        .rows
+                        .iter()
+                        .flat_map(|r| r.glyphs.iter().map(|g| g.chr))
+                        .collect();
+                    out.push((shown, t.galley.rect.translate(t.pos.to_vec2()), clip));
+                }
                 _ => {}
             }
         }
@@ -2511,39 +2627,53 @@ mod tests {
             settle(&mut h);
             let right = h.get_by_label("Refresh").rect().right();
             let texts = painted_texts(&h);
-            for (name, chips) in [
-                ("in.sarc", &["Archive", "changed"][..]),
-                ("deepest_member_name.bin", &["changed"][..]),
-            ] {
+            let same_line =
+                |r: &egui::Rect, row: egui::Rect| (r.center().y - row.center().y).abs() < 4.0;
+            for name in ["in.sarc", "deepest_member_name.bin"] {
                 let row = get(&h, name).rect();
-                let name_text = texts
+                // the name keeps at least 8 characters (or all it has)
+                let (shown, name_text, _) = texts
                     .iter()
-                    .filter(|(t, r, _)| {
-                        t.trim_end_matches('…') == name
-                            && (r.center().y - row.center().y).abs() < 4.0
+                    .find(|(t, r, _)| {
+                        same_line(r, row)
+                            && !t.is_empty()
+                            && name.starts_with(t.trim_end_matches('…'))
                     })
-                    .map(|(_, r, _)| *r)
-                    .next()
                     .unwrap_or_else(|| panic!("{name} is drawn"));
-                for chip in chips {
-                    let (_, drawn, clip) = texts
-                        .iter()
-                        .find(|(t, r, _)| {
-                            t == chip
-                                && (r.center().y - row.center().y).abs() < 4.0
-                                && r.left() > row.left()
-                        })
-                        .unwrap_or_else(|| panic!("{chip} beside {name}"));
-                    assert!(
-                        clip.contains_rect(*drawn) && drawn.right() <= right + 0.5,
-                        "{chip} beside {name} is drawn whole: {drawn:?} in {clip:?}, explorer to {right}"
-                    );
-                    assert!(
-                        drawn.left() >= name_text.right(),
-                        "{chip} beside {name} does not cover the name"
-                    );
+                let kept = shown.trim_end_matches('…').chars().count();
+                assert!(
+                    kept >= 8.min(name.chars().count()),
+                    "{name} shows {shown:?} at {light}"
+                );
+                // its change mark is drawn whole, inside the explorer, right of the name
+                let (_, drawn, clip) = texts
+                    .iter()
+                    .find(|(t, r, _)| t == "changed" && same_line(r, row) && r.left() > row.left())
+                    .unwrap_or_else(|| panic!("changed beside {name}"));
+                let bar = super::bar_overlay(&h.ctx.style_of(h.ctx.theme()).spacing.scroll);
+                assert!(
+                    clip.contains_rect(*drawn) && drawn.right() <= right - bar + 0.5,
+                    "changed beside {name} is drawn whole, clear of the scroll bar: {drawn:?} in {clip:?}, explorer to {right}"
+                );
+                assert!(
+                    drawn.left() >= name_text.right(),
+                    "changed beside {name} does not cover it"
+                );
+                // a kind tag drawn is whole too; one given way is still named beside the row
+                if let Some((_, tag, clip)) = texts
+                    .iter()
+                    .find(|(t, r, _)| t == "Archive" && same_line(r, row) && r.left() > row.left())
+                {
+                    assert!(clip.contains_rect(*tag) && tag.left() >= name_text.right());
                 }
             }
+            assert!(beside(&h, "in.sarc", "Archive"), "the tag is still named");
+            // a member stays right of its container
+            let (outer, inner) = (
+                get(&h, "in.sarc").rect(),
+                get(&h, "deepest_member_name.bin").rect(),
+            );
+            assert!(inner.left() > outer.left(), "{inner:?} right of {outer:?}");
             // the long name is cut with an ellipsis and named in full on hover
             assert!(
                 texts

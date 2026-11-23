@@ -613,13 +613,14 @@ pub(super) fn file_row(
     chosen: &mut Option<String>,
     rows: &Rows,
 ) -> egui::Response {
-    let response = file_name(ui, node, selected, chosen, rows, false);
+    let response = file_name(ui, node, selected, chosen, rows, false, None);
     file_chips(ui, p, node, rows, false);
     response
 }
 
 /// A file's name to choose it (the scroll, focus and double-click of the tree's rows), cut with
-/// an ellipsis to the width left when `truncate` (the full name on hover then).
+/// an ellipsis to the width left when `truncate` (the full name on hover then); `tag`, a kind
+/// tag given way for room, is named on hover too.
 pub(super) fn file_name(
     ui: &mut Ui,
     node: &FileNode,
@@ -627,6 +628,7 @@ pub(super) fn file_name(
     chosen: &mut Option<String>,
     rows: &Rows,
     truncate: bool,
+    tag: Option<&str>,
 ) -> egui::Response {
     let is_open = selected == Some(node.path.as_str());
     let button = egui::Button::selectable(is_open, node.name.as_str());
@@ -642,10 +644,10 @@ pub(super) fn file_name(
             .x;
         let response = ui.add(button.truncate());
         let room = response.rect.width() - 2.0 * ui.spacing().button_padding.x;
-        if full > room + 0.5 {
-            response.on_hover_text(&node.name)
-        } else {
-            response
+        match tag {
+            Some(tag) => response.on_hover_text(format!("{}, {tag}", node.name)),
+            None if full > room + 0.5 => response.on_hover_text(&node.name),
+            None => response,
         }
     } else {
         ui.add(button)
@@ -693,7 +695,50 @@ pub(super) fn file_chips(ui: &mut Ui, p: &Palette, node: &FileNode, rows: &Rows,
     }
 }
 
-fn state_chip(ui: &mut Ui, p: &Palette, node: &FileNode) {
+/// The width a text takes in the small style, as the chips draw it.
+pub(super) fn small_width(ui: &Ui, text: &str) -> f32 {
+    egui::WidgetText::from(RichText::new(text).small())
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Small,
+        )
+        .size()
+        .x
+}
+
+/// The width a name takes on its button with `padding` at each side, whole or cut to `chars`
+/// characters and an ellipsis.
+pub(super) fn name_width(ui: &Ui, name: &str, chars: usize, padding: f32) -> f32 {
+    let shown: String = if name.chars().count() > chars {
+        name.chars()
+            .take(chars)
+            .chain(std::iter::once('…'))
+            .collect()
+    } else {
+        name.to_string()
+    };
+    egui::WidgetText::from(shown)
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Button,
+        )
+        .size()
+        .x
+        + 2.0 * padding
+}
+
+/// The kind tag's word and the width its chip takes (the coloured chips' margin counted).
+pub(super) fn tag_of(ui: &Ui, node: &FileNode, rows: &Rows) -> Option<(String, f32)> {
+    let word = rows.word(node)?;
+    let width = small_width(ui, &word) + 12.0;
+    Some((word, width))
+}
+
+pub(super) fn state_chip(ui: &mut Ui, p: &Palette, node: &FileNode) {
     if let Some(word) = node.state.word() {
         let colour = match node.state {
             FileState::Removed => p.warn,
@@ -703,7 +748,7 @@ fn state_chip(ui: &mut Ui, p: &Palette, node: &FileNode) {
     }
 }
 
-fn tag_chip(ui: &mut Ui, p: &Palette, node: &FileNode, rows: &Rows) {
+pub(super) fn tag_chip(ui: &mut Ui, p: &Palette, node: &FileNode, rows: &Rows) {
     let layout = rows.layouts.contains(&node.path);
     let texture = rows.textures.contains(&node.path) || layout;
     let audio = rows.audio.contains(&node.path);
