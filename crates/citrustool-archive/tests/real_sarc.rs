@@ -37,6 +37,9 @@ struct Sarcs {
     hash_unsigned_only: usize,
     hash_neither: usize,
     attr_top_not_0_or_1: usize,
+    duplicate_segments: usize,
+    sarcs_with_duplicates: usize,
+    shared_name_offsets: usize,
     errors: BTreeMap<String, usize>,
 }
 
@@ -56,7 +59,19 @@ fn check_sarc(b: &[u8], s: &mut Sarcs) {
     s.listed += 1;
     s.members += members.len();
     s.nameless += members.iter().filter(|m| m.name.is_none()).count();
+    let mut seen = std::collections::BTreeMap::<&str, usize>::new();
+    for m in &members {
+        *seen.entry(m.segment.as_str()).or_default() += 1;
+    }
+    let dups: usize = seen.values().filter(|&&n| n > 1).sum();
+    s.duplicate_segments += dups;
+    s.sarcs_with_duplicates += usize::from(dups > 0);
     let head = sarc::read(b).unwrap();
+    let mut offsets = std::collections::BTreeMap::<u32, usize>::new();
+    for n in head.nodes.iter().filter(|n| n.name.is_some()) {
+        *offsets.entry(n.attr & 0xFFFF).or_default() += 1;
+    }
+    s.shared_name_offsets += offsets.values().filter(|&&n| n > 1).sum::<usize>();
     s.big_endian += usize::from(head.order == sarc::Order::Big);
     for n in &head.nodes {
         if n.attr >> 24 > 1 {

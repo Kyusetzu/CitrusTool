@@ -662,7 +662,7 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
         } else {
             // a rebuilt container never reads as packed: no refusal needed
             match holder_now.wrap {
-                Some(w) => wrap::pack(w, plain),
+                Some(w) => wrap::keep_header(w, &holder_now.stored, wrap::pack(w, plain)),
                 None => plain,
             }
         };
@@ -1794,5 +1794,27 @@ mod tests {
             changed(root, &at("0000")),
             Err(ArchiveError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn a_restore_through_yaz0_keeps_its_header() {
+        let sarc =
+            crate::testing::sarc_bytes(false, 0x80, &[("a.bin", b"alpha"), ("b.bin", b"bravo")]);
+        let mut szs = wrap::pack(Wrap::Yaz0, sarc);
+        let header = [0, 0, 0, 0x80, 0, 0, 0, 0];
+        szs[8..16].copy_from_slice(&header);
+        let (dir, name) = loose("ui.arc", &darc_bytes(&[("ui.szs", szs)]));
+        let root = dir.path();
+        let at = |seg: &str| format!("{name}::ui.szs::{seg}");
+        assert!(write(root, &at("a.bin"), b"ALPHA, longer").unwrap());
+        assert!(write(root, &at("b.bin"), b"BRAVO, longer").unwrap());
+        assert!(restore(root, &at("a.bin")).unwrap());
+        assert_eq!(read(root, &at("a.bin")).unwrap(), b"alpha");
+        assert_eq!(read(root, &at("b.bin")).unwrap(), b"BRAVO, longer");
+        let darc = std::fs::read(root.join(&name)).unwrap();
+        let f = &crate::darc::files(&darc).unwrap()[0];
+        let stored = &darc[f.offset..f.offset + f.size];
+        assert_eq!(wrap::detect(stored), Some(Wrap::Yaz0));
+        assert_eq!(&stored[8..16], &header, "the Yaz0 header kept");
     }
 }

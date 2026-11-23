@@ -204,7 +204,8 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
 
 /// The member of `members` (as [`list`] gave them for `kind`) that `segment` names: a GARC
 /// segment by its entry and sub-file (`12`, `0012` and `0012.0` name the same), a pack's by its
-/// index, a DARC's by its exact path, a SARC's by its exact name or a `#` hash in any case.
+/// index, a DARC's by its exact path, a SARC's by its exact name or a `#` hash in any case (none
+/// when two members share the segment; [`lookup`] says so).
 pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a Member> {
     match kind {
         Kind::Garc => {
@@ -221,10 +222,13 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
         Kind::Narc if members.iter().all(|m| m.name.is_none()) => {
             members.get(address::number(segment)?)
         }
-        Kind::Sarc => members.iter().find(|m| m.segment == segment).or_else(|| {
-            let want = sarc::hash_segment(sarc::segment_hash(segment)?);
-            members.iter().find(|m| m.segment == want)
-        }),
+        Kind::Sarc => {
+            let segments: Vec<&str> = members.iter().map(|m| m.segment.as_str()).collect();
+            match sarc::named_by(&segments, segment)[..] {
+                [i] => members.get(i),
+                _ => None,
+            }
+        }
         Kind::Darc | Kind::Narc => members.iter().find(|m| m.segment == segment),
     }
 }
@@ -422,6 +426,16 @@ pub fn lookup(
     let found = segments
         .iter()
         .map(|&segment| {
+            if kind == Kind::Sarc {
+                let segments: Vec<&str> = members.iter().map(|m| m.segment.as_str()).collect();
+                let n = sarc::named_by(&segments, segment).len();
+                if n > 1 {
+                    return Err(sarc::ambiguous(
+                        &format!("{at}{}{segment}", address::JOIN),
+                        n,
+                    ));
+                }
+            }
             find(kind, &members, segment)
                 .cloned()
                 .ok_or_else(|| missing(segment))

@@ -135,7 +135,7 @@ pub fn hash_segment(hash: u32) -> String {
 }
 
 /// The hash a `#` segment names, in any case.
-pub(crate) fn segment_hash(segment: &str) -> Option<u32> {
+fn segment_hash(segment: &str) -> Option<u32> {
     let hex = segment.strip_prefix('#')?;
     if hex.len() != 8 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -153,11 +153,11 @@ impl Node {
         }
     }
 
-    /// Its name for showing.
+    /// Its name as a member gives it: only a UTF-8 name, so a named member's name is its
+    /// segment (a name that is not UTF-8 is addressed by its `#` hash and shown as nameless).
     pub fn shown_name(&self) -> Option<String> {
-        self.name
-            .as_deref()
-            .map(|n| String::from_utf8_lossy(n).into_owned())
+        let name = std::str::from_utf8(self.name.as_deref()?).ok()?;
+        Some(name.to_string())
     }
 }
 
@@ -168,14 +168,40 @@ impl Sarc {
         base + u64::from(n.start)..base + u64::from(n.end)
     }
 
-    /// The node `segment` names: by its exact segment, or a `#` hash in any case.
-    pub fn find(&self, segment: &str) -> Option<usize> {
-        let exact = self.nodes.iter().position(|n| n.segment() == segment);
-        exact.or_else(|| {
-            let want = hash_segment(segment_hash(segment)?);
-            self.nodes.iter().position(|n| n.segment() == want)
-        })
+    /// The node `segment` names ([`named_by`]); a segment naming more than one is an error.
+    pub fn find(&self, segment: &str) -> Result<Option<usize>, ArchiveError> {
+        let segments: Vec<String> = self.nodes.iter().map(Node::segment).collect();
+        match named_by(&segments, segment)[..] {
+            [] => Ok(None),
+            [i] => Ok(Some(i)),
+            ref many => Err(ambiguous(segment, many.len())),
+        }
     }
+}
+
+/// The places in `segments` that `segment` names: those spelled exactly so, else those whose
+/// `#` hash it gives in any case. Two nameless nodes with one hash (or a name that is not UTF-8
+/// and a nameless node with its hash) share a segment; neither is then guessed.
+pub fn named_by<S: AsRef<str>>(segments: &[S], segment: &str) -> Vec<usize> {
+    let hits = |want: &str| -> Vec<usize> {
+        (segments.iter().enumerate())
+            .filter(|(_, s)| s.as_ref() == want)
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let exact = hits(segment);
+    if !exact.is_empty() {
+        return exact;
+    }
+    segment_hash(segment).map_or_else(Vec::new, |h| hits(&hash_segment(h)))
+}
+
+/// The error for a segment that names `n` members.
+pub(crate) fn ambiguous(segment: &str, n: usize) -> ArchiveError {
+    ArchiveError::format(
+        WHAT,
+        format!("{segment} names more than one member ({n}); none of them is taken"),
+    )
 }
 
 /// The SARC in `b`.
@@ -236,6 +262,9 @@ fn read_layout(head: &[u8], len: usize) -> Result<(Sarc, Layout), ArchiveError> 
         return Err(bad("names past the data offset"));
     }
     let mut names_end = names_at;
+    // the name bytes all nodes may copy together: no more than the names hold, so nodes sharing
+    // one long name cannot make the reader copy or scan it again and again
+    let mut left = tables - names_at;
     let mut nodes = Vec::with_capacity(count);
     for i in 0..count {
         let at = nodes_at + NODE * i;
@@ -249,10 +278,12 @@ fn read_layout(head: &[u8], len: usize) -> Result<(Sarc, Layout), ArchiveError> 
             let names = head
                 .get(from..tables)
                 .ok_or_else(|| bad("a name past the names"))?;
+            let names = &names[..names.len().min(left)];
             let n = names
                 .iter()
                 .position(|&c| c == 0)
-                .ok_or_else(|| bad("a name without its end"))?;
+                .ok_or_else(|| bad("a name without its end, or names read more than once"))?;
+            left -= n + 1;
             names_end = names_end.max((from + n + 1).next_multiple_of(4));
             Some(names[..n].to_vec())
         } else {
@@ -300,7 +331,7 @@ pub fn rebuild(
     let order = s.order;
     let mut new: Vec<Option<&[u8]>> = vec![None; s.nodes.len()];
     for (segment, bytes) in replace {
-        let i = s.find(segment).ok_or_else(|| no_member(segment))?;
+        let i = s.find(segment)?.ok_or_else(|| no_member(segment))?;
         new[i] = Some(bytes);
     }
 
@@ -313,7 +344,11 @@ pub fn rebuild(
     if !added.is_empty() {
         let mut names = b[at.names_at..at.names_end].to_vec();
         for (name, bytes) in added {
-            let taken = s.find(name).is_some() || name.starts_with('#');
+            // `::` would split an address, `#` reads as a hash
+            let taken = !named_by(&s.nodes.iter().map(Node::segment).collect::<Vec<_>>(), name)
+                .is_empty()
+                || name.starts_with('#')
+                || name.contains(crate::address::JOIN);
             if name.is_empty() || name.contains('\0') || taken {
                 return Err(ArchiveError::format(
                     WHAT,
@@ -609,10 +644,75 @@ mod tests {
             }
         }
         let none = BTreeMap::new();
-        for name in ["a.bin", "#12345678", ""] {
+        for name in ["a.bin", "#12345678", "", "a::b"] {
             let added = replaced(&[(name, b"x")]);
             assert!(rebuild(&b, &none, &added).is_err(), "{name:?}");
         }
+    }
+
+    #[test]
+    fn the_hash_adds_signed_bytes() {
+        assert_eq!(hash(&[0x80], MULTIPLIER), 0xFFFF_FF80);
+        assert_eq!(hash(b"a\xff", MULTIPLIER), 0x2644);
+        assert_eq!(hash(b"", MULTIPLIER), 0);
+    }
+
+    #[test]
+    fn duplicate_segments_are_refused_not_guessed() {
+        let b = sarc_bytes(false, 4, &[("#x", b"one"), ("#x", b"two"), ("y", b"three")]);
+        let members = listed(&b);
+        let segment = hash_segment(hash(b"x", MULTIPLIER));
+        assert_eq!(members.iter().filter(|m| m.segment == segment).count(), 2);
+        assert_eq!(container::find(Kind::Sarc, &members, &segment), None);
+        let err = container::lookup(
+            Kind::Sarc,
+            &mut Cursor::new(&b),
+            b.len() as u64,
+            &[&segment],
+            "x",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("more than one"), "{err}");
+        let mut out = Vec::new();
+        let replace = replaced(&[(&segment, b"new")]);
+        assert!(container::rebuild(Kind::Sarc, &mut Cursor::new(&b), &replace, &mut out).is_err());
+        assert_eq!(bytes_of(&b, "y"), b"three", "the others stay reachable");
+    }
+
+    #[test]
+    fn a_name_not_utf8_has_no_name_and_its_hash_as_segment() {
+        let mut b = sarc_bytes(false, 4, &[("ab", b"one")]);
+        let at = b.windows(3).position(|w| w == b"ab\0").unwrap();
+        b[at] = 0xFF;
+        let m = &listed(&b)[0];
+        assert_eq!(m.name, None);
+        assert_eq!(m.segment, hash_segment(hash(b"ab", MULTIPLIER)));
+    }
+
+    #[test]
+    fn many_nodes_on_one_long_name_are_refused() {
+        // 0xFFFF nodes all naming one NUL-free run of 4000 bytes
+        let count = 0xFFFFusize;
+        let mut b = b"SARC\x14\x00\xff\xfe".to_vec();
+        let names = 4000;
+        let data = 0x14 + 0xC + 16 * count + 8 + names + 4;
+        b.extend((data as u32).to_le_bytes());
+        b.extend((data as u32).to_le_bytes());
+        b.extend([0, 1, 0, 0]);
+        b.extend(b"SFAT\x0c\x00");
+        b.extend((count as u16).to_le_bytes());
+        b.extend(0x65u32.to_le_bytes());
+        for _ in 0..count {
+            b.extend([0; 4]);
+            b.extend(0x0100_0000u32.to_le_bytes());
+            b.extend([0; 8]);
+        }
+        b.extend(b"SFNT\x08\x00\x00\x00");
+        b.extend(vec![b'n'; names]);
+        b.extend([0; 4]);
+        let t = std::time::Instant::now();
+        assert!(read(&b).is_err());
+        assert!(t.elapsed().as_secs() < 2, "bounded work");
     }
 
     #[test]

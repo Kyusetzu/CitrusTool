@@ -97,9 +97,18 @@ fn run(b: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<(), Yaz0Error> {
     Ok(())
 }
 
-/// `data` packed.
+/// `data` packed. Like the LZ10 and LZ11 encoders it does not check the 64 MiB this crate
+/// reads back; [`compress_with`] refuses more.
+///
+/// # Panics
+///
+/// On more than 4 GiB, which a Yaz0 header cannot state (no read path here holds that much).
 pub fn compress(data: &[u8]) -> Vec<u8> {
-    match compress_with(data, &no_progress) {
+    assert!(
+        u32::try_from(data.len()).is_ok(),
+        "Yaz0 holds at most 4 GiB"
+    );
+    match encode(data, &no_progress) {
         Ok(b) => b,
         Err(_) => unreachable!("never cancelled"),
     }
@@ -111,9 +120,20 @@ fn hash3(d: &[u8]) -> usize {
 }
 
 /// [`compress`] reporting the input bytes done to `progress` at least every MiB; false from it
-/// stops with [`ArchiveError::Cancelled`]. A greedy encoder over hash chains: valid output that
-/// [`decompress`] reads back, not the smallest.
+/// stops with [`ArchiveError::Cancelled`]. More than the 64 MiB [`decompress`] reads is refused.
+/// A greedy encoder over hash chains: valid output that [`decompress`] reads back, not the
+/// smallest.
 pub fn compress_with(data: &[u8], progress: Progress) -> Result<Vec<u8>, ArchiveError> {
+    if data.len() > MAX {
+        return Err(ArchiveError::format(
+            "Yaz0",
+            "more than 64 MiB cannot be packed to read back",
+        ));
+    }
+    encode(data, progress)
+}
+
+fn encode(data: &[u8], progress: Progress) -> Result<Vec<u8>, ArchiveError> {
     let total = data.len() as u64;
     let mut out = b"Yaz0".to_vec();
     out.extend((data.len() as u32).to_be_bytes());
@@ -290,6 +310,12 @@ mod tests {
         assert!(!is_yaz0(&header(0)), "a size of 0");
         assert!(!is_yaz0(b"Yaz0\0\0\0\x01"), "a cut header");
         assert_eq!(wrap::detect(&header(0)), None);
+        // nothing past the cap is packed
+        let over = vec![0u8; (64 << 20) + 1];
+        assert!(matches!(
+            compress_with(&over, &no_progress),
+            Err(ArchiveError::Format { .. })
+        ));
     }
 
     #[test]
@@ -321,6 +347,18 @@ mod tests {
             Err(ArchiveError::Cancelled)
         ));
         assert!(*calls.borrow() >= 2);
+        // pack_with reports the start once
+        let seen = RefCell::new(Vec::new());
+        let note = |done: u64, total: u64| {
+            seen.borrow_mut().push((done, total));
+            true
+        };
+        wrap::pack_with(Wrap::Yaz0, data.clone(), &note).unwrap();
+        let seen = seen.into_inner();
+        let starts = seen.iter().filter(|&&(done, _)| done == 0).count();
+        assert_eq!(starts, 1, "{seen:?}");
+        let end = data.len() as u64;
+        assert_eq!(seen.last(), Some(&(end, end)));
         assert!(matches!(
             wrap::pack_with(Wrap::Yaz0, data, &stop),
             Err(ArchiveError::Cancelled)

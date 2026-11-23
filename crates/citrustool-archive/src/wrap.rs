@@ -177,12 +177,15 @@ pub fn no_progress(_done: u64, _total: u64) -> bool {
 /// every MiB of input.
 pub fn pack_with(wrap: Wrap, plain: Vec<u8>, progress: Progress) -> Result<Vec<u8>, ArchiveError> {
     let total = plain.len() as u64;
-    if !progress(0, total) {
-        return Err(ArchiveError::Cancelled);
-    }
     let packed = match wrap {
+        // the encoder reports from 0 on itself
         Wrap::Yaz0 if !plain.is_empty() => yaz0::compress_with(&plain, progress)?,
-        _ => pack(wrap, plain),
+        _ => {
+            if !progress(0, total) {
+                return Err(ArchiveError::Cancelled);
+            }
+            pack(wrap, plain)
+        }
     };
     if !progress(total, total) {
         return Err(ArchiveError::Cancelled);
