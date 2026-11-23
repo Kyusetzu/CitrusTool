@@ -171,7 +171,7 @@ pub fn save(root: &Path, path: &str, offset: usize, new: &[u8]) -> Result<bool> 
         return Ok(false);
     }
     let backup = root.join(ORIGINALS).join(path);
-    if members::original_of(root, path, &[ORIGINALS])?.is_none() {
+    if members::first_original(root, path)?.is_none() {
         write(&backup, &bytes, false)?;
     }
     write(&full, &out, true)?;
@@ -286,6 +286,98 @@ mod tests {
         let line = restore_said(dir.path(), garc).unwrap();
         assert_eq!(line, format!("restored {garc} as unpacked\n"));
         assert_eq!(std::fs::read(dir.path().join(garc)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn hex_edit_three_levels_deep() {
+        use citrustool_archive::testing::{narc_bytes, sarc_bytes};
+        let dir = project();
+        let file = "0000/romfs/n.narc";
+        let image = [b"image data ".as_slice(), &[0u8; 0x30], b"FLIM"].concat();
+        let inner = sarc_bytes(
+            false,
+            0x80,
+            &[("timg/a.bflim", &image), ("b.bin", b"other")],
+        );
+        let outer = sarc_bytes(false, 0x80, &[("pack.sarc", &inner), ("c.bin", b"next")]);
+        let packed = citrustool_archive::yaz0::compress(&outer);
+        let narc = narc_bytes(
+            false,
+            false,
+            4,
+            &[("0", b"first".as_slice()), ("1", &packed)],
+        );
+        std::fs::write(dir.path().join(file), &narc).unwrap();
+        let path = format!("{file}::1::pack.sarc::timg/a.bflim");
+        assert_eq!(read(dir.path(), &path).unwrap(), image);
+        assert!(save(dir.path(), &path, 0, b"IMAGE").unwrap());
+        let now = read(dir.path(), &path).unwrap();
+        assert_eq!(&now[..5], b"IMAGE");
+        assert_eq!(now.len(), image.len(), "the length stays");
+        let at = |a: &str| members::read(dir.path(), &format!("{file}{a}")).unwrap();
+        assert_eq!(at("::0"), b"first");
+        assert_eq!(at("::1::c.bin"), b"next");
+        assert_eq!(at("::1::pack.sarc::b.bin"), b"other");
+        // every parent's size field says its length
+        let top = std::fs::read(dir.path().join(file)).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(top[8..12].try_into().unwrap()) as usize,
+            top.len()
+        );
+        for sarc in [at("::1"), at("::1::pack.sarc")] {
+            assert_eq!(
+                u32::from_le_bytes(sarc[8..12].try_into().unwrap()) as usize,
+                sarc.len()
+            );
+        }
+        let (_, list) = members::list(dir.path(), file).unwrap();
+        let r = list[1].range.clone();
+        let stored = &top[r.start as usize..r.end as usize];
+        assert!(citrustool_archive::yaz0::is_yaz0(stored), "packed again");
+        let kept = dir.path().join(members::ORIGINALS).join(file);
+        assert_eq!(
+            std::fs::read(&kept).unwrap(),
+            narc,
+            "one original, kept whole"
+        );
+        assert!(!dir.path().join(ORIGINALS).join(file).exists());
+        assert!(restore(dir.path(), &path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), narc);
+        assert!(!kept.exists());
+    }
+
+    #[test]
+    fn hex_keeps_no_second_original_of_a_darc_text_changed() {
+        use citrustool_text::testing::msbt_bytes;
+        let dir = project();
+        let file = "0000/romfs/a.arc";
+        let darc = citrustool_texture::testing::darc_bytes(&[
+            ("m.msbt", msbt_bytes(&[("001", "Hello")])),
+            ("x.bin", vec![7; 8]),
+        ]);
+        std::fs::write(dir.path().join(file), &darc).unwrap();
+        let text = citrustool_text::project::TextProject::open(dir.path(), None).unwrap();
+        let path = format!("{file}::m.msbt");
+        let mut msg = text.load(&path).unwrap();
+        msg.parts[0].messages[0].set_tokens(vec![citrustool_text::lms::Token::Text("Hi".into())]);
+        text.save(&path, &msg).unwrap();
+        assert!(save(dir.path(), &format!("{file}::x.bin"), 0, &[9]).unwrap());
+        assert_eq!(read(dir.path(), &format!("{file}::x.bin")).unwrap()[0], 9);
+        let kept: Vec<&str> = [
+            citrustool_text::project::ORIGINALS,
+            ORIGINALS,
+            members::ORIGINALS,
+        ]
+        .into_iter()
+        .filter(|base| dir.path().join(base).join(file).exists())
+        .collect();
+        assert_eq!(kept, [citrustool_text::project::ORIGINALS], "one original");
+        // the whole file, byte by byte, keeps none of its own either
+        assert!(save(dir.path(), file, 0x40, &[0xEE]).unwrap());
+        assert!(
+            !dir.path().join(ORIGINALS).join(file).exists(),
+            "one original"
+        );
     }
 
     #[test]
