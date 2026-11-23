@@ -263,7 +263,8 @@ fn read_layout(head: &[u8], len: usize) -> Result<(Sarc, Layout), ArchiveError> 
     }
     let mut names_end = names_at;
     // the name bytes all nodes may copy together: no more than the names hold, so nodes sharing
-    // one long name cannot make the reader copy or scan it again and again
+    // one long name cannot make the reader copy or scan it again and again; a SARC whose nodes
+    // share a name offset is refused for the same reason (none of the samples has one)
     let mut left = tables - names_at;
     let mut nodes = Vec::with_capacity(count);
     for i in 0..count {
