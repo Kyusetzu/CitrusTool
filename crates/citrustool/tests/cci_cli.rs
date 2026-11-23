@@ -248,6 +248,34 @@ fn as_cci_on_a_cci_project_is_refused() {
 }
 
 #[test]
+fn unchanged_build_passes_on_problems_the_source_already_has() {
+    let setup = setup();
+    let mut image = fs::read(&setup.cci).unwrap();
+    // the card info's used size (0x300) no longer matches the partitions
+    let used = u32::from_le_bytes(image[0x300..0x304].try_into().unwrap());
+    image[0x300..0x304].copy_from_slice(&(used + 1).to_le_bytes());
+    fs::write(&setup.cci, &image).unwrap();
+    run(&setup, &["verify".as_ref(), &setup.cci])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("used size (0x300)"));
+    let project = extract(&setup);
+    let out = setup.dir.path().join("rebuilt.3ds");
+    run(&setup, &["build".as_ref(), &project, "-o".as_ref(), &out])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("identical to the source")
+                .and(predicate::str::contains(
+                    "the source has this too: consistency: the CCI header's used size (0x300)",
+                ))
+                .and(predicate::str::contains("Problems").not())
+                .and(predicate::str::contains("result: ok")),
+        );
+    assert!(fs::read(&out).unwrap() == image);
+}
+
+#[test]
 fn drop_cci_tail_writes_blank_fill() {
     let setup = setup();
     let mut image = fs::read(&setup.cci).unwrap();

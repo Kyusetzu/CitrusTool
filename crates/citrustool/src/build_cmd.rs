@@ -46,6 +46,16 @@ fn verify_built(output: &Path, keys: &KeySet, cancel: &Cancel) -> Result<VerifyR
     }
 }
 
+/// Moves the problems of `report` to its notes, as ones the source already had.
+fn inherit(report: &mut VerifyReport) {
+    let found = std::mem::take(&mut report.findings);
+    report.notes.extend(
+        found
+            .into_iter()
+            .map(|f| format!("the source has this too: {}: {}", f.kind, f.message)),
+    );
+}
+
 /// Names the OS and editor files `load` skipped, on stderr.
 pub(crate) fn note_ignored(project: &LoadedProject) {
     let ignored = &project.ignored;
@@ -236,11 +246,17 @@ pub(crate) fn build_outcome(
     if options.no_verify {
         return Ok((out, None));
     }
-    let report = match verify_built(output, &key_set, cancel) {
+    let mut report = match verify_built(output, &key_set, cancel) {
         Ok(report) => report,
         // the file is built; its report text stays, the failure follows it
         Err(err) => return Ok((out, Some(err))),
     };
+    // An unchanged build writes the source's bytes again (its blobs are checked against the
+    // manifest's hashes; a dropped tail is only noted by verify), so every problem it finds the
+    // source had as well: noted, not failed.
+    if mode.is_none() && converted.is_none() {
+        inherit(&mut report);
+    }
     out.push_str(&render_report(&report));
     let failure = (!report.ok()).then(|| VerifyFailed(report.findings.len()).into());
     Ok((out, failure))
