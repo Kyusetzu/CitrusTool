@@ -161,6 +161,11 @@ pub(super) fn garc_nested(
         let inside = read.map(|stored| stored_kind(Kind::Garc, 0, stored, 0));
         match inside.and_then(|i| i.inner) {
             Some((inner, plain)) => {
+                // a pack's own members were counted against the limit when the sub-file was
+                // told; they are listed again here, not counted twice
+                if inner == Kind::Pack {
+                    r.members += k.members.len();
+                }
                 let mut ctx = Pass {
                     r: &mut *r,
                     nested: &mut have,
@@ -168,10 +173,18 @@ pub(super) fn garc_nested(
                     limited: 0,
                 };
                 ctx.nest(inner, &plain, &at, 1, plain.len() as u64)?;
+                let total = ctx.limited;
                 // a pack's own members are the GARC record's
                 if inner == Kind::Pack {
                     have.remove(&at);
                 }
+                // what the records kept do not count of what was left unknown is counted here
+                let still: usize = have
+                    .iter()
+                    .filter(|(a, _)| **a == at || a.starts_with(&below))
+                    .map(|(_, c)| c.limited)
+                    .sum();
+                limited_subs += total - still;
             }
             None => {
                 if k.kind.as_ref().is_some_and(|k| k.format != "Pack") {
@@ -179,8 +192,9 @@ pub(super) fn garc_nested(
                 }
             }
         }
-        // every record the GARC's kinds ask for is there now, read or not
-        if k.kind.as_ref().is_some_and(|k| k.format == "Pack") {
+        // every record the GARC's kinds ask for is there now, read or not; one left out by a
+        // limit stays missing, to be read on the next pass
+        if !r.hit && k.kind.as_ref().is_some_and(|k| k.format == "Pack") {
             for (m, member) in k.members.iter().enumerate() {
                 if member.kind.as_ref().is_some_and(is_container_kind) {
                     let a = format!("{at}{}{m}", address::JOIN);
@@ -240,6 +254,13 @@ pub(super) fn top_pass(
         c.stored(m).ok()
     })?;
     let limited = ctx.limited;
+    // the container asked for always has its record, if only to say how much was left unknown
+    nested
+        .entry(address.to_string())
+        .or_insert_with(|| ContainerKinds {
+            limited,
+            ..ContainerKinds::new(kind, Vec::new())
+        });
     Ok((
         ArchiveKinds {
             entries: Vec::new(),
@@ -370,12 +391,13 @@ impl Pass<'_> {
         read: &mut dyn FnMut(&Member, &mut Reader) -> Option<Vec<u8>>,
     ) -> Result<usize> {
         let shown: Vec<&Member> = list.iter().filter(|m| m.is_addressable()).collect();
-        let listed = shown.len() <= self.r.members;
-        if listed {
-            self.r.members -= shown.len();
-        } else {
+        if shown.len() > self.r.members {
+            // past the member limit: no record, so the next pass lists it again
             self.r.hit = true;
+            self.limited += shown.iter().filter(|m| !m.is_empty()).count();
+            return Ok(0);
         }
+        self.r.members -= shown.len();
         let hidden = list.len() - shown.len();
         let mut limited = 0;
         let mut slots = Vec::with_capacity(shown.len());
@@ -386,7 +408,7 @@ impl Pass<'_> {
             let here = format!("{at}{}{}", address::JOIN, m.segment);
             let kind_here = if m.is_empty() {
                 Some(FileKind::empty())
-            } else if !listed || self.r.hit || m.len() > members::MAX_MEMBER {
+            } else if self.r.hit || m.len() > members::MAX_MEMBER {
                 limited += 1;
                 None
             } else {

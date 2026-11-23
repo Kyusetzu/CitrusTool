@@ -138,12 +138,25 @@ impl Level<'_> {
 
     /// The plain bytes of `m` and how it is packed, unpacking to no more than `max`
     /// ([`container::plain_member`]).
-    fn plain(&mut self, m: &Member, max: u64) -> Result<(Option<Wrap>, Vec<u8>)> {
+    /// `name` names the member in errors; one that would unpack past `max` is refused before
+    /// it is unpacked.
+    fn plain(&mut self, m: &Member, max: u64, name: &str) -> Result<(Option<Wrap>, Vec<u8>)> {
         if m.len() > MAX_MEMBER {
-            bail!("{} is larger than 64 MiB", m.segment);
+            bail!("{name}: larger than 64 MiB");
         }
         let stored = (self.read)(m)?;
-        container::plain_member(self.padding, stored, max).with_context(|| m.segment.clone())
+        if container::member_wrap(self.padding, &stored).is_some() {
+            let n = wrap::plain_len(&stored).unwrap_or(0);
+            if n > max {
+                bail!(
+                    "{name}: it unpacks to {} bytes, which exceeds the memory limit of {} bytes \
+                     left for the levels read at once",
+                    n,
+                    max
+                );
+            }
+        }
+        container::plain_member(self.padding, stored, max).with_context(|| name.to_string())
     }
 
     /// The members an address can name, and how many others there are (a name with `::`
@@ -318,9 +331,7 @@ impl Writer<'_> {
                 return Err(cancelled());
             }
             let here = format!("{at}{}{}", address::JOIN, m.segment);
-            let (_, bytes) = level
-                .plain(m, room(self.cap, held))
-                .with_context(|| here.clone())?;
+            let (_, bytes) = level.plain(m, room(self.cap, held), &here)?;
             let file = dir.join(&m.segment);
             if let Some(parent) = file.parent() {
                 std::fs::create_dir_all(parent).with_context(|| m.segment.clone())?;
@@ -533,13 +544,21 @@ fn forget(g: &mut Gather, at: &str) {
 
 /// The `kind` container held in `now` (at `at`, level `depth`) rebuilt in memory with the
 /// writes recorded below it; none when it does not rebuild within 64 MiB.
-fn rebuilt(kind: Kind, now: &[u8], at: &str, depth: usize, g: &Gather) -> Result<Option<Vec<u8>>> {
+/// The levels above hold `held` bytes, `now` among them: the rebuild takes what the cap leaves.
+fn rebuilt(
+    kind: Kind,
+    now: &[u8],
+    at: &str,
+    depth: usize,
+    g: &Gather,
+    held: u64,
+) -> Result<Option<Vec<u8>>> {
     let mut edit = Edit::default();
     for (rest, file) in below(&g.writes, at) {
         let segments: Vec<String> = rest.split(address::JOIN).map(str::to_string).collect();
         edit.set(&segments, std::fs::read(file)?);
     }
-    let budget = Budget::new(HELD);
+    let budget = Budget::new(g.cap.saturating_sub(held));
     let b = Bounds {
         max: MAX_MEMBER,
         budget: &budget,
@@ -602,7 +621,7 @@ fn import(
             g.report.refused.push((label, "larger than 64 MiB".into()));
             continue;
         }
-        let (_, now) = level.plain(m, room(g.cap, held))?;
+        let (_, now) = level.plain(m, room(g.cap, held), &format!("{shown}{name}"))?;
         let what = noun(level.kind);
         if depth + 1 >= MAX_DEPTH {
             g.report.refused.push((
@@ -672,10 +691,31 @@ fn import(
         // make of it
         let file = dir.join(name);
         let file_name = format!("{shown}{name}");
-        if let Ok(held_bytes) = std::fs::read(&file)
-            && held_bytes != now
-            && rebuilt(kind, &now, &member_at, depth + 2, g)?.as_deref() != Some(&held_bytes[..])
-        {
+        // one larger than any container this can be is never read, and differs
+        let fits = std::fs::metadata(&file).is_ok_and(|m| m.len() <= MAX_MEMBER);
+        let beside = if fits {
+            std::fs::read(&file).ok()
+        } else {
+            None
+        };
+        let exists = std::fs::symlink_metadata(&file).is_ok();
+        let differs_now = match &beside {
+            Some(bytes) => {
+                *bytes != now
+                    && rebuilt(
+                        kind,
+                        &now,
+                        &member_at,
+                        depth + 2,
+                        g,
+                        held + now.len() as u64,
+                    )?
+                    .as_deref()
+                        != Some(&bytes[..])
+            }
+            None => exists && !fits,
+        };
+        if differs_now {
             g.report
                 .refused
                 .push((file_name, differs(name, kind.name())));
@@ -704,7 +744,7 @@ fn import(
             continue;
         }
         let new = std::fs::read(file).with_context(|| file_name.clone())?;
-        let (packed, now) = level.plain(m, room(g.cap, held))?;
+        let (packed, now) = level.plain(m, room(g.cap, held), &file_name)?;
         let count_unchanged = |r: &mut FolderImport| {
             if top {
                 r.unchanged += 1;
@@ -1155,10 +1195,9 @@ mod tests {
         let cap = mid.len() as u64 + 100;
         let to = out.path().join("x");
         let err = write_folder(root, GARC, &to, true, &cancel, Some(root), cap).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("unpacks to more than"),
-            "{err:#}"
-        );
+        let text = format!("{err:#}");
+        assert!(text.contains(&format!("{GARC}::0000::a")), "{text}");
+        assert!(text.contains("exceeds the memory limit"), "{text}");
         assert!(!to.exists(), "nothing left of it");
         // a folder made with room to spare is refused the same way on the way back
         let folder = out.path().join("f");
@@ -1166,9 +1205,24 @@ mod tests {
         std::fs::write(folder.join("0000.members/a.members/b"), [8u8; 4000]).unwrap();
         let err =
             import_within(root, GARC, &folder, false, &cancel, Keep::Original, cap).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.starts_with("0000.members/a:"), "{text}");
+        assert!(text.contains("exceeds the memory limit"), "{text}");
+        // a member file beside its folder larger than may be read is refused unread
+        let dir = garc_project(&[one(lz11::compress(&mid))]);
+        let root = dir.path();
+        let folder = out.path().join("g");
+        to_folder(root, GARC, &folder, true, &cancel).unwrap();
+        std::fs::write(folder.join("0000.members/a.members/b"), [8u8; 4000]).unwrap();
+        let file = std::fs::File::create(folder.join("0000")).unwrap();
+        file.set_len(MAX_MEMBER + 1).unwrap();
+        let dry = from_folder(root, GARC, &folder, false, &cancel).unwrap();
         assert!(
-            format!("{err:#}").contains("unpacks to more than"),
-            "{err:#}"
+            dry.refused
+                .iter()
+                .any(|(n, why)| n == "0000" && why.contains("differs")),
+            "{:?}",
+            dry.refused
         );
     }
 

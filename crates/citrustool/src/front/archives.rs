@@ -2489,6 +2489,40 @@ mod tests {
     }
 
     #[test]
+    fn a_pack_past_the_member_limit_counts_once_and_is_filled_later() {
+        use citrustool_archive::testing::sarc_bytes;
+        let sarc = sarc_bytes(false, 4, &[("a.bcstm", &cstm())]);
+        let pack = pack_bytes(b"PK", 4, &[&sarc, &sarc, &sarc]);
+        let (_f, project) = project_with(&garc_bytes(0x0400, 4, &[one(pack)]));
+        let file = project.join(GARC);
+        let g = tables(&file).unwrap();
+        // room for the pack's three members and one SARC member below them
+        let limits = Limits {
+            read: u64::MAX,
+            members: 4,
+        };
+        let mut r = Reader::open(&file, limits).unwrap();
+        let kinds = detect_with(&mut r, &g, &Cancel::default(), limits).unwrap();
+        assert_eq!(kinds.entries[0][0].members.len(), 3);
+        let (nested, limited) =
+            garc_nested(&mut r, GARC, &g, &kinds, Nested::new(), &Cancel::default()).unwrap();
+        let at = |m: usize| format!("{GARC}::0000::{m}");
+        assert_eq!(nested[&at(0)].members.len(), 1, "the first SARC is read");
+        assert_eq!(limited, 2, "the two SARCs past the limit, counted once");
+        for m in [1, 2] {
+            assert!(!nested.contains_key(&at(m)), "no record made by the limit");
+        }
+        // a later pass with room fills them
+        let mut r = Reader::open(&file, Limits::default()).unwrap();
+        let (nested, limited) =
+            garc_nested(&mut r, GARC, &g, &kinds, nested, &Cancel::default()).unwrap();
+        assert_eq!(limited, 0);
+        for m in 0..3 {
+            assert_eq!(nested[&at(m)].members.len(), 1, "{m}");
+        }
+    }
+
+    #[test]
     fn change_marks_reach_every_level_of_the_tree() {
         use citrustool_archive::testing::sarc_bytes;
         let pack = pack_bytes(b"PK", 4, &[&msbt(), &cstm()]);
