@@ -200,6 +200,21 @@ impl AnimationIndex {
 pub struct ModelProject {
     root: PathBuf,
     folders: Vec<String>,
+    /// The top file whose members were read last, as plain bytes: going through the models of
+    /// one container (a listing does) would unpack it again for each. Valid while its size and
+    /// time stay.
+    last_top: std::sync::Mutex<Option<LastTop>>,
+    /// How often a top file was unpacked for its members.
+    #[cfg(test)]
+    unpacks: std::sync::atomic::AtomicUsize,
+}
+
+/// See [`ModelProject::last_top`].
+struct LastTop {
+    path: PathBuf,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    plain: std::sync::Arc<Vec<u8>>,
 }
 
 /// The banner, the one file of a project outside the RomFS with a model.
@@ -336,7 +351,48 @@ impl ModelProject {
         Ok(ModelProject {
             root: root.to_path_buf(),
             folders: manifest.content.into_iter().map(|c| c.folder).collect(),
+            last_top: std::sync::Mutex::default(),
+            #[cfg(test)]
+            unpacks: Default::default(),
         })
+    }
+
+    #[cfg(test)]
+    fn unpacks(&self) -> usize {
+        self.unpacks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The plain bytes of the top file `file` (at most 64 MiB), kept for the next member read of
+    /// it; `None` for a larger one, which is read in place.
+    fn top_plain(&self, file: &str) -> Result<Option<std::sync::Arc<Vec<u8>>>, ModelError> {
+        let full = self.inside(&self.root.join(file), file)?;
+        let io = |source| ModelError::Io {
+            path: full.clone(),
+            source,
+        };
+        let stat = std::fs::metadata(&full).map_err(io)?;
+        if stat.len() > MAX_FILE {
+            return Ok(None);
+        }
+        let (size, modified) = (stat.len(), stat.modified().ok());
+        let mut last = self.last_top.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(top) = last
+            .as_ref()
+            .filter(|t| t.path == full && t.size == size && t.modified == modified)
+        {
+            return Ok(Some(top.plain.clone()));
+        }
+        let plain = std::sync::Arc::new(members::top_plain(file, read_bounded(&full)?)?);
+        #[cfg(test)]
+        self.unpacks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *last = Some(LastTop {
+            path: full.clone(),
+            size,
+            modified,
+            plain: plain.clone(),
+        });
+        Ok(Some(plain))
     }
 
     pub fn root(&self) -> &Path {
@@ -569,7 +625,11 @@ impl ModelProject {
             return Ok(None);
         }
         self.member_paths(path)?;
-        Ok(Some(members::read(&self.root, path)?))
+        let file = path.split_once("::").map_or(path, |(f, _)| f);
+        Ok(Some(match self.top_plain(file)? {
+            Some(top) => members::read_in(path, &top)?,
+            None => members::read(&self.root, path)?,
+        }))
     }
 
     /// Writes `bytes` as the GARC member at `path`; the archive's first change keeps it.
@@ -1561,6 +1621,25 @@ mod tests {
             &[("0", b"unknown data".as_slice()), ("1", &packed)],
         );
         project(&BTreeMap::from([(NARC, narc)]))
+    }
+
+    #[test]
+    fn members_of_one_container_unpack_it_once() {
+        let dir = nested_project();
+        let p = ModelProject::open(dir.path()).unwrap();
+        let path = format!("{NARC}::1::m.bcres");
+        for _ in 0..3 {
+            assert_eq!(p.model_names(&path).unwrap(), ["thing"]);
+        }
+        assert!(p.read(&format!("{NARC}::0")).is_err());
+        assert_eq!(p.unpacks(), 1, "the top file read once");
+        p.save(&path, &changed_model()).unwrap();
+        assert_eq!(
+            p.read(&path).unwrap(),
+            changed_model(),
+            "a changed file is read anew"
+        );
+        assert_eq!(p.unpacks(), 2);
     }
 
     #[test]
