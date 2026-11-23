@@ -117,14 +117,6 @@ pub(super) fn archive_row(
 /// The indent of a member line per level, and in a tight line.
 const INDENT: f32 = 18.0;
 const TIGHT_INDENT: f32 = 12.0;
-/// The margin beside a member's name in a tight line.
-const TIGHT_PADDING: f32 = 4.0;
-/// The gap beside a member's triangle in a tight line.
-const TIGHT_GAP: f32 = 4.0;
-/// The indent a level keeps at least, so a member stays right of its container.
-const LEAST_STEP: f32 = 4.0;
-/// The characters a member's name keeps before the indent gives way for them.
-const NAME_CHARS: usize = 8;
 
 /// The lines of an archive as the explorer shows them: its entries one by one, or with packs
 /// unfolded (or a search) a list made once and kept until the tree or the packs change.
@@ -259,11 +251,9 @@ fn entries(
     let focused = ui.memory(|m| m.focused());
     let mut focused_at = None;
     // what gives way when lines are tight: the kind tag first (still named on hover and to a
-    // screen reader), then the indent to 12 px a level (the folders' above the archive too),
-    // then the name, cut down to 8 characters before anything else; the change mark always
-    // stays whole. Indent and shift are the same for every line drawn, so a member stays right
-    // of its container.
-    let gap = ui.spacing().item_spacing.x;
+    // screen reader), then the indent to 12 px a level from the archive's own, then the name,
+    // cut as far as needed (whole on hover); the change mark always stays whole. The indent is
+    // the same for every line drawn, so each member stays right of its container.
     let fits: Vec<Fit> = drawn
         .iter()
         .map(|&k| {
@@ -277,32 +267,11 @@ fn entries(
             )
         })
         .collect();
-    let tight = fits.iter().any(|f| f.tight);
-    // the folders above the archive and the archive's own body
-    let folders = (archive.path.matches('/').count() + 1) as f32;
-    // and the name's button a narrower margin, the triangle a narrower gap
-    let (gained, mut per, padding, name_gap) = if tight {
-        (
-            folders * (ui.spacing().indent - TIGHT_INDENT).max(0.0),
-            TIGHT_INDENT,
-            TIGHT_PADDING,
-            TIGHT_GAP,
-        )
+    let per = if fits.iter().any(|f| f.tight) {
+        TIGHT_INDENT
     } else {
-        (0.0, INDENT, ui.spacing().button_padding.x, gap)
+        INDENT
     };
-    let toggle = 14.0 + 2.0 * name_gap;
-    for (&k, f) in drawn.iter().zip(&fits) {
-        let line = lines.get(k);
-        if line.depth() == 0 {
-            continue;
-        }
-        // the name keeps its 8 characters, the indent giving way for them (with a spacing's
-        // slack: the cut is made glyph by glyph against the button's width)
-        let least = name_width(ui, &node_of(archive, &line).name, NAME_CHARS, padding) + gap;
-        let left = f.room + gained - f.tag_room - toggle - least;
-        per = per.min(left / line.depth() as f32).max(LEAST_STEP);
-    }
     for (&k, f) in drawn.iter().zip(fits) {
         let line = lines.get(k);
         let node = node_of(archive, &line);
@@ -311,15 +280,13 @@ fn entries(
         let Fit { tag, show_tag, .. } = f;
         let whole_line = line_rect(k);
         let indent = per * line.depth() as f32;
-        let mut drawn_line = whole_line;
-        drawn_line.min.x -= gained;
         let mut child = ui.new_child(
             UiBuilder::new()
-                .max_rect(drawn_line)
+                .max_rect(whole_line)
                 .layout(Layout::right_to_left(Align::Center))
                 .scope_id(id),
         );
-        child.set_clip_rect(clip.intersect(drawn_line));
+        child.set_clip_rect(clip.intersect(whole_line));
         state_chip(&mut child, p, node);
         if show_tag {
             tag_chip(&mut child, p, node, rows);
@@ -332,14 +299,13 @@ fn entries(
         let hidden_tag = tag.filter(|_| !show_tag).map(|(w, _)| w);
         let name = child
             .with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().button_padding.x = padding;
-                ui.spacing_mut().item_spacing.x = name_gap;
                 ui.add_space(indent);
                 if !node.children.is_empty() {
                     pack_toggle(ui, node, rows);
                 } else {
                     // as far in as a pack's name beside its triangle
-                    ui.add_space(14.0 + name_gap);
+                    let gap = ui.spacing().item_spacing.x;
+                    ui.add_space(14.0 + gap);
                 }
                 file_name(
                     ui,
@@ -413,14 +379,12 @@ fn entries(
     }
 }
 
-/// How a member line fits its width: its kind tag and whether it is drawn, whether the line is
-/// tight without it, the room beside the change mark and what a drawn tag takes of it.
+/// How a member line fits its width: its kind tag and whether it is drawn, and whether the
+/// line is tight without it.
 struct Fit {
     tag: Option<(String, f32)>,
     show_tag: bool,
     tight: bool,
-    room: f32,
-    tag_room: f32,
 }
 
 fn fit(ui: &Ui, node: &FileNode, depth: usize, width: f32, rows: &Rows) -> Fit {
@@ -443,8 +407,6 @@ fn fit(ui: &Ui, node: &FileNode, depth: usize, width: f32, rows: &Rows) -> Fit {
         tight: INDENT * depth + toggle + whole + tag_room > room,
         tag,
         show_tag,
-        room,
-        tag_room,
     }
 }
 
@@ -2631,8 +2593,8 @@ mod tests {
                 |r: &egui::Rect, row: egui::Rect| (r.center().y - row.center().y).abs() < 4.0;
             for name in ["in.sarc", "deepest_member_name.bin"] {
                 let row = get(&h, name).rect();
-                // the name keeps at least 8 characters (or all it has)
-                let (shown, name_text, _) = texts
+                // the name may be cut as far as needed: the tree's levels come first
+                let (_, name_text, _) = texts
                     .iter()
                     .find(|(t, r, _)| {
                         same_line(r, row)
@@ -2640,11 +2602,6 @@ mod tests {
                             && name.starts_with(t.trim_end_matches('…'))
                     })
                     .unwrap_or_else(|| panic!("{name} is drawn"));
-                let kept = shown.trim_end_matches('…').chars().count();
-                assert!(
-                    kept >= 8.min(name.chars().count()),
-                    "{name} shows {shown:?} at {light}"
-                );
                 // its change mark is drawn whole, inside the explorer, right of the name
                 let (_, drawn, clip) = texts
                     .iter()
@@ -2668,17 +2625,43 @@ mod tests {
                 }
             }
             assert!(beside(&h, "in.sarc", "Archive"), "the tag is still named");
-            // a member stays right of its container
-            let (outer, inner) = (
-                get(&h, "in.sarc").rect(),
-                get(&h, "deepest_member_name.bin").rect(),
-            );
-            assert!(inner.left() > outer.left(), "{inner:?} right of {outer:?}");
+            // every member's name lies right of its container's, every triangle right of its
+            // container's, the archive's own included
+            let chain = [
+                "7",
+                "0000",
+                "mid.sarc",
+                "in.sarc",
+                "deepest_member_name.bin",
+            ];
+            for pair in chain.windows(2) {
+                let (outer, inner) = (get(&h, pair[0]).rect(), get(&h, pair[1]).rect());
+                assert!(
+                    inner.left() > outer.left(),
+                    "{} {inner:?} right of {} {outer:?}",
+                    pair[1],
+                    pair[0]
+                );
+            }
+            assert!(get(&h, "a.bin").rect().left() > get(&h, "0000").rect().left());
+            let triangle = |name: &str| h.get_by_label(&format!("Fold {name}")).rect();
+            for pair in ["7", "0000", "mid.sarc", "in.sarc"].windows(2) {
+                let (outer, inner) = (triangle(pair[0]), triangle(pair[1]));
+                assert!(
+                    inner.left() > outer.left(),
+                    "the triangle of {} {inner:?} right of {}'s {outer:?}",
+                    pair[1],
+                    pair[0]
+                );
+            }
             // the long name is cut with an ellipsis and named in full on hover
+            let deepest = get(&h, "deepest_member_name.bin").rect();
             assert!(
-                texts
-                    .iter()
-                    .any(|(t, _, _)| t.starts_with("deepest") && t.ends_with('…')),
+                texts.iter().any(|(t, r, _)| {
+                    (r.center().y - deepest.center().y).abs() < 4.0
+                        && t.ends_with('…')
+                        && "deepest_member_name.bin".starts_with(t.trim_end_matches('…'))
+                }),
                 "the name is cut"
             );
             get(&h, "deepest_member_name.bin").hover();
