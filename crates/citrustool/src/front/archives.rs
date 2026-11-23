@@ -33,11 +33,12 @@ pub use nested::{ContainerKinds, Nested, Slot};
 
 /// The version of the kind rules: a cache made with other rules (or none) is read again. 1: kinds
 /// by content (footer sizes, SARC/NARC/CTPK/CIA), Empty slots, the BCH note. 2: LZ10. 3: loose
-/// packed files by their inner kind, details with commas. 4: NARC by its chunk chain.
-const RULES: u32 = 4;
+/// packed files by their inner kind, details with commas. 4: NARC by its chunk chain. 5: the
+/// note on a BFLIM CitrusTool-Texture cannot read.
+const RULES: u32 = 5;
 /// The version of the nested records: a cache whose nested records were made by other rules (or
-/// that has none) has them read again, its GARC records kept.
-const NESTED_RULES: u32 = 1;
+/// that has none) has them read again, its GARC records kept. 2: the BFLIM note.
+const NESTED_RULES: u32 = 2;
 
 /// Where the kind cache lives, below the project.
 pub const KINDS: &str = citrustool_archive::members::KINDS;
@@ -2342,6 +2343,43 @@ mod tests {
         );
     }
 
+    /// A cache made before the BFLIM note tags a BFLIM Texture cannot read as a plain BFLIM:
+    /// it is read again once, and the member then opens in hex.
+    #[test]
+    fn a_cache_before_the_bflim_note_is_read_again() {
+        use citrustool_archive::testing::sarc_bytes;
+        use citrustool_texture::pica::Format;
+        let mut bad = citrustool_texture::testing::flim_bytes(8, 8, Format::L8, 0);
+        let at = bad.len() - 0x14 + 15;
+        bad[at] = 1;
+        let sarc = sarc_bytes(false, 4, &[("a.bflim", &bad)]);
+        let garc = garc_bytes(0x0400, 4, &[one(sarc)]);
+        let (_f, project) = project_with(&garc);
+        let member = format!("{GARC}::0000::a.bflim");
+        let kind = |t: &[FileNode]| find(t, &member).unwrap().kind.clone().unwrap();
+        archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+        let fresh = kind(&tree(&project));
+        assert!(!crate::front::kinds::texture_reads(&fresh));
+        let cache = project.join(KINDS).join(format!("{GARC}.toml"));
+        let text = std::fs::read_to_string(&cache).unwrap();
+        let note = format!(":{}\"", crate::front::kinds::FLIM_NOTE);
+        assert!(text.contains(&note), "{text}");
+        // as the rules before the note wrote it
+        let old = text
+            .replace(&note, "\"")
+            .replacen(&format!("rules = {RULES}\n"), "rules = 4\n", 1)
+            .replacen(
+                &format!("nested_rules = {NESTED_RULES}\n"),
+                "nested_rules = 1\n",
+                1,
+            );
+        std::fs::write(&cache, old).unwrap();
+        archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+        let again = kind(&tree(&project));
+        assert_eq!(again, fresh, "read again with the note");
+        assert!(!crate::front::kinds::texture_reads(&again));
+    }
+
     #[test]
     fn old_kind_cache_still_read() {
         use citrustool_archive::testing::sarc_bytes;
@@ -2358,10 +2396,10 @@ mod tests {
         let garc = garc_bytes(0x0400, 4, &[one(sarc), one(cstm()), one(outer)]);
         let (_f, project) = project_with(&garc);
         let (size, modified, nanos) = key(&project.join(GARC)).unwrap();
-        // as the version before nested containers wrote it; entry 1 claims a kind its bytes
-        // do not have, so only a cache read gives it
+        // as the version before nested containers wrote it (with this version's top-level rules);
+        // entry 1 claims a kind its bytes do not have, so only a cache read gives it
         let old = format!(
-            "rules = 4\nsize = {size}\nmodified = {modified}\nnanos = {nanos}\n\
+            "rules = {RULES}\nsize = {size}\nmodified = {modified}\nnanos = {nanos}\n\
              limited = 0\nread_limit = 268435456\nmember_limit = 1000000\n\n\
              [[sub]]\nentry = 0\nsub = 0\n\n[sub.kind]\ncategory = \"Archive\"\n\
              format = \"SARC\"\ndetail = \"1 file\"\n\n\
