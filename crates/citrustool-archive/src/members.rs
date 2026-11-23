@@ -627,6 +627,20 @@ fn open_member(full: &Path, p: &address::Path) -> Result<Level, ArchiveError> {
         .ok_or_else(|| refuse(format!("{} names no member", address::join(p))))
 }
 
+/// How each level on the way to the member at `address` is stored: the top file first, then
+/// each member down to the one named (None where it is stored plain). A write of the member packs
+/// every packed level again. Reads the levels above the member as [`read`] does.
+pub fn wraps(root: &Path, address: &str) -> Result<Vec<Option<Wrap>>, ArchiveError> {
+    let p = member_path(address)?;
+    let mut top = open_top(&checked(root, &p.file)?, &p.file)?;
+    let budget = Budget::new(HELD);
+    let b = bounds(&budget, &wrap::no_progress);
+    let levels = nested::open(top.kind, &mut top.src, top.len, &p.segments, &b, &p.file)?;
+    let mut out = vec![top.packed.as_ref().map(|(w, _)| *w)];
+    out.extend(levels.iter().map(|l| l.wrap));
+    Ok(out)
+}
+
 /// The plain bytes of the member at `address` in the project at `root`. Reading below the
 /// originals folder (`root.join(originals)`) gives the member as unpacked.
 pub fn read(root: &Path, address: &str) -> Result<Vec<u8>, ArchiveError> {
@@ -2525,6 +2539,33 @@ mod tests {
             changed(root, &at("0000")),
             Err(ArchiveError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn wraps_name_how_each_level_is_packed() {
+        let inner = crate::testing::sarc_bytes(false, 0x80, &[("b.bin", b"bravo")]);
+        let szs = wrap::pack(Wrap::Yaz0, inner.clone());
+        let lz = crate::lz11::compress(b"packed member");
+        let top = darc_bytes(&[("in.szs", szs), ("in.sarc", inner), ("p.bin", lz)]);
+        let (dir, name) = loose("ui.arc", &top);
+        let root = dir.path();
+        let at = |seg: &str| format!("{name}::{seg}");
+        assert_eq!(
+            wraps(root, &at("in.szs::b.bin")).unwrap(),
+            [None, Some(Wrap::Yaz0), None]
+        );
+        assert_eq!(
+            wraps(root, &at("in.sarc::b.bin")).unwrap(),
+            [None, None, None]
+        );
+        assert_eq!(wraps(root, &at("p.bin")).unwrap(), [None, Some(Wrap::Lz11)]);
+        // a packed top file
+        let (dir, name) = loose("t.szs", &wrap::pack(Wrap::Yaz0, top));
+        assert_eq!(
+            wraps(dir.path(), &format!("{name}::in.sarc::b.bin")).unwrap(),
+            [Some(Wrap::Yaz0), None, None]
+        );
+        assert!(wraps(dir.path(), &name).is_err(), "no member");
     }
 
     #[test]

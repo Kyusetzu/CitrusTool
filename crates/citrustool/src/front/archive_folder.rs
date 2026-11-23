@@ -385,6 +385,23 @@ pub fn from_folder(
     from_folder_keeping(root, address, dir, apply, cancel, Keep::Original)
 }
 
+/// [`from_folder`], the write's packing (Yaz0 above all) reporting the bytes done to `progress`;
+/// false from it, or a Cancel, stops the write with the file left as it was.
+pub fn from_folder_with(
+    root: &Path,
+    address: &str,
+    dir: &Path,
+    apply: bool,
+    cancel: &Cancel,
+    progress: wrap::Progress,
+) -> Result<FolderImport> {
+    let how = Writing {
+        keep: Keep::Original,
+        progress,
+    };
+    import_within(root, address, dir, apply, cancel, how, HELD)
+}
+
 /// The files and members folders of a folder level, by member segment: plain files (not
 /// starting with `.`, no links), and for a named container its subfolders' files too.
 struct Found {
@@ -453,7 +470,18 @@ pub fn from_folder_keeping(
     cancel: &Cancel,
     keep: Keep,
 ) -> Result<FolderImport> {
-    import_within(root, address, dir, apply, cancel, keep, HELD)
+    let how = Writing {
+        keep,
+        progress: &wrap::no_progress,
+    };
+    import_within(root, address, dir, apply, cancel, how, HELD)
+}
+
+/// How a folder import writes: the original kept as `keep` says, the packing reported to
+/// `progress`.
+struct Writing<'a> {
+    keep: Keep,
+    progress: wrap::Progress<'a>,
 }
 
 /// [`from_folder_keeping`] with the levels holding at most `cap` bytes together.
@@ -463,7 +491,7 @@ fn import_within(
     dir: &Path,
     apply: bool,
     cancel: &Cancel,
-    keep: Keep,
+    how: Writing,
     cap: u64,
 ) -> Result<FolderImport> {
     let mut level = Level::open(root, address)?;
@@ -507,8 +535,8 @@ fn import_within(
             );
         }
         // a Cancel while it packs (Yaz0 can take a while) leaves the file as it was
-        let go_on = |_: u64, _: u64| !cancel.is_cancelled();
-        report.written = members::write_all(root, &bytes, keep, &go_on)?;
+        let go_on = |done: u64, total: u64| (how.progress)(done, total) && !cancel.is_cancelled();
+        report.written = members::write_all(root, &bytes, how.keep, &go_on)?;
         // the container is written: the member files whose containers changed through their
         // members follow it, so the folder still matches (never through a link)
         for (name, file, at) in refresh {
@@ -819,6 +847,36 @@ mod tests {
         std::fs::create_dir_all(full.parent().unwrap()).unwrap();
         std::fs::write(&full, &garc).unwrap();
         (dir, garc)
+    }
+
+    #[test]
+    fn a_write_through_yaz0_reports_and_cancels() {
+        use citrustool_archive::testing::sarc_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let szs = citrustool_archive::yaz0::compress(&sarc_bytes(false, 4, &[("a", b"aaaa")]));
+        std::fs::write(root.join("s.szs"), &szs).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("f");
+        let cancel = Cancel::default();
+        to_folder(root, "s.szs", &folder, false, &cancel).unwrap();
+        std::fs::write(folder.join("a"), b"AAAA").unwrap();
+        let heard = std::cell::Cell::new(0);
+        let stop = |_: u64, _: u64| {
+            heard.set(heard.get() + 1);
+            false
+        };
+        let err = from_folder_with(root, "s.szs", &folder, true, &cancel, &stop).unwrap_err();
+        assert!(crate::is_cancelled(&err), "{err:#}");
+        assert!(heard.get() > 0, "the packing is reported");
+        assert_eq!(std::fs::read(root.join("s.szs")).unwrap(), szs);
+        // a Cancel while it packs stops it the same way
+        cancel.cancel();
+        let go = |_: u64, _: u64| true;
+        assert!(from_folder_with(root, "s.szs", &folder, true, &cancel, &go).is_err());
+        assert_eq!(std::fs::read(root.join("s.szs")).unwrap(), szs);
+        let done = from_folder_with(root, "s.szs", &folder, true, &Cancel::default(), &go).unwrap();
+        assert_eq!(done.written, 1);
     }
 
     #[test]
@@ -1205,8 +1263,19 @@ mod tests {
         let folder = out.path().join("f");
         to_folder(root, GARC, &folder, true, &cancel).unwrap();
         std::fs::write(folder.join("0000.members/a.members/b"), [8u8; 4000]).unwrap();
-        let err =
-            import_within(root, GARC, &folder, false, &cancel, Keep::Original, cap).unwrap_err();
+        let err = import_within(
+            root,
+            GARC,
+            &folder,
+            false,
+            &cancel,
+            Writing {
+                keep: Keep::Original,
+                progress: &wrap::no_progress,
+            },
+            cap,
+        )
+        .unwrap_err();
         let text = format!("{err:#}");
         assert!(text.starts_with("0000.members/a:"), "{text}");
         assert!(text.contains("exceeds the memory limit"), "{text}");
