@@ -15,12 +15,19 @@ import sys
 from pathlib import Path
 
 from fontTools import subset
+from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTFont
 from fontTools.varLib import instancer
 
-ROBOTO = {400: "RobotoFlex-Regular.ttf", 500: "RobotoFlex-Medium.ttf", 600: "RobotoFlex-SemiBold.ttf"}
+ROBOTO = {400: "Regular", 500: "Medium", 600: "SemiBold"}
 SYMBOLS = {0: "MaterialSymbolsRounded-Outlined.ttf", 1: "MaterialSymbolsRounded-Filled.ttf"}
-ICON_LINE = re.compile(r'^\s*\w+ = "([a-z0-9_]+)" 0x([0-9a-f]+),$', re.M)
+ICON_LINE = re.compile(r'^\s*(\w+) = "([a-z0-9_]+)" 0x([0-9a-f]+),$', re.M)
+SAME_WHEN_FILLED = re.compile(r"SAME_WHEN_FILLED: &\[Icon\] = &\[(.*?)\];", re.S)
+
+
+def load(path):
+    """The font at `path`; saving keeps its `head.modified` stamp, so re-cuts are byte-identical."""
+    return TTFont(path, recalcTimestamp=False)
 
 
 def pinned(font, wanted):
@@ -36,8 +43,29 @@ def pinned(font, wanted):
     return static
 
 
+def named(font, family, style):
+    """Names the instance `family` `style`. The instancer's own renaming (updateFontNames) needs
+    STAT values for every axis, which Roboto Flex's parametric axes lack."""
+    name = font["name"]
+    name.removeNames(nameID=25)  # the variations PostScript prefix
+    ribbi = style == "Regular"
+    for name_id, value in {
+        1: family if ribbi else f"{family} {style}",
+        2: "Regular",
+        3: f"{family.replace(' ', '')}-{style}",
+        4: f"{family} {style}",
+        6: f"{family.replace(' ', '')}-{style}",
+        16: family,
+        17: style,
+    }.items():
+        name.setName(value, name_id, 3, 1, 0x409)
+        if name.getName(name_id, 1, 0, 0):
+            name.setName(value, name_id, 1, 0, 0)
+
+
 def icon_code_points(icons_rs, codepoints):
-    """The code points of the symbols in `icons_rs`, each checked against the official file."""
+    """The code points of the symbols in `icons_rs` by variant, each checked against the official
+    file, and the variants `icons_rs` lists as the same when filled."""
     official = {}
     for line in Path(codepoints).read_text(encoding="ascii").splitlines():
         name, code = line.split()
@@ -45,23 +73,29 @@ def icon_code_points(icons_rs, codepoints):
     table = ICON_LINE.findall(Path(icons_rs).read_text(encoding="utf-8"))
     if not table:
         sys.exit("no icons found in the table")
-    points = []
-    for name, code in table:
+    points = {}
+    for variant, name, code in table:
         if official.get(name) != int(code, 16):
             sys.exit(f"{name}: 0x{code} is not its official code point")
-        points.append(int(code, 16))
-    return points
+        points[variant] = int(code, 16)
+    listed = SAME_WHEN_FILLED.search(Path(icons_rs).read_text(encoding="utf-8"))
+    if not listed:
+        sys.exit("no SAME_WHEN_FILLED list found")
+    same = set(re.findall(r"Icon::(\w+)", listed.group(1)))
+    return points, same
 
 
 def main(roboto, symbols, codepoints, icons_rs, out):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    for weight, name in ROBOTO.items():
-        static = pinned(TTFont(roboto), {"wght": weight})
-        static.save(out / name)
+    for weight, style in ROBOTO.items():
+        static = pinned(load(roboto), {"wght": weight})
+        named(static, "Roboto Flex", style)
+        static.save(out / f"RobotoFlex-{style}.ttf")
 
-    points = icon_code_points(icons_rs, codepoints)
-    font = TTFont(symbols)
+    by_variant, listed_same = icon_code_points(icons_rs, codepoints)
+    points = list(by_variant.values())
+    font = load(symbols)
     options = subset.Options()
     options.layout_features = []
     options.ignore_missing_unicodes = False
@@ -72,18 +106,28 @@ def main(roboto, symbols, codepoints, icons_rs, out):
     for fill, name in SYMBOLS.items():
         # re-read the subset each time: instancing changes the font in place
         font.save(out / name)
-        static = pinned(TTFont(out / name), {"FILL": fill, "wght": 400, "opsz": 24, "GRAD": 0})
+        static = pinned(load(out / name), {"FILL": fill, "wght": 400, "opsz": 24, "GRAD": 0})
         cmap = static.getBestCmap()
         missing = [hex(p) for p in points if p not in cmap]
         if missing:
             sys.exit(f"{name}: missing {missing}")
         static.save(out / name)
         cuts[fill] = static
-    glyf = [cuts[f]["glyf"] for f in SYMBOLS]
-    if all(glyf[0][g].getCoordinates(glyf[0])[0] == glyf[1][g].getCoordinates(glyf[1])[0]
-           for g in cuts[0].getGlyphOrder()):
+    def outline(fill, point):
+        pen = RecordingPen()
+        cut = cuts[fill]
+        cut.getGlyphSet()[cut.getBestCmap()[point]].draw(pen)
+        return pen.value
+
+    same = {v for v, p in by_variant.items() if outline(0, p) == outline(1, p)}
+    if same == set(by_variant):
         sys.exit("outlined and filled cuts have the same outlines")
-    for name in [*ROBOTO.values(), *SYMBOLS.values()]:
+    if same != listed_same:
+        sys.exit(
+            "SAME_WHEN_FILLED in icons.rs is out of date: "
+            f"add {sorted(same - listed_same)}, remove {sorted(listed_same - same)}"
+        )
+    for name in [*(f"RobotoFlex-{s}.ttf" for s in ROBOTO.values()), *SYMBOLS.values()]:
         print(f"{name}: {(out / name).stat().st_size} bytes")
 
 

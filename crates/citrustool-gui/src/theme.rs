@@ -1080,6 +1080,18 @@ mod tests {
         assert_ne!(bytes("symbols-outlined"), bytes("symbols-filled"));
     }
 
+    /// Whether the platform has a font fontique falls back to for Japanese.
+    fn has_japanese_fallback() -> bool {
+        let mut collection = fontique::Collection::new(fontique::CollectionOptions {
+            shared: false,
+            system_fonts: true,
+        });
+        collection
+            .fallback_families((fontique::Script::from_bytes(*b"Hira"), "ja"))
+            .next()
+            .is_some()
+    }
+
     #[test]
     fn japanese_and_accented_text_render() {
         // accented Latin, Greek and Cyrillic come with the embedded fonts alone
@@ -1094,7 +1106,11 @@ mod tests {
                 );
             }
         }
-        // Japanese game text comes through the system fallback (needs a CJK font installed)
+        // Japanese game text comes through the system fallback, which needs a CJK font
+        if !has_japanese_fallback() {
+            eprintln!("no Japanese system font: the Japanese half is skipped");
+            return;
+        }
         let ctx = fonts_context(true);
         for family in text_families() {
             let font = FontId::new(14.0, family.clone());

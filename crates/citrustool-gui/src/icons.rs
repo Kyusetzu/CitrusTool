@@ -127,8 +127,46 @@ icons! {
     Wifi = "wifi" 0xe63e,
 }
 
+/// The symbols whose filled cut draws the same as the outlined one (arrows, chevrons, check,
+/// plus and the like). `cut.py` refuses to cut while this list is out of date.
+pub const SAME_WHEN_FILLED: &[Icon] = &[
+    Icon::AccessibilityNew,
+    Icon::Add,
+    Icon::ArrowBack,
+    Icon::ArrowDropDown,
+    Icon::ArrowDropUp,
+    Icon::ArrowRange,
+    Icon::ArrowUpward,
+    Icon::Check,
+    Icon::CheckBoxOutlineBlank,
+    Icon::ChevronLeft,
+    Icon::ChevronRight,
+    Icon::Close,
+    Icon::Code,
+    Icon::Compress,
+    Icon::DirectionsWalk,
+    Icon::Download,
+    Icon::ExpandMore,
+    Icon::Forward5,
+    Icon::History,
+    Icon::HourglassTop,
+    Icon::MusicNote,
+    Icon::OpenInNew,
+    Icon::PriorityHigh,
+    Icon::Remove,
+    Icon::Replay5,
+    Icon::Search,
+    Icon::TaskAlt,
+    Icon::Translate,
+    Icon::Undo,
+    Icon::Upload,
+    Icon::Wifi,
+];
+
 /// The font family and character that draw `icon`: outlined by default, `filled` for an active
-/// or selected state.
+/// or selected state. For the symbols in [`SAME_WHEN_FILLED`] both look the same, so an active or
+/// selected state must also show in another way (a container, a colour and a word), never by the
+/// fill alone.
 pub fn glyph(icon: Icon, filled: bool) -> (FontFamily, char) {
     let family = if filled { SYMBOLS_FILLED } else { SYMBOLS };
     (FontFamily::Name(family.into()), icon.code_point())
@@ -165,6 +203,16 @@ mod tests {
                 assert!(!ctx.fonts_mut(|f| f.has_glyph(&font, absent)), "{absent:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_same_when_filled_list_names_each_symbol_once() {
+        let mut listed = SAME_WHEN_FILLED.to_vec();
+        listed.sort_by_key(|i| i.name());
+        listed.dedup();
+        assert_eq!(listed.len(), SAME_WHEN_FILLED.len());
+        // most symbols do change when filled, or the filled cut would be pointless
+        assert!(SAME_WHEN_FILLED.len() < Icon::ALL.len() / 2);
     }
 
     #[test]
