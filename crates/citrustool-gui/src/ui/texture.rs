@@ -309,10 +309,24 @@ pub(super) fn icon_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &s
 /// The texture file's basic view in the Files view's right column. Returns false when the pane
 /// cannot open.
 pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
+    // an image of this archive chosen in the explorer is the one shown
+    let go_to = state
+        .go_to_image
+        .take_if(|(d, _)| d == path)
+        .map(|(_, i)| i);
     let Some(pane) = state.texture_pane() else {
         return false;
     };
     pane.choose(path);
+    if let Some(inner) = go_to
+        && let Some(open) = pane.open.as_mut()
+        && let Some(at) = open
+            .images
+            .iter()
+            .position(|(e, _)| e.inner.as_deref() == Some(inner.as_str()))
+    {
+        open.selected = at;
+    }
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     if let Some((_, why)) = pane.load_error.clone().filter(|(f, _)| f == path) {
         ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));

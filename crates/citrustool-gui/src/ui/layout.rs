@@ -22,10 +22,15 @@ pub(super) fn pane(
     path: &str,
     images: bool,
 ) -> bool {
+    // an image of this archive chosen in the explorer shows among its images
+    let go_to_image = images && state.go_to_image.as_ref().is_some_and(|(d, _)| d == path);
     let Some(pane) = state.layout_pane() else {
         return false;
     };
     pane.choose(path);
+    if go_to_image && let Some(open) = pane.open.as_mut() {
+        open.show_images = true;
+    }
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     if let Some((_, why)) = pane.load_error.clone().filter(|(f, _)| f == path) {
         ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));

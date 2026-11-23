@@ -7,7 +7,7 @@ use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, UiBuilder};
 use super::editor::{
     Pick, action_head, card as card_frame, output_row, path_row, primary_button_unless,
 };
-use super::files::{Rows, file_row, hold_arrows};
+use super::files::{Rows, file_chips, file_name, file_row, hold_arrows};
 use super::{filled, outlined, segmented};
 use crate::archive::{ArchiveTask, import_line};
 use crate::state::{GuiState, Status};
@@ -111,6 +111,9 @@ pub(super) fn archive_row(
         rows.archives.wants.borrow_mut().push(node.path.clone());
     }
 }
+
+/// The width a member's name keeps at least, its indent given up first.
+const NAME_ROOM: f32 = 48.0;
 
 /// The lines of an archive as the explorer shows them: its entries one by one, or with packs
 /// unfolded (or a search) a list made once and kept until the tree or the packs change.
@@ -251,19 +254,28 @@ fn entries(
         let mut child = ui.new_child(
             UiBuilder::new()
                 .max_rect(line_rect(k))
-                .layout(Layout::left_to_right(Align::Center))
+                .layout(Layout::right_to_left(Align::Center))
                 .scope_id(id),
         );
         child.set_clip_rect(clip.intersect(line_rect(k)));
-        child.add_space(18.0 * line.depth() as f32);
-        if !node.children.is_empty() {
-            pack_toggle(&mut child, node, rows);
-        } else {
-            // as far in as a pack's name beside its triangle
-            let gap = child.spacing().item_spacing.x;
-            child.add_space(14.0 + gap);
-        }
-        let name = file_row(&mut child, p, node, selected, chosen, rows);
+        // the tag and the state on the right, always whole; the name takes what is left and is
+        // cut with an ellipsis
+        file_chips(&mut child, p, node, rows, true);
+        let name = child
+            .with_layout(Layout::left_to_right(Align::Center), |ui| {
+                // deep lines in a narrow explorer give up indent before the name its room
+                let gap = ui.spacing().item_spacing.x;
+                let room = ui.available_width() - 14.0 - 2.0 * gap - NAME_ROOM;
+                ui.add_space((18.0 * line.depth() as f32).min(room).max(0.0));
+                if !node.children.is_empty() {
+                    pack_toggle(ui, node, rows);
+                } else {
+                    // as far in as a pack's name beside its triangle
+                    ui.add_space(14.0 + gap);
+                }
+                file_name(ui, node, selected, chosen, rows, true)
+            })
+            .inner;
         if pending.as_deref() == Some(node.path.as_str()) {
             name.request_focus();
             ui.data_mut(|d| d.remove::<String>(pending_key));
@@ -502,6 +514,15 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             .filter(|(pr, _)| Some(pr) == project.as_ref())
         {
             ui.add(egui::Label::new(RichText::new(format!("Failed: {why}")).color(p.warn)).wrap());
+        }
+        if card.cancelled.as_ref() == project.as_ref() && card.cancelled.is_some() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Cancelled: nothing was written, the archive is as it was")
+                        .color(p.on_surface_variant),
+                )
+                .wrap(),
+            );
         }
         match card.task {
             ArchiveTask::ToFolder => {
@@ -2322,22 +2343,53 @@ mod tests {
         );
         let darc = tex::darc_bytes(&[
             ("blyt/menu.bclyt", screen),
-            ("timg/button.bclim", tex::clim_bytes(8, 8, Format::Rgba4)),
+            ("timg/a_first.bclim", tex::clim_bytes(8, 8, Format::Rgba4)),
+            ("timg/button.bclim", tex::clim_bytes(16, 8, Format::Rgba4)),
+            ("misc/odd.bin", b"ABCDEFGH".to_vec()),
         ]);
         let f = garc_fixture(&darc);
         let mut h = files(state_at(&f, "project/"));
         press(&mut h, "7", egui::Key::ArrowRight);
         settle(&mut h);
-        for name in ["timg/button.bclim", "blyt/menu.bclyt"] {
+        for (name, want) in [
+            ("timg/button.bclim", View::Texture),
+            ("blyt/menu.bclyt", View::Layout),
+        ] {
             get(&h, name).click();
             settle(&mut h);
+            h.run();
             let selected = h.state().files.as_ref().unwrap().selected.clone();
             assert_eq!(selected.as_deref(), Some(GARC), "{name} opens its DARC");
             let open = h.state().open.clone().unwrap();
-            let (view, _) = super::super::single::mode_at(h.state(), &open.project, GARC);
-            assert_eq!(view, View::Layout, "{name}");
+            let (_, tool) = super::super::single::mode_at(h.state(), &open.project, GARC);
+            assert_eq!(tool, Some(want), "{name}");
             assert!(h.state().hex.is_none(), "{name} is not in the hex editor");
+            if want == View::Texture {
+                // the image clicked is the one shown
+                let images = h.state().texture_panes[0].open.as_ref().unwrap();
+                let shown = &images.images[images.selected].0;
+                assert_eq!(shown.inner.as_deref(), Some("timg/button.bclim"));
+                assert!(h.query_all_by_label_contains("16×8").next().is_some());
+                // the layout of the DARC shows again from its own row
+                h.state_mut().layout_panes[0]
+                    .open
+                    .as_mut()
+                    .unwrap()
+                    .show_images = false;
+            }
         }
+        // a member no tool knows stays itself, in the hex editor
+        get(&h, "misc/odd.bin").click();
+        settle(&mut h);
+        let selected = h.state().files.as_ref().unwrap().selected.clone();
+        assert_eq!(selected, Some(at("misc/odd.bin")));
+        assert!(
+            h.state()
+                .hex
+                .as_ref()
+                .is_some_and(|o| o.path == at("misc/odd.bin")),
+            "in the hex editor"
+        );
     }
 
     /// The card writes a container held as a member to a folder and back.
@@ -2400,6 +2452,227 @@ mod tests {
             b"abcdefgh"
         );
         assert_eq!(h.state().files.as_ref().unwrap().changed, 1);
+    }
+
+    /// The texts painted on screen: each with its drawn rectangle and the clip it is drawn in.
+    fn painted_texts(h: &H) -> Vec<(String, egui::Rect, egui::Rect)> {
+        use egui::epaint::Shape;
+        fn walk(shape: &Shape, clip: egui::Rect, out: &mut Vec<(String, egui::Rect, egui::Rect)>) {
+            match shape {
+                Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, out)),
+                // a text cut with an ellipsis keeps its whole text: the ellipsis marks it
+                Shape::Text(t) => out.push((
+                    if t.galley.elided {
+                        format!("{}…", t.galley.text())
+                    } else {
+                        t.galley.text().to_string()
+                    },
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                    clip,
+                )),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for s in &h.output().shapes {
+            walk(&s.shape, s.clip_rect, &mut out);
+        }
+        out
+    }
+
+    /// A GARC whose entry holds a SARC three levels deep, the deepest member changed.
+    fn three_levels() -> Vec<u8> {
+        use citrustool_archive::testing::sarc_bytes;
+        let inner = sarc_bytes(false, 0x80, &[("deepest_member_name.bin", b"ABCDEFGH")]);
+        let mid = sarc_bytes(false, 0x80, &[("in.sarc", &inner)]);
+        let top = sarc_bytes(false, 0x80, &[("a.bin", b"abcd"), ("mid.sarc", &mid)]);
+        garc_bytes(0x0400, 4, &[one(top)])
+    }
+
+    #[test]
+    fn chips_stay_whole_three_levels_deep() {
+        for light in [false, true] {
+            let f = garc_fixture(&three_levels());
+            let root = f.dir.path().join("project");
+            citrustool_archive::members::write(
+                &root,
+                &at("0000::mid.sarc::in.sarc::deepest_member_name.bin"),
+                b"ABzzEFGH",
+            )
+            .unwrap();
+            let mut state = state_at(&f, "project/");
+            for open in ["0000", "0000::mid.sarc", "0000::mid.sarc::in.sarc"] {
+                state.open_packs.insert(at(open));
+            }
+            let mut h = files(state);
+            if light {
+                to_light(&mut h);
+            }
+            settle(&mut h);
+            let right = h.get_by_label("Refresh").rect().right();
+            let texts = painted_texts(&h);
+            for (name, chips) in [
+                ("in.sarc", &["Archive", "changed"][..]),
+                ("deepest_member_name.bin", &["changed"][..]),
+            ] {
+                let row = get(&h, name).rect();
+                let name_text = texts
+                    .iter()
+                    .filter(|(t, r, _)| {
+                        t.trim_end_matches('…') == name
+                            && (r.center().y - row.center().y).abs() < 4.0
+                    })
+                    .map(|(_, r, _)| *r)
+                    .next()
+                    .unwrap_or_else(|| panic!("{name} is drawn"));
+                for chip in chips {
+                    let (_, drawn, clip) = texts
+                        .iter()
+                        .find(|(t, r, _)| {
+                            t == chip
+                                && (r.center().y - row.center().y).abs() < 4.0
+                                && r.left() > row.left()
+                        })
+                        .unwrap_or_else(|| panic!("{chip} beside {name}"));
+                    assert!(
+                        clip.contains_rect(*drawn) && drawn.right() <= right + 0.5,
+                        "{chip} beside {name} is drawn whole: {drawn:?} in {clip:?}, explorer to {right}"
+                    );
+                    assert!(
+                        drawn.left() >= name_text.right(),
+                        "{chip} beside {name} does not cover the name"
+                    );
+                }
+            }
+            // the long name is cut with an ellipsis and named in full on hover
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, _, _)| t.starts_with("deepest") && t.ends_with('…')),
+                "the name is cut"
+            );
+            get(&h, "deepest_member_name.bin").hover();
+            h.run_steps(8);
+            assert!(
+                painted_texts(&h)
+                    .iter()
+                    .any(|(t, r, _)| t == "deepest_member_name.bin" && r.right() > right),
+                "the whole name on hover"
+            );
+        }
+    }
+
+    /// A save's line stays with the member it wrote: cancelled while the pane shows another
+    /// file, that file's pane says nothing of it.
+    #[test]
+    fn a_cancelled_save_leaves_another_files_pane_alone() {
+        let szs = citrustool_archive::yaz0::compress(&nested_sarc());
+        let f = garc_fixture(&szs);
+        let mut h = files(state_at(&f, "project/"));
+        unfold_nested(&mut h);
+        get(&h, "deep.bin").click();
+        settle(&mut h);
+        h.state_mut().run_now = false;
+        h.state()
+            .save_pause
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let open = h.state_mut().hex.as_mut().unwrap();
+            open.offset = 2;
+            open.input = "7a 7a".into();
+        }
+        h.run();
+        h.get_by_label("Write").click();
+        h.run_steps(2);
+        assert!(h.state().running().is_some(), "a job");
+        // the pane moves on to another member while the save waits
+        get(&h, "a.bin").click();
+        h.run_steps(2);
+        assert_eq!(
+            h.state().hex.as_ref().map(|o| o.path.clone()),
+            Some(at("a.bin"))
+        );
+        h.state_mut().cancel();
+        h.state()
+            .save_pause
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        finish_job(&mut h);
+        assert!(
+            h.state().hex.as_ref().unwrap().status.is_none(),
+            "{:?}",
+            h.state().hex.as_ref().unwrap().status
+        );
+    }
+
+    /// The card's Apply into a Yaz0 SARC packs as a job with progress; Cancel leaves it as it was
+    /// and says so.
+    #[test]
+    fn archives_apply_through_yaz0_shows_progress_and_cancels() {
+        let szs = citrustool_archive::yaz0::compress(&nested_sarc());
+        let f = garc_fixture(&szs);
+        let root = f.dir.path().join("project");
+        let before = std::fs::read(root.join(GARC)).unwrap();
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.load_files();
+        let mut h = harness_sized(state, 0.25, egui::vec2(1440.0, 900.0));
+        settle(&mut h);
+        h.get_by_label("Archives (R)").click();
+        h.run();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("members");
+        h.state_mut().archive_card.output = folder.display().to_string();
+        h.run();
+        h.get_by_label("Write files").click();
+        settle(&mut h);
+        std::fs::write(folder.join("a.bin"), b"ABCD").unwrap();
+        h.get_by_label("Folder to archive").click();
+        h.run();
+        h.state_mut().archive_card.folder = folder.display().to_string();
+        h.run();
+        h.get_by_label("Check").click();
+        settle(&mut h);
+        // the write waits at its first progress
+        h.state_mut().run_now = false;
+        h.state()
+            .save_pause
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        h.get_by_label("Apply").click();
+        for _ in 0..200 {
+            h.run_steps(2);
+            if h.state().progress().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run_steps(2);
+        let progress = h.state().progress().expect("its progress");
+        assert!(progress.ends_with("% packed"), "{progress}");
+        assert!(
+            h.query_all_by_label_contains(&progress).next().is_some(),
+            "shown with the job"
+        );
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel")
+            .click();
+        h.run_steps(2);
+        h.state()
+            .save_pause
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        finish_job(&mut h);
+        h.run_steps(2);
+        assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before, "untouched");
+        assert!(
+            h.query_all_by_label_contains(
+                "Cancelled: nothing was written, the archive is as it was"
+            )
+            .next()
+            .is_some(),
+            "said so"
+        );
+        assert!(
+            h.query_all_by_label_contains("Failed").next().is_none(),
+            "no failure"
+        );
     }
 
     /// The explorer with a SARC holding a SARC, both unfolded, a member two levels deep changed

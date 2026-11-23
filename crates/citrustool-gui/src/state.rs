@@ -690,9 +690,13 @@ pub struct GuiState {
     pub archive_card: crate::archive::ArchiveCard,
     /// The running action is an Archives card job.
     pub(crate) archive_job: bool,
+    /// A DARC's own image chosen in the explorer: the DARC's path and the image's path inside it,
+    /// shown once the DARC's images are.
+    pub(crate) go_to_image: Option<(String, String)>,
     /// The running action is the hex editor's save through a Yaz0 level.
     pub(crate) hex_job: bool,
-    /// Where a running hex save puts the project and member it wrote and whether it changed.
+    /// The project and member a running hex save writes (set when it starts) and whether it
+    /// changed them.
     pub(crate) hex_slot:
         std::sync::Arc<std::sync::Mutex<Option<(std::path::PathBuf, String, bool)>>>,
     /// Where a running Archives card job puts its result.
@@ -834,6 +838,7 @@ impl GuiState {
             open_packs_version: 0,
             archive_card: Default::default(),
             archive_job: false,
+            go_to_image: None,
             hex_job: false,
             hex_slot: Default::default(),
             archive_slot: Default::default(),
@@ -1862,17 +1867,17 @@ impl GuiState {
                 }
                 Err(err) => Status::Error(format!("{}: {err:#}", job.what)),
             });
+            // a Cancel is told apart from a failure
+            let failed = result.as_ref().err().map(|e| {
+                if job.is_cancelled() && citrustool::is_cancelled(e) {
+                    None
+                } else {
+                    Some(format!("{e:#}"))
+                }
+            });
             if archive_job {
-                let failed = result.as_ref().err().map(|e| format!("{e:#}"));
                 self.archive_done(failed);
             } else if hex_job {
-                let failed = result.as_ref().err().map(|e| {
-                    if job.is_cancelled() && citrustool::is_cancelled(e) {
-                        None
-                    } else {
-                        Some(format!("{e:#}"))
-                    }
-                });
                 self.hex_done(failed);
             } else if text_job {
                 self.text_done();

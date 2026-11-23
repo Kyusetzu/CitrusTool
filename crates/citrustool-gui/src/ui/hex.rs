@@ -71,7 +71,6 @@ pub(super) fn pane(
     let mut write = false;
     let mut restore = false;
     let idle = state.job_idle();
-    let yaz0 = packs_with_yaz0(state, path);
     let Some(open) = state.hex.as_mut() else {
         return;
     };
@@ -112,7 +111,7 @@ pub(super) fn pane(
             restore = true;
         }
     });
-    if write && yaz0 {
+    if write && packs_with_yaz0(&open.project, &open.path) {
         // packing Yaz0 again can take a while: a job with progress and Cancel
         match hex::parse_bytes(&open.input) {
             Ok(new) => {
@@ -160,30 +159,12 @@ pub(super) fn pane(
     }
 }
 
-/// Whether writing the member at `path` packs Yaz0 again: it or a container holding it is
-/// stored Yaz0-packed, as the files read tell.
-fn packs_with_yaz0(state: &GuiState, path: &str) -> bool {
-    let Some(view) = state.files.as_ref() else {
-        return false;
-    };
-    let yaz0 = |p: &str| {
-        crate::archive::find(&view.tree, p)
-            .and_then(|n| n.kind.as_ref())
-            .is_some_and(|k| {
-                k.format == "Yaz0"
-                    || k.detail
-                        .as_deref()
-                        .is_some_and(|d| d.split(", ").any(|w| w == "Yaz0"))
-            })
-    };
-    let mut at = Some(path).filter(|p| p.contains(citrustool_archive::address::JOIN));
-    while let Some(p) = at {
-        if yaz0(p) {
-            return true;
-        }
-        at = citrustool_archive::address::parent(p);
-    }
-    false
+/// Whether writing the member at `path` of `project` packs Yaz0 again: it or a container
+/// holding it is stored Yaz0-packed, as the levels on its way are stored (read once per write).
+fn packs_with_yaz0(project: &std::path::Path, path: &str) -> bool {
+    path.contains(citrustool_archive::address::JOIN)
+        && citrustool_archive::members::wraps(project, path)
+            .is_ok_and(|w| w.contains(&Some(citrustool_archive::wrap::Wrap::Yaz0)))
 }
 
 impl GuiState {
@@ -206,6 +187,10 @@ impl GuiState {
         }
         let progress = citrustool::deliver::Progress::default();
         let shown = progress.clone();
+        // the member the line of the save goes to, whatever the pane shows by then
+        if let Ok(mut slot) = self.hex_slot.lock() {
+            *slot = Some((project.clone(), path.clone(), false));
+        }
         let slot = self.hex_slot.clone();
         #[cfg(test)]
         let pause = self.save_pause.clone();
@@ -225,8 +210,10 @@ impl GuiState {
                     !cancel.is_cancelled()
                 };
                 let wrote = hex::save_with(&project, &path, offset, &new, &report)?;
-                if let Ok(mut slot) = slot.lock() {
-                    *slot = Some((project.clone(), path.clone(), wrote));
+                if let Ok(mut slot) = slot.lock()
+                    && let Some(done) = slot.as_mut()
+                {
+                    done.2 = wrote;
                 }
                 Ok(citrustool::ops::Outcome {
                     text: if wrote {
@@ -245,10 +232,10 @@ impl GuiState {
     pub(crate) fn hex_done(&mut self, failed: Option<Option<String>>) {
         let done = self.hex_slot.lock().ok().and_then(|mut s| s.take());
         let wrote = done.as_ref().is_some_and(|(_, _, wrote)| *wrote);
-        // the line goes to the pane while it still shows that member (or any, without a result)
+        // the line goes to the pane while it still shows that member
         if let Some(open) = self.hex.as_mut().filter(|o| {
             done.as_ref()
-                .is_none_or(|(project, path, _)| o.project == *project && o.path == *path)
+                .is_some_and(|(project, path, _)| o.project == *project && o.path == *path)
         }) {
             open.status = Some(match &failed {
                 None if wrote => {

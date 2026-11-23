@@ -295,12 +295,20 @@ fn choose(state: &mut GuiState, project: &std::path::Path, path: &str, expert: b
         return;
     }
     // a DARC's own image or layout is one of the DARC's entries in its tool: the DARC opens
-    let path = state
+    let darc = state
         .files
         .as_ref()
-        .and_then(|view| darc_of_own_member(view, path))
-        .unwrap_or(path)
-        .to_string();
+        .and_then(|view| darc_of_own_member(view, path).map(|d| (d, view)));
+    state.go_to_image = darc.and_then(|(darc, view)| {
+        let image = crate::archive::find(&view.tree, path)
+            .and_then(|n| n.kind.as_ref())
+            .is_some_and(|k| matches!(k.format, "BCLIM" | "BFLIM"));
+        let inner = path
+            .strip_prefix(darc)?
+            .strip_prefix(citrustool_archive::address::JOIN)?;
+        image.then(|| (darc.to_string(), inner.to_string()))
+    });
+    let path = darc.map_or(path, |(d, _)| d).to_string();
     let path = path.as_str();
     if let Some(view) = state.files.as_mut() {
         view.selected = Some(path.to_string());
@@ -310,8 +318,9 @@ fn choose(state: &mut GuiState, project: &std::path::Path, path: &str, expert: b
     }
 }
 
-/// The DARC holding `path` when `path` is one of its own images or another member no tool
-/// takes by itself, and the DARC opens in CitrusTool-Texture (its images) or as a layout.
+/// The DARC holding `path` when `path` is one of its own images, layouts or layout animations
+/// that no tool takes by itself, and the DARC opens in CitrusTool-Texture (its images) or as a
+/// layout.
 fn darc_of_own_member<'a>(view: &crate::state::FilesView, path: &'a str) -> Option<&'a str> {
     let darc = citrustool_archive::address::parent(path)?;
     let in_tool = |p: &str| view.texture_files.contains(p) || view.layout_files.contains(p);
@@ -321,10 +330,13 @@ fn darc_of_own_member<'a>(view: &crate::state::FilesView, path: &'a str) -> Opti
         || view.model_files.contains(path)
         || view.support_files.contains(path)
         || view.text_members.contains_key(path);
-    let image = member
-        .kind
-        .as_ref()
-        .is_none_or(|k| matches!(k.format, "BCLIM" | "BFLIM"));
+    // its images, and the layouts and animations its layout lists (no kind of their own); any
+    // other member stays itself and opens in hex
+    let lower = path.to_ascii_lowercase();
+    let image = match &member.kind {
+        Some(k) => matches!(k.format, "BCLIM" | "BFLIM"),
+        None => lower.ends_with(".bclyt") || lower.ends_with(".bclan"),
+    };
     let is_darc = crate::archive::find(&view.tree, darc)
         .and_then(|n| n.kind.as_ref())
         .is_some_and(|k| k.format == "DARC");
@@ -601,102 +613,158 @@ pub(super) fn file_row(
     chosen: &mut Option<String>,
     rows: &Rows,
 ) -> egui::Response {
+    let response = file_name(ui, node, selected, chosen, rows, false);
+    file_chips(ui, p, node, rows, false);
+    response
+}
+
+/// A file's name to choose it (the scroll, focus and double-click of the tree's rows), cut with
+/// an ellipsis to the width left when `truncate` (the full name on hover then).
+pub(super) fn file_name(
+    ui: &mut Ui,
+    node: &FileNode,
+    selected: Option<&str>,
+    chosen: &mut Option<String>,
+    rows: &Rows,
+    truncate: bool,
+) -> egui::Response {
+    let is_open = selected == Some(node.path.as_str());
+    let button = egui::Button::selectable(is_open, node.name.as_str());
+    let response = if truncate {
+        let full = egui::WidgetText::from(node.name.as_str())
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            )
+            .size()
+            .x;
+        let response = ui.add(button.truncate());
+        let room = response.rect.width() - 2.0 * ui.spacing().button_padding.x;
+        if full > room + 0.5 {
+            response.on_hover_text(&node.name)
+        } else {
+            response
+        }
+    } else {
+        ui.add(button)
+    };
+    rows.visible.borrow_mut().push(response.id);
+    hold_arrows(ui, &response);
+    // the file just opened comes into view, once
+    if is_open {
+        let key = egui::Id::NULL.with("explorer-scrolled");
+        let seen = ui.data(|d| d.get_temp::<(u64, String)>(key));
+        let now = (rows.generation, node.path.clone());
+        if seen.as_ref() != Some(&now) {
+            response.scroll_to_me(None);
+            // a search's tree is not the one to settle in
+            if !rows.open_all {
+                ui.data_mut(|d| d.insert_temp(key, now));
+            }
+        }
+    }
+    if response.clicked() || response.double_clicked() {
+        *chosen = Some(node.path.clone());
+    }
+    // a double-click on an editable text or texture file opens its expert view
+    let layout = rows.layouts.contains(&node.path);
+    let texture = rows.textures.contains(&node.path) || layout;
+    let audio = rows.audio.contains(&node.path);
+    let model = rows.models.contains(&node.path);
+    if response.double_clicked()
+        && (texture || audio || model || super::text::editable_text(rows.pane, &node.path))
     {
-        let is_open = selected == Some(node.path.as_str());
-        let response = ui.selectable_label(is_open, &node.name);
-        rows.visible.borrow_mut().push(response.id);
-        hold_arrows(ui, &response);
-        // the file just opened comes into view, once
-        if is_open {
-            let key = egui::Id::NULL.with("explorer-scrolled");
-            let seen = ui.data(|d| d.get_temp::<(u64, String)>(key));
-            let now = (rows.generation, node.path.clone());
-            if seen.as_ref() != Some(&now) {
-                response.scroll_to_me(None);
-                // a search's tree is not the one to settle in
-                if !rows.open_all {
-                    ui.data_mut(|d| d.insert_temp(key, now));
-                }
-            }
-        }
-        if response.clicked() || response.double_clicked() {
-            *chosen = Some(node.path.clone());
-        }
-        // a double-click on an editable text or texture file opens its expert view
-        let layout = rows.layouts.contains(&node.path);
-        let texture = rows.textures.contains(&node.path) || layout;
-        let audio = rows.audio.contains(&node.path);
-        let model = rows.models.contains(&node.path);
-        if response.double_clicked()
-            && (texture || audio || model || super::text::editable_text(rows.pane, &node.path))
-        {
-            *rows.expert.borrow_mut() = true;
-        }
-        if let Some(word) = rows.word(node) {
-            if model {
-                // a model to look at and export: the model tag, the tree's fourth hue
-                egui::Frame::new()
-                    .fill(p.model_tag)
-                    .corner_radius(egui::CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(6, 1))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(word).small().color(p.on_model_tag));
-                    })
-                    .response
-                    .on_hover_text(
-                        "A 3D model: select the file to see it, double-click for all its settings",
-                    );
-            } else if texture {
-                // editable as textures: the texture tag, the tree's second hue
-                egui::Frame::new()
-                    .fill(p.texture_tag)
-                    .corner_radius(egui::CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(6, 1))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(word).small().color(p.on_texture_tag));
-                    })
-                    .response
-                    .on_hover_text(if layout {
-                        "A layout, a screen of the game's menus: select the file to see it, double-click for all its settings"
-                    } else {
-                        "Editable textures: select the file to see them"
-                    });
-            } else if audio {
-                // editable as audio: the audio tag, the tree's third hue
-                egui::Frame::new()
-                    .fill(p.audio_tag)
-                    .corner_radius(egui::CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(6, 1))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(word).small().color(p.on_audio_tag));
-                    })
-                    .response
-                    .on_hover_text("Editable audio: select the file to listen and replace it");
-            } else if super::text::editable_text(rows.pane, &node.path)
-                || super::text::holds_text(rows.pane, &node.path)
-            {
-                // editable as text: a blue tag, the one coloured mark in the tree
-                egui::Frame::new()
-                    .fill(p.text_tag)
-                    .corner_radius(egui::CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(6, 1))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(word).small().color(p.on_text_tag));
-                    })
-                    .response
-                    .on_hover_text("Editable text: select the file to edit it");
+        *rows.expert.borrow_mut() = true;
+    }
+    response
+}
+
+/// A file's tag and state beside its name; `rtl`: drawn into a right-to-left layout (the state
+/// first, so it ends up rightmost).
+pub(super) fn file_chips(ui: &mut Ui, p: &Palette, node: &FileNode, rows: &Rows, rtl: bool) {
+    if rtl {
+        state_chip(ui, p, node);
+        tag_chip(ui, p, node, rows);
+    } else {
+        tag_chip(ui, p, node, rows);
+        state_chip(ui, p, node);
+    }
+}
+
+fn state_chip(ui: &mut Ui, p: &Palette, node: &FileNode) {
+    if let Some(word) = node.state.word() {
+        let colour = match node.state {
+            FileState::Removed => p.warn,
+            _ => p.on_surface_variant,
+        };
+        ui.label(RichText::new(word).small().color(colour));
+    }
+}
+
+fn tag_chip(ui: &mut Ui, p: &Palette, node: &FileNode, rows: &Rows) {
+    let layout = rows.layouts.contains(&node.path);
+    let texture = rows.textures.contains(&node.path) || layout;
+    let audio = rows.audio.contains(&node.path);
+    let model = rows.models.contains(&node.path);
+    let Some(word) = rows.word(node) else {
+        return;
+    };
+    if model {
+        // a model to look at and export: the model tag, the tree's fourth hue
+        egui::Frame::new()
+            .fill(p.model_tag)
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(6, 1))
+            .show(ui, |ui| {
+                ui.label(RichText::new(word).small().color(p.on_model_tag));
+            })
+            .response
+            .on_hover_text(
+                "A 3D model: select the file to see it, double-click for all its settings",
+            );
+    } else if texture {
+        // editable as textures: the texture tag, the tree's second hue
+        egui::Frame::new()
+            .fill(p.texture_tag)
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(6, 1))
+            .show(ui, |ui| {
+                ui.label(RichText::new(word).small().color(p.on_texture_tag));
+            })
+            .response
+            .on_hover_text(if layout {
+                "A layout, a screen of the game's menus: select the file to see it, double-click for all its settings"
             } else {
-                ui.label(RichText::new(word).small().color(p.on_surface_variant));
-            }
-        }
-        if let Some(word) = node.state.word() {
-            let colour = match node.state {
-                FileState::Removed => p.warn,
-                _ => p.on_surface_variant,
-            };
-            ui.label(RichText::new(word).small().color(colour));
-        }
-        response
+                "Editable textures: select the file to see them"
+            });
+    } else if audio {
+        // editable as audio: the audio tag, the tree's third hue
+        egui::Frame::new()
+            .fill(p.audio_tag)
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(6, 1))
+            .show(ui, |ui| {
+                ui.label(RichText::new(word).small().color(p.on_audio_tag));
+            })
+            .response
+            .on_hover_text("Editable audio: select the file to listen and replace it");
+    } else if super::text::editable_text(rows.pane, &node.path)
+        || super::text::holds_text(rows.pane, &node.path)
+    {
+        // editable as text: a blue tag, the one coloured mark in the tree
+        egui::Frame::new()
+            .fill(p.text_tag)
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(6, 1))
+            .show(ui, |ui| {
+                ui.label(RichText::new(word).small().color(p.on_text_tag));
+            })
+            .response
+            .on_hover_text("Editable text: select the file to edit it");
+    } else {
+        ui.label(RichText::new(word).small().color(p.on_surface_variant));
     }
 }
 

@@ -653,6 +653,8 @@ pub struct ArchiveCard {
     /// The last check or import: project, archive, folder, what it found and whether applied.
     pub import: Option<(PathBuf, String, String, FolderImport, bool)>,
     pub failed: Option<(PathBuf, String)>,
+    /// The project whose last card job was cancelled (nothing was written).
+    pub cancelled: Option<PathBuf>,
     /// Apply was asked for while these files of the archive have edits not saved in open
     /// panes: the card asks before the import lets go of them.
     pub ask_apply: Option<Vec<String>>,
@@ -705,6 +707,7 @@ impl GuiState {
     fn archive_start(
         &mut self,
         what: String,
+        progress: Option<citrustool::deliver::Progress>,
         work: impl FnOnce(&Cancel) -> anyhow::Result<ArchiveDone> + Send + 'static,
     ) {
         let slot = self.archive_slot.clone();
@@ -712,7 +715,7 @@ impl GuiState {
             .card_archive()
             .is_some_and(|archive| self.is_garc_file(&archive));
         self.archive_job = true;
-        self.start(what, move |cancel| {
+        self.start_with(what, progress, move |cancel| {
             let done = work(cancel)?;
             let text = match &done {
                 ArchiveDone::Exported(_, _, Status::Info(line) | Status::Error(line)) => {
@@ -749,19 +752,24 @@ impl GuiState {
             return;
         }
         self.archive_card.failed = None;
-        self.archive_start("write the archive to a folder".into(), move |cancel| {
-            let out = std::path::Path::new(&output);
-            let n = citrustool::front::archive_folder::to_folder(
-                &project, &archive, out, false, cancel,
-            )?
-            .files;
-            let line = Status::Info(format!(
-                "{} written to {}",
-                citrustool::deliver::files_text(n),
-                out.display()
-            ));
-            Ok(ArchiveDone::Exported(project, archive, line))
-        });
+        self.archive_card.cancelled = None;
+        self.archive_start(
+            "write the archive to a folder".into(),
+            None,
+            move |cancel| {
+                let out = std::path::Path::new(&output);
+                let n = citrustool::front::archive_folder::to_folder(
+                    &project, &archive, out, false, cancel,
+                )?
+                .files;
+                let line = Status::Info(format!(
+                    "{} written to {}",
+                    citrustool::deliver::files_text(n),
+                    out.display()
+                ));
+                Ok(ArchiveDone::Exported(project, archive, line))
+            },
+        );
     }
 
     /// Checks (or with `apply` writes) the card's folder into its archive.
@@ -774,19 +782,34 @@ impl GuiState {
             return;
         }
         self.archive_card.failed = None;
+        self.archive_card.cancelled = None;
         self.archive_card.ask_apply = None;
         let what = if apply {
             "write the folder into the archive"
         } else {
             "check the folder against the archive"
         };
-        self.archive_start(what.into(), move |cancel| {
-            let report = citrustool::front::archive_folder::from_folder(
+        // packing Yaz0 again can take a while: the write shows how far it is
+        let progress = citrustool::deliver::Progress::default();
+        let shown = apply.then(|| progress.clone());
+        #[cfg(test)]
+        let pause = self.save_pause.clone();
+        self.archive_start(what.into(), shown, move |cancel| {
+            let report = |done: u64, total: u64| {
+                progress.set_share(done, total);
+                #[cfg(test)]
+                while pause.load(std::sync::atomic::Ordering::SeqCst) && !cancel.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                !cancel.is_cancelled()
+            };
+            let report = citrustool::front::archive_folder::from_folder_with(
                 &project,
                 &archive,
                 std::path::Path::new(&folder),
                 apply,
                 cancel,
+                &report,
             )?;
             Ok(ArchiveDone::Imported(
                 project, archive, folder, report, apply,
@@ -794,8 +817,9 @@ impl GuiState {
         });
     }
 
-    /// Takes a finished Archives card job's result (from [`GuiState::tick`]).
-    pub(crate) fn archive_done(&mut self, failed: Option<String>) {
+    /// Takes a finished Archives card job's result (from [`GuiState::tick`]): `failed` is
+    /// `Some(None)` when it was cancelled, else why it failed.
+    pub(crate) fn archive_done(&mut self, failed: Option<Option<String>>) {
         let done = self.archive_slot.lock().ok().and_then(|mut s| s.take());
         match done {
             Some(ArchiveDone::Exported(project, archive, line)) => {
@@ -826,11 +850,13 @@ impl GuiState {
                     self.refresh_files();
                 }
             }
-            None => {
-                if let (Some(why), Some(project)) = (failed, self.text_project()) {
+            None => match (failed, self.text_project()) {
+                (Some(Some(why)), Some(project)) => {
                     self.archive_card.failed = Some((project, why));
                 }
-            }
+                (Some(None), Some(project)) => self.archive_card.cancelled = Some(project),
+                _ => {}
+            },
         }
     }
 }
