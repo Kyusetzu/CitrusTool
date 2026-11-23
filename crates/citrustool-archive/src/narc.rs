@@ -168,13 +168,13 @@ pub fn head_len(head: &[u8], len: u64) -> Option<usize> {
 
 /// Whether a member's stored bytes start with the Camelot 0x60 header: the byte 0x60, then an
 /// unpacked size (24 bits, little-endian) above 0 and at least the stream's length (the stored
-/// bytes less the header's 4); no larger than 64 MiB, which 24 bits always are. Its codec is
-/// unknown: such a member is never unpacked.
+/// bytes less the header's 4). 24 bits keep it under 16 MiB, so no upper bound is needed. Its
+/// codec is unknown: such a member is never unpacked.
 pub fn is_camelot(stored: &[u8]) -> bool {
     match stored {
         [0x60, a, b, c, ..] => {
             let size = u32::from_le_bytes([*a, *b, *c, 0]) as usize;
-            size > 0 && size >= stored.len() - 4 && size <= 64 << 20
+            size > 0 && size >= stored.len() - 4
         }
         _ => false,
     }
