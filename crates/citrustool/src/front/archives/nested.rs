@@ -370,7 +370,11 @@ impl Pass<'_> {
             return Ok(0);
         };
         let padding = container::padding(kind, &list);
-        self.members(kind, padding, &list, at, level, held, &mut |m, _| {
+        // members may overlap: each copy out of memory counts as a read
+        self.members(kind, padding, &list, at, level, held, &mut |m, r| {
+            if !r.spend(m.len()) {
+                return None;
+            }
             plain
                 .get(m.range.start as usize..m.range.end as usize)
                 .map(<[u8]>::to_vec)

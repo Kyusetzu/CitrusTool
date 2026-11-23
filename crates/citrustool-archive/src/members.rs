@@ -1513,12 +1513,10 @@ fn starts_as_container(path: &Path) -> bool {
     let Ok(len) = f.metadata().map(|m| m.len()) else {
         return false;
     };
+    // a stream makes at most 9 stored bytes per 8 it unpacks, plus its header
+    let want = container::HEAD + container::HEAD / 8 + 16;
     let mut head = Vec::new();
-    if (&mut f)
-        .take(container::HEAD as u64)
-        .read_to_end(&mut head)
-        .is_err()
-    {
+    if (&mut f).take(want as u64).read_to_end(&mut head).is_err() {
         return false;
     }
     if container::detect(&head, len).is_some() {
@@ -2667,5 +2665,36 @@ mod tests {
         let some = changed_within(root, GARC, &|| false, cap).unwrap().unwrap();
         let want: BTreeSet<String> = ["0000", "0000::a"].iter().map(|r| at(r)).collect();
         assert_eq!(some, want);
+    }
+
+    #[test]
+    fn a_badly_packed_large_top_file_is_seen_as_a_container() {
+        // 400 KiB of noise: every codec stores more than it unpacks in the first 256 KiB
+        let mut x = 0x2545_f491u32;
+        let noise: Vec<u8> = (0..400 << 10)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let plain = pack_bytes(b"PK", 4, &[&noise, b"tail"]);
+        for stored in [
+            literal_lz11(&plain),
+            lz10::compress(&plain),
+            crate::yaz0::compress(&plain),
+        ] {
+            assert!(stored.len() > container::HEAD);
+            let (dir, file) = loose("f", &stored);
+            let root = dir.path();
+            let member = format!("{file}::0");
+            assert_eq!(read(root, &member).unwrap().len(), noise.len());
+            assert!(is_member(root, &member));
+            assert!(write(root, &format!("{file}::1"), b"TAIL").unwrap());
+            assert!(archive_changed(root, &file).unwrap());
+            assert!(restore_archive(root, &file).unwrap());
+            assert_eq!(std::fs::read(root.join(&file)).unwrap(), stored);
+        }
     }
 }

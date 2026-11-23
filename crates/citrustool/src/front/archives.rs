@@ -2502,8 +2502,8 @@ mod tests {
         let file = project.join(GARC);
         let g = tables(&file).unwrap();
         let mut kinds = detect_kinds(&file, &g, &Cancel::default(), Limits::default()).unwrap();
-        // room for one sub-file's read below, not for both
-        kinds.limits.read = g.sub(0, 0).unwrap().length + 1;
+        // room for one sub-file's read below and its member's copy, not for both
+        kinds.limits.read = g.sub(0, 0).unwrap().length + cstm().len() as u64 + 1;
         let mut r = Reader::open(&file, kinds.limits).unwrap();
         let (nested, limited) =
             garc_nested(&mut r, GARC, &g, &kinds, Nested::new(), &Cancel::default()).unwrap();
@@ -2525,6 +2525,32 @@ mod tests {
                 .unwrap()
                 .contains("1 member not read in full")
         );
+    }
+
+    #[test]
+    fn members_read_from_memory_count_against_the_read_limit() {
+        use citrustool_archive::testing::sarc_bytes;
+        let inner = sarc_bytes(
+            false,
+            4,
+            &[
+                ("a", &[1u8; 1000]),
+                ("b", &[2u8; 1000]),
+                ("c", &[3u8; 1000]),
+            ],
+        );
+        let outer = sarc_bytes(false, 4, &[("in.sarc", &inner)]);
+        let (_f, project) = project_with(&garc_bytes(0x0400, 4, &[one(b"x".to_vec())]));
+        let file = "0000/romfs/o.sarc";
+        std::fs::write(project.join(file), &outer).unwrap();
+        // room for the inner SARC and one and a half of its members
+        let limits = Limits {
+            read: inner.len() as u64 + 1500,
+            members: 1_000_000,
+        };
+        let (_, nested) = nested::top_pass(&project, file, &Cancel::default(), limits).unwrap();
+        let below = &nested[&format!("{file}::in.sarc")];
+        assert_eq!(below.limited, 2, "the members past the limit stay unknown");
     }
 
     #[test]

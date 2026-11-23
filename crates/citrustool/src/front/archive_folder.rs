@@ -27,6 +27,9 @@ pub const MEMBERS: &str = ".members";
 
 /// What the levels of one export or import may hold in memory together.
 const HELD: u64 = 2 * MAX_MEMBER;
+/// How many bytes members that overlap others of their level may write together: a hostile
+/// container naming the same data again and again stops there (as the kind pass's read limit).
+const OVERLAP: u64 = 256 << 20;
 
 /// What [`to_folder`] wrote.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -222,7 +225,16 @@ pub fn to_folder(
     nested: bool,
     cancel: &Cancel,
 ) -> Result<Exported> {
-    write_folder(root, address, out, nested, cancel, Some(root), HELD)
+    write_folder(
+        root,
+        address,
+        out,
+        nested,
+        cancel,
+        Some(root),
+        HELD,
+        OVERLAP,
+    )
 }
 
 /// [`to_folder`] for the container `address` of a loose file under `root` (not a project).
@@ -233,11 +245,13 @@ pub fn loose_to_folder(
     nested: bool,
     cancel: &Cancel,
 ) -> Result<Exported> {
-    write_folder(root, address, out, nested, cancel, None, HELD)
+    write_folder(root, address, out, nested, cancel, None, HELD, OVERLAP)
 }
 
 /// Writes the members of the container `address` into `out`, refused inside the project at
-/// `project` when there is one; the levels hold at most `cap` bytes together.
+/// `project` when there is one; the levels hold at most `cap` bytes together, and members that
+/// overlap others write at most `overlap` bytes together.
+#[allow(clippy::too_many_arguments)]
 fn write_folder(
     root: &Path,
     address: &str,
@@ -246,6 +260,7 @@ fn write_folder(
     cancel: &Cancel,
     project: Option<&Path>,
     cap: u64,
+    overlap: u64,
 ) -> Result<Exported> {
     let mut level = Level::open(root, address)?;
     let (shown, hidden) = level.shown();
@@ -282,6 +297,7 @@ fn write_folder(
         nested,
         cancel,
         cap,
+        overlap,
         done: &mut done,
     };
     let written = w.level(&mut level, &shown, out, address, depth, true, 0);
@@ -309,6 +325,8 @@ struct Writer<'a> {
     nested: bool,
     cancel: &'a Cancel,
     cap: u64,
+    /// What members overlapping others may still write.
+    overlap: u64,
     done: &'a mut Exported,
 }
 
@@ -326,11 +344,17 @@ impl Writer<'_> {
         top: bool,
         held: u64,
     ) -> Result<()> {
-        for m in shown {
+        let overlapping = overlapping(shown);
+        for (i, m) in shown.iter().enumerate() {
             if self.cancel.is_cancelled() {
                 return Err(cancelled());
             }
             let here = format!("{at}{}{}", address::JOIN, m.segment);
+            if overlapping[i] {
+                self.overlap = self.overlap.checked_sub(m.len()).with_context(|| {
+                    format!("{here}: members overlap past what an export may write")
+                })?;
+            }
             let (_, bytes) = level.plain(m, room(self.cap, held), &here)?;
             let file = dir.join(&m.segment);
             if let Some(parent) = file.parent() {
@@ -369,6 +393,22 @@ impl Writer<'_> {
         }
         Ok(())
     }
+}
+
+/// Which of `members` share stored bytes with one before them (by start).
+fn overlapping(members: &[Member]) -> Vec<bool> {
+    let mut order: Vec<usize> = (0..members.len()).collect();
+    order.sort_by_key(|&i| (members[i].range.start, members[i].range.end));
+    let mut out = vec![false; members.len()];
+    let mut end = 0u64;
+    for i in order {
+        let r = &members[i].range;
+        if r.start < r.end {
+            out[i] = r.start < end;
+            end = end.max(r.end);
+        }
+    }
+    out
 }
 
 /// What the folder `dir` (made by [`to_folder`]) changes in the container `address`; with
@@ -1242,6 +1282,30 @@ mod tests {
     }
 
     #[test]
+    fn members_that_overlap_write_no_more_than_the_limit() {
+        use citrustool_archive::testing::sarc_bytes;
+        let cancel = Cancel::default();
+        let mut inner = sarc_bytes(false, 4, &[("a", &[1u8; 1000]), ("b", &[2u8; 1000])]);
+        // the second node names the first one's data
+        let node = 0x20;
+        let first: [u8; 8] = inner[node + 8..node + 16].try_into().unwrap();
+        inner[node + 16 + 8..node + 16 + 16].copy_from_slice(&first);
+        let outer = sarc_bytes(false, 4, &[("in.sarc", &inner)]);
+        let dir = tempfile::tempdir().unwrap();
+        let file = "0000/romfs/o.sarc".to_string();
+        std::fs::create_dir_all(dir.path().join("0000/romfs")).unwrap();
+        std::fs::write(dir.path().join(&file), &outer).unwrap();
+        let root = dir.path();
+        let out = tempfile::tempdir().unwrap();
+        let to = out.path().join("x");
+        let err = write_folder(root, &file, &to, true, &cancel, Some(root), HELD, 500).unwrap_err();
+        assert!(format!("{err:#}").contains("overlap"), "{err:#}");
+        assert!(!to.exists());
+        let to = out.path().join("y");
+        write_folder(root, &file, &to, true, &cancel, Some(root), HELD, 1000).unwrap();
+    }
+
+    #[test]
     fn nested_bombs_stop_at_what_the_levels_may_hold() {
         use citrustool_archive::lz11;
         use citrustool_archive::testing::sarc_bytes;
@@ -1254,7 +1318,8 @@ mod tests {
         // the levels fit the cap with the top entry, not with the one below it
         let cap = mid.len() as u64 + 100;
         let to = out.path().join("x");
-        let err = write_folder(root, GARC, &to, true, &cancel, Some(root), cap).unwrap_err();
+        let err =
+            write_folder(root, GARC, &to, true, &cancel, Some(root), cap, OVERLAP).unwrap_err();
         let text = format!("{err:#}");
         assert!(text.contains(&format!("{GARC}::0000::a")), "{text}");
         assert!(text.contains("exceeds the memory limit"), "{text}");
