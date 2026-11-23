@@ -499,23 +499,39 @@ impl ModelProject {
         }
         let target = self.inside(&self.root.join(path), path)?;
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
-        if members::original_of(&self.root, path, &[ORIGINALS])?.is_none() {
+        if members::first_original(&self.root, path)?.is_none() {
             self.write_file(&backup, &read_bounded(&target)?, false)?;
         }
         self.write_file(&target, bytes, true)?;
         Ok(true)
     }
 
-    /// The project's files with models, by path. Only their first bytes are read, so this stays
-    /// quick with thousands of files.
+    /// The project's files with models, by path, and those inside DARC, SARC and NARC files at
+    /// any depth, by address. Only the first bytes of a loose file are read, so this stays quick
+    /// with thousands of files; a container is read whole (at most 64 MiB).
     pub fn files(&self) -> Vec<String> {
-        self.paths()
-            .into_iter()
-            .filter(|path| {
-                let name = path.rsplit('/').next().unwrap_or(path);
-                head_of(&self.root.join(path), name).is_some_and(|h| cgfx::may_hold_models(&h))
-            })
-            .collect()
+        let mut out = Vec::new();
+        for path in self.paths() {
+            let full = self.root.join(&path);
+            let name = path.rsplit('/').next().unwrap_or(&path);
+            if head_of(&full, name).is_some_and(|h| cgfx::may_hold_models(&h)) {
+                out.push(path.clone());
+            }
+            if !members::may_walk(&full) {
+                continue;
+            }
+            let Ok(top) = read_bounded(&full).and_then(|b| Ok(members::top_plain(&path, b)?))
+            else {
+                continue;
+            };
+            members::walk_in(&path, &top, &mut |at, bytes| {
+                if bytes.starts_with(b"CGFX") && cgfx::may_hold_models(bytes) {
+                    out.push(at.to_string());
+                }
+                true
+            });
+        }
+        out
     }
 
     /// The names of the models in the file at `path`.
@@ -618,7 +634,7 @@ impl ModelProject {
             )));
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
-        if members::original_of(&self.root, path, &[ORIGINALS])?.is_none() {
+        if members::first_original(&self.root, path)?.is_none() {
             self.write_file(&backup, &raw, false)?;
         }
         self.write_file(&target, &out, true)
@@ -1504,6 +1520,87 @@ mod tests {
         let mut m = cgfx_model();
         m.extend([0xAB; 8]);
         m
+    }
+
+    const NARC: &str = "0000/romfs/n.narc";
+
+    /// A nameless NARC: an unknown file as member 0, a Yaz0-packed SARC as member 1 with a model
+    /// and a file of no model in it.
+    fn nested_project() -> tempfile::TempDir {
+        use citrustool_archive::testing::{narc_bytes, sarc_bytes};
+        let sarc = sarc_bytes(
+            false,
+            0x80,
+            &[("m.bcres", &cgfx_model()), ("x.bin", b"plain")],
+        );
+        let packed = citrustool_archive::yaz0::compress(&sarc);
+        let narc = narc_bytes(
+            false,
+            false,
+            4,
+            &[("0", b"unknown data".as_slice()), ("1", &packed)],
+        );
+        project(&BTreeMap::from([(NARC, narc)]))
+    }
+
+    #[test]
+    fn model_lists_cgfx_in_narc_and_sarc() {
+        let dir = nested_project();
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert_eq!(p.files(), [format!("{NARC}::1::m.bcres")]);
+    }
+
+    #[test]
+    fn model_reads_a_nested_member() {
+        let dir = nested_project();
+        let p = ModelProject::open(dir.path()).unwrap();
+        let path = format!("{NARC}::1::m.bcres");
+        assert_eq!(p.model_names(&path).unwrap(), ["thing"]);
+        for other in ["::0", "::1::x.bin"] {
+            assert!(
+                matches!(
+                    p.read(&format!("{NARC}{other}")),
+                    Err(ModelError::NotModel(_))
+                ),
+                "{other} holds no model"
+            );
+        }
+    }
+
+    #[test]
+    fn model_saves_two_levels_deep() {
+        let dir = nested_project();
+        let before = std::fs::read(dir.path().join(NARC)).unwrap();
+        let p = ModelProject::open(dir.path()).unwrap();
+        let path = format!("{NARC}::1::m.bcres");
+        p.save(&path, &changed_model()).unwrap();
+        assert_eq!(p.read(&path).unwrap(), changed_model());
+        let read = |at: &str| citrustool_archive::members::read(dir.path(), at).unwrap();
+        assert_eq!(read(&format!("{NARC}::0")), b"unknown data");
+        assert_eq!(read(&format!("{NARC}::1::x.bin")), b"plain");
+        let kept = dir
+            .path()
+            .join(citrustool_archive::members::ORIGINALS)
+            .join(NARC);
+        assert_eq!(
+            std::fs::read(kept).unwrap(),
+            before,
+            "one original, kept whole"
+        );
+        assert!(p.is_changed(&path));
+    }
+
+    #[test]
+    fn model_restores_a_nested_member() {
+        let dir = nested_project();
+        let before = std::fs::read(dir.path().join(NARC)).unwrap();
+        let p = ModelProject::open(dir.path()).unwrap();
+        let path = format!("{NARC}::1::m.bcres");
+        assert!(!p.restore(&path).unwrap(), "nothing kept yet");
+        p.save(&path, &changed_model()).unwrap();
+        assert!(p.restore(&path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(NARC)).unwrap(), before);
+        assert!(!p.is_changed(&path));
     }
 
     #[test]
