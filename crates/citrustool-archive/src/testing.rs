@@ -305,3 +305,136 @@ pub fn sarc_bytes(big: bool, step: usize, files: &[(&str, &[u8])]) -> Vec<u8> {
     b.extend(data);
     b
 }
+
+/// A NARC of `files` (path with `/` for folders, bytes), little- or big-endian (`big` stores the
+/// byte-order mark as `FF FE`): BTAF, BTNF (the names and folders when `named`, else only the
+/// root) and GMIF. Files are numbered folder by folder (the root's first) and stored in that
+/// order, each on a multiple of `step` with 0xFF before it.
+pub fn narc_bytes(big: bool, named: bool, step: usize, files: &[(&str, &[u8])]) -> Vec<u8> {
+    let put16 = |b: &mut Vec<u8>, v: u16| {
+        b.extend(if big {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        })
+    };
+    let put32 = |b: &mut Vec<u8>, v: u32| {
+        b.extend(if big {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        })
+    };
+    // folders: name, parent, files (name, bytes), sub-folders
+    struct Dir<'a> {
+        name: String,
+        parent: usize,
+        files: Vec<(String, &'a [u8])>,
+        subs: Vec<usize>,
+    }
+    let mut dirs = vec![Dir {
+        name: String::new(),
+        parent: 0,
+        files: Vec::new(),
+        subs: Vec::new(),
+    }];
+    for &(path, data) in files {
+        let mut parts: Vec<&str> = path.split('/').collect();
+        let file = parts.pop().unwrap_or_default();
+        let mut at = 0;
+        for part in parts {
+            at = match dirs[at].subs.iter().find(|&&s| dirs[s].name == part) {
+                Some(&s) => s,
+                None => {
+                    dirs.push(Dir {
+                        name: part.to_string(),
+                        parent: at,
+                        files: Vec::new(),
+                        subs: Vec::new(),
+                    });
+                    let s = dirs.len() - 1;
+                    dirs[at].subs.push(s);
+                    s
+                }
+            };
+        }
+        dirs[at].files.push((file.to_string(), data));
+    }
+    let ordered: Vec<&[u8]> = dirs
+        .iter()
+        .flat_map(|d| d.files.iter().map(|f| f.1))
+        .collect();
+
+    let mut fnt = Vec::new();
+    if named {
+        let mut subtables = Vec::new();
+        let mut offsets = Vec::new();
+        for d in &dirs {
+            offsets.push(8 * dirs.len() + subtables.len());
+            for (name, _) in &d.files {
+                subtables.push(name.len() as u8);
+                subtables.extend(name.as_bytes());
+            }
+            for &s in &d.subs {
+                subtables.push(0x80 | dirs[s].name.len() as u8);
+                subtables.extend(dirs[s].name.as_bytes());
+                put16(&mut subtables, 0xF000 | s as u16);
+            }
+            subtables.push(0);
+        }
+        let mut first = 0u16;
+        for (i, d) in dirs.iter().enumerate() {
+            put32(&mut fnt, offsets[i] as u32);
+            put16(&mut fnt, first);
+            put16(
+                &mut fnt,
+                if i == 0 {
+                    dirs.len() as u16
+                } else {
+                    0xF000 | d.parent as u16
+                },
+            );
+            first += d.files.len() as u16;
+        }
+        fnt.extend(subtables);
+    } else {
+        // the root only, its sub-table at 4 (the first file id's zero ends it)
+        put32(&mut fnt, 4);
+        put16(&mut fnt, 0);
+        put16(&mut fnt, 1);
+    }
+    fnt.resize(align(fnt.len(), 4), 0xFF);
+
+    let mut data = Vec::new();
+    let mut pairs = Vec::new();
+    for bytes in &ordered {
+        data.resize(align(data.len(), step), 0xFF);
+        pairs.push((data.len() as u32, (data.len() + bytes.len()) as u32));
+        data.extend(*bytes);
+    }
+    data.resize(align(data.len(), 4), 0xFF);
+    let btaf_size = 12 + 8 * pairs.len();
+    let btnf_size = 8 + fnt.len();
+    let gmif_size = 8 + data.len();
+    let mut b = b"NARC".to_vec();
+    b.extend(if big { [0xFF, 0xFE] } else { [0xFE, 0xFF] });
+    put16(&mut b, 0x0100);
+    put32(&mut b, (0x10 + btaf_size + btnf_size + gmif_size) as u32);
+    put16(&mut b, 0x10);
+    put16(&mut b, 3);
+    b.extend(b"BTAF");
+    put32(&mut b, btaf_size as u32);
+    put16(&mut b, pairs.len() as u16);
+    put16(&mut b, 0);
+    for (s, e) in pairs {
+        put32(&mut b, s);
+        put32(&mut b, e);
+    }
+    b.extend(b"BTNF");
+    put32(&mut b, btnf_size as u32);
+    b.extend(fnt);
+    b.extend(b"GMIF");
+    put32(&mut b, gmif_size as u32);
+    b.extend(data);
+    b
+}

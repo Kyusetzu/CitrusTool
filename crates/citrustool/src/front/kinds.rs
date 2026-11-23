@@ -102,6 +102,12 @@ impl FileKind {
         FileKind::new(Category::Empty, "Empty")
     }
 
+    /// A NARC member with the Camelot 0x60 header (`citrustool_archive::narc::is_camelot`):
+    /// packed by a codec CitrusTool does not know, so it opens in hex.
+    pub fn unknown_codec() -> FileKind {
+        FileKind::new(Category::Compressed, "unknown codec")
+    }
+
     /// "CGFX, 2 models, 5 textures".
     pub fn describe(&self) -> String {
         match &self.detail {
@@ -173,7 +179,7 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
         b"CGFX" => cgfx(head),
         b"darc" => darc(head),
         b"SARC" => sarc(head)?,
-        b"NARC" if matches!(head.get(4..6), Some([0xFE, 0xFF] | [0xFF, 0xFE])) => {
+        b"NARC" if citrustool_archive::narc::is_narc(head, len) => {
             FileKind::new(Category::Archive, "NARC")
         }
         b"CTPK" => FileKind::new(Category::Texture, "CTPK"),
@@ -328,6 +334,7 @@ pub const FORMATS: &[&str] = &[
     "LZ",
     "LZ10",
     "LZ11",
+    "unknown codec",
     "Pack",
 ];
 
@@ -616,7 +623,7 @@ mod tests {
 
     #[test]
     fn known_formats_cover_detection() {
-        let heads: [&[u8]; 23] = [
+        let heads: [&[u8]; 22] = [
             b"CGFX",
             b"darc",
             b"MsgStdBn",
@@ -638,7 +645,6 @@ mod tests {
             b"Yaz0",
             b"CRAG",
             b"CTPK",
-            b"NARC\xff\xfe",
             b"\x11\x00\x00\x00",
         ];
         let mut kinds: Vec<FileKind> = heads
@@ -652,6 +658,9 @@ mod tests {
             kinds.push(kind(name, b"").unwrap());
         }
         kinds.push(kind("x", &sarc_bytes(&[])).unwrap());
+        let narc = citrustool_archive::testing::narc_bytes(false, false, 4, &[]);
+        kinds.push(kind("x", &narc).unwrap());
+        kinds.push(FileKind::unknown_codec());
         kinds.push(kind("cup_list", &[0; 0x800]).unwrap());
         let cia = cia_head(0xA00, 0x350, 0xB34, 0x100, 0);
         kinds.push(detect_bytes("x", &cia, &[], 0x4000).unwrap());
@@ -875,21 +884,39 @@ mod tests {
         let k = kind("tex.bin", b"CTPK\x01\x00").unwrap();
         assert_eq!((k.category, k.format), (Category::Texture, "CTPK"));
         // a .ctpk that is a NARC
-        let k = kind("tex.ctpk", b"NARC\xfe\xff\x00\x01").unwrap();
+        let narc =
+            citrustool_archive::testing::narc_bytes(false, false, 4, &[("t", b"x".as_slice())]);
+        let k = kind("tex.ctpk", &narc).unwrap();
         assert_eq!(k.format, "NARC");
     }
 
     #[test]
-    fn narc_by_magic() {
-        for bom in [[0xFE, 0xFF], [0xFF, 0xFE]] {
-            let mut b = b"NARC".to_vec();
-            b.extend(bom);
-            b.resize(0x40, 0);
+    fn narc_by_magic_mark_and_chunks() {
+        for big in [false, true] {
+            let b = citrustool_archive::testing::narc_bytes(big, true, 4, &[("a/b", &[1; 0x30])]);
+            let len = b.len() as u64;
             // a tail that looks like a CLIM footer of the right size stays NARC
-            let k = detect_bytes("a.narc", &b, &footer(b"CLIM", 0x40), 0x40).unwrap();
+            let k = detect_bytes("a.narc", &b, &footer(b"CLIM", len as u32), len).unwrap();
             assert_eq!((k.category, k.format), (Category::Archive, "NARC"));
+            // magic and mark alone, or a chain past the end, are none
+            let mut short = b.clone();
+            short.truncate(0x20);
+            assert_eq!(kind("a.narc", &short), None);
         }
         assert_eq!(kind("a.narc", b"NARC\x00\x00"), None);
+        let mut bare = b"NARC\xfe\xff".to_vec();
+        bare.resize(0x40, 0);
+        assert_eq!(kind("a.narc", &bare), None);
+    }
+
+    #[test]
+    fn a_camelot_member_is_compressed_with_an_unknown_codec() {
+        let k = FileKind::unknown_codec();
+        assert_eq!(
+            (k.category, k.format),
+            (Category::Compressed, "unknown codec")
+        );
+        assert_eq!(known_format(k.format), Some("unknown codec"));
     }
 
     #[test]

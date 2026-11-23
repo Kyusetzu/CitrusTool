@@ -1,4 +1,4 @@
-//! One container model over GARC, Game Freak packs, DARC and SARC (NARC follows): each lists
+//! One container model over GARC, Game Freak packs, DARC, SARC and NARC: each lists
 //! its members, reads one and rebuilds itself with some of them replaced, keeping every other
 //! member's bytes, order, gaps and padding. An unchanged container rebuilds byte-identical.
 //!
@@ -10,7 +10,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use crate::wrap::{self, Wrap};
-use crate::{ArchiveError, address, darc, garc, pack, sarc};
+use crate::{ArchiveError, address, darc, garc, narc, pack, sarc};
 
 const WHAT: &str = "container";
 
@@ -20,7 +20,6 @@ pub enum Kind {
     Garc,
     Pack,
     Sarc,
-    /// Read from Task 6 on; [`detect`] does not return it yet.
     Narc,
     Darc,
 }
@@ -41,8 +40,8 @@ impl Kind {
 /// One member of a container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
-    /// The member as an address writes it: `0012`/`0012.1` (GARC), `3` (pack), its path (DARC,
-    /// SARC; a nameless SARC member `#` and its hash in 8 hex digits).
+    /// The member as an address writes it: `0012`/`0012.1` (GARC), `3` (pack, nameless NARC),
+    /// its path (DARC, SARC, named NARC; a nameless SARC member `#` and its hash in 8 hex digits).
     pub segment: String,
     /// Its stored bytes in the container (absolute offsets); a pack member's range carries its
     /// trailing padding.
@@ -77,7 +76,8 @@ pub const HEAD: usize = 4 + 4 * 0x10000;
 
 /// The container whose first bytes are `head` and whose whole length is `len`, if it is one: GARC
 /// and DARC by their magic (DARC with its byte-order mark), SARC by its magic, byte-order mark and
-/// SFAT ([`sarc::is_sarc`]), a pack by a table that fits it exactly
+/// SFAT ([`sarc::is_sarc`]), NARC by its magic, byte-order mark and chunk chain
+/// ([`narc::is_narc`]), a pack by a table that fits it exactly
 /// (`head` must hold the table: up to [`HEAD`] bytes, or the whole file).
 pub fn detect(head: &[u8], len: u64) -> Option<Kind> {
     if head.starts_with(b"CRAG") {
@@ -89,12 +89,11 @@ pub fn detect(head: &[u8], len: u64) -> Option<Kind> {
     if sarc::is_sarc(head) {
         return Some(Kind::Sarc);
     }
+    if narc::is_narc(head, len) {
+        return Some(Kind::Narc);
+    }
     let len = usize::try_from(len).ok()?;
     pack::pack_head(head, len).map(|_| Kind::Pack)
-}
-
-fn unsupported(kind: Kind) -> ArchiveError {
-    ArchiveError::Unsupported(format!("a {}", kind.name()))
 }
 
 pub(crate) fn no_member(at: &str) -> ArchiveError {
@@ -104,6 +103,59 @@ pub(crate) fn no_member(at: &str) -> ArchiveError {
 /// `n` bytes as MiB, for messages.
 pub(crate) fn mib(n: u64) -> String {
     format!("{} MiB", n.div_ceil(1 << 20))
+}
+
+/// The data of `b` laid out again after what `out` holds: the members at `ranges` (absolute, in
+/// `b`, none before `from`) in their order, each with the original gap before it (its tail, zeros
+/// in front when the gap grows) and the bytes in `new` swapped in. A member pushed past its place
+/// moves it and all after it by a multiple of `step`, so each keeps its alignment up to `step`;
+/// what follows the last member is kept. Gives each member's new absolute range.
+pub(crate) fn lay_out(
+    out: &mut Vec<u8>,
+    b: &[u8],
+    from: u64,
+    ranges: &[Range<u64>],
+    new: &[Option<&[u8]>],
+    step: u64,
+    what: &'static str,
+) -> Result<Vec<(u64, u64)>, ArchiveError> {
+    let mut shift = out.len() as u64 - from;
+    let mut order_of: Vec<usize> = (0..ranges.len()).collect();
+    order_of.sort_by_key(|&i| (ranges[i].start, ranges[i].end, i));
+    let mut placed = vec![(0u64, 0u64); ranges.len()];
+    let mut prev_end = from;
+    for &i in &order_of {
+        let r = &ranges[i];
+        if r.start < prev_end {
+            return Err(ArchiveError::format(
+                what,
+                "members overlap; it cannot be rebuilt",
+            ));
+        }
+        let mut start = r.start + shift;
+        if out.len() as u64 > start {
+            let extra = (out.len() as u64 - start).next_multiple_of(step);
+            shift += extra;
+            start += extra;
+        }
+        // up to `start` with the tail of the original gap, zeros before it
+        let want = start - out.len() as u64;
+        let had = r.start - prev_end;
+        if want > had {
+            out.resize(out.len() + (want - had) as usize, 0);
+            out.extend(&b[prev_end as usize..r.start as usize]);
+        } else {
+            out.extend(&b[(r.start - want) as usize..r.start as usize]);
+        }
+        match new[i] {
+            Some(bytes) => out.extend(bytes),
+            None => out.extend(&b[r.start as usize..r.end as usize]),
+        }
+        placed[i] = (start, out.len() as u64);
+        prev_end = r.end;
+    }
+    out.extend(&b[prev_end as usize..]);
+    Ok(placed)
 }
 
 /// The bytes of `range` in `r`, refused when they run past its end (nothing allocated then).
@@ -134,7 +186,7 @@ fn read_all(kind: Kind, r: &mut (impl Read + Seek), max: u64) -> Result<Vec<u8>,
 
 /// The members of the container `kind` read from `r` (`len` bytes long). Only the header and
 /// tables are read; GARC sub-files come in entry order, pack members in index order, DARC files
-/// in table order, SARC files in SFAT (hash) order.
+/// in table order, SARC files in SFAT (hash) order, NARC files in BTAF order.
 pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Member>, ArchiveError> {
     let first = |r: &mut _, n: u64| read_range(r, 0..n.min(len));
     match kind {
@@ -198,14 +250,37 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                 })
                 .collect())
         }
-        Kind::Narc => Err(unsupported(kind)),
+        Kind::Narc => {
+            let bad = || ArchiveError::format("NARC", "no NARC header");
+            // the chain shows how far the tables run, a chunk at a time
+            let mut head = first(r, 0x400)?;
+            loop {
+                let n = narc::head_len(&head, len).ok_or_else(bad)?;
+                if n > narc::MAX_TABLES {
+                    return Err(ArchiveError::format("NARC", "tables larger than 16 MiB"));
+                }
+                if n <= head.len() || head.len() as u64 >= len {
+                    break;
+                }
+                head = first(r, n as u64)?;
+            }
+            let n = narc::read_head(&head, len)?;
+            Ok((0..n.files.len())
+                .map(|i| Member {
+                    segment: n.segment(i),
+                    range: n.range(&n.files[i]),
+                    name: n.files[i].shown_name(),
+                })
+                .collect())
+        }
     }
 }
 
 /// The member of `members` (as [`list`] gave them for `kind`) that `segment` names: a GARC
 /// segment by its entry and sub-file (`12`, `0012` and `0012.0` name the same), a pack's by its
-/// index, a DARC's by its exact path, a SARC's by its exact name or a `#` hash in any case (none
-/// when two members share the segment; [`lookup`] says so).
+/// index, a DARC's by its exact path, a SARC's by its exact name or a `#` hash in any case, a
+/// NARC's by its exact path or (nameless) its index (none when two members share the segment;
+/// [`lookup`] says so).
 pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a Member> {
     match kind {
         Kind::Garc => {
@@ -218,9 +293,13 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
             members.get(at)
         }
         Kind::Pack => members.get(address::number(segment)?),
-        // a nameless NARC is numbered like a pack (Task 6)
+        // a nameless NARC is numbered like a pack
         Kind::Narc if members.iter().all(|m| m.name.is_none()) => {
             members.get(address::number(segment)?)
+        }
+        Kind::Narc => {
+            let mut hits = members.iter().filter(|m| m.segment == segment);
+            hits.next().filter(|_| hits.next().is_none())
         }
         Kind::Sarc => {
             let segments: Vec<&str> = members.iter().map(|m| m.segment.as_str()).collect();
@@ -229,16 +308,13 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
                 _ => None,
             }
         }
-        Kind::Darc | Kind::Narc => members.iter().find(|m| m.segment == segment),
+        Kind::Darc => members.iter().find(|m| m.segment == segment),
     }
 }
 
 /// The stored bytes of `m` (a member [`list`] gave for `kind`) from `r`.
-pub fn read(kind: Kind, r: &mut (impl Read + Seek), m: &Member) -> Result<Vec<u8>, ArchiveError> {
-    match kind {
-        Kind::Narc => Err(unsupported(kind)),
-        _ => read_range(r, m.range.clone()),
-    }
+pub fn read(_kind: Kind, r: &mut (impl Read + Seek), m: &Member) -> Result<Vec<u8>, ArchiveError> {
+    read_range(r, m.range.clone())
 }
 
 /// The container `kind` read from `src` written to `out` with the members in `replace` (keyed by
@@ -276,7 +352,7 @@ impl<W: Write> Write for Limited<'_, W> {
 }
 
 /// [`rebuild`], refused when the result would be larger than `max`. A GARC streams its untouched
-/// data from `src`; a pack, DARC or SARC (at most `max` bytes) is read whole. A pack's size is
+/// data from `src`; a pack, DARC, SARC or NARC (at most `max` bytes) is read whole. A pack's size is
 /// checked before it is built. A key naming no member is an error (a new SARC member is added by
 /// [`sarc::rebuild`]).
 pub fn rebuild_within(
@@ -355,7 +431,15 @@ pub fn rebuild_within(
             out.write_all(&new)?;
             Ok(())
         }
-        Kind::Narc => Err(unsupported(kind)),
+        Kind::Narc => {
+            let b = read_all(kind, src, max)?;
+            let new = narc::rebuild(&b, replace)?;
+            if new.len() as u64 > max {
+                return Err(too_large(max));
+            }
+            out.write_all(&new)?;
+            Ok(())
+        }
     }
 }
 
@@ -426,15 +510,20 @@ pub fn lookup(
     let found = segments
         .iter()
         .map(|&segment| {
-            if kind == Kind::Sarc {
-                let segments: Vec<&str> = members.iter().map(|m| m.segment.as_str()).collect();
-                let n = sarc::named_by(&segments, segment).len();
-                if n > 1 {
-                    return Err(sarc::ambiguous(
-                        &format!("{at}{}{segment}", address::JOIN),
-                        n,
-                    ));
+            let n = match kind {
+                Kind::Sarc => {
+                    let segments: Vec<&str> = members.iter().map(|m| m.segment.as_str()).collect();
+                    sarc::named_by(&segments, segment).len()
                 }
+                Kind::Narc => members.iter().filter(|m| m.segment == segment).count(),
+                _ => 0,
+            };
+            if n > 1 {
+                return Err(sarc::ambiguous(
+                    kind.name(),
+                    &format!("{at}{}{segment}", address::JOIN),
+                    n,
+                ));
             }
             find(kind, &members, segment)
                 .cloned()

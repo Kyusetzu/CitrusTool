@@ -20,8 +20,8 @@ use crate::front::kinds::{
 
 /// The version of the kind rules: a cache made with other rules (or none) is read again. 1: kinds
 /// by content (footer sizes, SARC/NARC/CTPK/CIA), Empty slots, the BCH note. 2: LZ10. 3: loose
-/// packed files by their inner kind, details with commas.
-const RULES: u32 = 3;
+/// packed files by their inner kind, details with commas. 4: NARC by its chunk chain.
+const RULES: u32 = 4;
 
 /// Where the kind cache lives, below the project.
 pub const KINDS: &str = citrustool_archive::members::KINDS;
@@ -1041,6 +1041,37 @@ mod tests {
                 ("0001", &*format!("{GARC}::0001"), Some(64)),
             ]
         );
+    }
+
+    #[test]
+    fn a_narc_sub_file_is_tagged_by_its_chunks() {
+        use citrustool_archive::testing::narc_bytes;
+        let files: Vec<(String, Vec<u8>)> =
+            (0..3000).map(|i| (format!("f{i}"), vec![1; 40])).collect();
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), &b[..])).collect();
+        let large = narc_bytes(false, true, 4, &files);
+        assert!(large.len() > HEAD, "its tables run past the head");
+        let mut bare = b"NARC\xfe\xff".to_vec();
+        bare.resize(0x40, 0);
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[
+                one(narc_bytes(false, false, 4, &[("x", b"abc")])),
+                one(large),
+                one(lz11::compress(&narc_bytes(true, true, 4, &[("y", b"z")]))),
+                one(bare),
+            ],
+        );
+        let (_f, project) = project_with(&garc);
+        let kinds = archive_kinds(&project, GARC, &Cancel::default())
+            .unwrap()
+            .kinds;
+        let k = |e: usize| kinds.entries[e][0].kind.clone().map(|k| k.describe());
+        assert_eq!(k(0).as_deref(), Some("NARC"));
+        assert_eq!(k(1).as_deref(), Some("NARC"));
+        assert_eq!(k(2).as_deref(), Some("NARC, LZ11"));
+        assert_eq!(k(3), None, "magic and mark alone");
     }
 
     #[test]

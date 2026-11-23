@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::ArchiveError;
-use crate::container::no_member;
+use crate::container::{lay_out, no_member};
 
 const WHAT: &str = "SARC";
 
@@ -71,7 +71,7 @@ impl Order {
         }
     }
 
-    fn u16(self, b: &[u8], at: usize) -> Option<u16> {
+    pub(crate) fn u16(self, b: &[u8], at: usize) -> Option<u16> {
         let x: [u8; 2] = b.get(at..at.checked_add(2)?)?.try_into().ok()?;
         Some(match self {
             Order::Little => u16::from_le_bytes(x),
@@ -79,7 +79,7 @@ impl Order {
         })
     }
 
-    fn u32(self, b: &[u8], at: usize) -> Option<u32> {
+    pub(crate) fn u32(self, b: &[u8], at: usize) -> Option<u32> {
         let x: [u8; 4] = b.get(at..at.checked_add(4)?)?.try_into().ok()?;
         Some(match self {
             Order::Little => u32::from_le_bytes(x),
@@ -87,14 +87,14 @@ impl Order {
         })
     }
 
-    fn bytes16(self, v: u16) -> [u8; 2] {
+    pub(crate) fn bytes16(self, v: u16) -> [u8; 2] {
         match self {
             Order::Little => v.to_le_bytes(),
             Order::Big => v.to_be_bytes(),
         }
     }
 
-    fn bytes32(self, v: u32) -> [u8; 4] {
+    pub(crate) fn bytes32(self, v: u32) -> [u8; 4] {
         match self {
             Order::Little => v.to_le_bytes(),
             Order::Big => v.to_be_bytes(),
@@ -174,7 +174,7 @@ impl Sarc {
         match named_by(&segments, segment)[..] {
             [] => Ok(None),
             [i] => Ok(Some(i)),
-            ref many => Err(ambiguous(segment, many.len())),
+            ref many => Err(ambiguous(WHAT, segment, many.len())),
         }
     }
 }
@@ -196,10 +196,10 @@ pub fn named_by<S: AsRef<str>>(segments: &[S], segment: &str) -> Vec<usize> {
     segment_hash(segment).map_or_else(Vec::new, |h| hits(&hash_segment(h)))
 }
 
-/// The error for a segment that names `n` members.
-pub(crate) fn ambiguous(segment: &str, n: usize) -> ArchiveError {
+/// The error for a segment that names `n` members of a `what` container.
+pub(crate) fn ambiguous(what: &'static str, segment: &str, n: usize) -> ArchiveError {
     ArchiveError::format(
-        WHAT,
+        what,
         format!("{segment} names more than one member ({n}); none of them is taken"),
     )
 }
@@ -390,45 +390,8 @@ pub fn rebuild(
     }
 
     // the data in its order: gaps kept, a member pushed past the next moves the rest by 0x80s
-    let mut shift = (data_offset - s.data_offset) as u64;
-    let mut order_of: Vec<usize> = (0..s.nodes.len()).collect();
-    order_of.sort_by_key(|&i| (s.nodes[i].start, s.nodes[i].end, i));
-    let mut placed = vec![(0u64, 0u64); s.nodes.len()];
-    let mut prev_end = s.data_offset as u64;
-    let gap = |out: &mut Vec<u8>, from: u64, to: u64, until: u64| {
-        // fill `out` up to `until` with the tail of the original gap `from..to`, zeros before it
-        let want = until - out.len() as u64;
-        let had = to - from;
-        if want > had {
-            out.resize(out.len() + (want - had) as usize, 0);
-            out.extend(&b[from as usize..to as usize]);
-        } else {
-            out.extend(&b[(to - want) as usize..to as usize]);
-        }
-    };
-    for &i in &order_of {
-        let r = s.range(&s.nodes[i]);
-        if r.start < prev_end {
-            return Err(ArchiveError::format(
-                WHAT,
-                "members overlap; it cannot be rebuilt",
-            ));
-        }
-        let mut start = r.start + shift;
-        if out.len() as u64 > start {
-            let extra = (out.len() as u64 - start).next_multiple_of(STEP);
-            shift += extra;
-            start += extra;
-        }
-        gap(&mut out, prev_end, r.start, start);
-        match new[i] {
-            Some(bytes) => out.extend(bytes),
-            None => out.extend(&b[r.start as usize..r.end as usize]),
-        }
-        placed[i] = (start, out.len() as u64);
-        prev_end = r.end;
-    }
-    out.extend(&b[prev_end as usize..]);
+    let ranges: Vec<Range<u64>> = s.nodes.iter().map(|n| s.range(n)).collect();
+    let placed = lay_out(&mut out, b, s.data_offset as u64, &ranges, &new, STEP, WHAT)?;
 
     // the new members at the end, on 0x80
     let mut fresh = Vec::new();
