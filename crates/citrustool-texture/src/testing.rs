@@ -1,4 +1,4 @@
-//! Synthetic files for tests: the smallest CGFX, BCLIM and DARC that the readers accept. Not
+//! Synthetic files for tests: the smallest CGFX, BCLIM, BFLIM and DARC that the readers accept. Not
 //! for production use.
 
 use crate::pica::{self, Format};
@@ -112,6 +112,34 @@ pub fn clim_bytes(width: u16, height: u16, format: Format) -> Vec<u8> {
     b.extend(u32::from(format.to_clim()).to_le_bytes());
     b.extend((size as u32).to_le_bytes());
     b
+}
+
+/// A 3DS BFLIM of `width`×`height` in `format` with the swizzle value `swizzle`, its stored image
+/// `data` (stored at the padded size, width and height swapped for swizzle 4 and 8).
+pub fn flim_with(width: u16, height: u16, format: Format, swizzle: u8, data: &[u8]) -> Vec<u8> {
+    let mut b = data.to_vec();
+    b.extend(b"FLIM\xff\xfe\x14\x00");
+    b.extend(0x0702_0100u32.to_le_bytes());
+    b.extend(((data.len() + 0x28) as u32).to_le_bytes());
+    b.extend(1u16.to_le_bytes());
+    b.extend(0u16.to_le_bytes());
+    b.extend(b"imag");
+    b.extend(0x10u32.to_le_bytes());
+    b.extend(width.to_le_bytes());
+    b.extend(height.to_le_bytes());
+    b.extend(0x80u16.to_le_bytes());
+    b.push(format.to_clim());
+    b.push(swizzle);
+    b.extend((data.len() as u32).to_le_bytes());
+    b
+}
+
+/// A 3DS BFLIM (see [`flim_with`]) whose stored bytes count up.
+pub fn flim_bytes(width: u16, height: u16, format: Format, swizzle: u8) -> Vec<u8> {
+    let pad = |v: u16| (v.max(8) as usize).next_power_of_two();
+    let size = pad(width) * pad(height) * format.bits() / 8;
+    let data: Vec<u8> = (0..size).map(|k| k as u8).collect();
+    flim_with(width, height, format, swizzle, &data)
 }
 
 pub use citrustool_archive::testing::darc_bytes;

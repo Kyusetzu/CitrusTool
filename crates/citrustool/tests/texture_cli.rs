@@ -396,3 +396,77 @@ fn restoring_says_when_another_tool_changed_the_file_too() {
         std::fs::remove_file(&kept).unwrap();
     }
 }
+
+/// `citrustool texture` takes a BFLIM of its own and one in a SARC as it takes a BCLIM.
+#[test]
+fn bflim_lists_exports_imports_and_restores() {
+    use citrustool_texture::testing::flim_bytes;
+    let p = project();
+    let lone = "0000/romfs/ui/logo.bflim";
+    let sarc = citrustool_archive::testing::sarc_bytes(
+        false,
+        0x10,
+        &[("timg/i.bflim", &flim_bytes(5, 20, Format::Rgba4, 4))],
+    );
+    for (rel, bytes) in [
+        (lone, flim_bytes(20, 12, Format::Etc1, 8)),
+        ("0000/romfs/ui/menu.sarc", sarc),
+    ] {
+        let path = p.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    citrustool()
+        .args(["texture", "list"])
+        .arg(p.path())
+        .assert()
+        .success()
+        .stdout(contains("Image           0000/romfs/ui/logo.bflim"))
+        .stdout(contains(
+            "Image           0000/romfs/ui/menu.sarc::timg/i.bflim",
+        ))
+        .stdout(contains("4 texture files"));
+    citrustool()
+        .args(["texture", "list"])
+        .arg(p.path())
+        .arg(lone)
+        .assert()
+        .success()
+        .stdout(contains("20×12 · ETC1"));
+    let out = tempfile::tempdir().unwrap();
+    let folder = out.path().join("png");
+    citrustool()
+        .args(["texture", "export"])
+        .arg(p.path())
+        .arg("-o")
+        .arg(&folder)
+        .assert()
+        .success()
+        .stdout(contains("exported 4 textures of 4 files"));
+    let png = folder.join("0000/romfs/ui/logo.bflim/logo.png");
+    let mut image = read_png(&png).unwrap();
+    let other = image
+        .pixels
+        .iter()
+        .position(|px| *px != image.pixels[0])
+        .unwrap();
+    image.pixels.swap(0, other);
+    write_png(&png, &image).unwrap();
+    let before = std::fs::read(p.path().join(lone)).unwrap();
+    citrustool()
+        .args(["texture", "import", "--apply"])
+        .arg(p.path())
+        .arg(&folder)
+        .assert()
+        .success()
+        .stdout(contains("wrote 1 file"));
+    assert_ne!(std::fs::read(p.path().join(lone)).unwrap(), before);
+    citrustool()
+        .args(["texture", "restore"])
+        .arg(p.path())
+        .arg(lone)
+        .assert()
+        .success()
+        .stdout(contains("restored"));
+    assert_eq!(std::fs::read(p.path().join(lone)).unwrap(), before);
+}

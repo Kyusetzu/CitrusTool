@@ -11,7 +11,7 @@ use citrustool_archive::{members, wrap};
 use serde::Deserialize;
 
 use crate::pica::{self, Format, Rgba};
-use crate::{TextureError, cgfx, clim, lz11};
+use crate::{TextureError, cgfx, clim, flim, lz11};
 use crate::{bcfnt, cbmd, pattern, ptcl, smdh};
 
 /// Where the files as unpacked are kept, relative to the project.
@@ -41,6 +41,8 @@ pub enum Holder {
     Ptcl,
     /// One image in a BCLIM of its own.
     Clim,
+    /// One image in a 3DS BFLIM of its own.
+    Flim,
     /// An LZ10- or LZ11-packed font (`.bcfnz`).
     PackedFont,
     /// A `.ctpk` with no header: one square image of RGB565 and nothing else, as ACNL has them.
@@ -134,7 +136,10 @@ impl Holder {
                 return Some(Holder::PackedRawImage);
             }
         }
-        clim_footer(&tail(), len).then_some(Holder::Clim)
+        match layout_footer(&tail(), len)? {
+            b"CLIM" => Some(Holder::Clim),
+            _ => Some(Holder::Flim),
+        }
     }
 
     /// Whether it holds textures by name in a CGFX.
@@ -172,7 +177,7 @@ pub struct TextureEntry {
     pub file: String,
     /// The image's path inside an archive (None for a CGFX texture).
     pub inner: Option<String>,
-    /// The texture's name (a CGFX texture's, or the image file's name without `.bclim`).
+    /// The texture's name (a CGFX texture's, or the image file's name without `.bclim`/`.bflim`).
     pub name: String,
     pub width: usize,
     pub height: usize,
@@ -297,7 +302,7 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
             lz11::decompress_prefix(&head_of(path, 0x100), 0x40).is_ok_and(|head| cgfx_has(&head))
         }
         Holder::Icon | Holder::Banner | Holder::Font | Holder::Ptcl => true,
-        Holder::Clim => read_bounded(path).is_ok_and(|b| clim::read(&b).is_ok()),
+        Holder::Clim | Holder::Flim => read_bounded(path).is_ok_and(|b| layout_image(&b).is_ok()),
         Holder::RawImage => std::fs::metadata(path).is_ok_and(|m| raw_side(m.len()).is_some()),
         // the head said so already
         Holder::PackedIcon | Holder::PackedFont => true,
@@ -330,7 +335,7 @@ fn holds_textures(bytes: &[u8], len: usize, holder: Holder) -> bool {
     match holder {
         Holder::Cgfx => cgfx_has(bytes),
         Holder::PackedCgfx => lz11::decompress_prefix(bytes, 0x40).is_ok_and(|h| cgfx_has(&h)),
-        Holder::Clim => clim::read(bytes).is_ok(),
+        Holder::Clim | Holder::Flim => layout_image(bytes).is_ok(),
         Holder::RawImage => raw_side(len as u64).is_some(),
         Holder::PackedRawImage => {
             lz11::decompress(bytes).is_ok_and(|d| raw_side(d.len() as u64).is_some())
@@ -371,31 +376,84 @@ fn head_of(path: &Path, len: u64) -> Vec<u8> {
     head
 }
 
-/// The length of a BCLIM's footer (its CLIM header and its imag block).
+/// The length of a BCLIM's or BFLIM's footer (its CLIM or FLIM header and its imag block).
 const CLIM_FOOTER: usize = 0x28;
 
-/// Whether `tail`, the last bytes of a file of `len`, is a BCLIM footer that gives the file's size.
-fn clim_footer(tail: &[u8], len: u64) -> bool {
-    tail.len() == CLIM_FOOTER
-        && tail.starts_with(b"CLIM")
-        && &tail[0x14..0x18] == b"imag"
-        && u64::from(u32::from_le_bytes([tail[12], tail[13], tail[14], tail[15]])) == len
+/// The magic (`CLIM` or `FLIM`) of `tail`, the last bytes of a file of `len`, when it is a
+/// layout image's footer that gives the file's size.
+fn layout_footer(tail: &[u8], len: u64) -> Option<&'static [u8; 4]> {
+    if tail.len() != CLIM_FOOTER
+        || &tail[0x14..0x18] != b"imag"
+        || u64::from(u32::from_le_bytes([tail[12], tail[13], tail[14], tail[15]])) != len
+    {
+        return None;
+    }
+    [b"CLIM", b"FLIM"]
+        .into_iter()
+        .find(|m| tail.starts_with(*m))
 }
 
-/// Where a CLIM followed by zero padding (a pack member's) ends: its footer's file size says so.
+/// Where a CLIM or FLIM followed by zero padding (a pack member's) ends: its footer's file size
+/// says so.
 fn clim_end(b: &[u8]) -> Option<usize> {
-    const FOOTER: usize = 0x28;
     (0..=0x80)
         .step_by(4)
-        .take_while(|&pad| pad + FOOTER <= b.len() && b[b.len() - pad..].iter().all(|&c| c == 0))
-        .map(|pad| b.len() - pad)
-        .find(|&end| {
-            let foot = end - FOOTER;
-            &b[foot..foot + 4] == b"CLIM"
-                && u32::from_le_bytes([b[foot + 12], b[foot + 13], b[foot + 14], b[foot + 15]])
-                    as usize
-                    == end
+        .take_while(|&pad| {
+            pad + CLIM_FOOTER <= b.len() && b[b.len() - pad..].iter().all(|&c| c == 0)
         })
+        .map(|pad| b.len() - pad)
+        .find(|&end| layout_footer(&b[end - CLIM_FOOTER..end], end as u64).is_some())
+}
+
+/// A layout image's facts: a BCLIM's or a BFLIM's, as its footer says.
+struct LayoutImage {
+    width: usize,
+    height: usize,
+    format: Format,
+    stored_width: usize,
+    stored_height: usize,
+}
+
+fn is_flim(b: &[u8]) -> bool {
+    b.len() >= CLIM_FOOTER && b[b.len() - CLIM_FOOTER..].starts_with(b"FLIM")
+}
+
+fn layout_image(b: &[u8]) -> Result<LayoutImage, TextureError> {
+    Ok(if is_flim(b) {
+        let f = flim::read(b)?;
+        LayoutImage {
+            width: f.width,
+            height: f.height,
+            format: f.format,
+            stored_width: f.stored_width,
+            stored_height: f.stored_height,
+        }
+    } else {
+        let c = clim::read(b)?;
+        LayoutImage {
+            width: c.width,
+            height: c.height,
+            format: c.format,
+            stored_width: c.stored_width,
+            stored_height: c.stored_height,
+        }
+    })
+}
+
+fn layout_decode(b: &[u8]) -> Result<Rgba, TextureError> {
+    if is_flim(b) {
+        flim::decode(b)
+    } else {
+        clim::decode(b)
+    }
+}
+
+fn layout_replace(b: &[u8], image: &Rgba) -> Result<Vec<u8>, TextureError> {
+    if is_flim(b) {
+        flim::replace(b, image)
+    } else {
+        clim::replace(b, image)
+    }
 }
 
 /// The bytes for the disk of a file of `holder` stored as `original`: packed again with its codec
@@ -430,14 +488,14 @@ fn sheet_name(index: usize) -> String {
     format!("sheet_{index:03}")
 }
 
-/// A BCLIM image of a DARC: its path in the archive and where its bytes lie.
+/// A BCLIM or BFLIM image of a DARC: its path in the archive and where its bytes lie.
 struct DarcImage {
     path: String,
     offset: usize,
     size: usize,
 }
 
-/// The BCLIM images of a DARC, as the archive crate lists the DARC's members.
+/// The BCLIM and BFLIM images of a DARC, as the archive crate lists the DARC's members.
 fn darc_images(bytes: &[u8]) -> Result<Vec<DarcImage>, TextureError> {
     let len = bytes.len() as u64;
     if container::detect(bytes, len) != Some(Kind::Darc) {
@@ -446,7 +504,10 @@ fn darc_images(bytes: &[u8]) -> Result<Vec<DarcImage>, TextureError> {
     let list = container::list(Kind::Darc, &mut std::io::Cursor::new(bytes), len)?;
     Ok(list
         .into_iter()
-        .filter(|m| m.segment.to_ascii_lowercase().ends_with(".bclim"))
+        .filter(|m| {
+            let name = m.segment.to_ascii_lowercase();
+            name.ends_with(".bclim") || name.ends_with(".bflim")
+        })
         .map(|m| DarcImage {
             path: m.segment.clone(),
             offset: m.range.start as usize,
@@ -472,7 +533,10 @@ fn darc_with(archive: &[u8], inner: &str, bytes: Vec<u8>) -> Result<Vec<u8>, Tex
 
 fn image_name(inner: &str) -> String {
     let file = inner.rsplit('/').next().unwrap_or(inner);
-    file.strip_suffix(".bclim").unwrap_or(file).to_string()
+    file.strip_suffix(".bclim")
+        .or_else(|| file.strip_suffix(".bflim"))
+        .unwrap_or(file)
+        .to_string()
 }
 
 impl TextureProject {
@@ -558,7 +622,11 @@ impl TextureProject {
                 None => m.tail.last() == Some(&0),
                 Some(h) => matches!(
                     h,
-                    Holder::Clim | Holder::Darc | Holder::PackedDarc | Holder::PackedRawImage
+                    Holder::Clim
+                        | Holder::Flim
+                        | Holder::Darc
+                        | Holder::PackedDarc
+                        | Holder::PackedRawImage
                 ),
             };
             if unsure && !m.whole {
@@ -587,7 +655,9 @@ impl TextureProject {
             return;
         }
         let darc = bytes.is_some();
-        found.retain(|(_, h, direct)| !(darc && *direct && *h == Holder::Clim));
+        found.retain(|(_, h, direct)| {
+            !(darc && *direct && matches!(h, Holder::Clim | Holder::Flim))
+        });
         if found.is_empty() {
             return;
         }
@@ -748,8 +818,8 @@ impl TextureProject {
                     levels: 1,
                 }]);
             }
-            Holder::Clim => {
-                let c = clim::read(&bytes)?;
+            Holder::Clim | Holder::Flim => {
+                let c = layout_image(&bytes)?;
                 return Ok(vec![TextureEntry {
                     file: path.to_string(),
                     inner: None,
@@ -845,7 +915,7 @@ impl TextureProject {
         darc_images(&archive)?
             .into_iter()
             .map(|f| {
-                let c = clim::read(&archive[f.offset..f.offset + f.size])?;
+                let c = layout_image(&archive[f.offset..f.offset + f.size])?;
                 Ok(TextureEntry {
                     file: path.to_string(),
                     name: image_name(&f.path),
@@ -876,8 +946,8 @@ impl TextureProject {
                 let image = pattern::decode(&bytes, &self.picker(path)?)?;
                 return Ok(entries.into_iter().map(|e| (e, image.clone())).collect());
             }
-            Holder::Clim => {
-                let image = clim::decode(&bytes)?;
+            Holder::Clim | Holder::Flim => {
+                let image = layout_decode(&bytes)?;
                 return Ok(entries.into_iter().map(|e| (e, image.clone())).collect());
             }
             Holder::RawImage => {
@@ -942,7 +1012,7 @@ impl TextureProject {
         entries
             .into_iter()
             .zip(files)
-            .map(|(e, f)| Ok((e, clim::decode(&archive[f.offset..f.offset + f.size])?)))
+            .map(|(e, f)| Ok((e, layout_decode(&archive[f.offset..f.offset + f.size])?)))
             .collect()
     }
 
@@ -961,8 +1031,8 @@ impl TextureProject {
         let bytes = Self::archive(holder, bytes)?;
         let count = self.entries(path)?.len();
         let images = match holder {
-            Holder::Clim => {
-                let c = clim::read(&bytes)?;
+            Holder::Clim | Holder::Flim => {
+                let c = layout_image(&bytes)?;
                 vec![Some(StoredImage {
                     offset: 0,
                     width: c.stored_width,
@@ -990,7 +1060,7 @@ impl TextureProject {
             Holder::Darc | Holder::PackedDarc => darc_images(&bytes)?
                 .into_iter()
                 .map(|f| {
-                    let c = clim::read(&bytes[f.offset..f.offset + f.size]).ok()?;
+                    let c = layout_image(&bytes[f.offset..f.offset + f.size]).ok()?;
                     Some(StoredImage {
                         offset: f.offset,
                         width: c.stored_width,
@@ -1077,8 +1147,8 @@ impl TextureProject {
                 Some((_, image)) => pattern::encode(&plain, &self.picker(path)?, image)?,
                 None => plain.clone(),
             },
-            Holder::Clim => match changes.last() {
-                Some((_, image)) => clim::replace(&bytes, image)?,
+            Holder::Clim | Holder::Flim => match changes.last() {
+                Some((_, image)) => layout_replace(&bytes, image)?,
                 None => bytes.clone(),
             },
             Holder::RawImage => match changes.last() {
@@ -1165,7 +1235,7 @@ impl TextureProject {
                         .ok_or_else(|| {
                             TextureError::NotTexture(format!("{path}: {}", entry.name))
                         })?;
-                    let new = clim::replace(&archive[f.offset..f.offset + f.size], image)?;
+                    let new = layout_replace(&archive[f.offset..f.offset + f.size], image)?;
                     archive = darc_with(&archive, &f.path, new)?;
                 }
                 if holder == Holder::PackedDarc {
@@ -1254,10 +1324,10 @@ impl TextureProject {
         }
         if members::is_member(&self.root, path) {
             self.garc_paths(path)?;
-            // a CLIM was read without the zeros after it: they go back with it
+            // a CLIM or FLIM was read without the zeros after it: they go back with it
             let raw = members::read(&self.root, path)?;
             let mut out = out.to_vec();
-            if let Some(end) = clim_end(&raw).filter(|_| clim::read(&out).is_ok()) {
+            if let Some(end) = clim_end(&raw).filter(|_| layout_image(&out).is_ok()) {
                 out.extend(&raw[end..]);
             }
             return Ok(members::write(&self.root, path, &out)?);
@@ -2296,5 +2366,130 @@ pub(crate) mod tests {
             Some(citrustool_archive::wrap::Wrap::Lz10)
         );
         assert_eq!(p.images(path).unwrap()[0].1, image);
+    }
+
+    pub(crate) const SZS: &str = "0000/romfs/ui/menu.szs";
+    pub(crate) const LONE: &str = "0000/romfs/ui/logo.bflim";
+
+    /// A Yaz0-packed SARC with a rotated BFLIM and a file of no texture, and a transposed ETC1
+    /// BFLIM of its own.
+    pub(crate) fn bflim_project() -> tempfile::TempDir {
+        use crate::testing::flim_bytes;
+        let sarc = citrustool_archive::testing::sarc_bytes(
+            false,
+            0x10,
+            &[
+                ("timg/i.bflim", &flim_bytes(5, 20, Format::Rgba4, 4)),
+                ("x.bin", b"plain"),
+            ],
+        );
+        project_with(&[
+            (SZS, citrustool_archive::yaz0::compress(&sarc)),
+            (LONE, flim_bytes(20, 12, Format::Etc1, 8)),
+        ])
+    }
+
+    #[test]
+    fn bflim_in_sarc_opens() {
+        use crate::flim;
+        let dir = bflim_project();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let member = format!("{SZS}::timg/i.bflim");
+        let files: Vec<(String, Holder)> =
+            p.files().into_iter().map(|f| (f.path, f.holder)).collect();
+        assert_eq!(
+            files,
+            [
+                (LONE.to_string(), Holder::Flim),
+                (member.clone(), Holder::Flim)
+            ]
+        );
+        let raw = citrustool_archive::members::read(dir.path(), &member).unwrap();
+        let entries = p.entries(&member).unwrap();
+        assert_eq!(
+            (
+                entries.len(),
+                &entries[0].name[..],
+                entries[0].width,
+                entries[0].height
+            ),
+            (1, "i", 5, 20)
+        );
+        assert_eq!(entries[0].format, Format::Rgba4);
+        let (_, image) = p.images(&member).unwrap().remove(0);
+        assert_eq!(image, flim::decode(&raw).unwrap());
+        let stored = p.stored(&member).unwrap();
+        assert_eq!(
+            stored.images,
+            [Some(StoredImage {
+                offset: 0,
+                width: 32,
+                height: 8
+            })]
+        );
+        // the same image writes nothing; a lossy one keeps its bytes too
+        let lone = std::fs::read(dir.path().join(LONE)).unwrap();
+        let (entry, same) = p.images(LONE).unwrap().remove(0);
+        p.replace(LONE, &[(entry, same)]).unwrap();
+        assert_eq!(std::fs::read(dir.path().join(LONE)).unwrap(), lone);
+        assert!(!p.changed(LONE));
+        // a changed member is written back into the SARC, the other member kept
+        let mut edited = image.clone();
+        edited.pixels.swap(0, 99);
+        p.replace(&member, &[(entries[0].clone(), edited.clone())])
+            .unwrap();
+        assert_eq!(p.images(&member).unwrap()[0].1, edited);
+        let now = citrustool_archive::members::read(dir.path(), &member).unwrap();
+        assert_eq!(&now[now.len() - 0x28..], &raw[raw.len() - 0x28..]);
+        assert_eq!(
+            citrustool_archive::members::read(dir.path(), &format!("{SZS}::x.bin")).unwrap(),
+            b"plain"
+        );
+        assert!(p.changed(&member));
+    }
+
+    #[test]
+    fn a_flim_entry_with_zeros_after_it_keeps_its_length() {
+        use citrustool_archive::testing::garc_bytes;
+        let mut flim = crate::testing::flim_bytes(8, 8, Format::Rgba4, 4);
+        flim.extend([0u8; 8]);
+        let garc = garc_bytes(0x0400, 4, &[vec![(0, flim.clone(), 0)]]);
+        let dir = project_with(&[(GARC, garc)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let path = format!("{GARC}::0000");
+        assert_eq!(p.holder(&path).unwrap(), Holder::Flim);
+        let change = white(&p, &path);
+        p.replace(&path, &[change]).unwrap();
+        let now = citrustool_archive::members::read(dir.path(), &path).unwrap();
+        assert_eq!(now.len(), flim.len());
+        assert_eq!(&now[flim.len() - 8..], [0u8; 8]);
+    }
+
+    #[test]
+    fn a_darc_lists_its_bflim_images() {
+        let darc = darc_bytes(&[
+            ("timg/a.bclim", clim_bytes(8, 8, Format::Rgba4)),
+            (
+                "timg/b.bflim",
+                crate::testing::flim_bytes(5, 20, Format::La8, 4),
+            ),
+        ]);
+        let file = "0000/romfs/ui/both.arc";
+        let dir = project_with(&[(file, darc)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let files: Vec<(String, Holder)> =
+            p.files().into_iter().map(|f| (f.path, f.holder)).collect();
+        assert_eq!(files, [(file.to_string(), Holder::Darc)]);
+        let names: Vec<(String, usize)> = p
+            .images(file)
+            .unwrap()
+            .into_iter()
+            .map(|(e, i)| (e.name, i.height))
+            .collect();
+        assert_eq!(names, [("a".to_string(), 8), ("b".to_string(), 20)]);
+        let mut edited = p.images(file).unwrap().remove(1);
+        edited.1.pixels.swap(0, 99);
+        p.replace(file, &[edited.clone()]).unwrap();
+        assert_eq!(p.images(file).unwrap()[1].1, edited.1);
     }
 }

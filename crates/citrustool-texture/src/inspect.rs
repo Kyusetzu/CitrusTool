@@ -3,7 +3,7 @@
 //! the blocks of a texture file, and what other formats would cost and lose.
 
 use crate::pica::{self, Format, Rgba};
-use crate::{cgfx, clim, darc, etc1};
+use crate::{cgfx, clim, darc, etc1, flim};
 
 /// How many pixels have each value, per channel and for the luminance (Rec. 601).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,7 +160,7 @@ fn section(name: impl Into<String>, offset: usize, size: usize) -> Section {
     }
 }
 
-/// The parts of a texture file, by offset: a BCLIM's pixels, CLIM header and `imag` block; a
+/// The parts of a texture file, by offset: a BCLIM's or BFLIM's pixels, header and `imag` block; a
 /// CGFX's header, blocks, texture dictionary, texture objects and each texture's pixels; a DARC's
 /// header, table, names and files; a BCLYT's or BCLAN's header and sections. Any other file is
 /// one section, `file`; an empty one has none. Sections stay inside the file; a CGFX's dictionary
@@ -176,6 +176,12 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
         vec![
             section("pixels", 0, footer),
             section("CLIM header", footer, 0x14),
+            section("imag", footer + 0x14, 0x14),
+        ]
+    } else if let (Ok(_), Some(footer)) = (flim::read(bytes), bytes.len().checked_sub(0x28)) {
+        vec![
+            section("pixels", 0, footer),
+            section("FLIM header", footer, 0x14),
             section("imag", footer + 0x14, 0x14),
         ]
     } else {
@@ -545,6 +551,15 @@ mod tests {
             vec![
                 section("pixels", 0, pixels),
                 section("CLIM header", pixels, 0x14),
+                section("imag", pixels + 0x14, 0x14),
+            ]
+        );
+        let flim = crate::testing::flim_bytes(20, 10, Format::Rgba8, 4);
+        assert_eq!(
+            sections(&flim),
+            vec![
+                section("pixels", 0, pixels),
+                section("FLIM header", pixels, 0x14),
                 section("imag", pixels + 0x14, 0x14),
             ]
         );

@@ -1144,11 +1144,16 @@ mod tests {
     fn sarc_members_reach_their_tools_from_the_tree() {
         use citrustool_texture::pica::Format;
         let image = citrustool_texture::testing::clim_bytes(8, 8, Format::Rgba4);
+        let flim = citrustool_texture::testing::flim_bytes(5, 20, Format::Rgba4, 4);
         let model = citrustool_model::testing::cgfx_model();
         let sarc = citrustool_archive::testing::sarc_bytes(
             false,
             0x80,
-            &[("timg/i.bclim", &image), ("m.bcres", &model)],
+            &[
+                ("timg/i.bclim", &image),
+                ("timg/f.bflim", &flim),
+                ("m.bcres", &model),
+            ],
         );
         let f = garc_fixture(&sarc);
         let mut h = files(state_at(&f, "project/"));
@@ -1158,6 +1163,11 @@ mod tests {
         assert!(
             view.texture_files.contains(&at("timg/i.bclim")),
             "{:?}",
+            view.texture_files
+        );
+        assert!(
+            view.texture_files.contains(&at("timg/f.bflim")),
+            "a BFLIM opens in CitrusTool-Texture: {:?}",
             view.texture_files
         );
         assert!(

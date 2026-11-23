@@ -102,7 +102,10 @@ fn png_path(entry: &TextureEntry) -> String {
     let mut parts: Vec<String> = entry.file.split('/').map(safe).collect();
     match &entry.inner {
         Some(inner) => {
-            let inner = inner.strip_suffix(".bclim").unwrap_or(inner);
+            let inner = inner
+                .strip_suffix(".bclim")
+                .or_else(|| inner.strip_suffix(".bflim"))
+                .unwrap_or(inner);
             parts.extend(inner.split('/').map(safe));
         }
         None => parts.push(safe(&entry.name)),
@@ -667,5 +670,45 @@ mod tests {
     fn paths_stay_inside_the_folder() {
         assert_eq!(safe(".."), "_");
         assert_eq!(safe("a:b"), "a_b");
+    }
+
+    #[test]
+    fn bflim_folder_round_trip_dry_run() {
+        use crate::project::tests::{LONE, SZS, bflim_project};
+        let dir = bflim_project();
+        let project = TextureProject::open(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let report = export(&project, &Filter::default(), out.path(), &Cancel::default()).unwrap();
+        assert_eq!((report.files, report.textures), (2, 2));
+        let member = format!("{SZS}::timg/i.bflim");
+        let png = out
+            .path()
+            .join("0000/romfs/ui/menu.szs__timg/i.bflim/i.png");
+        let lone_png = out.path().join("0000/romfs/ui/logo.bflim/logo.png");
+        let listed: Vec<String> = std::fs::read_to_string(out.path().join(MANIFEST))
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.strip_prefix("png = ").map(str::to_string))
+            .collect();
+        assert!(png.is_file() && lone_png.is_file(), "{listed:?}");
+        // untouched: nothing to do, the lossy one too
+        let lone = std::fs::read(dir.path().join(LONE)).unwrap();
+        let none = import(&project, out.path(), true, &Cancel::default()).unwrap();
+        assert_eq!((none.changes.len(), none.unchanged), (0, 2));
+        assert_eq!(std::fs::read(dir.path().join(LONE)).unwrap(), lone);
+        // one edited PNG: the dry run finds it and writes nothing
+        let mut image = read_png(&png).unwrap();
+        assert_eq!((image.width, image.height), (5, 20));
+        image.pixels.swap(0, 99);
+        write_png(&png, &image).unwrap();
+        let dry = import(&project, out.path(), false, &Cancel::default()).unwrap();
+        assert_eq!(dry.changes.len(), 1);
+        assert!(dry.written.is_empty());
+        assert!(!project.changed(&member), "a dry run writes nothing");
+        let done = import(&project, out.path(), true, &Cancel::default()).unwrap();
+        assert_eq!(done.written, vec![member.clone()]);
+        assert_eq!(project.images(&member).unwrap()[0].1, image);
+        let again = import(&project, out.path(), false, &Cancel::default()).unwrap();
+        assert!(again.changes.is_empty());
     }
 }

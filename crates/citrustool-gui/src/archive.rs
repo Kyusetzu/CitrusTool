@@ -174,7 +174,7 @@ fn route_one(view: &mut FilesView, node: &FileNode, darcs: &BTreeSet<String>) {
     // `TextureProject::files` lists it, not a file of its own
     let in_darc =
         citrustool_archive::address::parent(&node.path).is_some_and(|p| darcs.contains(p));
-    if in_darc && kind.format == "BCLIM" {
+    if in_darc && matches!(kind.format, "BCLIM" | "BFLIM") {
         return;
     }
     let path = node.path.clone();
@@ -194,8 +194,7 @@ fn route_one(view: &mut FilesView, node: &FileNode, darcs: &BTreeSet<String>) {
             }
             _ => {}
         },
-        // BFLIM is no image CitrusTool-Texture reads: those stay in the hex editor
-        "BCLIM" | "BCFNT" | "PTCL" => {
+        "BCLIM" | "BFLIM" | "BCFNT" | "PTCL" => {
             view.texture_files.insert(path);
         }
         "BCSTM" | "BCWAV" | "BCWAR" | "BCSAR" => {
