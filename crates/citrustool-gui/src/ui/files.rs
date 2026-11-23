@@ -294,12 +294,41 @@ fn choose(state: &mut GuiState, project: &std::path::Path, path: &str, expert: b
         // not while the leave question waits: the expert view would show the file being left
         return;
     }
+    // a DARC's own image or layout is one of the DARC's entries in its tool: the DARC opens
+    let path = state
+        .files
+        .as_ref()
+        .and_then(|view| darc_of_own_member(view, path))
+        .unwrap_or(path)
+        .to_string();
+    let path = path.as_str();
     if let Some(view) = state.files.as_mut() {
         view.selected = Some(path.to_string());
     }
     if expert && let (_, Some(tool)) = super::single::mode_at(state, project, path) {
         super::single::enter_expert(state, tool);
     }
+}
+
+/// The DARC holding `path` when `path` is one of its own images or another member no tool
+/// takes by itself, and the DARC opens in CitrusTool-Texture (its images) or as a layout.
+fn darc_of_own_member<'a>(view: &crate::state::FilesView, path: &'a str) -> Option<&'a str> {
+    let darc = citrustool_archive::address::parent(path)?;
+    let in_tool = |p: &str| view.texture_files.contains(p) || view.layout_files.contains(p);
+    let member = crate::archive::find(&view.tree, path)?;
+    let taken = in_tool(path)
+        || view.audio_files.contains(path)
+        || view.model_files.contains(path)
+        || view.support_files.contains(path)
+        || view.text_members.contains_key(path);
+    let image = member
+        .kind
+        .as_ref()
+        .is_none_or(|k| matches!(k.format, "BCLIM" | "BFLIM"));
+    let is_darc = crate::archive::find(&view.tree, darc)
+        .and_then(|n| n.kind.as_ref())
+        .is_some_and(|k| k.format == "DARC");
+    (is_darc && in_tool(darc) && !taken && image).then_some(darc)
 }
 
 pub(super) fn is_module(path: &str) -> bool {

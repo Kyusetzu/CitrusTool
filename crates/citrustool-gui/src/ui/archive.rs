@@ -46,12 +46,9 @@ pub(super) fn archive_row(
         "files"
     };
     let id = ui.make_persistent_id((salt, "archive", &node.path));
-    // an archive opens by itself only for a search or with changed entries
-    let open_by_default = rows.open_all
-        || node
-            .children
-            .iter()
-            .any(|c| c.state != FileState::Unchanged);
+    // an archive opens by itself only for a search or once changed (the files read mark a
+    // container changed with its members; no scan of thousands of members per frame)
+    let open_by_default = rows.open_all || node.state == FileState::Changed;
     let state = egui::collapsing_header::CollapsingState::load_with_default_open(
         ui.ctx(),
         id,
@@ -2251,6 +2248,158 @@ mod tests {
         for name in ["7", "in.sarc", "deep.bin"] {
             assert!(beside(&h, name, "changed"), "{name} is changed");
         }
+    }
+
+    /// Waits for the running job, ticking it as the app does each frame.
+    fn finish_job(h: &mut H) {
+        for _ in 0..400 {
+            h.state_mut().tick();
+            if h.state().running().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A Yaz0 level below the top file (a member packed whole) makes the save a job too.
+    #[test]
+    fn a_yaz0_member_below_the_top_saves_as_a_job() {
+        let inner =
+            citrustool_archive::testing::sarc_bytes(false, 0x80, &[("deep.bin", b"ABCDEFGH")]);
+        let szs = citrustool_archive::yaz0::compress(&inner);
+        let top = citrustool_archive::testing::sarc_bytes(
+            false,
+            0x80,
+            &[("a.bin", b"abcd"), ("in.szs", &szs)],
+        );
+        let f = garc_fixture(&top);
+        let root = f.dir.path().join("project");
+        let before = std::fs::read(root.join(GARC)).unwrap();
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        h.get_by_label("Unfold in.szs").click();
+        h.run();
+        h.run();
+        get(&h, "deep.bin").click();
+        settle(&mut h);
+        h.state_mut().run_now = false;
+        h.state()
+            .save_pause
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let open = h.state_mut().hex.as_mut().unwrap();
+            open.offset = 2;
+            open.input = "7a 7a".into();
+        }
+        h.run();
+        h.get_by_label("Write").click();
+        h.run_steps(2);
+        assert!(h.state().running().is_some(), "a job");
+        h.state_mut().cancel();
+        h.state()
+            .save_pause
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        finish_job(&mut h);
+        assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before, "untouched");
+    }
+
+    /// A DARC's own image and layout rows open the DARC in its tool, as its entries.
+    #[test]
+    fn a_darcs_own_members_open_in_their_tools() {
+        use citrustool::front::path::View;
+        use citrustool_texture::pica::Format;
+        use citrustool_texture::testing as tex;
+        let mut root = tex::TestPane::new("root", tex::TestKind::Null, [40.0, 20.0]);
+        root.children
+            .push(tex::TestPane::picture("back", [40.0, 20.0]));
+        let screen = tex::layout_bytes(
+            [40.0, 20.0],
+            &[],
+            &[],
+            &[tex::TestMaterial::plain("mat")],
+            &root,
+        );
+        let darc = tex::darc_bytes(&[
+            ("blyt/menu.bclyt", screen),
+            ("timg/button.bclim", tex::clim_bytes(8, 8, Format::Rgba4)),
+        ]);
+        let f = garc_fixture(&darc);
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        for name in ["timg/button.bclim", "blyt/menu.bclyt"] {
+            get(&h, name).click();
+            settle(&mut h);
+            let selected = h.state().files.as_ref().unwrap().selected.clone();
+            assert_eq!(selected.as_deref(), Some(GARC), "{name} opens its DARC");
+            let open = h.state().open.clone().unwrap();
+            let (view, _) = super::super::single::mode_at(h.state(), &open.project, GARC);
+            assert_eq!(view, View::Layout, "{name}");
+            assert!(h.state().hex.is_none(), "{name} is not in the hex editor");
+        }
+    }
+
+    /// The card writes a container held as a member to a folder and back.
+    #[test]
+    fn archives_card_round_trip_on_a_member_container() {
+        let f = garc_fixture(&garc_of_nested());
+        let root = f.dir.path().join("project");
+        let inner = at("0000::in.sarc");
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        h.get_by_label("Unfold 0000").click();
+        h.run();
+        h.run();
+        get(&h, "in.sarc").click();
+        settle(&mut h);
+        h.get_by_label("Back to the path").click();
+        settle(&mut h);
+        h.get_by_label("Archives (R)").click();
+        h.run();
+        assert_eq!(h.state().card_archive(), Some(inner.clone()));
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("members");
+        h.state_mut().archive_card.output = folder.display().to_string();
+        h.run();
+        h.get_by_label("Write files").click();
+        settle(&mut h);
+        assert!(
+            h.query_all_by_label_contains("2 files written to")
+                .next()
+                .is_some()
+        );
+        std::fs::write(folder.join("deep.bin"), b"abcdefgh").unwrap();
+        let mut flim = std::fs::read(folder.join("f.bflim")).unwrap();
+        flim[0] ^= 1;
+        std::fs::write(folder.join("f.bflim"), flim).unwrap();
+        h.get_by_label("Folder to archive").click();
+        h.run();
+        h.state_mut().archive_card.folder = folder.display().to_string();
+        h.run();
+        h.get_by_label("Check").click();
+        settle(&mut h);
+        assert!(
+            h.query_all_by_label_contains("2 members would change")
+                .next()
+                .is_some()
+        );
+        h.get_by_label("Member deep.bin");
+        h.get_by_label("Apply").click();
+        settle(&mut h);
+        assert!(
+            h.query_all_by_label_contains("2 members written")
+                .next()
+                .is_some(),
+            "{:?}",
+            h.state().status
+        );
+        assert_eq!(
+            citrustool_archive::members::read(&root, &format!("{inner}::deep.bin")).unwrap(),
+            b"abcdefgh"
+        );
+        assert_eq!(h.state().files.as_ref().unwrap().changed, 1);
     }
 
     /// The explorer with a SARC holding a SARC, both unfolded, a member two levels deep changed

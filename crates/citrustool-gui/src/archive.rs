@@ -846,7 +846,14 @@ pub fn import_line(report: &FolderImport, applied: bool, garc: bool) -> String {
         }
     };
     let mut line = if applied {
-        format!("{} written", count(report.written))
+        // the changes are the container's own members; `written` counts the top file's (one,
+        // for a container held as a member)
+        let written = if report.written > 0 {
+            report.changes.len()
+        } else {
+            0
+        };
+        format!("{} written", count(written))
     } else if report.changes.is_empty() {
         "Nothing would change".to_string()
     } else {
@@ -864,6 +871,26 @@ pub fn import_line(report: &FolderImport, applied: bool, garc: bool) -> String {
 /// A flag the reads wait on while it is set (tests hold a read with it).
 #[cfg(test)]
 pub type Pause = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+#[cfg(test)]
+mod touched {
+    use super::touched_by;
+
+    #[test]
+    fn a_write_touches_the_container_its_members_and_those_holding_it() {
+        let archive = "a/7::0000::in.sarc";
+        assert!(touched_by(archive, archive));
+        assert!(touched_by("a/7::0000::in.sarc::deep.bin", archive));
+        assert!(touched_by("a/7::0000", archive), "rebuilt around it");
+        assert!(touched_by("a/7", archive));
+        assert!(
+            !touched_by("a/7::0001", archive),
+            "a sibling keeps its bytes"
+        );
+        assert!(!touched_by("a/7::0000::in.sarc2", archive));
+        assert!(!touched_by("a/70", archive));
+    }
+}
 
 /// A real check, run by hand on a copy of a project (its kind cache is written there):
 /// `CITRUSTOOL_LOAD_PROJECT=<copy> cargo test --release -p citrustool-gui --lib
