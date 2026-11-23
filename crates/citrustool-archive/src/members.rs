@@ -212,6 +212,30 @@ pub fn first_original(root: &Path, file: &str) -> Result<Option<PathBuf>, Archiv
     original_of(root, file, &tools)
 }
 
+/// The original of the file `file` a tool keeps as a whole-file backup (in one of
+/// [`tool_originals`], not under [`ORIGINALS`]): the one a second tool falls back to when it
+/// keeps none of its own.
+pub fn tool_original(root: &Path, file: &str) -> Result<Option<PathBuf>, ArchiveError> {
+    for base in tool_originals(root) {
+        let path = safe_under(root, &base, file)?;
+        if path.is_file() {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// Puts the kept file `backup` (an original of the top file `file`, at `<base>/<file>` under
+/// `root`) back in the file's place, moved, not read, as [`restore_archive`] does: a kind cache
+/// made for another state of the file is dropped first, and the folders it leaves empty go.
+pub fn put_back(root: &Path, file: &str, backup: &Path) -> Result<(), ArchiveError> {
+    let full = checked(root, file)?;
+    drop_stale_kinds(root, file);
+    std::fs::rename(backup, &full)?;
+    prune(root, backup, file);
+    Ok(())
+}
+
 /// The top file and segments of a member address, refused beyond [`container::MAX_DEPTH`]
 /// levels before anything is read.
 fn member_path(address: &str) -> Result<address::Path, ArchiveError> {
@@ -373,28 +397,74 @@ pub fn may_walk(path: &Path) -> bool {
             .is_some_and(|(_, b)| magic(&b))
 }
 
-/// Every addressable member with bytes, at any depth, of the container whose plain bytes are
-/// `top` (the top file `file`, as [`top_plain`] gives it), in order: `visit` gets each one's
-/// address and plain bytes, and says whether to go into it when it holds a container of its
-/// own (a pack is not gone into: its table is too weak a sign inside another container). A
-/// member that cannot be read or unpacked within [`MAX_MEMBER`] is left out, and the levels on
-/// the way hold at most [`HELD`] bytes together: deeper ones are left out past it.
-pub fn walk_in(file: &str, top: &[u8], visit: &mut dyn FnMut(&str, &[u8]) -> bool) {
-    walk_level(file, top, 1, top.len() as u64, visit);
+/// How many first bytes of a member a walk shows before it is asked for the whole member.
+pub const PEEK: usize = 0x1000;
+/// How many last bytes of a member a walk shows with its head (a footer and the padding after it).
+pub const TAIL: usize = 0x100;
+
+/// A member a walk comes to: its address, its plain length, and its plain bytes as far as the
+/// walk has read them.
+#[derive(Debug)]
+pub struct Seen<'a> {
+    pub address: &'a str,
+    pub len: u64,
+    /// Its first bytes (at most [`PEEK`]), or all of them when [`Seen::whole`].
+    pub head: &'a [u8],
+    /// Its last bytes (at most [`TAIL`]).
+    pub tail: &'a [u8],
+    /// Whether `head` is the whole member.
+    pub whole: bool,
 }
 
+/// What a walk does next with the member it showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// On to the next member.
+    Skip,
+    /// Into the member when it holds a container (read whole for that).
+    Enter,
+    /// Show the member again, whole (once; asked again, it is skipped).
+    Whole,
+}
+
+/// Every addressable member with bytes, at any depth, of the top file `file` under `root`, in
+/// order, as `visit` asks (see [`Step`]). A plain top file is read in place: its tables, and of
+/// each plain member its first [`PEEK`] and last [`TAIL`] bytes until `visit` asks for more; a
+/// packed member is unpacked whole. A packed top file is unpacked whole (at most
+/// [`MAX_MEMBER`]). Containers are told as [`container::detect`] tells them, packs among them, as
+/// the file tree does. A member that cannot be read or unpacked within [`MAX_MEMBER`] is left
+/// out, the levels on the way hold at most [`HELD`] bytes together and the walk stops at
+/// [`container::MAX_DEPTH`].
+pub fn walk(
+    root: &Path,
+    file: &str,
+    visit: &mut dyn FnMut(&Seen) -> Step,
+) -> Result<(), ArchiveError> {
+    let full = checked(root, file)?;
+    let mut top = open_top(&full, file)?;
+    walk_level(top.kind, &mut top.src, top.len, file, 1, 0, visit);
+    Ok(())
+}
+
+/// [`walk`] over a top file `file` whose plain bytes `top` are at hand ([`top_plain`]).
+pub fn walk_in(file: &str, top: &[u8], visit: &mut dyn FnMut(&Seen) -> Step) {
+    let len = top.len() as u64;
+    if let Some(kind) = container::detect(top, len) {
+        walk_level(kind, &mut Cursor::new(top), len, file, 1, len, visit);
+    }
+}
+
+/// The members of the container `kind` read from `src` (`len` bytes, at `at`), `depth` levels
+/// down, the levels above holding `held` bytes.
 fn walk_level(
+    kind: Kind,
+    src: &mut (impl Read + Seek),
+    len: u64,
     at: &str,
-    plain: &[u8],
     depth: usize,
     held: u64,
-    visit: &mut dyn FnMut(&str, &[u8]) -> bool,
+    visit: &mut dyn FnMut(&Seen) -> Step,
 ) {
-    let len = plain.len() as u64;
-    let Some(kind) = container::detect(plain, len) else {
-        return;
-    };
-    let src = &mut Cursor::new(plain);
     let Ok(list) = container::list(kind, src, len) else {
         return;
     };
@@ -403,20 +473,91 @@ fn walk_level(
         .iter()
         .filter(|m| m.is_addressable() && !m.is_empty() && m.len() <= MAX_MEMBER)
     {
-        let Ok(stored) = container::read(kind, src, m) else {
-            continue;
-        };
-        let Ok((_, inner)) = container::plain_member(padding, stored, MAX_MEMBER) else {
-            continue;
-        };
         let here = format!("{at}{}{}", address::JOIN, m.segment);
-        let go_in = visit(&here, &inner);
-        let size = inner.len() as u64;
-        let nested = container::detect(&inner, size).filter(|&k| k != Kind::Pack);
-        if go_in && nested.is_some() && depth < container::MAX_DEPTH && held + size <= HELD {
-            walk_level(&here, &inner, depth + 1, held + size, visit);
+        let whole = |src: &mut (dyn ReadSeek + '_)| -> Option<Vec<u8>> {
+            let stored = read_range(src, m.range.clone()).ok()?;
+            container::plain_member(padding, stored, MAX_MEMBER)
+                .ok()
+                .map(|(_, p)| p)
+        };
+        let peek = m.len() as usize > PEEK + TAIL;
+        let head = if peek {
+            read_range(src, m.range.start..m.range.start + PEEK as u64).ok()
+        } else {
+            None
+        };
+        // a member that may be packed is unpacked whole: its head alone cannot tell
+        let (plain, step) = match head.filter(|h| wrap::by_type(h).is_none()) {
+            Some(head) => {
+                let Ok(tail) = read_range(src, m.range.end - TAIL as u64..m.range.end) else {
+                    continue;
+                };
+                let seen = Seen {
+                    address: &here,
+                    len: m.len(),
+                    head: &head,
+                    tail: &tail,
+                    whole: false,
+                };
+                match visit(&seen) {
+                    Step::Skip => continue,
+                    // only a container is gone into: its head tells
+                    Step::Enter if container::detect(&head, m.len()).is_none() => continue,
+                    step => (whole(src), step),
+                }
+            }
+            None => (whole(src), Step::Whole),
+        };
+        let Some(plain) = plain else {
+            continue;
+        };
+        let tail = &plain[plain.len().saturating_sub(TAIL)..];
+        let seen = Seen {
+            address: &here,
+            len: plain.len() as u64,
+            head: &plain,
+            tail,
+            whole: true,
+        };
+        let step = if step == Step::Whole {
+            visit(&seen)
+        } else {
+            step
+        };
+        let size = plain.len() as u64;
+        let nested = container::detect(&plain, size);
+        if let (Step::Enter, Some(inner)) = (step, nested)
+            && depth < container::MAX_DEPTH
+            && held + size <= HELD
+        {
+            walk_level(
+                inner,
+                &mut Cursor::new(&plain),
+                size,
+                &here,
+                depth + 1,
+                held + size,
+                visit,
+            );
         }
     }
+}
+
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+/// The bytes of `range` of `src`.
+fn read_range(
+    src: &mut (impl Read + Seek + ?Sized),
+    range: std::ops::Range<u64>,
+) -> std::io::Result<Vec<u8>> {
+    src.seek(SeekFrom::Start(range.start))?;
+    let mut out = Vec::new();
+    src.take(range.end - range.start).read_to_end(&mut out)?;
+    if (out.len() as u64) < range.end - range.start {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(out)
 }
 
 /// The top file `top` written to `w` with the members in `replace` (stored bytes, by segment)
@@ -756,6 +897,7 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     let mut new = then[n - 1].stored.clone();
     for i in (1..n).rev() {
         let (holder_now, holder_then) = (&now[i - 1], &then[i - 1]);
+        let back = new == then[i].stored;
         let plain = if new == now[i].stored {
             holder_now.plain().to_vec()
         } else {
@@ -765,11 +907,17 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
             container::rebuild_within(now[i].kind, inner, &replace, &mut out, MAX_MEMBER)?;
             out
         };
-        // a level whose members all hold what they held then is as it was, though a grown
-        // member made it be laid out anew: it goes back as it was stored
-        new = if plain == holder_then.plain()
-            || same_members(now[i].kind, &plain, holder_then.plain())
-        {
+        // the member back as it was, in a level that differs from its original only by the
+        // member as written (a grown member lays the level out anew): the level goes back as
+        // it was stored. Any other change of the level (its header, its padding) stays.
+        let as_written = || {
+            let replace = BTreeMap::from([(p.segments[i].clone(), now[i].stored.clone())]);
+            let mut out = Vec::new();
+            let then = &mut Cursor::new(holder_then.plain());
+            container::rebuild_within(now[i].kind, then, &replace, &mut out, MAX_MEMBER).is_ok()
+                && out == holder_now.plain()
+        };
+        new = if plain == holder_then.plain() || (back && as_written()) {
             holder_then.stored.clone()
         } else if plain == holder_now.plain() {
             holder_now.stored.clone()
@@ -804,22 +952,6 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
         replace_file(&full, |w| write_top(top, &replace, w, &wrap::no_progress))?;
     }
     Ok(changed)
-}
-
-/// Whether the containers `a` and `b` (of `kind`, plain) hold the same members, in the same
-/// order and with the same stored bytes. One that cannot be listed or read is not the same.
-fn same_members(kind: Kind, a: &[u8], b: &[u8]) -> bool {
-    let list = |x: &[u8]| container::list(kind, &mut Cursor::new(x), x.len() as u64).ok();
-    let (Some(la), Some(lb)) = (list(a), list(b)) else {
-        return false;
-    };
-    fn bytes<'x>(x: &'x [u8], m: &Member) -> Option<&'x [u8]> {
-        x.get(usize::try_from(m.range.start).ok()?..usize::try_from(m.range.end).ok()?)
-    }
-    la.len() == lb.len()
-        && la.iter().zip(&lb).all(|(ma, mb)| {
-            ma.segment == mb.segment && bytes(a, ma).is_some() && bytes(a, ma) == bytes(b, mb)
-        })
 }
 
 /// Puts the top file `file` back whole as kept under [`ORIGINALS`] (moved, not read, so its
@@ -2133,9 +2265,9 @@ mod tests {
         );
         assert!(read_in(&format!("{file}::1::none"), &top).is_err());
         let mut seen = Vec::new();
-        walk_in(file, &top, &mut |at, bytes| {
-            seen.push((at.to_string(), bytes.len()));
-            true
+        walk_in(file, &top, &mut |m| {
+            seen.push((m.address.to_string(), m.len));
+            Step::Enter
         });
         let at: Vec<&str> = seen.iter().map(|(a, _)| a.as_str()).collect();
         assert_eq!(
@@ -2147,14 +2279,63 @@ mod tests {
                 format!("{file}::1::b.txt"),
             ]
         );
-        assert_eq!(seen[1].1, sarc.len(), "a member comes unpacked");
+        assert_eq!(seen[1].1, sarc.len() as u64, "a member comes unpacked");
         let mut shallow = 0;
-        walk_in(file, &top, &mut |_, _| {
+        walk_in(file, &top, &mut |_| {
             shallow += 1;
-            false
+            Step::Skip
         });
         assert_eq!(shallow, 2, "not gone into when the visitor says so");
         assert!(top_plain(file, b"no container".to_vec()).is_err());
+    }
+
+    #[test]
+    fn walk_reads_heads_until_asked_and_goes_into_packs() {
+        use crate::testing::{narc_bytes, sarc_bytes};
+        let big = vec![7u8; 3 * PEEK];
+        let sarc = sarc_bytes(false, 0x10, &[("a.bin", b"deep")]);
+        let pack = pack_bytes(b"PK", 4, &[b"one!", b"two!"]);
+        let narc = narc_bytes(
+            false,
+            false,
+            4,
+            &[
+                ("0", big.as_slice()),
+                ("1", &crate::yaz0::compress(&sarc)),
+                ("2", &pack),
+            ],
+        );
+        let (dir, file) = loose("n.narc", &narc);
+        let mut seen = Vec::new();
+        walk(dir.path(), &file, &mut |m| {
+            seen.push((
+                m.address[file.len()..].to_string(),
+                m.len,
+                m.head.len(),
+                m.whole,
+            ));
+            Step::Enter
+        })
+        .unwrap();
+        assert_eq!(
+            seen[0],
+            ("::0".to_string(), big.len() as u64, PEEK, false),
+            "its head only"
+        );
+        let at: Vec<&str> = seen.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(at, ["::0", "::1", "::1::a.bin", "::2", "::2::0", "::2::1"]);
+        // asked for the whole member, the visitor sees it again whole
+        let mut whole = Vec::new();
+        walk(dir.path(), &file, &mut |m| {
+            if m.address.ends_with("::0") && !m.whole {
+                return Step::Whole;
+            }
+            whole.push((m.address[file.len()..].to_string(), m.head.len(), m.whole));
+            Step::Skip
+        })
+        .unwrap();
+        assert_eq!(whole[0], ("::0".to_string(), big.len(), true));
+        assert_eq!(whole.len(), 3);
     }
 
     #[test]
@@ -2181,6 +2362,25 @@ mod tests {
             first_original(root, &file).unwrap().is_none(),
             "nothing kept"
         );
+    }
+
+    #[test]
+    fn a_restore_keeps_a_header_edit_of_the_level_above() {
+        use crate::testing::{narc_bytes, sarc_bytes};
+        let sarc = sarc_bytes(false, 0x10, &[("a.bin", &[1u8; 0x40]), ("b.bin", b"other")]);
+        let narc = narc_bytes(false, false, 4, &[("0", b"first".as_slice()), ("1", &sarc)]);
+        let (dir, file) = loose("n.narc", &narc);
+        let root = dir.path();
+        // the SARC's version field edited, then a member in it grown past its slot
+        let mut edited = sarc.clone();
+        edited[0x10] ^= 0xFF;
+        assert!(write(root, &format!("{file}::1"), &edited).unwrap());
+        let at = format!("{file}::1::a.bin");
+        assert!(write(root, &at, &[2u8; 0x400]).unwrap());
+        assert!(restore(root, &at).unwrap());
+        assert_eq!(read(root, &at).unwrap(), [1u8; 0x40]);
+        let now = read(root, &format!("{file}::1")).unwrap();
+        assert_eq!(now[0x10], edited[0x10], "the header edit stays");
     }
 
     #[test]
