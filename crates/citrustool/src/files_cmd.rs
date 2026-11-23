@@ -217,6 +217,26 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_of_packed_darcs_lists_without_a_problem() {
+        use citrustool_archive::{lz11, testing::darc_bytes};
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let darc = darc_bytes(&[("a.bin", b"data".to_vec())]);
+        let mut chain = lz11::compress(&darc);
+        chain.resize(chain.len().div_ceil(4) * 4, 0);
+        chain.extend(lz11::compress(&darc));
+        std::fs::write(project.join("0000/romfs/UI_bin.bin"), chain).unwrap();
+        std::fs::write(project.join("0000/romfs/one.bin"), lz11::compress(&darc)).unwrap();
+        let all = list_files(&project, None, false, true).unwrap();
+        assert!(
+            all.contains("Compressed   0000/romfs/UI_bin.bin  LZ11 chain, 2 streams, new\n"),
+            "{all}"
+        );
+        assert!(!all.contains("not read"), "{all}");
+        assert!(all.contains(" 0000/romfs/one.bin::a.bin\n"), "{all}");
+    }
+
+    #[test]
     fn files_cmd_marks_empty_slots() {
         use citrustool_archive::testing::garc_bytes;
         let f = crate::front::testing::fixture();

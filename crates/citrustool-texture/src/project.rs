@@ -79,7 +79,28 @@ impl Holder {
             }
             tail
         };
-        Holder::by_content(name, &head, len, tail)
+        let holder = Holder::by_content(name, &head, len, tail)?;
+        if !holder.is_packed() || head.len() as u64 >= len {
+            return Some(holder);
+        }
+        // the start unpacked to a known kind: the whole file must be that one stream
+        if len > members::MAX_MEMBER {
+            return None;
+        }
+        let whole = std::fs::read(path).ok()?;
+        wrap::detect(&whole).map(|_| holder)
+    }
+
+    /// Whether it is a packed kind (stored LZ10-, LZ11- or Yaz0-packed).
+    fn is_packed(self) -> bool {
+        matches!(
+            self,
+            Holder::PackedIcon
+                | Holder::PackedCgfx
+                | Holder::PackedDarc
+                | Holder::PackedFont
+                | Holder::PackedRawImage
+        )
     }
 
     /// What a file is by its content: its magic (after unpacking LZ10 or LZ11) or a BCLIM footer
@@ -99,7 +120,7 @@ impl Holder {
             b"SMDH" => Some(Holder::Icon),
             b"CBMD" => Some(Holder::Banner),
             b"CGFX" => Some(Holder::Cgfx),
-            b"darc" => Some(Holder::Darc),
+            b"darc" if crate::darc::is_darc(b) => Some(Holder::Darc),
             _ => None,
         };
         if lower.starts_with("myd_") && lower.ends_with(".bin") {
@@ -111,9 +132,10 @@ impl Holder {
         if let Some(holder) = by_magic(head) {
             return Some(holder);
         }
-        // packed first: a packed file's last bytes may look like a footer
+        // packed first: a packed file's last bytes may look like a footer; 8 bytes hold a DARC's
+        // byte-order mark and header size
         let size = usize::try_from(len).unwrap_or(usize::MAX);
-        if let Some((_, inner)) = wrap::head(head, size, 4) {
+        if let Some((_, inner)) = wrap::head(head, size, 8) {
             let packed = match by_magic(&inner) {
                 Some(Holder::Icon) => Some(Holder::PackedIcon),
                 Some(Holder::Cgfx) => Some(Holder::PackedCgfx),
@@ -121,8 +143,9 @@ impl Holder {
                 Some(Holder::Font) => Some(Holder::PackedFont),
                 _ => None,
             };
+            // a whole file must be that one stream (a chain of streams is no packed file)
             if packed.is_some() {
-                return packed;
+                return packed.filter(|_| head.len() as u64 != len || wrap::detect(head).is_some());
             }
             // a raw image has no magic: its size, and a name that says packed image
             let claimed = head
@@ -1505,6 +1528,32 @@ pub(crate) mod tests {
     use super::*;
     use crate::darc;
     use crate::testing::{cgfx_bytes, clim_bytes, darc_bytes};
+
+    #[test]
+    fn a_chain_of_packed_darcs_is_no_packed_darc() {
+        let darc = darc_bytes(&[("timg/a.bclim", clim_bytes(8, 8, Format::Rgba4))]);
+        let mut chain = lz11::compress(&darc);
+        chain.resize(chain.len().div_ceil(4) * 4, 0);
+        chain.extend(lz11::compress(&darc));
+        assert_eq!(Holder::of("UI_bin.bin", &chain), None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("UI_bin.bin");
+        std::fs::write(&path, &chain).unwrap();
+        assert_eq!(Holder::of_file("UI_bin.bin", &path), None);
+        std::fs::write(&path, lz11::compress(&darc)).unwrap();
+        assert_eq!(
+            Holder::of_file("UI_bin.bin", &path),
+            Some(Holder::PackedDarc)
+        );
+    }
+
+    #[test]
+    fn a_darc_header_needs_its_size_0x1c() {
+        let mut darc = darc_bytes(&[("timg/a.bclim", clim_bytes(8, 8, Format::Rgba4))]);
+        assert_eq!(Holder::of("a.arc", &darc), Some(Holder::Darc));
+        darc[6..8].copy_from_slice(&0x111Cu16.to_le_bytes());
+        assert_eq!(Holder::of("a.arz", &darc), None);
+    }
 
     pub(crate) fn project_with(files: &[(&str, Vec<u8>)]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

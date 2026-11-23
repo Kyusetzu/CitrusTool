@@ -35,6 +35,47 @@ pub fn detect(b: &[u8]) -> Option<Wrap> {
     }
 }
 
+/// The most streams [`chain_len`] follows.
+const MAX_CHAIN: usize = 256;
+
+/// Whether `b` is a chain of LZ10 or LZ11 streams rather than one packed file: two or more whole
+/// streams of one codec, each starting on a 4-byte step (0x00 or 0xFF between), the last ending the file
+/// but for up to three bytes of padding (as [`detect`] allows). Gives the codec and how many
+/// streams. Some games keep several packed archives in one file this way. Costs a walk over `b`,
+/// no output.
+pub fn chain_len(b: &[u8]) -> Option<(Wrap, usize)> {
+    let wrap = match b.first() {
+        Some(0x10) => Wrap::Lz10,
+        Some(0x11) => Wrap::Lz11,
+        _ => return None,
+    };
+    let used = |s: &[u8]| match wrap {
+        Wrap::Lz10 if lz10::is_lz10(s) => lz10::validate(s).ok(),
+        Wrap::Lz11 => lz11::validate(s).ok(),
+        _ => None,
+    };
+    let mut at = 0;
+    let mut n = 0;
+    loop {
+        let rest = &b[at..];
+        if rest.first() != b.first() || n == MAX_CHAIN {
+            return None;
+        }
+        let end = at + used(rest)?;
+        n += 1;
+        let next = end.div_ceil(4) * 4;
+        let tail = &b[end..];
+        if tail.len() <= 3 && (tail.iter().all(|&c| c == 0) || tail.iter().all(|&c| c == 0xFF)) {
+            return (n >= 2).then_some((wrap, n));
+        }
+        let gap = &b[end..next.min(b.len())];
+        if next >= b.len() || !(gap.iter().all(|&c| c == 0) || gap.iter().all(|&c| c == 0xFF)) {
+            return None;
+        }
+        at = next;
+    }
+}
+
 /// The codec the type byte of `b` names (0x10 LZ10, 0x11 LZ11, the magic `Yaz0`), for content
 /// already judged packed (by [`head`] and the magic inside): no check of the stream.
 pub fn by_type(b: &[u8]) -> Option<Wrap> {
@@ -216,6 +257,45 @@ pub fn again(original: &[u8], plain: Vec<u8>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `streams` packed one after another, each on a 4-byte step (zeros between).
+    pub(crate) fn chained(streams: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for s in streams {
+            b.resize(b.len().div_ceil(4) * 4, 0);
+            b.extend(s);
+        }
+        b
+    }
+
+    #[test]
+    fn a_chain_of_streams_is_no_packed_file() {
+        let one = lz11::compress(b"darc and a first archive, and more");
+        let two = lz11::compress(b"darc and a second one");
+        let chain = chained(&[one.clone(), two.clone()]);
+        assert_eq!(
+            detect(&chain),
+            None,
+            "the first stream does not end the file"
+        );
+        assert_eq!(chain_len(&chain), Some((Wrap::Lz11, 2)));
+        let three = chained(&[one.clone(), two.clone(), lz10::compress(b"darc third")]);
+        assert_eq!(chain_len(&three), None, "one codec throughout");
+        let three = chained(&[one.clone(), two, one.clone()]);
+        assert_eq!(chain_len(&three), Some((Wrap::Lz11, 3)));
+        assert_eq!(chain_len(&one), None, "one stream is a packed file");
+        let mut junk = one.clone();
+        junk.extend(b"\0\0\0not a stream");
+        assert_eq!(chain_len(&junk), None);
+        // 0xFF between streams, as some games pad them
+        assert_ne!(one.len() % 4, 0, "the test needs a gap");
+        let mut ff = one.clone();
+        ff.resize(ff.len().div_ceil(4) * 4, 0xFF);
+        ff.extend(&one);
+        assert_eq!(chain_len(&ff), Some((Wrap::Lz11, 2)), "0xFF between");
+        let lz10s = chained(&[lz10::compress(b"darc a"), lz10::compress(b"darc b")]);
+        assert_eq!(chain_len(&lz10s), Some((Wrap::Lz10, 2)));
+    }
 
     #[test]
     fn both_codecs_are_seen_and_kept() {

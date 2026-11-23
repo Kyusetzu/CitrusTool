@@ -166,7 +166,7 @@ fn section(name: impl Into<String>, offset: usize, size: usize) -> Section {
 /// one section, `file`; an empty one has none. Sections stay inside the file; a CGFX's dictionary
 /// and textures lie inside its blocks.
 pub fn sections(bytes: &[u8]) -> Vec<Section> {
-    let mut out = if bytes.starts_with(b"darc") {
+    let mut out = if crate::darc::is_darc(bytes) {
         darc_sections(bytes)
     } else if bytes.starts_with(b"CGFX") {
         cgfx_sections(bytes)

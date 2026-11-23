@@ -233,7 +233,10 @@ pub fn cgfx_bytes(name: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
         let out = lz11::decompress(&banner.parts.first()?.bytes).ok()?;
         return out.starts_with(b"CGFX").then_some(out);
     }
-    if wrap::head(&bytes, bytes.len(), 4).is_some_and(|(_, inner)| inner.starts_with(b"CGFX")) {
+    // one whole stream: a chain of streams opens in hex only
+    if wrap::detect(&bytes).is_some()
+        && wrap::head(&bytes, bytes.len(), 4).is_some_and(|(_, inner)| inner.starts_with(b"CGFX"))
+    {
         return lz11::decompress(&bytes).ok();
     }
     None
@@ -1162,6 +1165,9 @@ fn path_may_hold(path: &Path, name: &str) -> bool {
     let len = std::fs::metadata(path).map_or(0, |m| m.len());
     wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 4)
         .is_some_and(|(_, inner)| inner.starts_with(b"CGFX"))
+        // one whole stream: a chain of streams opens in hex only
+        && len <= members::MAX_MEMBER
+        && std::fs::read(path).is_ok_and(|whole| wrap::detect(&whole).is_some())
 }
 
 #[cfg(test)]
@@ -1190,6 +1196,21 @@ mod tests {
             ["thing"]
         );
         assert!(p.read("0000/romfs/../../secret").is_err());
+    }
+
+    #[test]
+    fn a_chain_of_packed_cgfx_is_no_model_file() {
+        // several LZ11 streams one after another, 0xFF between: the file opens in hex only
+        let mut chain = lz11::compress(&cgfx_model());
+        chain.resize(chain.len().div_ceil(4) * 4, 0xFF);
+        chain.extend(lz11::compress(&cgfx_model()));
+        assert_eq!(cgfx_bytes("a.dat", chain.clone()), None);
+        let dir = project(&BTreeMap::from([
+            ("0000/romfs/b/chain.dat", chain),
+            ("0000/romfs/b/one.dat", lz11::compress(&cgfx_model())),
+        ]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert_eq!(p.files(), ["0000/romfs/b/one.dat"]);
     }
 
     #[test]

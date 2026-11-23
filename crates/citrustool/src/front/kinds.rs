@@ -134,7 +134,38 @@ pub fn detect(path: &Path) -> Option<FileKind> {
         file.take(TAIL).read_to_end(&mut tail).ok()?;
     }
     let name = path.file_name()?.to_str()?;
-    loose_packed(&head, len).or_else(|| detect_bytes(name, &head, &tail, len))
+    let packed = loose_packed(&head, len).and_then(|kind| {
+        // the head unpacked to something known: the whole file must be that one stream
+        let whole = if head.len() as u64 >= len {
+            head.clone()
+        } else if len <= citrustool_archive::members::MAX_MEMBER {
+            std::fs::read(path).ok()?
+        } else {
+            return Some(kind);
+        };
+        whole_stream(&whole, kind)
+    });
+    packed.or_else(|| detect_bytes(name, &head, &tail, len))
+}
+
+/// `kind` (what the start of the packed file `b` unpacks to) when `b` is one whole stream; a
+/// chain of LZ streams when the first stream ends early and more follow; else None (the name
+/// decides).
+fn whole_stream(b: &[u8], kind: FileKind) -> Option<FileKind> {
+    use citrustool_archive::wrap;
+    if wrap::detect(b).is_some() {
+        return Some(kind);
+    }
+    let (codec, n) = wrap::chain_len(b)?;
+    let mut chain = FileKind::new(
+        Category::Compressed,
+        match codec {
+            wrap::Wrap::Lz10 => "LZ10 chain",
+            _ => "LZ11 chain",
+        },
+    );
+    chain.detail = Some(format!("{n} streams"));
+    Some(chain)
 }
 
 /// The kind of a loose LZ10-, LZ11- or Yaz0-packed file of `len` bytes starting with `head`,
@@ -177,7 +208,7 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
     let magic = head.get(..4).unwrap_or_default();
     let kind = match magic {
         b"CGFX" => cgfx(head),
-        b"darc" => darc(head),
+        b"darc" if citrustool_archive::darc::is_darc(head) => darc(head),
         b"SARC" => sarc(head)?,
         b"NARC" if citrustool_archive::narc::is_narc(head, len) => {
             FileKind::new(Category::Archive, "NARC")
@@ -354,6 +385,8 @@ pub const FORMATS: &[&str] = &[
     "LZ",
     "LZ10",
     "LZ11",
+    "LZ10 chain",
+    "LZ11 chain",
     "unknown codec",
     "Pack",
 ];
@@ -602,6 +635,34 @@ mod tests {
         assert_eq!(at("f.bin", vec![0x10; 64]), None);
     }
 
+    #[test]
+    fn a_chain_of_lz11_streams_is_no_darc() {
+        use citrustool_archive::lz11;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str, bytes: Vec<u8>| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            detect(&path)
+        };
+        let small = darc_bytes(&[("timg", true), ("a.bclim", false)]);
+        // a first stream longer than the head the kind test reads
+        let mut big = darc_bytes(&[("a.bin", false)]);
+        big.extend((0..200_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8));
+        for first in [small.clone(), big] {
+            let mut chain = lz11::compress(&first);
+            chain.resize(chain.len().div_ceil(4) * 4, 0);
+            chain.extend(lz11::compress(&small));
+            let k = at("UI_bin.bin", chain).unwrap();
+            assert_eq!(
+                (k.category, k.describe()),
+                (Category::Compressed, "LZ11 chain, 2 streams".to_string())
+            );
+        }
+        // one stream stays what it holds
+        let k = at("one_bin.bin", lz11::compress(&small)).unwrap();
+        assert_eq!(k.format, "DARC");
+    }
+
     /// A CGFX with the given dictionary counts.
     fn cgfx_bytes(counts: [u32; 16]) -> Vec<u8> {
         let mut b = b"CGFX\xff\xfe\x14\x00".to_vec();
@@ -645,7 +706,7 @@ mod tests {
     fn known_formats_cover_detection() {
         let heads: [&[u8]; 22] = [
             b"CGFX",
-            b"darc",
+            b"darc\xff\xfe\x1c\x00",
             b"MsgStdBn",
             b"MsgFlwBn",
             b"CFNT",
@@ -685,6 +746,15 @@ mod tests {
         let cia = cia_head(0xA00, 0x350, 0xB34, 0x100, 0);
         kinds.push(detect_bytes("x", &cia, &[], 0x4000).unwrap());
         kinds.extend([FileKind::system(), FileKind::code(), FileKind::empty()]);
+        for codec in [
+            citrustool_archive::lz10::compress,
+            citrustool_archive::lz11::compress,
+        ] {
+            let mut chain = codec(b"darc one");
+            chain.resize(chain.len().div_ceil(4) * 4, 0);
+            chain.extend(codec(b"darc two"));
+            kinds.push(whole_stream(&chain, FileKind::empty()).unwrap());
+        }
         for k in &kinds {
             assert_eq!(known_format(k.format), Some(k.format));
         }
@@ -785,6 +855,18 @@ mod tests {
         // a table past what was read: an archive without a count
         let k = kind("cut.arc", &layout[..0x24]).unwrap();
         assert_eq!((k.category, k.detail), (Category::Archive, None));
+    }
+
+    #[test]
+    fn a_darc_header_needs_its_size_0x1c() {
+        // a BLZ-packed DARC keeps its first bytes plain, its header size reads otherwise
+        let mut blz = darc_bytes(&[("a.bin", false)]);
+        blz[6..8].copy_from_slice(&0x111Cu16.to_le_bytes());
+        assert!(
+            kind("x.arz", &blz).is_none_or(|k| k.format != "DARC"),
+            "{:?}",
+            kind("x.arz", &blz)
+        );
     }
 
     fn sarc_bytes(names: &[&str]) -> Vec<u8> {

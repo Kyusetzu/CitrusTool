@@ -75,7 +75,7 @@ pub const MAX_DEPTH: usize = 8;
 pub const HEAD: usize = 4 + 4 * 0x10000;
 
 /// The container whose first bytes are `head` and whose whole length is `len`, if it is one: GARC
-/// and DARC by their magic (DARC with its byte-order mark), SARC by its magic, byte-order mark and
+/// and DARC by their magic (DARC with its byte-order mark and header size, [`darc::is_darc`]), SARC by its magic, byte-order mark and
 /// SFAT ([`sarc::is_sarc`]), NARC by its magic, byte-order mark and chunk chain
 /// ([`narc::is_narc`]), a pack by a table that fits it exactly
 /// (`head` must hold the table: up to [`HEAD`] bytes, or the whole file).
@@ -83,7 +83,7 @@ pub fn detect(head: &[u8], len: u64) -> Option<Kind> {
     if head.starts_with(b"CRAG") {
         return Some(Kind::Garc);
     }
-    if head.starts_with(b"darc") && head.get(4..6) == Some(&[0xFF, 0xFE][..]) {
+    if darc::is_darc(head) {
         return Some(Kind::Darc);
     }
     if sarc::is_sarc(head) {
@@ -627,6 +627,14 @@ mod tests {
         }
         assert_eq!(detect(b"CGFX\xff\xfe", 6), None);
         assert_eq!(detect(b"darc\xfe\xff", 6), None, "no 3DS DARC");
+        // a BLZ-packed DARC keeps its first bytes plain, but not its header size
+        let mut blz = crate::testing::darc_bytes(&[("a.bin", b"x".to_vec())]);
+        blz[6..8].copy_from_slice(&0x111Cu16.to_le_bytes());
+        assert_eq!(
+            detect(&blz, blz.len() as u64),
+            None,
+            "header size other than 0x1C"
+        );
         assert_eq!(detect(&[], 0), None);
     }
 

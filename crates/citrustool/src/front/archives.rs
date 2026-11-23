@@ -37,8 +37,9 @@ pub use nested::{ContainerKinds, Nested, Slot};
 /// note on a BFLIM CitrusTool-Texture cannot read.
 const RULES: u32 = 5;
 /// The version of the nested records: a cache whose nested records were made by other rules (or
-/// that has none) has them read again, its GARC records kept. 2: the BFLIM note.
-const NESTED_RULES: u32 = 2;
+/// that has none) has them read again, its GARC records kept. 2: the BFLIM note. 3: a DARC needs
+/// header size 0x1C.
+const NESTED_RULES: u32 = 3;
 
 /// Where the kind cache lives, below the project.
 pub const KINDS: &str = citrustool_archive::members::KINDS;

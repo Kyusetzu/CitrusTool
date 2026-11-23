@@ -1,7 +1,7 @@
 //! DARC (`.arc`): an archive of named files. It lives in `citrustool_archive::darc` with the
 //! other containers; this module keeps Texture's names and error type for its callers.
 
-pub use citrustool_archive::darc::DarcFile;
+pub use citrustool_archive::darc::{DarcFile, is_darc};
 use citrustool_archive::{ArchiveError, darc};
 
 use crate::TextureError;

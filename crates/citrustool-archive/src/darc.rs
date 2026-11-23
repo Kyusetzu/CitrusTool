@@ -37,6 +37,13 @@ fn name_at(b: &[u8], at: usize) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
+/// Whether `head` starts like a 3DS DARC: its magic, the byte-order mark FFFE and the header size
+/// 0x1C. A BLZ-packed DARC (`.arz`) keeps its first bytes plain but not its header size, so it is
+/// none.
+pub fn is_darc(head: &[u8]) -> bool {
+    head.starts_with(b"darc") && head.get(4..8) == Some(&[0xFF, 0xFE, 0x1C, 0x00][..])
+}
+
 /// The files of a DARC, in table order.
 pub fn files(b: &[u8]) -> Result<Vec<DarcFile>, ArchiveError> {
     files_head(b, b.len())
