@@ -173,6 +173,12 @@ impl GuiState {
         self.running().is_none()
     }
 
+    /// Whether the running action rewrites a file of the project whole (a hex save, Archives
+    /// Apply or another archive job): no tool may write while it runs.
+    pub(crate) fn rewriting(&self) -> bool {
+        self.running().is_some() && (self.hex_job || self.archive_job)
+    }
+
     /// Writes `new` at `offset` of the member `path` of `project` as a job, its packing shown
     /// as progress; a Cancel leaves the file as it was.
     pub(crate) fn start_hex_save(

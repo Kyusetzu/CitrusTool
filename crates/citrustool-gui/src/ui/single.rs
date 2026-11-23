@@ -86,12 +86,26 @@ pub(super) fn view(ui: &mut Ui, state: &mut GuiState) {
     if set_expert(state, tool.is_some()) {
         ui.ctx().request_repaint();
     }
+    // a job rewriting a container (a hex save packed again, Archives Apply) reads the file at
+    // its start and writes it whole at its end: a tool's write meanwhile would be lost, so the
+    // tools wait until it ends
+    let rewriting = state.rewriting();
+    if rewriting {
+        ui.label(
+            RichText::new("An action is running: saving waits until it ends")
+                .color(p.on_surface_variant),
+        );
+    }
     if let Some(tool) = tool
-        && inline(ui, p, state, &project, &node, tool)
+        && ui
+            .add_enabled_ui(!rewriting, |ui| inline(ui, p, state, &project, &node, tool))
+            .inner
     {
         return;
     }
-    simple(ui, p, state, &project, Some(&node));
+    ui.add_enabled_ui(!rewriting, |ui| {
+        simple(ui, p, state, &project, Some(&node));
+    });
     if flagged(state, &project).is_some() {
         ui.ctx().request_repaint();
     }

@@ -99,12 +99,10 @@ pub(super) fn sync_text(ui: &Ui, state: &mut GuiState, project: &std::path::Path
         .iter_mut()
         .find(|t| t.project == project)
         .and_then(|t| t.saved.take());
-    // a saved entry of an archive changed the archive: the files are read again
+    // a saved member of any container changed it: the files are read again (a GARC's entry
+    // also goes into its kind cache)
     if let Some(path) = saved.as_deref()
-        && state
-            .files
-            .as_ref()
-            .is_some_and(|v| crate::archive::written_in(&v.archives, path).is_some())
+        && path.contains(citrustool_archive::address::JOIN)
     {
         state.wrote_member(path);
         state.files_wrote = true;

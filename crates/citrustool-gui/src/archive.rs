@@ -149,36 +149,62 @@ pub fn read_containers(
 /// images to CitrusTool-Texture, streams, waves and sound archives to CitrusTool-Audio, messages
 /// to CitrusTool-Text.
 pub fn route(view: &mut FilesView, tree: &[FileNode]) {
-    let darcs = darcs(tree);
-    for (node, inside) in flatten_all(tree) {
-        if inside {
-            route_one(view, node, &darcs);
-        }
+    route_nodes(
+        view,
+        flatten_all(tree).into_iter().filter(|(_, inside)| *inside),
+    );
+}
+
+/// Routes `nodes` (each with whether it lies inside a container): the DARCs first, so their own
+/// images know whether the DARC went to a tool.
+fn route_nodes<'a>(view: &mut FilesView, nodes: impl Iterator<Item = (&'a FileNode, bool)>) {
+    let nodes: Vec<&FileNode> = nodes.map(|(n, _)| n).collect();
+    let (darcs, rest): (Vec<&FileNode>, Vec<&FileNode>) = nodes
+        .into_iter()
+        .partition(|n| n.kind.as_ref().is_some_and(|k| k.format == "DARC"));
+    for node in darcs.into_iter().chain(rest) {
+        route_one(view, node);
     }
 }
 
-/// The DARCs of `tree`, at any depth, by path: their own images are their textures' entries.
-fn darcs(tree: &[FileNode]) -> BTreeSet<String> {
-    flatten_all(tree)
-        .into_iter()
-        .filter(|(n, _)| n.kind.as_ref().is_some_and(|k| k.format == "DARC"))
-        .map(|(n, _)| n.path.clone())
-        .collect()
+/// Whether a DARC node holds images CitrusTool-Texture reads, and layouts, by its members' kinds
+/// and names (as `TextureProject::files` and `layout_files` judge the DARC).
+fn darc_holds(node: &FileNode) -> (bool, bool) {
+    let all = flatten_all(&node.children);
+    let images = all.iter().any(|(m, _)| {
+        m.kind.as_ref().is_some_and(|k| {
+            k.format == "BCLIM"
+                || (k.format == "BFLIM" && citrustool::front::kinds::texture_reads(k))
+        })
+    });
+    let layouts = all
+        .iter()
+        .any(|(m, _)| m.path.to_ascii_lowercase().ends_with(".bclyt"));
+    (images, layouts)
 }
 
-fn route_one(view: &mut FilesView, node: &FileNode, darcs: &BTreeSet<String>) {
+fn route_one(view: &mut FilesView, node: &FileNode) {
     let Some(kind) = &node.kind else {
         return;
     };
-    // an image of a DARC itself is one of the DARC's entries in CitrusTool-Texture, as
-    // `TextureProject::files` lists it, not a file of its own
-    let in_darc =
-        citrustool_archive::address::parent(&node.path).is_some_and(|p| darcs.contains(p));
+    // an image of a DARC that opens in CitrusTool-Texture is one of the DARC's entries there,
+    // as `TextureProject::files` lists it, not a file of its own
+    let in_darc = citrustool_archive::address::parent(&node.path)
+        .is_some_and(|p| view.texture_files.contains(p) || view.layout_files.contains(p));
     if in_darc && matches!(kind.format, "BCLIM" | "BFLIM") {
         return;
     }
     let path = node.path.clone();
     match kind.format {
+        "DARC" => {
+            let (images, layouts) = darc_holds(node);
+            if images {
+                view.texture_files.insert(path.clone());
+            }
+            if layouts {
+                view.layout_files.insert(path);
+            }
+        }
         "CGFX" => match kind.category {
             Category::Model => {
                 if citrustool::front::kinds::holds_textures(kind) {
@@ -223,17 +249,14 @@ fn take_in(view: &mut FilesView, path: &str, arrived: Arrived) {
     view.text_members.retain(|p, _| !ours(p));
     for set in [
         &mut view.texture_files,
+        &mut view.layout_files,
         &mut view.audio_files,
         &mut view.model_files,
         &mut view.support_files,
     ] {
         set.retain(|p| !ours(p));
     }
-    let mut darcs = darcs(&view.tree);
-    darcs.extend(self::darcs(&nodes));
-    for (node, _) in flatten_all(&nodes) {
-        route_one(view, node, &darcs);
-    }
+    route_nodes(view, flatten_all(&nodes).into_iter());
     let Some(node) = find_mut(&mut view.tree, path) else {
         return;
     };

@@ -761,12 +761,13 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     ui.add_space(6.0);
     ui.label(RichText::new(CODES).small().color(p.on_surface_variant));
     ui.add_space(16.0);
-    let mut save = ui.input_mut(|i| {
-        i.consume_shortcut(&egui::KeyboardShortcut::new(
-            egui::Modifiers::COMMAND,
-            egui::Key::S,
-        ))
-    });
+    let mut save = ui.is_enabled()
+        && ui.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::S,
+            ))
+        });
     let mut revert = false;
     ui.horizontal_top(|ui| {
         match &fit {

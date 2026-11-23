@@ -742,11 +742,17 @@ mod tests {
     /// The front ends' fixture, with `garc` at `arc/7` in the RomFS the project was unpacked
     /// from: the archive is unchanged until something writes it.
     fn garc_fixture(garc: &[u8]) -> Fixture {
+        fixture_with(garc, &[])
+    }
+
+    /// [`garc_fixture`] with `more` files (RomFS path, bytes) unpacked beside it.
+    fn fixture_with(garc: &[u8], more: &[(&'static str, Vec<u8>)]) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let keys = dummy_keys();
         let root = dir.path();
         let mut files = sample_romfs_files();
         files.push(("arc/7", garc.to_vec()));
+        files.extend(more.iter().cloned());
         let files: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (*p, d.as_slice())).collect();
         let mut cxi = NcchSpec::sample_cxi_with_romfs(false);
         cxi.romfs = build_ivfc(&build_romfs(&files));
@@ -1355,6 +1361,41 @@ mod tests {
         assert_eq!(cli, view.texture_files, "the GUI and the CLI list the same");
     }
 
+    #[test]
+    fn a_darc_inside_another_container_opens_in_texture() {
+        use citrustool_texture::pica::Format;
+        let image = citrustool_texture::testing::clim_bytes(8, 8, Format::Rgba4);
+        let darc = citrustool_texture::testing::darc_bytes(&[("timg/a.bclim", image)]);
+        let sarc = citrustool_archive::testing::sarc_bytes(false, 0x80, &[("ui.arc", &darc)]);
+        let f = garc_fixture(&garc_bytes(0x0400, 4, &[one(b"x".to_vec())]));
+        let file = "0000/romfs/ui.sarc";
+        std::fs::write(f.dir.path().join("project").join(file), &sarc).unwrap();
+        let mut h = harness_sized(state_at(&f, "project/"), 0.25, egui::vec2(1440.0, 900.0));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        settle(&mut h);
+        let view = h.state().files.as_ref().unwrap();
+        let inner = format!("{file}::ui.arc");
+        assert!(
+            view.texture_files.contains(&inner),
+            "{:?}",
+            view.texture_files
+        );
+        assert!(
+            !view
+                .texture_files
+                .contains(&format!("{inner}::timg/a.bclim"))
+        );
+        let cli: std::collections::BTreeSet<String> =
+            citrustool_texture::project::TextureProject::open(&f.dir.path().join("project"))
+                .unwrap()
+                .files()
+                .into_iter()
+                .map(|t| t.path)
+                .collect();
+        assert_eq!(cli, view.texture_files, "the GUI and the CLI list the same");
+    }
+
     /// Every kind routed to a tool opens there: no "cannot be read", not the hex editor.
     #[test]
     fn every_routed_kind_opens_in_its_tool() {
@@ -1502,6 +1543,37 @@ mod tests {
                 )),
             ],
         )
+    }
+
+    #[test]
+    fn a_text_save_into_a_sarc_marks_the_member_changed() {
+        let sarc = citrustool_archive::testing::sarc_bytes(
+            false,
+            4,
+            &[(
+                "a.msbt",
+                &citrustool_text::testing::msbt_bytes(&[("001", "Hello")]),
+            )],
+        );
+        let f = fixture_with(&text_and_sound_garc(), &[("arc/msg.sarc", sarc)]);
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "msg.sarc", egui::Key::ArrowRight);
+        settle(&mut h);
+        get(&h, "a.msbt").click();
+        settle(&mut h);
+        let member = "0000/romfs/arc/msg.sarc::a.msbt";
+        let changed = |h: &H| h.state().files.as_ref().unwrap().changed;
+        let before = changed(&h);
+        {
+            let pane = h.state_mut().texts.first_mut().unwrap();
+            assert_eq!(pane.open.as_ref().map(|o| o.path.as_str()), Some(member));
+            pane.open.as_mut().unwrap().set_draft((0, 0), "Bye".into());
+            assert!(pane.save());
+        }
+        settle(&mut h);
+        assert!(changed(&h) > before, "the count follows the save");
+        let node = crate::archive::find(&h.state().files.as_ref().unwrap().tree, member).unwrap();
+        assert_ne!(node.state, citrustool::front::files::FileState::Unchanged);
     }
 
     #[test]
@@ -2253,6 +2325,64 @@ mod tests {
             h.state().card_archive().as_deref(),
             Some(at("0000").as_str()),
             "a member's container"
+        );
+    }
+
+    #[test]
+    fn tool_saves_wait_while_a_job_rewrites_the_container() {
+        let szs = citrustool_archive::yaz0::compress(&nested_sarc());
+        let f = garc_fixture(&szs);
+        let mut h = files(state_at(&f, "project/"));
+        unfold_nested(&mut h);
+        get(&h, "deep.bin").click();
+        settle(&mut h);
+        h.state_mut().run_now = false;
+        h.state()
+            .save_pause
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let open = h.state_mut().hex.as_mut().unwrap();
+            open.offset = 2;
+            open.input = "7a 7a".into();
+        }
+        h.run();
+        h.get_by_label("Write").click();
+        for _ in 0..200 {
+            h.run_steps(2);
+            if h.state().running().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(h.state().running().is_some(), "a job");
+        // another member opens in its tool, its writes held back until the job ends
+        get(&h, "f.bflim").click();
+        h.run_steps(4);
+        assert!(
+            h.get_by_label("Replace with a PNG")
+                .accesskit_node()
+                .is_disabled(),
+            "no write while the container is rewritten"
+        );
+        h.state()
+            .save_pause
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..400 {
+            h.state_mut().tick();
+            if h.state().running().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // frames, not `settle`: the pane may keep a spinner going
+        for _ in 0..200 {
+            h.run_steps(2);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            !h.get_by_label("Replace with a PNG")
+                .accesskit_node()
+                .is_disabled()
         );
     }
 

@@ -215,12 +215,13 @@ fn buttons(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             ui.add(egui::Label::new(RichText::new(line).color(tone)).truncate());
         }
     });
-    save |= ui.input_mut(|i| {
-        i.consume_shortcut(&egui::KeyboardShortcut::new(
-            egui::Modifiers::COMMAND,
-            egui::Key::S,
-        ))
-    });
+    save |= ui.is_enabled()
+        && ui.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::S,
+            ))
+        });
     if revert {
         open.remove_draft((part, index));
         pane.view.raw_text = None;
