@@ -77,14 +77,15 @@ pub fn files_head(head: &[u8], len: usize) -> Result<Vec<DarcFile>, ArchiveError
         return Err(bad("a table count that does not fit"));
     }
     let names = table + 12 * count;
-    // the name bytes all entries may scan, and the path bytes all files may make, together: a few
-    // times what the names hold, so entries sharing one long name cannot make the reader scan or
-    // copy it again and again (as SARC and NARC do)
+    // the name bytes all entries may scan: a few times what the names hold, so entries sharing one
+    // long name cannot make the reader scan or copy it again and again (as SARC and NARC do); the
+    // path bytes all files may make together: that, or the archive's length when it is more (short
+    // names under long folders), linear in the input either way
     let held = u32_at(b, 0x14)
         .map_or(0, |n| (table + n as usize).min(b.len()))
         .saturating_sub(names);
     let mut left = 4 * held + 0x1000;
-    let limit = (4 * held).min(len) + 0x1000;
+    let limit = (4 * held).max(len) + 0x1000;
     let mut total = 0usize;
     let mut out = Vec::new();
     // the folders open around the current entry: (name, index after their last entry, path bytes
@@ -294,6 +295,19 @@ mod tests {
         nested.extend((0..200).map(|_| (0, 0, 0)));
         let nested = shared_name(&nested, 2000);
         assert!(files(&nested).is_err(), "{} bytes", nested.len());
+    }
+
+    #[test]
+    fn short_names_under_long_folders_list() {
+        // 400 short names under a 65-character folder path: the paths hold far more bytes than
+        // the names, as real archives do
+        let folder = "folder_one/folder_two/folder_three/folder_four/folder_five/timg";
+        let names: Vec<String> = (0..400).map(|i| format!("{folder}/f{i}")).collect();
+        let files: Vec<(&str, Vec<u8>)> = names.iter().map(|n| (n.as_str(), vec![7; 64])).collect();
+        let b = darc_bytes(&files);
+        let listed = super::files(&b).unwrap();
+        assert_eq!(listed.len(), 400);
+        assert_eq!(listed[399].path, names[399]);
     }
 
     #[test]

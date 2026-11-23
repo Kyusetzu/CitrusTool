@@ -1396,6 +1396,37 @@ mod tests {
         assert_eq!(cli, view.texture_files, "the GUI and the CLI list the same");
     }
 
+    #[test]
+    fn a_darc_is_judged_by_its_own_members() {
+        use citrustool_texture::pica::Format;
+        let image = citrustool_texture::testing::clim_bytes(8, 8, Format::Rgba4);
+        let sarc = citrustool_archive::testing::sarc_bytes(false, 0x80, &[("deep.bclim", &image)]);
+        // the DARC's only images lie in a SARC inside it
+        let darc = citrustool_texture::testing::darc_bytes(&[("in.sarc", sarc)]);
+        let outer = citrustool_archive::testing::sarc_bytes(false, 0x80, &[("ui.arc", &darc)]);
+        let f = fixture_with(
+            &garc_bytes(0x0400, 4, &[one(b"x".to_vec())]),
+            &[("arc/x.sarc", outer)],
+        );
+        let mut h = harness_sized(state_at(&f, "project/"), 0.25, egui::vec2(1440.0, 900.0));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        settle(&mut h);
+        let view = h.state().files.as_ref().unwrap();
+        let darc = "0000/romfs/arc/x.sarc::ui.arc";
+        assert!(
+            !view.texture_files.contains(darc) && !view.layout_files.contains(darc),
+            "{:?}",
+            view.texture_files
+        );
+        assert!(
+            view.texture_files
+                .contains(&format!("{darc}::in.sarc::deep.bclim")),
+            "{:?}",
+            view.texture_files
+        );
+    }
+
     /// Every kind routed to a tool opens there: no "cannot be read", not the hex editor.
     #[test]
     fn every_routed_kind_opens_in_its_tool() {

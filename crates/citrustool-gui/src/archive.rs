@@ -167,10 +167,14 @@ fn route_nodes<'a>(view: &mut FilesView, nodes: impl Iterator<Item = (&'a FileNo
     }
 }
 
-/// Whether a DARC node holds images CitrusTool-Texture reads, and layouts, by its members' kinds
+/// Whether a DARC node holds images CitrusTool-Texture reads, and layouts, by its own members' kinds
 /// and names (as `TextureProject::files` and `layout_files` judge the DARC).
 fn darc_holds(node: &FileNode) -> (bool, bool) {
-    let all = flatten_all(&node.children);
+    // its own members only: what a container inside it holds is that container's
+    let all: Vec<_> = flatten_all(&node.children)
+        .into_iter()
+        .filter(|(m, _)| citrustool_archive::address::parent(&m.path) == Some(node.path.as_str()))
+        .collect();
     let images = all.iter().any(|(m, _)| {
         m.kind.as_ref().is_some_and(|k| {
             k.format == "BCLIM"
