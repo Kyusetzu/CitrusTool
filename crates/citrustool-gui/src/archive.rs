@@ -149,17 +149,34 @@ pub fn read_containers(
 /// images to CitrusTool-Texture, streams, waves and sound archives to CitrusTool-Audio, messages
 /// to CitrusTool-Text.
 pub fn route(view: &mut FilesView, tree: &[FileNode]) {
+    let darcs = darcs(tree);
     for (node, inside) in flatten_all(tree) {
         if inside {
-            route_one(view, node);
+            route_one(view, node, &darcs);
         }
     }
 }
 
-fn route_one(view: &mut FilesView, node: &FileNode) {
+/// The DARCs of `tree`, at any depth, by path: their own images are their textures' entries.
+fn darcs(tree: &[FileNode]) -> BTreeSet<String> {
+    flatten_all(tree)
+        .into_iter()
+        .filter(|(n, _)| n.kind.as_ref().is_some_and(|k| k.format == "DARC"))
+        .map(|(n, _)| n.path.clone())
+        .collect()
+}
+
+fn route_one(view: &mut FilesView, node: &FileNode, darcs: &BTreeSet<String>) {
     let Some(kind) = &node.kind else {
         return;
     };
+    // an image of a DARC itself is one of the DARC's entries in CitrusTool-Texture, as
+    // `TextureProject::files` lists it, not a file of its own
+    let in_darc =
+        citrustool_archive::address::parent(&node.path).is_some_and(|p| darcs.contains(p));
+    if in_darc && kind.format == "BCLIM" {
+        return;
+    }
     let path = node.path.clone();
     match kind.format {
         "CGFX" => match kind.category {
@@ -212,8 +229,10 @@ fn take_in(view: &mut FilesView, path: &str, arrived: Arrived) {
     ] {
         set.retain(|p| !ours(p));
     }
+    let mut darcs = darcs(&view.tree);
+    darcs.extend(self::darcs(&nodes));
     for (node, _) in flatten_all(&nodes) {
-        route_one(view, node);
+        route_one(view, node, &darcs);
     }
     let Some(node) = find_mut(&mut view.tree, path) else {
         return;
@@ -826,3 +845,75 @@ pub fn import_line(report: &FolderImport, applied: bool) -> String {
 /// A flag the reads wait on while it is set (tests hold a read with it).
 #[cfg(test)]
 pub type Pause = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// A real check, run by hand on a copy of a project (its kind cache is written there):
+/// `CITRUSTOOL_LOAD_PROJECT=<copy> cargo test --release -p citrustool-gui --lib
+/// first_load_of_a_real_project -- --ignored --nocapture`. It prints counts and times only.
+#[cfg(test)]
+mod real_load {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs a copy of a real project in CITRUSTOOL_LOAD_PROJECT"]
+    fn first_load_of_a_real_project() {
+        let Some(project) = std::env::var_os("CITRUSTOOL_LOAD_PROJECT") else {
+            return;
+        };
+        let project = std::path::PathBuf::from(project);
+        let cancel = Cancel::default();
+        let start = std::time::Instant::now();
+        let loaded = citrus_core::project::LoadedProject::load(&project, &cancel).unwrap();
+        let mut tree = citrustool::front::files::file_tree_until(&loaded, &cancel);
+        let tree_time = start.elapsed();
+        let containers = flatten_all(&tree)
+            .into_iter()
+            .filter(|(n, inside)| {
+                !inside
+                    && citrustool::front::files::is_container(n)
+                    && !citrustool::front::files::is_garc(n)
+            })
+            .count();
+        let t = std::time::Instant::now();
+        let (read, problems, _) = read_containers(&project, &mut tree, &cancel);
+        let kinds_time = t.elapsed();
+        let t = std::time::Instant::now();
+        let textures = citrustool_texture::project::TextureProject::open(&project)
+            .map(|p| p.loose_files().len())
+            .unwrap_or(0);
+        let audio = citrustool_audio::project::AudioProject::open(&project)
+            .map(|p| p.loose_files().len())
+            .unwrap_or(0);
+        let models = citrustool_model::project::ModelProject::open(&project)
+            .map(|p| p.loose_files().len())
+            .unwrap_or(0);
+        let tools_time = t.elapsed();
+        let members = flatten_all(&tree)
+            .into_iter()
+            .filter(|(_, inside)| *inside)
+            .count();
+        let caches = walkdir_count(&project.join(citrustool_archive::members::KINDS));
+        println!(
+            "tree {tree_time:.2?}, kinds of {containers} containers {kinds_time:.2?} ({} read, {} \
+             problems), tools' own files {tools_time:.2?} ({textures} texture, {audio} audio, \
+             {models} model), {members} members in the tree, {caches} kind cache files",
+            read.len(),
+            problems.len()
+        );
+    }
+
+    fn walkdir_count(dir: &std::path::Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|e| {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    walkdir_count(&e.path())
+                } else {
+                    1
+                }
+            })
+            .sum()
+    }
+}

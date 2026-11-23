@@ -2731,6 +2731,49 @@ mod tests {
     }
 
     #[test]
+    fn a_message_file_in_a_sarc_inside_a_darc_is_listed_once() {
+        let (f, pane, _) = talk_pane();
+        let msbt = citrustool_text::testing::msbt_bytes(&[("1", "Inside")]);
+        let sarc = citrustool_archive::testing::sarc_bytes(false, 0x10, &[("in.msbt", &msbt)]);
+        let archive = citrustool_texture::testing::darc_bytes(&[
+            ("message/a.msbt", msbt.clone()),
+            ("pack.sarc", sarc),
+        ]);
+        let file = "0000/romfs/layout/msg_LZ.bin";
+        let full = f.dir.path().join("project").join(file);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, citrustool_texture::lz11::compress(&archive)).unwrap();
+        let mut pane = TextPane::open(&pane.project).unwrap();
+        for _ in 0..1000 {
+            if pane.text.index_ready() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        pane.poll_index();
+        // the file tree routes the same members, by their kinds
+        let routed: BTreeMap<String, (u64, bool)> = [
+            format!("{file}::message/a.msbt"),
+            format!("{file}::pack.sarc::in.msbt"),
+        ]
+        .into_iter()
+        .map(|p| (p, (msbt.len() as u64, false)))
+        .collect();
+        pane.add_members(&routed);
+        pane.refresh_entries();
+        pane.add_members(&routed);
+        let inside: Vec<&TextEntry> = pane
+            .entries
+            .values()
+            .filter(|e| e.path.starts_with(file))
+            .collect();
+        assert_eq!(inside.len(), 2, "each once: {inside:?}");
+        let romfs: std::collections::BTreeSet<&str> =
+            inside.iter().map(|e| e.romfs.as_str()).collect();
+        assert_eq!(romfs.len(), 2, "no second spelling of one file");
+    }
+
+    #[test]
     fn the_catalogue_is_read_again_once_the_archives_are_indexed() {
         let (f, pane, talk) = talk_pane();
         let archive = citrustool_texture::testing::darc_bytes(&[(

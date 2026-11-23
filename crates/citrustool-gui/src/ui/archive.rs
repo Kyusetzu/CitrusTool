@@ -1169,6 +1169,54 @@ mod tests {
         assert_eq!(view.own_files.2, 0);
     }
 
+    /// A DARC's own images are its textures' entries, not texture files of their own: the GUI
+    /// lists the same texture files as CitrusTool-Texture does, an old `_LZ.bin` DARC included.
+    #[test]
+    fn a_darcs_own_images_are_no_texture_files_of_their_own() {
+        use citrustool_texture::pica::Format;
+        let image = citrustool_texture::testing::clim_bytes(8, 8, Format::Rgba4);
+        let sarc = citrustool_archive::testing::sarc_bytes(false, 0x80, &[("deep.bclim", &image)]);
+        let darc = citrustool_texture::testing::darc_bytes(&[
+            ("timg/x.bclim", image.clone()),
+            ("in.sarc", sarc),
+        ]);
+        let f = garc_fixture(&darc);
+        let lz = "0000/romfs/msg/talk_LZ.bin";
+        let full = f.dir.path().join("project").join(lz);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        let packed = citrustool_texture::testing::darc_bytes(&[("timg/y.bclim", image)]);
+        std::fs::write(&full, lz11::compress(&packed)).unwrap();
+        let mut h = harness_sized(state_at(&f, "project/"), 0.25, egui::vec2(1440.0, 900.0));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        settle(&mut h);
+        let view = h.state().files.as_ref().unwrap();
+        assert!(
+            view.texture_files.contains(GARC),
+            "{:?}",
+            view.texture_files
+        );
+        assert!(view.texture_files.contains(lz));
+        assert!(
+            !view.texture_files.contains(&at("timg/x.bclim")),
+            "{:?}",
+            view.texture_files
+        );
+        assert!(!view.texture_files.contains(&format!("{lz}::timg/y.bclim")));
+        assert!(
+            view.texture_files.contains(&at("in.sarc::deep.bclim")),
+            "deeper ones stay"
+        );
+        let cli: std::collections::BTreeSet<String> =
+            citrustool_texture::project::TextureProject::open(&f.dir.path().join("project"))
+                .unwrap()
+                .files()
+                .into_iter()
+                .map(|t| t.path)
+                .collect();
+        assert_eq!(cli, view.texture_files, "the GUI and the CLI list the same");
+    }
+
     /// Every kind routed to a tool opens there: no "cannot be read", not the hex editor.
     #[test]
     fn every_routed_kind_opens_in_its_tool() {
