@@ -41,6 +41,11 @@ struct Narcs {
     camelot_members: usize,
     first_byte_0x60_not_camelot: usize,
     narcs_with_camelot: usize,
+    size_field_not_len: usize,
+    /// The most path bytes per name-table byte, and per file byte, in thousandths.
+    max_paths_per_table_milli: u64,
+    max_paths_per_len_milli: u64,
+    max_table_len: usize,
     errors: BTreeMap<String, usize>,
 }
 
@@ -59,6 +64,22 @@ fn check(b: &[u8], s: &mut Narcs) {
         s.nameless += 1;
     }
     s.members += members.len();
+    let u16_le = |at: usize| usize::from(u16::from_le_bytes([b[at], b[at + 1]]));
+    let u32_le = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    s.size_field_not_len += usize::from(u32_le(8) != b.len());
+    if b[4..6] == [0xFE, 0xFF] {
+        let btnf = u16_le(0xC) + u32_le(u16_le(0xC) + 4);
+        let table = u32_le(btnf + 4) - 8;
+        let paths: usize = n
+            .files
+            .iter()
+            .map(|f| f.path.as_ref().map_or(0, Vec::len))
+            .sum();
+        s.max_table_len = s.max_table_len.max(table);
+        let milli = |a: usize, d: usize| (a as u64 * 1000) / d.max(1) as u64;
+        s.max_paths_per_table_milli = s.max_paths_per_table_milli.max(milli(paths, table));
+        s.max_paths_per_len_milli = s.max_paths_per_len_milli.max(milli(paths, b.len()));
+    }
     s.narcs_with_duplicates += usize::from(
         members.len() > {
             let mut segments: Vec<&str> = members.iter().map(|m| m.segment.as_str()).collect();

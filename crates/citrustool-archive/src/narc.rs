@@ -101,7 +101,8 @@ fn walk(head: &[u8], len: u64) -> Walk {
     };
     let u32_at = |at: usize| order.u32(head, at).map(|v| v as usize);
     let hs = order.u16(head, 0xC).map_or(0, usize::from);
-    if hs < HEADER {
+    // the file size field: equal to the length in every sample, so a rebuild may rewrite it
+    if hs < HEADER || order.u32(head, 8).map(u64::from) != Some(len) {
         return Walk::No;
     }
     let mut at = hs;
@@ -120,6 +121,7 @@ fn walk(head: &[u8], len: u64) -> Walk {
         }
         chunks.push(at..end as usize);
         if magic == b"BTAF" {
+            // a u16 count at +8 in either order; big-endian NARCs are only synthetic (no sample)
             let Some(count) = order.u16(head, at + 8) else {
                 return need(at + 12, false);
             };
@@ -165,13 +167,14 @@ pub fn head_len(head: &[u8], len: u64) -> Option<usize> {
 }
 
 /// Whether a member's stored bytes start with the Camelot 0x60 header: the byte 0x60, then an
-/// unpacked size (24 bits, little-endian) above 0 and no larger than 9 times the stored length.
-/// Its codec is unknown: such a member is never unpacked.
+/// unpacked size (24 bits, little-endian) above 0 and at least the stream's length (the stored
+/// bytes less the header's 4); no larger than 64 MiB, which 24 bits always are. Its codec is
+/// unknown: such a member is never unpacked.
 pub fn is_camelot(stored: &[u8]) -> bool {
     match stored {
         [0x60, a, b, c, ..] => {
-            let size = u64::from(u32::from_le_bytes([*a, *b, *c, 0]));
-            size > 0 && size <= 9 * stored.len() as u64
+            let size = u32::from_le_bytes([*a, *b, *c, 0]) as usize;
+            size > 0 && size >= stored.len() - 4 && size <= 64 << 20
         }
         _ => false,
     }
@@ -208,20 +211,35 @@ impl Narc {
         self.files[i].shown_name().unwrap_or_else(|| i.to_string())
     }
 
-    /// The file `segment` names: by its index (any number of leading zeros) in a nameless NARC,
-    /// by its exact segment in a named one; a segment naming more than one is an error.
+    /// Whether its files are addressed by index: no file has a UTF-8 path (a nameless NARC, or
+    /// one whose paths are all not UTF-8), as its members show no name.
+    pub fn numbered(&self) -> bool {
+        self.files.iter().all(|f| f.shown_name().is_none())
+    }
+
+    /// The file `segment` names ([`pick`]).
     pub fn find(&self, segment: &str) -> Result<Option<usize>, ArchiveError> {
-        if !self.named {
-            return Ok(address::number(segment).filter(|&i| i < self.files.len()));
-        }
-        let hits: Vec<usize> = (0..self.files.len())
-            .filter(|&i| self.segment(i) == segment)
-            .collect();
-        match hits[..] {
-            [] => Ok(None),
-            [i] => Ok(Some(i)),
-            ref many => Err(ambiguous(WHAT, segment, many.len())),
-        }
+        let segments: Vec<String> = (0..self.files.len()).map(|i| self.segment(i)).collect();
+        pick(&segments, self.numbered(), segment)
+    }
+}
+
+/// The place in `segments` (a NARC's, in file order) that `segment` names: its index (any number
+/// of leading zeros) when `numbered`, else the one segment spelled so; a segment naming more than
+/// one is an error. The container model and [`rebuild`] both go through it.
+pub fn pick<S: AsRef<str>>(
+    segments: &[S],
+    numbered: bool,
+    segment: &str,
+) -> Result<Option<usize>, ArchiveError> {
+    if numbered {
+        return Ok(address::number(segment).filter(|&i| i < segments.len()));
+    }
+    let mut hits = (segments.iter().enumerate()).filter(|(_, s)| s.as_ref() == segment);
+    match (hits.next(), hits.count()) {
+        (None, _) => Ok(None),
+        (Some((i, _)), 0) => Ok(Some(i)),
+        (Some(_), more) => Err(ambiguous(WHAT, segment, more + 1)),
     }
 }
 
@@ -258,7 +276,7 @@ pub fn read_head(head: &[u8], len: u64) -> Result<Narc, ArchiveError> {
         });
     }
     let fnt = &head[c.btnf.start + 8..c.btnf.end];
-    let named = match names(fnt, order, c.count)? {
+    let named = match names(fnt, order, c.count, len)? {
         Some(paths) => {
             for (f, path) in files.iter_mut().zip(paths) {
                 f.path = Some(path);
@@ -277,11 +295,18 @@ pub fn read_head(head: &[u8], len: u64) -> Result<Narc, ArchiveError> {
     })
 }
 
-/// The paths of a NARC's `count` files from its name table `fnt`, or `None` when it holds only an
-/// empty root. Each folder is read once (a folder reached twice is a loop, refused), the bytes
-/// scanned and copied are bounded by a multiple of the table's length, and every file must get
-/// exactly one path.
-fn names(fnt: &[u8], order: Order, count: usize) -> Result<Option<Vec<Vec<u8>>>, ArchiveError> {
+/// The paths of a NARC's `count` files from its name table `fnt` (in a file of `len` bytes), or
+/// `None` when it holds only an empty root. Each folder is read once (a folder reached twice is a
+/// loop, refused) and every file must get exactly one path. Folders keep their parent and name,
+/// so no path is copied before all are known; the bytes scanned are bounded by a multiple of the
+/// table's length, and the paths together by 4 times it (the samples need 1.07 at most) and by
+/// `len`.
+fn names(
+    fnt: &[u8],
+    order: Order,
+    count: usize,
+    len: u64,
+) -> Result<Option<Vec<Vec<u8>>>, ArchiveError> {
     let bad = |why: &str| ArchiveError::format(WHAT, why);
     let u16_at = |at: usize| order.u16(fnt, at).map(usize::from);
     let u32_at = |at: usize| order.u32(fnt, at).map(|v| v as usize);
@@ -297,17 +322,15 @@ fn names(fnt: &[u8], order: Order, count: usize) -> Result<Option<Vec<Vec<u8>>>,
     if dirs == 1 && fnt[sub_table(0)?] == 0 {
         return Ok(None);
     }
-    let mut left = 64 * fnt.len() + 0x1000;
-    let mut spend = |n: usize| {
-        left = left
-            .checked_sub(n)
-            .ok_or_else(|| bad("names read more than once"))?;
-        Ok::<(), ArchiveError>(())
-    };
-    let mut paths: Vec<Option<Vec<u8>>> = vec![None; count];
+    let mut scan_left = 4 * fnt.len() + 0x1000;
+    // each folder's parent and name, and its path's length with the closing `/`
+    let mut folder: Vec<Option<(usize, Range<usize>)>> = vec![None; dirs];
+    let mut prefix = vec![0usize; dirs];
     let mut seen = vec![false; dirs];
-    let mut stack = vec![(0usize, Vec::new())];
-    while let Some((d, prefix)) = stack.pop() {
+    let mut file: Vec<Option<(usize, Range<usize>)>> = vec![None; count];
+    let mut total = 0usize;
+    let mut stack = vec![0usize];
+    while let Some(d) = stack.pop() {
         if std::mem::replace(&mut seen[d], true) {
             return Err(bad("a folder loop"));
         }
@@ -321,18 +344,22 @@ fn names(fnt: &[u8], order: Order, count: usize) -> Result<Option<Vec<Vec<u8>>>,
                 break;
             }
             let n = usize::from(c & 0x7F);
-            let name = fnt.get(at..at + n).filter(|_| n > 0).ok_or_else(unended)?;
+            if n == 0 || at + n > fnt.len() {
+                return Err(unended());
+            }
+            let name = at..at + n;
             at += n;
-            spend(1 + prefix.len() + n)?;
-            let mut path = prefix.clone();
-            path.extend(name);
+            scan_left = scan_left
+                .checked_sub(1 + n)
+                .ok_or_else(|| bad("names read more than once"))?;
             if c < 0x80 {
-                let slot = paths
+                let slot = file
                     .get_mut(id)
                     .ok_or_else(|| bad("a name past the files"))?;
-                if slot.replace(path).is_some() {
+                if slot.replace((d, name)).is_some() {
                     return Err(bad("a file named twice"));
                 }
+                total += prefix[d] + n;
                 id += 1;
             } else {
                 let sub = u16_at(at).ok_or_else(unended)?;
@@ -341,16 +368,34 @@ fn names(fnt: &[u8], order: Order, count: usize) -> Result<Option<Vec<Vec<u8>>>,
                 if sub & 0xF000 != 0xF000 || k >= dirs {
                     return Err(bad("a folder id past the folders"));
                 }
-                path.push(b'/');
-                stack.push((k, path));
+                if folder[k].is_none() && !seen[k] {
+                    prefix[k] = prefix[d] + n + 1;
+                }
+                folder[k] = Some((d, name));
+                stack.push(k);
             }
         }
     }
-    paths
-        .into_iter()
-        .map(|p| p.ok_or_else(|| bad("a file without a name")))
-        .collect::<Result<Vec<_>, _>>()
-        .map(Some)
+    let limit = (4 * fnt.len()).min(usize::try_from(len).unwrap_or(usize::MAX)) + 0x1000;
+    if total > limit {
+        return Err(bad("paths longer than the name table allows"));
+    }
+    let mut paths = Vec::with_capacity(count);
+    for f in file {
+        let (mut d, name) = f.ok_or_else(|| bad("a file without a name"))?;
+        let mut path = Vec::with_capacity(prefix[d] + name.len());
+        path.extend(&fnt[name]);
+        // the folders from the file up, each reversed in, the whole reversed at the end
+        path.reverse();
+        while let Some((parent, name)) = folder[d].clone() {
+            path.push(b'/');
+            path.extend(fnt[name].iter().rev());
+            d = parent;
+        }
+        path.reverse();
+        paths.push(path);
+    }
+    Ok(Some(paths))
 }
 
 /// The NARC in `b` with the files `replace` names (by segment) swapped in, by the rules in the
@@ -359,8 +404,10 @@ pub fn rebuild(b: &[u8], replace: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>,
     let n = read(b)?;
     let order = n.order;
     let mut new: Vec<Option<&[u8]>> = vec![None; n.files.len()];
+    let segments: Vec<String> = (0..n.files.len()).map(|i| n.segment(i)).collect();
+    let numbered = n.numbered();
     for (segment, bytes) in replace {
-        let i = n.find(segment)?.ok_or_else(|| no_member(segment))?;
+        let i = pick(&segments, numbered, segment)?.ok_or_else(|| no_member(segment))?;
         new[i] = Some(bytes);
     }
     let ranges: Vec<Range<u64>> = n.files.iter().map(|f| n.range(f)).collect();
@@ -388,11 +435,12 @@ pub fn rebuild(b: &[u8], replace: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>,
         out[at + 4..at + 8].copy_from_slice(&order.bytes32(rel(end)?));
     }
     let grown = out.len() as i64 - b.len() as i64;
-    for at in [8, n.gmif + 4] {
-        let old = i64::from(order.u32(b, at).unwrap_or_default());
-        let size = u32::try_from(old + grown).map_err(|_| too_large())?;
-        out[at..at + 4].copy_from_slice(&order.bytes32(size));
-    }
+    let old = i64::from(order.u32(b, n.gmif + 4).unwrap_or_default());
+    let gmif_size = u32::try_from(old + grown).map_err(|_| too_large())?;
+    out[n.gmif + 4..n.gmif + 8].copy_from_slice(&order.bytes32(gmif_size));
+    // the file size field equals the length ([`is_narc`] checks it)
+    let size = u32::try_from(out.len()).map_err(|_| too_large())?;
+    out[8..12].copy_from_slice(&order.bytes32(size));
     Ok(out)
 }
 
@@ -606,10 +654,14 @@ mod tests {
         assert!(is_camelot(&packed));
         assert_eq!(wrap::detect(&packed), None, "not a wrapper");
         assert_eq!(container::detect(&packed, packed.len() as u64), None);
-        // strict: a size above 9 times the stored length, a zero size, or too few bytes
-        assert!(!is_camelot(&camelot(9 * 16 + 1, &[0; 12])));
-        assert!(is_camelot(&camelot(9 * 16, &[0; 12])));
-        assert!(!is_camelot(&camelot(0, &[0; 12])));
+        // a size of at least the stream's length (stored less the 4 header bytes), any above
+        assert!(is_camelot(&camelot(12, &[0; 12])));
+        assert!(!is_camelot(&camelot(11, &[0; 12])));
+        assert!(
+            is_camelot(&camelot(0xFF_FFFF, &[0; 12])),
+            "far above 9 times"
+        );
+        assert!(!is_camelot(&camelot(0, &[])), "a zero size");
         assert!(!is_camelot(&[0x60, 1, 0]));
         assert!(!is_camelot(&camelot(40, &[0; 12])[1..]));
 
@@ -723,5 +775,80 @@ mod tests {
         assert!(
             container::list(Kind::Narc, &mut Cursor::new(&looped), looped.len() as u64).is_err()
         );
+    }
+
+    /// `good` with `v` written at the first place `find` is found plus `skip`.
+    fn patched(good: &[u8], find: &[u8], skip: usize, v: &[u8]) -> Vec<u8> {
+        let at = good.windows(find.len()).position(|w| w == find).unwrap() + skip;
+        let mut h = good.to_vec();
+        h[at..at + v.len()].copy_from_slice(v);
+        h
+    }
+
+    fn lists(b: &[u8]) -> Result<Vec<Member>, ArchiveError> {
+        container::list(Kind::Narc, &mut Cursor::new(b), b.len() as u64)
+    }
+
+    #[test]
+    fn name_table_refusals() {
+        // root: a, c (ids 0 and 1); folder d (entry 1 of the folder table): b (id 2)
+        let good = narc_bytes(false, true, 4, &[("a", b"1"), ("c", b"2"), ("d/b", b"3")]);
+        assert!(lists(&good).is_ok());
+        let fnt = good.windows(4).position(|w| w == b"BTNF").unwrap() + 8;
+        let mut twice = good.clone();
+        twice[fnt + 12..fnt + 14].copy_from_slice(&0u16.to_le_bytes()); // d's first file is 0
+        let unnamed = patched(&good, b"\x81d", 0, &[0]); // the root's table ends before d
+        let zero = patched(&good, b"\x81d", 0, &[0x80]); // a folder name of length 0
+        let count = patched(&good, b"BTAF", 8, &[0xFF, 0xFF]); // 65535 files in a small BTAF
+        for (b, why) in [
+            (&twice, "a file named twice"),
+            (&unnamed, "a file without a name"),
+            (&zero, "a sub-table without its end"),
+        ] {
+            let err = lists(b).unwrap_err();
+            assert!(err.to_string().contains(why), "{err}");
+        }
+        assert!(!is_narc(&count, count.len() as u64));
+        assert!(lists(&count).is_err());
+    }
+
+    #[test]
+    fn deep_folders_read_and_long_paths_are_bounded() {
+        // 4000 nested one-letter folders: a path of 8000 bytes, read without recursion
+        let deep = format!("{}f", "x/".repeat(4000));
+        let b = narc_bytes(false, true, 4, &[(&deep, b"deep"), ("top", b"t")]);
+        assert_eq!(bytes_of(&b, &deep), b"deep");
+        // 30 folders of 127 bytes, 3000 files at the bottom: 11 MB of paths from a 30 KB table
+        let chain = vec!["n".repeat(127); 30].join("/");
+        let paths: Vec<String> = (0..3000).map(|i| format!("{chain}/{i}")).collect();
+        let files: Vec<(&str, &[u8])> = paths.iter().map(|p| (p.as_str(), &b""[..])).collect();
+        let b = narc_bytes(false, true, 4, &files);
+        let t = std::time::Instant::now();
+        let err = lists(&b).unwrap_err();
+        assert!(err.to_string().contains("paths longer"), "{err}");
+        assert!(t.elapsed().as_secs() < 2, "bounded work");
+    }
+
+    #[test]
+    fn all_paths_not_utf8_are_numbered_everywhere() {
+        let mut b = narc_bytes(false, true, 4, &[("ab", b"one"), ("cd", b"two")]);
+        for name in [b"\x02ab", b"\x02cd"] {
+            let at = b.windows(3).position(|w| w == name).unwrap();
+            b[at + 1] = 0xFF;
+        }
+        let members = listed(&b);
+        assert!(members.iter().all(|m| m.name.is_none()));
+        assert_eq!(bytes_of(&b, "01"), b"two");
+        let new = rebuilt(&b, &[("01", b"TWO")]);
+        assert_eq!(bytes_of(&new, "1"), b"TWO");
+    }
+
+    #[test]
+    fn a_file_size_field_off_the_length_is_no_narc() {
+        let good = narc_bytes(false, false, 4, &FILES);
+        let mut off = good.clone();
+        off[8] ^= 4;
+        assert!(!is_narc(&off, off.len() as u64));
+        assert!(lists(&off).is_err());
     }
 }

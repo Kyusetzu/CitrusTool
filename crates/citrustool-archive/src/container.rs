@@ -293,13 +293,12 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
             members.get(at)
         }
         Kind::Pack => members.get(address::number(segment)?),
-        // a nameless NARC is numbered like a pack
-        Kind::Narc if members.iter().all(|m| m.name.is_none()) => {
-            members.get(address::number(segment)?)
-        }
+        // a NARC whose members show no name is numbered like a pack
         Kind::Narc => {
-            let mut hits = members.iter().filter(|m| m.segment == segment);
-            hits.next().filter(|_| hits.next().is_none())
+            let numbered = members.iter().all(|m| m.name.is_none());
+            let segments: Vec<&str> = members.iter().map(|m| m.segment.as_str()).collect();
+            let i = narc::pick(&segments, numbered, segment).ok()??;
+            members.get(i)
         }
         Kind::Sarc => {
             let segments: Vec<&str> = members.iter().map(|m| m.segment.as_str()).collect();
@@ -312,7 +311,8 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
     }
 }
 
-/// The stored bytes of `m` (a member [`list`] gave for `kind`) from `r`.
+/// The stored bytes of `m` (a member [`list`] gave) from `r`: every kind reads a member by its
+/// range, so `kind` is not used.
 pub fn read(_kind: Kind, r: &mut (impl Read + Seek), m: &Member) -> Result<Vec<u8>, ArchiveError> {
     read_range(r, m.range.clone())
 }
