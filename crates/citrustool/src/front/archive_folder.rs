@@ -506,7 +506,9 @@ fn import_within(
                 std::fs::read(file).with_context(|| file.display().to_string())?,
             );
         }
-        report.written = members::write_all(root, &bytes, keep, &wrap::no_progress)?;
+        // a Cancel while it packs (Yaz0 can take a while) leaves the file as it was
+        let go_on = |_: u64, _: u64| !cancel.is_cancelled();
+        report.written = members::write_all(root, &bytes, keep, &go_on)?;
         // the container is written: the member files whose containers changed through their
         // members follow it, so the folder still matches (never through a link)
         for (name, file, at) in refresh {

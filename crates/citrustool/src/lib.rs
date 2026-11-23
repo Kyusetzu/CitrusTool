@@ -71,12 +71,15 @@ pub fn is_stdout_closed(err: &anyhow::Error) -> bool {
     })
 }
 
-/// Whether `err` is a cancellation by Ctrl+C or SIGTERM.
+/// Whether `err` is a cancellation: by Ctrl+C or SIGTERM, or a job's Cancel.
 pub fn is_cancelled(err: &anyhow::Error) -> bool {
     use citrus_core::error::ReadError;
     use citrus_core::extract::ExtractError;
     if let Some(err) = err.downcast_ref::<citrus_core::build::BuildError>() {
         return matches!(err, citrus_core::build::BuildError::Cancelled);
+    }
+    if let Some(err) = err.downcast_ref::<citrustool_archive::ArchiveError>() {
+        return matches!(err, citrustool_archive::ArchiveError::Cancelled);
     }
     match err.downcast_ref::<ExtractError>() {
         Some(ExtractError::Cancelled) => return true,

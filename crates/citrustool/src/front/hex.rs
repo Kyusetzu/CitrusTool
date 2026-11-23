@@ -159,10 +159,34 @@ fn write(target: &Path, bytes: &[u8], force: bool) -> Result<()> {
 /// Writes `new` at `offset` of the file at `path`, keeping its first original. False when the file
 /// holds these bytes already.
 pub fn save(root: &Path, path: &str, offset: usize, new: &[u8]) -> Result<bool> {
+    save_with(
+        root,
+        path,
+        offset,
+        new,
+        &citrustool_archive::wrap::no_progress,
+    )
+}
+
+/// [`save`], a member's packing (Yaz0 above all) reporting to `progress`; false from it cancels
+/// with the file left as it was and no original kept.
+pub fn save_with(
+    root: &Path,
+    path: &str,
+    offset: usize,
+    new: &[u8],
+    progress: citrustool_archive::wrap::Progress,
+) -> Result<bool> {
     if member(root, path)? {
         let bytes = members::read(root, path)?;
         let out = patched(&bytes, offset, new)?;
-        return Ok(members::write(root, path, &out)?);
+        return Ok(members::write_with(
+            root,
+            path,
+            &out,
+            members::Keep::Original,
+            progress,
+        )?);
     }
     let full = checked(root, path)?;
     let bytes = std::fs::read(&full)?;
@@ -274,6 +298,30 @@ mod tests {
             "no content of the project"
         );
         assert_eq!(read(dir.path(), FILE).unwrap(), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_save_through_yaz0_reports_and_cancels() {
+        use citrustool_archive::testing::sarc_bytes;
+        let dir = project();
+        let file = "0000/romfs/s.szs";
+        let sarc = sarc_bytes(false, 0x80, &[("m.bin", b"ABCDEFGH")]);
+        let szs = citrustool_archive::yaz0::compress(&sarc);
+        std::fs::write(dir.path().join(file), &szs).unwrap();
+        let at = format!("{file}::m.bin");
+        let heard = std::cell::Cell::new(0);
+        let stop = |_: u64, _: u64| {
+            heard.set(heard.get() + 1);
+            false
+        };
+        let err = save_with(dir.path(), &at, 2, b"zz", &stop).unwrap_err();
+        assert!(crate::is_cancelled(&err), "{err:#}");
+        assert!(heard.get() > 0);
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), szs);
+        assert!(!dir.path().join(members::ORIGINALS).join(file).exists());
+        let go = |_: u64, _: u64| true;
+        assert!(save_with(dir.path(), &at, 2, b"zz", &go).unwrap());
+        assert_eq!(members::read(dir.path(), &at).unwrap(), b"ABzzEFGH");
     }
 
     #[test]

@@ -11,15 +11,30 @@ pub mod testing;
 
 use std::sync::{Arc, Mutex};
 
-/// How far a transfer has got, shared between the job and the front end that shows it.
+/// How far a transfer (or a packing) has got, shared between the job and the front end that
+/// shows it.
 #[derive(Debug, Clone, Default)]
-pub struct Progress(Arc<Mutex<Option<(usize, usize, u64)>>>);
+pub struct Progress(Arc<Mutex<Option<Through>>>);
+
+/// What a [`Progress`] holds: files and bytes of a transfer, or bytes done of a packing.
+#[derive(Debug, Clone, Copy)]
+enum Through {
+    Files(usize, usize, u64),
+    Share(u64, u64),
+}
 
 impl Progress {
     /// Records that `done` of `total` files and `bytes` bytes are through.
     pub fn set(&self, done: usize, total: usize, bytes: u64) {
         if let Ok(mut state) = self.0.lock() {
-            *state = Some((done, total, bytes));
+            *state = Some(Through::Files(done, total, bytes));
+        }
+    }
+
+    /// Records that `done` of `total` bytes are packed.
+    pub fn set_share(&self, done: u64, total: u64) {
+        if let Ok(mut state) = self.0.lock() {
+            *state = Some(Through::Share(done, total));
         }
     }
 
@@ -32,14 +47,24 @@ impl Progress {
 
     /// How many of how many files are through, once the transfer has started.
     pub fn files(&self) -> Option<(usize, usize)> {
-        let (done, total, _) = (*self.0.lock().ok()?)?;
-        Some((done, total))
+        match (*self.0.lock().ok()?)? {
+            Through::Files(done, total, _) => Some((done, total)),
+            Through::Share(..) => None,
+        }
     }
 
-    /// The progress as a short text, for example `3/12 files, 1.2 MB`; none before the first update.
+    /// The progress as a short text, for example `3/12 files, 1.2 MB` or `45% packed`; none
+    /// before the first update.
     pub fn text(&self) -> Option<String> {
-        let (done, total, bytes) = (*self.0.lock().ok()?)?;
-        Some(format!("{done}/{total} files, {}", size_text(bytes)))
+        Some(match (*self.0.lock().ok()?)? {
+            Through::Files(done, total, bytes) => {
+                format!("{done}/{total} files, {}", size_text(bytes))
+            }
+            Through::Share(done, total) => {
+                let share = (done.min(total) * 100).checked_div(total).unwrap_or(0);
+                format!("{share}% packed")
+            }
+        })
     }
 }
 
@@ -122,6 +147,18 @@ pub fn size_text(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_share_reads_as_a_percentage() {
+        let progress = Progress::default();
+        progress.set_share(1, 4);
+        assert_eq!(progress.text().as_deref(), Some("25% packed"));
+        assert_eq!(progress.files(), None);
+        progress.set_share(0, 0);
+        assert_eq!(progress.text().as_deref(), Some("0% packed"));
+        progress.set(1, 2, 10);
+        assert_eq!(progress.text().as_deref(), Some("1/2 files, 10 B"));
+    }
 
     #[test]
     fn file_counts_read_as_english() {
