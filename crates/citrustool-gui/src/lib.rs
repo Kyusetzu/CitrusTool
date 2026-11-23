@@ -8,6 +8,7 @@ pub mod layout;
 pub mod look;
 pub mod model;
 pub mod player;
+pub mod scheme;
 pub mod sound_tree;
 pub mod state;
 pub mod text;
