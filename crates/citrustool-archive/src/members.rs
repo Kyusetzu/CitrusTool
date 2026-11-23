@@ -350,6 +350,29 @@ pub fn read_in(address: &str, top: &[u8]) -> Result<Vec<u8>, ArchiveError> {
     Ok(level.into_plain())
 }
 
+/// Whether the file at `path` may be a container whose members the tools list (a DARC, SARC or
+/// NARC; a GARC's come from the file tree), plain or packed: a look at its magic in its first
+/// bytes only, cheap enough for every file of a project. Whether it is one is for
+/// [`top_plain`] to tell.
+pub fn may_walk(path: &Path) -> bool {
+    let magic = |b: &[u8]| {
+        [&b"darc"[..], b"SARC", b"NARC"]
+            .iter()
+            .any(|m| b.starts_with(m))
+    };
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let mut head = Vec::new();
+    if f.take(0x40).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    magic(&head)
+        || wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 4)
+            .is_some_and(|(_, b)| magic(&b))
+}
+
 /// Every addressable member with bytes, at any depth, of the container whose plain bytes are
 /// `top` (the top file `file`, as [`top_plain`] gives it), in order: `visit` gets each one's
 /// address and plain bytes, and says whether to go into it when it holds a container of its
@@ -742,7 +765,11 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
             container::rebuild_within(now[i].kind, inner, &replace, &mut out, MAX_MEMBER)?;
             out
         };
-        new = if plain == holder_then.plain() {
+        // a level whose members all hold what they held then is as it was, though a grown
+        // member made it be laid out anew: it goes back as it was stored
+        new = if plain == holder_then.plain()
+            || same_members(now[i].kind, &plain, holder_then.plain())
+        {
             holder_then.stored.clone()
         } else if plain == holder_now.plain() {
             holder_now.stored.clone()
@@ -777,6 +804,22 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
         replace_file(&full, |w| write_top(top, &replace, w, &wrap::no_progress))?;
     }
     Ok(changed)
+}
+
+/// Whether the containers `a` and `b` (of `kind`, plain) hold the same members, in the same
+/// order and with the same stored bytes. One that cannot be listed or read is not the same.
+fn same_members(kind: Kind, a: &[u8], b: &[u8]) -> bool {
+    let list = |x: &[u8]| container::list(kind, &mut Cursor::new(x), x.len() as u64).ok();
+    let (Some(la), Some(lb)) = (list(a), list(b)) else {
+        return false;
+    };
+    fn bytes<'x>(x: &'x [u8], m: &Member) -> Option<&'x [u8]> {
+        x.get(usize::try_from(m.range.start).ok()?..usize::try_from(m.range.end).ok()?)
+    }
+    la.len() == lb.len()
+        && la.iter().zip(&lb).all(|(ma, mb)| {
+            ma.segment == mb.segment && bytes(a, ma).is_some() && bytes(a, ma) == bytes(b, mb)
+        })
 }
 
 /// Puts the top file `file` back whole as kept under [`ORIGINALS`] (moved, not read, so its
@@ -2112,6 +2155,32 @@ mod tests {
         });
         assert_eq!(shallow, 2, "not gone into when the visitor says so");
         assert!(top_plain(file, b"no container".to_vec()).is_err());
+    }
+
+    #[test]
+    fn a_grown_member_two_levels_deep_restores_to_the_original_bytes() {
+        use crate::testing::{narc_bytes, sarc_bytes};
+        let sarc = sarc_bytes(false, 0x10, &[("a.bin", &[1u8; 0x40]), ("b.bin", b"other")]);
+        let narc = narc_bytes(
+            false,
+            false,
+            4,
+            &[
+                ("0", b"first".as_slice()),
+                ("1", &crate::yaz0::compress(&sarc)),
+            ],
+        );
+        let (dir, file) = loose("n.narc", &narc);
+        let root = dir.path();
+        let at = format!("{file}::1::a.bin");
+        // grown past its slot: the SARC is laid out anew
+        assert!(write(root, &at, &[2u8; 0x400]).unwrap());
+        assert!(restore(root, &at).unwrap());
+        assert_eq!(std::fs::read(root.join(&file)).unwrap(), narc);
+        assert!(
+            first_original(root, &file).unwrap().is_none(),
+            "nothing kept"
+        );
     }
 
     #[test]

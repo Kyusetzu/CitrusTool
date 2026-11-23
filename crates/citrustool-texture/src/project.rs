@@ -351,21 +351,6 @@ fn member_holder(name: &str, mut bytes: Vec<u8>) -> Option<(Holder, Vec<u8>)> {
     Some((Holder::of(name, &bytes)?, bytes))
 }
 
-/// Whether a file starts as a container whose members the tool lists (a DARC, SARC or NARC),
-/// packed or not: by its magic, from its first bytes.
-fn looks_like_container(path: &Path) -> bool {
-    let magic = |b: &[u8]| {
-        [&b"darc"[..], b"SARC", b"NARC"]
-            .iter()
-            .any(|m| b.starts_with(m))
-    };
-    let head = head_of(path, 0x40);
-    let len = std::fs::metadata(path).map_or(0, |m| m.len());
-    magic(&head)
-        || wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 4)
-            .is_some_and(|(_, b)| magic(&b))
-}
-
 fn head_of(path: &Path, len: u64) -> Vec<u8> {
     use std::io::Read;
     let mut head = Vec::new();
@@ -520,7 +505,7 @@ impl TextureProject {
                         holder,
                     });
                 }
-                if looks_like_container(&full) {
+                if members::may_walk(&full) {
                     self.files_inside(&path, &full, &mut out);
                 }
             }

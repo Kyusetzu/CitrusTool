@@ -79,25 +79,6 @@ fn with_ext(rel: &str, ext: Option<&str>) -> String {
     }
 }
 
-/// Whether a file starts as an archive whose members the text view lists does (a DARC, SARC or
-/// NARC), packed (LZ10, LZ11 or Yaz0) or not: by its magic, a look at its start only. Whether it
-/// is one is for its read to tell.
-fn looks_like_archive(path: &Path) -> bool {
-    use std::io::Read;
-    let magic = |b: &[u8]| {
-        [&b"darc"[..], b"SARC", b"NARC"]
-            .iter()
-            .any(|m| b.starts_with(m))
-    };
-    let mut head = Vec::new();
-    let read = std::fs::File::open(path).and_then(|f| f.take(64).read_to_end(&mut head));
-    let len = std::fs::metadata(path).map_or(0, |m| m.len());
-    read.is_ok()
-        && (magic(&head)
-            || wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 4)
-                .is_some_and(|(_, b)| magic(&b)))
-}
-
 /// Whether the last segment of a member's address is a number (a GARC sub-file, a pack or
 /// nameless NARC member, a DARC file named so): such a member is a text file by its content alone.
 fn numbered(path: &str) -> bool {
@@ -322,7 +303,7 @@ impl TextProject {
                 walk_all(&romfs, "", &mut found);
                 for rel in found {
                     // a look at the start first: most files are no archives, and models are large
-                    if !looks_like_archive(&romfs.join(&rel)) {
+                    if !members::may_walk(&romfs.join(&rel)) {
                         continue;
                     }
                     let Ok(bytes) = read_bounded(&romfs.join(&rel), MAX_ARCHIVE) else {
