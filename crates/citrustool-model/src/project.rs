@@ -566,8 +566,9 @@ impl ModelProject {
     }
 
     /// The project's files with models, by path, and those inside DARC, SARC and NARC files at
-    /// any depth, by address. Only the first bytes of a loose file are read, so this stays quick
-    /// with thousands of files; of a container its tables and its members' heads.
+    /// any depth, by address. Only the first bytes of a loose file are read (at most 1 MiB of a
+    /// packed one, to tell one whole stream from a chain), so this stays quick with thousands of
+    /// files; of a container its tables and its members' heads.
     pub fn files(&self) -> Vec<String> {
         self.listed(true)
     }
@@ -1163,11 +1164,27 @@ fn path_may_hold(path: &Path, name: &str) -> bool {
         return true;
     }
     let len = std::fs::metadata(path).map_or(0, |m| m.len());
-    wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 4)
+    if !wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 4)
         .is_some_and(|(_, inner)| inner.starts_with(b"CGFX"))
-        // one whole stream: a chain of streams opens in hex only
-        && len <= members::MAX_MEMBER
-        && std::fs::read(path).is_ok_and(|whole| wrap::detect(&whole).is_some())
+    {
+        return false;
+    }
+    if head.len() as u64 >= len {
+        return wrap::detect(&head).is_some();
+    }
+    // one whole stream: a chain of streams opens in hex only. While listing only a first stream
+    // that ends inside the first MiB tells otherwise; opening ([`cgfx_bytes`]) checks the whole
+    let mut head = Vec::new();
+    if std::fs::File::open(path)
+        .and_then(|f| f.take(wrap::CHAIN_PROBE).read_to_end(&mut head))
+        .is_err()
+    {
+        return false;
+    }
+    if head.len() as u64 >= len {
+        return wrap::detect(&head).is_some();
+    }
+    !wrap::ends_early(&head, len)
 }
 
 #[cfg(test)]
@@ -1176,6 +1193,31 @@ mod tests {
 
     use super::*;
     use crate::testing::{self, cgfx_model, cgfx_textures_only, project};
+
+    #[test]
+    fn a_large_packed_file_is_listed_by_its_head_alone() {
+        let mut x = 0x2545_f491u32;
+        let noise: Vec<u8> = (0..1_300_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let mut cgfx = b"CGFX".to_vec();
+        cgfx.extend(&noise);
+        let mut stored = lz11::compress(&cgfx);
+        assert!(stored.len() as u64 > wrap::CHAIN_PROBE + 0x10000);
+        // what lies past the head is never read while listing: spoiling it changes nothing
+        stored[wrap::CHAIN_PROBE as usize + 0x1000..].fill(0x55);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a_LZ.bin");
+        std::fs::write(&path, &stored).unwrap();
+        assert!(path_may_hold(&path, "a_LZ.bin"));
+        // opening reads it whole, and the stream does not hold
+        assert_eq!(cgfx_bytes("a_LZ.bin", stored), None);
+    }
 
     #[test]
     fn it_finds_model_files_also_packed() {

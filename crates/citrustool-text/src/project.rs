@@ -390,15 +390,23 @@ impl TextProject {
         if members::archive_changed(&self.root, path).unwrap_or(false) {
             return true;
         }
-        let backup = self.root.join(ORIGINALS).join(path);
-        if !backup.is_file() {
+        let Some(backup) = self.loose_original(path) else {
             return false;
-        }
+        };
         let file = self.root.join(path);
         match (std::fs::metadata(&backup), std::fs::metadata(&file)) {
             (Ok(a), Ok(b)) if a.len() != b.len() => true,
             _ => std::fs::read(&backup).ok() != std::fs::read(&file).ok(),
         }
+    }
+
+    /// The original of the loose file `path`: Text's own backup, else one another tool kept.
+    fn loose_original(&self, path: &str) -> Option<PathBuf> {
+        let own = self.root.join(ORIGINALS).join(path);
+        if own.is_file() {
+            return Some(own);
+        }
+        members::tool_original(&self.root, path).ok().flatten()
     }
 
     /// The RomFS-relative part of a project-relative `path` of an editable text file.
@@ -498,6 +506,13 @@ impl TextProject {
                 if !packed_text(&bytes) {
                     return Ok(bytes);
                 }
+                // one whole stream: a chain would be saved as its first stream alone
+                if wrap::detect(&bytes).is_none() {
+                    return Err(TextError::format(
+                        "packed file",
+                        "not one whole stream (a chain opens in hex only)",
+                    ));
+                }
                 lz11::decompress(&bytes)
                     .map_err(|e| TextError::format("packed file", e.to_string()))
             }
@@ -546,7 +561,13 @@ impl TextProject {
         // a member's is its archive's one original, wherever a tool kept it
         let backup = match member {
             Some(_) => members::first_original(&self.root, container)?,
-            None => Some(self.inside(&self.root.join(ORIGINALS).join(path), path)?),
+            None => {
+                let own = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+                Some(own).filter(|b| b.is_file()).or_else(|| {
+                    // another tool's original of the file is the one original
+                    members::tool_original(&self.root, path).ok().flatten()
+                })
+            }
         };
         let Some(backup) = backup.filter(|b| b.is_file()) else {
             return Ok(None);
@@ -899,11 +920,21 @@ impl TextProject {
             members::put_back(&self.root, container, &backup)?;
             return Ok(true);
         }
+        let backup = self.inside(&self.root.join(ORIGINALS).join(container), path)?;
+        if !backup.is_file() {
+            self.romfs_of(path)?;
+            self.inside(&self.root.join(container), path)?;
+            // the original another tool kept is the file's one original: it goes back whole
+            let Some(other) = members::tool_original(&self.root, container)? else {
+                return Ok(false);
+            };
+            members::put_back(&self.root, container, &other)?;
+            return Ok(true);
+        }
         let Some(original) = self.original_bytes(path)? else {
             return Ok(false);
         };
         let target = self.inside(&self.root.join(container), path)?;
-        let backup = self.root.join(ORIGINALS).join(container);
         write(&target, &original, true)?;
         std::fs::remove_file(&backup).map_err(|source| TextError::Io {
             path: backup,

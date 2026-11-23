@@ -83,12 +83,16 @@ impl Holder {
         if !holder.is_packed() || head.len() as u64 >= len {
             return Some(holder);
         }
-        // the start unpacked to a known kind: the whole file must be that one stream
-        if len > members::MAX_MEMBER {
-            return None;
-        }
-        let whole = std::fs::read(path).ok()?;
-        wrap::detect(&whole).map(|_| holder)
+        // the start unpacked to a known kind: the file must be that one stream. While listing
+        // only a first stream that ends inside the first MiB tells otherwise; opening the file
+        // ([`Holder::of`] on all of it) checks the whole stream
+        let mut head = Vec::new();
+        std::fs::File::open(path)
+            .ok()?
+            .take(wrap::CHAIN_PROBE)
+            .read_to_end(&mut head)
+            .ok()?;
+        (!wrap::ends_early(&head, len)).then_some(holder)
     }
 
     /// Whether it is a packed kind (stored LZ10-, LZ11- or Yaz0-packed).
@@ -156,7 +160,9 @@ impl Holder {
                 // tables can have an image's size: the name has to say image too
                 && (lower.contains("texture") || lower.contains("icon"))
             {
-                return Some(Holder::PackedRawImage);
+                // one whole stream, as for the kinds above
+                return (head.len() as u64 != len || wrap::detect(head).is_some())
+                    .then_some(Holder::PackedRawImage);
             }
         }
         match layout_footer(&tail(), len)? {
@@ -340,15 +346,20 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
         // the head said so already
         Holder::PackedIcon | Holder::PackedFont => true,
         // the whole stream has to give the size the head promises
-        Holder::PackedRawImage => read_bounded(path)
-            .and_then(|b| lz11::decompress(&b))
-            .is_ok_and(|d| raw_side(d.len() as u64).is_some()),
+        Holder::PackedRawImage => read_bounded(path).is_ok_and(|b| holds_raw_image(&b)),
         Holder::Pattern => std::fs::metadata(path).is_ok_and(|m| m.len() == pattern::LEN as u64),
         Holder::Darc | Holder::PackedDarc => read_bounded(path)
             .and_then(|bytes| TextureProject::archive(holder, bytes))
             .and_then(|archive| darc_images(&archive))
             .is_ok_and(|images| !images.is_empty()),
     }
+}
+
+/// Whether `stored` is one whole packed stream of a square RGB565 image (a chain is none: a save
+/// would keep its first stream alone).
+fn holds_raw_image(stored: &[u8]) -> bool {
+    wrap::detect(stored).is_some()
+        && lz11::decompress(stored).is_ok_and(|d| raw_side(d.len() as u64).is_some())
 }
 
 /// A dictionary count that is not 0 in the first bytes of a CGFX.
@@ -370,9 +381,7 @@ fn holds_textures(bytes: &[u8], len: usize, holder: Holder) -> bool {
         Holder::PackedCgfx => lz11::decompress_prefix(bytes, 0x40).is_ok_and(|h| cgfx_has(&h)),
         Holder::Clim | Holder::Flim => layout_image(bytes).is_ok(),
         Holder::RawImage => raw_side(len as u64).is_some(),
-        Holder::PackedRawImage => {
-            lz11::decompress(bytes).is_ok_and(|d| raw_side(d.len() as u64).is_some())
-        }
+        Holder::PackedRawImage => holds_raw_image(bytes),
         Holder::Pattern => len == pattern::LEN,
         Holder::Darc | Holder::PackedDarc => TextureProject::archive(holder, bytes.to_vec())
             .and_then(|archive| darc_images(&archive))
@@ -784,8 +793,12 @@ impl TextureProject {
         if members::is_member(&self.root, path) {
             return self.read_member(path);
         }
-        let holder = self.holder(path)?;
+        self.holder(path)?;
         let bytes = read_bounded(&self.inside(&self.root.join(path), path)?)?;
+        // judged again on all of it: a packed file must be one whole stream
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let holder =
+            Holder::of(name, &bytes).ok_or_else(|| TextureError::NotTexture(path.to_string()))?;
         Ok((holder, bytes))
     }
 
@@ -1548,6 +1561,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_large_packed_file_is_listed_by_its_head_alone() {
+        let mut x = 0x2545_f491u32;
+        let noise: Vec<u8> = (0..1_300_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let mut cgfx = b"CGFX".to_vec();
+        cgfx.extend(&noise);
+        let mut stored = lz11::compress(&cgfx);
+        assert!(stored.len() as u64 > wrap::CHAIN_PROBE + 0x10000);
+        // what lies past the head is never read while listing: spoiling it changes nothing
+        stored[wrap::CHAIN_PROBE as usize + 0x1000..].fill(0x55);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a_LZ.bin");
+        std::fs::write(&path, &stored).unwrap();
+        assert_eq!(Holder::of_file("a_LZ.bin", &path), Some(Holder::PackedCgfx));
+        // opening reads it whole, and the stream does not hold
+        assert_eq!(Holder::of("a_LZ.bin", &stored), None);
+    }
+
+    #[test]
     fn a_darc_header_needs_its_size_0x1c() {
         let mut darc = darc_bytes(&[("timg/a.bclim", clim_bytes(8, 8, Format::Rgba4))]);
         assert_eq!(Holder::of("a.arc", &darc), Some(Holder::Darc));
@@ -1910,6 +1948,27 @@ pub(crate) mod tests {
             assert!(p.restore(path).unwrap());
             assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn a_chain_of_packed_raw_images_is_no_texture_file() {
+        // a save would pack the first stream alone and drop the others
+        let one = lz11::compress(&[0x55; 48 * 48 * 2]);
+        let mut chain = one.clone();
+        chain.resize(chain.len().div_ceil(4) * 4, 0);
+        chain.extend(&one);
+        assert_eq!(Holder::of("texture_box_LZ.bin", &chain), None);
+        let raw = "0000/romfs/texture/texture_box_LZ.bin";
+        let dir = project_with(&[(raw, chain.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        assert!(p.files().is_empty());
+        assert!(p.images(raw).is_err());
+        // inside a container too
+        let sarc =
+            citrustool_archive::testing::sarc_bytes(false, 4, &[("texture_box_LZ.bin", &chain)]);
+        let dir = project_with(&[("0000/romfs/s.sarc", sarc)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        assert!(p.files().is_empty(), "{:?}", p.files());
     }
 
     #[test]

@@ -543,11 +543,16 @@ impl AudioProject {
             }
             return Ok(self.read(path)?.1);
         }
-        let backup = self.root.join(ORIGINALS).join(path);
-        if backup.is_file() {
-            read_bounded(&self.inside(&backup, path)?)
+        let own = self.root.join(ORIGINALS).join(path);
+        // the own backup, else the one original another tool kept
+        let backup = if own.is_file() {
+            Some(own)
         } else {
-            Ok(self.read(path)?.1)
+            members::tool_original(&self.root, path)?
+        };
+        match backup {
+            Some(backup) => read_bounded(&self.inside(&backup, path)?),
+            None => Ok(self.read(path)?.1),
         }
     }
 
@@ -1714,12 +1719,18 @@ mod track_tests {
         std::fs::write(&other, &wave).unwrap();
         let p = AudioProject::open(dir.path()).unwrap();
         let item = p.items(file).unwrap().remove(0);
+        let sound = p.pcm(&item).unwrap();
         p.replace(&item, &quiet(), &Edit::default()).unwrap();
+        assert!(p.pcm(&item).unwrap() != sound);
         assert!(
             !dir.path().join(ORIGINALS).join(file).exists(),
             "one original"
         );
         assert!(p.changed(file), "marked changed here too");
+        assert!(
+            p.original_pcm(&item).unwrap() == sound,
+            "the original plays the other tool's original"
+        );
         assert!(
             p.restore(file).unwrap(),
             "restored through the other tool's original"

@@ -76,6 +76,40 @@ pub fn chain_len(b: &[u8]) -> Option<(Wrap, usize)> {
     }
 }
 
+/// Where the first LZ10 or LZ11 stream of `head` (a file's first bytes) ends, when it ends inside
+/// them: its codec and the bytes it takes. Costs a walk over `head`, no output.
+fn first_end(head: &[u8]) -> Option<(Wrap, usize)> {
+    match head.first() {
+        Some(0x10) => lz10::validate(head).ok().map(|n| (Wrap::Lz10, n)),
+        Some(0x11) => lz11::validate(head).ok().map(|n| (Wrap::Lz11, n)),
+        _ => None,
+    }
+}
+
+/// How many first bytes of a packed file a listing reads, at most, to tell one whole stream from a
+/// chain ([`ends_early`], [`chain_by_head`]): the first streams of the chains in the samples end
+/// within 0.75 MiB.
+pub const CHAIN_PROBE: u64 = 1 << 20;
+
+/// From the first bytes `head` of a file of `len` bytes alone: whether its first LZ10 or LZ11
+/// stream ends inside them with more than padding after it, so the file is no one whole stream
+/// (a chain, or data after it). False when `head` cannot tell (the stream runs past it). For a
+/// listing that reads heads only; opening a file checks the whole of it ([`detect`]).
+pub fn ends_early(head: &[u8], len: u64) -> bool {
+    first_end(head).is_some_and(|(_, used)| len.saturating_sub(used as u64) > 3)
+}
+
+/// From the first bytes `head` of a file of `len` bytes alone: the codec when its first stream
+/// ends inside them ([`ends_early`]) and a second stream of that codec starts on the next 4-byte
+/// step, 0x00 or 0xFF between, as in a chain ([`chain_len`] tells a whole file).
+pub fn chain_by_head(head: &[u8], len: u64) -> Option<Wrap> {
+    let (wrap, used) = first_end(head).filter(|_| ends_early(head, len))?;
+    let next = used.div_ceil(4) * 4;
+    let gap = head.get(used..next)?;
+    let filled = gap.iter().all(|&c| c == 0) || gap.iter().all(|&c| c == 0xFF);
+    (filled && head.get(next) == head.first()).then_some(wrap)
+}
+
 /// The codec the type byte of `b` names (0x10 LZ10, 0x11 LZ11, the magic `Yaz0`), for content
 /// already judged packed (by [`head`] and the magic inside): no check of the stream.
 pub fn by_type(b: &[u8]) -> Option<Wrap> {
@@ -295,6 +329,29 @@ mod tests {
         assert_eq!(chain_len(&ff), Some((Wrap::Lz11, 2)), "0xFF between");
         let lz10s = chained(&[lz10::compress(b"darc a"), lz10::compress(b"darc b")]);
         assert_eq!(chain_len(&lz10s), Some((Wrap::Lz10, 2)));
+    }
+
+    #[test]
+    fn a_head_tells_a_stream_that_ends_early() {
+        let one = lz11::compress(b"darc and a first archive, and more");
+        let chain = chained(&[one.clone(), lz11::compress(b"darc and a second one")]);
+        let len = chain.len() as u64;
+        // the head holds the first stream and the start of the second
+        let head = &chain[..one.len().div_ceil(4) * 4 + 2];
+        assert!(ends_early(head, len));
+        assert_eq!(chain_by_head(head, len), Some(Wrap::Lz11));
+        // a head cut inside the first stream tells nothing
+        assert!(!ends_early(&chain[..one.len() - 2], len));
+        assert_eq!(chain_by_head(&chain[..one.len() - 2], len), None);
+        // one stream with its padding is whole
+        assert!(!ends_early(&one, one.len() as u64 + 3));
+        // data after it that is no stream: ends early, but no chain
+        let mut junk = one.clone();
+        junk.extend(b"\0\0\0not a stream");
+        assert!(ends_early(&junk, junk.len() as u64));
+        assert_eq!(chain_by_head(&junk, junk.len() as u64), None);
+        let lz10s = chained(&[lz10::compress(b"darc a"), lz10::compress(b"darc b")]);
+        assert_eq!(chain_by_head(&lz10s, lz10s.len() as u64), Some(Wrap::Lz10));
     }
 
     #[test]

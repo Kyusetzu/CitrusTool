@@ -135,15 +135,25 @@ pub fn detect(path: &Path) -> Option<FileKind> {
     }
     let name = path.file_name()?.to_str()?;
     let packed = loose_packed(&head, len).and_then(|kind| {
-        // the head unpacked to something known: the whole file must be that one stream
-        let whole = if head.len() as u64 >= len {
-            head.clone()
-        } else if len <= citrustool_archive::members::MAX_MEMBER {
-            std::fs::read(path).ok()?
-        } else {
+        // the head unpacked to something known: the file must be that one stream. A head that
+        // is the whole file tells it in full; else only a first stream ending inside the first
+        // MiB tells (no more is read while listing); opening the file checks the whole of it
+        if head.len() as u64 >= len {
+            return whole_stream(&head, kind);
+        }
+        let mut probe = Vec::new();
+        let mut f = std::fs::File::open(path).ok()?;
+        (&mut f)
+            .take(citrustool_archive::wrap::CHAIN_PROBE)
+            .read_to_end(&mut probe)
+            .ok()?;
+        if probe.len() as u64 >= len {
+            return whole_stream(&probe, kind);
+        }
+        if !citrustool_archive::wrap::ends_early(&probe, len) {
             return Some(kind);
-        };
-        whole_stream(&whole, kind)
+        }
+        citrustool_archive::wrap::chain_by_head(&probe, len).map(|codec| chain_kind(codec, None))
     });
     packed.or_else(|| detect_bytes(name, &head, &tail, len))
 }
@@ -157,15 +167,20 @@ fn whole_stream(b: &[u8], kind: FileKind) -> Option<FileKind> {
         return Some(kind);
     }
     let (codec, n) = wrap::chain_len(b)?;
+    Some(chain_kind(codec, Some(n)))
+}
+
+/// A chain of LZ streams of `codec`, with how many when that is known (the whole file was read).
+fn chain_kind(codec: citrustool_archive::wrap::Wrap, streams: Option<usize>) -> FileKind {
     let mut chain = FileKind::new(
         Category::Compressed,
         match codec {
-            wrap::Wrap::Lz10 => "LZ10 chain",
+            citrustool_archive::wrap::Wrap::Lz10 => "LZ10 chain",
             _ => "LZ11 chain",
         },
     );
-    chain.detail = Some(format!("{n} streams"));
-    Some(chain)
+    chain.detail = streams.map(|n| format!("{n} streams"));
+    chain
 }
 
 /// The kind of a loose LZ10-, LZ11- or Yaz0-packed file of `len` bytes starting with `head`,
@@ -633,6 +648,40 @@ mod tests {
         );
         assert_eq!(at("e.bin", lz11::compress(&[7; 300])), None);
         assert_eq!(at("f.bin", vec![0x10; 64]), None);
+    }
+
+    #[test]
+    fn a_large_packed_file_is_told_by_its_head_alone() {
+        use citrustool_archive::lz11;
+        let dir = tempfile::tempdir().unwrap();
+        let mut big = darc_bytes(&[("a.bin", false)]);
+        let mut x = 0x2545_f491u32;
+        big.extend((0..1_300_000).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        }));
+        let mut stored = lz11::compress(&big);
+        use citrustool_archive::wrap::CHAIN_PROBE;
+        assert!(stored.len() as u64 > CHAIN_PROBE + 0x10000);
+        // what lies past the head is never read: spoiling it changes nothing
+        stored[CHAIN_PROBE as usize + 0x1000..].fill(0x55);
+        let path = dir.path().join("UI_bin.bin");
+        std::fs::write(&path, stored).unwrap();
+        let k = detect(&path).unwrap();
+        assert_eq!(k.format, "DARC", "{}", k.describe());
+        assert!(k.describe().ends_with("LZ11"), "{}", k.describe());
+        // a chain whose first stream ends inside the head is told by it, without a count
+        let mut chain = lz11::compress(&darc_bytes(&[("a.bin", false)]));
+        chain.resize(chain.len().div_ceil(4) * 4, 0);
+        chain.extend(lz11::compress(&big));
+        std::fs::write(&path, chain).unwrap();
+        let k = detect(&path).unwrap();
+        assert_eq!(
+            (k.category, k.describe()),
+            (Category::Compressed, "LZ11 chain".to_string())
+        );
     }
 
     #[test]

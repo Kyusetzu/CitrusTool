@@ -99,6 +99,55 @@ fn restore_file_puts_the_original_back_and_drops_the_backup() {
 }
 
 #[test]
+fn an_original_another_tool_kept_counts_for_text() {
+    let (dir, project) = project();
+    // the hex editor changed the file first and kept its original
+    let hex = dir.path().join(".citrus/hex/original").join(TALK);
+    std::fs::create_dir_all(hex.parent().unwrap()).unwrap();
+    std::fs::write(&hex, talk()).unwrap();
+    project
+        .save(TALK, &edited(&project, 0, 0, "Changed"))
+        .unwrap();
+    assert!(!dir.path().join(ORIGINALS).join(TALK).exists(), "kept once");
+    let listed = project.files();
+    assert!(listed.iter().find(|f| f.path == TALK).unwrap().changed);
+    let original = project.original(TALK).unwrap().unwrap();
+    assert_eq!(original.parts[0].messages[0].plain_text(), "Hello");
+    project.restore_message(TALK, 0, 0).unwrap();
+    assert_eq!(
+        project.load(TALK).unwrap().parts[0].messages[0].plain_text(),
+        "Hello"
+    );
+    assert!(project.restore_file(TALK).unwrap());
+    assert_eq!(std::fs::read(dir.path().join(TALK)).unwrap(), talk());
+    assert!(!hex.exists(), "the one original went back");
+}
+
+#[test]
+fn a_chain_of_packed_text_streams_is_not_saved_as_text() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "[[content]]\nfolder = \"0000\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("0000/romfs/msg")).unwrap();
+    let file = "0000/romfs/msg/a.dat";
+    let one = citrustool_texture::lz11::compress(&msbt_bytes(&[("001", "Hello")]));
+    let mut chain = one.clone();
+    chain.resize(chain.len().div_ceil(4) * 4, 0);
+    chain.extend(&one);
+    std::fs::write(dir.path().join(file), &chain).unwrap();
+    let p = TextProject::open(dir.path(), None).unwrap();
+    // a save would pack the first stream alone and drop the second
+    assert!(p.load(file).is_err());
+    let mut text = TextFile::parse(&msbt_bytes(&[("001", "Hello")]), false).unwrap();
+    text.parts[0].messages[0].set_tokens(vec![Token::Text("Bye".into())]);
+    assert!(p.save(file, &text).is_err());
+    assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), chain);
+}
+
+#[test]
 fn restore_message_takes_one_message_from_the_original() {
     let (_dir, project) = project();
     let mut file = edited(&project, 0, 0, "One");
