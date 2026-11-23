@@ -1,16 +1,23 @@
-//! GARC archives in a project's file tree: their entries, read from the tables alone, and what
-//! each entry holds, found from its first bytes (LZ11 unpacked only as far as the test needs) and
-//! cached in `.citrus/archive-kinds/<path>.toml`, keyed by the archive's size and modified time.
+//! Containers in a project's file tree: a top file's members, read from its tables alone, and
+//! what each member holds, found from its first bytes (LZ11 unpacked only as far as the test
+//! needs) and cached in `.citrus/archive-kinds/<path>.toml`, keyed by the top file's size and
+//! modified time. A GARC's sub-files keep their records of before; every other container, at
+//! any depth (a top file that is no GARC, a SARC in a GARC entry, a pack in a NARC), is a
+//! nested record in the same file, keyed by its address.
 
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
 use citrus_core::output::Cancel;
+use citrustool_archive::container::{self, Kind, MAX_DEPTH, Member};
 use citrustool_archive::wrap::{self, Wrap};
-use citrustool_archive::{Address, Garc, Pack, Sub, lz10, lz11, pack_head, read_tables};
+use citrustool_archive::{
+    Address, Garc, Pack, Sub, address, lz10, lz11, members, narc, pack_head, read_tables,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::front::files::{FileNode, FileState};
@@ -22,6 +29,9 @@ use crate::front::kinds::{
 /// by content (footer sizes, SARC/NARC/CTPK/CIA), Empty slots, the BCH note. 2: LZ10. 3: loose
 /// packed files by their inner kind, details with commas. 4: NARC by its chunk chain.
 const RULES: u32 = 4;
+/// The version of the nested records: a cache whose nested records were made by other rules (or
+/// that has none) has them read again, its GARC records kept.
+const NESTED_RULES: u32 = 1;
 
 /// Where the kind cache lives, below the project.
 pub const KINDS: &str = citrustool_archive::members::KINDS;
@@ -199,19 +209,100 @@ pub fn is_empty(node: &FileNode) -> bool {
         .is_some_and(|k| k.category == Category::Empty)
 }
 
-/// The nodes below the GARC `path` of the project at `root`, with the cached kinds when the cache
-/// is still fresh; none when the archive does not read. Reads the tables and the cache only.
+/// The nodes below the container `path` (a top file) of the project at `root`, at every depth
+/// the kind cache knows, with the cached kinds when the cache is still fresh; none when the file
+/// holds no container. Reads the tables (a packed file unpacked only as far as they run) and the
+/// cache only.
 pub fn children(root: &Path, path: &str) -> Vec<FileNode> {
-    let Ok(g) = tables(&root.join(path)) else {
-        return Vec::new();
+    let full = root.join(path);
+    let now = key(&full).ok();
+    let text = cache_path(root, path).and_then(|c| std::fs::read_to_string(c).ok());
+    let fresh = now.zip(text.as_deref());
+    let nested = fresh
+        .and_then(|(k, t)| decode_nested(t, k))
+        .map(|n| n.containers)
+        .unwrap_or_default();
+    let mut out = if let Ok(g) = tables(&full) {
+        let kinds = fresh.and_then(|(k, t)| decode(t, k, &g));
+        nodes(path, &g, kinds.as_ref())
+    } else {
+        let Ok((kind, members)) = members::list(root, path) else {
+            return Vec::new();
+        };
+        let shown: Vec<&Member> = members.iter().filter(|m| m.is_addressable()).collect();
+        // the cached record counts only while it names the same members
+        let record = nested.get(path).filter(|r| {
+            r.kind == kind
+                && r.members.len() == shown.len()
+                && r.members
+                    .iter()
+                    .zip(&shown)
+                    .all(|(s, m)| s.segment == m.segment && s.size == m.len())
+        });
+        match record {
+            Some(r) => member_nodes(path, r),
+            None => member_nodes(
+                path,
+                &ContainerKinds {
+                    kind,
+                    members: shown
+                        .iter()
+                        .map(|m| Slot {
+                            segment: m.segment.clone(),
+                            size: m.len(),
+                            kind: None,
+                        })
+                        .collect(),
+                },
+            ),
+        }
     };
-    let kinds = cached(root, path, &g);
-    nodes(path, &g, kinds.as_ref())
+    attach(&mut out, &nested);
+    out
 }
 
-/// Marks the entries of the GARC `path` (the [`nodes`] below it) and their pack members that
-/// differ from the archive's kept original as changed; nothing when no original is kept or the
-/// comparison fails (the archive itself still shows its own state).
+/// The nodes of a container's members (`at` the container's address): a pack member named
+/// `::3` as below a GARC entry, any other by its segment.
+fn member_nodes(at: &str, c: &ContainerKinds) -> Vec<FileNode> {
+    c.members
+        .iter()
+        .map(|m| FileNode {
+            path: format!("{at}{}{}", address::JOIN, m.segment),
+            name: if c.kind == Kind::Pack {
+                format!("{}{}", address::JOIN, m.segment)
+            } else {
+                m.segment.clone()
+            },
+            dir: false,
+            state: FileState::Unchanged,
+            size: Some(m.size),
+            kind: settled(m.kind.clone(), m.size),
+            children: Vec::new(),
+        })
+        .collect()
+}
+
+/// Puts the members of every container `nested` knows below its node in `nodes`, at any depth
+/// (a node with members already, a GARC entry's pack, keeps them), each container's detail
+/// counting its empty slots.
+fn attach(nodes: &mut [FileNode], nested: &Nested) {
+    for node in nodes {
+        if node.children.is_empty()
+            && let Some(c) = nested.get(&node.path)
+            && address::split(&node.path).is_some_and(|p| p.segments.len() < MAX_DEPTH)
+        {
+            node.children = member_nodes(&node.path, c);
+            let empty = node.children.iter().filter(|c| is_empty(c)).count();
+            node.kind = node.kind.take().map(|k| count_empty(k, empty));
+        }
+        attach(&mut node.children, nested);
+    }
+}
+
+/// Marks the members of the container `path` (the [`children`] below it, at any depth) that
+/// differ from the top file's kept original as changed, and with them every container above
+/// them; nothing when no original is kept or the comparison fails (the top file itself still
+/// shows its own state).
 pub fn mark_changed(root: &Path, path: &str, nodes: &mut [FileNode]) {
     mark_changed_until(root, path, nodes, &Cancel::default());
 }
@@ -219,55 +310,161 @@ pub fn mark_changed(root: &Path, path: &str, nodes: &mut [FileNode]) {
 /// [`mark_changed`], the compare stopping (and marking nothing) once `cancel` is set.
 pub fn mark_changed_until(root: &Path, path: &str, nodes: &mut [FileNode], cancel: &Cancel) {
     let stop = || cancel.is_cancelled();
-    let Ok(Some(changes)) = citrustool_archive::members::changes_until(root, path, &stop) else {
+    let Ok(Some(changed)) = members::changed_addresses_until(root, path, &stop) else {
         return;
     };
-    if changes.is_empty() {
-        return;
-    }
-    for node in nodes {
-        let Some(a) = citrustool_archive::parse(&node.path) else {
-            continue;
-        };
-        let Some(members) = changes.get(&(a.entry, a.sub)) else {
-            continue;
-        };
-        node.state = FileState::Changed;
-        for (m, member) in node.children.iter_mut().enumerate() {
-            if members.contains(&m) {
-                member.state = FileState::Changed;
+    fn mark(nodes: &mut [FileNode], changed: &std::collections::BTreeSet<String>) {
+        for node in nodes {
+            if changed.contains(&node.path) {
+                node.state = FileState::Changed;
             }
+            mark(&mut node.children, changed);
         }
+    }
+    if !changed.is_empty() {
+        mark(nodes, &changed);
     }
 }
 
-/// An archive's tables and kinds, and why the kinds could not be cached, if they could not.
+/// A member of a container other than a top GARC's own sub-files: its segment, its stored size
+/// and what it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Slot {
+    pub segment: String,
+    pub size: u64,
+    pub kind: Option<FileKind>,
+}
+
+/// The members of one container, as the kind pass read them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerKinds {
+    pub kind: Kind,
+    pub members: Vec<Slot>,
+}
+
+/// The containers below a top file (and a top file that is no GARC itself), by address.
+pub type Nested = BTreeMap<String, ContainerKinds>;
+
+/// A container's tables (a GARC's) and kinds, and why the kinds could not be cached, if they
+/// could not.
 #[derive(Debug)]
 pub struct KindsRead {
-    pub garc: Garc,
+    /// The tables of a top GARC; none for any other container.
+    pub garc: Option<Garc>,
+    /// A top GARC's sub-files; for any other container only its limits and how many members
+    /// they left unknown.
     pub kinds: ArchiveKinds,
+    pub nested: Nested,
     pub not_cached: Option<String>,
 }
 
-/// The kinds of every sub-file of the GARC `path` (project-relative): from the cache when it is
-/// fresh, else read from the entries' first bytes and stored in the cache. A cache that cannot be
-/// written (a read-only project, a link out of the project) leaves the kinds as they are and says
-/// why in [`KindsRead::not_cached`].
-pub fn archive_kinds(root: &Path, path: &str, cancel: &Cancel) -> Result<KindsRead> {
-    let file = root.join(path);
-    let garc = tables(&file)?;
-    if let Some(kinds) = cached(root, path, &garc) {
-        return Ok(KindsRead {
-            garc,
-            kinds,
-            not_cached: None,
-        });
+impl KindsRead {
+    /// The line a front end shows when a limit cut the reading short.
+    pub fn problem(&self, path: &str) -> Option<String> {
+        if self.garc.is_some() {
+            return self.kinds.problem(path);
+        }
+        let l = self.kinds.limits;
+        (self.kinds.limited > 0).then(|| {
+            format!(
+                "{path}: {} not read in full (limits: {} read, {} members)",
+                crate::front::text::count(self.kinds.limited, "member", "members"),
+                read_limit(l.read),
+                l.members
+            )
+        })
     }
+}
+
+/// The kinds of every member of the container `path` (a top file, project-relative), at every
+/// depth: from the cache when it is fresh, else read from the members' first bytes and stored in
+/// the cache. A GARC's own sub-files are told from their first bytes; the containers below them
+/// and any other container's members are read whole (each at most 64 MiB) and kept by address.
+/// A cache that cannot be written (a read-only project, a link out of the project) leaves the
+/// kinds as they are and says why in [`KindsRead::not_cached`].
+pub fn archive_kinds(root: &Path, path: &str, cancel: &Cancel) -> Result<KindsRead> {
+    kinds_of(root, path, cancel, true)
+}
+
+/// The kinds of every member of the container `address` (a file, or a member at any depth)
+/// under `root`, read now and cached nowhere: a loose file outside any project, only read.
+pub fn kinds_uncached(root: &Path, address: &str, cancel: &Cancel) -> Result<KindsRead> {
+    if address::split(address).is_some_and(|p| p.segments.is_empty()) {
+        return kinds_of(root, address, cancel, false);
+    }
+    let (kinds, nested) = top_pass(root, address, cancel, Limits::default())?;
+    Ok(KindsRead {
+        garc: None,
+        kinds,
+        nested,
+        not_cached: None,
+    })
+}
+
+/// The kinds of every sub-file of the GARC at `file`, read now and cached nowhere: a loose file
+/// outside any project, only read.
+pub fn file_kinds(file: &Path, cancel: &Cancel) -> Result<KindsRead> {
+    let root = file.parent().context("no folder")?;
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("no file name")?;
+    kinds_of(root, name, cancel, false)
+}
+
+fn kinds_of(root: &Path, path: &str, cancel: &Cancel, cache: bool) -> Result<KindsRead> {
+    let file = members::inside(root, path)?;
     let before = key(&file)?;
-    let kinds = detect_kinds(&file, &garc, cancel, Limits::of(&garc))?;
-    // an archive changed while it was read gets no cache: the next call reads it again
-    let not_cached = if key(&file)? == before {
-        store(root, path, before, &kinds)
+    let text = cache
+        .then(|| cache_path(root, path).and_then(|c| std::fs::read_to_string(c).ok()))
+        .flatten();
+    let had = text.as_deref().and_then(|t| decode_nested(t, before));
+    let have = had
+        .as_ref()
+        .map(|n| n.containers.clone())
+        .unwrap_or_default();
+    let (garc, kinds, nested) = match tables(&file) {
+        Ok(g) => {
+            let cached = text.as_deref().and_then(|t| decode(t, before, &g));
+            let kinds = match cached.clone() {
+                Some(kinds) => kinds,
+                None => detect_kinds(&file, &g, cancel, Limits::of(&g))?,
+            };
+            // the nested records of a fresh GARC record are topped up, never read again
+            let have = if cached.is_some() {
+                have
+            } else {
+                Nested::new()
+            };
+            let nested = garc_nested(&file, path, &g, &kinds, have, cancel)?;
+            if cached.is_some() && had.as_ref().is_some_and(|h| h.containers == nested) {
+                return Ok(KindsRead {
+                    garc: Some(g),
+                    kinds,
+                    nested,
+                    not_cached: None,
+                });
+            }
+            (Some(g), kinds, nested)
+        }
+        Err(_) => {
+            if let Some(h) = had.filter(|h| h.containers.contains_key(path)) {
+                return Ok(KindsRead {
+                    garc: None,
+                    kinds: h.kinds,
+                    nested: h.containers,
+                    not_cached: None,
+                });
+            }
+            let (kinds, nested) = top_pass(root, path, cancel, Limits::default())?;
+            (None, kinds, nested)
+        }
+    };
+    let not_cached = if !cache {
+        None
+    } else if key(&file)? == before {
+        // an archive changed while it was read gets no cache: the next call reads it again
+        store(root, path, before, &kinds, &nested)
             .err()
             .map(|e| format!("{e:#}"))
     } else {
@@ -276,26 +473,27 @@ pub fn archive_kinds(root: &Path, path: &str, cancel: &Cancel) -> Result<KindsRe
     Ok(KindsRead {
         garc,
         kinds,
+        nested,
         not_cached,
     })
 }
 
-/// The kinds of every sub-file of the GARC at `file`, read now and cached nowhere: a loose file
-/// outside any project, only read.
-pub fn file_kinds(file: &Path, cancel: &Cancel) -> Result<KindsRead> {
-    let garc = tables(file)?;
-    let kinds = detect_kinds(file, &garc, cancel, Limits::of(&garc))?;
-    Ok(KindsRead {
-        garc,
-        kinds,
-        not_cached: None,
-    })
-}
-
-/// [`nodes`] of the GARC `path` with the kinds of [`archive_kinds`], built from the same tables.
+/// The nodes below the container `path` with the kinds of [`archive_kinds`], built from the
+/// same tables, at every depth.
 pub fn expand(root: &Path, path: &str, cancel: &Cancel) -> Result<(Vec<FileNode>, KindsRead)> {
     let read = archive_kinds(root, path, cancel)?;
-    Ok((nodes(path, &read.garc, Some(&read.kinds)), read))
+    Ok((nodes_of(path, &read), read))
+}
+
+/// The nodes below the container `address` that `read` holds the kinds of, at every depth.
+pub fn nodes_of(address: &str, read: &KindsRead) -> Vec<FileNode> {
+    let mut out = match (&read.garc, read.nested.get(address)) {
+        (Some(g), _) => nodes(address, g, Some(&read.kinds)),
+        (None, Some(c)) => member_nodes(address, c),
+        (None, None) => Vec::new(),
+    };
+    attach(&mut out, &read.nested);
+    out
 }
 
 /// What the kind cache of an archive is keyed by (its size and modified time), taken while the
@@ -308,11 +506,30 @@ pub fn kinds_key(root: &Path, path: &str) -> Option<KindsKey> {
     key(&root.join(path)).ok().map(KindsKey)
 }
 
+/// Whether the kind cache of the container `path` fits it as it is now, nested records included
+/// (a GARC's own records alone do not do).
+pub fn fresh(root: &Path, path: &str) -> bool {
+    let (Ok(now), Some(text)) = (
+        key(&root.join(path)),
+        cache_path(root, path).and_then(|c| std::fs::read_to_string(c).ok()),
+    ) else {
+        return false;
+    };
+    let Some(nested) = decode_nested(&text, now) else {
+        return false;
+    };
+    match tables(&root.join(path)) {
+        Ok(g) => decode(&text, now, &g)
+            .is_some_and(|kinds| missing_nested(path, &kinds, &nested.containers).is_empty()),
+        Err(_) => nested.containers.contains_key(path),
+    }
+}
+
 /// After a write of the sub-files `written` of the GARC `path`: the kind cache made for the
 /// archive as it was (`was`) is kept for every other sub-file, only the written ones are read
-/// again, and it is stored for the archive as it is now. False when there was no such cache (the
-/// next read finds every kind again). Writes of other sub-files by other programs since `was`
-/// are not seen.
+/// again (the containers below them are dropped, for the next read to top up), and it is stored
+/// for the archive as it is now. False when there was no such cache (the next read finds every
+/// kind again). Writes of other sub-files by other programs since `was` are not seen.
 pub fn kinds_after_write(
     root: &Path,
     path: &str,
@@ -330,6 +547,9 @@ pub fn kinds_after_write(
     let Some(mut kinds) = decode(&text, was.0, &g) else {
         return Ok(false);
     };
+    let mut nested = decode_nested(&text, was.0)
+        .map(|n| n.containers)
+        .unwrap_or_default();
     let now = key(&file)?;
     let mut r = Reader {
         f: File::open(&file).with_context(|| format!("{}", file.display()))?,
@@ -338,6 +558,9 @@ pub fn kinds_after_write(
         hit: false,
     };
     for &(e, s) in written {
+        let at = format!("{path}{}{}", address::JOIN, address::garc_segment(e, s));
+        let below = format!("{at}{}", address::JOIN);
+        nested.retain(|a, _| *a != at && !a.starts_with(&below));
         let (Some(sub), Some(slot)) = (
             g.sub(e, s),
             kinds.entries.get_mut(e).and_then(|subs| subs.get_mut(s)),
@@ -349,8 +572,370 @@ pub fn kinds_after_write(
     if key(&file)? != now {
         return Ok(false);
     }
-    store(root, path, now, &kinds)?;
+    store(root, path, now, &kinds, &nested)?;
     Ok(true)
+}
+
+/// The formats of the containers the kind pass goes into.
+fn is_container_kind(kind: &FileKind) -> bool {
+    matches!(kind.format, "GARC" | "SARC" | "NARC" | "DARC" | "Pack")
+}
+
+/// The addresses below the GARC `path` (with `kinds`) whose nested record `nested` lacks, by the
+/// sub-file holding them: a sub-file that is a container other than a pack, a pack's members that
+/// are containers.
+fn missing_nested(path: &str, kinds: &ArchiveKinds, nested: &Nested) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (e, subs) in kinds.entries.iter().enumerate() {
+        for (s, k) in subs.iter().enumerate() {
+            let at = format!("{path}{}{}", address::JOIN, address::garc_segment(e, s));
+            let Some(kind) = &k.kind else {
+                continue;
+            };
+            let wanted: Vec<String> = if kind.format == "Pack" {
+                k.members
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.kind.as_ref().is_some_and(is_container_kind))
+                    .map(|(m, _)| format!("{at}{}{m}", address::JOIN))
+                    .collect()
+            } else if is_container_kind(kind) {
+                vec![at]
+            } else {
+                Vec::new()
+            };
+            if wanted.iter().any(|w| !nested.contains_key(w)) {
+                out.push((e, s));
+            }
+        }
+    }
+    out
+}
+
+/// The nested records below the GARC `path` (at `file`, read as `g` with `kinds`): those of
+/// `have` kept, those it lacks read from the sub-files holding them. A sub-file that cannot be
+/// read for them (past a limit, larger than 64 MiB, not unpacking) gets empty records, so it is
+/// not read again for nothing.
+fn garc_nested(
+    file: &Path,
+    path: &str,
+    g: &Garc,
+    kinds: &ArchiveKinds,
+    mut have: Nested,
+    cancel: &Cancel,
+) -> Result<Nested> {
+    let missing = missing_nested(path, kinds, &have);
+    if missing.is_empty() {
+        return Ok(have);
+    }
+    let mut r = Reader {
+        f: File::open(file).with_context(|| format!("{}", file.display()))?,
+        left: kinds.limits.read,
+        members: kinds.limits.members,
+        hit: false,
+    };
+    for (e, s) in missing {
+        if cancel.is_cancelled() {
+            bail!("cancelled");
+        }
+        let at = format!("{path}{}{}", address::JOIN, address::garc_segment(e, s));
+        let below = format!("{at}{}", address::JOIN);
+        have.retain(|a, _| *a != at && !a.starts_with(&below));
+        let k = &kinds.entries[e][s];
+        let read = g
+            .sub(e, s)
+            .filter(|sub| sub.length <= members::MAX_MEMBER)
+            .and_then(|sub| {
+                r.read(g.data_offset() + sub.start, sub.length as usize)
+                    .ok()
+            });
+        let inside = read.map(|stored| stored_kind(Kind::Garc, 0, &stored, 0));
+        match inside.and_then(|i| i.inner) {
+            Some((inner, plain)) => {
+                let mut ctx = Pass {
+                    r: &mut r,
+                    nested: &mut have,
+                    cancel,
+                    limited: 0,
+                };
+                ctx.nest(inner, &plain, &at, 1, plain.len() as u64)?;
+                // a pack's own members are the GARC record's
+                if inner == Kind::Pack {
+                    have.remove(&at);
+                }
+            }
+            None => {
+                if k.kind.as_ref().is_some_and(|k| k.format != "Pack") {
+                    have.insert(at.clone(), empty_record(k.kind.as_ref()));
+                }
+            }
+        }
+        // every record the GARC's kinds ask for is there now, read or not
+        if k.kind.as_ref().is_some_and(|k| k.format == "Pack") {
+            for (m, member) in k.members.iter().enumerate() {
+                if member.kind.as_ref().is_some_and(is_container_kind) {
+                    let a = format!("{at}{}{m}", address::JOIN);
+                    have.entry(a)
+                        .or_insert_with(|| empty_record(member.kind.as_ref()));
+                }
+            }
+        }
+    }
+    Ok(have)
+}
+
+/// A record without members for a container whose members could not be read.
+fn empty_record(kind: Option<&FileKind>) -> ContainerKinds {
+    let kind = match kind.map(|k| k.format) {
+        Some("GARC") => Kind::Garc,
+        Some("SARC") => Kind::Sarc,
+        Some("NARC") => Kind::Narc,
+        Some("DARC") => Kind::Darc,
+        _ => Kind::Pack,
+    };
+    ContainerKinds {
+        kind,
+        members: Vec::new(),
+    }
+}
+
+/// The kinds of the container `address` (a top file that is no GARC, or a member at any depth),
+/// every member read whole (each at most 64 MiB) within `limits`, and the containers below it.
+fn top_pass(
+    root: &Path,
+    address: &str,
+    cancel: &Cancel,
+    limits: Limits,
+) -> Result<(ArchiveKinds, Nested)> {
+    let mut c = members::open_container(root, address)?;
+    let full = members::inside(root, address::top(address))?;
+    let mut r = Reader {
+        f: File::open(&full).with_context(|| format!("{}", full.display()))?,
+        left: limits.read,
+        members: limits.members,
+        hit: false,
+    };
+    let mut nested = Nested::new();
+    let level = address::split(address).map_or(0, |p| p.segments.len());
+    let (kind, padding) = (c.kind, c.padding);
+    let list = std::mem::take(&mut c.members);
+    let mut ctx = Pass {
+        r: &mut r,
+        nested: &mut nested,
+        cancel,
+        limited: 0,
+    };
+    ctx.members(kind, padding, &list, address, level, 0, &mut |m, r| {
+        if !r.spend(m.len()) {
+            return None;
+        }
+        c.stored(m).ok()
+    })?;
+    let limited = ctx.limited;
+    Ok((
+        ArchiveKinds {
+            entries: Vec::new(),
+            limited,
+            limits,
+        },
+        nested,
+    ))
+}
+
+/// What a member holds: its kind, and the container in it with its plain bytes.
+struct Inside {
+    kind: Option<FileKind>,
+    inner: Option<(Kind, Vec<u8>)>,
+}
+
+/// What the member stored as `stored` in a `holder` container (whose members carry `padding`
+/// bytes) holds: unpacked by [`container::unwrap_member`]'s rule (no more than 64 MiB, nor more
+/// than leaves the levels above, holding `held` bytes, within 128 MiB), a NARC's Camelot member
+/// of an unknown codec, a container by [`container::detect`], else by [`detect_bytes`] (a pack
+/// member's texture footer before its padding).
+fn stored_kind(holder: Kind, padding: usize, stored: &[u8], held: u64) -> Inside {
+    let none = Inside {
+        kind: None,
+        inner: None,
+    };
+    if stored.is_empty() {
+        return Inside {
+            kind: Some(FileKind::empty()),
+            inner: None,
+        };
+    }
+    if holder == Kind::Narc && narc::is_camelot(stored) {
+        return Inside {
+            kind: Some(FileKind::unknown_codec()),
+            inner: None,
+        };
+    }
+    let wrap = container::member_wrap(padding, stored);
+    let plain = match wrap {
+        None => std::borrow::Cow::Borrowed(stored),
+        Some(w) => {
+            let n = wrap::plain_len(stored).unwrap_or(0);
+            if n > members::MAX_MEMBER || held.saturating_add(n) > 2 * members::MAX_MEMBER {
+                return none;
+            }
+            match wrap::unpack(w, stored) {
+                Ok(plain) => std::borrow::Cow::Owned(plain),
+                Err(_) => return none,
+            }
+        }
+    };
+    let len = plain.len();
+    let head = &plain[..len.min(HEAD)];
+    let tail = &plain[len.saturating_sub(TAIL)..];
+    let mark = |kind: Option<FileKind>| match (kind, wrap) {
+        (Some(k), Some(w)) => Some(packed(k, w)),
+        (None, Some(w)) => Some(FileKind {
+            category: Category::Compressed,
+            format: w.name(),
+            detail: None,
+        }),
+        (k, None) => k,
+    };
+    if let Some(inner) = container::detect(&plain, len as u64) {
+        let kind = match inner {
+            Kind::Pack => pack_head(&plain, len).map(|p| pack_file_kind(&p)),
+            _ => detect_bytes("", head, tail, len as u64),
+        }
+        .unwrap_or(FileKind {
+            category: Category::Archive,
+            format: known_format(inner.name()).unwrap_or("Pack"),
+            detail: None,
+        });
+        return Inside {
+            kind: mark(Some(kind)),
+            inner: Some((inner, plain.into_owned())),
+        };
+    }
+    let kind = if holder == Kind::Pack && wrap.is_none() {
+        let last = &plain[len.saturating_sub(padding + TAIL)..];
+        member_kind(head, last, len, padding)
+    } else {
+        detect_bytes("", head, tail, len as u64)
+    };
+    Inside {
+        kind: mark(kind),
+        inner: None,
+    }
+}
+
+/// A walk of the kind pass into containers held in memory.
+struct Pass<'a> {
+    r: &'a mut Reader,
+    nested: &'a mut Nested,
+    cancel: &'a Cancel,
+    /// Members left unknown past a limit.
+    limited: usize,
+}
+
+impl Pass<'_> {
+    /// Records the members of the `kind` container `at` (`level` segments deep), whose plain
+    /// bytes are `plain`, and of every container below it.
+    fn nest(
+        &mut self,
+        kind: Kind,
+        plain: &[u8],
+        at: &str,
+        level: usize,
+        held: u64,
+    ) -> Result<usize> {
+        let n = plain.len() as u64;
+        let Ok(list) = container::list(kind, &mut Cursor::new(plain), n) else {
+            self.nested.insert(
+                at.to_string(),
+                ContainerKinds {
+                    kind,
+                    members: Vec::new(),
+                },
+            );
+            return Ok(0);
+        };
+        let padding = container::padding(kind, &list);
+        self.members(kind, padding, &list, at, level, held, &mut |m, _| {
+            plain
+                .get(m.range.start as usize..m.range.end as usize)
+                .map(<[u8]>::to_vec)
+        })
+    }
+
+    /// Records the members `list` of the `kind` container `at` (`level` segments deep), each
+    /// read by `read`; how many are empty slots.
+    #[allow(clippy::too_many_arguments)]
+    fn members(
+        &mut self,
+        kind: Kind,
+        padding: usize,
+        list: &[Member],
+        at: &str,
+        level: usize,
+        held: u64,
+        read: &mut dyn FnMut(&Member, &mut Reader) -> Option<Vec<u8>>,
+    ) -> Result<usize> {
+        let shown: Vec<&Member> = list.iter().filter(|m| m.is_addressable()).collect();
+        let listed = shown.len() <= self.r.members;
+        if listed {
+            self.r.members -= shown.len();
+        } else {
+            self.r.hit = true;
+        }
+        let mut slots = Vec::with_capacity(shown.len());
+        for m in shown {
+            if self.cancel.is_cancelled() {
+                bail!("cancelled");
+            }
+            let here = format!("{at}{}{}", address::JOIN, m.segment);
+            let kind_here = if m.is_empty() {
+                Some(FileKind::empty())
+            } else if !listed || self.r.hit || m.len() > members::MAX_MEMBER {
+                self.limited += 1;
+                None
+            } else {
+                match read(m, self.r) {
+                    None => {
+                        self.limited += usize::from(self.r.hit);
+                        None
+                    }
+                    Some(stored) => {
+                        let inside = stored_kind(kind, padding, &stored, held);
+                        drop(stored);
+                        match inside.inner {
+                            Some((inner, plain)) if level + 1 < MAX_DEPTH => {
+                                let more = held + plain.len() as u64;
+                                let empty = self.nest(inner, &plain, &here, level + 1, more)?;
+                                inside.kind.map(|k| count_empty(k, empty))
+                            }
+                            _ => inside.kind,
+                        }
+                    }
+                }
+            };
+            slots.push(Slot {
+                segment: m.segment.clone(),
+                size: m.len(),
+                kind: settled(kind_here, m.len()),
+            });
+        }
+        let empty = slots
+            .iter()
+            .filter(|s| {
+                s.kind
+                    .as_ref()
+                    .is_some_and(|k| k.category == Category::Empty)
+            })
+            .count();
+        self.nested.insert(
+            at.to_string(),
+            ContainerKinds {
+                kind,
+                members: slots,
+            },
+        );
+        Ok(empty)
+    }
 }
 
 /// Reads the archive within the limits; once one is reached, `hit` stays set.
@@ -372,6 +957,16 @@ impl Reader {
         let mut out = vec![0; n];
         self.f.read_exact(&mut out)?;
         Ok(out)
+    }
+
+    /// Takes `n` bytes read from elsewhere off the read limit; false (and `hit` set) past it.
+    fn spend(&mut self, n: u64) -> bool {
+        if self.hit || n > self.left {
+            self.hit = true;
+            return false;
+        }
+        self.left -= n;
+        true
     }
 }
 
@@ -548,7 +1143,12 @@ fn lz_kind(
     };
     if let Some(p) = pack_head(&plain, size) {
         let view = unpacked(r, at, len, claim, PACK_VIEW)?.unwrap_or(plain);
+        let padding = pack_padding(&p);
         let mut kind = pack_kind(r, &p, |m| {
+            // a member unpacked whole is judged as the members walk judges it
+            if m.end <= view.len() {
+                return stored_kind(Kind::Pack, padding, &view[m.clone()], 0).kind;
+            }
             let end = m.end.min(view.len());
             let head = &view[m.start.min(end)..end.min(m.start.saturating_add(HEAD))];
             let last = if m.end <= view.len() {
@@ -587,10 +1187,23 @@ fn raw_pack(r: &mut Reader, at: u64, p: &Pack) -> std::io::Result<SubKind> {
         return Ok(kind);
     }
     let mut members = Vec::with_capacity(p.members.len());
+    let padding = pack_padding(p);
     for m in &p.members {
         let size = m.len();
         let found = (|| -> std::io::Result<Option<FileKind>> {
             let head = r.read(at + m.start as u64, size.min(PROBE))?;
+            // a small member, or one that may be packed, is read whole and judged as the
+            // members walk judges it
+            if size <= HEAD
+                || (wrap::by_type(&head).is_some() && size as u64 <= members::MAX_MEMBER)
+            {
+                let whole = if size <= head.len() {
+                    head
+                } else {
+                    r.read(at + m.start as u64, size)?
+                };
+                return Ok(stored_kind(Kind::Pack, padding, &whole, 0).kind);
+            }
             let head = grow(r, at + m.start as u64, size, head)?;
             let last = if size <= head.len() {
                 head[size.saturating_sub(align + TAIL)..].to_vec()
@@ -609,6 +1222,15 @@ fn raw_pack(r: &mut Reader, at: u64, p: &Pack) -> std::io::Result<SubKind> {
         kind: kind.kind,
         members,
     })
+}
+
+/// The padding a pack's members may carry, as [`container::padding`] measures it.
+fn pack_padding(p: &Pack) -> usize {
+    p.members
+        .iter()
+        .map(|m| 1usize << m.start.trailing_zeros().min(12))
+        .min()
+        .unwrap_or(0)
 }
 
 /// The alignment all member starts share (a power of two up to 0x1000), as the pack reader
@@ -654,15 +1276,7 @@ fn pack_kind(
     member: impl Fn(&std::ops::Range<usize>) -> Option<FileKind>,
 ) -> SubKind {
     let n = p.members.len();
-    let magic = String::from_utf8_lossy(&p.magic);
-    let kind = FileKind {
-        category: Category::Archive,
-        format: "Pack",
-        detail: Some(format!(
-            "{magic}, {n} {}",
-            if n == 1 { "member" } else { "members" }
-        )),
-    };
+    let kind = pack_file_kind(p);
     if n > r.members {
         r.hit = true;
         return known(kind);
@@ -679,6 +1293,20 @@ fn pack_kind(
     SubKind {
         kind: Some(kind),
         members,
+    }
+}
+
+/// A pack's kind: "Pack, AD, 3 members".
+fn pack_file_kind(p: &Pack) -> FileKind {
+    let n = p.members.len();
+    let magic = String::from_utf8_lossy(&p.magic);
+    FileKind {
+        category: Category::Archive,
+        format: "Pack",
+        detail: Some(format!(
+            "{magic}, {n} {}",
+            if n == 1 { "member" } else { "members" }
+        )),
     }
 }
 
@@ -717,8 +1345,31 @@ struct Cache {
     read_limit: u64,
     #[serde(default = "default_members")]
     member_limit: usize,
+    /// The rules of the nested records ([`NESTED_RULES`]); none in a cache from before them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    nested_rules: u32,
     #[serde(default)]
     sub: Vec<CachedSub>,
+    /// Every container below the top file (and a top file that is no GARC), by address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    nested: Vec<CachedContainer>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// A container's record: its address, its format and one segment and member line (as
+/// [`member_line`]) per member. No field is called `size`: the archive crate finds the top
+/// file's key by that name ([`members::cache_key`]).
+#[derive(Serialize, Deserialize)]
+struct CachedContainer {
+    address: String,
+    container: String,
+    #[serde(default)]
+    segment: Vec<String>,
+    #[serde(default)]
+    member: Vec<String>,
 }
 
 fn default_read() -> u64 {
@@ -860,8 +1511,60 @@ fn decode(text: &str, key: Key, g: &Garc) -> Option<ArchiveKinds> {
     (records.next().is_none() && kinds.fits(g)).then_some(kinds)
 }
 
-/// The cache text of `kinds`, made for `key`.
-fn encode(key: Key, kinds: &ArchiveKinds) -> Result<String> {
+/// The nested records a cache text holds, when it was made for `key` with these rules.
+struct NestedRead {
+    containers: Nested,
+    /// The limits and the count they left unknown, of a top file that is no GARC.
+    kinds: ArchiveKinds,
+}
+
+fn decode_nested(text: &str, key: Key) -> Option<NestedRead> {
+    let cache: Cache = toml::from_str(text).ok()?;
+    if cache.nested_rules != NESTED_RULES || (cache.size, cache.modified, cache.nanos) != key {
+        return None;
+    }
+    let listed: usize = cache.nested.iter().map(|c| c.member.len()).sum();
+    if listed > Limits::default().members {
+        return None;
+    }
+    let mut containers = Nested::new();
+    for c in cache.nested {
+        let kind = [Kind::Garc, Kind::Pack, Kind::Sarc, Kind::Narc, Kind::Darc]
+            .into_iter()
+            .find(|k| k.name() == c.container)?;
+        if c.segment.len() != c.member.len() {
+            return None;
+        }
+        let members = c
+            .segment
+            .into_iter()
+            .zip(&c.member)
+            .map(|(segment, line)| {
+                let m = member_back(line)?;
+                Some(Slot {
+                    segment,
+                    size: m.size,
+                    kind: settled(m.kind, m.size),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        containers.insert(c.address, ContainerKinds { kind, members });
+    }
+    Some(NestedRead {
+        containers,
+        kinds: ArchiveKinds {
+            entries: Vec::new(),
+            limited: cache.limited,
+            limits: Limits {
+                read: cache.read_limit,
+                members: cache.member_limit,
+            },
+        },
+    })
+}
+
+/// The cache text of `kinds` and `nested`, made for `key`.
+fn encode(key: Key, kinds: &ArchiveKinds, nested: &Nested) -> Result<String> {
     let mut sub = Vec::new();
     for (e, subs) in kinds.entries.iter().enumerate() {
         for (s, k) in subs.iter().enumerate() {
@@ -881,7 +1584,26 @@ fn encode(key: Key, kinds: &ArchiveKinds) -> Result<String> {
         limited: kinds.limited,
         read_limit: kinds.limits.read,
         member_limit: kinds.limits.members,
+        nested_rules: NESTED_RULES,
         sub,
+        nested: nested
+            .iter()
+            .map(|(address, c)| CachedContainer {
+                address: address.clone(),
+                container: c.kind.name().to_string(),
+                segment: c.members.iter().map(|m| m.segment.clone()).collect(),
+                member: c
+                    .members
+                    .iter()
+                    .map(|m| {
+                        member_line(&MemberKind {
+                            size: m.size,
+                            kind: m.kind.clone(),
+                        })
+                    })
+                    .collect(),
+            })
+            .collect(),
     };
     Ok(toml::to_string(&cache)?)
 }
@@ -904,9 +1626,9 @@ fn inside(root: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn store(root: &Path, path: &str, key: Key, kinds: &ArchiveKinds) -> Result<()> {
+fn store(root: &Path, path: &str, key: Key, kinds: &ArchiveKinds, nested: &Nested) -> Result<()> {
     let target = cache_path(root, path).context("not a project path")?;
-    let text = encode(key, kinds)?;
+    let text = encode(key, kinds, nested)?;
     let dir = target.parent().context("no parent")?;
     inside(root, dir)?;
     std::fs::create_dir_all(dir)?;
@@ -1416,7 +2138,10 @@ mod tests {
         )));
         // the limits used are kept in the cache
         let key = key(&file).unwrap();
-        assert_eq!(decode(&encode(key, &k).unwrap(), key, &g).unwrap(), k);
+        assert_eq!(
+            decode(&encode(key, &k, &Nested::new()).unwrap(), key, &g).unwrap(),
+            k
+        );
         assert!(k.entries[49][0].kind.is_none());
         // the default limits grow with the archive, never below 256 MiB
         assert_eq!(Limits::of(&g).read, 256 << 20);
@@ -1659,7 +2384,7 @@ mod tests {
     #[test]
     fn the_archive_crate_reads_the_cache_key() {
         let kinds = ArchiveKinds::default();
-        let text = encode((12, 34, 56), &kinds).unwrap();
+        let text = encode((12, 34, 56), &kinds, &Nested::new()).unwrap();
         assert_eq!(
             citrustool_archive::members::cache_key(&text),
             Some((12, 34, 56))
@@ -1911,6 +2636,175 @@ mod tests {
         assert!(node.children.iter().all(|c| c.kind.is_none()));
         assert_eq!(nodes(GARC, &g, None), node.children);
     }
+
+    fn describe(tree: &[FileNode], path: &str) -> Option<String> {
+        find(tree, path)
+            .unwrap_or_else(|| panic!("no {path}"))
+            .kind
+            .as_ref()
+            .map(FileKind::describe)
+    }
+
+    #[test]
+    fn pack_members_unpack_as_the_members_walk_does() {
+        use citrustool_archive::testing::narc_bytes;
+        // an LZ11 member of a 0x80-aligned pack carries zero padding past its stream
+        let packed = lz11::compress(&msbt());
+        let pack = pack_bytes(b"AD", 0x80, &[&packed, &cstm()]);
+        let garc = garc_bytes(0x0400, 4, &[one(pack.clone()), one(lz11::compress(&pack))]);
+        let (_f, project) = project_with(&garc);
+        archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+        let t = tree(&project);
+        for e in ["0000", "0001"] {
+            let at = format!("{GARC}::{e}::0");
+            assert_eq!(describe(&t, &at).unwrap(), "MSBT, LZ11", "{e}");
+            assert_eq!(
+                citrustool_archive::members::read(&project, &at).unwrap(),
+                msbt()
+            );
+        }
+        // a NARC member with the Camelot header is of an unknown codec, nowhere else
+        let mut camelot = vec![0x60, 0x40, 0, 0];
+        camelot.extend([0x33; 0x20]);
+        let narc = narc_bytes(false, false, 4, &[("a", &camelot)]);
+        let n = "0000/romfs/c.narc";
+        std::fs::write(project.join(n), &narc).unwrap();
+        archive_kinds(&project, n, &Cancel::default()).unwrap();
+        let t = tree(&project);
+        assert_eq!(
+            find(&t, &format!("{n}::0")).unwrap().kind,
+            Some(FileKind::unknown_codec())
+        );
+        assert_eq!(detect_bytes("", &camelot, &[], camelot.len() as u64), None);
+    }
+
+    #[test]
+    fn nested_tree_three_levels() {
+        use citrustool_archive::testing::{narc_bytes, sarc_bytes};
+        let pack = pack_bytes(b"PK", 4, &[&msbt(), &cstm()]);
+        let sarc = sarc_bytes(false, 4, &[("p.bin", &pack), ("x.bcstm", &cstm())]);
+        let garc = garc_bytes(0x0400, 4, &[one(lz11::compress(&sarc)), one(cstm())]);
+        let (_f, project) = project_with(&garc);
+        let entry = format!("{GARC}::0000");
+        assert!(find(&tree(&project), &entry).unwrap().children.is_empty());
+        archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+        let t = tree(&project);
+        assert_eq!(describe(&t, &entry).unwrap(), "SARC, 2 files, LZ11");
+        let pack_at = format!("{entry}::p.bin");
+        assert_eq!(describe(&t, &pack_at).unwrap(), "Pack, PK, 2 members");
+        assert_eq!(describe(&t, &format!("{pack_at}::0")).unwrap(), "MSBT");
+        assert_eq!(describe(&t, &format!("{pack_at}::1")).unwrap(), "BCSTM");
+        assert_eq!(describe(&t, &format!("{entry}::x.bcstm")).unwrap(), "BCSTM");
+        // a loose NARC lists its members from its tables at once, the nested ones once read
+        let inner = sarc_bytes(false, 4, &[("t.bcstm", &cstm())]);
+        let narc = narc_bytes(false, true, 4, &[("d/s.sarc", &inner), ("m.msbt", &msbt())]);
+        let n = "0000/romfs/n.narc";
+        std::fs::write(project.join(n), narc).unwrap();
+        let t = tree(&project);
+        let s = format!("{n}::d/s.sarc");
+        assert!(find(&t, &s).unwrap().children.is_empty());
+        archive_kinds(&project, n, &Cancel::default()).unwrap();
+        let t = tree(&project);
+        assert_eq!(describe(&t, &s).unwrap(), "SARC, 1 file");
+        assert_eq!(describe(&t, &format!("{s}::t.bcstm")).unwrap(), "BCSTM");
+        assert_eq!(describe(&t, &format!("{n}::m.msbt")).unwrap(), "MSBT");
+    }
+
+    #[test]
+    fn kinds_cached_for_nested() {
+        use citrustool_archive::testing::sarc_bytes;
+        let sarc = sarc_bytes(false, 4, &[("a.bcstm", &cstm())]);
+        let garc = garc_bytes(0x0400, 4, &[one(sarc.clone()), one(lz11::compress(&sarc))]);
+        let (_f, project) = project_with(&garc);
+        let file = project.join(GARC);
+        let read = archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+        assert!(read.not_cached.is_none());
+        let text =
+            std::fs::read_to_string(project.join(KINDS).join(format!("{GARC}.toml"))).unwrap();
+        assert!(text.contains(&format!("\"{GARC}::0001\"")), "{text}");
+        // the archive crate still finds the top file's key in it
+        assert_eq!(
+            citrustool_archive::members::cache_key(&text),
+            Some(key(&file).unwrap())
+        );
+        // the tree takes them from the cache alone
+        let at = |e: &str| format!("{GARC}::{e}::a.bcstm");
+        let t = tree(&project);
+        for e in ["0000", "0001"] {
+            assert_eq!(describe(&t, &at(e)).unwrap(), "BCSTM");
+        }
+        // a write of one entry drops its nested kinds and keeps the others'
+        let was = kinds_key(&project, GARC).unwrap();
+        let grown = sarc_bytes(false, 4, &[("a.bcstm", &cstm()), ("b.msbt", &msbt())]);
+        citrustool_archive::members::write(&project, &format!("{GARC}::0000"), &grown).unwrap();
+        assert!(kinds_after_write(&project, GARC, was, &[(0, 0)]).unwrap());
+        let t = tree(&project);
+        assert!(
+            find(&t, &format!("{GARC}::0000"))
+                .unwrap()
+                .children
+                .is_empty()
+        );
+        assert_eq!(describe(&t, &at("0001")).unwrap(), "BCSTM");
+        archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+        let t = tree(&project);
+        assert_eq!(
+            describe(&t, &format!("{GARC}::0000::b.msbt")).unwrap(),
+            "MSBT"
+        );
+        // the top file's key keys them: another state of the file has none
+        let f = std::fs::File::options().write(true).open(&file).unwrap();
+        f.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(7))
+            .unwrap();
+        drop(f);
+        let t = tree(&project);
+        assert!(
+            find(&t, &format!("{GARC}::0001"))
+                .unwrap()
+                .children
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn old_kind_cache_still_read() {
+        use citrustool_archive::testing::sarc_bytes;
+        let sarc = sarc_bytes(false, 4, &[("a.bcstm", &cstm())]);
+        let garc = garc_bytes(0x0400, 4, &[one(sarc), one(cstm())]);
+        let (_f, project) = project_with(&garc);
+        let (size, modified, nanos) = key(&project.join(GARC)).unwrap();
+        // as the version before nested containers wrote it; entry 1 claims a kind its bytes
+        // do not have, so only a cache read gives it
+        let old = format!(
+            "rules = 4\nsize = {size}\nmodified = {modified}\nnanos = {nanos}\n\
+             limited = 0\nread_limit = 268435456\nmember_limit = 1000000\n\n\
+             [[sub]]\nentry = 0\nsub = 0\n\n[sub.kind]\ncategory = \"Archive\"\n\
+             format = \"SARC\"\ndetail = \"1 file\"\n\n\
+             [[sub]]\nentry = 1\nsub = 0\n\n[sub.kind]\ncategory = \"Model\"\n\
+             format = \"CGFX\"\n"
+        );
+        let cache = project.join(KINDS).join(format!("{GARC}.toml"));
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, old).unwrap();
+        let t = tree(&project);
+        assert_eq!(describe(&t, &format!("{GARC}::0001")).unwrap(), "CGFX");
+        assert_eq!(
+            describe(&t, &format!("{GARC}::0000")).unwrap(),
+            "SARC, 1 file"
+        );
+        // the kinds pass keeps it and only adds what it lacks: the SARC's members
+        let read = archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+        assert_eq!(
+            read.kinds.entries[1][0].kind.as_ref().unwrap().format,
+            "CGFX"
+        );
+        let t = tree(&project);
+        assert_eq!(describe(&t, &format!("{GARC}::0001")).unwrap(), "CGFX");
+        assert_eq!(
+            describe(&t, &format!("{GARC}::0000::a.bcstm")).unwrap(),
+            "BCSTM"
+        );
+    }
 }
 
 /// The real check: every GARC of the project in `CITRUSTOOL_GARC_PROJECT`, read only (no cache
@@ -1955,7 +2849,7 @@ mod real {
                 }
             }
             texts.push((
-                encode(key(&file).unwrap(), &kinds).unwrap(),
+                encode(key(&file).unwrap(), &kinds, &Nested::new()).unwrap(),
                 key(&file).unwrap(),
                 t,
             ));

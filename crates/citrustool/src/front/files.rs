@@ -122,8 +122,8 @@ pub fn file_tree_until(project: &LoadedProject, cancel: &Cancel) -> Vec<FileNode
     tree
 }
 
-/// Puts each GARC's entries below it (from its tables and the kind cache; no entry is read
-/// unless the archive has a kept original to compare with).
+/// Puts each container's members below it, at every depth the kind cache knows (from its
+/// tables and the cache; no member is read unless the file has a kept original to compare with).
 fn attach_archives(root: &std::path::Path, nodes: &mut [FileNode], cancel: &Cancel) {
     for node in nodes {
         if cancel.is_cancelled() {
@@ -131,7 +131,7 @@ fn attach_archives(root: &std::path::Path, nodes: &mut [FileNode], cancel: &Canc
         }
         if node.dir {
             attach_archives(root, &mut node.children, cancel);
-        } else if is_garc(node) && node.state != FileState::Removed {
+        } else if is_container(node) && node.state != FileState::Removed {
             let children = crate::front::archives::children(root, &node.path);
             set_entries(node, children);
             crate::front::archives::mark_changed_until(
@@ -173,6 +173,16 @@ pub fn hide_empty(tree: Vec<FileNode>) -> Vec<FileNode> {
 /// Whether `node` is a GARC archive (its entries are its children).
 pub fn is_garc(node: &FileNode) -> bool {
     !node.dir && node.kind.as_ref().is_some_and(|k| k.format == "GARC")
+}
+
+/// Whether `node` is a container whose members are its children: a GARC, a pack, a SARC, a NARC
+/// or a DARC, plain or packed.
+pub fn is_container(node: &FileNode) -> bool {
+    !node.dir
+        && node
+            .kind
+            .as_ref()
+            .is_some_and(|k| matches!(k.format, "GARC" | "Pack" | "SARC" | "NARC" | "DARC"))
 }
 
 /// A file of the tree before it is one: path, state, size, kind.

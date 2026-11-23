@@ -8,7 +8,7 @@ use citrus_core::project::LoadedProject;
 
 use crate::front::archives::{expand, is_empty};
 use crate::front::files::{
-    FileNode, FileState, file_tree, flatten_all, is_garc, text_classes, word,
+    FileNode, FileState, file_tree, flatten_all, is_container, text_classes, word,
 };
 use crate::front::kinds::Category;
 use crate::front::text::count;
@@ -81,19 +81,20 @@ struct Notes {
     uncached: usize,
 }
 
-/// Reads the kinds of every GARC's entries (or drops the entries when `archives` is off); an
-/// archive whose entries do not read keeps what its tables gave and is named in the notes.
+/// Reads the kinds of every container's members, at every depth (or drops the members when
+/// `archives` is off); a container whose members do not read keeps what its tables gave and is
+/// named in the notes.
 fn open_archives(dir: &Path, nodes: &mut [FileNode], archives: bool, notes: &mut Notes) {
     for node in nodes {
         if node.dir {
             open_archives(dir, &mut node.children, archives, notes);
         } else if !archives {
             node.children.clear();
-        } else if is_garc(node) && node.state != FileState::Removed {
+        } else if is_container(node) && node.state != FileState::Removed {
             match expand(dir, &node.path, &Cancel::default()) {
                 Ok((children, read)) => {
-                    node.children = children;
-                    notes.problems.extend(read.kinds.problem(&node.path));
+                    crate::front::files::set_entries(node, children);
+                    notes.problems.extend(read.problem(&node.path));
                     if let Some(why) = read.not_cached {
                         notes.uncached += 1;
                         notes.not_cached.get_or_insert(why);
@@ -187,6 +188,32 @@ mod tests {
             skipped.contains("0000/romfs/a/0/1  GARC, 2 entries, new\n"),
             "{skipped}"
         );
+    }
+
+    #[test]
+    fn sarc_lists_in_files() {
+        use citrustool_archive::testing::sarc_bytes;
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let mut msbt = b"MsgStdBn".to_vec();
+        msbt.extend([0u8; 24]);
+        let sarc = sarc_bytes(false, 4, &[("msg/a.msbt", &msbt), ("b.bcstm", b"CSTM----")]);
+        std::fs::write(project.join("0000/romfs/s.sarc"), &sarc).unwrap();
+        // a Yaz0-packed SARC opens straight as a folder
+        let szs = citrustool_archive::yaz0::compress(&sarc);
+        std::fs::write(project.join("0000/romfs/s.szs"), szs).unwrap();
+        let all = list_files(&project, None, false, true).unwrap();
+        for file in ["s.sarc", "s.szs"] {
+            assert!(
+                all.contains(&format!("Sound        0000/romfs/{file}::b.bcstm  BCSTM\n")),
+                "{all}"
+            );
+            assert!(
+                all.contains(&format!(" 0000/romfs/{file}::msg/a.msbt  MSBT\n")),
+                "{all}"
+            );
+        }
+        assert!(all.contains(", 4 archive entries\n"), "{all}");
     }
 
     #[test]

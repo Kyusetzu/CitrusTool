@@ -463,7 +463,10 @@ pub fn search_hits(state: &GuiState, query: &str) -> Vec<Hit> {
 /// The entry of an archive of `view` that `query` (lower case) names by address: the part before
 /// `::` is the end of the archive's path, the rest its entry (and member) as numbers.
 fn entry_by_address(view: &FilesView, query: &str) -> Option<String> {
-    let (file, rest) = query.split_once("::")?;
+    let file = citrustool_archive::address::top(query);
+    let rest = query
+        .strip_prefix(file)?
+        .strip_prefix(citrustool_archive::address::JOIN)?;
     if file.is_empty() {
         return None;
     }
@@ -1315,11 +1318,12 @@ impl GuiState {
             return true;
         };
         pane.leave = Some(file.clone());
-        let shown = match file.split_once(citrustool_text::project::IN_ARCHIVE) {
-            Some((archive, _)) => {
+        let shown = match citrustool_archive::address::parent(&file) {
+            Some(archive) => {
+                let archive = archive.to_string();
                 pane.member = Some(file.clone());
                 pane.archive_text = true;
-                archive.to_string()
+                archive
             }
             None => file,
         };

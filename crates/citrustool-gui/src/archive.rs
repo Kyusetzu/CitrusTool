@@ -64,7 +64,7 @@ pub fn read_entries(
     }
     // a cache that could not be written (a read-only project) is no problem of the entries:
     // the next unfold reads them again
-    let problem = read.kinds.problem(path);
+    let problem = read.problem(path);
     let key = read
         .not_cached
         .is_none()
@@ -244,10 +244,7 @@ pub fn read_again(
         let Some(node) = find_mut(tree, path) else {
             continue;
         };
-        let fresh = citrustool::front::archives::tables(&project.join(path))
-            .ok()
-            .and_then(|g| citrustool::front::archives::cached(project, path, &g));
-        if fresh.is_some() {
+        if citrustool::front::archives::fresh(project, path) {
             // the files read took the kinds and marked the changes
             done.insert(path.clone());
             if let Some(key) = kinds_key(project, path) {

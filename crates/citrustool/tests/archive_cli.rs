@@ -642,3 +642,169 @@ fn list_marks_empty_slots() {
             "0001                8 bytes  BCSTM\n",
         ));
 }
+
+/// A GARC three levels deep: entry 0 an LZ11-packed SARC holding a pack (`p.bin`) and a file in
+/// a folder, entry 1 plain, entry 2 an empty slot.
+fn nested_garc() -> Vec<u8> {
+    use citrustool_archive::testing::{pack_bytes, sarc_bytes};
+    let pack = pack_bytes(b"PC", 4, &[b"aaaa", b"bbbb"]);
+    let sarc = sarc_bytes(false, 4, &[("p.bin", &pack), ("x/y.bin", b"yyyy")]);
+    garc_bytes(
+        0x0400,
+        4,
+        &[
+            one(lz11::compress(&sarc)),
+            one(b"plain".to_vec()),
+            one(Vec::new()),
+        ],
+    )
+}
+
+fn member_of(root: &Path, address: &str) -> Vec<u8> {
+    citrustool_archive::members::read(root, address).unwrap()
+}
+
+#[test]
+fn archive_list_loose_pack() {
+    use citrustool_archive::testing::pack_bytes;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("x.bin");
+    let mut msbt = b"MsgStdBn".to_vec();
+    msbt.extend([0u8; 24]);
+    std::fs::write(&file, pack_bytes(b"PK", 4, &[&msbt, b""])).unwrap();
+    let empty = format!("{:<10} {:>10} bytes  Empty\n", "1", 0);
+    run(&[Path::new("list"), &file])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("Container: pack\n"))
+        .stdout(predicate::str::contains(format!(
+            "{:<10} {:>10} bytes  MSBT\n",
+            "0", 32
+        )))
+        .stdout(predicate::str::contains(empty))
+        .stdout(predicate::str::ends_with("1 file, 1 empty\n"));
+}
+
+#[test]
+fn archive_extract_nested_and_build_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("n.garc");
+    std::fs::write(&file, nested_garc()).unwrap();
+    let out = dir.path().join("out");
+    run(&[
+        Path::new("extract"),
+        &file,
+        Path::new("-o"),
+        &out,
+        Path::new("--nested"),
+    ])
+    .assert()
+    .success();
+    let read = |p: &str| std::fs::read(out.join(p)).unwrap();
+    assert_eq!(&read("0000")[..4], b"SARC", "unpacked");
+    assert_eq!(read("0000.members/x/y.bin"), b"yyyy");
+    assert_eq!(read("0000.members/p.bin.members/1"), b"bbbb");
+    assert_eq!(read("0001"), b"plain");
+    assert_eq!(read("0002"), b"", "an empty slot as a zero-byte file");
+    let built = dir.path().join("b.garc");
+    run(&[Path::new("build"), &out, &file, Path::new("-o"), &built])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Changed 0 files"));
+    assert_eq!(std::fs::read(&built).unwrap(), nested_garc());
+    // a change three levels down goes back through every level
+    std::fs::write(out.join("0000.members/p.bin.members/1"), b"BBBB").unwrap();
+    let changed = dir.path().join("c.garc");
+    run(&[Path::new("build"), &out, &file, Path::new("-o"), &changed])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("0000::p.bin::1"));
+    let root = dir.path();
+    assert_eq!(member_of(root, "c.garc::0000::p.bin::1"), b"BBBB");
+    assert_eq!(member_of(root, "c.garc::0000::p.bin::0"), b"aaaa");
+    assert_eq!(member_of(root, "c.garc::0000::x/y.bin"), b"yyyy");
+    assert_eq!(member_of(root, "c.garc::0001"), b"plain");
+    // the folder follows the archive: built again, nothing changes
+    let again = dir.path().join("d.garc");
+    run(&[Path::new("build"), &out, &changed, Path::new("-o"), &again])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Changed 0 files"));
+    assert_eq!(
+        std::fs::read(&again).unwrap(),
+        std::fs::read(&changed).unwrap()
+    );
+}
+
+#[test]
+fn archive_replace_deep_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("n.garc");
+    std::fs::write(&file, nested_garc()).unwrap();
+    let new = dir.path().join("new.bin");
+    std::fs::write(&new, b"NEW!").unwrap();
+    let out = dir.path().join("r.garc");
+    run(&[
+        Path::new("replace"),
+        &file,
+        Path::new("0000::p.bin::1"),
+        &new,
+        Path::new("-o"),
+        &out,
+    ])
+    .assert()
+    .success();
+    let root = dir.path();
+    assert_eq!(member_of(root, "r.garc::0000::p.bin::1"), b"NEW!");
+    assert_eq!(member_of(root, "r.garc::0000::p.bin::0"), b"aaaa");
+    assert_eq!(member_of(root, "r.garc::0000::x/y.bin"), b"yyyy");
+    // the container itself may be named as a member address, for list as for replace
+    run(&[
+        Path::new("list"),
+        Path::new(&format!("{}::0000::p.bin", out.display())),
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::starts_with("Container: pack\n"))
+    .stdout(predicate::str::ends_with("2 files\n"));
+    let other = dir.path().join("s.garc");
+    run(&[
+        Path::new("replace"),
+        Path::new(&format!("{}::0000", out.display())),
+        Path::new("x/y.bin"),
+        &new,
+        Path::new("-o"),
+        &other,
+    ])
+    .assert()
+    .success();
+    assert_eq!(member_of(root, "s.garc::0000::x/y.bin"), b"NEW!");
+    assert_eq!(member_of(root, "s.garc::0000::p.bin::1"), b"NEW!");
+    assert_eq!(std::fs::read(&file).unwrap(), nested_garc(), "untouched");
+}
+
+#[test]
+fn no_container_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("x.bin");
+    std::fs::write(&file, b"not an archive at all, just text").unwrap();
+    let message = "no container found (GARC, pack, SARC, NARC or DARC)";
+    run(&[Path::new("list"), &file])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(message));
+    let garc = dir.path().join("n.garc");
+    std::fs::write(&garc, nested_garc()).unwrap();
+    run(&[
+        Path::new("list"),
+        Path::new(&format!("{}::0001", garc.display())),
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains(message));
+    let out = dir.path().join("out");
+    run(&[Path::new("extract"), &file, Path::new("-o"), &out])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(message));
+}

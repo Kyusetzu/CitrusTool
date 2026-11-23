@@ -371,9 +371,11 @@ pub(super) fn archive_pane(
         .max_height(120.0)
         .show(ui, |ui| {
             for member in members {
+                let top = citrustool_archive::address::top(member);
                 let name = member
-                    .split_once(citrustool_text::project::IN_ARCHIVE)
-                    .map_or(member.as_str(), |(_, m)| m);
+                    .strip_prefix(top)
+                    .and_then(|m| m.strip_prefix(citrustool_text::project::IN_ARCHIVE))
+                    .unwrap_or(member.as_str());
                 if ui
                     .selectable_label(current.as_ref() == Some(member), name)
                     .clicked()

@@ -136,7 +136,7 @@ enum Command {
         /// Only files changed since unpacking
         #[arg(long)]
         changed: bool,
-        /// Leave out the entries of GARC archives (their kinds are read and cached otherwise)
+        /// Leave out the members of containers (their kinds are read and cached otherwise)
         #[arg(long)]
         no_archives: bool,
     },
@@ -223,7 +223,7 @@ enum Command {
     /// Game textures (CitrusTool-Texture): list, export as PNG, import changed PNGs, restore
     #[command(subcommand)]
     Texture(TextureCommand),
-    /// Files inside a GARC archive: list, extract, replace, build back
+    /// Files inside a container (GARC, pack, SARC, NARC, DARC): list, extract, replace, build back
     #[command(subcommand)]
     Archive(ArchiveCommand),
     /// Music and sound effects (CitrusTool-Audio): list, export as WAV, import, replace, restore
@@ -261,36 +261,36 @@ impl MessageArgs {
 
 #[derive(Subcommand)]
 enum ArchiveCommand {
-    /// List the files of an archive: size, kind and LZ11 mark; a pack's members below it
+    /// List the files of a container: size, kind and packing; nested containers' members below them
     List {
-        /// The GARC: a loose file, or with --project a path inside the project
+        /// The container: a loose file, or with --project a path inside the project; a member as FILE::0012
         #[arg(value_name = "FILE")]
         file: PathBuf,
         /// The project FILE lies in
         #[arg(long, value_name = "DIR")]
         project: Option<PathBuf>,
     },
-    /// Write every file of an archive to a new folder as plain bytes (LZ11 unpacked)
+    /// Write every file of a container to a new folder as plain bytes (LZ10, LZ11, Yaz0 unpacked)
     Extract {
-        /// The GARC: a loose file, or with --project a path inside the project
+        /// The container: a loose file, or with --project a path inside the project; a member as FILE::0012
         #[arg(value_name = "FILE")]
         file: PathBuf,
         /// The new or empty folder to write to
         #[arg(short, long, value_name = "DIR")]
         output: PathBuf,
-        /// Also write a pack's members to `<name>.members/<n>`
-        #[arg(long)]
-        packs: bool,
+        /// Also write the members of every container inside to `<name>.members/`, at every level
+        #[arg(long, alias = "packs")]
+        nested: bool,
         /// The project FILE lies in
         #[arg(long, value_name = "DIR")]
         project: Option<PathBuf>,
     },
-    /// Replace one file (0012, 0012.1 or 0012::3) with the bytes of NEW
+    /// Replace one file (0012, 0012.1, 0012::3 or a member's name) with the bytes of NEW
     Replace {
-        /// The GARC: a loose file, or with --project a path inside the project
+        /// The container: a loose file, or with --project a path inside the project; a member as FILE::0012
         #[arg(value_name = "FILE")]
         file: PathBuf,
-        /// Entry, optional sub-file and optional pack member: 0012, 0012.1, 0012::3
+        /// The member below FILE, one segment per level: 0012, 0012.1, 0012::3, 0012::a/b.bin
         #[arg(value_name = "ADDRESS")]
         address: String,
         /// The file with the new bytes
@@ -306,12 +306,12 @@ enum ArchiveCommand {
         #[arg(long, value_name = "DIR")]
         project: Option<PathBuf>,
     },
-    /// Write the changes of a folder made by `extract` back into the archive
+    /// Write the changes of a folder made by `extract` back into the container
     Build {
         /// A folder made by extract
         #[arg(value_name = "DIR")]
         folder: PathBuf,
-        /// The GARC: a loose file, or with --project a path inside the project
+        /// The container: a loose file, or with --project a path inside the project; a member as FILE::0012
         #[arg(value_name = "FILE")]
         file: PathBuf,
         /// Show what would change, write nothing
@@ -1497,9 +1497,9 @@ fn run_archive(command: ArchiveCommand) -> anyhow::Result<()> {
         ArchiveCommand::Extract {
             file,
             output,
-            packs,
+            nested,
             project,
-        } => a::run_extract(&file, project.as_deref(), &output, packs),
+        } => a::run_extract(&file, project.as_deref(), &output, nested),
         ArchiveCommand::Replace {
             file,
             address,

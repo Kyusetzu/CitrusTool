@@ -73,7 +73,7 @@ pub(super) fn sync_text(ui: &Ui, state: &mut GuiState, project: &std::path::Path
         let garc_entry = crate::archive::written_in(&view.archives, &path).is_some();
         if garc_entry {
             view.selected = Some(path);
-        } else if let Some((archive, _)) = path.split_once(citrustool_text::project::IN_ARCHIVE) {
+        } else if let Some(archive) = citrustool_archive::address::parent(&path) {
             view.selected = Some(archive.to_string());
             pane.member = Some(path.clone());
             pane.archive_text = true;
@@ -748,7 +748,7 @@ pub(super) fn details(
 /// The file on disk that holds `path`: the file itself, or for an entry of an archive
 /// (`…::0012`) the archive.
 pub(super) fn on_disk_of(project: &std::path::Path, path: &str) -> std::path::PathBuf {
-    project.join(path.split_once("::").map_or(path, |(file, _)| file))
+    project.join(citrustool_archive::address::top(path))
 }
 
 /// The node at `path` in `tree`.

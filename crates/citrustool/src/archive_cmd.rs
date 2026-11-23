@@ -1,4 +1,6 @@
-//! `citrustool archive`: list, extract, replace and build the files inside a GARC archive.
+//! `citrustool archive`: list, extract, replace and build the files inside a container: a GARC,
+//! a pack, a SARC, a NARC or a DARC, a top file or a member of one at any depth
+//! (`file.garc::0012`).
 //!
 //! The archive is a path inside a project (`--project <dir>`, the path relative to it: the
 //! project's rules apply, the original is kept once and the kind cache stays right) or a loose
@@ -17,27 +19,41 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use citrus_core::output::Cancel;
+use citrustool_archive::container::{Kind, MAX_DEPTH};
 use citrustool_archive::members::{self, Keep, MAX_MEMBER};
-use citrustool_archive::read_sub;
 use citrustool_archive::wrap::{self, Wrap};
+use citrustool_archive::{address, read_sub};
 
-use crate::front::archive_folder::{
-    FolderImport, entry_names, file_to_folder, from_folder_keeping, to_folder,
-};
-use crate::front::archives::{archive_kinds, file_kinds};
-use crate::front::kinds::{Category, count_empty};
+use crate::front::archive_folder::{FolderImport, from_folder_keeping, loose_to_folder, to_folder};
+use crate::front::archives::{archive_kinds, kinds_uncached, nodes_of};
+use crate::front::files::FileNode;
 use crate::front::text::count;
 
 /// The name a loose file has inside its stand-in project.
 const STAGED: &str = "archive.garc";
 
-/// The archive to work on: a project's file, or a loose file staged as a one-file project.
+/// The archive to work on: a project's file, or a loose file staged as a one-file project; the
+/// container in it a member address names, if it names one.
 pub struct Target {
     root: PathBuf,
     path: String,
+    /// The members down to the container worked on (none for the top file itself).
+    segments: Vec<String>,
     /// The loose file (canonical), as the user named it for messages.
     loose: Option<(PathBuf, String)>,
     _stage: Option<tempfile::TempDir>,
+}
+
+/// The file a FILE argument names and the member address in it: `file.garc::0012::3` is the
+/// file and two segments. A file whose own name holds `::` stays whole.
+fn split_arg(file: &Path) -> (PathBuf, Vec<String>) {
+    if std::fs::symlink_metadata(file).is_ok() {
+        return (file.to_path_buf(), Vec::new());
+    }
+    match file.to_str().and_then(address::split) {
+        Some(p) if !p.segments.is_empty() => (PathBuf::from(p.file), p.segments),
+        _ => (file.to_path_buf(), Vec::new()),
+    }
 }
 
 /// A folder name for `path`'s parent, `.` when it has none.
@@ -52,21 +68,27 @@ impl Target {
     /// `output` is the file `replace` or `build` will write, if any: the stand-in goes beside it.
     pub fn open(file: &Path, project: Option<&Path>, output: Option<&Path>) -> Result<Target> {
         if let Some(root) = project {
-            let path = file
+            let text = file
                 .to_str()
                 .with_context(|| format!("{} is not valid text", file.display()))?;
-            if path.is_empty() {
-                bail!("{path} is no path inside the project");
+            let Some(p) = address::split(text) else {
+                bail!("{text} is no path inside the project");
+            };
+            if p.segments.len() >= MAX_DEPTH {
+                bail!("{text} is nested deeper than {MAX_DEPTH} levels");
             }
             // the rule every write through an archive's members follows, checked before any work
-            members::inside(root, path)?;
+            members::inside(root, &p.file)?;
             return Ok(Target {
                 root: root.to_path_buf(),
-                path: path.to_string(),
+                path: p.file,
+                segments: p.segments,
                 loose: None,
                 _stage: None,
             });
         }
+        let (file, segments) = split_arg(file);
+        let file = file.as_path();
         let shown = file.display().to_string();
         let real = std::fs::canonicalize(file).with_context(|| shown.clone())?;
         let beside = parent_of(output.unwrap_or(&real));
@@ -98,6 +120,7 @@ impl Target {
         Ok(Target {
             root: stage.path().to_path_buf(),
             path: STAGED.to_string(),
+            segments,
             loose: Some((real, shown)),
             _stage: Some(stage),
         })
@@ -110,6 +133,8 @@ impl Target {
         if project.is_some() {
             return Target::open(file, project, None);
         }
+        let (file, segments) = split_arg(file);
+        let file = file.as_path();
         let shown = file.display().to_string();
         let real = std::fs::canonicalize(file).with_context(|| shown.clone())?;
         if !real.is_file() {
@@ -120,8 +145,17 @@ impl Target {
             path: real
                 .file_name()
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+            segments,
             loose: Some((real, shown)),
             _stage: None,
+        })
+    }
+
+    /// The address of the container worked on.
+    fn container(&self) -> String {
+        address::join(&address::Path {
+            file: self.path.clone(),
+            segments: self.segments.clone(),
         })
     }
 
@@ -237,10 +271,15 @@ impl Target {
     }
 
     fn address(&self, address: &str) -> Result<String> {
-        let text = format!("{}::{}", self.path, address.trim_start_matches("::"));
-        match citrustool_archive::parse(&text) {
-            Some(_) => Ok(text),
-            None => bail!("{address} is no address (use 0012, 0012.1 or 0012::3)"),
+        let text = format!(
+            "{}{}{}",
+            self.container(),
+            address::JOIN,
+            address.trim_start_matches(address::JOIN)
+        );
+        match address::split(&text) {
+            Some(p) if p.segments.len() > self.segments.len() => Ok(text),
+            _ => bail!("{address} is no address (use 0012, 0012.1, 0012::3 or a member's name)"),
         }
     }
 }
@@ -250,62 +289,54 @@ fn print(text: String) -> Result<()> {
     Ok(())
 }
 
-/// One line per sub-file: its name, stored size, what it holds and whether it is LZ11-packed;
-/// a pack's members follow it. Then the count.
+/// The container found, then one line per member: its name, stored size, what it holds and
+/// whether it is packed; a nested container's members follow it, indented. Then the count.
 pub fn list_archive(target: &Target) -> Result<String> {
     list_inner(target).map_err(|e| target.explain(e))
 }
 
 fn list_inner(target: &Target) -> Result<String> {
-    let read = match target.in_place() {
-        Some(file) => file_kinds(file, &Cancel::default())?,
-        None => archive_kinds(&target.root, &target.path, &Cancel::default())?,
+    let at = target.container();
+    let read = if target.in_place().is_some() || !target.segments.is_empty() {
+        kinds_uncached(&target.root, &at, &Cancel::default())?
+    } else {
+        archive_kinds(&target.root, &target.path, &Cancel::default())?
     };
-    let full = target.root.join(&target.path);
-    let mut file = std::io::BufReader::new(std::fs::File::open(&full)?);
-    let mut out = String::new();
+    let kind = match (&read.garc, read.nested.get(&at)) {
+        (Some(_), _) => Kind::Garc,
+        (None, Some(c)) => c.kind,
+        (None, None) => bail!("{at}: no container found (GARC, pack, SARC, NARC or DARC)"),
+    };
+    let mut out = format!("Container: {}\n", kind.name());
+    let nodes = nodes_of(&at, &read);
+    // the plain-or-packed mark of a top GARC's sub-files whose kind is not known
+    let garc = read.garc.as_ref().filter(|_| target.segments.is_empty());
+    let mut file = std::io::BufReader::new(std::fs::File::open(target.root.join(&target.path))?);
     let (mut total, mut empty) = (0, 0);
-    for (name, (e, s)) in entry_names(&read.garc) {
-        let size = read.garc.sub(e, s).map_or(0, |sub| sub.length);
-        let kind = read.kinds.entries.get(e).and_then(|k| k.get(s));
-        let empty_members = kind.map_or(0, |k| {
-            k.members
-                .iter()
-                .filter(|m| {
-                    m.kind
-                        .as_ref()
-                        .is_some_and(|k| k.category == Category::Empty)
-                })
-                .count()
-        });
-        let what = kind
-            .and_then(|k| k.kind.clone())
-            .map(|k| count_empty(k, empty_members))
-            .map(|k| match &k.detail {
-                Some(d) => format!("{}, {d}", k.format),
-                None => k.format.to_string(),
-            })
-            .unwrap_or_else(|| "-".into());
+    for node in &nodes {
+        let size = node.size.unwrap_or(0);
+        let what = node
+            .kind
+            .as_ref()
+            .map_or_else(|| "-".into(), |k| k.describe());
         // a known kind carries the mark in its detail already; sub-files past the size every
         // tool refuses are not read just for the mark
-        let packed = if what.ends_with("LZ10") || what.ends_with("LZ11") || size > MAX_MEMBER {
-            String::new()
-        } else {
-            packing(&mut file, &read.garc, e, s)?
-                .map_or_else(String::new, |w| format!(", {}", w.name()))
+        let packed = match garc.zip(citrustool_archive::parse(&node.path)) {
+            Some((g, a))
+                if !(what.ends_with("LZ10") || what.ends_with("LZ11") || size > MAX_MEMBER) =>
+            {
+                packing(&mut file, g, a.entry, a.sub)?
+                    .map_or_else(String::new, |w| format!(", {}", w.name()))
+            }
+            _ => String::new(),
         };
+        let name = node
+            .path
+            .strip_prefix(&format!("{at}{}", address::JOIN))
+            .unwrap_or(&node.name);
         out.push_str(&format!("{name:<10} {size:>10} bytes  {what}{packed}\n"));
-        for (m, member) in kind.iter().flat_map(|k| k.members.iter()).enumerate() {
-            let what = member
-                .kind
-                .as_ref()
-                .map_or_else(|| "-".to_string(), |k| k.format.to_string());
-            out.push_str(&format!("  ::{m:<7} {:>10} bytes  {what}\n", member.size));
-        }
-        if kind
-            .and_then(|k| k.kind.as_ref())
-            .is_some_and(|k| k.category == Category::Empty)
-        {
+        member_lines(&node.path, &node.children, 1, &mut out);
+        if crate::front::archives::is_empty(node) {
             empty += 1;
         } else {
             total += 1;
@@ -316,10 +347,31 @@ fn list_inner(target: &Target) -> Result<String> {
         out.push_str(&format!(", {empty} empty"));
     }
     out.push('\n');
-    if let Some(problem) = read.kinds.problem(&target.path) {
+    if let Some(problem) = read.problem(&at) {
         out.push_str(&format!("{problem}\n"));
     }
     Ok(out)
+}
+
+/// The lines of a nested container's members (below the node `up`), `depth` levels in: the
+/// segment, the stored size and the format.
+fn member_lines(up: &str, nodes: &[FileNode], depth: usize, out: &mut String) {
+    for node in nodes {
+        let segment = node
+            .path
+            .strip_prefix(&format!("{up}{}", address::JOIN))
+            .unwrap_or(&node.name);
+        let what = node
+            .kind
+            .as_ref()
+            .map_or_else(|| "-".to_string(), |k| k.format.to_string());
+        let indent = "  ".repeat(depth);
+        out.push_str(&format!(
+            "{indent}::{segment:<7} {:>10} bytes  {what}\n",
+            node.size.unwrap_or(0)
+        ));
+        member_lines(&node.path, &node.children, depth + 1, out);
+    }
 }
 
 /// How the sub-file is packed, if it is: only its first byte is read, and the whole sub-file only
@@ -350,13 +402,14 @@ pub fn run_list(file: &Path, project: Option<&Path>) -> Result<()> {
     print(list_archive(&Target::read(file, project)?)?)
 }
 
-/// Writes every file to `out` (new or empty) as plain bytes; with `packs` a pack's members
-/// also go to `<name>.members/<n>`.
-pub fn extract_archive(target: &Target, out: &Path, packs: bool) -> Result<String> {
+/// Writes every file to `out` (new or empty) as plain bytes; with `nested` a member that holds
+/// a container also gets its members in `<name>.members/`, at every level.
+pub fn extract_archive(target: &Target, out: &Path, nested: bool) -> Result<String> {
     let cancel = Cancel::default();
+    let at = target.container();
     let done = match target.in_place() {
-        Some(file) => file_to_folder(file, out, packs, &cancel),
-        None => to_folder(&target.root, &target.path, out, packs, &cancel),
+        Some(_) => loose_to_folder(&target.root, &at, out, nested, &cancel),
+        None => to_folder(&target.root, &at, out, nested, &cancel),
     }
     .map_err(|e| target.explain(e))?;
     let mut line = format!(
@@ -365,19 +418,27 @@ pub fn extract_archive(target: &Target, out: &Path, packs: bool) -> Result<Strin
         out.display()
     );
     if done.members > 0 {
-        line.push_str(&format!(
-            ", {}",
-            count(done.members, "pack member", "pack members")
-        ));
+        let (one, many) = members_word(done.members == done.in_packs);
+        line.push_str(&format!(", {}", count(done.members, one, many)));
     }
     Ok(format!("{line}\n"))
 }
 
-pub fn run_extract(file: &Path, project: Option<&Path>, out: &Path, packs: bool) -> Result<()> {
-    print(extract_archive(&Target::read(file, project)?, out, packs)?)
+pub fn run_extract(file: &Path, project: Option<&Path>, out: &Path, nested: bool) -> Result<()> {
+    print(extract_archive(&Target::read(file, project)?, out, nested)?)
 }
 
-/// Replaces the file at `address` (`0012`, `0012.1`, `0012::3`) with the bytes of `new`.
+/// What nested members are called: pack members when they all are.
+fn members_word(packs: bool) -> (&'static str, &'static str) {
+    if packs {
+        ("pack member", "pack members")
+    } else {
+        ("member", "members")
+    }
+}
+
+/// Replaces the file at `address` (`0012`, `0012.1`, `0012::3`, `0012::a/b.bin`, below the
+/// container worked on) with the bytes of `new`.
 pub fn replace_member(
     target: &Target,
     address: &str,
@@ -452,7 +513,7 @@ fn build_inner(
     };
     let report = from_folder_keeping(
         &target.root,
-        &target.path,
+        &target.container(),
         dir,
         apply,
         &Cancel::default(),
@@ -496,10 +557,8 @@ fn summary(r: &FolderImport, applied: bool) -> String {
         count(r.changes.len() - members, "file", "files")
     );
     if members > 0 {
-        line.push_str(&format!(
-            ", {}",
-            count(members, "pack member", "pack members")
-        ));
+        let (one, many) = members_word(members == r.in_packs);
+        line.push_str(&format!(", {}", count(members, one, many)));
     }
     line.push_str(&format!(
         ", {} unchanged",
