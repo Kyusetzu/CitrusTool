@@ -577,17 +577,42 @@ pub fn heavier_face<K: PartialEq>(
         .find(|candidate| Some(candidate) != regular)
 }
 
-/// Reads the remembered theme choice from `file`; anything unreadable means "follow the system".
-pub fn load_preference(file: &Path) -> ThemePreference {
-    match std::fs::read_to_string(file).as_deref().map(str::trim) {
-        Ok("light") => ThemePreference::Light,
-        Ok("dark") => ThemePreference::Dark,
-        _ => ThemePreference::System,
-    }
+/// The remembered appearance: the theme choice and the seed colour (an index into
+/// [`crate::scheme::SEEDS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Preference {
+    pub theme: ThemePreference,
+    pub seed: usize,
 }
 
-/// Remembers `preference` in `file`, creating its folder.
-pub fn save_preference(file: &Path, preference: ThemePreference) -> std::io::Result<()> {
+/// Reads the remembered appearance from `file`: the theme on the first line, the seed's name on
+/// the second. An unreadable theme means "follow the system", a missing or unknown seed Lime.
+pub fn load_preference(file: &Path) -> Preference {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let mut lines = text.lines().map(str::trim);
+    let theme = match lines.next() {
+        Some("light") => ThemePreference::Light,
+        Some("dark") => ThemePreference::Dark,
+        _ => ThemePreference::System,
+    };
+    let seed = lines
+        .next()
+        .and_then(|name| {
+            crate::scheme::SEEDS
+                .iter()
+                .position(|(n, _)| n.eq_ignore_ascii_case(name))
+        })
+        .unwrap_or(0);
+    Preference { theme, seed }
+}
+
+/// Remembers `preference` and the seed (an index into [`crate::scheme::SEEDS`]) in `file`,
+/// creating its folder.
+pub fn save_preference(
+    file: &Path,
+    preference: ThemePreference,
+    seed: usize,
+) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -596,7 +621,8 @@ pub fn save_preference(file: &Path, preference: ThemePreference) -> std::io::Res
         ThemePreference::Dark => "dark",
         ThemePreference::System => "system",
     };
-    std::fs::write(file, format!("{text}\n"))
+    let (name, _) = crate::scheme::SEEDS[seed.min(crate::scheme::SEEDS.len() - 1)];
+    std::fs::write(file, format!("{text}\n{}\n", name.to_ascii_lowercase()))
 }
 
 #[cfg(test)]
@@ -1128,16 +1154,61 @@ mod tests {
     fn the_theme_choice_is_remembered() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("sub").join("gui-theme");
-        assert_eq!(load_preference(&file), ThemePreference::System);
+        assert_eq!(load_preference(&file).theme, ThemePreference::System);
         for choice in [
             ThemePreference::Dark,
             ThemePreference::Light,
             ThemePreference::System,
         ] {
-            save_preference(&file, choice).unwrap();
-            assert_eq!(load_preference(&file), choice);
+            save_preference(&file, choice, 0).unwrap();
+            assert_eq!(load_preference(&file).theme, choice);
         }
         std::fs::write(&file, "purple").unwrap();
-        assert_eq!(load_preference(&file), ThemePreference::System);
+        assert_eq!(load_preference(&file).theme, ThemePreference::System);
+    }
+
+    #[test]
+    fn seed_is_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gui-theme");
+        // nothing saved: the system's theme and Lime
+        assert_eq!(
+            load_preference(&file),
+            Preference {
+                theme: ThemePreference::System,
+                seed: 0
+            }
+        );
+        for seed in 0..crate::scheme::SEEDS.len() {
+            save_preference(&file, ThemePreference::Dark, seed).unwrap();
+            assert_eq!(
+                load_preference(&file),
+                Preference {
+                    theme: ThemePreference::Dark,
+                    seed
+                }
+            );
+        }
+        // the seed is kept by name, on the line after the theme
+        save_preference(&file, ThemePreference::Light, 2).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "light\nlemon\n");
+        // a file from before the seed setting still loads, with Lime
+        std::fs::write(&file, "dark\n").unwrap();
+        assert_eq!(
+            load_preference(&file),
+            Preference {
+                theme: ThemePreference::Dark,
+                seed: 0
+            }
+        );
+        // an unknown seed falls back to Lime and keeps the theme
+        std::fs::write(&file, "light\nmauve\n").unwrap();
+        assert_eq!(
+            load_preference(&file),
+            Preference {
+                theme: ThemePreference::Light,
+                seed: 0
+            }
+        );
     }
 }

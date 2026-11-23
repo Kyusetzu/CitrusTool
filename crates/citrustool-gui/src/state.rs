@@ -526,7 +526,9 @@ pub struct GuiState {
     pub reveal_selection: bool,
     /// Light, dark or the system's choice.
     pub theme: eframe::egui::ThemePreference,
-    /// Where the theme choice is remembered (none in tests).
+    /// The seed colour of the scheme, an index into [`crate::scheme::SEEDS`] (Lime first).
+    pub seed: usize,
+    /// Where the theme and seed choice is remembered (none in tests).
     pub theme_file: Option<PathBuf>,
     /// The console, AzaharPlus and the last mod destination.
     pub settings: Settings,
@@ -756,6 +758,7 @@ impl GuiState {
             path_input: String::new(),
             reveal_selection: true,
             theme: eframe::egui::ThemePreference::System,
+            seed: 0,
             theme_file: None,
             settings: Settings::default(),
             settings_file: None,
@@ -935,8 +938,25 @@ impl GuiState {
     /// Switches to `theme` and remembers it; a theme that cannot be remembered still applies.
     pub fn set_theme(&mut self, theme: eframe::egui::ThemePreference) {
         self.theme = theme;
+        self.save_appearance();
+    }
+
+    /// Switches to the seed colour `seed` (an index into [`crate::scheme::SEEDS`]) and remembers
+    /// it; the next frame restyles the GUI.
+    pub fn set_seed(&mut self, seed: usize) {
+        self.seed = seed.min(crate::scheme::SEEDS.len() - 1);
+        self.save_appearance();
+    }
+
+    /// The seed colour itself.
+    pub fn seed_colour(&self) -> eframe::egui::Color32 {
+        crate::scheme::SEEDS[self.seed.min(crate::scheme::SEEDS.len() - 1)].1
+    }
+
+    /// Remembers the theme and the seed; failing to only shows in the status.
+    fn save_appearance(&mut self) {
         if let Some(file) = &self.theme_file
-            && let Err(err) = crate::theme::save_preference(file, theme)
+            && let Err(err) = crate::theme::save_preference(file, self.theme, self.seed)
         {
             self.status = Some(Status::Error(format!(
                 "cannot remember the theme in {}: {err}",

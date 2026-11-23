@@ -26,7 +26,7 @@ struct Cli {
     keys: Option<PathBuf>,
 }
 
-/// Where the GUI remembers the theme choice, in CitrusTool's config folder.
+/// Where the GUI remembers the theme and seed choice, in CitrusTool's config folder.
 const THEME_FILE: &str = "gui-theme";
 
 fn main() -> ExitCode {
@@ -59,7 +59,9 @@ fn main() -> ExitCode {
     state.mount_roots = citrustool::deliver::places::default_mount_roots();
     state.refresh_sd_cards();
     if let Some(file) = &state.theme_file {
-        state.theme = citrustool_gui::theme::load_preference(file);
+        let remembered = citrustool_gui::theme::load_preference(file);
+        state.theme = remembered.theme;
+        state.seed = remembered.seed;
     }
     // the first frame swaps in the icon for the theme egui settles on; until then the saved
     // choice decides, and "System" starts dark

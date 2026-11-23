@@ -2432,12 +2432,31 @@ pub(crate) mod tests {
         assert_eq!(harness.state().theme, egui::ThemePreference::Dark);
         assert_eq!(harness.ctx.theme(), egui::Theme::Dark);
         assert_eq!(
-            crate::theme::load_preference(&file),
+            crate::theme::load_preference(&file).theme,
             egui::ThemePreference::Dark
         );
         harness.get_by_label("Light").click();
         harness.run();
         assert_eq!(harness.ctx.theme(), egui::Theme::Light);
+    }
+
+    #[test]
+    fn the_seed_is_saved_with_the_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gui-theme");
+        let mut state = GuiState::new(".".into(), None);
+        state.theme_file = Some(file.clone());
+        assert_eq!(state.seed, 0, "Lime by default");
+        state.set_seed(3);
+        let saved = crate::theme::load_preference(&file);
+        assert_eq!(
+            (saved.theme, saved.seed),
+            (egui::ThemePreference::System, 3)
+        );
+        // a theme change keeps the seed
+        state.set_theme(egui::ThemePreference::Light);
+        let saved = crate::theme::load_preference(&file);
+        assert_eq!((saved.theme, saved.seed), (egui::ThemePreference::Light, 3));
     }
 
     #[test]
