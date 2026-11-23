@@ -375,8 +375,19 @@ impl AudioProject {
         })
     }
 
-    /// The project's audio files, by path.
+    /// The project's audio files, by path, and those inside DARC, SARC and NARC files at any
+    /// depth, by address.
     pub fn files(&self) -> Vec<AudioFile> {
+        self.listed(true)
+    }
+
+    /// The project's own audio files, without those inside containers: what a front end lists
+    /// when its file tree tells it the members (by their kinds) already.
+    pub fn loose_files(&self) -> Vec<AudioFile> {
+        self.listed(false)
+    }
+
+    fn listed(&self, inside: bool) -> Vec<AudioFile> {
         let mut out = Vec::new();
         for folder in &self.folders {
             let mut paths = Vec::new();
@@ -396,29 +407,37 @@ impl AudioProject {
                         holder,
                     });
                 }
-                if members::may_walk(&full) {
-                    self.files_inside(&path, &full, &mut out);
+                if inside && members::may_walk(&full) {
+                    self.files_inside(&path, &mut out);
                 }
             }
         }
         out
     }
 
-    /// The audio files inside the container `path` (at `full`), at any depth, by address.
-    fn files_inside(&self, path: &str, full: &Path, out: &mut Vec<AudioFile>) {
-        let Ok(top) = read_bounded(full).and_then(|b| Ok(members::top_plain(path, b)?)) else {
-            return;
-        };
-        members::walk_in(path, &top, &mut |at, bytes| {
-            if let Some(holder) = member_holder(bytes) {
-                out.push(AudioFile {
-                    path: at.to_string(),
-                    holder,
-                    changed: self.changed(at),
-                });
+    /// The audio files inside the container `path`, at any depth, by address: its tables and
+    /// each member's head read (a magic tells a sound file). Whether a member changed is asked
+    /// once for the container.
+    fn files_inside(&self, path: &str, out: &mut Vec<AudioFile>) {
+        let mut found = Vec::new();
+        let walked = members::walk(&self.root, path, &mut |m| {
+            if let Some(holder) = member_holder(m.head) {
+                found.push((m.address.to_string(), holder));
             }
-            true
+            members::Step::Enter
         });
+        if walked.is_err() || found.is_empty() {
+            return;
+        }
+        let changed = members::changed_addresses_until(&self.root, path, &|| false)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        out.extend(found.into_iter().map(|(at, holder)| AudioFile {
+            changed: changed.contains(&at),
+            path: at,
+            holder,
+        }));
     }
 
     /// Whether the file at `path` was changed since unpacking (its original is kept).
@@ -431,8 +450,14 @@ impl AudioProject {
         if members::archive_changed(&self.root, path).unwrap_or(false) {
             return true;
         }
-        let backup = self.root.join(ORIGINALS).join(path);
-        backup.is_file() && std::fs::read(&backup).ok() != std::fs::read(self.root.join(path)).ok()
+        // this tool's own original, else the one another tool keeps
+        let own = self.root.join(ORIGINALS).join(path);
+        let backup = if own.is_file() {
+            Some(own)
+        } else {
+            members::tool_original(&self.root, path).ok().flatten()
+        };
+        backup.is_some_and(|b| std::fs::read(&b).ok() != std::fs::read(self.root.join(path)).ok())
     }
 
     /// What the file at `path` is, if it is one of the project's audio files.
@@ -894,8 +919,14 @@ impl AudioProject {
                 let original = read_bounded(&backup)?;
                 write(&self.inside(&self.root.join(path), path)?, &original, true)?;
                 std::fs::remove_file(&backup).map_err(io(&backup))?;
+                members::restore_archive(&self.root, path)? || own
+            } else if let Some(other) = members::tool_original(&self.root, path)? {
+                // another tool kept the one original: putting it back undoes its changes too
+                members::put_back(&self.root, path, &other)?;
+                true
+            } else {
+                members::restore_archive(&self.root, path)?
             }
-            members::restore_archive(&self.root, path)? || own
         };
         // the imported audio goes only once the file is back
         for s in &sources {
@@ -1670,6 +1701,43 @@ mod track_tests {
         assert!(p.restore(&path).unwrap());
         assert_eq!(std::fs::read(dir.path().join(NARC)).unwrap(), before);
         assert!(!p.changed(&path));
+    }
+
+    #[test]
+    fn a_second_tool_tells_and_restores_a_file_another_tool_kept() {
+        let dir = nested_project();
+        let file = "0000/romfs/w.bcwav";
+        let wave = cwav::write(0x0002_0000, 32000, &[vec![100i16; 4000]], None).unwrap();
+        std::fs::write(dir.path().join(file), &wave).unwrap();
+        let other = dir.path().join(".citrus/hex/original").join(file);
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, &wave).unwrap();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let item = p.items(file).unwrap().remove(0);
+        p.replace(&item, &quiet(), &Edit::default()).unwrap();
+        assert!(
+            !dir.path().join(ORIGINALS).join(file).exists(),
+            "one original"
+        );
+        assert!(p.changed(file), "marked changed here too");
+        assert!(
+            p.restore(file).unwrap(),
+            "restored through the other tool's original"
+        );
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), wave);
+        assert!(
+            !dir.path().join(".citrus/hex/original/0000").exists(),
+            "no empty folders"
+        );
+        assert!(!p.changed(file));
+    }
+
+    #[test]
+    fn loose_files_leave_members_to_the_file_tree() {
+        let dir = nested_project();
+        let p = AudioProject::open(dir.path()).unwrap();
+        assert!(p.loose_files().is_empty());
+        assert_eq!(p.files().len(), 1);
     }
 
     #[test]

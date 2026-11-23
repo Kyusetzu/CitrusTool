@@ -147,6 +147,9 @@ pub struct TextProject {
     /// do, and unpacking it for each would take minutes. Two, for a file and its original. Valid
     /// while their size and time stay.
     last_archives: Arc<Mutex<Vec<LastArchive>>>,
+    /// Whether the index goes into SARC and NARC files too, or into DARCs only (a front end
+    /// whose file tree lists the other containers' members by their kinds).
+    all_containers: bool,
     /// How often an archive was unpacked.
     #[cfg(test)]
     unpacks: Arc<std::sync::atomic::AtomicUsize>,
@@ -188,10 +191,18 @@ impl TextProject {
             profile,
             folders,
             in_archives: Arc::default(),
+            all_containers: true,
             last_archives: Arc::default(),
             #[cfg(test)]
             unpacks: Arc::default(),
         })
+    }
+
+    /// The project with its index going into DARCs only: the text files inside SARC and NARC
+    /// files come from a file tree that knows its members' kinds (the GUI's).
+    pub fn leave_nested_to_tree(mut self) -> TextProject {
+        self.all_containers = false;
+        self
     }
 
     #[cfg(test)]
@@ -306,27 +317,34 @@ impl TextProject {
                     if !members::may_walk(&romfs.join(&rel)) {
                         continue;
                     }
-                    let Ok(bytes) = read_bounded(&romfs.join(&rel), MAX_ARCHIVE) else {
+                    let file = format!("{folder}/romfs/{rel}");
+                    if !self.all_containers
+                        && !members::list(&self.root, &file)
+                            .is_ok_and(|(kind, _)| kind == container::Kind::Darc)
+                    {
                         continue;
-                    };
-                    let Ok(top) = members::top_plain(&rel, bytes) else {
-                        continue;
-                    };
-                    members::walk_in(&rel, &top, &mut |at, bytes| {
-                        let member = &at[rel.len() + IN_ARCHIVE.len()..];
+                    }
+                    // tables and heads: a text file's magic is in its first bytes
+                    let _ = members::walk(&self.root, &file, &mut |m| {
+                        let member = &m.address[file.len() + IN_ARCHIVE.len()..];
                         let name = member.rsplit(IN_ARCHIVE).next().unwrap_or(member);
                         let ext = if listed_ext(name) {
                             None
                         } else {
-                            match content_ext(bytes) {
+                            match content_ext(m.head) {
                                 Some(ext) => Some(ext),
-                                None => return true,
+                                None => return members::Step::Enter,
                             }
                         };
                         let named = with_ext(member, ext);
-                        let size = bytes.len() as u64;
-                        out.push((folder.clone(), rel.clone(), member.to_string(), size, named));
-                        true
+                        out.push((
+                            folder.clone(),
+                            rel.clone(),
+                            member.to_string(),
+                            m.len,
+                            named,
+                        ));
+                        members::Step::Enter
                     });
                 }
             }
@@ -858,11 +876,17 @@ impl TextProject {
             if members::restore_archive(&self.root, path)? {
                 return Ok(true);
             }
+            // a DARC changed through its members is kept whole here: it goes back whole
+            let own = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+            if own.is_file() && members::list(&self.root, path).is_ok() {
+                members::put_back(&self.root, path, &own)?;
+                return Ok(true);
+            }
         }
         let (container, member) = split_member(path);
         if member.is_some() {
             self.romfs_of(path)?;
-            let target = self.inside(&self.root.join(container), path)?;
+            self.inside(&self.root.join(container), path)?;
             self.inside(&self.root.join(members::ORIGINALS).join(container), path)?;
             if members::is_member(&self.root, path) {
                 return Ok(members::restore(&self.root, path)?);
@@ -872,10 +896,7 @@ impl TextProject {
             let Some(backup) = members::first_original(&self.root, container)? else {
                 return Ok(false);
             };
-            std::fs::rename(&backup, &target).map_err(|source| TextError::Io {
-                path: backup,
-                source,
-            })?;
+            members::put_back(&self.root, container, &backup)?;
             return Ok(true);
         }
         let Some(original) = self.original_bytes(path)? else {

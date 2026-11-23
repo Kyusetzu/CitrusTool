@@ -508,8 +508,18 @@ impl ModelProject {
 
     /// The project's files with models, by path, and those inside DARC, SARC and NARC files at
     /// any depth, by address. Only the first bytes of a loose file are read, so this stays quick
-    /// with thousands of files; a container is read whole (at most 64 MiB).
+    /// with thousands of files; of a container its tables and its members' heads.
     pub fn files(&self) -> Vec<String> {
+        self.listed(true)
+    }
+
+    /// The project's own files with models, without those inside containers: what a front end
+    /// lists when its file tree tells it the members (by their kinds) already.
+    pub fn loose_files(&self) -> Vec<String> {
+        self.listed(false)
+    }
+
+    fn listed(&self, inside: bool) -> Vec<String> {
         let mut out = Vec::new();
         for path in self.paths() {
             let full = self.root.join(&path);
@@ -517,18 +527,18 @@ impl ModelProject {
             if head_of(&full, name).is_some_and(|h| cgfx::may_hold_models(&h)) {
                 out.push(path.clone());
             }
-            if !members::may_walk(&full) {
+            if !inside || !members::may_walk(&full) {
                 continue;
             }
-            let Ok(top) = read_bounded(&full).and_then(|b| Ok(members::top_plain(&path, b)?))
-            else {
-                continue;
-            };
-            members::walk_in(&path, &top, &mut |at, bytes| {
-                if bytes.starts_with(b"CGFX") && cgfx::may_hold_models(bytes) {
-                    out.push(at.to_string());
+            let _ = members::walk(&self.root, &path, &mut |m| {
+                if !m.head.starts_with(b"CGFX") {
+                    return members::Step::Enter;
                 }
-                true
+                // the head settles it: a dictionary past it counts as models
+                if cgfx::may_hold_models(m.head) {
+                    out.push(m.address.to_string());
+                }
+                members::Step::Skip
             });
         }
         out
@@ -664,6 +674,10 @@ impl ModelProject {
                 path: backup.clone(),
                 source,
             })?;
+        } else if let Some(other) = members::tool_original(&self.root, path)? {
+            // another tool kept the one original: putting it back undoes its changes too
+            members::put_back(&self.root, path, &other)?;
+            return Ok(true);
         }
         Ok(members::restore_archive(&self.root, path)? || own)
     }
@@ -693,8 +707,14 @@ impl ModelProject {
         if members::archive_changed(&self.root, path).unwrap_or(false) {
             return true;
         }
-        let backup = self.root.join(ORIGINALS).join(path);
-        backup.is_file() && std::fs::read(&backup).ok() != std::fs::read(self.root.join(path)).ok()
+        // this tool's own original, else the one another tool keeps
+        let own = self.root.join(ORIGINALS).join(path);
+        let backup = if own.is_file() {
+            Some(own)
+        } else {
+            members::tool_original(&self.root, path).ok().flatten()
+        };
+        backup.is_some_and(|b| std::fs::read(&b).ok() != std::fs::read(self.root.join(path)).ok())
     }
 
     /// Whether CitrusTool-Texture has changed the file too: a restore here takes that back with it.
@@ -1601,6 +1621,40 @@ mod tests {
         assert!(p.restore(&path).unwrap());
         assert_eq!(std::fs::read(dir.path().join(NARC)).unwrap(), before);
         assert!(!p.is_changed(&path));
+    }
+
+    #[test]
+    fn a_second_tool_tells_and_restores_a_file_another_tool_kept() {
+        let file = "0000/romfs/m.bcres";
+        let dir = project(&BTreeMap::from([(file, cgfx_model())]));
+        let other = dir.path().join(".citrus/texture/original").join(file);
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, cgfx_model()).unwrap();
+        let p = ModelProject::open(dir.path()).unwrap();
+        p.save(file, &changed_model()).unwrap();
+        assert!(
+            !dir.path().join(ORIGINALS).join(file).exists(),
+            "one original"
+        );
+        assert!(p.is_changed(file), "marked changed here too");
+        assert!(
+            p.restore(file).unwrap(),
+            "restored through the other tool's original"
+        );
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), cgfx_model());
+        assert!(
+            !dir.path().join(".citrus/texture/original/0000").exists(),
+            "no empty folders"
+        );
+        assert!(!p.is_changed(file));
+    }
+
+    #[test]
+    fn loose_files_leave_members_to_the_file_tree() {
+        let dir = nested_project();
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert!(p.loose_files().is_empty());
+        assert_eq!(p.files().len(), 1);
     }
 
     #[test]

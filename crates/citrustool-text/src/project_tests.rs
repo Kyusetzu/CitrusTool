@@ -1093,6 +1093,77 @@ fn a_darc_changed_by_text_then_texture_keeps_one_original() {
     .map(|base| dir.path().join(base).join(file))
     .filter(|p| p.exists())
     .collect();
-    assert_eq!(originals, std::slice::from_ref(&kept), "one original for the file");
+    assert_eq!(
+        originals,
+        std::slice::from_ref(&kept),
+        "one original for the file"
+    );
     assert_eq!(std::fs::read(&kept).unwrap(), darc);
+}
+
+#[test]
+fn text_grows_a_member_three_levels_deep_and_restores_it() {
+    use citrustool_archive::testing::{narc_bytes, sarc_bytes};
+    let deep = msbt_bytes(&[("001", "Deep"), ("002", "Bye")]);
+    let inner = sarc_bytes(false, 0x10, &[("m.msbt", &deep), ("x.bin", b"x")]);
+    let outer = sarc_bytes(false, 0x10, &[("inner.sarc", &inner), ("y.bin", b"y")]);
+    let packed = citrustool_archive::yaz0::compress(&outer);
+    let narc = narc_bytes(
+        false,
+        false,
+        4,
+        &[("0", b"first".as_slice()), ("1", &packed)],
+    );
+    let dir = project_with(&[(NARC, narc.clone())]);
+    let project = TextProject::open(dir.path(), None).unwrap();
+    let path = format!("{NARC}::1::inner.sarc::m.msbt");
+    assert!(project.files().iter().any(|f| f.path == path));
+    let mut file = project.load(&path).unwrap();
+    file.parts[0].messages[0].set_tokens(vec![Token::Text("Deep ".repeat(100))]);
+    project.save(&path, &file).unwrap();
+    assert!(first_message(&project, &path).starts_with("Deep Deep"));
+    let read = |at: &str| citrustool_archive::members::read(dir.path(), &format!("{NARC}{at}"));
+    assert_eq!(read("::1::inner.sarc::x.bin").unwrap(), b"x");
+    assert_eq!(read("::1::y.bin").unwrap(), b"y");
+    assert!(project.restore_file(&path).unwrap());
+    assert_eq!(std::fs::read(dir.path().join(NARC)).unwrap(), narc);
+}
+
+#[test]
+fn a_damaged_archive_goes_back_and_leaves_no_empty_folders() {
+    use citrustool_texture::testing::darc_bytes;
+    let file = "0000/romfs/layout/menu_LZ.bin.en";
+    let darc = darc_bytes(&[("message/a.msbt", msbt_bytes(&[("one", "Hello")]))]);
+    let packed = citrustool_texture::lz11::compress(&darc);
+    let dir = project_with(&[(file, packed.clone())]);
+    let p = TextProject::open(dir.path(), None).unwrap();
+    let path = format!("{file}::message/a.msbt");
+    let mut msg = p.load(&path).unwrap();
+    msg.parts[0].messages[0].set_tokens(vec![Token::Text("Changed".into())]);
+    p.save(&path, &msg).unwrap();
+    std::fs::write(dir.path().join(file), b"garbage").unwrap();
+    assert!(p.restore_file(&path).unwrap());
+    assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), packed);
+    assert!(
+        !dir.path().join(ORIGINALS).join("0000").exists(),
+        "no empty folders left"
+    );
+}
+
+#[test]
+fn with_the_tree_listing_containers_only_darc_members_are_indexed() {
+    let (dir, _) = nested_project();
+    let darc = citrustool_texture::testing::darc_bytes(&[("m.msbt", msbt_bytes(&[("1", "D")]))]);
+    std::fs::write(dir.path().join("0000/romfs/a.arc"), darc).unwrap();
+    let all = TextProject::open(dir.path(), None).unwrap();
+    assert_eq!(all.files().len(), 3, "the CLI lists every container");
+    let gui = TextProject::open(dir.path(), None)
+        .unwrap()
+        .leave_nested_to_tree();
+    let paths: Vec<String> = gui.files().into_iter().map(|f| f.path).collect();
+    assert_eq!(
+        paths,
+        ["0000/romfs/a.arc::m.msbt"],
+        "SARC and NARC come from the file tree"
+    );
 }
