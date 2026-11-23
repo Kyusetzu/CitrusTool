@@ -62,7 +62,8 @@ pub struct Roles {
 }
 
 /// The fixed colours success and warning start from before they are harmonised to the seed:
-/// the hues of Graphite citrus' "ok" and "warn".
+/// Graphite citrus' light "ok" and "warn". Their hue is rotated towards the seed and their
+/// chroma raised to at least 48, as M3 does for custom colours.
 pub const SUCCESS_SOURCE: Color32 = Color32::from_rgb(0x2F, 0x6B, 0x34);
 pub const WARNING_SOURCE: Color32 = Color32::from_rgb(0x7A, 0x53, 0x00);
 
@@ -87,9 +88,11 @@ fn argb(c: Color32) -> Argb {
 
 fn palette(seed: Color32, pal: Pal) -> TonalPalette {
     let hue = Hct::new(argb(seed)).get_hue();
+    // As M3 custom colours: harmonised to the seed, then `CorePalette.of`'s palette a1, which keeps
+    // the hue and raises the chroma to at least 48.
     let custom = |source: Color32| {
         let harmonised = Hct::new(harmonize(argb(source), argb(seed)));
-        TonalPalette::of(harmonised.get_hue(), harmonised.get_chroma())
+        TonalPalette::of(harmonised.get_hue(), harmonised.get_chroma().max(48.0))
     };
     match pal {
         Pal::Primary => TonalPalette::of(hue, PRIMARY_CHROMA),
@@ -144,8 +147,139 @@ struct Plan {
     foregrounds: Vec<Fitted>,
 }
 
+/// What a foreground role is drawn on.
+#[derive(Clone, Copy)]
+enum On {
+    /// The surface and all five surface containers.
+    Surfaces,
+    /// Only its own fill, a foreground fitted earlier in `FOREGROUNDS`.
+    Fill(&'static str),
+    /// Its own container, the surface and all five surface containers.
+    Container(&'static str),
+}
+
+const SURFACES: [&str; 6] = [
+    "surface",
+    "surface_container_lowest",
+    "surface_container_low",
+    "surface_container",
+    "surface_container_high",
+    "surface_container_highest",
+];
+
+/// The background roles: (role, palette, light tone, dark tone). They never move.
+const BACKGROUNDS: [(&str, Pal, u8, u8); 11] = [
+    ("surface", Pal::Neutral, 98, 6),
+    ("surface_container_lowest", Pal::Neutral, 100, 4),
+    ("surface_container_low", Pal::Neutral, 96, 10),
+    ("surface_container", Pal::Neutral, 94, 12),
+    ("surface_container_high", Pal::Neutral, 92, 17),
+    ("surface_container_highest", Pal::Neutral, 90, 22),
+    ("primary_container", Pal::Primary, 85, 25),
+    ("secondary_container", Pal::Secondary, 90, 30),
+    ("tertiary_container", Pal::Tertiary, 88, 22),
+    ("error_container", Pal::Error, 90, 30),
+    ("outline_variant", Pal::NeutralVariant, 80, 30),
+];
+
+/// The foreground roles in fitting order, fills before what is drawn on them:
+/// (role, palette, light tone, dark tone, drawn on, minimum contrast).
+const FOREGROUNDS: [(&str, Pal, u8, u8, On, f64); 15] = [
+    ("on_surface", Pal::Neutral, 10, 90, On::Surfaces, AA_TEXT),
+    (
+        "on_surface_variant",
+        Pal::NeutralVariant,
+        30,
+        80,
+        On::Surfaces,
+        AA_TEXT,
+    ),
+    (
+        "outline",
+        Pal::NeutralVariant,
+        50,
+        60,
+        On::Surfaces,
+        AA_CONTROL,
+    ),
+    ("primary", Pal::Primary, 35, 70, On::Surfaces, AA_TEXT),
+    (
+        "on_primary",
+        Pal::Primary,
+        100,
+        10,
+        On::Fill("primary"),
+        AA_TEXT,
+    ),
+    (
+        "on_primary_container",
+        Pal::Primary,
+        10,
+        90,
+        On::Container("primary_container"),
+        AA_TEXT,
+    ),
+    (
+        "on_secondary_container",
+        Pal::Secondary,
+        10,
+        90,
+        On::Container("secondary_container"),
+        AA_TEXT,
+    ),
+    (
+        "on_tertiary_container",
+        Pal::Tertiary,
+        10,
+        85,
+        On::Container("tertiary_container"),
+        AA_TEXT,
+    ),
+    ("error", Pal::Error, 40, 80, On::Surfaces, AA_TEXT),
+    ("on_error", Pal::Error, 100, 20, On::Fill("error"), AA_TEXT),
+    (
+        "on_error_container",
+        Pal::Error,
+        10,
+        90,
+        On::Container("error_container"),
+        AA_TEXT,
+    ),
+    ("success", Pal::Success, 40, 80, On::Surfaces, AA_TEXT),
+    (
+        "on_success",
+        Pal::Success,
+        100,
+        20,
+        On::Fill("success"),
+        AA_TEXT,
+    ),
+    ("warning", Pal::Warning, 40, 80, On::Surfaces, AA_TEXT),
+    (
+        "on_warning",
+        Pal::Warning,
+        100,
+        20,
+        On::Fill("warning"),
+        AA_TEXT,
+    ),
+];
+
+/// The roles a foreground is drawn on, by name.
+fn backdrop(on: On) -> Vec<&'static str> {
+    match on {
+        On::Surfaces => SURFACES.to_vec(),
+        On::Fill(fill) => vec![fill],
+        On::Container(container) => std::iter::once(container).chain(SURFACES).collect(),
+    }
+}
+
 /// The tone closest to `planned` at which `palette` meets `min` against every background, moving
 /// away from the backgrounds one tone at a time (darker on light backgrounds, lighter on dark).
+///
+/// With the tables above every role passes for every seed (tested). If a changed table or another
+/// seed ever leaves no passing tone, debug builds stop here; release builds use the extreme tone
+/// (0 or 100), the closest they can get, and the contrast test names the role.
 fn fit(seed: Color32, palette: Pal, planned: u8, backgrounds: &[Color32], min: f64) -> u8 {
     let passes = |t: u8| {
         let c = tone(seed, palette, t);
@@ -163,33 +297,32 @@ fn fit(seed: Color32, palette: Pal, planned: u8, backgrounds: &[Color32], min: f
             (false, _) => t += 1,
         }
     }
+    debug_assert!(
+        passes(t),
+        "no tone of {palette:?} from {planned} meets {min}:1 on its backgrounds"
+    );
     t
 }
 
 fn plan(seed: Color32, dark: bool) -> Plan {
-    use Pal::*;
     let pick = |light: u8, dark_tone: u8| if dark { dark_tone } else { light };
-    let at = |pal: Pal, light: u8, dark_tone: u8| tone(seed, pal, pick(light, dark_tone));
-    let surfaces = [
-        at(Neutral, 98, 6),
-        at(Neutral, 100, 4),
-        at(Neutral, 96, 10),
-        at(Neutral, 94, 12),
-        at(Neutral, 92, 17),
-        at(Neutral, 90, 22),
-    ];
-    let primary_container = at(Primary, 85, 25);
-    let secondary_container = at(Secondary, 90, 30);
-    let tertiary_container = at(Tertiary, 88, 22);
-    let error_container = at(Error, 90, 30);
-
+    let mut colours: Vec<(&'static str, Color32)> = BACKGROUNDS
+        .iter()
+        .map(|&(name, pal, light, dark_tone)| (name, tone(seed, pal, pick(light, dark_tone))))
+        .collect();
+    let colour_of = |colours: &[(&str, Color32)], name: &str| {
+        colours
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|&(_, c)| c)
+            .unwrap_or_else(|| panic!("role {name} is used before it is defined"))
+    };
     let mut foregrounds = Vec::new();
-    let mut fg = |name: &'static str,
-                  palette: Pal,
-                  light: u8,
-                  dark_tone: u8,
-                  backgrounds: Vec<Color32>,
-                  min: f64| {
+    for &(name, palette, light, dark_tone, on, min) in &FOREGROUNDS {
+        let backgrounds: Vec<Color32> = backdrop(on)
+            .into_iter()
+            .map(|b| colour_of(&colours, b))
+            .collect();
         let planned = pick(light, dark_tone);
         let used = fit(seed, palette, planned, &backgrounds, min);
         let fitted = Fitted {
@@ -198,97 +331,37 @@ fn plan(seed: Color32, dark: bool) -> Plan {
             planned,
             used,
         };
-        let colour = tone(seed, fitted.palette, fitted.used);
+        colours.push((name, tone(seed, fitted.palette, fitted.used)));
         foregrounds.push(fitted);
-        colour
-    };
-    let with = |own: Color32| [own].into_iter().chain(surfaces).collect::<Vec<_>>();
-    let on_surface = fg("on_surface", Neutral, 10, 90, surfaces.to_vec(), AA_TEXT);
-    let on_surface_variant = fg(
-        "on_surface_variant",
-        NeutralVariant,
-        30,
-        80,
-        surfaces.to_vec(),
-        AA_TEXT,
-    );
-    let outline = fg(
-        "outline",
-        NeutralVariant,
-        50,
-        60,
-        surfaces.to_vec(),
-        AA_CONTROL,
-    );
-    let primary = fg("primary", Primary, 35, 70, surfaces.to_vec(), AA_TEXT);
-    let on_primary = fg("on_primary", Primary, 100, 10, vec![primary], AA_TEXT);
-    let on_primary_container = fg(
-        "on_primary_container",
-        Primary,
-        10,
-        90,
-        with(primary_container),
-        AA_TEXT,
-    );
-    let on_secondary_container = fg(
-        "on_secondary_container",
-        Secondary,
-        10,
-        90,
-        with(secondary_container),
-        AA_TEXT,
-    );
-    let on_tertiary_container = fg(
-        "on_tertiary_container",
-        Tertiary,
-        10,
-        85,
-        with(tertiary_container),
-        AA_TEXT,
-    );
-    let error = fg("error", Error, 40, 80, surfaces.to_vec(), AA_TEXT);
-    let on_error = fg("on_error", Error, 100, 20, vec![error], AA_TEXT);
-    let on_error_container = fg(
-        "on_error_container",
-        Error,
-        10,
-        90,
-        with(error_container),
-        AA_TEXT,
-    );
-    let success = fg("success", Success, 40, 80, surfaces.to_vec(), AA_TEXT);
-    let on_success = fg("on_success", Success, 100, 20, vec![success], AA_TEXT);
-    let warning = fg("warning", Warning, 40, 80, surfaces.to_vec(), AA_TEXT);
-    let on_warning = fg("on_warning", Warning, 100, 20, vec![warning], AA_TEXT);
-
-    let [surface, lowest, low, container, high, highest] = surfaces;
+    }
+    let get = |name: &str| colour_of(&colours, name);
     let roles = Roles {
-        primary,
-        on_primary,
-        primary_container,
-        on_primary_container,
-        secondary_container,
-        on_secondary_container,
-        tertiary_container,
-        on_tertiary_container,
-        surface,
-        surface_container_lowest: lowest,
-        surface_container_low: low,
-        surface_container: container,
-        surface_container_high: high,
-        surface_container_highest: highest,
-        on_surface,
-        on_surface_variant,
-        outline,
-        outline_variant: at(NeutralVariant, 80, 30),
-        error,
-        on_error,
-        error_container,
-        on_error_container,
-        success,
-        on_success,
-        warning,
-        on_warning,
+        primary: get("primary"),
+        on_primary: get("on_primary"),
+        primary_container: get("primary_container"),
+        on_primary_container: get("on_primary_container"),
+        secondary_container: get("secondary_container"),
+        on_secondary_container: get("on_secondary_container"),
+        tertiary_container: get("tertiary_container"),
+        on_tertiary_container: get("on_tertiary_container"),
+        surface: get("surface"),
+        surface_container_lowest: get("surface_container_lowest"),
+        surface_container_low: get("surface_container_low"),
+        surface_container: get("surface_container"),
+        surface_container_high: get("surface_container_high"),
+        surface_container_highest: get("surface_container_highest"),
+        on_surface: get("on_surface"),
+        on_surface_variant: get("on_surface_variant"),
+        outline: get("outline"),
+        outline_variant: get("outline_variant"),
+        error: get("error"),
+        on_error: get("on_error"),
+        error_container: get("error_container"),
+        on_error_container: get("on_error_container"),
+        success: get("success"),
+        on_success: get("on_success"),
+        warning: get("warning"),
+        on_warning: get("on_warning"),
     };
     Plan { roles, foregrounds }
 }
@@ -351,72 +424,142 @@ mod tests {
         assert_eq!(p.tone(90), Argb::from_u32(0xffe0_e0ff));
     }
 
-    /// Every (foreground, background, minimum ratio) pair the views draw.
-    fn pairs(r: &Roles) -> Vec<(&'static str, Color32, &'static str, Color32, f64)> {
-        let surfaces = [
+    /// Every role by name, written out field by field.
+    fn named(r: &Roles) -> [(&'static str, Color32); 26] {
+        [
+            ("primary", r.primary),
+            ("on_primary", r.on_primary),
+            ("primary_container", r.primary_container),
+            ("on_primary_container", r.on_primary_container),
+            ("secondary_container", r.secondary_container),
+            ("on_secondary_container", r.on_secondary_container),
+            ("tertiary_container", r.tertiary_container),
+            ("on_tertiary_container", r.on_tertiary_container),
             ("surface", r.surface),
             ("surface_container_lowest", r.surface_container_lowest),
             ("surface_container_low", r.surface_container_low),
             ("surface_container", r.surface_container),
             ("surface_container_high", r.surface_container_high),
             ("surface_container_highest", r.surface_container_highest),
+            ("on_surface", r.on_surface),
+            ("on_surface_variant", r.on_surface_variant),
+            ("outline", r.outline),
+            ("outline_variant", r.outline_variant),
+            ("error", r.error),
+            ("on_error", r.on_error),
+            ("error_container", r.error_container),
+            ("on_error_container", r.on_error_container),
+            ("success", r.success),
+            ("on_success", r.on_success),
+            ("warning", r.warning),
+            ("on_warning", r.on_warning),
+        ]
+    }
+
+    #[test]
+    fn role_tones_match_the_decisions() {
+        use Pal::*;
+        // The Decisions of the Material You plan, written out once: (role, palette, light, dark).
+        let backgrounds = [
+            ("surface", Neutral, 98, 6),
+            ("surface_container_lowest", Neutral, 100, 4),
+            ("surface_container_low", Neutral, 96, 10),
+            ("surface_container", Neutral, 94, 12),
+            ("surface_container_high", Neutral, 92, 17),
+            ("surface_container_highest", Neutral, 90, 22),
+            ("primary_container", Primary, 85, 25),
+            ("secondary_container", Secondary, 90, 30),
+            ("tertiary_container", Tertiary, 88, 22),
+            ("error_container", Error, 90, 30),
+            ("outline_variant", NeutralVariant, 80, 30),
         ];
-        let mut out = Vec::new();
-        let on_fill = [
-            ("on_primary", r.on_primary, "primary", r.primary),
-            ("on_error", r.on_error, "error", r.error),
-            ("on_success", r.on_success, "success", r.success),
-            ("on_warning", r.on_warning, "warning", r.warning),
+        let foregrounds = [
+            ("primary", Primary, 35, 70),
+            ("on_primary", Primary, 100, 10),
+            ("on_primary_container", Primary, 10, 90),
+            ("on_secondary_container", Secondary, 10, 90),
+            ("on_tertiary_container", Tertiary, 10, 85),
+            ("on_surface", Neutral, 10, 90),
+            ("on_surface_variant", NeutralVariant, 30, 80),
+            ("outline", NeutralVariant, 50, 60),
+            ("error", Error, 40, 80),
+            ("on_error", Error, 100, 20),
+            ("on_error_container", Error, 10, 90),
+            ("success", Success, 40, 80),
+            ("on_success", Success, 100, 20),
+            ("warning", Warning, 40, 80),
+            ("on_warning", Warning, 100, 20),
         ];
-        for (f, fc, b, bc) in on_fill {
-            out.push((f, fc, b, bc, 4.5));
-        }
-        let on_container = [
-            (
-                "on_primary_container",
-                r.on_primary_container,
-                "primary_container",
-                r.primary_container,
-            ),
-            (
-                "on_secondary_container",
-                r.on_secondary_container,
-                "secondary_container",
-                r.secondary_container,
-            ),
-            (
-                "on_tertiary_container",
-                r.on_tertiary_container,
-                "tertiary_container",
-                r.tertiary_container,
-            ),
-            (
-                "on_error_container",
-                r.on_error_container,
-                "error_container",
-                r.error_container,
-            ),
-        ];
-        for (f, fc, b, bc) in on_container {
-            out.push((f, fc, b, bc, 4.5));
-            for (s, sc) in surfaces {
-                out.push((f, fc, s, sc, 4.5));
+        assert_eq!(
+            backgrounds.len() + foregrounds.len(),
+            26,
+            "every role is pinned"
+        );
+        for (name, s) in SEEDS {
+            for dark in [false, true] {
+                let p = plan(s, dark);
+                let roles = named(&p.roles);
+                for (role, pal, light, dark_tone) in backgrounds {
+                    let t = if dark { dark_tone } else { light };
+                    let got = roles.iter().find(|r| r.0 == role).unwrap().1;
+                    assert_eq!(got, tone(s, pal, t), "{name} dark={dark}: {role}");
+                }
+                assert_eq!(p.foregrounds.len(), foregrounds.len());
+                for (role, pal, light, dark_tone) in foregrounds {
+                    let f = p.foregrounds.iter().find(|f| f.name == role);
+                    let f = f.unwrap_or_else(|| panic!("{role} is not fitted"));
+                    let t = if dark { dark_tone } else { light };
+                    assert_eq!(
+                        (f.palette, f.planned),
+                        (pal, t),
+                        "{name} dark={dark}: {role}"
+                    );
+                }
             }
         }
-        let on_surfaces = [
-            ("on_surface", r.on_surface, 4.5),
-            ("on_surface_variant", r.on_surface_variant, 4.5),
-            ("primary", r.primary, 4.5),
-            ("error", r.error, 4.5),
-            ("success", r.success, 4.5),
-            ("warning", r.warning, 4.5),
-            ("outline", r.outline, 3.0),
-        ];
-        for (f, fc, min) in on_surfaces {
-            for (s, sc) in surfaces {
-                out.push((f, fc, s, sc, min));
+    }
+
+    #[test]
+    fn status_palettes_are_m3_custom_colours() {
+        // M3 custom colours take the harmonised colour's hue with at least chroma 48
+        // (`CorePalette.of`, palette a1).
+        for (name, s) in SEEDS {
+            for (pal, source) in [
+                (Pal::Success, SUCCESS_SOURCE),
+                (Pal::Warning, WARNING_SOURCE),
+            ] {
+                let h = Hct::new(harmonize(argb(source), argb(s)));
+                let p = palette(s, pal);
+                assert_eq!(p.hue(), h.get_hue(), "{name} {pal:?}");
+                assert_eq!(p.chroma(), h.get_chroma().max(48.0), "{name} {pal:?}");
             }
         }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)] // the check is a debug assertion
+    #[should_panic(expected = "no tone")]
+    fn fit_complains_when_no_tone_passes() {
+        // 22:1 is above the largest possible WCAG ratio (21:1).
+        let s = seed("Lime");
+        fit(s, Pal::Neutral, 50, &[tone(s, Pal::Neutral, 98)], 22.0);
+    }
+
+    /// Every (foreground, background, minimum ratio) pair the views draw, from the same table
+    /// `fit` uses.
+    fn pairs(r: &Roles) -> Vec<(&'static str, Color32, &'static str, Color32, f64)> {
+        let roles = named(r);
+        let get = |name: &str| roles.iter().find(|(n, _)| *n == name).unwrap().1;
+        let out: Vec<_> = FOREGROUNDS
+            .iter()
+            .flat_map(|&(f, _, _, _, on, min)| {
+                backdrop(on)
+                    .into_iter()
+                    .map(move |b| (f, get(f), b, get(b), min))
+            })
+            .collect();
+        // 4 on-fill roles × 1, 4 on-container roles × 7, 7 roles over the 6 surfaces
+        assert_eq!(out.len(), 4 + 4 * 7 + 7 * 6);
         out
     }
 
@@ -525,7 +668,8 @@ mod tests {
         let success = hue(SUCCESS_SOURCE);
         let warning = hue(WARNING_SOURCE);
         for (name, s) in SEEDS {
-            // harmonising rotates at most 15° towards the seed
+            // Harmonising rotates at most 15° towards the seed. 15.5 allows for reading the hue
+            // back from an 8-bit tone 40 (a few tenths of a degree of rounding).
             let hs = hue(tone(s, Pal::Success, 40));
             let hw = hue(tone(s, Pal::Warning, 40));
             assert!(
@@ -539,6 +683,8 @@ mod tests {
             for dark in [false, true] {
                 let r = roles(s, dark);
                 let (hs, hw, he) = (hue(r.success), hue(r.warning), hue(r.error));
+                // The roles sit at tone 40 or 80; at tone 80 the colour has fewer 8-bit steps
+                // of chroma, so its hue reads back up to about a degree off.
                 assert!(
                     hue_distance(hs, success) <= 16.0,
                     "{name} dark={dark}: success {hs:.1}"
@@ -562,24 +708,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn roles_use_the_planned_tones() {
-        let s = seed("Lime");
-        let light = roles(s, false);
-        assert_eq!(light.surface, tone(s, Pal::Neutral, 98));
-        assert_eq!(light.surface_container_highest, tone(s, Pal::Neutral, 90));
-        assert_eq!(light.primary_container, tone(s, Pal::Primary, 85));
-        assert_eq!(light.tertiary_container, tone(s, Pal::Tertiary, 88));
-        assert_eq!(light.outline_variant, tone(s, Pal::NeutralVariant, 80));
-        assert_eq!(light.error, tone(s, Pal::Error, 40));
-        let dark = roles(s, true);
-        assert_eq!(dark.surface, tone(s, Pal::Neutral, 6));
-        assert_eq!(dark.surface_container_lowest, tone(s, Pal::Neutral, 4));
-        assert_eq!(dark.secondary_container, tone(s, Pal::Secondary, 30));
-        assert_eq!(dark.on_tertiary_container, tone(s, Pal::Tertiary, 85));
-        assert_eq!(dark.outline, tone(s, Pal::NeutralVariant, 60));
-        assert_eq!(dark.error_container, tone(s, Pal::Error, 30));
     }
 }
