@@ -238,6 +238,7 @@ pub struct Button<'t> {
     selected: bool,
     name: Option<String>,
     trailing: Option<String>,
+    trailing_icon: Option<Icon>,
     check: bool,
     full_width: bool,
     container: Option<Color32>,
@@ -255,6 +256,7 @@ impl<'t> Button<'t> {
             selected: false,
             name: None,
             trailing: None,
+            trailing_icon: None,
             check: true,
             full_width: false,
             container: None,
@@ -271,6 +273,12 @@ impl<'t> Button<'t> {
     /// A shortcut letter at the end.
     pub fn trailing(mut self, text: &str) -> Self {
         self.trailing = Some(text.to_string());
+        self
+    }
+
+    /// A symbol after the label, as the arrow of a chip that opens a menu.
+    pub fn trailing_icon(mut self, icon: Icon) -> Self {
+        self.trailing_icon = Some(icon);
         self
     }
 
@@ -417,6 +425,7 @@ impl Button<'_> {
             let galley = one_line(ui.painter(), k, key_font(self.t), f32::INFINITY);
             galley.size().x + 8.0
         });
+        let key = key + self.trailing_icon.map_or(0.0, |_| m.icon + 4.0);
         (self.symbol().map_or(0.0, |_| m.icon + 8.0), key)
     }
 
@@ -528,6 +537,10 @@ impl Widget for Button<'_> {
             if let Some(galley) = galley {
                 let y = rect.center().y - galley.size().y / 2.0;
                 painter.galley(pos2(x, y), galley, content);
+            }
+            if let Some(icon) = self.trailing_icon {
+                let at = pos2(rect.right() - pad - icon_size / 2.0, rect.center().y);
+                paint_icon(&painter, icon, false, at, icon_size, content);
             }
             if let Some(key) = key {
                 let y = rect.center().y - key.size().y / 2.0;
@@ -709,96 +722,276 @@ pub fn slider(
     range: RangeInclusive<f32>,
     label: &str,
 ) -> Response {
-    let r = &t.roles;
-    let enabled = ui.is_enabled();
-    let [handle_w, handle_h] = t.size.slider_handle;
-    let width = ui.available_width().clamp(120.0, 320.0);
-    let (rect, mut response) = ui.allocate_exact_size(
-        vec2(width, handle_h),
-        sense(enabled, Sense::click_and_drag()),
-    );
-    let (lo, hi) = (*range.start(), *range.end());
-    let span = (hi - lo).max(f32::EPSILON);
-    let before = *value;
-    if let Some(pointer) = response.interact_pointer_pos() {
-        let f = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-        *value = lo + f * span;
-    }
-    if response.has_focus() {
-        // the arrow keys move the slider, not the focus
-        ui.memory_mut(|m| {
-            m.set_focus_lock_filter(
-                response.id,
-                egui::EventFilter {
-                    horizontal_arrows: true,
-                    vertical_arrows: true,
-                    ..Default::default()
-                },
-            );
-        });
-        let step = span / 100.0;
-        let (right, left) = ui.input(|i| {
-            (
-                i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp),
-                i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown),
-            )
-        });
-        if right {
-            *value += step;
-        }
-        if left {
-            *value -= step;
+    Slider::new(t, range, label).show(ui, value)
+}
+
+/// What a key moves a slider by that has neither a step nor a linear range: a point of a rail
+/// this long, as egui's own slider does.
+const KEY_RAIL: f32 = 78.0;
+
+/// A slider with its options; [`Slider::show`] draws it alone, [`Slider::show_with_value`] with
+/// the number beside it, which can be dragged and typed into.
+#[must_use = "draw it with `show` or `show_with_value`"]
+pub struct Slider<'t> {
+    t: &'t Tokens,
+    range: RangeInclusive<f32>,
+    label: String,
+    step: Option<f32>,
+    logarithmic: bool,
+    suffix: String,
+    width: Option<f32>,
+    dense: bool,
+}
+
+impl<'t> Slider<'t> {
+    /// Over `range`; a screen reader says `label`.
+    pub fn new(t: &'t Tokens, range: RangeInclusive<f32>, label: &str) -> Self {
+        Self {
+            t,
+            range,
+            label: label.to_string(),
+            step: None,
+            logarithmic: false,
+            suffix: String::new(),
+            width: None,
+            dense: false,
         }
     }
-    *value = value.clamp(lo, hi);
-    if *value != before {
-        response.mark_changed();
+
+    /// Only values `step` apart, from the start of the range; a key moves by one.
+    pub fn step(mut self, step: f32) -> Self {
+        self.step = Some(step);
+        self
     }
-    response.widget_info(|| WidgetInfo::slider(enabled, f64::from(*value), label));
-    if ui.is_rect_visible(rect) {
-        let painter = painter_for(ui);
-        let f = (*value - lo) / span;
-        let x = rect.left() + f * rect.width();
-        let track_h = t.size.slider_track;
-        let y = rect.center().y;
-        let corner = CornerRadius::same((track_h / 2.0) as u8);
-        let gap = 6.0;
-        let on = r.on_surface;
-        let (active, inactive, handle) = if enabled {
-            (r.primary, r.secondary_container, r.primary)
+
+    /// Even ratios along the track instead of even differences; the range lies above 0.
+    pub fn logarithmic(mut self) -> Self {
+        self.logarithmic = true;
+        self
+    }
+
+    /// Written after the number beside the slider.
+    pub fn suffix(mut self, suffix: &str) -> Self {
+        self.suffix = suffix.to_string();
+        self
+    }
+
+    /// The track's width, instead of what there is up to 320 px.
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    /// As high as a chip, for a row of chips or an inspector.
+    pub fn dense(mut self) -> Self {
+        self.dense = true;
+        self
+    }
+
+    /// The share of the track `value` is at.
+    fn share(&self, value: f32) -> f32 {
+        let (lo, hi) = (*self.range.start(), *self.range.end());
+        if self.logarithmic {
+            (value / lo).ln() / (hi / lo).ln().max(f32::EPSILON)
         } else {
-            (
-                on.gamma_multiply(DISABLED_CONTENT),
-                on.gamma_multiply(DISABLED_CONTAINER),
-                on.gamma_multiply(DISABLED_CONTENT),
-            )
-        };
-        let track = |from: f32, to: f32| {
-            Rect::from_min_max(pos2(from, y - track_h / 2.0), pos2(to, y + track_h / 2.0))
-        };
-        if x - gap > rect.left() {
-            painter.rect_filled(track(rect.left(), x - gap), corner, active);
-        }
-        if x + gap < rect.right() {
-            painter.rect_filled(track(x + gap, rect.right()), corner, inactive);
-        }
-        let bar = Rect::from_center_size(pos2(x, y), vec2(handle_w, handle_h));
-        let bar_corner = CornerRadius::same((handle_w / 2.0) as u8);
-        if enabled
-            && let Some(layer) = state_layer(
-                handle,
-                response.hovered(),
-                response.is_pointer_button_down_on(),
-            )
-        {
-            painter.rect_filled(bar.expand2(vec2(6.0, 0.0)), bar_corner, layer);
-        }
-        painter.rect_filled(bar, bar_corner, handle);
-        if enabled && response.has_focus() {
-            focus_ring(&painter, t, bar, bar_corner);
+            (value - lo) / (hi - lo).max(f32::EPSILON)
         }
     }
-    response
+
+    /// The value at `share` of the track.
+    fn at(&self, share: f32) -> f32 {
+        let (lo, hi) = (*self.range.start(), *self.range.end());
+        let share = share.clamp(0.0, 1.0);
+        if self.logarithmic {
+            lo * (hi / lo).powf(share)
+        } else {
+            lo + share * (hi - lo).max(f32::EPSILON)
+        }
+    }
+
+    /// The nearest value the slider takes.
+    fn on_step(&self, value: f32) -> f32 {
+        let (lo, hi) = (*self.range.start(), *self.range.end());
+        let value = match self.step {
+            Some(step) => lo + ((value - lo) / step).round() * step,
+            None => value,
+        };
+        value.clamp(lo, hi)
+    }
+
+    /// `value` after `keys` presses to the right (to the left if negative).
+    fn after_keys(&self, value: f32, keys: f32) -> f32 {
+        let (lo, hi) = (*self.range.start(), *self.range.end());
+        match self.step {
+            Some(step) => self.on_step(value + keys * step),
+            None if self.logarithmic => {
+                let (to, radius) = (self.share(value) + keys / KEY_RAIL, 0.49 / KEY_RAIL);
+                let near = |share| f64::from(self.at(share));
+                egui::emath::smart_aim::best_in_range_f64(near(to - radius), near(to + radius))
+                    as f32
+            }
+            None => value + keys * (hi - lo).max(f32::EPSILON) / 100.0,
+        }
+        .clamp(lo, hi)
+    }
+
+    /// The slider alone.
+    pub fn show(&self, ui: &mut Ui, value: &mut f32) -> Response {
+        let t = self.t;
+        let r = &t.roles;
+        let label = self.label.as_str();
+        let enabled = ui.is_enabled();
+        let [handle_w, handle_h] = t.size.slider_handle;
+        let handle_h = if self.dense { t.size.chip } else { handle_h };
+        let width = self
+            .width
+            .unwrap_or_else(|| ui.available_width().clamp(120.0, 320.0));
+        let (rect, mut response) = ui.allocate_exact_size(
+            vec2(width, handle_h),
+            sense(enabled, Sense::click_and_drag()),
+        );
+        let (lo, hi) = (*self.range.start(), *self.range.end());
+        let before = *value;
+        if let Some(pointer) = response.interact_pointer_pos() {
+            *value = self.on_step(self.at((pointer.x - rect.left()) / rect.width()));
+        }
+        let mut keys = 0.0;
+        if response.has_focus() {
+            // the arrow keys move the slider, not the focus
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            keys += ui.input(|i| {
+                let n = |key| i.num_presses(key) as f32;
+                n(egui::Key::ArrowRight) + n(egui::Key::ArrowUp)
+                    - n(egui::Key::ArrowLeft)
+                    - n(egui::Key::ArrowDown)
+            });
+        }
+        if enabled {
+            use egui::accesskit::{Action, ActionData};
+            let set = ui.input(|i| {
+                let n = |a| i.num_accesskit_action_requests(response.id, a) as f32;
+                keys += n(Action::Increment) - n(Action::Decrement);
+                i.accesskit_action_requests(response.id, Action::SetValue)
+                    .filter_map(|request| match request.data {
+                        Some(ActionData::NumericValue(v)) => Some(v as f32),
+                        _ => None,
+                    })
+                    .last()
+            });
+            if let Some(v) = set {
+                *value = self.on_step(v);
+            }
+        }
+        if keys != 0.0 {
+            *value = self.after_keys(*value, keys);
+        }
+        *value = value.clamp(lo, hi.max(lo));
+        if *value != before {
+            response.mark_changed();
+        }
+        response.widget_info(|| WidgetInfo::slider(enabled, f64::from(*value), label));
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            use egui::accesskit::Action;
+            node.set_min_numeric_value(f64::from(lo));
+            node.set_max_numeric_value(f64::from(hi));
+            if let Some(step) = self.step {
+                node.set_numeric_value_step(f64::from(step));
+            }
+            if enabled {
+                for action in [Action::SetValue, Action::Increment, Action::Decrement] {
+                    node.add_action(action);
+                }
+            }
+        });
+        if ui.is_rect_visible(rect) {
+            let painter = painter_for(ui);
+            let f = self.share(*value).clamp(0.0, 1.0);
+            let x = rect.left() + f * rect.width();
+            let track_h = t.size.slider_track;
+            let y = rect.center().y;
+            let corner = CornerRadius::same((track_h / 2.0) as u8);
+            let gap = 6.0;
+            let on = r.on_surface;
+            let (active, inactive, handle) = if enabled {
+                (r.primary, r.secondary_container, r.primary)
+            } else {
+                (
+                    on.gamma_multiply(DISABLED_CONTENT),
+                    on.gamma_multiply(DISABLED_CONTAINER),
+                    on.gamma_multiply(DISABLED_CONTENT),
+                )
+            };
+            let track = |from: f32, to: f32| {
+                Rect::from_min_max(pos2(from, y - track_h / 2.0), pos2(to, y + track_h / 2.0))
+            };
+            if x - gap > rect.left() {
+                painter.rect_filled(track(rect.left(), x - gap), corner, active);
+            }
+            if x + gap < rect.right() {
+                painter.rect_filled(track(x + gap, rect.right()), corner, inactive);
+            }
+            let bar = Rect::from_center_size(pos2(x, y), vec2(handle_w, handle_h));
+            let bar_corner = CornerRadius::same((handle_w / 2.0) as u8);
+            if enabled
+                && let Some(layer) = state_layer(
+                    handle,
+                    response.hovered(),
+                    response.is_pointer_button_down_on(),
+                )
+            {
+                painter.rect_filled(bar.expand2(vec2(6.0, 0.0)), bar_corner, layer);
+            }
+            painter.rect_filled(bar, bar_corner, handle);
+            if enabled && response.has_focus() {
+                focus_ring(&painter, t, bar, bar_corner);
+            }
+        }
+        response
+    }
+
+    /// The slider and its number; the response is of both.
+    pub fn show_with_value(&self, ui: &mut Ui, value: &mut f32) -> Response {
+        let slider = self.show(ui, value);
+        let (lo, hi) = (*self.range.start(), *self.range.end());
+        let keys = ui.input(|i| {
+            [
+                egui::Key::ArrowUp,
+                egui::Key::ArrowDown,
+                egui::Key::ArrowLeft,
+                egui::Key::ArrowRight,
+            ]
+            .into_iter()
+            .any(|key| i.key_pressed(key))
+        });
+        // a drag moves the number as fast as the handle
+        let speed = match self.step {
+            Some(step) if keys => step,
+            _ if self.logarithmic => *value * (hi / lo).ln() / KEY_RAIL,
+            _ => (hi - lo) / KEY_RAIL,
+        };
+        let mut number = *value;
+        let mut edit = egui::DragValue::new(&mut number)
+            .range(self.range.clone())
+            .speed(speed)
+            .suffix(&self.suffix);
+        if self.step == Some(1.0) {
+            edit = edit.fixed_decimals(0);
+        }
+        let shown = ui.add(edit).labelled_by(slider.id);
+        if number != *value {
+            *value = self.on_step(number);
+        }
+        slider.union(shown)
+    }
 }
 
 /// The search pill: a 48 px field on surface container high with a symbol and, if given, its
@@ -1785,6 +1978,80 @@ mod tests {
             let slider = h.get_by_label("Volume");
             assert!(slider.is_focused(), "{theme:?}: the slider lost focus");
         }
+    }
+
+    #[test]
+    fn slider_keys_steps_and_mapping() {
+        fn after_a_key(f: fn(&mut Ui, &Tokens, bool, &mut Probe), from: f32) -> f32 {
+            let mut h = harness(THEMES[0], true, f);
+            h.state_mut().value = from;
+            h.key_press(egui::Key::Tab);
+            h.run();
+            assert_eq!(h.state().value, from, "drawing alone changes nothing");
+            h.key_press(egui::Key::ArrowRight);
+            h.run();
+            h.state().value
+        }
+        let zoom = |ui: &mut Ui, t: &Tokens, _: bool, p: &mut Probe| {
+            let slider = Slider::new(t, 1.0..=8.0, "S").step(1.0);
+            slider.show_with_value(ui, &mut p.value);
+        };
+        assert_eq!(after_a_key(zoom, 2.0), 3.0);
+        // a fractional end is reached, not passed
+        let frame = |ui: &mut Ui, t: &Tokens, _: bool, p: &mut Probe| {
+            let slider = Slider::new(t, 0.0..=10.4, "S").step(1.0);
+            slider.show_with_value(ui, &mut p.value);
+        };
+        assert_eq!(after_a_key(frame, 9.0), 10.0);
+        assert_eq!(after_a_key(frame, 10.0), 10.4);
+        // a logarithmic one moves by a share of the value
+        let log = |ui: &mut Ui, t: &Tokens, _: bool, p: &mut Probe| {
+            let slider = Slider::new(t, 2.0..=64.0, "S").logarithmic();
+            slider.show_with_value(ui, &mut p.value);
+        };
+        let moved = after_a_key(log, 16.0);
+        assert!(moved > 16.5 && moved < 17.1, "{moved}");
+    }
+
+    #[test]
+    fn a_logarithmic_slider_has_its_geometric_middle_in_the_middle() {
+        let mut h = harness(THEMES[0], true, |ui, t, _, p| {
+            Slider::new(t, 2.0..=32.0, "S")
+                .logarithmic()
+                .show(ui, &mut p.value);
+        });
+        let at = h.get_by_label("S").rect().center();
+        h.hover_at(at);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run();
+        }
+        assert!((h.state().value - 8.0).abs() < 0.2, "{}", h.state().value);
+    }
+
+    #[test]
+    fn a_chips_trailing_symbol_lies_after_its_label() {
+        let h = harness(THEMES[0], true, |ui, t, _, _| {
+            ui.add(chip(t, "Size").trailing_icon(Icon::ArrowDropDown));
+        });
+        let arrow = Icon::ArrowDropDown.code_point().to_string();
+        let x = |text: &str| {
+            h.output()
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(g) if g.galley.text() == text => Some(g.pos.x),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(x(&arrow) > x("Size"));
+        assert!(x(&arrow) < h.get_by_label("Size").rect().right());
     }
 
     #[test]

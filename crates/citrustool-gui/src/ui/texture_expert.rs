@@ -322,20 +322,24 @@ fn channels_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, height: f32) {
         });
     }
     // child rows do not wrap: every row stays narrower than the column
+    let t = crate::look::of(ui);
+    let row = std::mem::replace(&mut ui.spacing_mut().interact_size.y, t.size.button);
     ui.horizontal_wrapped(|ui| {
         if let Some(open) = pane.open.as_mut() {
             let label = ui.label("Zoom");
-            ui.add(
-                egui::Slider::new(&mut zoom, 1.0..=8.0)
-                    .step_by(1.0)
-                    .suffix("×"),
-            )
-            .labelled_by(label.id);
+            widgets::Slider::new(&t, 1.0..=8.0, "Zoom")
+                .step(1.0)
+                .suffix("×")
+                .width(100.0)
+                .dense()
+                .show_with_value(ui, &mut zoom)
+                .labelled_by(label.id);
             open.zoom = zoom;
         }
         ui.add_space(12.0);
         level_choice(ui, pane, &entry, "texture-level");
     });
+    ui.spacing_mut().interact_size.y = row;
     ui.add_space(6.0);
     let thumbs = channel_thumbs(ui, pane);
     let current = pane.open.as_ref().map(|o| o.channel);
@@ -731,25 +735,27 @@ fn pixels_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, height: f32) {
         open.pinned_of = key;
     }
     let mut zoom = open.pixel_zoom;
+    let t = crate::look::of(ui);
+    let row = std::mem::replace(&mut ui.spacing_mut().interact_size.y, t.size.button);
     ui.horizontal_wrapped(|ui| {
         let Some(open) = pane.open.as_mut() else {
             return;
         };
         let label = ui.label("Zoom");
-        ui.add(
-            egui::Slider::new(
-                &mut zoom,
-                PIXEL_ZOOMS[0]..=PIXEL_ZOOMS[PIXEL_ZOOMS.len() - 1],
-            )
-            .logarithmic(true)
-            .suffix("×"),
-        )
-        .labelled_by(label.id)
-        .on_hover_text("+ and - zoom too; arrows move the pinned pixel");
+        let range = PIXEL_ZOOMS[0]..=PIXEL_ZOOMS[PIXEL_ZOOMS.len() - 1];
+        widgets::Slider::new(&t, range, "Zoom")
+            .logarithmic()
+            .suffix("×")
+            .width(100.0)
+            .dense()
+            .show_with_value(ui, &mut zoom)
+            .labelled_by(label.id)
+            .on_hover_text("+ and - zoom too; arrows move the pinned pixel");
         open.pixel_zoom = zoom;
         ui.add_space(12.0);
         level_choice(ui, pane, &entry, "texture-pixels-level");
     });
+    ui.spacing_mut().interact_size.y = row;
     ui.add_space(4.0);
     let Some(texture) = pixels_texture(ui, pane) else {
         return;
@@ -759,105 +765,107 @@ fn pixels_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, height: f32) {
     let mut hovered = None;
     let mut clicked = None;
     let pinned = pane.open.as_ref().and_then(|o| o.pinned);
-    egui::ScrollArea::both()
-        .id_salt("texture-expert-pixels")
-        .max_height((height * 0.5).max(160.0))
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            let size = egui::vec2(w as f32 * zoom, h as f32 * zoom);
-            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-            let response = ui.interact(rect, grid_id(), egui::Sense::click());
-            if response.clicked() {
-                response.request_focus();
-            }
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::accesskit::Role::Image, true, "Pixel grid")
-            });
-            checkerboard(ui, p, rect);
-            let painter = ui.painter_at(rect);
-            painter.image(
-                texture.id(),
-                rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-            // lines only where they show
-            let clip = ui.clip_rect().intersect(rect);
-            let first = |from: f32, to: f32| ((to - from) / zoom).floor().max(0.0) as usize;
-            let (x0, x1) = (
-                first(rect.left(), clip.left()),
-                (first(rect.left(), clip.right()) + 1).min(w),
-            );
-            let (y0, y1) = (
-                first(rect.top(), clip.top()),
-                (first(rect.top(), clip.bottom()) + 1).min(h),
-            );
-            for x in x0..=x1 {
-                let line = if x.is_multiple_of(8) {
-                    Some(egui::Stroke::new(1.5, p.on_surface))
-                } else if x.is_multiple_of(block) {
-                    Some(egui::Stroke::new(1.0, p.outline))
-                } else if zoom >= 8.0 {
-                    Some(egui::Stroke::new(0.5, p.outline_variant))
-                } else {
-                    None
-                };
-                if let Some(stroke) = line {
-                    let px = rect.left() + x as f32 * zoom;
-                    painter.vline(px, clip.y_range(), stroke);
+    super::picture_well(ui, |ui, _| {
+        egui::ScrollArea::both()
+            .id_salt("texture-expert-pixels")
+            .max_height((height * 0.5).max(160.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let size = egui::vec2(w as f32 * zoom, h as f32 * zoom);
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                let response = ui.interact(rect, grid_id(), egui::Sense::click());
+                if response.clicked() {
+                    response.request_focus();
                 }
-            }
-            for y in y0..=y1 {
-                let line = if y.is_multiple_of(8) {
-                    Some(egui::Stroke::new(1.5, p.on_surface))
-                } else if y.is_multiple_of(block) {
-                    Some(egui::Stroke::new(1.0, p.outline))
-                } else if zoom >= 8.0 {
-                    Some(egui::Stroke::new(0.5, p.outline_variant))
-                } else {
-                    None
-                };
-                if let Some(stroke) = line {
-                    let py = rect.top() + y as f32 * zoom;
-                    painter.hline(clip.x_range(), py, stroke);
-                }
-            }
-            let cell = |x: usize, y: usize| {
-                egui::Rect::from_min_size(
-                    rect.min + egui::vec2(x as f32 * zoom, y as f32 * zoom),
-                    egui::vec2(zoom, zoom),
-                )
-            };
-            let at = |pos: egui::Pos2| {
-                let v = (pos - rect.min) / zoom;
-                (v.x >= 0.0 && v.y >= 0.0 && (v.x as usize) < w && (v.y as usize) < h)
-                    .then_some((v.x as usize, v.y as usize))
-            };
-            hovered = response.hover_pos().and_then(at);
-            if response.clicked() {
-                // Enter or Space on the focused grid has no pointer: pin the centre of what shows
-                clicked = match response.interact_pointer_pos() {
-                    Some(pos) => at(pos),
-                    None => at(clip.center()),
-                };
-            }
-            if let Some((x, y)) = clicked.or(pinned) {
-                // two rings: one shows on light pixels, the other on dark
-                let r = cell(x, y);
-                painter.rect_stroke(r, 0.0, (2.0, Color32::BLACK), egui::StrokeKind::Inside);
-                painter.rect_stroke(
-                    r.shrink(2.0),
-                    0.0,
-                    (1.0, Color32::WHITE),
-                    egui::StrokeKind::Inside,
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::accesskit::Role::Image, true, "Pixel grid")
+                });
+                checkerboard(ui, p, rect);
+                let painter = ui.painter_at(rect);
+                painter.image(
+                    texture.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
                 );
-            }
-            if let Some(target) = clicked
-                && pinned != Some(target)
-            {
-                response.scroll_to_me(None);
-            }
-        });
+                // lines only where they show
+                let clip = ui.clip_rect().intersect(rect);
+                let first = |from: f32, to: f32| ((to - from) / zoom).floor().max(0.0) as usize;
+                let (x0, x1) = (
+                    first(rect.left(), clip.left()),
+                    (first(rect.left(), clip.right()) + 1).min(w),
+                );
+                let (y0, y1) = (
+                    first(rect.top(), clip.top()),
+                    (first(rect.top(), clip.bottom()) + 1).min(h),
+                );
+                for x in x0..=x1 {
+                    let line = if x.is_multiple_of(8) {
+                        Some(egui::Stroke::new(1.5, p.on_surface))
+                    } else if x.is_multiple_of(block) {
+                        Some(egui::Stroke::new(1.0, p.outline))
+                    } else if zoom >= 8.0 {
+                        Some(egui::Stroke::new(0.5, p.outline_variant))
+                    } else {
+                        None
+                    };
+                    if let Some(stroke) = line {
+                        let px = rect.left() + x as f32 * zoom;
+                        painter.vline(px, clip.y_range(), stroke);
+                    }
+                }
+                for y in y0..=y1 {
+                    let line = if y.is_multiple_of(8) {
+                        Some(egui::Stroke::new(1.5, p.on_surface))
+                    } else if y.is_multiple_of(block) {
+                        Some(egui::Stroke::new(1.0, p.outline))
+                    } else if zoom >= 8.0 {
+                        Some(egui::Stroke::new(0.5, p.outline_variant))
+                    } else {
+                        None
+                    };
+                    if let Some(stroke) = line {
+                        let py = rect.top() + y as f32 * zoom;
+                        painter.hline(clip.x_range(), py, stroke);
+                    }
+                }
+                let cell = |x: usize, y: usize| {
+                    egui::Rect::from_min_size(
+                        rect.min + egui::vec2(x as f32 * zoom, y as f32 * zoom),
+                        egui::vec2(zoom, zoom),
+                    )
+                };
+                let at = |pos: egui::Pos2| {
+                    let v = (pos - rect.min) / zoom;
+                    (v.x >= 0.0 && v.y >= 0.0 && (v.x as usize) < w && (v.y as usize) < h)
+                        .then_some((v.x as usize, v.y as usize))
+                };
+                hovered = response.hover_pos().and_then(at);
+                if response.clicked() {
+                    // Enter or Space on the focused grid has no pointer: pin the centre of what shows
+                    clicked = match response.interact_pointer_pos() {
+                        Some(pos) => at(pos),
+                        None => at(clip.center()),
+                    };
+                }
+                if let Some((x, y)) = clicked.or(pinned) {
+                    // two rings: one shows on light pixels, the other on dark
+                    let r = cell(x, y);
+                    painter.rect_stroke(r, 0.0, (2.0, Color32::BLACK), egui::StrokeKind::Inside);
+                    painter.rect_stroke(
+                        r.shrink(2.0),
+                        0.0,
+                        (1.0, Color32::WHITE),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if let Some(target) = clicked
+                    && pinned != Some(target)
+                {
+                    response.scroll_to_me(None);
+                }
+            });
+    });
     if let (Some(at), Some(open)) = (clicked, pane.open.as_mut()) {
         open.pinned = Some(at);
     }
@@ -987,6 +995,9 @@ fn pinned_pixel(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, x: usize, y: u
 /// "Used by" and the model files whose materials name `name`, once "Find models" read them.
 fn used_by(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, name: &str) {
     let t = crate::look::of(ui);
+    let found = pane.used_by.is_some();
+    let row = ui.spacing().interact_size.y;
+    ui.spacing_mut().interact_size.y = if found { row } else { t.size.button };
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Used by").color(p.on_surface_variant));
         match pane.used_by.as_ref() {
@@ -1022,6 +1033,7 @@ fn used_by(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, name: &str) {
             }
         }
     });
+    ui.spacing_mut().interact_size.y = row;
 }
 
 fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {

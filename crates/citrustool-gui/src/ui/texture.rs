@@ -52,37 +52,39 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         ];
         widgets::segmented(ui, &t, &tasks, &mut card.task);
         ui.add_space(10.0);
-        egui::Grid::new("texture-fields")
-            .num_columns(2)
-            .min_row_height(t.size.button)
-            .spacing([16.0, 10.0])
-            .show(ui, |ui| match card.task {
-                TextureTask::Export => {
-                    let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
-                    run |= entered;
-                    let label = ui.label("Only this RomFS folder");
-                    ui.add(super::tall_text_input(
-                        egui::TextEdit::singleline(&mut card.only_folder)
-                            .hint_text("e.g. Fish; empty: every folder")
-                            .desired_width(f32::INFINITY),
-                    ))
-                    .labelled_by(label.id);
-                    ui.end_row();
-                    ui.label("");
-                    ui.checkbox(&mut card.only_changed, "Only files changed since unpacking");
-                    ui.end_row();
-                }
-                TextureTask::Import => {
-                    path_row(
-                        ui,
-                        "Folder",
-                        &mut card.folder,
-                        &browse_dir,
-                        Pick::Folder,
-                        "a folder made by Export",
-                    );
-                }
-            });
+        super::card_fields(ui, "texture-fields-scroll", |ui| {
+            egui::Grid::new("texture-fields")
+                .num_columns(2)
+                .min_row_height(t.size.button)
+                .spacing([16.0, 10.0])
+                .show(ui, |ui| match card.task {
+                    TextureTask::Export => {
+                        let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
+                        run |= entered;
+                        let label = ui.label("Only this RomFS folder");
+                        ui.add(super::tall_text_input(
+                            egui::TextEdit::singleline(&mut card.only_folder)
+                                .hint_text("e.g. Fish; empty: every folder")
+                                .desired_width(f32::INFINITY),
+                        ))
+                        .labelled_by(label.id);
+                        ui.end_row();
+                        ui.label("");
+                        ui.checkbox(&mut card.only_changed, "Only files changed since unpacking");
+                        ui.end_row();
+                    }
+                    TextureTask::Import => {
+                        path_row(
+                            ui,
+                            "Folder",
+                            &mut card.folder,
+                            &browse_dir,
+                            Pick::Folder,
+                            "a folder made by Export",
+                        );
+                    }
+                });
+        });
         ui.add_space(8.0);
         let (label, hint) = match card.task {
             TextureTask::Export => (
@@ -256,9 +258,18 @@ pub(super) fn icon_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &s
     let Some(pane) = state.texture_pane() else {
         return false;
     };
+    super::at_least(ui, "icon-names", egui::vec2(260.0, 400.0), |ui| {
+        names_fields(ui, p, pane, path);
+    });
+    true
+}
+
+/// The icon's names in one language, and Save names.
+fn names_fields(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, path: &str) {
+    let t = crate::look::of(ui);
     let Some(names) = pane.names(path) else {
         ui.label(RichText::new("These names cannot be read.").color(p.warn));
-        return true;
+        return;
     };
     use citrustool_texture::smdh::LANGUAGES;
     let mut language = names.language.min(LANGUAGES.len() - 1);
@@ -310,7 +321,6 @@ pub(super) fn icon_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &s
         }
         None => {}
     }
-    true
 }
 
 /// The texture file's basic view in the Files view's right column. Returns false when the pane
@@ -828,9 +838,20 @@ fn picture_card(
             }
             tall
         };
+        // the largest scale whose rows fit the height: they grow with the scale, so halving the
+        // range finds it
         let mut scale = if stacked { below } else { beside }.clamp(0.01, 8.0);
-        while scale > 0.05 && height_at(scale) > most + label_row {
-            scale *= 0.95;
+        if height_at(scale) > most + label_row {
+            let (mut fits, mut over) = (0.01, scale);
+            for _ in 0..16 {
+                let middle = (fits + over) / 2.0;
+                if height_at(middle) > most + label_row {
+                    over = middle;
+                } else {
+                    fits = middle;
+                }
+            }
+            scale = fits;
         }
         let tall = height_at(scale);
         if let Some(well) = well {
@@ -843,6 +864,9 @@ fn picture_card(
             };
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
+                // a row that fits stands in the middle of the well
+                let taken: f32 = row.iter().map(|s| (s.x * scale).max(label) + gap).sum();
+                ui.add_space(((width - taken + gap) / 2.0 - gap).max(0.0));
                 for (n, size) in row.iter().enumerate() {
                     let (n, size) = (start + n, *size * scale);
                     // a sized child, so the row wraps
@@ -1219,6 +1243,17 @@ pub(super) mod tests {
         // a 400×300 view holds about 51×39 squares, half of them painted
         let shapes = checker_shapes();
         assert!(shapes < 2_000, "{shapes} shapes");
+    }
+
+    #[test]
+    fn the_checkerboards_tones_stay_apart_for_every_seed() {
+        for (name, seed) in crate::scheme::SEEDS {
+            for theme in [eframe::egui::Theme::Light, eframe::egui::Theme::Dark] {
+                let [a, b] = crate::theme::palette(seed, theme).checker;
+                let apart = crate::look::contrast(a, b);
+                assert!(apart >= 1.1, "{name} {theme:?}: {apart}");
+            }
+        }
     }
 
     #[test]
@@ -1714,6 +1749,47 @@ pub(super) mod tests {
             // the checkerboard takes the roles of the theme
             let p = crate::theme::palette(crate::look::DEFAULT_SEED, theme);
             assert_eq!(p.checker[0], lowest);
+        }
+    }
+
+    /// The panes of an icon and a font and the Textures card, in both themes, to
+    /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_icon_and_font_panes() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        const FONT: &str = "0000/romfs/font/f.bcfnt";
+        const ICON: &str = "0000/exefs/icon.bin";
+        for (look, theme, seed, size) in super::super::tests::looks() {
+            let f = fixture();
+            with_textures(&f);
+            let project = f.dir.path().join("project");
+            std::fs::create_dir_all(project.join("0000/romfs/font")).unwrap();
+            let font = citrustool_texture::testing::font_bytes(0x41);
+            std::fs::write(project.join(FONT), font).unwrap();
+            let icon = citrustool_texture::testing::smdh_bytes();
+            std::fs::write(project.join(ICON), icon).unwrap();
+            let state = super::super::tests::state_at(&f, "project/");
+            let mut h = super::super::tests::gpu_sized(state, theme, seed, size);
+            let save = |h: &mut egui_kittest::Harness<'static, crate::state::GuiState>,
+                        view: &str| {
+                h.run_steps(8);
+                let name = format!("{look}{view}.png");
+                h.render().unwrap().save(dir.join(name)).unwrap();
+            };
+            h.state_mut().open_files(Some(ICON.into()));
+            save(&mut h, "icon");
+            h.state_mut().icon_names = true;
+            save(&mut h, "icon-names");
+            h.state_mut().open_files(Some(FONT.into()));
+            h.run_steps(8);
+            let pane = h.state_mut().texture_pane().unwrap();
+            pane.font_char = "B".into();
+            pane.font_find(FONT);
+            save(&mut h, "font");
+            h.state_mut()
+                .choose_action(citrustool::front::actions::QuickAction::Textures);
+            save(&mut h, "textures-card");
         }
     }
 

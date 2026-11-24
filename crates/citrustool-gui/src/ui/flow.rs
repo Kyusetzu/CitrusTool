@@ -117,8 +117,14 @@ fn details(ui: &mut Ui, open: &mut OpenFlow) {
     }
 }
 
+/// [`plain_pane`], scrolled in a small window.
+pub(super) fn plain(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) -> bool {
+    let min = egui::vec2(260.0, 260.0);
+    super::at_least(ui, "plain-text", min, |ui| plain_pane(ui, p, pane, path))
+}
+
 /// A plain text file in the Files view; false when it does not read as text (then its bytes show).
-pub(super) fn plain_pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) -> bool {
+fn plain_pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) -> bool {
     let t = crate::look::of(ui);
     let name = path.rsplit('/').next().unwrap_or(path);
     if let Err(why) = pane.choose_plain(path) {
@@ -218,16 +224,18 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) {
         .find(|(_, n)| usize::from(*n) == open.node)
         .map_or("Go to an entry".to_string(), |(e, _)| e.clone());
     let mut go_to = None;
-    egui::ComboBox::new(("flow-entry", path), "Entry")
-        .selected_text(entry_now)
-        .height(240.0)
-        .show_ui(ui, |ui| {
+    super::editor::field_row(ui, |ui| {
+        let label = ui.label("Entry");
+        let id = format!("flow-entry-{path}");
+        widgets::select(ui, &t, &id, &entry_now, 260.0, |ui| {
             for (entry, node) in &open.flow.entries {
                 if ui.selectable_label(false, entry).clicked() {
                     go_to = Some(usize::from(*node));
                 }
             }
-        });
+        })
+        .labelled_by(label.id);
+    });
     egui::ScrollArea::vertical()
         .id_salt(("flow-nodes", path))
         .max_height(170.0)
@@ -320,6 +328,47 @@ mod tests {
             &[2, flow::NOWHERE],
             &[("start", 0)],
         )
+    }
+
+    /// A flow and a plain text in both themes, to `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand
+    /// with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_flow_and_plain_text() {
+        use super::super::tests::{gpu_sized, looks};
+        const PLAIN: &str = "0000/romfs/Script/notes.txt";
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        for (look, theme, seed, size) in looks() {
+            let f = fixture();
+            let project = f.dir.path().join("project");
+            std::fs::create_dir_all(project.join("0000/romfs/Script/Flow")).unwrap();
+            std::fs::write(project.join(FLOW), sample()).unwrap();
+            std::fs::write(project.join(PLAIN), "name = one\nsize = 2\n").unwrap();
+            let mut h = gpu_sized(state_at(&f, "project/"), theme, seed, size);
+            for (path, view) in [(FLOW, "flow"), (PLAIN, "plain")] {
+                h.state_mut().open_files(Some(path.into()));
+                h.run_steps(8);
+                let name = format!("{look}{view}.png");
+                h.render().unwrap().save(dir.join(name)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_window_reaches_a_flows_buttons() {
+        use super::super::tests::harness_sized;
+        let f = fixture();
+        let file = f.dir.path().join("project").join(FLOW);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, sample()).unwrap();
+        let size = eframe::egui::vec2(640.0, 420.0);
+        let mut h = harness_sized(state_at(&f, "project/"), 0.25, size);
+        h.state_mut().open_files(Some(FLOW.into()));
+        h.run_steps(8);
+        h.get_by_label("Restore original").scroll_to_me();
+        h.run_steps(4);
+        let at = h.get_by_label("Restore original").rect();
+        assert!(at.bottom() <= 360.0 && at.right() <= 624.0, "{at:?}");
     }
 
     #[test]

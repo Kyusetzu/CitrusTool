@@ -363,6 +363,7 @@ pub(crate) fn chip_editor(
         .collect();
     let icon_size = symbol_room(size) + 2.0;
     let mut before = None;
+    let mut over = Vec::new();
     for (n, r) in &marks {
         let corner = CornerRadius::same(6);
         shapes.push(Shape::rect_filled(*r, corner, p.container_highest));
@@ -370,16 +371,57 @@ pub(crate) fn chip_editor(
         if before != Some(*n)
             && let Some(icon) = symbols.get(*n).copied().flatten()
         {
-            let (family, ch) = crate::icons::glyph(icon, false);
             let at = egui::pos2(r.left() + 3.0, r.center().y);
-            let font = FontId::new(icon_size, family);
-            shapes.push(
-                ui.fonts_mut(|f| Shape::text(f, at, egui::Align2::LEFT_CENTER, ch, font, muted)),
-            );
+            over.push((*n, at, icon));
         }
         before = Some(*n);
     }
     ui.painter().set(backdrop, Shape::Vec(shapes));
+    // egui draws selected text, the braces too, in the selection's ink over its fill: there the
+    // fill covers the braces again, and the symbols lie over it in that ink
+    let selected = ui
+        .memory(|m| m.has_focus(id))
+        .then(|| output.state.cursor.char_range())
+        .flatten()
+        .map(|range| range.as_sorted_char_range())
+        .filter(|range| !range.is_empty());
+    let selection = crate::theme::input_selection(&crate::look::of(ui));
+    let ranges = tag_ranges(shown);
+    let painter = ui.painter_at(rect);
+    for (n, at, icon) in over {
+        let tag = &ranges[n];
+        let chosen = selected
+            .as_ref()
+            .is_some_and(|s| s.start.0 < tag.end && tag.start < s.end.0);
+        if chosen {
+            for brace in [tag.start, tag.end - 1] {
+                let cell = |at: usize| {
+                    output
+                        .galley
+                        .pos_from_cursor(CCursor::new(at))
+                        .translate(origin)
+                };
+                let (from, to) = (cell(brace), cell(brace + 1));
+                let right = if to.top() == from.top() {
+                    to.left()
+                } else {
+                    from.left() + size
+                };
+                let brace = Rect::from_x_y_ranges(from.left()..=right, from.y_range());
+                painter
+                    .with_clip_rect(clip)
+                    .rect_filled(brace, 0.0, selection.bg_fill);
+            }
+        }
+        let ink = if chosen {
+            selection.stroke.color
+        } else {
+            muted
+        };
+        let (family, ch) = crate::icons::glyph(icon, false);
+        let font = FontId::new(icon_size, family);
+        painter.text(at, egui::Align2::LEFT_CENTER, ch, font, ink);
+    }
     let mut response = output.response.response;
     if let Some(label) = opts.label {
         response = response.labelled_by(label);
@@ -532,12 +574,9 @@ mod tests {
                 .shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
-                    Shape::Vec(v) => Some(v),
-                    _ => None,
-                })
-                .flatten()
-                .filter_map(|s| match s {
-                    Shape::Text(t) => Some((t.galley.text().to_string(), s.visual_bounding_rect())),
+                    Shape::Text(t) if t.galley.text().chars().count() == 1 => {
+                        Some((t.galley.text().to_string(), s.shape.visual_bounding_rect()))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -558,6 +597,61 @@ mod tests {
             assert!(caret.left() <= at + 1.0, "{tag}");
             assert!(galley.text().contains(tag), "the word stays");
         }
+    }
+
+    #[test]
+    fn a_selected_code_keeps_its_symbol_and_no_braces() {
+        let mut h = field("Hi {color:2} you", true);
+        select(&mut h, 0, 14);
+        let (galley, pos) = h.state().galley.clone().unwrap();
+        let light = crate::look::tokens(crate::look::DEFAULT_SEED, egui::Theme::Dark);
+        let selection = crate::theme::input_selection(&light);
+        let shapes = &h.output().shapes;
+        // the symbol in the selection's ink, after the field's text
+        let text = shapes
+            .iter()
+            .position(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == galley.text()))
+            .unwrap();
+        let symbol = Icon::Palette.code_point().to_string();
+        let at = shapes
+            .iter()
+            .position(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == symbol))
+            .unwrap();
+        assert!(at > text);
+        let Shape::Text(t) = &shapes[at].shape else {
+            unreachable!()
+        };
+        assert_eq!(
+            t.galley.job.sections[0].format.color,
+            selection.stroke.color
+        );
+        // both braces are covered, between the text and the symbol
+        for brace in [3, 11] {
+            let left = galley
+                .pos_from_cursor(CCursor::new(brace))
+                .translate(pos.to_vec2());
+            assert!(
+                shapes[text + 1..at].iter().any(|s| matches!(
+                    &s.shape,
+                    Shape::Rect(r) if r.fill == selection.bg_fill
+                        && r.rect.contains(left.center() + egui::vec2(2.0, 0.0))
+                )),
+                "{brace}"
+            );
+        }
+        // what is copied is the game's text
+        h.event(egui::Event::Copy);
+        h.step();
+        let copied = h
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            });
+        assert_eq!(copied.as_deref(), Some("Hi {color:2} y"));
     }
 
     #[test]

@@ -62,93 +62,96 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         ];
         widgets::segmented(ui, &t, &tasks, &mut card.task);
         ui.add_space(10.0);
-        egui::Grid::new("text-fields")
-            .num_columns(2)
-            .min_row_height(t.size.button)
-            .spacing([16.0, 10.0])
-            .show(ui, |ui| {
-                match card.task {
-                    TextTask::Search => {
-                        let label = ui.label("Find");
-                        let field = ui
-                            .add(super::tall_text_input(
-                                egui::TextEdit::singleline(&mut card.query)
-                                    .hint_text("words or {tags}")
+        super::card_fields(ui, "text-fields-scroll", |ui| {
+            egui::Grid::new("text-fields")
+                .num_columns(2)
+                .min_row_height(t.size.button)
+                .spacing([16.0, 10.0])
+                .show(ui, |ui| {
+                    match card.task {
+                        TextTask::Search => {
+                            let label = ui.label("Find");
+                            let field = ui
+                                .add(super::tall_text_input(
+                                    egui::TextEdit::singleline(&mut card.query)
+                                        .hint_text("words or {tags}")
+                                        .desired_width(f32::INFINITY),
+                                ))
+                                .labelled_by(label.id);
+                            run |=
+                                field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.end_row();
+                        }
+                        TextTask::Export => {
+                            let (_, entered) =
+                                output_row(ui, &mut card.export_output, &browse_dir, true);
+                            run |= entered;
+                            ui.label("");
+                            ui.checkbox(&mut card.export_replace, "Replace if it exists");
+                            ui.end_row();
+                            let label = ui.label("Only this file");
+                            ui.add(super::tall_text_input(
+                                egui::TextEdit::singleline(&mut card.export_file)
+                                    .hint_text("its path in the project; empty: every file")
                                     .desired_width(f32::INFINITY),
                             ))
                             .labelled_by(label.id);
-                        run |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        ui.end_row();
-                    }
-                    TextTask::Export => {
-                        let (_, entered) =
-                            output_row(ui, &mut card.export_output, &browse_dir, true);
-                        run |= entered;
-                        ui.label("");
-                        ui.checkbox(&mut card.export_replace, "Replace if it exists");
-                        ui.end_row();
-                        let label = ui.label("Only this file");
-                        ui.add(super::tall_text_input(
-                            egui::TextEdit::singleline(&mut card.export_file)
-                                .hint_text("its path in the project; empty: every file")
-                                .desired_width(f32::INFINITY),
-                        ))
-                        .labelled_by(label.id);
-                        ui.end_row();
-                    }
-                    TextTask::Check => {}
-                    TextTask::Import => {
-                        path_row(
-                            ui,
-                            "CSV",
-                            &mut card.csv,
-                            &browse_dir,
-                            Pick::File,
-                            "a CSV made by Export",
-                        );
-                    }
-                }
-                if card.task != TextTask::Import {
-                    let kind_label = ui.label("Kind");
-                    let current = card
-                        .class
-                        .as_ref()
-                        .and_then(|id| classes.iter().find(|(c, _)| c == id))
-                        .map_or("All kinds", |(_, label)| label.as_str())
-                        .to_string();
-                    // one row for both, so the hits below keep their room
-                    super::editor::field_row(ui, |ui| {
-                        widgets::select(ui, &t, "text-class", &current, 150.0, |ui| {
-                            ui.selectable_value(&mut card.class, None, "All kinds");
-                            for (id, label) in &classes {
-                                ui.selectable_value(&mut card.class, Some(id.clone()), label);
-                            }
-                        })
-                        .labelled_by(kind_label.id);
-                        if card.task != TextTask::Search {
-                            return;
+                            ui.end_row();
                         }
-                        ui.add_space(8.0);
-                        let part_label = ui.label("Language");
+                        TextTask::Check => {}
+                        TextTask::Import => {
+                            path_row(
+                                ui,
+                                "CSV",
+                                &mut card.csv,
+                                &browse_dir,
+                                Pick::File,
+                                "a CSV made by Export",
+                            );
+                        }
+                    }
+                    if card.task != TextTask::Import {
+                        let kind_label = ui.label("Kind");
                         let current = card
-                            .part
-                            .map_or("All".to_string(), |i| profile.part_name(i));
-                        widgets::select(ui, &t, "text-part", &current, 150.0, |ui| {
-                            ui.selectable_value(&mut card.part, None, "All");
-                            for (i, name) in parts.iter().enumerate() {
-                                ui.selectable_value(&mut card.part, Some(i), name);
+                            .class
+                            .as_ref()
+                            .and_then(|id| classes.iter().find(|(c, _)| c == id))
+                            .map_or("All kinds", |(_, label)| label.as_str())
+                            .to_string();
+                        // one row for both, so the hits below keep their room
+                        super::editor::field_row(ui, |ui| {
+                            widgets::select(ui, &t, "text-class", &current, 150.0, |ui| {
+                                ui.selectable_value(&mut card.class, None, "All kinds");
+                                for (id, label) in &classes {
+                                    ui.selectable_value(&mut card.class, Some(id.clone()), label);
+                                }
+                            })
+                            .labelled_by(kind_label.id);
+                            if card.task != TextTask::Search {
+                                return;
                             }
-                        })
-                        .labelled_by(part_label.id);
-                    });
-                    ui.end_row();
-                }
-                if card.task == TextTask::Search {
-                    ui.label("");
-                    ui.checkbox(&mut card.markup, "Match tags too (search the markup)");
-                    ui.end_row();
-                }
-            });
+                            ui.add_space(8.0);
+                            let part_label = ui.label("Language");
+                            let current = card
+                                .part
+                                .map_or("All".to_string(), |i| profile.part_name(i));
+                            widgets::select(ui, &t, "text-part", &current, 150.0, |ui| {
+                                ui.selectable_value(&mut card.part, None, "All");
+                                for (i, name) in parts.iter().enumerate() {
+                                    ui.selectable_value(&mut card.part, Some(i), name);
+                                }
+                            })
+                            .labelled_by(part_label.id);
+                        });
+                        ui.end_row();
+                    }
+                    if card.task == TextTask::Search {
+                        ui.label("");
+                        ui.checkbox(&mut card.markup, "Match tags too (search the markup)");
+                        ui.end_row();
+                    }
+                });
+        });
         ui.add_space(8.0);
         // with a field focused the window leaves Ctrl+Enter to the card
         if ui.ctx().text_edit_focused()
@@ -422,11 +425,13 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         .map_or("Text file", |c| c.label.as_str());
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     if is_flow(path, &entry) {
-        super::flow::pane(ui, p, pane, path);
+        super::at_least(ui, "flow", egui::vec2(300.0, 460.0), |ui| {
+            super::flow::pane(ui, p, pane, path);
+        });
         return true;
     }
     if path.to_ascii_lowercase().ends_with(".rst") {
-        super::flow::plain_pane(ui, p, pane, path);
+        super::flow::plain(ui, p, pane, path);
         return true;
     }
     if !entry.editable() {
@@ -1285,67 +1290,73 @@ pub(super) mod tests {
     #[test]
     #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
     fn renders_the_text_tool() {
-        use super::super::tests::gpu_sized;
+        use super::super::tests::{gpu_sized, looks};
         let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
-        let sizes = [
-            ("", egui::vec2(1280.0, 800.0)),
-            ("smallest-", egui::vec2(640.0, 420.0)),
-            ("test-", egui::vec2(1000.0, 700.0)),
-        ];
-        for (seed, seed_name) in [(0, "lime"), (2, "lemon")] {
-            for (theme, theme_name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")]
-            {
-                for (size_name, size) in sizes {
-                    if seed == 2 && !size_name.is_empty() {
-                        continue;
-                    }
-                    let f = fixture();
-                    with_text(&f);
-                    let mut h = gpu_sized(state_at(&f, "project/"), theme, seed, size);
-                    h.state_mut().open_files(Some(TALK.into()));
-                    h.run_steps(6);
-                    let save = |h: &mut egui_kittest::Harness<'static, crate::state::GuiState>,
-                                view: &str| {
-                        let name = format!("{seed_name}-{theme_name}-{size_name}{view}.png");
-                        h.render().unwrap().save(dir.join(name)).unwrap();
-                    };
-                    h.state_mut()
-                        .choose_action(citrustool::front::actions::QuickAction::Text);
-                    h.run_steps(4);
-                    h.state_mut().text_card.query = "e".into();
-                    h.state_mut().run_text_card();
-                    h.run_steps(6);
-                    save(&mut h, "text-card");
-                    h.state_mut().open_files(Some(TALK.into()));
-                    h.run_steps(4);
-                    let pane = h.state_mut().text_pane().unwrap();
-                    let text = pane.text.clone();
-                    let open = pane.open.as_mut().unwrap();
-                    open.edit(
+        for (look, theme, seed, size) in looks() {
+            let f = fixture();
+            with_text(&f);
+            let mut h = gpu_sized(state_at(&f, "project/"), theme, seed, size);
+            h.state_mut().open_files(Some(TALK.into()));
+            h.run_steps(6);
+            let save = |h: &mut egui_kittest::Harness<'static, crate::state::GuiState>,
+                        view: &str| {
+                let name = format!("{look}{view}.png");
+                h.render().unwrap().save(dir.join(name)).unwrap();
+            };
+            h.state_mut()
+                .choose_action(citrustool::front::actions::QuickAction::Text);
+            h.run_steps(4);
+            h.state_mut().text_card.query = "e".into();
+            h.state_mut().run_text_card();
+            h.run_steps(6);
+            save(&mut h, "text-card");
+            h.state_mut().open_files(Some(TALK.into()));
+            h.run_steps(4);
+            let pane = h.state_mut().text_pane().unwrap();
+            let text = pane.text.clone();
+            let open = pane.open.as_mut().unwrap();
+            open.edit(
                         &text,
                         "Dear {player_name},\n{color:1}lovely{color:65535} gift!{wait_frames:30}{5.8:} {page}See you".into(),
                     );
-                    h.state_mut().status = None;
-                    h.run_steps(4);
-                    save(&mut h, "text-simple");
-                    h.state_mut().texts[0].expert = true;
-                    for tab in crate::text::ExpertTab::ALL {
-                        h.state_mut().texts[0].view.tab = tab;
-                        h.run_steps(4);
-                        save(&mut h, &format!("text-{}", tab.label()));
-                        if seed == 2 {
-                            break;
-                        }
-                    }
-                    if seed == 0 {
-                        let view = &mut h.state_mut().texts[0].view;
-                        view.tab = crate::text::ExpertTab::Editor;
-                        view.find = Some(Default::default());
-                        view.diff = true;
-                        h.run_steps(4);
-                        save(&mut h, "text-find");
-                    }
+            h.state_mut().status = None;
+            h.run_steps(4);
+            save(&mut h, "text-simple");
+            h.state_mut().texts[0].expert = true;
+            for tab in crate::text::ExpertTab::ALL {
+                h.state_mut().texts[0].view.tab = tab;
+                h.run_steps(4);
+                save(&mut h, &format!("text-{}", tab.label()));
+                if seed == 2 {
+                    break;
                 }
+            }
+            if seed == 0 {
+                let view = &mut h.state_mut().texts[0].view;
+                view.tab = crate::text::ExpertTab::Editor;
+                view.find = Some(Default::default());
+                view.diff = true;
+                h.run_steps(4);
+                save(&mut h, "text-find");
+            }
+            if seed == 0 {
+                // as many tags as a large file uses
+                let pane = h.state_mut().text_pane().unwrap();
+                let names: Vec<String> = text
+                    .profile
+                    .tags
+                    .iter()
+                    .filter(|t| t.value != citrustool_text::profile::Value::U32)
+                    .take(30)
+                    .map(|t| format!("{{{}.{}:}}", t.group, t.kind))
+                    .collect();
+                let open = pane.open.as_mut().unwrap();
+                open.edit(&text, names.join(""));
+                let view = &mut pane.view;
+                view.find = None;
+                view.diff = false;
+                h.run_steps(4);
+                save(&mut h, "text-tags-30");
             }
         }
     }
@@ -1390,6 +1401,40 @@ pub(super) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_editor_keeps_its_room_with_find_and_diff_open() {
+        use super::super::tests::harness_sized;
+        let f = fixture();
+        with_text(&f);
+        let size = egui::vec2(1280.0, 800.0);
+        let mut h = harness_sized(state_at(&f, "project/"), 0.25, size);
+        h.state_mut().open_files(Some(TALK.into()));
+        h.run_steps(8);
+        h.state_mut().texts[0].expert = true;
+        let view = &mut h.state_mut().texts[0].view;
+        view.find = Some(Default::default());
+        view.diff = true;
+        h.run_steps(8);
+        let field = editor_node(&h).rect();
+        // the field's own backdrop, clipped by the part of the column that scrolls
+        let seen = h
+            .output()
+            .shapes
+            .iter()
+            .filter(|s| match &s.shape {
+                egui::epaint::Shape::Vec(v) => matches!(
+                    v.first(),
+                    Some(egui::epaint::Shape::Rect(r)) if r.rect == field
+                ),
+                _ => false,
+            })
+            .map(|s| s.clip_rect)
+            .next()
+            .unwrap();
+        let height = seen.intersect(field).height();
+        assert!(height >= 140.0, "{height} px of the editor");
     }
 
     #[test]

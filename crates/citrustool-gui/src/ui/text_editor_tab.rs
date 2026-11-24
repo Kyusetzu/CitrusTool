@@ -12,7 +12,6 @@ use eframe::egui::{
     text_edit::TextEditState,
 };
 
-use crate::icons::Icon;
 use crate::state::Status;
 use crate::text::{Complete, FindScope, ListFilter, TextPane};
 use crate::theme::{MEDIUM, Palette};
@@ -26,6 +25,10 @@ const SIZES: [u16; 4] = [75, 100, 150, 200];
 /// The gutter's width (line numbers, page marks) and the width bars' column.
 const GUTTER: f32 = 56.0;
 const BARS: f32 = 148.0;
+/// The rows of tag chips shown under the editor at once.
+const TAG_ROWS: f32 = 3.0;
+/// The room the editor keeps under the toolbar and the find bar; with less the column scrolls.
+const EDITOR_ROOM: f32 = 140.0;
 /// The most entries the tag list shows.
 const SHOWN: usize = 60;
 
@@ -33,27 +36,37 @@ const SHOWN: usize = 60;
 pub(super) const REFUSED: &str =
     "That edit would break the markup, so it was not taken. Type { for the tag list.";
 
+/// Where the height of the toolbar and the find bar, as last drawn, is kept.
+fn head_id() -> egui::Id {
+    egui::Id::unique("text-expert-head")
+}
+
 /// The Editor tab, `height` high.
 pub(super) fn editor_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
     let r = crate::look::of(ui).roles;
     let width = ui.available_width();
     let cards = [
-        (r.surface_container_low, width * 0.2),
-        (r.surface_container_lowest, width * 0.55),
+        (r.surface_container_low, width * 0.17),
+        (r.surface_container_lowest, width * 0.615),
         (r.surface_container, 0.0),
     ];
     let mut caret = None;
     super::columns(ui, height, cards, |ui, column| match column {
         0 => message_list(ui, p, pane),
-        // the toolbar stays; the body under it scrolls on its own
+        // the toolbar stays; the body under it scrolls on its own. Only a low window, with no
+        // room left for the editor, scrolls the whole column
         1 => {
-            // a low window scrolls the toolbar and the find bar away with the body
+            let head: f32 = ui.data(|d| d.get_temp(head_id())).unwrap_or(0.0);
             let room = ui.available_height();
-            caret = egui::ScrollArea::vertical()
-                .id_salt("text-expert-centre")
-                .auto_shrink([false, false])
-                .show(ui, |ui| centre(ui, p, pane, room))
-                .inner;
+            if room - head >= EDITOR_ROOM {
+                caret = centre(ui, p, pane, true);
+            } else {
+                caret = egui::ScrollArea::vertical()
+                    .id_salt("text-expert-centre")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| centre(ui, p, pane, false))
+                    .inner;
+            }
         }
         _ => {
             egui::ScrollArea::vertical()
@@ -120,8 +133,7 @@ fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         };
         super::menu_chip(
             ui,
-            &shown,
-            |chip| chip.enabled(!tag_names.is_empty()),
+            widgets::chip(&t, &shown).enabled(!tag_names.is_empty()),
             |ui| {
                 for name in &tag_names {
                     if ui.button(RichText::new(name).monospace()).clicked() {
@@ -393,7 +405,7 @@ pub(super) struct Caret {
 
 /// The part chooser, the toolbar, the mode row, find and replace, the editor with its gutter
 /// and width bars, the diff, the tags of the file and the text box preview.
-fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) -> Option<Caret> {
+fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, scrolls: bool) -> Option<Caret> {
     let top = ui.cursor().top();
     let text = pane.text.clone();
     let colors = pane.colors().to_vec();
@@ -423,6 +435,8 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) -> Option<
         .clone()
         .unwrap_or_else(|| format!("#{index}"));
     let parts = open.file.parts.len();
+    let row = ui.spacing().interact_size.y;
+    ui.spacing_mut().interact_size.y = t.size.chip;
     let heading = ui
         .horizontal_wrapped(|ui| {
             let heading = ui.label(
@@ -448,6 +462,7 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) -> Option<
             heading
         })
         .inner;
+    ui.spacing_mut().interact_size.y = row;
     if (open.part, open.index) != (part, index) {
         // another language: drawn from the next frame
         ui.ctx().request_repaint();
@@ -553,252 +568,251 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) -> Option<
     let mut raw_error = broken.map(|(_, why)| why);
     // under the toolbar: the editor, the diff and the preview scroll, with a bar that shows
     // there is more
-    let room = (height - (ui.cursor().top() - top)).max(140.0);
-    let (caret, shown) = egui::ScrollArea::vertical()
-        .id_salt(("text-expert-body", &path, part, index))
-        .auto_shrink([false, false])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-        // what is left under the toolbar, never more: the Save row stays where it is
-        .max_height(room)
-        .min_scrolled_height(room)
-        .show(ui, |ui| {
-            let row_start = ui.cursor().left();
-            let (galley, galley_pos, editor_rect) = ui
-                .horizontal_top(|ui| {
-                    ui.add_space(GUTTER);
-                    let editor_width = (ui.available_width() - BARS).max(120.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(editor_width, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            if raw {
-                                let output = super::text_input(
-                                    egui::TextEdit::multiline(&mut shown_text)
-                                        .id(id)
-                                        .font(egui::TextStyle::Monospace)
-                                        .desired_rows(8)
-                                        .desired_width(f32::INFINITY),
-                                )
-                                .show(ui);
-                                let response = output.response.response.labelled_by(heading.id);
-                                if response.changed() {
-                                    match citrustool_text::markup::parse_raw(&shown_text) {
-                                        Ok(tokens) => {
-                                            open.edit(
-                                                &text,
-                                                citrustool_text::markup::print(
-                                                    &tokens,
-                                                    text.profile,
-                                                ),
-                                            );
-                                            view.raw_text =
-                                                Some(((part, index), shown_text.clone()));
-                                            raw_error = None;
-                                        }
-                                        Err(err) => {
-                                            // an unsaved edit of its own, which Save refuses
-                                            // until it is fixed
-                                            open.set_broken(
-                                                (part, index),
-                                                shown_text.clone(),
-                                                err.to_string(),
-                                            );
-                                            raw_error = Some(err.to_string());
-                                        }
+    let head = ui.cursor().top() - top;
+    if ui.data(|d| d.get_temp::<f32>(head_id())) != Some(head) {
+        ui.data_mut(|d| d.insert_temp(head_id(), head));
+        ui.ctx().request_repaint();
+    }
+    let body = |ui: &mut Ui| {
+        let row_start = ui.cursor().left();
+        let (galley, galley_pos, editor_rect) = ui
+            .horizontal_top(|ui| {
+                ui.add_space(GUTTER);
+                let editor_width = (ui.available_width() - BARS).max(120.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(editor_width, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        if raw {
+                            let output = super::text_input(
+                                egui::TextEdit::multiline(&mut shown_text)
+                                    .id(id)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_rows(8)
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .show(ui);
+                            let response = output.response.response.labelled_by(heading.id);
+                            if response.changed() {
+                                match citrustool_text::markup::parse_raw(&shown_text) {
+                                    Ok(tokens) => {
+                                        open.edit(
+                                            &text,
+                                            citrustool_text::markup::print(&tokens, text.profile),
+                                        );
+                                        view.raw_text = Some(((part, index), shown_text.clone()));
+                                        raw_error = None;
+                                    }
+                                    Err(err) => {
+                                        // an unsaved edit of its own, which Save refuses
+                                        // until it is fixed
+                                        open.set_broken(
+                                            (part, index),
+                                            shown_text.clone(),
+                                            err.to_string(),
+                                        );
+                                        raw_error = Some(err.to_string());
                                     }
                                 }
-                                (output.galley, output.galley_pos, response.rect)
-                            } else {
-                                let parses = |m: &str| {
-                                    citrustool_text::markup::parse(m, text.profile).is_ok()
-                                };
-                                // tags may go, but the markup stays valid
-                                let gate =
-                                    |before: &str, after: &str| parses(after) || !parses(before);
-                                let options = super::text_editor::ChipOptions {
-                                    id,
-                                    label: Some(heading.id),
-                                    rows: 8,
-                                    whole_tags: true,
-                                    size: 15.0,
-                                    epoch,
-                                };
-                                let out = super::text_editor::chip_editor(
-                                    ui,
-                                    p,
-                                    &mut shown_text,
-                                    options,
-                                    &gate,
-                                );
-                                if out.changed {
-                                    open.edit(&text, shown_text.clone());
-                                } else if out.refused {
-                                    open.result = Some(Status::Error(REFUSED.into()));
-                                }
-                                (out.galley.0, out.galley.1, out.response.rect)
                             }
-                        },
-                    )
-                    .inner
-                })
-                .inner;
-            gutter(
-                ui,
-                p,
-                &galley,
-                galley_pos,
-                row_start,
-                editor_rect.right() + 8.0,
-                if font_ok { &line_fits } else { &[] },
-            );
-            // the tag list under the caret
-            if view.complete.is_some() {
-                let caret = selection(ui.ctx(), id).map_or(0, |s| s.0);
-                let at = galley
-                    .pos_from_cursor(CCursor::new(caret))
-                    .translate(galley_pos.to_vec2());
-                let list = filtered(&offers, view.complete.as_ref().map_or("", |c| &c.filter));
-                if let Some(complete) = view.complete.as_mut() {
-                    complete_popup(
-                        ui,
-                        p,
-                        at.left_bottom(),
-                        complete,
-                        from_msbp,
-                        opener,
-                        &list,
-                        &mut chosen,
-                    );
-                }
-            }
-            if let Some(error) = &raw_error {
-                ui.label(
-                    RichText::new(format!("Does not parse yet, so Save waits: {error}"))
-                        .color(p.warn),
+                            (output.galley, output.galley_pos, response.rect)
+                        } else {
+                            let parses =
+                                |m: &str| citrustool_text::markup::parse(m, text.profile).is_ok();
+                            // tags may go, but the markup stays valid
+                            let gate = |before: &str, after: &str| parses(after) || !parses(before);
+                            let options = super::text_editor::ChipOptions {
+                                id,
+                                label: Some(heading.id),
+                                rows: 8,
+                                whole_tags: true,
+                                size: 15.0,
+                                epoch,
+                            };
+                            let out = super::text_editor::chip_editor(
+                                ui,
+                                p,
+                                &mut shown_text,
+                                options,
+                                &gate,
+                            );
+                            if out.changed {
+                                open.edit(&text, shown_text.clone());
+                            } else if out.refused {
+                                open.result = Some(Status::Error(REFUSED.into()));
+                            }
+                            (out.galley.0, out.galley.1, out.response.rect)
+                        }
+                    },
+                )
+                .inner
+            })
+            .inner;
+        gutter(
+            ui,
+            p,
+            &galley,
+            galley_pos,
+            row_start,
+            editor_rect.right() + 8.0,
+            if font_ok { &line_fits } else { &[] },
+        );
+        // the tag list under the caret
+        if view.complete.is_some() {
+            let caret = selection(ui.ctx(), id).map_or(0, |s| s.0);
+            let at = galley
+                .pos_from_cursor(CCursor::new(caret))
+                .translate(galley_pos.to_vec2());
+            let list = filtered(&offers, view.complete.as_ref().map_or("", |c| &c.filter));
+            if let Some(complete) = view.complete.as_mut() {
+                complete_popup(
+                    ui,
+                    p,
+                    at.left_bottom(),
+                    complete,
+                    from_msbp,
+                    opener,
+                    &list,
+                    &mut chosen,
                 );
-            } else if let Err(err) = &tokens {
-                ui.label(RichText::new(err.to_string()).color(p.warn));
             }
-            // what goes in: a tag from the list, a literal bracket, a toolbar button
-            let sel = selection(ui.ctx(), id).unwrap_or_else(|| {
-                let end = shown_text.chars().count();
-                (end, end)
+        }
+        if let Some(error) = &raw_error {
+            ui.label(
+                RichText::new(format!("Does not parse yet, so Save waits: {error}")).color(p.warn),
+            );
+        } else if let Err(err) = &tokens {
+            ui.label(RichText::new(err.to_string()).color(p.warn));
+        }
+        // what goes in: a tag from the list, a literal bracket, a toolbar button
+        let sel = selection(ui.ctx(), id).unwrap_or_else(|| {
+            let end = shown_text.chars().count();
+            (end, end)
+        });
+        let mut put: Option<(String, usize)> = None;
+        if let Some(offer) = chosen {
+            view.complete = None;
+            let what = if raw { &offer.raw } else { &offer.markup };
+            put = Some(if raw {
+                splice(&shown_text, sel, what)
+            } else {
+                insert_at(&shown_text, sel, what, None)
             });
-            let mut put: Option<(String, usize)> = None;
-            if let Some(offer) = chosen {
-                view.complete = None;
-                let what = if raw { &offer.raw } else { &offer.markup };
-                put = Some(if raw {
-                    splice(&shown_text, sel, what)
-                } else {
-                    insert_at(&shown_text, sel, what, None)
-                });
-            } else if literal_bracket {
-                // `{{` and `[[` are a literal brace and bracket
-                view.complete = None;
-                let twice = opener.repeat(2);
-                put = Some(if raw {
-                    splice(&shown_text, sel, &twice)
-                } else {
-                    insert_at(&shown_text, sel, &twice, None)
-                });
-            } else if let Some((before, after)) = insert.take() {
-                put = Some(if raw {
-                    splice(&shown_text, sel, &before)
-                } else {
-                    insert_at(&shown_text, sel, &before, after.as_deref())
-                });
+        } else if literal_bracket {
+            // `{{` and `[[` are a literal brace and bracket
+            view.complete = None;
+            let twice = opener.repeat(2);
+            put = Some(if raw {
+                splice(&shown_text, sel, &twice)
+            } else {
+                insert_at(&shown_text, sel, &twice, None)
+            });
+        } else if let Some((before, after)) = insert.take() {
+            put = Some(if raw {
+                splice(&shown_text, sel, &before)
+            } else {
+                insert_at(&shown_text, sel, &before, after.as_deref())
+            });
+        }
+        if let Some((edited, caret)) = put {
+            if raw {
+                match citrustool_text::markup::parse_raw(&edited) {
+                    Ok(tokens) => {
+                        open.edit(&text, citrustool_text::markup::print(&tokens, text.profile));
+                        view.raw_text = Some(((part, index), edited.clone()));
+                    }
+                    Err(err) => {
+                        open.set_broken((part, index), edited.clone(), err.to_string());
+                    }
+                }
+            } else {
+                open.edit(&text, edited.clone());
             }
-            if let Some((edited, caret)) = put {
-                if raw {
+            set_caret(ui.ctx(), id, caret);
+            shown_text = edited;
+        }
+        if view.diff {
+            let original = open
+                .original
+                .as_ref()
+                .unwrap_or(&open.file)
+                .parts
+                .get(part)
+                .and_then(|m| m.messages.get(index))
+                .map(|m| citrustool_text::markup::print(m.tokens(), text.profile))
+                .unwrap_or_default();
+            diff(ui, p, &original, &open.markup(&text, part, index));
+        }
+        tag_list(
+            ui,
+            p,
+            text.profile,
+            &file_tags,
+            &open.markup(&text, part, index),
+            &mut insert,
+        );
+        if let Some((before, _)) = insert.take() {
+            if raw {
+                // the list shows markup: the raw form of the same tag goes in
+                if let Ok(tokens) = citrustool_text::markup::parse(&before, text.profile) {
+                    let (edited, caret) = splice(
+                        &shown_text,
+                        sel,
+                        &citrustool_text::markup::print_raw(&tokens),
+                    );
                     match citrustool_text::markup::parse_raw(&edited) {
                         Ok(tokens) => {
                             open.edit(&text, citrustool_text::markup::print(&tokens, text.profile));
-                            view.raw_text = Some(((part, index), edited.clone()));
+                            view.raw_text = Some(((part, index), edited));
                         }
                         Err(err) => {
-                            open.set_broken((part, index), edited.clone(), err.to_string());
+                            open.set_broken((part, index), edited, err.to_string());
                         }
                     }
-                } else {
-                    open.edit(&text, edited.clone());
-                }
-                set_caret(ui.ctx(), id, caret);
-                shown_text = edited;
-            }
-            if view.diff {
-                let original = open
-                    .original
-                    .as_ref()
-                    .unwrap_or(&open.file)
-                    .parts
-                    .get(part)
-                    .and_then(|m| m.messages.get(index))
-                    .map(|m| citrustool_text::markup::print(m.tokens(), text.profile))
-                    .unwrap_or_default();
-                diff(ui, p, &original, &open.markup(&text, part, index));
-            }
-            tag_list(
-                ui,
-                p,
-                text.profile,
-                &file_tags,
-                &open.markup(&text, part, index),
-                &mut insert,
-            );
-            if let Some((before, _)) = insert.take() {
-                if raw {
-                    // the list shows markup: the raw form of the same tag goes in
-                    if let Ok(tokens) = citrustool_text::markup::parse(&before, text.profile) {
-                        let (edited, caret) = splice(
-                            &shown_text,
-                            sel,
-                            &citrustool_text::markup::print_raw(&tokens),
-                        );
-                        match citrustool_text::markup::parse_raw(&edited) {
-                            Ok(tokens) => {
-                                open.edit(
-                                    &text,
-                                    citrustool_text::markup::print(&tokens, text.profile),
-                                );
-                                view.raw_text = Some(((part, index), edited));
-                            }
-                            Err(err) => {
-                                open.set_broken((part, index), edited, err.to_string());
-                            }
-                        }
-                        set_caret(ui.ctx(), id, caret);
-                    }
-                } else {
-                    let (edited, caret) = insert_at(&shown_text, sel, &before, None);
-                    open.edit(&text, edited);
                     set_caret(ui.ctx(), id, caret);
                 }
-            }
-            ui.add_space(8.0);
-            preview(
-                ui,
-                p,
-                open.class,
-                fit,
-                lines_per_page,
-                &colors,
-                size,
-                text.profile,
-            );
-            let caret = selection(ui.ctx(), id);
-            let shown = if raw {
-                match (open.broken((part, index)), &view.raw_text) {
-                    (Some((t, _)), _) => t.clone(),
-                    (None, Some((k, t))) if *k == (part, index) => t.clone(),
-                    _ => raw_text.unwrap_or_default(),
-                }
             } else {
-                open.markup(&text, part, index)
-            };
-            (caret, shown)
-        })
-        .inner;
+                let (edited, caret) = insert_at(&shown_text, sel, &before, None);
+                open.edit(&text, edited);
+                set_caret(ui.ctx(), id, caret);
+            }
+        }
+        ui.add_space(8.0);
+        preview(
+            ui,
+            p,
+            open.class,
+            fit,
+            lines_per_page,
+            &colors,
+            size,
+            text.profile,
+        );
+        let caret = selection(ui.ctx(), id);
+        let shown = if raw {
+            match (open.broken((part, index)), &view.raw_text) {
+                (Some((t, _)), _) => t.clone(),
+                (None, Some((k, t))) if *k == (part, index) => t.clone(),
+                _ => raw_text.unwrap_or_default(),
+            }
+        } else {
+            open.markup(&text, part, index)
+        };
+        (caret, shown)
+    };
+    let (caret, shown) = if scrolls {
+        egui::ScrollArea::vertical()
+            .id_salt(("text-expert-body", &path, part, index))
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            // what is left under the toolbar, never more: the Save row stays where it is
+            .max_height(ui.available_height())
+            .min_scrolled_height(ui.available_height().min(64.0))
+            .show(ui, body)
+            .inner
+    } else {
+        body(ui)
+    };
     if replace == Some(None) {
         pane.undo_replace();
     } else if let Some(Some(all)) = replace {
@@ -1157,13 +1171,19 @@ fn find_bar(
     replace: &mut Option<Option<bool>>,
 ) {
     let t = crate::look::of(ui);
-    super::section_card(ui, t.roles.surface_container, |ui| {
+    let hint = "Tags are never changed; only the text between them.";
+    let frame = egui::Frame::new()
+        .fill(t.roles.surface_container)
+        .corner_radius(t.radius.card)
+        .inner_margin(egui::Margin::same(8));
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
         // dense: the bar's two rows of chips and fields leave the editor its room
         ui.spacing_mut().interact_size.y = t.size.chip;
         ui.horizontal_wrapped(|ui| {
             let focus = find.focus.take();
-            // both fields and the two switches on one row where they fit
-            let field = ((ui.available_width() - 330.0) / 2.0).clamp(64.0, 200.0);
+            // both fields, the two switches and the count on one row where they fit
+            let field = ((ui.available_width() - 450.0) / 2.0).clamp(64.0, 200.0);
             let label = ui.label("Find");
             let input = ui
                 .add(super::text_input(
@@ -1199,21 +1219,6 @@ fn find_bar(
                     *on = !*on;
                 }
             }
-        });
-        ui.horizontal_wrapped(|ui| {
-            let scopes = [
-                (FindScope::Message, "This message"),
-                (FindScope::Language, "This language"),
-                (FindScope::All, "All languages"),
-            ];
-            for (scope, name) in scopes {
-                if ui
-                    .add(widgets::filter_chip(&t, name, find.scope == scope))
-                    .clicked()
-                {
-                    find.scope = scope;
-                }
-            }
             match count {
                 Some(Ok((n, m))) if !find.replace.pattern.is_empty() => {
                     ui.label(format!(
@@ -1227,17 +1232,34 @@ fn find_bar(
                 }
                 _ => {}
             }
+        });
+        ui.horizontal_wrapped(|ui| {
+            // the scopes and the actions on one row: the chosen scope shows by its container
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let scopes = [
+                (FindScope::Message, "This message"),
+                (FindScope::Language, "This language"),
+                (FindScope::All, "All languages"),
+            ];
+            for (scope, name) in scopes {
+                if ui
+                    .add(widgets::filter_chip(&t, name, find.scope == scope).without_check())
+                    .clicked()
+                {
+                    find.scope = scope;
+                }
+            }
             let can = !find.replace.pattern.is_empty();
             if ui
                 .add_enabled(can, widgets::chip(&t, "Replace"))
-                .on_hover_text("In this message, not saved yet")
+                .on_hover_text(format!("In this message, not saved yet. {hint}"))
                 .clicked()
             {
                 *replace = Some(Some(false));
             }
             if ui
                 .add_enabled(can, widgets::chip(&t, "Replace all"))
-                .on_hover_text("Everywhere in the scope, not saved yet")
+                .on_hover_text(format!("Everywhere in the scope, not saved yet. {hint}"))
                 .clicked()
             {
                 *replace = Some(Some(true));
@@ -1250,11 +1272,6 @@ fn find_bar(
                 *replace = Some(None);
             }
         });
-        ui.label(
-            RichText::new("Tags are never changed; only the text between them.")
-                .small()
-                .color(p.on_surface_variant),
-        );
     });
 }
 
@@ -1732,31 +1749,26 @@ fn toolbar(
 ) {
     let t = crate::look::of(ui);
     ui.horizontal_wrapped(|ui| {
-        super::menu_chip(
-            ui,
-            "Tag…",
-            |chip| chip,
-            |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(320.0)
-                    .show(ui, |ui| {
-                        for offer in offers {
-                            if ui
-                                .button(format!("{}  {}, {}", offer.id, offer.name, offer.params))
-                                .clicked()
-                            {
-                                let what = if raw { &offer.raw } else { &offer.markup };
-                                *insert = Some((what.clone(), None));
-                                ui.close();
-                            }
+        super::menu_chip(ui, widgets::chip(&t, "Tag…"), |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for offer in offers {
+                        if ui
+                            .button(format!("{}  {}, {}", offer.id, offer.name, offer.params))
+                            .clicked()
+                        {
+                            let what = if raw { &offer.raw } else { &offer.markup };
+                            *insert = Some((what.clone(), None));
+                            ui.close();
                         }
-                    });
-            },
-        )
+                    }
+                });
+        })
         .on_hover_text("Every tag the project's MSBP or the game profile names");
         // the raw form has no names: the named buttons go in as markup only
         if ui
-            .add_enabled(!raw, widgets::chip(&t, "Page break").icon(Icon::Draft))
+            .add_enabled(!raw, widgets::chip(&t, "Page break"))
             .on_hover_text(explain(profile, "page"))
             .clicked()
         {
@@ -1765,7 +1777,7 @@ fn toolbar(
         let pause = egui::Id::unique("text-expert-pause");
         let mut frames = ui.data(|d| d.get_temp::<u32>(pause)).unwrap_or(30);
         if ui
-            .add_enabled(!raw, widgets::chip(&t, "Pause").icon(Icon::HourglassTop))
+            .add_enabled(!raw, widgets::chip(&t, "Pause"))
             .on_hover_text(explain(profile, "wait_frames"))
             .clicked()
         {
@@ -1778,27 +1790,22 @@ fn toolbar(
                 .suffix(" frames"),
         );
         ui.data_mut(|d| d.insert_temp(pause, frames));
-        super::menu_chip(
-            ui,
-            "Size",
-            |chip| chip.enabled(!raw),
-            |ui| {
-                ui.label(
-                    RichText::new(explain(profile, "size"))
-                        .small()
-                        .color(p.on_surface_variant),
-                );
-                for size in SIZES {
-                    if ui.button(format!("{size} %")).clicked() {
-                        *insert = Some((format!("{{size:{size}}}"), Some("{size:100}".into())));
-                        ui.close();
-                    }
+        super::menu_chip(ui, widgets::chip(&t, "Size").enabled(!raw), |ui| {
+            ui.label(
+                RichText::new(explain(profile, "size"))
+                    .small()
+                    .color(p.on_surface_variant),
+            );
+            for size in SIZES {
+                if ui.button(format!("{size} %")).clicked() {
+                    *insert = Some((format!("{{size:{size}}}"), Some("{size:100}".into())));
+                    ui.close();
                 }
-            },
-        )
+            }
+        })
         .on_hover_text(explain(profile, "size"));
         let menu = |ui: &mut Ui| colours(ui, p, profile, colors, insert);
-        super::menu_chip(ui, "Colour", |chip| chip.enabled(!raw), menu)
+        super::menu_chip(ui, widgets::chip(&t, "Colour").enabled(!raw), menu)
             .on_hover_text(explain(profile, "color"));
     });
 }
@@ -1888,42 +1895,36 @@ fn tag_list(
         return;
     }
     ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        // a name never breaks inside: the row wraps instead
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        ui.label(RichText::new("Tags").small().color(p.on_surface_variant))
-            .on_hover_text("The tags of this file; the ones in this message are filled");
-        for (name, uses) in &names {
-            let here = here.contains(name);
-            // the ones in this message on a container
-            let r = crate::look::of(ui).roles;
-            super::menu_chip(
-                ui,
-                name,
-                |chip| {
-                    if here {
-                        chip.on_container(r.secondary_container, r.on_secondary_container)
-                    } else {
-                        chip.content(r.on_surface_variant)
-                    }
-                },
-                |ui| {
-                    ui.label(
-                        RichText::new(explain(profile, name))
-                            .small()
-                            .color(p.on_surface_variant),
-                    );
-                    for tag in uses {
-                        if ui.button(tag).clicked() {
-                            *insert = Some((tag.clone(), None));
-                            ui.close();
+    let t = crate::look::of(ui);
+    let legend = "The tags of this file; the ones in this message carry a check";
+    ui.label(RichText::new("Tags").small().color(p.on_surface_variant))
+        .on_hover_text(legend);
+    // a file may use dozens: three rows show, the rest scrolls
+    egui::ScrollArea::vertical()
+        .id_salt("text-expert-tag-list")
+        .max_height(TAG_ROWS * (t.size.chip + ui.spacing().item_spacing.y))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (name, uses) in &names {
+                    let chip = widgets::filter_chip(&t, name, here.contains(name));
+                    super::menu_chip(ui, chip, |ui| {
+                        ui.label(
+                            RichText::new(explain(profile, name))
+                                .small()
+                                .color(p.on_surface_variant),
+                        );
+                        for tag in uses {
+                            if ui.button(tag).clicked() {
+                                *insert = Some((tag.clone(), None));
+                                ui.close();
+                            }
                         }
-                    }
-                },
-            )
-            .on_hover_text(explain(profile, name));
-        }
-    });
+                    })
+                    .on_hover_text(explain(profile, name));
+                }
+            });
+        });
 }
 
 #[cfg(test)]

@@ -162,7 +162,7 @@ fn layout_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
     });
 }
 
-/// Outlines, bounding panes, zoom and background (today's View tab), in one row.
+/// Outlines, bounding panes, zoom and background (today's View tab).
 fn view_controls(ui: &mut Ui, open: &mut OpenLayout) {
     let t = crate::look::of(ui);
     ui.spacing_mut().interact_size.y = t.size.chip;
@@ -173,13 +173,16 @@ fn view_controls(ui: &mut Ui, open: &mut OpenLayout) {
         // a sized child, so the row wraps
         ui.allocate_ui(egui::vec2(220.0, t.size.chip), |ui| {
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::Slider::new(&mut open.zoom, 1.0..=8.0)
-                        .text("Zoom")
-                        .step_by(1.0),
-                );
+                ui.label("Zoom");
+                widgets::Slider::new(&t, 1.0..=8.0, "Zoom")
+                    .step(1.0)
+                    .width(100.0)
+                    .dense()
+                    .show_with_value(ui, &mut open.zoom);
             });
         });
+    });
+    ui.horizontal(|ui| {
         ui.label("Background");
         for (background, name) in [
             (Background::Checkers, "Checkers"),
@@ -449,15 +452,22 @@ fn edit_fields(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
     if let Some(v) = number(ui, "Height", pane.size[1], 1.0) {
         open.edit_pane(&name, |e| e.height = Some(v));
     }
-    let mut alpha = pane.alpha;
-    if ui
-        .add(egui::Slider::new(&mut alpha, 0..=255).text("Opacity"))
-        .changed()
-    {
-        open.edit_pane(&name, |e| e.alpha = Some(alpha));
-    }
+    let t = crate::look::of(ui);
+    let mut alpha = f32::from(pane.alpha);
+    ui.horizontal(|ui| {
+        ui.label("Opacity");
+        let changed = widgets::Slider::new(&t, 0.0..=255.0, "Opacity")
+            .step(1.0)
+            .width(100.0)
+            .dense()
+            .show_with_value(ui, &mut alpha)
+            .changed();
+        if changed {
+            open.edit_pane(&name, |e| e.alpha = Some(alpha as u8));
+        }
+    });
     let mut visible = pane.visible;
-    if ui.checkbox(&mut visible, "Visible").changed() {
+    if widgets::switch(ui, &t, &mut visible, "Visible").changed() {
         open.edit_pane(&name, |e| e.visible = Some(visible));
     }
     let (corners, material): ([[u8; 4]; 4], Option<usize>) = match &pane.kind {
@@ -674,7 +684,7 @@ fn transport(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
             open.step_frame(1.0);
         }
         ui.label(format!("Frame {} of {}", open.frame.floor(), end));
-        ui.checkbox(&mut open.looped, "Loop");
+        widgets::switch(ui, &t, &mut open.looped, "Loop");
         ui.label(
             RichText::new(format!("{:.1} s", end / FRAMES_PER_SECOND)).color(p.on_surface_variant),
         );

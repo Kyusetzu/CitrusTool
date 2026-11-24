@@ -380,6 +380,9 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
         return;
     };
     let t = crate::look::of(ui);
+    // the list leaves what the chosen image below it, as last drawn, takes
+    let below_id = ui.scope_id().with("layout-image-below");
+    let below: f32 = ui.data(|d| d.get_temp(below_id)).unwrap_or(190.0);
     ui.label(RichText::new("Images on this screen").family(FontFamily::Name(MEDIUM.into())));
     ui.add_space(4.0);
     let listed = open.screen_images().to_vec();
@@ -390,7 +393,7 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
     let mut chosen = None;
     egui::ScrollArea::vertical()
         .id_salt(("layout-images", &open.path))
-        .max_height((ui.available_height() - 190.0).max(60.0))
+        .max_height((ui.available_height() - below).max(60.0))
         .auto_shrink([false, true])
         .show(ui, |ui| {
             for (name, on) in &listed {
@@ -454,7 +457,12 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
                             chosen = Some(name.clone());
                         }
                         let tags = on.iter().map(|s| s.tag()).collect::<Vec<_>>().join(", ");
-                        ui.label(RichText::new(tags).small().color(p.on_surface_variant));
+                        // under the name, not under the row's pill
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(12.0);
+                            ui.label(RichText::new(tags).small().color(p.on_surface_variant));
+                        });
                     });
                 });
             }
@@ -462,6 +470,24 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
     if let Some(name) = chosen {
         open.image = Some(name);
     }
+    let drawn = ui
+        .scope(|ui| chosen_image(ui, p, pane))
+        .response
+        .rect
+        .height()
+        + ui.spacing().item_spacing.y;
+    if (drawn - below).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(below_id, drawn));
+        ui.ctx().request_repaint();
+    }
+}
+
+/// The chosen image: its facts, replacing and saving it.
+fn chosen_image(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
+    let t = crate::look::of(ui);
+    let Some(open) = pane.open.as_mut() else {
+        return;
+    };
     super::rule(ui);
     let Some(name) = open.image.clone() else {
         ui.label(
@@ -718,18 +744,25 @@ fn animations(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
         }
         // whole frames, or a slider that rounds would call each frame played a change
         let mut frame = open.frame.floor();
-        if ui
-            .add(
-                egui::Slider::new(&mut frame, 0.0..=end)
-                    .integer()
-                    .text("frame"),
-            )
-            .changed()
-        {
+        let changed = ui
+            .allocate_ui(egui::vec2(190.0, t.size.chip), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("frame");
+                    widgets::Slider::new(&t, 0.0..=end, "frame")
+                        .step(1.0)
+                        .width(100.0)
+                        .dense()
+                        .show_with_value(ui, &mut frame)
+                        .changed()
+                })
+                .inner
+            })
+            .inner;
+        if changed {
             open.play(false);
             open.set_frame(frame);
         }
-        ui.checkbox(&mut open.looped, "Loop");
+        widgets::switch(ui, &t, &mut open.looped, "Loop");
         ui.label(
             RichText::new(format!("{:.1} s", end / FRAMES_PER_SECOND)).color(p.on_surface_variant),
         );

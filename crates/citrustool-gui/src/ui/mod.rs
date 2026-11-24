@@ -206,6 +206,25 @@ pub(super) fn at_least<R>(
         .inner
 }
 
+/// The fields of a card, in the width there is or, in a narrower card, in an area that scrolls
+/// sideways.
+pub(super) fn card_fields(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui)) {
+    let room = ui.available_width();
+    if room >= CARD_FIELDS {
+        return add(ui);
+    }
+    egui::ScrollArea::horizontal()
+        .id_salt(salt)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.set_width(CARD_FIELDS);
+            add(ui);
+        });
+}
+
+/// The width a card's labels, fields and Browse buttons need.
+const CARD_FIELDS: f32 = 440.0;
+
 /// A single-line text input as high as a button, with its text in the middle.
 pub(super) fn tall_text_input(edit: egui::TextEdit<'_>) -> Input<'_> {
     text_input(
@@ -214,17 +233,13 @@ pub(super) fn tall_text_input(edit: egui::TextEdit<'_>) -> Input<'_> {
     )
 }
 
-/// A chip that opens a menu.
+/// A chip that opens a menu, with an arrow after its label.
 pub(super) fn menu_chip(
     ui: &mut Ui,
-    label: &str,
-    chip: impl FnOnce(crate::widgets::Button<'_>) -> crate::widgets::Button<'_>,
+    chip: crate::widgets::Button<'_>,
     menu: impl FnOnce(&mut Ui),
 ) -> egui::Response {
-    let t = crate::look::of(ui);
-    let response = ui.add(chip(
-        crate::widgets::chip(&t, label).icon(crate::icons::Icon::ArrowDropDown),
-    ));
+    let response = ui.add(chip.trailing_icon(crate::icons::Icon::ArrowDropDown));
     egui::Popup::menu(&response).show(menu);
     response
 }

@@ -235,7 +235,7 @@ fn simple(
                     .is_some_and(|v| v.plain_files.contains(&node.path)) =>
         {
             match state.text_pane() {
-                Some(pane) => super::flow::plain_pane(ui, p, pane, &node.path),
+                Some(pane) => super::flow::plain(ui, p, pane, &node.path),
                 None => false,
             }
         }
