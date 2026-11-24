@@ -1437,6 +1437,69 @@ pub(super) mod tests {
         assert!(height >= 140.0, "{height} px of the editor");
     }
 
+    fn expert_at(
+        f: &Fixture,
+        size: egui::Vec2,
+    ) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+        with_text(f);
+        let state = state_at(f, "project/");
+        let mut h = super::super::tests::harness_sized(state, 0.25, size);
+        h.state_mut().open_files(Some(TALK.into()));
+        h.run_steps(8);
+        h.state_mut().texts[0].expert = true;
+        h.run_steps(8);
+        h
+    }
+
+    #[test]
+    fn typing_after_ctrl_f_lands_in_find_in_a_low_window() {
+        let f = fixture();
+        let mut h = expert_at(&f, egui::vec2(1100.0, 700.0));
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+        h.run_steps(6);
+        h.event(egui::Event::Text("bye".into()));
+        h.run_steps(2);
+        let find = h.state().texts[0].view.find.as_ref().unwrap();
+        assert_eq!(find.replace.pattern, "bye");
+    }
+
+    #[test]
+    fn the_find_fields_focus_survives_the_columns_threshold() {
+        let f = fixture();
+        let tall = egui::vec2(1280.0, 800.0);
+        let low = egui::vec2(1280.0, 640.0);
+        let mut h = expert_at(&f, tall);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+        h.run_steps(6);
+        for (n, size) in [low, tall, low].into_iter().enumerate() {
+            h.set_size(size);
+            h.run_steps(6);
+            h.event(egui::Event::Text("x".into()));
+            h.run_steps(2);
+            let find = h.state().texts[0].view.find.as_ref().unwrap();
+            assert_eq!(find.replace.pattern.len(), n + 1, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn the_find_hint_shows_on_the_field_and_on_disabled_buttons() {
+        let hint = "Tags are never changed; only the text between them.";
+        for label in ["Find", "Replace", "Replace all"] {
+            let f = fixture();
+            let mut h = expert_at(&f, egui::vec2(1280.0, 800.0));
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+            h.run_steps(6);
+            let node = h
+                .query_all_by_label(label)
+                .last()
+                .unwrap_or_else(|| panic!("{label}"));
+            let at = node.rect().center();
+            h.hover_at(at);
+            h.run_steps(8);
+            assert!(h.query_by_label_contains(hint).is_some(), "{label}");
+        }
+    }
+
     #[test]
     fn the_text_box_stays_light_in_both_themes() {
         let f = fixture();

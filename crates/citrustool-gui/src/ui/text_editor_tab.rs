@@ -58,15 +58,14 @@ pub(super) fn editor_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
         1 => {
             let head: f32 = ui.data(|d| d.get_temp(head_id())).unwrap_or(0.0);
             let room = ui.available_height();
-            if room - head >= EDITOR_ROOM {
-                caret = centre(ui, p, pane, true);
-            } else {
-                caret = egui::ScrollArea::vertical()
-                    .id_salt("text-expert-centre")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| centre(ui, p, pane, false))
-                    .inner;
-            }
+            let roomy = room - head >= EDITOR_ROOM;
+            // the same areas in both, scrolling or not, so the fields keep their ids and the focus
+            caret = egui::ScrollArea::vertical()
+                .id_salt("text-expert-centre")
+                .scroll([false, !roomy])
+                .auto_shrink([false, false])
+                .show(ui, |ui| centre(ui, p, pane, roomy))
+                .inner;
         }
         _ => {
             egui::ScrollArea::vertical()
@@ -800,19 +799,27 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, scrolls: bool) -> Optio
         };
         (caret, shown)
     };
-    let (caret, shown) = if scrolls {
-        egui::ScrollArea::vertical()
-            .id_salt(("text-expert-body", &path, part, index))
-            .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-            // what is left under the toolbar, never more: the Save row stays where it is
-            .max_height(ui.available_height())
-            .min_scrolled_height(ui.available_height().min(64.0))
-            .show(ui, body)
-            .inner
+    // in the scrolled column the body takes its own height
+    let left = if scrolls {
+        ui.available_height()
     } else {
-        body(ui)
+        f32::INFINITY
     };
+    let bar = if scrolls {
+        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+    } else {
+        egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+    };
+    let (caret, shown) = egui::ScrollArea::vertical()
+        .id_salt(("text-expert-body", &path, part, index))
+        .scroll([false, scrolls])
+        .auto_shrink([false, !scrolls])
+        .scroll_bar_visibility(bar)
+        // what is left under the toolbar, never more: the Save row stays where it is
+        .max_height(left)
+        .min_scrolled_height(left.min(64.0))
+        .show(ui, body)
+        .inner;
     if replace == Some(None) {
         pane.undo_replace();
     } else if let Some(Some(all)) = replace {
@@ -1193,7 +1200,8 @@ fn find_bar(
                         .id_salt("text-expert-find")
                         .desired_width(field),
                 ))
-                .labelled_by(label.id);
+                .labelled_by(label.id)
+                .on_hover_text(hint);
             if focus == Some(false) {
                 input.request_focus();
             }
@@ -1253,6 +1261,7 @@ fn find_bar(
             if ui
                 .add_enabled(can, widgets::chip(&t, "Replace"))
                 .on_hover_text(format!("In this message, not saved yet. {hint}"))
+                .on_disabled_hover_text(hint)
                 .clicked()
             {
                 *replace = Some(Some(false));
@@ -1260,6 +1269,7 @@ fn find_bar(
             if ui
                 .add_enabled(can, widgets::chip(&t, "Replace all"))
                 .on_hover_text(format!("Everywhere in the scope, not saved yet. {hint}"))
+                .on_disabled_hover_text(hint)
                 .clicked()
             {
                 *replace = Some(Some(true));

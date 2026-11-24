@@ -160,7 +160,12 @@ fn head(
         }
     }
     if let Some(detail) = detail {
-        ui.label(RichText::new(detail).color(p.on_surface_variant));
+        // clear of the way back, whose button is taller than the title's line
+        let text = RichText::new(detail).color(p.on_surface_variant);
+        let width = (ui.available_width() - back_width).max(0.0);
+        ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
+            ui.add(egui::Label::new(text).wrap());
+        });
     }
     if let Some(line) = file {
         ui.add(egui::Label::new(RichText::new(line).color(p.on_surface_variant).small()).wrap());

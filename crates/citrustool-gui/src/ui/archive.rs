@@ -390,56 +390,58 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         ];
         widgets::segmented(ui, &t, &tasks, &mut card.task);
         ui.add_space(10.0);
-        egui::Grid::new("archive-fields")
-            .num_columns(2)
-            .min_row_height(t.size.button)
-            .spacing([16.0, 10.0])
-            .show(ui, |ui| {
-                let label = ui.label("Archive");
-                let shown = chosen
-                    .as_deref()
-                    .map(|a| super::path::ellipsised(a, 40))
-                    .unwrap_or_else(|| "none".into());
-                widgets::select(ui, &t, "archive-choice", &shown, 260.0, |ui| {
-                    // thousands in a large project: only the lines in view are drawn
-                    let choices: Vec<&String> = member.iter().chain(archives.iter()).collect();
-                    let height = ui.spacing().interact_size.y;
-                    egui::ScrollArea::vertical().max_height(320.0).show_rows(
-                        ui,
-                        height,
-                        choices.len(),
-                        |ui, range| {
-                            for archive in &choices[range] {
-                                let on = chosen.as_deref() == Some(archive.as_str());
-                                if ui
-                                    .selectable_label(on, super::path::ellipsised(archive, 48))
-                                    .clicked()
-                                {
-                                    card.archive = (*archive).clone();
-                                }
-                            }
-                        },
-                    );
-                })
-                .labelled_by(label.id);
-                ui.end_row();
-                match card.task {
-                    ArchiveTask::ToFolder => {
-                        let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
-                        run |= entered;
-                    }
-                    ArchiveTask::FromFolder => {
-                        path_row(
+        super::card_fields(ui, "archive-fields-scroll", |ui| {
+            egui::Grid::new("archive-fields")
+                .num_columns(2)
+                .min_row_height(t.size.button)
+                .spacing([16.0, 10.0])
+                .show(ui, |ui| {
+                    let label = ui.label("Archive");
+                    let shown = chosen
+                        .as_deref()
+                        .map(|a| super::path::ellipsised(a, 40))
+                        .unwrap_or_else(|| "none".into());
+                    widgets::select(ui, &t, "archive-choice", &shown, 260.0, |ui| {
+                        // thousands in a large project: only the lines in view are drawn
+                        let choices: Vec<&String> = member.iter().chain(archives.iter()).collect();
+                        let height = ui.spacing().interact_size.y;
+                        egui::ScrollArea::vertical().max_height(320.0).show_rows(
                             ui,
-                            "Folder",
-                            &mut card.folder,
-                            &browse_dir,
-                            Pick::Folder,
-                            "a folder made by Archive to folder",
+                            height,
+                            choices.len(),
+                            |ui, range| {
+                                for archive in &choices[range] {
+                                    let on = chosen.as_deref() == Some(archive.as_str());
+                                    if ui
+                                        .selectable_label(on, super::path::ellipsised(archive, 48))
+                                        .clicked()
+                                    {
+                                        card.archive = (*archive).clone();
+                                    }
+                                }
+                            },
                         );
+                    })
+                    .labelled_by(label.id);
+                    ui.end_row();
+                    match card.task {
+                        ArchiveTask::ToFolder => {
+                            let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
+                            run |= entered;
+                        }
+                        ArchiveTask::FromFolder => {
+                            path_row(
+                                ui,
+                                "Folder",
+                                &mut card.folder,
+                                &browse_dir,
+                                Pick::Folder,
+                                "a folder made by Archive to folder",
+                            );
+                        }
                     }
-                }
-            });
+                });
+        });
         ui.add_space(8.0);
         let (label, hint) = match card.task {
             ArchiveTask::ToFolder => (
@@ -2990,6 +2992,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_small_window_keeps_the_archives_card_in_the_pane() {
+        let f = garc_fixture(&sample_garc());
+        let size = egui::vec2(640.0, 420.0);
+        let state = state_at(&f, "project/");
+        let mut h = super::super::tests::harness_sized(state, 0.25, size);
+        h.state_mut()
+            .choose_action(citrustool::front::actions::QuickAction::Archives);
+        h.run_steps(10);
+        // the card's main action is as wide as the card
+        let action = get(&h, "Write files").rect();
+        assert!(action.right() <= 600.0, "{action:?}");
+        // the detail line of the header stays clear of the way back
+        let back = h.get_by_label("Back to the path").rect();
+        let detail = h.get_by_label_contains("Project, Game").rect();
+        assert!(!back.expand(4.0).intersects(detail), "{back:?} {detail:?}");
+    }
+
     /// The explorer (a project, a nested SARC, the rail), the file bar on a texture and a text,
     /// the Archives card and small windows, in light and dark for Lime (two of them for Lemon
     /// too), as PNGs into `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
@@ -3103,6 +3123,11 @@ mod tests {
                 h.state_mut().status = None;
                 h.run();
                 save(&mut h, "archives");
+                h.set_size(egui::vec2(640.0, 420.0));
+                h.run_steps(6);
+                save(&mut h, "archives-smallest");
+                h.set_size(wide);
+                h.run_steps(6);
                 let out = tempfile::tempdir().unwrap();
                 let folder = out.path().join("entries");
                 h.state_mut().archive_card.output = folder.display().to_string();

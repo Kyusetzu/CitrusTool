@@ -188,12 +188,11 @@ pub(super) fn at_least<R>(
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let room = ui.available_size();
-    if room.x >= min.x && room.y >= min.y {
-        return add(ui);
-    }
     let size = room.max(min);
+    // the same area at every size, so what is in it keeps its ids and the focus
     egui::ScrollArea::both()
         .id_salt(salt)
+        .scroll([size.x > room.x, size.y > room.y])
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let layout = egui::Layout::top_down(egui::Align::Min);
@@ -210,14 +209,12 @@ pub(super) fn at_least<R>(
 /// sideways.
 pub(super) fn card_fields(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui)) {
     let room = ui.available_width();
-    if room >= CARD_FIELDS {
-        return add(ui);
-    }
     egui::ScrollArea::horizontal()
         .id_salt(salt)
+        .scroll([room < CARD_FIELDS, false])
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            ui.set_width(CARD_FIELDS);
+            ui.set_width(room.max(CARD_FIELDS));
             add(ui);
         });
 }

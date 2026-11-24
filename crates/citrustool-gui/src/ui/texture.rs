@@ -1041,6 +1041,17 @@ fn side_cards(
     }
 }
 
+/// A width's name and its number, kept together where the row wraps.
+fn width_field<N: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut N) {
+    let size = egui::vec2(104.0, ui.spacing().interact_size.y);
+    ui.allocate_ui(size, |ui| {
+        ui.horizontal(|ui| {
+            let name = ui.label(label);
+            ui.add(egui::DragValue::new(value)).labelled_by(name.id);
+        });
+    });
+}
+
 /// A font's characters: finding one, its widths, adding one.
 fn font_section(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, path: &str) {
     let t = crate::look::of(ui);
@@ -1060,17 +1071,11 @@ fn font_section(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, path: &str) {
     let mut save = false;
     let mut add = false;
     if let Some((glyph, widths)) = pane.font_widths.as_mut() {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("Glyph {glyph}")).color(p.on_surface_variant));
-            let name = ui.label("Left");
-            ui.add(egui::DragValue::new(&mut widths.left))
-                .labelled_by(name.id);
-            let name = ui.label("Width");
-            ui.add(egui::DragValue::new(&mut widths.glyph))
-                .labelled_by(name.id);
-            let name = ui.label("Advance");
-            ui.add(egui::DragValue::new(&mut widths.advance))
-                .labelled_by(name.id);
+            width_field(ui, "Left", &mut widths.left);
+            width_field(ui, "Width", &mut widths.glyph);
+            width_field(ui, "Advance", &mut widths.advance);
         });
         if ui
             .add(widgets::tonal(&t, "Save widths").icon(Icon::Save))
@@ -1703,6 +1708,32 @@ pub(super) mod tests {
             .collect();
         rects.sort_by(|a, b| a.0.total_cmp(&b.0));
         rects.into_iter().map(|(_, fill)| fill).collect()
+    }
+
+    #[test]
+    fn a_small_window_shows_a_fonts_width_fields() {
+        let f = fixture();
+        const FONT: &str = "0000/romfs/font/f.bcfnt";
+        let project = f.dir.path().join("project");
+        std::fs::create_dir_all(project.join("0000/romfs/font")).unwrap();
+        let font = citrustool_texture::testing::font_bytes(0x41);
+        std::fs::write(project.join(FONT), font).unwrap();
+        let size = eframe::egui::vec2(640.0, 420.0);
+        let state = super::super::tests::state_at(&f, "project/");
+        let mut h = super::super::tests::harness_sized(state, 0.25, size);
+        h.state_mut().open_files(Some(FONT.into()));
+        h.run_steps(8);
+        let pane = h.state_mut().texture_pane().unwrap();
+        pane.font_char = "B".into();
+        pane.font_find(FONT);
+        h.run_steps(6);
+        for field in ["Left", "Width", "Advance"] {
+            let node = h
+                .query_all_by_role_and_label(eframe::egui::accesskit::Role::SpinButton, field)
+                .next()
+                .unwrap();
+            assert!(node.rect().right() <= 612.0, "{field} {:?}", node.rect());
+        }
     }
 
     #[test]
