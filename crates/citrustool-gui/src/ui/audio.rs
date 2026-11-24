@@ -228,16 +228,11 @@ enum Marker {
     LoopEnd,
 }
 
-/// The veil over what a trim cuts away: it darkens in dark and fades toward the ground in
-/// light, where a black veil would sink the waveform's ink into a mid grey.
-fn trim_shade(theme: egui::Theme) -> Color32 {
-    match theme {
-        egui::Theme::Dark => Color32::from_black_alpha(110),
-        egui::Theme::Light => {
-            let g = crate::look::Look::LIGHT.ground;
-            Color32::from_rgba_unmultiplied(g.r(), g.g(), g.b(), 170)
-        }
-    }
+/// The veil over what a trim cuts away: the surface at two thirds, so the cut part fades toward
+/// the surface in both themes.
+fn trim_shade(t: &crate::look::Tokens) -> Color32 {
+    let g = t.roles.surface;
+    Color32::from_rgba_unmultiplied(g.r(), g.g(), g.b(), 170)
 }
 
 /// A waveform of `len` samples drawn from `peaks` (of the part `view` shows, else of all); a
@@ -321,7 +316,7 @@ pub(super) fn waveform(
         );
     }
     if let Some((a, b)) = marks.trim {
-        let shade = trim_shade(ui.ctx().theme());
+        let shade = trim_shade(&crate::look::of(ui));
         painter.rect_filled(
             egui::Rect::from_x_y_ranges(rect.left()..=x_of(a), rect.y_range()),
             0.0,
@@ -711,7 +706,7 @@ pub(super) fn round_play(ui: &mut Ui, p: &Palette, playing: bool, size: f32) -> 
     let k = size / 72.0;
     painter.circle_filled(c, size / 2.0, p.primary);
     let pressed = response.is_pointer_button_down_on();
-    if let Some(layer) = super::state_layer(p.on_primary, response.hovered(), pressed) {
+    if let Some(layer) = crate::widgets::state_layer(p.on_primary, response.hovered(), pressed) {
         painter.circle_filled(c, size / 2.0, layer);
     }
     if response.has_focus() {
@@ -1033,30 +1028,30 @@ pub(super) mod tests {
     use citrustool_audio::testing::{ARCHIVE, STREAM, sample_project};
 
     #[test]
-    fn the_trim_shade_darkens_in_dark_and_fades_in_light() {
+    fn the_trim_shade_fades_toward_the_surface() {
         use eframe::egui::{Color32, Theme};
-        assert_eq!(
-            super::trim_shade(Theme::Dark),
-            Color32::from_black_alpha(110)
-        );
-        assert!(
-            super::trim_shade(Theme::Light).r() > 128,
-            "light fades, not darkens"
-        );
         // a premultiplied veil over an opaque colour
         let over = |v: Color32, u: Color32| {
             let k = 1.0 - f32::from(v.a()) / 255.0;
             let m = |a: u8, b: u8| (f32::from(a) + f32::from(b) * k).round() as u8;
             Color32::from_rgb(m(v.r(), u.r()), m(v.g(), u.g()), m(v.b(), u.b()))
         };
-        // the trim lines still read over what they cut away, on either glass
-        for theme in [Theme::Dark, Theme::Light] {
-            let t = crate::look::Look::of(theme);
-            let line = crate::theme::palette(theme).mark_colours().playhead;
-            for glass in [t.glass, t.window_glass] {
-                let bg = over(super::trim_shade(theme), over(glass, t.ground));
-                let c = crate::look::contrast(line, bg);
-                assert!(c >= 3.0, "{theme:?}: {c:.2}");
+        // the trim lines still read over what they cut away, on panes and windows, for every
+        // seed
+        for (name, seed) in crate::scheme::SEEDS {
+            for theme in [Theme::Dark, Theme::Light] {
+                let t = crate::look::tokens(seed, theme);
+                let shade = super::trim_shade(&t);
+                assert_eq!(shade.a(), 170);
+                let line = crate::theme::palette(seed, theme).mark_colours().playhead;
+                for pane in [
+                    t.roles.surface_container_low,
+                    t.roles.surface_container_high,
+                ] {
+                    let bg = over(shade, pane);
+                    let c = crate::look::contrast(line, bg);
+                    assert!(c >= 3.0, "{name} {theme:?}: {c:.2}");
+                }
             }
         }
     }

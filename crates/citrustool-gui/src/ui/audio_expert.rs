@@ -1391,11 +1391,12 @@ fn spectra_view(
     let Some(run) = pane.open.as_mut().and_then(|o| o.spectrum.as_mut()) else {
         return;
     };
-    // drawn once per result, scale and look
+    // drawn once per result, scale and colour ramp
+    let ramp = p.spectrum_ramp();
     if run
         .textures
         .as_ref()
-        .is_none_or(|(l, bg, _)| (*l, *bg) != (log, p.container_lowest))
+        .is_none_or(|(l, r, _)| (*l, *r) != (log, ramp))
     {
         let textures = spectra
             .iter()
@@ -1403,12 +1404,12 @@ fn spectra_view(
             .map(|(c, s)| {
                 ui.ctx().load_texture(
                     format!("audio-spectrum-{c}"),
-                    crate::audio::spectrum_image(s, log, p.spectrum_ramp()),
+                    crate::audio::spectrum_image(s, log, ramp),
                     egui::TextureOptions::LINEAR,
                 )
             })
             .collect();
-        run.textures = Some((log, p.container_lowest, textures));
+        run.textures = Some((log, ramp, textures));
     }
     let Some((_, _, textures)) = run.textures.clone() else {
         return;
@@ -1945,6 +1946,39 @@ mod tests {
                 "{theme:?}"
             );
         }
+    }
+
+    /// The spectrum's textures of the first audio pane.
+    fn spectrum_textures(h: &H) -> Vec<egui::TextureId> {
+        h.state().audio_panes[0]
+            .open
+            .as_ref()
+            .and_then(|o| o.spectrum.as_ref())
+            .and_then(|r| r.textures.as_ref())
+            .map(|(.., t)| t.iter().map(|t| t.id()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_new_seed_redraws_the_spectrum() {
+        let f = fixture();
+        let mut h = town_expert(&f);
+        h.state_mut().theme = egui::ThemePreference::Light;
+        h.ctx.set_theme(egui::Theme::Light);
+        h.state_mut().model_threads = true;
+        ctrl_tab(&mut h, false);
+        spectrum_done(&mut h).expect("a spectrum");
+        let before = spectrum_textures(&h);
+        assert!(!before.is_empty());
+        // the ramp follows the seed: its pictures are made again in the new colours
+        h.state_mut().set_seed(4);
+        h.run();
+        let after = spectrum_textures(&h);
+        assert!(!after.is_empty());
+        assert!(
+            before.iter().all(|id| !after.contains(id)),
+            "{before:?} {after:?}"
+        );
     }
 
     #[test]

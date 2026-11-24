@@ -1011,7 +1011,7 @@ pub(super) mod tests {
     fn checker_shapes() -> usize {
         let ctx = eframe::egui::Context::default();
         let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
-            let p = crate::theme::palette(eframe::egui::Theme::Light);
+            let p = crate::theme::palette(crate::look::DEFAULT_SEED, eframe::egui::Theme::Light);
             let view = eframe::egui::Rect::from_min_size(
                 eframe::egui::pos2(10.0, 10.0),
                 eframe::egui::vec2(400.0, 300.0),
@@ -1036,7 +1036,7 @@ pub(super) mod tests {
 
     #[test]
     fn light_checkerboard_squares_are_clearly_apart() {
-        let p = crate::theme::palette(eframe::egui::Theme::Light);
+        let p = crate::theme::palette(crate::look::DEFAULT_SEED, eframe::egui::Theme::Light);
         let [a, b] = p.checker;
         let luma = |c: eframe::egui::Color32| {
             0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b())

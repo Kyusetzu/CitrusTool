@@ -85,7 +85,7 @@ fn main() -> ExitCode {
         Box::new(|cc| {
             // the fonts apply from the first pass on, before anything is laid out
             citrustool_gui::theme::install_fonts(&cc.egui_ctx, true);
-            citrustool_gui::theme::install_style(&cc.egui_ctx, state.theme);
+            citrustool_gui::theme::apply(&cc.egui_ctx, state.seed_colour(), state.theme);
             Ok(Box::new(GuiApp::new(state)))
         }),
     ) {

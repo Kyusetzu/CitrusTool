@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 
 use super::{editor, paint_state_layer, palette, sidebar};
-use crate::look::Look;
+use crate::look::Tokens;
 use crate::state::{Form, GuiState};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::actions::QuickAction;
@@ -160,7 +160,7 @@ fn column(
     height: Option<f32>,
 ) {
     let p = palette(ui);
-    let look = PathLook::of(ui.ctx().theme());
+    let look = PathLook::of(&crate::look::of(ui));
     // the frame is painted behind the content once its size is known
     let behind = ui.painter().add(Shape::Noop);
     let inner = width - 2.0 * f32::from(INSET);
@@ -199,11 +199,11 @@ fn column(
     response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Group, true, &name));
 }
 
-/// The path's own colours in one look: the steps' frames, the "You are here" chip and the
-/// target rows. Dark keeps its white veils; light takes the Fog tokens.
+/// The path's own colours: the steps' frames, the "You are here" chip and the target rows,
+/// from the roles (through the adapter until Task 4 moves the path onto the roles).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct PathLook {
-    /// The current step's fill and edge: raised glass.
+    /// The current step's fill and edge: a raised container with the outline.
     pub current: (Color32, Color32),
     /// A done step's edge.
     pub done: Color32,
@@ -219,33 +219,15 @@ pub(super) struct PathLook {
 }
 
 impl PathLook {
-    pub(super) fn of(theme: egui::Theme) -> Self {
-        match theme {
-            egui::Theme::Dark => Self {
-                current: (Look::DARK.glass_on_ground, Color32::from_white_alpha(56)),
-                done: Look::DARK.edge,
-                later: Color32::from_white_alpha(46),
-                chip: Color32::from_white_alpha(26),
-                target_on: (
-                    Color32::from_white_alpha(26),
-                    Color32::from_white_alpha(102),
-                ),
-                target_off: (Color32::TRANSPARENT, Color32::from_white_alpha(31)),
-                card_lifts: false,
-            },
-            egui::Theme::Light => {
-                let l = &Look::LIGHT;
-                Self {
-                    current: (l.glass_on_ground, l.edge_strong),
-                    done: l.edge,
-                    later: l.edge_strong,
-                    // a white chip would vanish on the raised glass; the well sinks it
-                    chip: l.well,
-                    target_on: (l.selected, l.edge_strong),
-                    target_off: (Color32::TRANSPARENT, l.edge),
-                    card_lifts: true,
-                }
-            }
+    pub(super) fn of(t: &Tokens) -> Self {
+        Self {
+            current: (t.glass_on_ground, t.edge_strong),
+            done: t.edge,
+            later: t.edge_strong,
+            chip: t.well,
+            target_on: (t.selected, t.edge_strong),
+            target_off: (Color32::TRANSPARENT, t.edge),
+            card_lifts: t.theme == egui::Theme::Light,
         }
     }
 }
@@ -1021,8 +1003,9 @@ mod tests {
 
     #[test]
     fn the_light_card_lifts_and_the_dark_one_does_not() {
-        assert!(super::PathLook::of(egui::Theme::Light).card_lifts);
-        assert!(!super::PathLook::of(egui::Theme::Dark).card_lifts);
+        let lime = |theme| crate::look::tokens(crate::look::DEFAULT_SEED, theme);
+        assert!(super::PathLook::of(&lime(egui::Theme::Light)).card_lifts);
+        assert!(!super::PathLook::of(&lime(egui::Theme::Dark)).card_lifts);
     }
 
     #[test]
@@ -1589,7 +1572,8 @@ mod tests {
         h.key_press(egui::Key::B);
         h.run();
         let purpose = h.get_by_label(Target::Emulator.explain()).rect();
-        let step_fill = crate::theme::palette(egui::Theme::Light).container_low;
+        let step_fill =
+            crate::theme::palette(crate::look::DEFAULT_SEED, egui::Theme::Light).container_low;
         let column = step(&h, 3);
         let card = h.output().shapes.iter().any(|s| match &s.shape {
             egui::epaint::Shape::Rect(r) => {
@@ -1676,7 +1660,7 @@ mod tests {
         let h = wide(state_at(&f, "project/"), egui::ThemePreference::Light);
         assert_eq!(step_holding(&h, "You are here"), 2);
         assert_eq!(step_holding(&h, "Done"), 1);
-        let l = crate::look::Look::LIGHT;
+        let l = crate::look::tokens(crate::look::DEFAULT_SEED, egui::Theme::Light);
         let rects: Vec<_> = h
             .output()
             .shapes
@@ -1700,37 +1684,25 @@ mod tests {
             "a done step has the glass edge"
         );
         let dashed = super::super::tests::painted_colours(&h.output().shapes)
-            .contains(&super::PathLook::of(egui::Theme::Light).later);
+            .contains(&super::PathLook::of(&l).later);
         assert!(dashed, "a later step has its dashed edge");
     }
 
     #[test]
-    fn the_path_keeps_its_dark_colours() {
-        let d = super::PathLook::of(egui::Theme::Dark);
-        assert_eq!(d.done, crate::look::Look::DARK.edge);
-        assert_eq!(d.later, egui::Color32::from_white_alpha(46));
-        assert_eq!(
-            d.current,
-            (
-                crate::look::Look::DARK.glass_on_ground,
-                egui::Color32::from_white_alpha(56)
-            )
-        );
-        assert_eq!(d.chip, egui::Color32::from_white_alpha(26));
-        assert_eq!(
-            d.target_on,
-            (
-                egui::Color32::from_white_alpha(26),
-                egui::Color32::from_white_alpha(102)
-            )
-        );
-        assert_eq!(
-            d.target_off,
-            (
-                egui::Color32::TRANSPARENT,
-                egui::Color32::from_white_alpha(31)
-            )
-        );
+    fn the_path_takes_its_colours_from_the_roles() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let t = crate::look::tokens(crate::look::DEFAULT_SEED, theme);
+            let r = t.roles;
+            let d = super::PathLook::of(&t);
+            assert_eq!(d.current, (r.surface_container_high, r.outline));
+            assert_eq!((d.done, d.later), (r.outline_variant, r.outline));
+            assert_eq!(d.chip, r.surface_container_highest);
+            assert_eq!(d.target_on, (r.secondary_container, r.outline));
+            assert_eq!(
+                d.target_off,
+                (egui::Color32::TRANSPARENT, r.outline_variant)
+            );
+        }
     }
 
     #[test]
@@ -1753,8 +1725,7 @@ mod tests {
         h.get_by_role_and_label(egui::accesskit::Role::Button, Target::Console.label())
             .click();
         h.run();
-        let l = crate::look::Look::LIGHT;
-        let p = crate::theme::palette(egui::Theme::Light);
+        let l = crate::look::tokens(crate::look::DEFAULT_SEED, egui::Theme::Light);
         let build = step(&h, 3);
         let rows: Vec<_> = h
             .output()
@@ -1775,7 +1746,7 @@ mod tests {
             rows.contains(&(egui::Color32::TRANSPARENT, l.edge)),
             "{rows:?}"
         );
-        assert!(!rows.iter().any(|(_, e)| *e == p.outline), "{rows:?}");
+        assert!(!rows.iter().any(|(_, e)| *e == l.text), "{rows:?}");
     }
 
     #[test]

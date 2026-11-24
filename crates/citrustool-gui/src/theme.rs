@@ -1,15 +1,17 @@
-//! The GUI's look: monochrome Material 3 in light and dark. Neutral tones carry every surface and
-//! control; the only hues are muted status colours, and only on status text.
+//! The GUI's look: Material You (Material 3 with a scheme from a seed colour) in light and dark.
+//! [`crate::look`] holds the tokens; this module builds egui's style from them, installs the
+//! fonts and remembers the theme and seed.
 
 use std::path::Path;
 
-use crate::look::Look;
+use crate::look::{self, Tokens};
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle, Theme,
     ThemePreference, Vec2,
 };
 
-/// The Material 3 colour roles CitrusTool uses, from the neutral tonal palette.
+/// The colour roles the views read, by their old names. An adapter, removed in Task 8: every
+/// field is a Material 3 role of the seed and theme (see [`palette`]).
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     /// The look this palette belongs to.
@@ -26,21 +28,22 @@ pub struct Palette {
     pub on_surface_variant: Color32,
     pub outline: Color32,
     pub outline_variant: Color32,
-    /// The fill of the one primary action per view: the strongest neutral, not a hue.
+    /// The fill of the one primary action per view.
     pub primary: Color32,
     pub on_primary: Color32,
     pub error: Color32,
     pub warn: Color32,
     pub ok: Color32,
-    /// The tag of a file CitrusTool can edit as text: the one hue in the tree.
+    /// The tag of a file CitrusTool can edit as text: the primary container.
     pub text_tag: Color32,
     pub on_text_tag: Color32,
-    /// The tag of a file CitrusTool can edit as textures: the tree's second hue.
+    /// The tag of a file CitrusTool can edit as textures: the tertiary container.
     pub texture_tag: Color32,
     pub on_texture_tag: Color32,
-    /// The tag of a file CitrusTool can edit as audio: the tree's third hue.
+    /// The tag of a file CitrusTool can edit as audio: the secondary container.
     pub audio_tag: Color32,
     pub on_audio_tag: Color32,
+    /// The tag of a model: the tertiary container too (the tag always carries its word).
     pub model_tag: Color32,
     pub on_model_tag: Color32,
 }
@@ -49,71 +52,44 @@ const fn grey(v: u8) -> Color32 {
     Color32::from_rgb(v, v, v)
 }
 
-/// The palette of `theme`.
-pub fn palette(theme: Theme) -> Palette {
-    match theme {
-        Theme::Light => {
-            let l = &Look::LIGHT;
-            Palette {
-                theme: Theme::Light,
-                // as in dark: the ground and the glass frames draw the surfaces; wells sink as a
-                // black veil, the steps up are white veils (quiet buttons, selected rows), since
-                // black steps would take muted text below AA over the darkest ground
-                surface: Color32::TRANSPARENT,
-                container_lowest: l.well,
-                container_low: l.glass,
-                container: l.raised,
-                container_high: l.quiet,
-                container_highest: l.selected,
-                checker: [grey(0xFF), grey(0xCC)],
-                on_surface: l.text,
-                on_surface_variant: l.muted,
-                outline: grey(0x6A),
-                outline_variant: l.edge,
-                primary: l.action,
-                on_primary: l.on_action,
-                error: Color32::from_rgb(0xBA, 0x1A, 0x1A),
-                warn: l.warn,
-                ok: l.ok,
-                text_tag: Color32::from_rgb(0xDC, 0xE4, 0xF2),
-                on_text_tag: Color32::from_rgb(0x24, 0x40, 0x6E),
-                texture_tag: Color32::from_rgb(0xF0, 0xE3, 0xD2),
-                on_texture_tag: Color32::from_rgb(0x6A, 0x43, 0x18),
-                audio_tag: Color32::from_rgb(0xE6, 0xDE, 0xF4),
-                on_audio_tag: Color32::from_rgb(0x4A, 0x2F, 0x78),
-                model_tag: Color32::from_rgb(0xD9, 0xED, 0xDE),
-                on_model_tag: Color32::from_rgb(0x23, 0x52, 0x32),
-            }
-        }
-        Theme::Dark => Palette {
-            theme: Theme::Dark,
-            // the ground and the glass frames draw the surfaces; the steps are white veils
-            surface: Color32::TRANSPARENT,
-            container_lowest: Color32::from_black_alpha(80),
-            container_low: Look::DARK.glass,
-            container: Look::DARK.raised,
-            container_high: Color32::from_white_alpha(18),
-            container_highest: Color32::from_white_alpha(28),
-            checker: [Color32::from_white_alpha(18), Color32::from_white_alpha(28)],
-            on_surface: Look::DARK.text,
-            on_surface_variant: Look::DARK.muted,
-            outline: grey(0x91),
-            outline_variant: Look::DARK.edge,
-            primary: Look::DARK.action,
-            on_primary: Look::DARK.on_action,
-            error: Color32::from_rgb(0xFF, 0xB4, 0xAB),
-            warn: Look::DARK.warn,
-            ok: Look::DARK.ok,
-            text_tag: Color32::from_rgb(0x00, 0x45, 0x8F),
-            on_text_tag: Color32::from_rgb(0xD6, 0xE3, 0xFF),
-            texture_tag: Color32::from_rgb(0x6A, 0x38, 0x00),
-            on_texture_tag: Color32::from_rgb(0xFF, 0xDD, 0xB8),
-            audio_tag: Color32::from_rgb(0x4F, 0x37, 0x8B),
-            on_audio_tag: Color32::from_rgb(0xEA, 0xDD, 0xFF),
-            model_tag: Color32::from_rgb(0x0F, 0x52, 0x2E),
-            on_model_tag: Color32::from_rgb(0xC4, 0xEE, 0xD0),
+/// The palette of `tokens`.
+pub fn palette_of(t: &Tokens) -> Palette {
+    let r = &t.roles;
+    Palette {
+        theme: t.theme,
+        surface: r.surface,
+        container_lowest: r.surface_container_lowest,
+        container_low: r.surface_container_low,
+        container: r.surface_container,
+        container_high: r.surface_container_high,
+        container_highest: r.surface_container_highest,
+        checker: match t.theme {
+            Theme::Light => [grey(0xFF), grey(0xCC)],
+            Theme::Dark => [grey(0x3A), grey(0x4A)],
         },
+        on_surface: r.on_surface,
+        on_surface_variant: r.on_surface_variant,
+        outline: r.outline,
+        outline_variant: r.outline_variant,
+        primary: r.primary,
+        on_primary: r.on_primary,
+        error: r.error,
+        warn: r.warning,
+        ok: r.success,
+        text_tag: r.primary_container,
+        on_text_tag: r.on_primary_container,
+        texture_tag: r.tertiary_container,
+        on_texture_tag: r.on_tertiary_container,
+        audio_tag: r.secondary_container,
+        on_audio_tag: r.on_secondary_container,
+        model_tag: r.tertiary_container,
+        on_model_tag: r.on_tertiary_container,
     }
+}
+
+/// The palette of `seed` in `theme`.
+pub fn palette(seed: Color32, theme: Theme) -> Palette {
+    palette_of(&look::tokens(seed, theme))
 }
 
 /// The colours views draw marks with over their glass, plot wells and pictures: lines and
@@ -187,36 +163,28 @@ impl Palette {
     }
 }
 
-/// An egui shadow from a look's (x, y, blur, alpha, colour).
-pub(crate) fn shadow((x, y, blur, alpha, colour): (f32, f32, f32, f32, Color32)) -> Shadow {
-    Shadow {
-        offset: [x as i8, y as i8],
-        blur: blur as u8,
-        spread: 0,
-        color: Color32::from_rgba_unmultiplied(
-            colour.r(),
-            colour.g(),
-            colour.b(),
-            (alpha * 255.0).round() as u8,
-        ),
-    }
-}
+/// The Material 3 shadow of menus and popups (elevation 2).
+pub const MENU_SHADOW: Shadow = Shadow {
+    offset: [0, 2],
+    blur: 6,
+    spread: 2,
+    color: Color32::from_rgba_premultiplied(0, 0, 0, 38),
+};
 
-/// The text selection inside inputs. Dark keeps the style's selection; light inverts it (the
-/// muted grey under near-white text), since the white row tone barely shows on a well.
-pub fn input_selection(theme: Theme) -> egui::style::Selection {
-    match theme {
-        Theme::Dark => {
-            let p = palette(theme);
-            egui::style::Selection {
-                bg_fill: p.container_highest,
-                stroke: Stroke::new(1.0, p.on_surface),
-            }
-        }
-        Theme::Light => egui::style::Selection {
-            bg_fill: Look::LIGHT.muted,
-            stroke: Stroke::new(1.0, Look::LIGHT.on_action),
-        },
+/// The Material 3 shadow of dialogs and sheets (elevation 3).
+pub const DIALOG_SHADOW: Shadow = Shadow {
+    offset: [0, 4],
+    blur: 8,
+    spread: 3,
+    color: Color32::from_rgba_premultiplied(0, 0, 0, 38),
+};
+
+/// The text selection inside inputs: primary under on-primary text. The style's selection (the
+/// secondary container) is too close in tone to the input's surface container highest to show.
+pub fn input_selection(t: &Tokens) -> egui::style::Selection {
+    egui::style::Selection {
+        bg_fill: t.roles.primary,
+        stroke: Stroke::new(1.0, t.roles.on_primary),
     }
 }
 
@@ -233,90 +201,70 @@ pub const SYMBOLS: &str = "symbols";
 /// The named font family of the filled Material Symbols, for an active or selected state.
 pub const SYMBOLS_FILLED: &str = "symbols-filled";
 
-/// The egui style of `theme`: the palette, Material shapes and spacing, and the type scale.
-pub fn style(theme: Theme) -> egui::Style {
-    let p = palette(theme);
+/// The egui style of `seed` in `theme`: the roles, Material 3 shapes and the type scale.
+pub fn style(seed: Color32, theme: Theme) -> egui::Style {
+    let t = look::tokens(seed, theme);
+    let r = &t.roles;
+    let p = palette_of(&t);
     let mut style = egui::Style::default();
     let v = &mut style.visuals;
     *v = match theme {
         Theme::Light => egui::Visuals::light(),
         Theme::Dark => egui::Visuals::dark(),
     };
-    // the glass frames draw panels over the ground in both themes
-    v.panel_fill = p.surface;
-    // popups, menus and windows need an opaque fill
-    let t = Look::of(theme);
-    v.window_fill = t.glass_on_ground;
-    v.window_corner_radius = CornerRadius::same(28);
-    if theme == Theme::Dark {
-        v.window_stroke = Stroke::NONE;
-        v.window_shadow = Shadow {
-            offset: [0, 8],
-            blur: 24,
-            spread: 0,
-            color: Color32::from_black_alpha(120),
-        };
-        v.popup_shadow = Shadow {
-            offset: [0, 4],
-            blur: 12,
-            spread: 0,
-            color: Color32::from_black_alpha(100),
-        };
-    } else {
-        // light glass shows its 1 px dark edge; the shadows are the look's, popups take the
-        // panel's and windows the window's
-        v.window_stroke = Stroke::new(1.0, t.edge);
-        v.window_shadow = shadow(t.window_shadow);
-        v.popup_shadow = shadow(t.panel_shadow);
-    }
-    v.menu_corner_radius = CornerRadius::same(4);
-    v.faint_bg_color = p.container_low;
-    v.extreme_bg_color = p.container_lowest;
-    v.text_edit_bg_color = Some(p.container_lowest);
-    v.code_bg_color = p.container;
-    v.hyperlink_color = p.on_surface;
-    v.warn_fg_color = p.warn;
-    v.error_fg_color = p.error;
-    v.weak_text_color = Some(p.on_surface_variant);
-    v.selection.bg_fill = p.container_highest;
-    v.selection.stroke = Stroke::new(1.0, p.on_surface);
-    v.text_cursor.stroke = Stroke::new(2.0, p.on_surface);
+    v.panel_fill = r.surface;
+    v.window_fill = r.surface_container_high;
+    v.window_corner_radius = CornerRadius::same(t.radius.dialog);
+    v.window_stroke = Stroke::NONE;
+    v.window_shadow = DIALOG_SHADOW;
+    v.popup_shadow = MENU_SHADOW;
+    v.menu_corner_radius = CornerRadius::same(t.radius.menu);
+    v.faint_bg_color = r.surface_container_low;
+    v.extreme_bg_color = r.surface_container_highest;
+    v.text_edit_bg_color = Some(r.surface_container_highest);
+    v.code_bg_color = r.surface_container;
+    v.hyperlink_color = r.primary;
+    v.warn_fg_color = r.warning;
+    v.error_fg_color = r.error;
+    v.weak_text_color = Some(r.on_surface_variant);
+    v.selection.bg_fill = r.secondary_container;
+    v.selection.stroke = Stroke::new(1.0, r.on_secondary_container);
+    v.text_cursor.stroke = Stroke::new(2.0, r.primary);
     v.striped = false;
     v.indent_has_left_vline = false;
 
-    let radius = CornerRadius::same(8);
+    let radius = CornerRadius::same(t.radius.chip);
     let w = &mut v.widgets;
-    w.noninteractive.bg_fill = p.surface;
-    w.noninteractive.weak_bg_fill = p.surface;
-    w.noninteractive.bg_stroke = Stroke::new(1.0, p.outline_variant);
-    w.noninteractive.fg_stroke = Stroke::new(1.0, p.on_surface);
+    // static parts draw no fill of their own: they sit on their pane's container
+    w.noninteractive.bg_fill = Color32::TRANSPARENT;
+    w.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, r.outline_variant);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, r.on_surface);
     w.noninteractive.corner_radius = radius;
     let states = [
-        (&mut w.inactive, p.container_high, p.outline),
-        (&mut w.hovered, p.container_highest, p.on_surface_variant),
-        (&mut w.active, p.container_highest, p.on_surface),
-        (&mut w.open, p.container_highest, p.on_surface),
+        (&mut w.inactive, p.container_high, r.outline),
+        (&mut w.hovered, p.container_highest, r.on_surface_variant),
+        (&mut w.active, p.container_highest, r.on_surface),
+        (&mut w.open, p.container_highest, r.on_surface),
     ];
     for (state, fill, stroke) in states {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
         state.bg_stroke = Stroke::new(1.0, stroke);
-        state.fg_stroke = Stroke::new(1.0, p.on_surface);
+        state.fg_stroke = Stroke::new(1.0, r.on_surface);
         state.corner_radius = radius;
         state.expansion = 0.0;
     }
 
     let s = &mut style.spacing;
-    // dark: egui's resting handle is invisible over the glass; it shows in the text tone
-    if theme == Theme::Dark {
-        s.scroll = egui::style::ScrollStyle {
-            foreground_color: true,
-            dormant_handle_opacity: 0.45,
-            active_handle_opacity: 0.7,
-            interact_handle_opacity: 1.0,
-            ..egui::style::ScrollStyle::floating()
-        };
-    }
+    // the resting scroll handle shows in the text tone, over any container
+    s.scroll = egui::style::ScrollStyle {
+        foreground_color: true,
+        dormant_handle_opacity: 0.5,
+        active_handle_opacity: 0.7,
+        interact_handle_opacity: 1.0,
+        ..egui::style::ScrollStyle::floating()
+    };
     s.item_spacing = Vec2::new(8.0, 6.0);
     s.button_padding = Vec2::new(16.0, 6.0);
     s.interact_size = Vec2::new(40.0, 28.0);
@@ -324,20 +272,12 @@ pub fn style(theme: Theme) -> egui::Style {
     s.menu_margin = Margin::same(8);
     s.combo_height = 300.0;
 
+    let ts = &t.type_scale;
     style.text_styles = [
-        (
-            TextStyle::Small,
-            FontId::new(12.0, FontFamily::Proportional),
-        ),
-        (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
-        (
-            TextStyle::Button,
-            FontId::new(14.0, FontFamily::Name(MEDIUM.into())),
-        ),
-        (
-            TextStyle::Heading,
-            FontId::new(20.0, FontFamily::Name(MEDIUM.into())),
-        ),
+        (TextStyle::Small, ts.body_small.font()),
+        (TextStyle::Body, ts.body_medium.font()),
+        (TextStyle::Button, ts.label_large.font()),
+        (TextStyle::Heading, ts.title_large.font()),
         (
             TextStyle::Monospace,
             FontId::new(13.0, FontFamily::Monospace),
@@ -416,12 +356,24 @@ pub fn install_fonts(ctx: &egui::Context, system_fonts: bool) {
     ctx.set_fonts(fonts);
 }
 
-/// Applies both themes' styles to `ctx` and follows `preference`; the fonts from
-/// [`install_fonts`] must be active.
-pub fn install_style(ctx: &egui::Context, preference: ThemePreference) {
-    ctx.set_style_of(Theme::Light, style(Theme::Light));
-    ctx.set_style_of(Theme::Dark, style(Theme::Dark));
+/// Restyles `ctx` for `seed`: both themes' styles at once, so a system theme change keeps it,
+/// and the seed kept for the views ([`look::seed`]). The theme choice stays as it is.
+pub fn restyle(ctx: &egui::Context, seed: Color32) {
+    look::remember_seed(ctx, seed);
+    ctx.set_style_of(Theme::Light, style(seed, Theme::Light));
+    ctx.set_style_of(Theme::Dark, style(seed, Theme::Dark));
+}
+
+/// Applies `seed` and follows `preference`; the fonts from [`install_fonts`] must be active.
+pub fn apply(ctx: &egui::Context, seed: Color32, preference: ThemePreference) {
+    restyle(ctx, seed);
     ctx.set_theme(preference);
+}
+
+/// [`apply`] with the default seed, for the tests' harnesses.
+#[cfg(test)]
+pub fn install_style(ctx: &egui::Context, preference: ThemePreference) {
+    apply(ctx, look::DEFAULT_SEED, preference);
 }
 
 /// Puts the platform's faces right after Roboto Flex, in front of egui's own fonts, as fallbacks
@@ -646,11 +598,6 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    /// The looks' tones lean at most slightly cool.
-    fn grey(c: Color32) -> bool {
-        c.r().abs_diff(c.b()).max(c.g().abs_diff(c.b())) <= 12
-    }
-
     /// A translucent (premultiplied) veil composited over an opaque colour.
     fn veil_over(veil: Color32, under: Color32) -> Color32 {
         let k = 1.0 - f32::from(veil.a()) / 255.0;
@@ -664,10 +611,29 @@ mod tests {
 
     const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
 
+    /// Every seed in both themes, with its name.
+    fn every_scheme() -> impl Iterator<Item = (&'static str, Color32, Theme)> {
+        crate::scheme::SEEDS
+            .into_iter()
+            .flat_map(|(name, seed)| THEMES.map(|theme| (name, seed, theme)))
+    }
+
+    /// The surface and its five containers in `p`: what text and marks are drawn on.
+    fn surfaces(p: &Palette) -> [Color32; 6] {
+        [
+            p.surface,
+            p.container_lowest,
+            p.container_low,
+            p.container,
+            p.container_high,
+            p.container_highest,
+        ]
+    }
+
     #[test]
     fn palettes_report_their_theme() {
-        for theme in THEMES {
-            assert_eq!(palette(theme).theme, theme);
+        for (_, seed, theme) in every_scheme() {
+            assert_eq!(palette(seed, theme).theme, theme);
         }
     }
 
@@ -679,18 +645,11 @@ mod tests {
     }
 
     #[test]
-    fn overlay_colours_read_in_both_themes() {
-        for theme in THEMES {
-            let p = palette(theme);
-            let t = Look::of(theme);
-            let panel = veil_over(t.glass, t.ground);
-            let window = veil_over(t.window_glass, t.ground);
-            // the glasses, and the plot wells and cards laid on them
-            let mut under = vec![panel, window];
-            for base in [panel, window] {
-                under.push(veil_over(p.container_lowest, base));
-                under.push(veil_over(p.container_low, base));
-            }
+    fn overlay_colours_read_for_every_seed() {
+        for (name, seed, theme) in every_scheme() {
+            let p = palette(seed, theme);
+            // the panes, windows and the plot wells and cards laid on them
+            let under = surfaces(&p).to_vec();
             let m = p.mark_colours();
             // the waveform's loop region, under the playhead, trim and loop lines
             let looped: Vec<_> = under
@@ -698,11 +657,7 @@ mod tests {
                 .map(|bg| veil_over(p.audio_tag.gamma_multiply(0.55), *bg))
                 .collect();
             // the spectrum, under the pointer line: its quiet and loud ends
-            let spectrum: Vec<_> = p
-                .spectrum_ramp()
-                .iter()
-                .flat_map(|c| [veil_over(*c, panel), veil_over(*c, window)])
-                .collect();
+            let spectrum = p.spectrum_ramp().to_vec();
             let mut marks: Vec<(&str, Color32, Option<Color32>, Vec<Color32>)> = vec![
                 ("playhead", m.playhead, None, [&under[..], &looped].concat()),
                 ("loop", m.loop_edge, None, [&under[..], &looped].concat()),
@@ -721,234 +676,189 @@ mod tests {
                     m.selection,
                     Some(m.selection_under),
                     // over a layout picture: its black, white and checker backgrounds
-                    [
-                        &[Color32::BLACK, Color32::WHITE][..],
-                        &p.checker.map(|c| veil_over(c, window)),
-                    ]
-                    .concat(),
+                    [&[Color32::BLACK, Color32::WHITE][..], &p.checker].concat(),
                 ),
             ];
             marks.extend(m.curves.iter().map(|c| ("curve", *c, None, under.clone())));
-            for (name, mark, below, bgs) in marks {
+            for (mark_name, mark, below, bgs) in marks {
                 for bg in bgs {
                     let c = line_reads(mark, below, bg);
-                    assert!(c >= 3.0, "{theme:?} {name} {mark:?} on {bg:?}: {c:.2}");
+                    assert!(
+                        c >= 3.0,
+                        "{name} {theme:?} {mark_name} {mark:?} on {bg:?}: {c:.2}"
+                    );
                 }
             }
             // text chips and the labels on plots: text, so 4.5:1
-            for (name, ink) in [("chip", p.on_surface), ("muted chip", p.on_surface_variant)] {
+            for (chip, ink) in [("chip", p.on_surface), ("muted chip", p.on_surface_variant)] {
                 for bg in &under {
                     let c = contrast(ink, *bg);
-                    assert!(c >= 4.5, "{theme:?} {name} on {bg:?}: {c:.2}");
+                    assert!(c >= 4.5, "{name} {theme:?} {chip} on {bg:?}: {c:.2}");
                 }
             }
         }
     }
 
     #[test]
-    fn mark_colours_keep_the_dark_colours() {
-        let m = palette(Theme::Dark).mark_colours();
-        let d = Look::DARK;
-        assert_eq!(m.playhead, d.text);
-        assert_eq!(m.loop_edge, Color32::from_rgb(0xEA, 0xDD, 0xFF));
-        assert_eq!(m.focus, d.action);
-        assert_eq!(
-            (m.pointer, m.pointer_under),
-            (Color32::WHITE, Color32::BLACK)
-        );
-        assert_eq!(m.keys, d.muted);
-        assert_eq!(m.selection, d.action);
-        assert_eq!(m.frame, d.ok);
-        assert_eq!(m.zero, super::grey(0x91));
-        assert_eq!(m.curves, [d.text, d.action, d.muted]);
+    fn mark_colours_come_from_the_roles() {
+        for (_, seed, theme) in every_scheme() {
+            let r = crate::look::tokens(seed, theme).roles;
+            let m = palette(seed, theme).mark_colours();
+            assert_eq!(m.playhead, r.on_surface);
+            assert_eq!(m.loop_edge, r.on_secondary_container);
+            assert_eq!((m.focus, m.selection), (r.primary, r.primary));
+            assert_eq!(m.keys, r.on_surface_variant);
+            assert_eq!(m.frame, r.success);
+            assert_eq!(m.zero, r.outline);
+            assert_eq!(m.curves, [r.on_surface, r.primary, r.on_surface_variant]);
+        }
     }
 
     #[test]
-    fn the_light_pointer_is_white_over_black() {
-        let m = palette(Theme::Light).mark_colours();
-        assert_eq!(
-            (m.pointer, m.pointer_under),
-            (Color32::WHITE, Color32::BLACK)
-        );
+    fn the_pointer_is_white_over_black() {
+        for theme in THEMES {
+            let m = palette(crate::look::DEFAULT_SEED, theme).mark_colours();
+            assert_eq!(
+                (m.pointer, m.pointer_under),
+                (Color32::WHITE, Color32::BLACK)
+            );
+        }
+        let m = palette(crate::look::DEFAULT_SEED, Theme::Light).mark_colours();
         assert_eq!(m.selection_under, Color32::WHITE);
     }
 
     #[test]
-    fn input_selection_reads_on_the_well() {
-        assert_eq!(
-            input_selection(Theme::Dark),
-            style(Theme::Dark).visuals.selection
-        );
-        let l = &Look::LIGHT;
-        let s = input_selection(Theme::Light);
-        assert_eq!(s.bg_fill.a(), 255);
-        let worst = crate::look::worst_case::under_glass(Theme::Light);
-        for under in [l.glass_on_ground, worst] {
-            let well = veil_over(l.well, under);
-            let ratio = contrast(s.bg_fill, well);
-            assert!(ratio >= 3.0, "selection on the well {well:?} is {ratio:.2}");
+    fn input_selection_reads_in_the_input() {
+        for (name, seed, theme) in every_scheme() {
+            let t = crate::look::tokens(seed, theme);
+            let s = input_selection(&t);
+            assert_eq!(s.bg_fill.a(), 255);
+            let input = t.roles.surface_container_highest;
+            let ratio = contrast(s.bg_fill, input);
+            assert!(
+                ratio >= 3.0,
+                "{name} {theme:?}: selection on the input is {ratio:.2}"
+            );
+            let ratio = contrast(s.stroke.color, s.bg_fill);
+            assert!(
+                ratio >= 4.5,
+                "{name} {theme:?}: selected text is {ratio:.2}"
+            );
         }
-        let ratio = contrast(s.stroke.color, s.bg_fill);
-        assert!(ratio >= 4.5, "selected text is {ratio:.2}");
     }
 
     #[test]
     fn text_meets_aa_on_every_surface() {
-        for theme in THEMES {
-            let p = palette(theme);
-            let surfaces = [
-                p.surface,
-                p.container_lowest,
-                p.container_low,
-                p.container,
-                p.container_high,
-                p.container_highest,
-            ];
+        for (name, seed, theme) in every_scheme() {
+            let p = palette(seed, theme);
             let texts = [p.on_surface, p.on_surface_variant, p.error, p.warn, p.ok];
-            // a translucent veil is measured over the worst case: the ground pixel closest to
-            // the text (lightest in dark, darkest in light) under the glass; a transparent
-            // surface is that glass itself
-            let under = crate::look::worst_case::under_glass(theme);
-            let over = |surface: Color32| match surface.a() {
-                255 => surface,
-                0 => under,
-                _ => veil_over(surface, under),
-            };
-            for surface in surfaces {
-                let surface = over(surface);
+            for surface in surfaces(&p) {
                 for text in texts {
                     let ratio = contrast(text, surface);
                     assert!(
                         ratio >= 4.5,
-                        "{theme:?}: {text:?} on {surface:?} is {ratio:.2}"
+                        "{name} {theme:?}: {text:?} on {surface:?} is {ratio:.2}"
                     );
                 }
-                let ratio = contrast(p.outline, surface);
-                assert!(
-                    ratio >= 3.0,
-                    "{theme:?}: outline on {surface:?} is {ratio:.2}"
-                );
-            }
-            // the selected row and segment are filled with primary: a state that must show
-            for surface in [p.surface, p.container_low] {
-                let ratio = contrast(p.primary, over(surface));
-                assert!(
-                    ratio >= 3.0,
-                    "{theme:?}: selection on {surface:?} is {ratio:.2}"
-                );
+                for control in [p.outline, p.primary] {
+                    let ratio = contrast(control, surface);
+                    assert!(
+                        ratio >= 3.0,
+                        "{name} {theme:?}: {control:?} on {surface:?} is {ratio:.2}"
+                    );
+                }
             }
             let ratio = contrast(p.on_primary, p.primary);
-            assert!(ratio >= 4.5, "{theme:?}: on-primary is {ratio:.2}");
+            assert!(ratio >= 4.5, "{name} {theme:?}: on-primary is {ratio:.2}");
+            // the kind tags, and the text the views lay on a tinted fill (a chosen target
+            // row on the secondary container, a tag's own word)
+            let t = crate::look::tokens(seed, theme);
+            for (fill, on) in [
+                (p.text_tag, p.on_text_tag),
+                (p.texture_tag, p.on_texture_tag),
+                (p.audio_tag, p.on_audio_tag),
+                (p.model_tag, p.on_model_tag),
+                (t.selected, p.on_surface),
+                (t.selected, p.on_surface_variant),
+            ] {
+                let ratio = contrast(on, fill);
+                assert!(
+                    ratio >= 4.5,
+                    "{name} {theme:?}: {on:?} on {fill:?} is {ratio:.2}"
+                );
+            }
         }
     }
 
     #[test]
-    fn nothing_but_status_has_a_hue() {
-        for theme in THEMES {
-            let p = palette(theme);
-            for c in [
-                p.surface,
-                p.container_lowest,
-                p.container_low,
-                p.container,
-                p.container_high,
-                p.container_highest,
-                p.on_surface,
-                p.on_surface_variant,
-                p.outline,
-                p.outline_variant,
-                p.primary,
-                p.on_primary,
-            ] {
-                assert!(grey(c), "{theme:?}: {c:?} has a hue");
-            }
-            let v = style(theme).visuals;
+    fn the_palette_maps_the_roles() {
+        for (_, seed, theme) in every_scheme() {
+            let r = crate::look::tokens(seed, theme).roles;
+            let p = palette(seed, theme);
+            assert_eq!(surfaces(&p)[0], r.surface);
+            assert_eq!(
+                [p.container_lowest, p.container_low, p.container],
+                [
+                    r.surface_container_lowest,
+                    r.surface_container_low,
+                    r.surface_container
+                ]
+            );
+            assert_eq!(
+                [p.container_high, p.container_highest],
+                [r.surface_container_high, r.surface_container_highest]
+            );
+            assert_eq!(
+                [
+                    p.on_surface,
+                    p.on_surface_variant,
+                    p.outline,
+                    p.outline_variant
+                ],
+                [
+                    r.on_surface,
+                    r.on_surface_variant,
+                    r.outline,
+                    r.outline_variant
+                ]
+            );
+            assert_eq!([p.primary, p.on_primary], [r.primary, r.on_primary]);
+            assert_eq!([p.error, p.warn, p.ok], [r.error, r.warning, r.success]);
+            // the tags are the tinted containers: text primary, texture and model tertiary,
+            // audio secondary
+            assert_eq!(
+                [p.text_tag, p.on_text_tag],
+                [r.primary_container, r.on_primary_container]
+            );
+            assert_eq!(
+                [p.texture_tag, p.model_tag],
+                [r.tertiary_container, r.tertiary_container]
+            );
+            assert_eq!(
+                [p.audio_tag, p.on_audio_tag],
+                [r.secondary_container, r.on_secondary_container]
+            );
+        }
+    }
+
+    #[test]
+    fn the_style_comes_from_the_roles() {
+        for (_, seed, theme) in every_scheme() {
+            let r = crate::look::tokens(seed, theme).roles;
+            let v = style(seed, theme).visuals;
             assert_eq!(v.dark_mode, theme == Theme::Dark);
-            let w = &v.widgets;
-            for c in [
-                v.panel_fill,
-                v.window_fill,
-                v.extreme_bg_color,
-                v.faint_bg_color,
-                v.code_bg_color,
-                v.hyperlink_color,
-                v.selection.bg_fill,
-                v.selection.stroke.color,
-                w.noninteractive.fg_stroke.color,
-                w.inactive.weak_bg_fill,
-                w.inactive.bg_fill,
-                w.hovered.weak_bg_fill,
-                w.active.weak_bg_fill,
-                w.open.weak_bg_fill,
-            ] {
-                assert!(grey(c), "{theme:?}: style colour {c:?} has a hue");
-            }
-            assert_eq!(v.error_fg_color, p.error);
-            assert_eq!(v.warn_fg_color, p.warn);
+            assert_eq!(v.panel_fill, r.surface);
+            assert_eq!(v.window_fill, r.surface_container_high);
+            assert_eq!(v.extreme_bg_color, r.surface_container_highest);
+            assert_eq!(v.text_edit_bg_color, Some(r.surface_container_highest));
+            assert_eq!(v.selection.bg_fill, r.secondary_container);
+            assert_eq!(v.selection.stroke.color, r.on_secondary_container);
+            assert_eq!(v.hyperlink_color, r.primary);
+            assert_eq!((v.error_fg_color, v.warn_fg_color), (r.error, r.warning));
+            assert_eq!(v.override_text_color, None);
+            assert_eq!(v.widgets.noninteractive.bg_stroke.color, r.outline_variant);
+            assert_eq!(v.window_corner_radius, CornerRadius::same(28));
         }
-    }
-
-    /// The palette roles that come straight from the look's tokens.
-    fn assert_maps_the_tokens(theme: Theme) {
-        let p = palette(theme);
-        let t = Look::of(theme);
-        assert_eq!(p.surface, Color32::TRANSPARENT);
-        assert_eq!(p.container_low, t.glass);
-        assert_eq!(p.on_surface, t.text);
-        assert_eq!(p.on_surface_variant, t.muted);
-        assert_eq!(p.primary, t.action);
-        assert_eq!(p.on_primary, t.on_action);
-        assert_eq!(p.ok, t.ok);
-        assert_eq!(p.warn, t.warn);
-        assert_eq!(p.outline_variant, t.edge);
-        assert_eq!(p.container, t.raised);
-        let v = style(theme).visuals;
-        assert_eq!(v.window_fill, t.glass_on_ground);
-        assert_eq!(v.override_text_color, None);
-    }
-
-    #[test]
-    fn dark_palette_comes_from_the_look() {
-        assert_maps_the_tokens(Theme::Dark);
-        let v = style(Theme::Dark).visuals;
-        assert_eq!(v.panel_fill, Color32::TRANSPARENT);
-        assert_eq!(v.selection.bg_fill, Color32::from_white_alpha(28));
-    }
-
-    #[test]
-    fn light_palette_maps_the_tokens() {
-        assert_maps_the_tokens(Theme::Light);
-        let p = palette(Theme::Light);
-        let l = &Look::LIGHT;
-        assert_eq!(p.container_lowest, l.well);
-        assert_eq!(p.container_high, l.quiet);
-        assert_eq!(p.container_highest, l.selected);
-        // the steps rise as white veils, each denser than the one below
-        let steps = [p.container, p.container_high, p.container_highest];
-        for step in steps {
-            let [r, g, b, a] = step.to_array();
-            assert!(r == a && g == a && b == a, "{step:?} is not a white veil");
-        }
-        assert!(steps.windows(2).all(|w| w[0].a() < w[1].a()));
-        let v = style(Theme::Light).visuals;
-        assert_eq!(v.selection.bg_fill, l.selected);
-        assert_eq!(v.text_edit_bg_color, Some(l.well));
-        let tags = [
-            (p.text_tag, p.on_text_tag),
-            (p.texture_tag, p.on_texture_tag),
-            (p.audio_tag, p.on_audio_tag),
-            (p.model_tag, p.on_model_tag),
-        ];
-        let rgb = |c: Color32| u32::from_be_bytes([0, c.r(), c.g(), c.b()]);
-        assert_eq!(
-            tags.map(|(fill, text)| (rgb(fill), rgb(text))),
-            [
-                (0xDCE4F2, 0x24406E),
-                (0xF0E3D2, 0x6A4318),
-                (0xE6DEF4, 0x4A2F78),
-                (0xD9EDDE, 0x235232),
-            ]
-        );
     }
 
     /// The scroll bar's handle as it rests (not hovered), in `style`.
@@ -968,55 +878,37 @@ mod tests {
     }
 
     #[test]
-    fn dark_scroll_bars_show_over_the_glass() {
-        let st = style(Theme::Dark);
-        let under = crate::look::worst_case::under_glass(Theme::Dark);
-        for glass in [
-            Look::DARK.glass_on_ground,
-            veil_over(Look::DARK.glass, under),
-        ] {
-            let handle = veil_over(resting_handle(&st), glass);
-            let ratio = contrast(handle, glass);
-            assert!(ratio >= 3.0, "handle on {glass:?} is {ratio:.2}");
-        }
-        // light keeps egui's scroll bars
-        assert_eq!(
-            style(Theme::Light).spacing.scroll,
-            egui::style::ScrollStyle::default()
-        );
-    }
-
-    #[test]
-    fn dark_popups_menus_and_windows_are_opaque() {
-        let st = style(Theme::Dark);
-        for (name, frame) in [
-            ("popup", egui::Frame::popup(&st)),
-            ("menu", egui::Frame::menu(&st)),
-            ("window", egui::Frame::window(&st)),
-        ] {
-            assert_eq!(frame.fill.a(), 255, "{name} is see-through");
+    fn scroll_bars_show_on_every_container() {
+        for (name, seed, theme) in every_scheme() {
+            let st = style(seed, theme);
+            for container in surfaces(&palette(seed, theme)) {
+                let handle = veil_over(resting_handle(&st), container);
+                let ratio = contrast(handle, container);
+                assert!(
+                    ratio >= 3.0,
+                    "{name} {theme:?}: handle on {container:?} is {ratio:.2}"
+                );
+            }
         }
     }
 
     #[test]
-    fn popups_and_menus_use_light_glass() {
-        let st = style(Theme::Light);
-        let l = &Look::LIGHT;
-        assert_eq!(st.visuals.panel_fill, Color32::TRANSPARENT);
-        for (name, frame, shadow) in [
-            ("popup", egui::Frame::popup(&st), l.panel_shadow),
-            ("menu", egui::Frame::menu(&st), l.panel_shadow),
-            ("window", egui::Frame::window(&st), l.window_shadow),
-        ] {
-            assert_eq!(frame.fill, l.glass_on_ground, "{name} fill");
-            assert_eq!(frame.stroke, Stroke::new(1.0, l.edge), "{name} edge");
-            assert_eq!(frame.shadow, super::shadow(shadow), "{name} shadow");
+    fn popups_menus_and_windows_are_opaque_with_m3_shadows() {
+        for theme in THEMES {
+            let st = style(crate::look::DEFAULT_SEED, theme);
+            let high = crate::look::tokens(crate::look::DEFAULT_SEED, theme)
+                .roles
+                .surface_container_high;
+            for (name, frame, shadow) in [
+                ("popup", egui::Frame::popup(&st), MENU_SHADOW),
+                ("menu", egui::Frame::menu(&st), MENU_SHADOW),
+                ("window", egui::Frame::window(&st), DIALOG_SHADOW),
+            ] {
+                assert_eq!(frame.fill, high, "{theme:?} {name} fill");
+                assert_eq!(frame.stroke, Stroke::NONE, "{theme:?} {name} edge");
+                assert_eq!(frame.shadow, shadow, "{theme:?} {name} shadow");
+            }
         }
-        let v = &st.visuals;
-        assert_eq!(v.selection.bg_fill, l.selected);
-        assert_eq!(v.selection.stroke.color, l.text);
-        assert_eq!(v.widgets.inactive.bg_fill, l.quiet);
-        assert_eq!(v.extreme_bg_color, l.well);
     }
 
     #[test]

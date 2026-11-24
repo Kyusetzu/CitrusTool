@@ -900,11 +900,11 @@ fn complete_keys(
     });
 }
 
-/// The frame of the tag list: opaque (the glass on the ground), so the editor text under the
+/// The frame of the tag list: opaque (surface container high), so the editor text under the
 /// popup cannot show through it.
 fn complete_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
-        .fill(crate::look::Look::of(p.theme).glass_on_ground)
+        .fill(p.container_high)
         .stroke(egui::Stroke::new(1.0, p.outline_variant))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::same(8))
@@ -1913,7 +1913,8 @@ mod tests {
     #[test]
     fn the_completion_popup_is_opaque() {
         for theme in [eframe::egui::Theme::Dark, eframe::egui::Theme::Light] {
-            let frame = super::complete_frame(&crate::theme::palette(theme));
+            let frame =
+                super::complete_frame(&crate::theme::palette(crate::look::DEFAULT_SEED, theme));
             assert_eq!(frame.fill.a(), 255, "{theme:?}");
         }
     }

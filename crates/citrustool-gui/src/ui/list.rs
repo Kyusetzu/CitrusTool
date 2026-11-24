@@ -248,19 +248,13 @@ pub(super) fn folder_list(ui: &mut Ui, state: &mut GuiState) {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), row), egui::Sense::click());
             ui.add_space(pitch - row);
-            // the selection shows by tone and outline; the only ink fill stays the primary action.
-            // Light: the white row carries the strong glass edge, an ink outline would be too hard
+            // the selection shows by tone and outline; the only ink fill stays the primary action
             if selected {
-                let edge = if ui.visuals().dark_mode {
-                    p.on_surface
-                } else {
-                    crate::look::Look::LIGHT.edge_strong
-                };
                 ui.painter().rect(
                     rect,
                     CornerRadius::same(12),
                     p.container_highest,
-                    Stroke::new(1.0, edge),
+                    Stroke::new(1.0, p.outline),
                     egui::StrokeKind::Inside,
                 );
             } else if response.hovered() {
@@ -341,7 +335,7 @@ mod tests {
         let mut h = super::super::tests::harness(state);
         h.ctx.set_theme(theme);
         h.run();
-        let fill = crate::theme::palette(theme).container_highest;
+        let fill = crate::theme::palette(crate::look::DEFAULT_SEED, theme).container_highest;
         h.output()
             .shapes
             .iter()
@@ -357,11 +351,11 @@ mod tests {
     }
 
     #[test]
-    fn the_selected_row_has_the_glass_edge_in_light_and_ink_in_dark() {
-        let light = selected_row_edge(egui::Theme::Light);
-        assert_eq!(light, vec![crate::look::Look::LIGHT.edge_strong]);
-        let dark = selected_row_edge(egui::Theme::Dark);
-        assert_eq!(dark, vec![crate::look::Look::DARK.text]);
+    fn the_selected_row_has_the_outline() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let outline = crate::theme::palette(crate::look::DEFAULT_SEED, theme).outline;
+            assert_eq!(selected_row_edge(theme), vec![outline], "{theme:?}");
+        }
     }
 
     #[test]

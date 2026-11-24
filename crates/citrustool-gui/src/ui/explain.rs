@@ -397,7 +397,10 @@ mod tests {
                 h.state().open.is_none(),
                 "the editor's wide view, not the file view"
             );
-            let normal = crate::theme::style(t).spacing.interact_size.y;
+            let normal = crate::theme::style(crate::look::DEFAULT_SEED, t)
+                .spacing
+                .interact_size
+                .y;
             let height = h
                 .get_by_role_and_label(egui::accesskit::Role::Button, "Back to the path")
                 .rect()
@@ -493,8 +496,8 @@ mod tests {
     #[test]
     fn the_side_steps_beside_an_open_card_keep_their_headers() {
         let f = fixture();
-        // no column, dark: the middle is the window minus 394 px; the card needs 784 px
-        for (width, side_by_side) in [(1176.0, false), (1179.0, true)] {
+        // no column, dark: the middle is the window minus 382 px; the card needs 784 px
+        for (width, side_by_side) in [(1164.0, false), (1167.0, true)] {
             let mut state = state_at(&f, "project/");
             state.theme = egui::ThemePreference::Dark;
             let mut h = harness_sized(state, 0.25, egui::vec2(width, 900.0));

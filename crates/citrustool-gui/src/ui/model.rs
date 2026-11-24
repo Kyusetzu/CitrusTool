@@ -1157,7 +1157,7 @@ pub(super) fn chip(ui: &mut Ui, p: &Palette, on: bool, text: &str) -> egui::Resp
         egui::Stroke::new(1.0, stroke),
         egui::StrokeKind::Inside,
     );
-    if let Some(layer) = super::state_layer(
+    if let Some(layer) = crate::widgets::state_layer(
         p.on_surface,
         response.hovered(),
         response.is_pointer_button_down_on(),
@@ -1304,9 +1304,9 @@ pub(super) fn combo<T: Copy + PartialEq>(
         });
 }
 
-/// The hint over the model picture: the dark look's muted grey in both themes, since the
-/// picture keeps its own dark gradient whatever the theme.
-const PICTURE_HINT: Color32 = crate::look::Look::DARK.muted;
+/// The hint over the model picture: a light grey in both themes, since the picture keeps its own
+/// dark gradient whatever the theme.
+const PICTURE_HINT: Color32 = Color32::from_rgb(0xA7, 0xAB, 0xB2);
 /// The words of that hint.
 pub(super) const HINT_TEXT: &str = "Drag to turn, scroll to zoom";
 

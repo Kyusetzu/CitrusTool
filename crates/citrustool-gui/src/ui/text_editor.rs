@@ -343,7 +343,7 @@ mod tests {
             .with_size(egui::vec2(600.0, 300.0))
             .build_ui_state(
                 |ui, f: &mut Field| {
-                    let p = crate::theme::palette(egui::Theme::Dark);
+                    let p = crate::theme::palette(crate::look::DEFAULT_SEED, egui::Theme::Dark);
                     let label = ui.label("Message");
                     let opts = ChipOptions {
                         id: editor_id("test"),

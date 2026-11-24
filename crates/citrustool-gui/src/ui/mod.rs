@@ -1,4 +1,4 @@
-//! Drawing the GUI state in monochrome Material 3 (see [`crate::theme`]), around the two jobs:
+//! Drawing the GUI state in Material You (see [`crate::look`] and [`crate::theme`]), around the two jobs:
 //! unpacking a title and building a project back. The folder list sits on the left, the workbench
 //! for the selection in the middle ([`workbench`]), Setup for keys in a sheet ([`setup`]), and the
 //! running action at the bottom.
@@ -15,7 +15,6 @@ mod files;
 mod hex;
 pub use hex::OpenHex;
 mod flow;
-mod ground;
 mod layout;
 mod layout_expert;
 pub(crate) mod list;
@@ -55,13 +54,9 @@ const LOGO_SIZE: f32 = 28.0;
 /// A fully rounded corner, for buttons and list rows.
 const PILL: CornerRadius = CornerRadius::same(255);
 
-/// The palette of the theme `ui` is drawn in.
+/// The palette of the context's seed in the theme `ui` is drawn in.
 fn palette(ui: &Ui) -> Palette {
-    theme::palette(if ui.visuals().dark_mode {
-        egui::Theme::Dark
-    } else {
-        egui::Theme::Light
-    })
+    theme::palette_of(&crate::look::of(ui))
 }
 
 /// The one primary action of a view: filled with the strongest neutral.
@@ -72,17 +67,6 @@ fn filled(p: &Palette, text: &str) -> egui::Button<'static> {
         .corner_radius(PILL)
 }
 
-/// The Material state layer over a filled control: its content colour at 8 % while hovered and
-/// 12 % while pressed, so a fill that never changes still answers the pointer.
-pub fn state_layer(content: Color32, hovered: bool, pressed: bool) -> Option<Color32> {
-    let opacity = match (hovered, pressed) {
-        (_, true) => 0.12,
-        (true, false) => 0.08,
-        (false, false) => return None,
-    };
-    Some(content.gamma_multiply(opacity))
-}
-
 /// Paints the state layer of a filled control drawn as `response`.
 fn paint_state_layer(
     ui: &Ui,
@@ -91,7 +75,7 @@ fn paint_state_layer(
     corner: impl Into<CornerRadius>,
 ) {
     let pressed = response.is_pointer_button_down_on();
-    if let Some(layer) = state_layer(content, response.hovered(), pressed) {
+    if let Some(layer) = crate::widgets::state_layer(content, response.hovered(), pressed) {
         ui.painter().rect_filled(response.rect, corner, layer);
     }
 }
@@ -130,13 +114,8 @@ impl Input<'_> {
     /// Shows the input, like `TextEdit::show`.
     pub(crate) fn show(self, ui: &mut Ui) -> egui::text_edit::TextEditOutput {
         // set and restored on the same `ui`, so ids and layout stay as without the wrapper
-        let theme = if ui.visuals().dark_mode {
-            egui::Theme::Dark
-        } else {
-            egui::Theme::Light
-        };
         let saved = ui.visuals().selection;
-        ui.visuals_mut().selection = theme::input_selection(theme);
+        ui.visuals_mut().selection = theme::input_selection(&crate::look::of(ui));
         let output = self.0.show(ui);
         ui.visuals_mut().selection = saved;
         output
@@ -204,7 +183,14 @@ fn segmented<T: Copy + PartialEq>(
 
 /// Draws `state` into `ui` and applies what the user clicked, typed or dropped.
 pub fn draw(ui: &mut Ui, state: &mut GuiState) {
-    ground::paint_ground(ui.ctx());
+    // a seed chosen since the last frame restyles everything before anything is drawn: this
+    // pass is discarded and the next one starts from the new style
+    let seed = state.seed_colour();
+    if crate::look::seed(ui.ctx()) != seed {
+        theme::restyle(ui.ctx(), seed);
+        ui.ctx().request_discard("the seed colour changed");
+    }
+    paint_surface(ui);
     input(ui, state);
     state.sync_form();
     state.sync_open();
@@ -223,65 +209,57 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         files::sync_writes(ui, state, &project);
     }
     state.settle_leaving();
-    let theme = ui.ctx().theme();
-    let glass = |kind| ground::glass(kind, theme);
+    let t = crate::look::of(ui);
     // the file view: the explorer (or its rail) in the library's place, the bar over the middle
     let file_view = state.open.clone();
-    // glass frames on the ground in both themes, 20 px to the window and 16 px between panels
-    // (each panel takes half of a shared gap)
+    // cards on the surface, 12 px to the window and 12 px apart (each takes half of a gap)
     let explain = file_view.is_none() && explain::shown(ui, state);
+    let (edge, half) = (t.size.gap as i8, (t.size.gap / 2.0) as i8);
     let top = Margin {
-        left: 20,
-        right: 20,
-        top: 20,
-        bottom: 8,
+        left: edge,
+        right: edge,
+        top: edge,
+        bottom: half,
     };
     let bottom = Margin {
-        left: 20,
-        right: 20,
-        top: 8,
-        bottom: 20,
+        left: edge,
+        right: edge,
+        top: half,
+        bottom: edge,
     };
     let left = Margin {
-        left: 20,
-        right: 8,
-        top: 8,
-        bottom: 8,
+        left: edge,
+        right: half,
+        top: half,
+        bottom: half,
     };
     let central = Margin {
-        left: 8,
-        right: if explain { 8 } else { 20 },
-        top: 8,
-        bottom: 8,
+        left: half,
+        right: if explain { half } else { edge },
+        top: half,
+        bottom: half,
     };
+    // the bars lie on the surface itself; the panes are cards
+    let bar = Frame::new().inner_margin(Margin::symmetric(16, 10));
     egui::Panel::top("top")
         .show_separator_line(false)
-        .frame(glass(ground::Glass::Bar).outer_margin(top))
-        .show(ui, |ui| {
-            top_grain(ui, Margin::symmetric(16, 10), crate::look::Look::BAR_RADIUS);
-            topbar::top_bar(ui, state)
-        });
+        .frame(bar.outer_margin(top))
+        .show(ui, |ui| topbar::top_bar(ui, state));
     egui::Panel::bottom("bottom")
         .show_separator_line(false)
-        .frame(glass(ground::Glass::Bar).outer_margin(bottom))
-        .show(ui, |ui| {
-            top_grain(ui, Margin::symmetric(16, 10), crate::look::Look::BAR_RADIUS);
-            bottom_bar(ui, state)
-        });
+        .frame(bar.outer_margin(bottom))
+        .show(ui, |ui| bottom_bar(ui, state));
     let widest = (ui.available_width() * FOLDER_SHARE).max(200.0);
-    let side = glass(ground::Glass::Panel).outer_margin(left);
+    let side = pane(&t).outer_margin(left);
     match &file_view {
         Some(open) if open.folded => {
             egui::Panel::left("rail")
                 .show_separator_line(false)
                 .resizable(false)
-                // the rail itself is 56 px; the panel adds the gaps around its glass
+                // the rail itself is 56 px; the panel adds the gaps around its card
                 .exact_size(explorer::RAIL + left.sum().x)
                 .frame(side.inner_margin(RAIL_MARGIN))
-                .show(ui, |ui| {
-                    top_grain(ui, RAIL_MARGIN, crate::look::Look::PANEL_RADIUS);
-                    explorer::rail(ui, state)
-                });
+                .show(ui, |ui| explorer::rail(ui, state));
         }
         Some(_) => {
             egui::Panel::left("explorer")
@@ -290,10 +268,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
                 .size_range(explorer::WIDTH_RANGE)
                 .default_size(explorer::WIDTH)
                 .frame(side)
-                .show(ui, |ui| {
-                    top_grain(ui, Margin::same(8), crate::look::Look::PANEL_RADIUS);
-                    explorer::explorer(ui, state)
-                });
+                .show(ui, |ui| explorer::explorer(ui, state));
         }
         None => {
             let folder = egui::Panel::left("folder")
@@ -302,19 +277,16 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
                 .size_range(200.0..=widest)
                 .default_size(300.0_f32.min(widest))
                 .frame(side)
-                .show(ui, |ui| {
-                    top_grain(ui, Margin::same(8), crate::look::Look::PANEL_RADIUS);
-                    sidebar::sidebar(ui, state)
-                });
+                .show(ui, |ui| sidebar::sidebar(ui, state));
             explain::remember_width(ui, "folder", folder.response.rect.width());
         }
     }
     let explanation = if explain {
-        let right = glass(ground::Glass::Panel).outer_margin(Margin {
-            left: 8,
-            right: 20,
-            top: 8,
-            bottom: 8,
+        let right = pane(&t).outer_margin(Margin {
+            left: half,
+            right: edge,
+            top: half,
+            bottom: half,
         });
         let column = egui::Panel::right("explanation")
             .show_separator_line(false)
@@ -323,7 +295,6 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
             .size_range(240.0..=360.0)
             .frame(right)
             .show(ui, |ui| {
-                top_grain(ui, Margin::same(8), crate::look::Look::PANEL_RADIUS);
                 // the frame keeps its width; the content is drawn after the path, so Tab
                 // reaches the steps first
                 ui.allocate_space(egui::vec2(ui.available_width(), 0.0));
@@ -334,15 +305,10 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     } else {
         None
     };
-    let middle = glass(ground::Glass::Panel)
+    let middle = pane(&t)
         .outer_margin(central)
         .inner_margin(Margin::symmetric(24, 16));
     egui::CentralPanel::default().frame(middle).show(ui, |ui| {
-        top_grain(
-            ui,
-            Margin::symmetric(24, 16),
-            crate::look::Look::PANEL_RADIUS,
-        );
         if file_view.is_some() {
             filebar::bar(ui, state);
             ui.add_space(4.0);
@@ -377,35 +343,31 @@ fn text_focus_id() -> egui::Id {
     egui::Id::unique("text-field-focused-last-frame")
 }
 
-/// The grain's rectangle inside a rounded panel: inset so its corners stay within the arcs
-/// (an inset of r(1 - 1/sqrt 2) = 0.293 r, plus the 1 px edge).
-fn grain_rect(panel: egui::Rect, radius: f32) -> egui::Rect {
-    panel.shrink(0.3 * radius + 1.0)
+/// Fills the whole window with the surface the cards lie on.
+fn paint_surface(ui: &Ui) {
+    let ctx = ui.ctx();
+    let surface = crate::look::of(ui).roles.surface;
+    ctx.layer_painter(egui::LayerId::background())
+        .rect_filled(ctx.content_rect(), 0.0, surface);
 }
 
-/// Grain over the whole of the panel `ui` fills, and in light the glass's inset top line right
-/// under its 1 px edge (the frame's rect is the panel's plus that edge).
-fn top_grain(ui: &Ui, inner: Margin, radius: f32) {
-    let panel = ui.max_rect() + inner;
-    ground::grain(ui, grain_rect(panel, radius));
-    ground::top_line(ui.painter(), panel.expand(1.0), radius, ui.ctx().theme());
+/// A pane: a flat 24 px card on surface container low (no edge, no shadow).
+fn pane(t: &crate::look::Tokens) -> Frame {
+    Frame::new()
+        .fill(t.roles.surface_container_low)
+        .corner_radius(t.radius.pane)
+        .inner_margin(Margin::same(8))
 }
 
-/// The frame of a modal sheet: the window glass, opaque, since the modal backdrop is dim, not
-/// opaque, and translucent glass would let the panel text behind it ghost through.
+/// The frame of a modal sheet: a dialog on surface container high, with 28 px corners and the
+/// Material 3 dialog shadow.
 pub(super) fn sheet_frame(ui: &Ui) -> Frame {
-    let theme = ui.ctx().theme();
-    ground::glass(ground::Glass::Window, theme).fill(sheet_fill(theme))
-}
-
-/// The opaque fill of a sheet: in light the window glass laid over the panel glass on the ground,
-/// in dark the glass on the ground.
-fn sheet_fill(theme: egui::Theme) -> Color32 {
-    let t = crate::look::Look::of(theme);
-    match theme {
-        egui::Theme::Dark => t.glass_on_ground,
-        egui::Theme::Light => crate::look::over(t.window_glass, t.glass_on_ground),
-    }
+    let t = crate::look::of(ui);
+    Frame::new()
+        .fill(t.roles.surface_container_high)
+        .corner_radius(t.radius.dialog)
+        .shadow(theme::DIALOG_SHADOW)
+        .inner_margin(Margin::same(16))
 }
 
 /// Dropped files, the folder list's keys and the action letters (X unpack,
@@ -657,15 +619,9 @@ pub(crate) fn selection_box(painter: &egui::Painter, p: &Palette, points: Vec<eg
     ));
 }
 
-/// The stroke of an in-view separator: the glass edge in dark, the lighter rule between rows in
-/// light (the edge reads too hard inside the light glass).
+/// The stroke of an in-view separator: the outline variant, as the style's own separators.
 fn rule_stroke(visuals: &egui::Visuals) -> Stroke {
-    let stroke = visuals.widgets.noninteractive.bg_stroke;
-    if visuals.dark_mode {
-        stroke
-    } else {
-        Stroke::new(stroke.width, crate::look::Look::LIGHT.rule)
-    }
+    visuals.widgets.noninteractive.bg_stroke
 }
 
 /// A separator inside a view (`ui.separator()` in the rule's stroke). The stroke is set and
@@ -697,10 +653,12 @@ pub(crate) mod tests {
 
     #[test]
     fn in_view_separators_use_the_rule() {
-        let light = theme::style(egui::Theme::Light).visuals;
-        assert_eq!(rule_stroke(&light).color, crate::look::Look::LIGHT.rule);
-        let dark = theme::style(egui::Theme::Dark).visuals;
-        assert_eq!(rule_stroke(&dark), dark.widgets.noninteractive.bg_stroke);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let seed = crate::look::DEFAULT_SEED;
+            let visuals = theme::style(seed, theme).visuals;
+            let rule = crate::look::tokens(seed, theme).roles.outline_variant;
+            assert_eq!(rule_stroke(&visuals).color, rule, "{theme:?}");
+        }
         // the one separator left is the rule's own
         let call = [".separ", "ator()"].concat();
         let mut bare = Vec::new();
@@ -769,22 +727,6 @@ pub(crate) mod tests {
         output.textures_delta.clear();
     }
 
-    #[test]
-    fn windows_and_sheets_draw_the_window_glass_in_light() {
-        use crate::look::{Look, over};
-        use egui::Theme::{Dark, Light};
-        let fill = |theme| ground::glass(ground::Glass::Window, theme).fill;
-        assert_eq!(fill(Light), Look::LIGHT.window_glass);
-        assert_eq!(fill(Dark), Look::DARK.glass);
-        let sheet = sheet_fill(Light);
-        assert_eq!(sheet.a(), 255);
-        assert_eq!(
-            sheet,
-            over(Look::LIGHT.window_glass, Look::LIGHT.glass_on_ground)
-        );
-        assert_eq!(sheet_fill(Dark), Look::DARK.glass_on_ground);
-    }
-
     pub(crate) fn harness(state: GuiState) -> Harness<'static, GuiState> {
         harness_stepping(state, 0.25)
     }
@@ -800,13 +742,13 @@ pub(crate) mod tests {
         step_dt: f32,
         size: eframe::egui::Vec2,
     ) -> Harness<'static, GuiState> {
-        let theme = state.theme;
+        let (theme, seed) = (state.theme, state.seed_colour());
         let mut harness = Harness::builder()
             .with_size(size)
             .with_step_dt(step_dt)
             .with_context_setup(move |ctx| {
                 crate::theme::install_fonts(ctx, false);
-                crate::theme::install_style(ctx, theme);
+                crate::theme::apply(ctx, seed, theme);
             })
             .build_ui_state(|ui, state: &mut GuiState| draw(ui, state), state);
         // a layout may take a few frames to settle, but must settle: `run` panics when it never does
@@ -851,20 +793,6 @@ pub(crate) mod tests {
         state
     }
 
-    fn ground_meshes(
-        h: &Harness<'static, GuiState>,
-        id: egui::TextureId,
-    ) -> Vec<eframe::egui::Rect> {
-        h.output()
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::epaint::Shape::Mesh(m) if m.texture_id == id => Some(m.calc_bounds()),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Every colour `shapes` paint: fills, strokes and text, nested shapes included.
     pub(crate) fn painted_colours(shapes: &[egui::epaint::ClippedShape]) -> Vec<Color32> {
         use egui::epaint::{ColorMode, Shape};
@@ -896,25 +824,36 @@ pub(crate) mod tests {
         out
     }
 
-    /// The dark look's own inks and fills, which a light view must not paint.
-    fn dark_only() -> Vec<Color32> {
-        let d = crate::look::Look::DARK;
-        vec![
-            d.glass,
-            d.window_glass,
-            d.glass_on_ground,
-            d.edge,
-            d.edge_strong,
-            d.well,
-            d.rule,
-            d.selected,
-            d.quiet,
-            d.raised,
-            d.text,
-            d.body,
-            d.muted,
-            d.action,
+    /// The roles of `ctx`'s seed in `theme`.
+    pub(crate) fn roles_in(ctx: &egui::Context, theme: egui::Theme) -> crate::scheme::Roles {
+        crate::look::tokens(crate::look::seed(ctx), theme).roles
+    }
+
+    /// The dark theme's own surfaces, which a light view must not paint: the dark surface and
+    /// containers (N4 to N22), less any tone the light scheme shares.
+    fn dark_only(ctx: &egui::Context) -> Vec<Color32> {
+        let d = roles_in(ctx, egui::Theme::Dark);
+        let l = roles_in(ctx, egui::Theme::Light);
+        let light = [
+            l.on_surface,
+            l.on_surface_variant,
+            l.on_primary_container,
+            l.on_secondary_container,
+            l.on_tertiary_container,
+            l.primary,
+            l.outline,
+        ];
+        [
+            d.surface,
+            d.surface_container_lowest,
+            d.surface_container_low,
+            d.surface_container,
+            d.surface_container_high,
+            d.surface_container_highest,
         ]
+        .into_iter()
+        .filter(|c| !light.contains(c))
+        .collect()
     }
 
     /// Clicks the first button labelled `label` (a tab) and lets the view settle.
@@ -933,25 +872,19 @@ pub(crate) mod tests {
         h.run();
     }
 
-    /// `h` draws in the light look: the light glass is on screen, no ink or fill of the dark
-    /// look is, and each of `labels` is shown.
+    /// `h` draws in the light theme: a light pane or dialog container is on screen, no dark
+    /// surface is, and each of `labels` is shown.
     pub(crate) fn assert_reads_in_light(h: &Harness<'static, GuiState>, labels: &[&str]) {
         assert_eq!(h.ctx.theme(), egui::Theme::Light);
         let colours = painted_colours(&h.output().shapes);
-        let light = crate::look::Look::LIGHT;
+        let light = roles_in(&h.ctx, egui::Theme::Light);
         assert!(
             colours.iter().any(|c| {
-                [
-                    light.glass,
-                    light.window_glass,
-                    light.glass_on_ground,
-                    sheet_fill(egui::Theme::Light),
-                ]
-                .contains(c)
+                [light.surface_container_low, light.surface_container_high].contains(c)
             }),
-            "no light glass on screen"
+            "no light container on screen"
         );
-        let dark = dark_only();
+        let dark = dark_only(&h.ctx);
         let wrong: Vec<_> = colours.iter().filter(|c| dark.contains(c)).collect();
         assert!(wrong.is_empty(), "dark colours in light: {wrong:?}");
         for label in labels {
@@ -982,12 +915,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_file_bar_rule_is_the_rule_token_in_light_and_the_edge_in_dark() {
-        let light = file_view_rules(egui::Theme::Light);
-        assert!(light.contains(&crate::look::Look::LIGHT.rule), "{light:?}");
-        assert!(!light.contains(&crate::look::Look::LIGHT.edge), "{light:?}");
-        let dark = file_view_rules(egui::Theme::Dark);
-        assert!(dark.contains(&crate::look::Look::DARK.edge), "{dark:?}");
+    fn the_file_bar_rule_is_the_outline_variant() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let rules = file_view_rules(theme);
+            let rule = crate::look::tokens(crate::look::DEFAULT_SEED, theme)
+                .roles
+                .outline_variant;
+            assert!(rules.contains(&rule), "{theme:?}: {rules:?}");
+        }
     }
 
     #[test]
@@ -1139,52 +1074,55 @@ pub(crate) mod tests {
         rects
     }
 
-    /// The light glass frames of `h` (each with the light edge) and the inset top lines on them.
-    fn light_frames(h: &Harness<'static, GuiState>) -> (usize, usize) {
-        use crate::look::Look;
-        let rects = drawn_rects(h);
-        let glass = rects
-            .iter()
-            .filter(|(_, fill, edge)| (*fill, *edge) == (Look::LIGHT.glass, Look::LIGHT.edge))
-            .count();
-        assert!(!rects.iter().any(|(_, fill, _)| *fill == Look::DARK.glass));
-        (glass, top_lines(&rects, Look::LIGHT.top_line))
-    }
-
-    /// The 1 px rectangles filled with `colour`.
-    fn top_lines(rects: &[(egui::Rect, Color32, Color32)], colour: Color32) -> usize {
-        rects
-            .iter()
-            .filter(|(r, fill, _)| *fill == colour && (r.height() - 1.0).abs() < 1e-3)
-            .count()
+    /// The pane cards of `h`: the tall rectangles filled with surface container low and no edge
+    /// (cards inside a pane are shorter).
+    fn panes(h: &Harness<'static, GuiState>) -> Vec<egui::Rect> {
+        let low = roles_in(&h.ctx, h.ctx.theme()).surface_container_low;
+        let tall = h.ctx.content_rect().height() * 0.6;
+        drawn_rects(h)
+            .into_iter()
+            .filter(|(r, fill, edge)| {
+                *fill == low && *edge == Color32::TRANSPARENT && r.height() > tall
+            })
+            .map(|(r, ..)| r)
+            .collect()
     }
 
     #[test]
-    fn light_draws_the_ground_and_glass() {
-        let f = fixture();
-        let h = themed(state_at(&f, ".."), egui::Theme::Light);
-        let ground = ground::cached_ground(&h.ctx).expect("light made its ground");
-        let bounds = ground_meshes(&h, ground.id());
-        assert!(!bounds.is_empty());
-        let covered = bounds.iter().fold(bounds[0], |a, b| a.union(*b));
-        assert!(covered.contains_rect(h.ctx.content_rect()));
-        // the four panels (top, bottom, library, middle; the column is off) are light glass with
-        // the light edge and its top line, and the grain lies on them
-        assert_eq!(light_frames(&h), (4, 4));
-        let grain = ground::cached_tile_for_test(&h.ctx, "citrus-grain").expect("light grain");
-        assert!(!ground_meshes(&h, grain.id()).is_empty());
+    fn panes_are_cards_on_the_surface() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let f = fixture();
+            let h = themed(state_at(&f, ".."), theme);
+            // the library and the middle; the bars lie on the surface itself
+            let cards = panes(&h);
+            assert_eq!(cards.len(), 2, "{theme:?}: {cards:?}");
+            // 12 px to the window's edge (inside the harness' own 8 px frame) and 12 px apart
+            let (library, middle) = (cards[0], cards[1]);
+            let screen = h.ctx.content_rect();
+            let harness_margin = 8.0;
+            assert!((library.left() - screen.left() - 12.0 - harness_margin).abs() < 0.5);
+            assert!((middle.left() - library.right() - 12.0).abs() < 0.5);
+            assert!((screen.right() - middle.right() - 12.0 - harness_margin).abs() < 0.5);
+            // the surface lies under everything
+            let surface = roles_in(&h.ctx, theme).surface;
+            assert!(
+                drawn_rects(&h)
+                    .iter()
+                    .any(|(r, fill, _)| *fill == surface && r.contains_rect(screen)),
+                "{theme:?}: no surface under the window"
+            );
+            assert_eq!(h.ctx.global_style().visuals.panel_fill, surface);
+        }
     }
 
     #[test]
-    fn light_glass_covers_the_column_explorer_and_rail() {
+    fn the_column_explorer_and_rail_are_cards_too() {
         let f = fixture();
-        // the explanation column: a fifth frame
         let mut state = state_at(&f, "project/");
         state.settings.explain_steps = true;
         let h = themed(state, egui::Theme::Light);
         assert!(h.query_by_label("An unpacked project").is_some());
-        assert_eq!(light_frames(&h), (5, 5));
-        // the explorer, then the rail, in the library's place
+        assert_eq!(panes(&h).len(), 3);
         for folded in [false, true] {
             let mut state = state_at(&f, "project/");
             state.sync_form();
@@ -1193,411 +1131,111 @@ pub(crate) mod tests {
             state.open_files(None);
             state.tick();
             state.open.as_mut().unwrap().folded = folded;
-            let h = themed(state, egui::Theme::Light);
-            assert_eq!(light_frames(&h), (4, 4), "folded {folded}");
+            let h = themed(state, egui::Theme::Dark);
+            assert_eq!(panes(&h).len(), 2, "folded {folded}");
         }
     }
 
-    #[test]
-    fn the_top_line_sits_right_under_the_panel_edge() {
-        use crate::look::Look;
-        let f = fixture();
-        let h = themed(state_at(&f, ".."), egui::Theme::Light);
-        let rects = drawn_rects(&h);
-        let frames: Vec<_> = rects
-            .iter()
-            .filter(|(_, fill, edge)| (*fill, *edge) == (Look::LIGHT.glass, Look::LIGHT.edge))
-            .map(|(r, _, _)| *r)
-            .collect();
-        assert_eq!(frames.len(), 4);
-        for frame in frames {
-            let under_edge = rects.iter().any(|(r, fill, _)| {
-                *fill == Look::LIGHT.top_line
-                    && (r.top() - frame.top() - 1.0).abs() < 1e-3
-                    && r.left() > frame.left()
-                    && r.right() < frame.right()
-            });
-            assert!(under_edge, "no top line 1 px under {frame:?}");
-        }
-    }
-
-    #[test]
-    fn the_grain_fills_its_glass_on_the_rail() {
-        for theme in [egui::Theme::Dark, egui::Theme::Light] {
-            let f = fixture();
-            let mut state = state_at(&f, "project/");
-            state.sync_form();
-            state.load_files();
-            state.tick();
-            state.open_files(None);
-            state.tick();
-            state.open.as_mut().unwrap().folded = true;
-            let h = themed(state, theme);
-            let look = crate::look::Look::of(theme);
-            let frames: Vec<_> = drawn_rects(&h)
-                .into_iter()
-                .filter(|(_, fill, edge)| (*fill, *edge) == (look.glass, look.edge))
-                .map(|(r, _, _)| r)
-                .collect();
-            let grain = ground::cached_tile_for_test(&h.ctx, "citrus-grain").unwrap();
-            let clips: Vec<_> = h
-                .output()
-                .shapes
-                .iter()
-                .filter(|s| {
-                    matches!(&s.shape, egui::epaint::Shape::Mesh(m) if m.texture_id == grain.id())
-                })
-                .map(|s| s.clip_rect)
-                .collect();
-            assert!(!clips.is_empty());
-            // each grain area is its frame's fill (inside the 1 px edge) shrunk past the corners
-            let near = |a: egui::Rect, b: egui::Rect| {
-                (a.min - b.min).length() + (a.max - b.max).length() < 0.01
-            };
-            for clip in clips {
-                let fits = frames.iter().any(|f| {
-                    [
-                        crate::look::Look::PANEL_RADIUS,
-                        crate::look::Look::BAR_RADIUS,
-                    ]
-                    .iter()
-                    .any(|&r| near(clip, grain_rect(f.shrink(1.0), r)))
-                });
-                assert!(fits, "{theme:?}: grain {clip:?} is not its glass's");
+    /// The textured meshes `h` drew, less the font atlas and the top bar's logo.
+    fn textured_meshes(h: &Harness<'static, GuiState>) -> Vec<egui::TextureId> {
+        let logo = crate::icon::logo_texture(&h.ctx, h.ctx.theme()).id();
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<egui::TextureId>) {
+            match shape {
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::epaint::Shape::Mesh(m) => out.push(m.texture_id),
+                egui::epaint::Shape::Rect(r)
+                    if r.fill_texture_id() != egui::TextureId::default() =>
+                {
+                    out.push(r.fill_texture_id())
+                }
+                _ => {}
             }
         }
-    }
-
-    #[test]
-    fn a_light_sheet_has_the_top_line() {
-        let f = fixture();
-        let mut state = state_at(&f, "..");
-        state.sheet = Some(crate::state::Sheet::About);
-        let h = themed(state, egui::Theme::Light);
-        let rects = drawn_rects(&h);
-        let sheet = rects
+        let mut out = Vec::new();
+        h.output()
+            .shapes
             .iter()
-            .find(|(_, fill, _)| *fill == sheet_fill(egui::Theme::Light))
-            .expect("the sheet is drawn")
-            .0;
-        let on_sheet = rects.iter().any(|(r, fill, _)| {
-            *fill == crate::look::Look::LIGHT.top_line
-                && (r.top() - sheet.top() - 1.0).abs() < 1e-3
-                && (r.height() - 1.0).abs() < 1e-3
-        });
-        assert!(on_sheet, "no top line on the sheet {sheet:?}");
+            .for_each(|s| walk(&s.shape, &mut out));
+        out.retain(|id| *id != egui::TextureId::default() && *id != logo);
+        out
     }
 
     #[test]
-    fn dark_glass_has_no_top_line() {
+    fn no_texture_is_drawn() {
         let f = fixture();
-        let h = themed(state_at(&f, ".."), egui::Theme::Dark);
-        let rects = drawn_rects(&h);
-        assert!(
-            rects
-                .iter()
-                .any(|(_, fill, _)| *fill == crate::look::Look::DARK.glass)
-        );
-        assert_eq!(top_lines(&rects, crate::look::Look::DARK.top_line), 0);
-        assert_eq!(top_lines(&rects, crate::look::Look::LIGHT.top_line), 0);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            // the path, a sheet and the file view: no ground, grain or glass is laid anywhere
+            let h = themed(state_at(&f, "project/"), theme);
+            assert_eq!(textured_meshes(&h), vec![], "{theme:?} path");
+            let mut state = state_at(&f, "..");
+            state.sheet = Some(crate::state::Sheet::About);
+            let h = themed(state, theme);
+            assert_eq!(textured_meshes(&h), vec![], "{theme:?} sheet");
+            let mut h = themed(state_at(&f, "project/"), theme);
+            h.get_by_label("Files (F)").click();
+            h.run();
+            assert_eq!(textured_meshes(&h), vec![], "{theme:?} files");
+            // and no diagonal line (the old segment walls)
+            let diagonal = h.output().shapes.iter().any(|s| {
+                matches!(&s.shape, egui::epaint::Shape::LineSegment { points: [a, b], .. }
+                    if a.x != b.x && a.y != b.y)
+            });
+            assert!(!diagonal, "{theme:?}: a diagonal line");
+        }
     }
 
     #[test]
-    fn theme_switch_swaps_the_tile() {
-        let f = fixture();
-        let mut h = themed(state_at(&f, ".."), egui::Theme::Light);
-        let light = ground::cached_ground(&h.ctx).expect("light ground").id();
-        assert!(!ground_meshes(&h, light).is_empty());
-        h.ctx.set_theme(egui::Theme::Dark);
-        h.run();
-        let dark = ground::cached_ground(&h.ctx).expect("dark ground").id();
-        assert_ne!(dark, light);
-        assert!(!ground_meshes(&h, dark).is_empty());
-        assert!(
-            ground_meshes(&h, light).is_empty(),
-            "dark draws no light tile"
-        );
-        h.ctx.set_theme(egui::Theme::Light);
-        h.run();
-        // back in light, the light tile is still cached and drawn at once
-        assert_eq!(ground::cached_ground(&h.ctx).unwrap().id(), light);
-        assert!(!ground_meshes(&h, light).is_empty());
-        assert!(ground_meshes(&h, dark).is_empty());
-    }
-
-    #[test]
-    fn sheets_are_opaque_glass_in_both_themes() {
-        use crate::{look::Look, theme};
+    fn sheets_are_opaque_dialogs() {
         for t in [egui::Theme::Dark, egui::Theme::Light] {
-            let mut fill = None;
+            let mut frame = None;
             let mut h = Harness::builder()
                 .with_context_setup(move |ctx| theme::install_style(ctx, t.into()))
-                .build_ui(|ui| fill = Some(sheet_frame(ui).fill));
+                .build_ui(|ui| frame = Some(sheet_frame(ui)));
             h.ctx.set_theme(t);
             h.step();
             h.step();
             drop(h);
-            let fill = fill.unwrap();
-            assert_eq!(fill.a(), 255, "{t:?} sheet is see-through");
-            assert_eq!(fill, sheet_fill(t));
-            if t == egui::Theme::Dark {
-                assert_eq!(fill, Look::DARK.glass_on_ground);
-            }
+            let frame = frame.unwrap();
+            let roles = crate::look::tokens(crate::look::DEFAULT_SEED, t).roles;
+            assert_eq!(frame.fill, roles.surface_container_high, "{t:?}");
+            assert_eq!(frame.corner_radius, CornerRadius::same(28));
+            assert_eq!(frame.shadow, theme::DIALOG_SHADOW);
+            assert_eq!(frame.stroke, Stroke::NONE);
         }
     }
 
     #[test]
-    fn grain_tiles_from_the_screen_origin_on_a_fractional_density() {
+    fn seed_and_theme_change_restyle_at_once() {
         let f = fixture();
-        let mut h = harness(state_at(&f, ".."));
-        h.set_pixels_per_point(1.25);
-        h.run();
-        let grain = ground::cached_tile_for_test(&h.ctx, "citrus-grain").expect("grain is made");
-        let size = ground::tile_points(&h.ctx);
-        let origin = h.ctx.content_rect().min;
-        let mins: Vec<_> = ground_meshes(&h, grain.id())
-            .iter()
-            .map(|r| r.min)
-            .collect();
-        assert!(!mins.is_empty());
-        // every grain tile sits a whole number of tiles from the screen origin, so its pixels
-        // land on whole physical pixels
-        for m in mins {
-            for (v, o) in [(m.x, origin.x), (m.y, origin.y)] {
-                let k = (v - o) / size;
-                assert!((k - k.round()).abs() < 1e-3, "tile at {m:?}");
-            }
+        let mut h = themed(state_at(&f, "project/"), egui::Theme::Light);
+        let lime = crate::look::tokens(crate::look::DEFAULT_SEED, egui::Theme::Light).roles;
+        assert_eq!(panes(&h).len(), 2);
+        // a new seed: the very next frame draws its roles and none of the old seed's
+        h.state_mut().set_seed(2);
+        h.step();
+        let lemon_seed = crate::scheme::SEEDS[2].1;
+        let lemon = crate::look::tokens(lemon_seed, egui::Theme::Light).roles;
+        assert_eq!(crate::look::seed(&h.ctx), lemon_seed);
+        assert_eq!(h.ctx.global_style().visuals.panel_fill, lemon.surface);
+        let colours = painted_colours(&h.output().shapes);
+        assert!(colours.contains(&lemon.surface_container_low));
+        assert!(colours.contains(&lemon.surface));
+        for old in [lime.surface, lime.surface_container_low, lime.primary] {
+            assert!(!colours.contains(&old), "Lime's {old:?} is still drawn");
         }
-    }
-
-    #[test]
-    fn grain_stays_inside_the_rounded_corners() {
-        for radius in [
-            crate::look::Look::BAR_RADIUS,
-            crate::look::Look::PANEL_RADIUS,
-        ] {
-            let panel = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(300.0, 200.0));
-            let grain = grain_rect(panel, radius);
-            // every corner of the grain lies inside the arc of the panel's rounded corner
-            let centre = panel.min + egui::vec2(radius, radius);
-            assert!(grain.min.distance(centre) <= radius, "radius {radius}");
-            assert!(panel.contains_rect(grain));
-        }
-    }
-
-    /// Renders the dark GUI at 1440 x 900 with a combo box open and a tooltip shown into
-    /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
-    #[test]
-    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
-    fn renders_the_dark_look() {
-        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
-        let f = fixture();
-        let state = state_at(&f, "game.cia");
-        let mut h = Harness::builder()
-            .with_size(eframe::egui::vec2(1440.0, 900.0))
-            .wgpu()
-            .with_accessibility_check(false)
-            .with_context_setup(|ctx| {
-                crate::theme::install_fonts(ctx, false);
-                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
-            })
-            .build_ui_state(
-                |ui, state: &mut GuiState| {
-                    draw(ui, state);
-                    egui::Area::new(egui::Id::unique("probe"))
-                        .fixed_pos(egui::pos2(700.0, 300.0))
-                        .show(ui.ctx(), |ui| {
-                            egui::ComboBox::from_id_salt("probe-combo")
-                                .selected_text("Probe choice")
-                                .show_ui(ui, |ui| {
-                                    let _ = ui.selectable_label(false, "First");
-                                    let _ = ui.selectable_label(true, "Second");
-                                });
-                            let r = ui.label("hover target");
-                            egui::Tooltip::always_open(
-                                ui.ctx().clone(),
-                                ui.layer_id(),
-                                egui::Id::unique("probe-tip"),
-                                egui::PopupAnchor::Position(egui::pos2(900.0, 520.0)),
-                            )
-                            .show(|ui| ui.label("A tooltip over the ground"));
-                            let _ = r;
-                        });
-                },
-                state,
-            );
-        h.run();
-        h.get_by_role(egui::accesskit::Role::ComboBox).click();
-        h.run();
-        h.render()
-            .unwrap()
-            .save(dir.join("dark-1440x900.png"))
-            .unwrap();
-    }
-
-    /// A clean 1440 x 900 dark screenshot (no probe popup) into `$CITRUSTOOL_PNG_DIR`.
-    #[test]
-    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
-    fn renders_the_clean_dark_screenshot() {
-        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
-        let f = fixture();
-        let state = state_at(&f, "game.cia");
-        let mut h = Harness::builder()
-            .with_size(eframe::egui::vec2(1440.0, 900.0))
-            .wgpu()
-            .with_accessibility_check(false)
-            .with_context_setup(|ctx| {
-                crate::theme::install_fonts(ctx, false);
-                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
-            })
-            .build_ui_state(|ui, state: &mut GuiState| draw(ui, state), state);
-        h.run();
-        h.render()
-            .unwrap()
-            .save(dir.join("stage1-dark-clean.png"))
-            .unwrap();
-    }
-
-    #[test]
-    fn dark_theme_paints_the_ground() {
-        let f = fixture();
-        let mut state = state_at(&f, "..");
-        state.theme = egui::ThemePreference::Dark;
-        let h = harness(state);
-        let id = ground::ground_texture(&h.ctx).id();
-        let bounds = ground_meshes(&h, id);
-        assert!(!bounds.is_empty());
-        let covered = bounds.iter().fold(bounds[0], |a, b| a.union(*b));
-        assert!(covered.contains_rect(h.ctx.content_rect()));
-    }
-
-    #[test]
-    fn ground_texture_follows_the_pixel_density() {
-        let f = fixture();
-        let mut state = state_at(&f, "..");
-        state.theme = egui::ThemePreference::Dark;
-        let mut h = harness(state);
-        let one = ground::ground_texture(&h.ctx);
-        assert_eq!(one.size(), [512, 512]);
-        h.set_pixels_per_point(2.0);
-        h.run();
-        let two = ground::ground_texture(&h.ctx);
-        assert_eq!(two.size(), [1024, 1024]);
-        assert_ne!(one.id(), two.id());
-    }
-
-    #[test]
-    fn the_ground_has_exactly_five_walls() {
-        for theme in [egui::Theme::Dark, egui::Theme::Light] {
-            five_walls(theme);
-        }
-    }
-
-    fn five_walls(theme: egui::Theme) {
-        let f = fixture();
-        let mut state = state_at(&f, "..");
-        state.theme = theme.into();
-        let theme = state.theme;
-        // the walls on the background layer, read inside the frame (the layers are drained after it)
-        let on_background = std::rc::Rc::new(std::cell::RefCell::new(0usize));
-        let seen = on_background.clone();
-        let mut h = Harness::builder()
-            .with_size(eframe::egui::vec2(1440.0, 900.0))
-            .with_context_setup(move |ctx| {
-                crate::theme::install_fonts(ctx, false);
-                crate::theme::install_style(ctx, theme);
-            })
-            .build_ui_state(
-                move |ui, state: &mut GuiState| {
-                    draw(ui, state);
-                    *seen.borrow_mut() = ui.ctx().graphics(|g| {
-                        g.get(egui::LayerId::background())
-                            .map_or(0, |l| l.all_entries().filter(|s| is_wall(&s.shape)).count())
-                    });
-                },
-                state,
-            );
-        h.ctx.set_theme(theme);
-        h.run();
-        assert_eq!(*on_background.borrow(), 5);
-        let walls: Vec<[eframe::egui::Pos2; 2]> = h
-            .output()
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::epaint::Shape::LineSegment { points, .. } if is_wall(&s.shape) => {
-                    Some(*points)
-                }
-                _ => None,
-            })
-            .collect();
-        // and none anywhere else
-        assert_eq!(walls.len(), 5);
-        let (from, to) = (egui::pos2(-180.0, 1240.0), egui::pos2(420.0, -40.0));
-        assert_eq!(walls[0], [from, to]);
-        assert_eq!(walls[4][0], from);
-        assert_eq!(walls[4][1], egui::pos2(1460.0, 1040.0));
-    }
-
-    fn is_wall(shape: &egui::epaint::Shape) -> bool {
-        matches!(shape, egui::epaint::Shape::LineSegment { stroke, .. }
-            if *stroke == ground::wall_stroke(egui::Theme::Dark)
-                || *stroke == ground::wall_stroke(egui::Theme::Light))
-    }
-
-    #[test]
-    fn light_walls_are_black_at_four_percent() {
+        // the theme too: the next frame is dark Lemon
+        h.state_mut().set_theme(egui::ThemePreference::Dark);
+        h.ctx.set_theme(egui::Theme::Dark);
+        h.step();
+        let dark = crate::look::tokens(lemon_seed, egui::Theme::Dark).roles;
+        let colours = painted_colours(&h.output().shapes);
+        assert!(colours.contains(&dark.surface_container_low));
+        assert!(!colours.contains(&lemon.surface_container_low));
+        // both themes' styles carry the seed, so a system switch keeps it
         assert_eq!(
-            ground::wall_stroke(egui::Theme::Light),
-            egui::Stroke::new(3.0, Color32::from_black_alpha(10))
+            h.ctx.style_of(egui::Theme::Light).visuals.panel_fill,
+            lemon.surface
         );
-        assert_eq!(
-            ground::wall_stroke(egui::Theme::Dark),
-            egui::Stroke::new(3.0, Color32::from_white_alpha(13))
-        );
-    }
-
-    #[test]
-    fn the_tile_is_drawn_at_its_pixel_size_on_a_fractional_density() {
-        let f = fixture();
-        let mut h = harness(state_at(&f, ".."));
-        h.set_pixels_per_point(1.1);
-        h.run();
-        let tex = ground::ground_texture(&h.ctx);
-        let id = tex.id();
-        let sizes: Vec<_> = ground_meshes(&h, id).iter().map(|r| r.width()).collect();
-        assert!(!sizes.is_empty());
-        // each drawn tile (physical size) maps 1:1 onto the texture's pixels
-        for w in sizes {
-            assert!((w * 1.1 - tex.size()[0] as f32).abs() < 1e-2, "{w}");
-        }
-        assert!((ground::tile_points(&h.ctx) * 1.1 - tex.size()[0] as f32).abs() < 1e-3);
-    }
-
-    #[test]
-    fn a_density_change_frees_the_other_themes_tiles() {
-        let f = fixture();
-        let mut h = themed(state_at(&f, ".."), egui::Theme::Dark);
-        let dark = ground::cached_ground(&h.ctx).expect("dark ground").id();
-        h.ctx.set_theme(egui::Theme::Light);
-        h.run();
-        h.set_pixels_per_point(2.0);
-        h.run();
-        // the dark tile of density 1 would never be shown again at density 2
-        assert!(h.ctx.tex_manager().read().meta(dark).is_none());
-    }
-
-    #[test]
-    fn only_the_current_density_stays_cached() {
-        let f = fixture();
-        let mut h = harness(state_at(&f, ".."));
-        let old = ground::ground_texture(&h.ctx).id();
-        h.set_pixels_per_point(2.0);
-        h.run();
-        assert!(h.ctx.tex_manager().read().meta(old).is_none());
-        let kept = ground::cached_ground(&h.ctx).expect("the density-2 ground is cached");
-        assert_eq!(kept.size(), [1024, 1024]);
-        assert_ne!(kept.id(), old);
     }
 
     #[test]
@@ -2121,9 +1759,9 @@ pub(crate) mod tests {
     #[test]
     fn filled_controls_answer_the_pointer() {
         let content = Color32::WHITE;
-        assert_eq!(state_layer(content, false, false), None);
-        let hovered = state_layer(content, true, false).unwrap();
-        let pressed = state_layer(content, true, true).unwrap();
+        assert_eq!(crate::widgets::state_layer(content, false, false), None);
+        let hovered = crate::widgets::state_layer(content, true, false).unwrap();
+        let pressed = crate::widgets::state_layer(content, true, true).unwrap();
         assert!(
             hovered.a() > 0 && pressed.a() > hovered.a(),
             "{hovered:?} {pressed:?}"

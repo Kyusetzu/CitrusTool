@@ -1201,8 +1201,9 @@ pub struct SpectrumRun {
     decoded: Arc<Mutex<Option<Result<Samples, String>>>>,
     /// True when the worker decodes the item itself.
     decodes: bool,
-    /// The result drawn: on a log scale or not, on which background, one texture per channel.
-    pub textures: Option<(bool, Color32, Vec<egui::TextureHandle>)>,
+    /// The result drawn: on a log scale or not, in which colour ramp (it follows the seed and
+    /// theme), one texture per channel.
+    pub textures: Option<(bool, [Color32; 3], Vec<egui::TextureHandle>)>,
 }
 
 impl Drop for SpectrumRun {

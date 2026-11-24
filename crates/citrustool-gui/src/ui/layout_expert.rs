@@ -1470,7 +1470,7 @@ mod tests {
                     open.background = background;
                 }
                 h.run();
-                let m = crate::theme::palette(theme).mark_colours();
+                let m = crate::theme::palette(crate::look::DEFAULT_SEED, theme).mark_colours();
                 let lines = closed_lines(&h);
                 assert!(
                     lines.contains(&(4.0, m.selection_under)),

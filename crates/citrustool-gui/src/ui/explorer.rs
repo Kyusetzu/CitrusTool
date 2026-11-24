@@ -301,7 +301,10 @@ mod tests {
             h.ctx.set_theme(theme);
             h.get_by_label("a.txt").click();
             h.run();
-            let normal = crate::theme::style(theme).spacing.interact_size.y;
+            let normal = crate::theme::style(crate::look::DEFAULT_SEED, theme)
+                .spacing
+                .interact_size
+                .y;
             for name in ["Back to the path", "Explain this view"] {
                 let height = button(&h, name).rect().height();
                 assert!(height >= normal, "{theme:?}: {name} is {height} high");
