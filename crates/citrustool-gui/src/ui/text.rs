@@ -80,7 +80,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     }
                     TextTask::Export => {
                         let (_, entered) =
-                            output_row(ui, p, &mut card.export_output, &browse_dir, true);
+                            output_row(ui, &mut card.export_output, &browse_dir, true);
                         run |= entered;
                         ui.label("");
                         ui.checkbox(&mut card.export_replace, "Replace if it exists");
@@ -98,7 +98,6 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     TextTask::Import => {
                         path_row(
                             ui,
-                            p,
                             "CSV",
                             &mut card.csv,
                             &browse_dir,

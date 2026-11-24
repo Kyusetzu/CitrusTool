@@ -1,15 +1,18 @@
 //! The file view's left side: the explorer (the project's name, a search, the category chips,
 //! Only changes, Refresh and the tree) or the rail it folds to with Ctrl B.
 
-use eframe::egui::{self, Align, FontFamily, Layout, RichText, Ui};
+use eframe::egui::{self, Align, Layout, RichText, Ui};
 
 use super::list::library_texts;
-use super::{outlined, palette};
+use crate::icons::Icon;
 use crate::state::GuiState;
-use crate::theme::MEDIUM;
+use crate::widgets;
 
-/// The explorer's width when it opens, and the range it is resized in.
-pub(super) const WIDTH: f32 = 270.0;
+/// The explorer's width when it opens (the narrow one in a window that would leave the file too
+/// little), and the range it is resized in.
+pub(super) const WIDTH: f32 = 320.0;
+pub(super) const NARROW_WIDTH: f32 = 270.0;
+pub(super) const NARROW_WINDOW: f32 = 1000.0;
 pub(super) const WIDTH_RANGE: std::ops::RangeInclusive<f32> = 220.0..=420.0;
 /// The rail's width.
 pub(super) const RAIL: f32 = 56.0;
@@ -20,7 +23,6 @@ const SHOW: &str = "Show files (Ctrl B)";
 
 /// The explorer of the open project.
 pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
-    let p = palette(ui);
     let Some(project) = state.open.as_ref().map(|o| o.project.clone()) else {
         return;
     };
@@ -29,46 +31,16 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
         .selected()
         .map(|e| library_texts(e).0)
         .unwrap_or_default();
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let fold = ui.add(outlined(&p, "«").small()).on_hover_text(HIDE);
-            fold.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, HIDE)
-            });
-            if fold.clicked()
-                && let Some(open) = state.open.as_mut()
-            {
-                open.folded = true;
-            }
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(
-                    egui::Label::new(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())))
-                        .truncate(),
-                );
-            });
-        });
+    let t = crate::look::of(ui);
+    head(ui, state, &name);
+    ui.add_space(2.0);
+    // the scroll bar's gutter lies beside the rows; the head keeps clear of it
+    let gutter = crate::theme::SCROLL_GUTTER;
+    let width = ui.available_width() - gutter;
+    ui.allocate_ui(egui::vec2(width, t.size.search), |ui| {
+        widgets::search_pill(ui, &t, &mut state.explorer_query, "Search files", None);
     });
-    if let Some(view) = state.files_here() {
-        ui.label(
-            RichText::new(format!(
-                "{} changed",
-                citrustool::deliver::files_text(view.changed)
-            ))
-            .small()
-            .color(p.on_surface_variant),
-        );
-    }
-    ui.add_space(6.0);
-    let search = ui.add(super::text_input(
-        egui::TextEdit::singleline(&mut state.explorer_query)
-            .hint_text("Search files")
-            .desired_width(f32::INFINITY),
-    ));
-    search.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Search files")
-    });
-    ui.add_space(6.0);
-    if !super::files::reading(ui, &p, state, &project) {
+    if !super::files::reading(ui, state, &project) {
         return;
     }
     // the kinds of unfolded archives arrive in the background
@@ -79,47 +51,49 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
     let idle = state.running().is_none();
     let mut refresh = false;
     if let Some(view) = state.files.as_mut() {
-        // the chips: every category the project has
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-            // empty slots are hidden below, so they get no chip
-            let choices = std::iter::once(None).chain(
-                view.categories
-                    .iter()
-                    .copied()
-                    .filter(|c| *c != citrustool::front::kinds::Category::Empty)
-                    .map(Some),
-            );
-            for choice in choices.collect::<Vec<_>>() {
-                let (shown, name) = match choice {
-                    None => ("All".to_string(), "All files".to_string()),
-                    Some(c) => (c.label().to_string(), super::files::files_of(c)),
-                };
-                let on = view.show == choice;
-                let chip = ui.add(egui::Button::selectable(on, RichText::new(shown).small()));
-                chip.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::accesskit::Role::Button, true, on, &name)
-                });
-                if chip.clicked() {
-                    view.show = choice;
-                }
-            }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut view.only_changes, "Only changes");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add_enabled(idle, outlined(&p, "Refresh").small())
-                    .on_hover_text("Read the project's files again")
-                    .clicked()
-                {
-                    refresh = true;
-                }
+        // the chips scroll in a low window, so some of the tree always shows
+        let room = (ui.available_height() - t.size.button - TREE_LEFT).max(t.size.chip + 8.0);
+        egui::ScrollArea::vertical()
+            .id_salt("explorer-chips")
+            .max_height(room)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_max_width(width);
+                // room for the focus ring of the first and last row
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(4, 4))
+                    .show(ui, |ui| chips(ui, view));
             });
-        });
+        ui.add_space(-ui.spacing().item_spacing.y);
+        // beside each other, or below each other in a narrow explorer
+        let changes = widgets::filter_chip(&t, "Only changes", view.only_changes);
+        let again = widgets::text(&t, "Refresh").enabled(idle);
+        let gap = ui.spacing().item_spacing.x;
+        let fits = 4.0 + changes.width(ui) + gap + again.width(ui) <= width;
+        let hint = "Read the project's files again";
+        let row = |ui: &mut Ui| {
+            ui.add_space(4.0);
+            if ui.add(changes).clicked() {
+                view.only_changes = !view.only_changes;
+            }
+        };
+        if fits {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, t.size.button),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_width(width);
+                    row(ui);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        refresh = ui.add(again).on_hover_text(hint).clicked();
+                    });
+                },
+            );
+        } else {
+            ui.horizontal(row);
+            refresh = ui.add(again).on_hover_text(hint).clicked();
+        }
     }
-    ui.add_space(6.0);
     // the tree for the query and the chip, filtered again only when they or the files change
     let query = state.explorer_query.trim().to_lowercase();
     let Some(view) = state.files.as_ref() else {
@@ -161,7 +135,8 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
         .id_salt("explorer-tree")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            super::files::tree(ui, &p, state, &project, &tree, !query.is_empty());
+            ui.set_max_width(ui.available_width() - gutter);
+            super::files::tree(ui, state, &project, &tree, !query.is_empty());
         });
     state.explorer_tree = Some((key, tree));
     if refresh {
@@ -169,15 +144,90 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
     }
 }
 
+/// The height the tree keeps under the chips in a low window.
+const TREE_LEFT: f32 = 120.0;
+
+/// The project's name with how many files changed, and the button that folds the explorer.
+fn head(ui: &mut Ui, state: &mut GuiState, name: &str) {
+    let t = crate::look::of(ui);
+    let (r, ts) = (&t.roles, &t.type_scale);
+    let changed = state
+        .files_here()
+        .map(|view| format!("{} changed", citrustool::deliver::files_text(view.changed)));
+    let row = egui::vec2(ui.available_width(), t.size.button);
+    ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+        ui.add_space(8.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(crate::theme::SCROLL_GUTTER);
+            let fold = ui
+                .add(widgets::icon_button(&t, Icon::LeftPanelClose, HIDE))
+                .on_hover_text(HIDE);
+            if fold.clicked()
+                && let Some(open) = state.open.as_mut()
+            {
+                open.folded = true;
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let lines = if changed.is_some() { 36.0 } else { 20.0 };
+                    ui.add_space((t.size.button - lines) / 2.0);
+                    let title = RichText::new(name)
+                        .font(ts.title_medium.font())
+                        .color(r.on_surface);
+                    ui.add(egui::Label::new(title).truncate());
+                    if let Some(changed) = changed {
+                        let line = RichText::new(changed)
+                            .font(ts.body_small.font())
+                            .color(r.on_surface_variant);
+                        ui.add(egui::Label::new(line).truncate());
+                    }
+                });
+            });
+        });
+    });
+}
+
+/// A filter chip per category the project has, and All.
+fn chips(ui: &mut Ui, view: &mut crate::state::FilesView) {
+    let t = crate::look::of(ui);
+    // empty slots are hidden below, so they get no chip
+    let choices: Vec<_> = std::iter::once(None)
+        .chain(
+            view.categories
+                .iter()
+                .copied()
+                .filter(|c| *c != citrustool::front::kinds::Category::Empty)
+                .map(Some),
+        )
+        .collect();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        for choice in choices {
+            let (shown, name) = match choice {
+                None => ("All".to_string(), "All files".to_string()),
+                Some(c) => (c.label().to_string(), super::files::files_of(c)),
+            };
+            let on = view.show == choice;
+            let chip = widgets::filter_chip(&t, &shown, on).name(&name);
+            if ui.add(chip).clicked() {
+                view.show = choice;
+            }
+        }
+    });
+}
+
 /// The folded explorer: the way back to it, how many files changed and the open file's tag.
 pub(super) fn rail(ui: &mut Ui, state: &mut GuiState) {
-    let p = palette(ui);
+    let t = crate::look::of(ui);
+    let r = &t.roles;
     let Some(open) = state.open.clone() else {
         return;
     };
     ui.vertical_centered(|ui| {
-        let show = ui.add(outlined(&p, "»")).on_hover_text(SHOW);
-        show.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, SHOW));
+        let show = ui
+            .add(widgets::icon_button(&t, Icon::LeftPanelOpen, SHOW))
+            .on_hover_text(SHOW);
         if show.clicked()
             && let Some(open) = state.open.as_mut()
         {
@@ -189,8 +239,8 @@ pub(super) fn rail(ui: &mut Ui, state: &mut GuiState) {
             let n = view.changed;
             let count = ui.label(
                 RichText::new(format!("{n}\nchanged"))
-                    .small()
-                    .color(p.on_surface_variant),
+                    .font(t.type_scale.label_small.font())
+                    .color(r.on_surface_variant),
             );
             count.widget_info(|| {
                 egui::WidgetInfo::labeled(
@@ -206,14 +256,19 @@ pub(super) fn rail(ui: &mut Ui, state: &mut GuiState) {
             .map(|path| tag_of(state, &open.project, path))
         {
             ui.add_space(8.0);
-            egui::Frame::new()
-                .fill(p.container_high)
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(4, 1))
-                .show(ui, |ui| {
-                    // short names that fit whole: nothing is cut
-                    ui.add(egui::Label::new(RichText::new(word).small()).extend());
-                });
+            let width = widgets::mark_width(ui, &t, &word);
+            let (at, slot) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::hover());
+            // short names that fit whole: nothing is cut
+            let fill = Some(r.secondary_container);
+            widgets::mark(
+                ui,
+                &t,
+                slot.id.with("tag"),
+                at.right_center(),
+                &word,
+                fill,
+                r.on_secondary_container,
+            );
         }
     });
 }
@@ -378,6 +433,178 @@ mod tests {
         let path = h.state().open.as_ref().unwrap().path.clone().unwrap();
         // the tree says "Dialogue", which the rail's 56 px cut to "Dial…"
         assert_eq!(super::tag_of(h.state(), &project, &path), "Text");
+    }
+
+    /// The rectangles drawn with `fill`.
+    fn filled(h: &Harness<'static, GuiState>, fill: egui::Color32) -> Vec<egui::Rect> {
+        super::super::tests::painted_rects(&h.output().shapes)
+            .into_iter()
+            .filter(|(_, f)| *f == fill)
+            .map(|(r, _)| r)
+            .collect()
+    }
+
+    /// The text project's file view in `theme`.
+    fn themed(f: &Fixture, theme: egui::Theme) -> Harness<'static, GuiState> {
+        super::super::text::tests::with_text(f);
+        let mut h = browse(f);
+        h.ctx.set_theme(theme);
+        h.run();
+        h
+    }
+
+    #[test]
+    fn filter_chips_filter() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let f = fixture();
+            let mut h = themed(&f, theme);
+            let on = super::super::tests::roles_in(&h.ctx, theme).secondary_container;
+            let chip = |h: &Harness<'static, GuiState>, name: &str| button(h, name).rect();
+            assert_eq!(chip(&h, "All files").height(), 32.0, "{theme:?}");
+            assert!(filled(&h, on).contains(&chip(&h, "All files")));
+            assert!(!filled(&h, on).contains(&chip(&h, "Text files")));
+            button(&h, "Text files").click();
+            h.run();
+            assert!(filled(&h, on).contains(&chip(&h, "Text files")));
+            assert!(!filled(&h, on).contains(&chip(&h, "All files")));
+            assert!(h.query_by_label("Z.bin").is_none());
+            h.get_by_label("NPC_Test.umsbt");
+            // Only changes is a chip too
+            assert_eq!(h.get_by_label("Only changes").rect().height(), 32.0);
+        }
+    }
+
+    #[test]
+    fn the_open_file_and_its_marks_take_their_containers() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let f = fixture();
+            let mut h = themed(&f, theme);
+            h.get_by_label("a.txt").click();
+            h.run();
+            let r = super::super::tests::roles_in(&h.ctx, theme);
+            // the row's pill is as wide as the tree, whatever the row's indent
+            let row = h
+                .get_all_by_label("a.txt")
+                .map(|n| n.rect())
+                .find(|r| r.left() < 300.0)
+                .unwrap();
+            let pill = filled(&h, r.secondary_container)
+                .into_iter()
+                .find(|p| p.contains_rect(row))
+                .unwrap_or_else(|| panic!("{theme:?}: no pill under {row:?}"));
+            assert!(pill.left() < row.left());
+            // a press on the pill before the name opens the file too
+            h.state_mut().files.as_mut().unwrap().selected = None;
+            h.run();
+            h.event(egui::Event::PointerMoved(
+                pill.left_center() + egui::vec2(8.0, 0.0),
+            ));
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton {
+                    pos: pill.left_center() + egui::vec2(8.0, 0.0),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            h.run();
+            let selected = h.state().files.as_ref().unwrap().selected.clone();
+            assert_eq!(selected.as_deref(), Some(A), "{theme:?}");
+            // the change mark on the tertiary container
+            let mark = h
+                .get_all_by_label("changed")
+                .map(|n| n.rect())
+                .find(|m| pill.contains_rect(*m))
+                .expect("the row's change mark");
+            assert!(
+                filled(&h, r.tertiary_container).contains(&mark),
+                "{theme:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tight_rows_keep_changed_whole() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let f = fixture();
+            super::super::text::tests::with_text(&f);
+            let name = "a_dialogue_with_a_very_long_name.umsbt";
+            let dir = f.dir.path().join("project/0000/romfs/Script/Talk");
+            std::fs::copy(dir.join("NPC_Test.umsbt"), dir.join(name)).unwrap();
+            let mut h = browse(&f);
+            h.ctx.set_theme(theme);
+            h.run();
+            let row = h.get_by_label(name).rect();
+            // the state whole inside the row, the kind tag given way but still named
+            let on_row = |h: &Harness<'static, GuiState>, word: &str| {
+                h.get_all_by_label(word)
+                    .map(|n| n.rect())
+                    .find(|r| (r.center().y - row.center().y).abs() < 4.0)
+            };
+            let state = on_row(&h, "new").expect("its state");
+            assert!(row.contains_rect(state), "{theme:?}: {state:?} in {row:?}");
+            assert_eq!(on_row(&h, "Dialogue").expect("named").width(), 0.0);
+            assert!(
+                row.right() <= 20.0 + super::WIDTH,
+                "the explorer keeps its width"
+            );
+        }
+    }
+
+    #[test]
+    fn a_low_window_keeps_some_of_the_tree() {
+        let f = fixture();
+        super::super::text::tests::with_text(&f);
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.load_files();
+        state.tick();
+        state.open_files(None);
+        // the smallest window
+        let h = harness_sized(state, 0.25, egui::vec2(640.0, 420.0));
+        let only = h.get_by_label("Only changes").rect();
+        let status = h.ctx.content_rect().bottom() - 60.0;
+        assert!(status - only.bottom() > 32.0, "{only:?} in {status}");
+        // and the file bar fits its middle
+        let help = button(&h, "Explain this view").rect();
+        assert!(help.right() <= h.ctx.content_rect().right(), "{help:?}");
+    }
+
+    #[test]
+    fn simple_expert_segmented() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let f = fixture();
+            let mut h = themed(&f, theme);
+            h.get_by_label("NPC_Test.umsbt").click();
+            h.run();
+            let on = super::super::tests::roles_in(&h.ctx, theme).secondary_container;
+            let (simple, expert) = (button(&h, "Simple").rect(), button(&h, "Expert").rect());
+            assert_eq!(
+                (simple.height(), expert.height()),
+                (40.0, 40.0),
+                "{theme:?}"
+            );
+            assert_eq!(simple.right(), expert.left());
+            assert!(filled(&h, on).contains(&simple) && !filled(&h, on).contains(&expert));
+            // on one line with the help button
+            let help = button(&h, "Explain this view").rect();
+            assert!(
+                (help.center().y - simple.center().y).abs() < 1.5,
+                "{help:?} {simple:?}"
+            );
+            button(&h, "Expert").click();
+            h.run();
+            assert!(h.state().open.as_ref().unwrap().expert);
+            assert!(filled(&h, on).contains(&button(&h, "Expert").rect()));
+            button(&h, "Simple").click();
+            h.run();
+            assert!(!h.state().open.as_ref().unwrap().expert);
+            // in a narrow middle the switch stays whole and inside the window
+            h.set_size(egui::vec2(640.0, 700.0));
+            h.run();
+            let expert = button(&h, "Expert").rect();
+            assert!(expert.right() <= 640.0 - 12.0, "{theme:?}: {expert:?}");
+        }
     }
 
     #[test]

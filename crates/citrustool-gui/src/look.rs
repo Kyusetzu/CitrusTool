@@ -54,6 +54,8 @@ pub struct Size {
     /// A one-line list row: 40, not M3's 56, as the mockup's explorer tree and animation rows,
     /// so long lists stay dense.
     pub list_row_one_line: f32,
+    /// A row of the explorer's tree: denser than a list row, for the long trees of a game.
+    pub tree_row: f32,
     /// A tab of a tab row.
     pub tab: f32,
     /// The switch's track; its handle is 16 off and 24 on.
@@ -132,6 +134,7 @@ pub const SIZE: Size = Size {
     search: 48.0,
     list_row: 56.0,
     list_row_one_line: 40.0,
+    tree_row: 32.0,
     tab: 48.0,
     switch: [52.0, 32.0],
     slider_track: 16.0,

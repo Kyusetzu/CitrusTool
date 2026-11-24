@@ -179,7 +179,7 @@ pub(crate) fn paint_icon(
 }
 
 /// `text` on one line, cut with an ellipsis at `width`.
-fn one_line(
+pub(crate) fn one_line(
     painter: &Painter,
     text: &str,
     font: FontId,
@@ -238,6 +238,7 @@ pub struct Button<'t> {
     selected: bool,
     name: Option<String>,
     trailing: Option<String>,
+    check: bool,
     full_width: bool,
     container: Option<Color32>,
     content: Option<Color32>,
@@ -254,6 +255,7 @@ impl<'t> Button<'t> {
             selected: false,
             name: None,
             trailing: None,
+            check: true,
             full_width: false,
             container: None,
             content: None,
@@ -269,6 +271,12 @@ impl<'t> Button<'t> {
     /// A shortcut letter at the end.
     pub fn trailing(mut self, text: &str) -> Self {
         self.trailing = Some(text.to_string());
+        self
+    }
+
+    /// A filter chip without the check while it is on, for a place in a sequence.
+    pub fn without_check(mut self) -> Self {
+        self.check = false;
         self
     }
 
@@ -398,7 +406,7 @@ impl Button<'_> {
     /// The symbol drawn: a chosen filter chip leads with a check.
     fn symbol(&self) -> Option<Icon> {
         match self.kind {
-            Kind::FilterChip if self.selected => Some(Icon::Check),
+            Kind::FilterChip if self.selected && self.check => Some(Icon::Check),
             _ => self.icon,
         }
     }
@@ -593,6 +601,20 @@ pub fn segmented<T: Copy + PartialEq>(
         }
     });
     chosen
+}
+
+/// The width [`segmented`] takes for `labels`, one of them chosen.
+pub fn segmented_width(ui: &Ui, t: &Tokens, labels: &[&str]) -> f32 {
+    let font = t.type_scale.label_large.font();
+    let segments: f32 = labels
+        .iter()
+        .map(|l| {
+            24.0 + one_line(ui.painter(), l, font.clone(), f32::INFINITY)
+                .size()
+                .x
+        })
+        .sum();
+    segments + t.size.icon_small + 8.0
 }
 
 /// A switch with its label before it; a click anywhere on it flips `on`.
@@ -1199,6 +1221,131 @@ pub fn card(t: &Tokens) -> Frame {
         .fill(t.roles.surface_container)
         .corner_radius(t.radius.card)
         .inner_margin(Margin::same(16))
+}
+
+/// A note on the secondary container with the info symbol; a long text wraps inside it.
+pub fn info_card(ui: &mut Ui, t: &Tokens, text: &str) -> Response {
+    let r = &t.roles;
+    Frame::new()
+        .fill(r.secondary_container)
+        .corner_radius(t.radius.card)
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                let (icon, _) = ui.allocate_exact_size(Vec2::splat(ROW_ICON), Sense::hover());
+                let ink = r.on_secondary_container;
+                paint_icon(
+                    ui.painter(),
+                    Icon::Info,
+                    false,
+                    icon.center(),
+                    ROW_ICON,
+                    ink,
+                );
+                let text = egui::RichText::new(text)
+                    .font(t.type_scale.body_medium.font())
+                    .color(ink);
+                ui.add(egui::Label::new(text).wrap())
+            })
+            .inner
+        })
+        .inner
+}
+
+/// A linear progress bar at `fraction` (0 to 1).
+pub fn progress_bar(ui: &mut Ui, t: &Tokens, fraction: f32) -> Response {
+    let height = 4.0;
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let fraction = fraction.clamp(0.0, 1.0);
+    response.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, "Progress"));
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_numeric_value(f64::from(fraction) * 100.0);
+    });
+    if ui.is_rect_visible(rect) {
+        let corner = CornerRadius::same(t.radius.full);
+        let painter = ui.painter();
+        painter.rect_filled(rect, corner, t.roles.secondary_container);
+        let done = Rect::from_min_size(rect.min, vec2(rect.width() * fraction, height));
+        painter.rect_filled(done, corner, t.roles.primary);
+    }
+    response
+}
+
+/// The height of a [`mark`], and the room beside its text.
+const MARK_HEIGHT: f32 = 20.0;
+const MARK_PAD: f32 = 6.0;
+
+/// The width a [`mark`] of `text` takes.
+pub fn mark_width(ui: &Ui, t: &Tokens, text: &str) -> f32 {
+    let font = t.type_scale.label_small.font();
+    one_line(ui.painter(), text, font, f32::INFINITY).size().x + 2.0 * MARK_PAD
+}
+
+/// A small status mark or kind tag with its right end at `right`: `text` in `on` on `fill`, or
+/// outlined without one.
+pub fn mark(
+    ui: &Ui,
+    t: &Tokens,
+    id: egui::Id,
+    right: egui::Pos2,
+    text: &str,
+    fill: Option<Color32>,
+    on: Color32,
+) -> Response {
+    let font = t.type_scale.label_small.font();
+    let galley = one_line(ui.painter(), text, font, f32::INFINITY);
+    let size = vec2(galley.size().x + 2.0 * MARK_PAD, MARK_HEIGHT);
+    let rect = Rect::from_min_size(pos2(right.x - size.x, right.y - size.y / 2.0), size);
+    let response = ui.interact(rect, id, Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), text));
+    if ui.is_rect_visible(rect) {
+        let corner = CornerRadius::same(t.radius.chip);
+        match fill {
+            Some(fill) => ui.painter().rect_filled(rect, corner, fill),
+            None => {
+                let edge = Stroke::new(1.0, t.roles.outline_variant);
+                ui.painter()
+                    .rect_stroke(rect, corner, edge, StrokeKind::Inside)
+            }
+        };
+        ui.painter()
+            .galley(rect.center() - galley.size() / 2.0, galley, on);
+    }
+    response
+}
+
+/// Paints the pill of a tree's row, fully rounded, selected on the secondary container, with its
+/// state layer and the focus ring inside; returns the colour its content takes.
+pub(crate) fn paint_tree_row(
+    ui: &Ui,
+    t: &Tokens,
+    response: &Response,
+    rect: Rect,
+    selected: bool,
+) -> Color32 {
+    let r = &t.roles;
+    let paint = if selected {
+        Paint::new(Some(r.secondary_container), r.on_secondary_container, None)
+    } else {
+        Paint::new(None, r.on_surface, None)
+    };
+    let full = CornerRadius::same(t.radius.full);
+    paint_row(
+        &painter_for(ui),
+        t,
+        response,
+        rect,
+        full,
+        paint,
+        ui.is_enabled(),
+    )
+}
+
+/// The focus ring of a control drawn by a view itself, inside `rect`.
+pub(crate) fn inner_focus_ring(ui: &Ui, t: &Tokens, rect: Rect, corner: u8) {
+    let inner = rect.shrink(t.size.focus_ring + t.size.focus_gap);
+    focus_ring(ui.painter(), t, inner, CornerRadius::same(corner));
 }
 
 /// A row of tabs over a divider; returns a newly chosen tab.
@@ -1849,6 +1996,52 @@ mod tests {
                 1,
                 "{texts:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_progress_bar_fills_its_share() {
+        for theme in THEMES {
+            let h = harness(theme, true, |ui, t, _, _| {
+                progress_bar(ui, t, 0.25);
+            });
+            let t = tokens(theme);
+            let bar = h
+                .get_by_role_and_label(egui::accesskit::Role::ProgressIndicator, "Progress")
+                .rect();
+            let width = |fill| {
+                h.output()
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::epaint::Shape::Rect(r) if r.fill == fill => Some(r.rect.width()),
+                        _ => None,
+                    })
+                    .expect("drawn")
+            };
+            assert_eq!(width(t.roles.secondary_container), bar.width());
+            assert!((width(t.roles.primary) - bar.width() / 4.0).abs() < 0.5);
+        }
+    }
+
+    #[test]
+    fn an_info_card_wraps_on_the_secondary_container() {
+        for theme in THEMES {
+            let h = harness(theme, true, |ui, t, _, _| {
+                ui.set_max_width(200.0);
+                info_card(
+                    ui,
+                    t,
+                    "A long note that does not fit on one line of its card",
+                );
+            });
+            let note = h.get_by_label_contains("A long note").rect();
+            assert!(note.height() > 25.0, "wrapped: {note:?}");
+            let container = tokens(theme).roles.secondary_container;
+            assert!(h.output().shapes.iter().any(|s| match &s.shape {
+                egui::epaint::Shape::Rect(r) => r.fill == container && r.rect.contains_rect(note),
+                _ => false,
+            }));
         }
     }
 }

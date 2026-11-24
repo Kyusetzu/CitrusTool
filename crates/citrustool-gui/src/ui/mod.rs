@@ -46,7 +46,7 @@ pub use report::report_row_height;
 pub const FOLDER_SHARE: f32 = 0.34;
 
 /// The room the Browse… button and its gap take beside the output field.
-const BROWSE_WIDTH: f32 = 105.0;
+const BROWSE_WIDTH: f32 = 122.0;
 
 /// The logo's edge length on its button at the start of the top bar.
 const LOGO_SIZE: f32 = 32.0;
@@ -272,8 +272,15 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
                 .show_separator_line(false)
                 .resizable(true)
                 .size_range(explorer::WIDTH_RANGE)
-                .default_size(explorer::WIDTH)
-                .frame(side)
+                .default_size(if ui.available_width() < explorer::NARROW_WINDOW {
+                    explorer::NARROW_WIDTH
+                } else {
+                    explorer::WIDTH
+                })
+                .frame(side.inner_margin(Margin {
+                    right: 12 - theme::SCROLL_GUTTER as i8,
+                    ..Margin::same(12)
+                }))
                 .show(ui, |ui| explorer::explorer(ui, state));
         }
         None => {
@@ -323,7 +330,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         None
     };
     // the path's header and steps are cards of their own on the surface
-    let middle = if file_view.is_none() && editor::shows_path(state) {
+    let middle = if file_view.is_some() || editor::shows_path(state) {
         Frame::new().outer_margin(central)
     } else {
         pane(&t)
@@ -332,11 +339,20 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     };
     egui::CentralPanel::default().frame(middle).show(ui, |ui| {
         if file_view.is_some() {
-            filebar::bar(ui, state);
-            ui.add_space(4.0);
-            rule(ui);
-            ui.add_space(8.0);
-            single::view(ui, state);
+            // the bar lies on the surface, the file's view on a pane under it
+            Frame::new()
+                .inner_margin(Margin::symmetric(4, 0))
+                .show(ui, |ui| filebar::bar(ui, state));
+            ui.add_space(8.0 - ui.spacing().item_spacing.y);
+            let rect = ui.available_rect_before_wrap();
+            let t = crate::look::of(ui);
+            ui.painter()
+                .rect_filled(rect, t.radius.pane, t.roles.surface_container_low);
+            let inside = rect.shrink2(egui::vec2(24.0, 16.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inside), |ui| {
+                ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                single::view(ui, state);
+            });
         } else {
             editor::editor(ui, state)
         }
@@ -951,33 +967,20 @@ pub(crate) mod tests {
         }
     }
 
-    /// The colours of the long level lines in the Files view of a project in `theme`.
-    fn file_view_rules(theme: egui::Theme) -> Vec<Color32> {
-        let f = fixture();
-        let mut h = themed(state_at(&f, "project/"), theme);
-        h.get_by_label("Files (F)").click();
-        h.run();
-        h.output()
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::epaint::Shape::LineSegment {
-                    points: [a, b],
-                    stroke,
-                } if a.y == b.y && (a.x - b.x).abs() > 300.0 => Some(stroke.color),
-                _ => None,
-            })
-            .collect()
-    }
-
     #[test]
-    fn the_file_bar_rule_is_the_outline_variant() {
+    fn the_file_bar_lies_on_the_surface() {
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
-            let rules = file_view_rules(theme);
-            let rule = crate::look::tokens(crate::look::DEFAULT_SEED, theme)
-                .roles
-                .outline_variant;
-            assert!(rules.contains(&rule), "{theme:?}: {rules:?}");
+            let f = fixture();
+            let mut h = themed(state_at(&f, "project/"), theme);
+            h.get_by_label("Files (F)").click();
+            h.run();
+            let bar = h.get_by_label("Back to the path").rect();
+            let cards = panes(&h);
+            assert_eq!(cards.len(), 2, "{theme:?}: {cards:?}");
+            // the explorer's pane is as high as the bar and the file's pane together
+            assert!(!cards.iter().any(|c| c.intersects(bar)), "{theme:?}");
+            assert!(cards[0].top() <= bar.top() && cards[1].top() >= bar.bottom());
+            assert!((cards[0].bottom() - cards[1].bottom()).abs() < 0.5);
         }
     }
 
@@ -1015,7 +1018,7 @@ pub(crate) mod tests {
         gpu_sized(state, theme, seed, eframe::egui::vec2(1440.0, 900.0))
     }
 
-    fn gpu_sized(
+    pub(crate) fn gpu_sized(
         mut state: GuiState,
         theme: egui::Theme,
         seed: usize,

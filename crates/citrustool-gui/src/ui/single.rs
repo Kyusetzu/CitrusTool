@@ -4,9 +4,10 @@
 use eframe::egui::{RichText, Ui};
 
 use super::files::{details, is_module, module_export, node_at};
-use super::{outlined, palette};
+use super::palette;
 use crate::state::{FilesView, GuiState};
 use crate::text::TextPane;
+use crate::widgets;
 use citrustool::front::files::FileNode;
 use citrustool::front::kinds::Category;
 use citrustool::front::path::View;
@@ -34,7 +35,7 @@ pub(super) fn view(ui: &mut Ui, state: &mut GuiState) {
     }
     if selected.is_none() {
         set_expert(state, false);
-        nothing_chosen(ui, p, state);
+        nothing_chosen(ui, state);
         return;
     }
     let node = selected
@@ -91,10 +92,9 @@ pub(super) fn view(ui: &mut Ui, state: &mut GuiState) {
     // tools wait until it ends
     let rewriting = state.rewriting();
     if rewriting {
-        ui.label(
-            RichText::new("An action is running: saving waits until it ends")
-                .color(p.on_surface_variant),
-        );
+        let t = crate::look::of(ui);
+        widgets::info_card(ui, &t, "An action is running: saving waits until it ends");
+        ui.add_space(4.0);
     }
     if let Some(tool) = tool
         && ui
@@ -141,6 +141,7 @@ fn simple(
     let project = project.to_path_buf();
     let node = node.cloned();
     let elf_allowed = state.elf_allowed;
+    let t = crate::look::of(ui);
     let mut to_ghidra = false;
     let mut module_to = None;
     let is_texture = |path: &str| {
@@ -189,9 +190,7 @@ fn simple(
                 ),
                 (true, "Text"),
             ];
-            if let Some(choice) = super::segmented(ui, p, &tabs, Some(pane.archive_text)) {
-                pane.archive_text = choice;
-            }
+            widgets::segmented(ui, &t, &tabs, &mut pane.archive_text);
             wants_text = pane.archive_text;
         } else {
             wants_text = true;
@@ -210,9 +209,7 @@ fn simple(
         }
         Some(node) if !node.dir && is_texture(&node.path) && is_ptcl(node) => {
             let tabs = [(false, "Images"), (true, "Emitters")];
-            if let Some(choice) = super::segmented(ui, p, &tabs, Some(state.emitter_tab)) {
-                state.emitter_tab = choice;
-            }
+            widgets::segmented(ui, &t, &tabs, &mut state.emitter_tab);
             ui.add_space(4.0);
             if state.emitter_tab {
                 super::model::emitters_pane(ui, p, state, &node.path)
@@ -249,9 +246,7 @@ fn simple(
             if !node.dir && node.path.ends_with("/exefs/banner.bin") && is_audio(&node.path) =>
         {
             let tabs = [(false, "Banner"), (true, "Sound")];
-            if let Some(choice) = super::segmented(ui, p, &tabs, Some(state.banner_sound)) {
-                state.banner_sound = choice;
-            }
+            widgets::segmented(ui, &t, &tabs, &mut state.banner_sound);
             ui.add_space(4.0);
             if state.banner_sound {
                 super::audio::pane(ui, p, state, &node.path)
@@ -267,21 +262,19 @@ fn simple(
             // a few model files hold shaders of their own
             let (shaders, particles) = shader_counts(state, &project, &node.path);
             if particles > 0 {
-                ui.label(
-                    RichText::new(if particles == 1 {
-                        "1 particle set and its emitters: only their names are read".to_string()
-                    } else {
-                        format!("{particles} particle sets and their emitters: only their names are read")
-                    })
-                    .color(p.on_surface_variant)
-                    .small(),
-                );
+                let note = if particles == 1 {
+                    "1 particle set and its emitters: only their names are read".to_string()
+                } else {
+                    format!(
+                        "{particles} particle sets and their emitters: only their names are read"
+                    )
+                };
+                widgets::info_card(ui, &t, &note);
+                ui.add_space(4.0);
             }
             if shaders > 0 {
                 let tabs = [(false, "Model"), (true, "Shader")];
-                if let Some(choice) = super::segmented(ui, p, &tabs, Some(state.shader_tab)) {
-                    state.shader_tab = choice;
-                }
+                widgets::segmented(ui, &t, &tabs, &mut state.shader_tab);
                 ui.add_space(4.0);
             }
             if shaders > 0 && state.shader_tab {
@@ -300,14 +293,15 @@ fn simple(
         _ => false,
     };
     if !shown {
-        details(ui, p, &project, node.as_ref());
+        details(ui, &project, node.as_ref());
         // what no tool reads, byte by byte
         if let Some(node) = node
             .as_ref()
             .filter(|n| !n.dir && n.path.contains("/romfs/"))
         {
             if let Some(note) = hex_note(node) {
-                ui.label(RichText::new(note).color(p.on_surface_variant).small());
+                ui.add_space(4.0);
+                widgets::info_card(ui, &t, note);
             }
             super::hex::pane(ui, p, state, &project, &node.path);
         }
@@ -316,13 +310,15 @@ fn simple(
             && node
                 .as_ref()
                 .is_some_and(|n| n.path.ends_with("/exefs/code.bin"))
-            && ui.add(outlined(p, "Code for Ghidra…")).clicked()
+            && ui.add(widgets::outlined(&t, "Code for Ghidra…")).clicked()
         {
             to_ghidra = true;
         }
         // a module goes as it is; nothing about it needs the project built
         if node.as_ref().is_some_and(|n| is_module(&n.path))
-            && ui.add(outlined(p, "Module for Ghidra…")).clicked()
+            && ui
+                .add(widgets::outlined(&t, "Module for Ghidra…"))
+                .clicked()
             && let Some(target) = rfd::FileDialog::new()
                 .add_filter("ELF", &["elf"])
                 .set_file_name("module.elf")
@@ -734,11 +730,17 @@ fn inline(
 }
 
 /// No file chosen: where to choose one, and what the project holds.
-fn nothing_chosen(ui: &mut Ui, p: &crate::theme::Palette, state: &GuiState) {
+fn nothing_chosen(ui: &mut Ui, state: &GuiState) {
     let Some(view) = state.files_here() else {
         return;
     };
-    ui.label("Choose a file on the left.");
+    let t = crate::look::of(ui);
+    let (r, ts) = (&t.roles, &t.type_scale);
+    ui.label(
+        RichText::new("Choose a file on the left.")
+            .font(ts.title_medium.font())
+            .color(r.on_surface),
+    );
     ui.add_space(8.0);
     let files = view.file_count;
     ui.label(
@@ -747,7 +749,7 @@ fn nothing_chosen(ui: &mut Ui, p: &crate::theme::Palette, state: &GuiState) {
             citrustool::deliver::files_text(files),
             view.changed
         ))
-        .color(p.on_surface_variant),
+        .color(r.on_surface_variant),
     );
     let counts: Vec<String> = view
         .counts
@@ -755,10 +757,8 @@ fn nothing_chosen(ui: &mut Ui, p: &crate::theme::Palette, state: &GuiState) {
         .map(|(category, n)| format!("{} {n}", category.label()))
         .collect();
     if !counts.is_empty() {
-        ui.add(
-            eframe::egui::Label::new(RichText::new(counts.join(", ")).color(p.on_surface_variant))
-                .wrap(),
-        );
+        let text = RichText::new(counts.join(", ")).color(r.on_surface_variant);
+        ui.add(eframe::egui::Label::new(text).wrap());
     }
 }
 
@@ -809,7 +809,7 @@ mod tests {
     /// Clicks the control labelled `label` in the middle (not the explorer's row or chip).
     fn middle(h: &mut Harness<'static, GuiState>, label: &str) {
         h.get_all_by_label(label)
-            .find(|n| n.rect().left() > 400.0)
+            .find(|n| n.rect().left() > 300.0)
             .unwrap_or_else(|| panic!("{label} in the middle"))
             .click();
         h.run();

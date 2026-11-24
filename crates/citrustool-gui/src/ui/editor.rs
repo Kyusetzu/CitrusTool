@@ -371,7 +371,7 @@ fn new_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             .num_columns(2)
             .spacing([16.0, 10.0])
             .show(ui, |ui| {
-                let (changed, entered) = output_row(ui, p, &mut request.output, &browse_dir, false);
+                let (changed, entered) = output_row(ui, &mut request.output, &browse_dir, false);
                 request.edited |= changed;
                 run |= entered;
                 text_row(
@@ -382,7 +382,6 @@ fn new_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 );
                 path_row(
                     ui,
-                    p,
                     "Icon",
                     &mut request.icon,
                     &browse_dir,
@@ -391,7 +390,6 @@ fn new_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 );
                 path_row(
                     ui,
-                    p,
                     "Banner",
                     &mut request.banner,
                     &browse_dir,
@@ -400,7 +398,6 @@ fn new_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 );
                 path_row(
                     ui,
-                    p,
                     "RomFS folder",
                     &mut request.romfs,
                     &browse_dir,
@@ -441,7 +438,6 @@ fn new_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                         if request.logo == LogoChoice::File {
                             path_row(
                                 ui,
-                                p,
                                 "Logo file",
                                 &mut request.logo_file,
                                 &browse_dir,
@@ -485,7 +481,7 @@ fn decompress_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             .num_columns(2)
             .spacing([16.0, 10.0])
             .show(ui, |ui| {
-                let (changed, entered) = output_row(ui, p, &mut request.output, &browse_dir, true);
+                let (changed, entered) = output_row(ui, &mut request.output, &browse_dir, true);
                 request.edited |= changed;
                 run |= entered;
                 ui.label("");
@@ -523,10 +519,23 @@ fn text_row(ui: &mut Ui, label: &str, text: &mut String, hint: &str) {
     ui.end_row();
 }
 
+/// A path field is as high as the button beside it.
+fn field_height() -> egui::Vec2 {
+    egui::vec2(0.0, crate::look::SIZE.button)
+}
+
+/// Makes the next `ui.horizontal` start as high as the button in it, so the row is centred on its
+/// label; returns the height to put back after it.
+fn field_row_height(ui: &mut Ui) -> f32 {
+    std::mem::replace(
+        &mut ui.spacing_mut().interact_size.y,
+        crate::look::SIZE.button,
+    )
+}
+
 /// A labelled path row of a grid with a Browse… button.
 pub(super) fn path_row(
     ui: &mut Ui,
-    p: &Palette,
     label: &str,
     text: &mut String,
     browse_dir: &std::path::Path,
@@ -534,14 +543,18 @@ pub(super) fn path_row(
     hint: &str,
 ) {
     let label = ui.label(label);
+    let height = field_row_height(ui);
     ui.horizontal(|ui| {
         ui.add(super::text_input(
             egui::TextEdit::singleline(text)
                 .hint_text(hint)
+                .min_size(field_height())
+                .align(egui::Align2::LEFT_CENTER)
                 .desired_width(ui.available_width() - BROWSE_WIDTH),
         ))
         .labelled_by(label.id);
-        if ui.add(outlined(p, "Browse…")).clicked() {
+        let t = crate::look::of(ui);
+        if ui.add(crate::widgets::outlined(&t, "Browse…")).clicked() {
             let picker = rfd::FileDialog::new().set_directory(browse_dir);
             let picked = match pick {
                 Pick::File => picker.pick_file(),
@@ -552,6 +565,7 @@ pub(super) fn path_row(
             }
         }
     });
+    ui.spacing_mut().interact_size.y = height;
     ui.end_row();
 }
 
@@ -596,18 +610,16 @@ pub(super) fn primary_button(
 
 /// The main action of a card: the large filled button over its width; whether it was pressed.
 fn main_action(ui: &mut Ui, text: &str, hint: &str, enabled: bool) -> bool {
+    main_action_unless(ui, text, hint, (!enabled).then_some("An action is running"))
+}
+
+/// [`main_action`], disabled with `why` (shown on hover) when there is one.
+pub(super) fn main_action_unless(ui: &mut Ui, text: &str, hint: &str, why: Option<&str>) -> bool {
     let t = crate::look::of(ui);
-    ui.add(
-        crate::widgets::large_action(&t, text)
-            .full_width()
-            .enabled(enabled),
-    )
-    .on_hover_text(if enabled {
-        hint
-    } else {
-        "An action is running"
-    })
-    .clicked()
+    let action = crate::widgets::large_action(&t, text).full_width();
+    ui.add(action.enabled(why.is_none()))
+        .on_hover_text(why.unwrap_or(hint))
+        .clicked()
 }
 
 /// [`primary_button`], disabled with `why` (shown on hover) when there is one.
@@ -683,7 +695,7 @@ fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
             .num_columns(2)
             .spacing([16.0, 10.0])
             .show(ui, |ui| {
-                let (_, entered) = output_row(ui, p, &mut request.output, &browse_dir, false);
+                let (_, entered) = output_row(ui, &mut request.output, &browse_dir, false);
                 run |= entered;
                 ui.label("");
                 ui.checkbox(&mut request.replace, "Replace if it exists");
@@ -750,7 +762,7 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
             .num_columns(2)
             .spacing([16.0, 10.0])
             .show(ui, |ui| {
-                let (changed, entered) = output_row(ui, p, &mut request.output, &browse_dir, true);
+                let (changed, entered) = output_row(ui, &mut request.output, &browse_dir, true);
                 request.edited |= changed;
                 run |= entered;
                 output_changed |= changed;
@@ -880,7 +892,7 @@ fn mod_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             .show(ui, |ui| {
                 if shows_output {
                     let (changed, entered) =
-                        output_row(ui, p, &mut request.output, &browse_dir, false);
+                        output_row(ui, &mut request.output, &browse_dir, false);
                     request.edited |= changed;
                     output_changed |= changed;
                     run |= entered;
@@ -1029,7 +1041,7 @@ fn elf_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
             .num_columns(2)
             .spacing([16.0, 10.0])
             .show(ui, |ui| {
-                let (_, entered) = output_row(ui, p, &mut state.elf_output, &browse_dir, true);
+                let (_, entered) = output_row(ui, &mut state.elf_output, &browse_dir, true);
                 run |= entered;
                 ui.label("");
                 ui.checkbox(&mut state.elf_replace, "Replace if it exists");
@@ -1219,7 +1231,6 @@ fn advanced(ui: &mut Ui, p: &Palette, request: &mut BuildRequest) {
 /// user changed the output, and whether they pressed Enter in it.
 pub(super) fn output_row(
     ui: &mut Ui,
-    p: &Palette,
     output: &mut String,
     browse_dir: &std::path::Path,
     file: bool,
@@ -1227,16 +1238,20 @@ pub(super) fn output_row(
     let label = ui.label(field::OUTPUT);
     let mut changed = false;
     let mut entered = false;
+    let height = field_row_height(ui);
     ui.horizontal(|ui| {
         let field = ui
             .add(super::text_input(
                 egui::TextEdit::singleline(output)
+                    .min_size(field_height())
+                    .align(egui::Align2::LEFT_CENTER)
                     .desired_width(ui.available_width() - BROWSE_WIDTH),
             ))
             .labelled_by(label.id);
         changed = field.changed();
         entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if ui.add(outlined(p, "Browse…")).clicked() {
+        let t = crate::look::of(ui);
+        if ui.add(crate::widgets::outlined(&t, "Browse…")).clicked() {
             let picker = rfd::FileDialog::new().set_directory(browse_dir);
             let picked = if file {
                 picker.save_file()
@@ -1249,6 +1264,7 @@ pub(super) fn output_row(
             }
         }
     });
+    ui.spacing_mut().interact_size.y = height;
     ui.end_row();
     (changed, entered)
 }

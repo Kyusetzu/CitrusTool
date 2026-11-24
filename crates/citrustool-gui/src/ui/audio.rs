@@ -47,7 +47,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             .spacing([16.0, 10.0])
             .show(ui, |ui| match card.task {
                 AudioTask::Export => {
-                    let (_, entered) = output_row(ui, p, &mut card.output, &browse_dir, false);
+                    let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
                     run |= entered;
                     ui.label("Take");
                     ui.horizontal(|ui| {
@@ -70,7 +70,6 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 AudioTask::Import => {
                     path_row(
                         ui,
-                        p,
                         "Folder",
                         &mut card.folder,
                         &browse_dir,

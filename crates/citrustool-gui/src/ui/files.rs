@@ -1,22 +1,19 @@
 //! A project's files with what changed since unpacking: the explorer's tree, how its rows read
 //! and what choosing one does, and the facts of a file no tool opens.
 
-use eframe::egui::{self, FontFamily, RichText, Ui};
+use eframe::egui::{self, RichText, Ui};
 
-use super::outlined;
+use crate::icons::Icon;
+use crate::look::Tokens;
 use crate::state::GuiState;
-use crate::theme::{MEDIUM, Palette};
+use crate::widgets;
 use citrustool::front::files::{FileNode, FileState};
 use citrustool::front::kinds::Category;
 
 /// The reading states of `project`'s files: failed or cancelled (with Refresh), or being read.
 /// Starts the read when nothing runs. Returns whether the files are read.
-pub(super) fn reading(
-    ui: &mut Ui,
-    p: &Palette,
-    state: &mut GuiState,
-    project: &std::path::Path,
-) -> bool {
+pub(super) fn reading(ui: &mut Ui, state: &mut GuiState, project: &std::path::Path) -> bool {
+    let t = crate::look::of(ui);
     let idle = state.running().is_none();
     if let Some((_, why)) = state.files_failed.clone().filter(|(p, _)| *p == project) {
         // cancelled or failed: read again only when asked
@@ -25,11 +22,12 @@ pub(super) fn reading(
                 RichText::new(format!(
                     "The files were not read ({why}). Refresh to read again."
                 ))
-                .color(p.warn),
+                .color(t.roles.warning),
             )
             .wrap(),
         );
-        if ui.add_enabled(idle, outlined(p, "Refresh")).clicked() {
+        let refresh = widgets::outlined(&t, "Refresh").enabled(idle);
+        if ui.add(refresh).clicked() {
             state.refresh_files();
         }
         return false;
@@ -191,6 +189,7 @@ pub(super) fn chip_filter(
         generation: 0,
         visible: std::cell::RefCell::new(Vec::new()),
         expert: std::cell::RefCell::new(false),
+        span: egui::Rangef::NOTHING,
         archives: Archives::of(state, view),
     };
     fn keep(rows: &Rows, nodes: Vec<FileNode>) -> Vec<FileNode> {
@@ -217,12 +216,14 @@ pub(super) fn chip_filter(
 /// question of unsaved text), a double-click in its expert view.
 pub(super) fn tree(
     ui: &mut Ui,
-    p: &Palette,
     state: &mut GuiState,
     project: &std::path::Path,
     tree: &[FileNode],
     searching: bool,
 ) {
+    let spacing = ui.spacing_mut();
+    spacing.item_spacing.y = 0.0;
+    spacing.indent = INDENT;
     let mut chosen = None;
     let open_expert;
     let (wants, toggles);
@@ -242,6 +243,7 @@ pub(super) fn tree(
             generation: state.files_generation,
             visible: std::cell::RefCell::new(Vec::new()),
             expert: std::cell::RefCell::new(false),
+            span: ui.max_rect().x_range(),
             archives: Archives::of(state, view),
         };
         let selected = view.selected.as_deref();
@@ -253,10 +255,11 @@ pub(super) fn tree(
             } else {
                 "No files."
             };
-            ui.label(RichText::new(empty).color(p.on_surface_variant));
+            let quiet = crate::look::of(ui).roles.on_surface_variant;
+            ui.label(RichText::new(empty).color(quiet));
         }
         for node in tree {
-            tree_row(ui, p, node, selected, &mut chosen, &rows);
+            tree_row(ui, node, selected, &mut chosen, &rows);
         }
         step_focus(ui, &rows.visible.borrow());
         open_expert = rows.expert.into_inner();
@@ -435,10 +438,17 @@ pub(super) struct Rows<'a> {
     pub(super) open_all: bool,
     /// Set by a double-click on an editable text file.
     expert: std::cell::RefCell<bool>,
+    /// The width of the whole tree: a row's pill takes it, however far in the row is.
+    span: egui::Rangef,
     pub(super) archives: Archives<'a>,
 }
 
 impl Rows<'_> {
+    /// The pill of the row on `line`.
+    fn pill(&self, line: egui::Rect) -> egui::Rect {
+        egui::Rect::from_x_y_ranges(self.span, line.y_range())
+    }
+
     /// What the file holds, not how it is packed; `None` where its name and head say all there is.
     fn held(&self, node: &FileNode) -> Option<Category> {
         // what is a kind of its own stays that, whichever tool opens it
@@ -542,10 +552,188 @@ fn step_focus(ui: &Ui, rows: &[egui::Id]) {
     ui.memory_mut(|m| m.request_focus(rows[to]));
 }
 
+/// The indent of a level, and of a member's level in tight lines.
+pub(super) const INDENT: f32 = 16.0;
+pub(super) const TIGHT_INDENT: f32 = 12.0;
+/// The room before a row's triangle and after its marks (inside the round ends).
+const PAD_LEFT: f32 = 6.0;
+const PAD_RIGHT: f32 = 14.0;
+/// The triangle's slot (kept free where there is none), the symbol with its gap, and the gap
+/// between a name and its marks.
+const CARET: f32 = 20.0;
+const SYMBOL: f32 = 18.0;
+const SYMBOL_GAP: f32 = 6.0;
+const MARK_GAP: f32 = 4.0;
+/// The least a name keeps beside its symbol.
+const NAME_LEAST: f32 = 40.0;
+
+/// The height of a tree's row.
+pub(super) fn row_height() -> f32 {
+    crate::look::SIZE.tree_row
+}
+
+/// A row's place: its line, and where its triangle starts.
+#[derive(Clone, Copy)]
+pub(super) struct Place {
+    pub(super) line: egui::Rect,
+    pub(super) x: f32,
+}
+
+impl Place {
+    /// A row on `line` as far in as the line itself.
+    pub(super) fn on(line: egui::Rect) -> Place {
+        Place {
+            line,
+            x: line.left() + PAD_LEFT,
+        }
+    }
+
+    /// The same row `by` further in.
+    pub(super) fn indented(self, by: f32) -> Place {
+        Place {
+            x: self.x + by,
+            ..self
+        }
+    }
+}
+
+/// What a row says beside its kind and state: an archive being read, or not read whole.
+pub(super) enum Note<'a> {
+    Reading,
+    Problem(&'a str),
+}
+
+impl Note<'_> {
+    fn text(&self) -> &'static str {
+        match self {
+            Note::Reading => "Reading…",
+            Note::Problem(_) => "Some entries not read",
+        }
+    }
+}
+
+/// The room the spinner takes before "Reading…".
+const SPINNER: f32 = 14.0;
+
+/// How a row fits its width: its kind tag and whether it is drawn, and whether the row is tight
+/// without it.
+pub(super) struct Fit {
+    tag: Option<(String, f32)>,
+    show_tag: bool,
+    pub(super) tight: bool,
+}
+
+/// What gives way when a row is tight: the kind tag first, then the name is cut; the change
+/// mark always stays whole.
+pub(super) fn fit(ui: &Ui, node: &FileNode, place: Place, note: Option<&Note>, rows: &Rows) -> Fit {
+    let t = crate::look::of(ui);
+    let marks = node
+        .state
+        .word()
+        .map_or(0.0, |w| widgets::mark_width(ui, &t, w) + MARK_GAP)
+        + note.map_or(0.0, |n| note_width(ui, &t, n) + MARK_GAP);
+    let room = place.line.right() - PAD_RIGHT - marks - place.x;
+    let font = t.type_scale.title_small.font();
+    let name = widgets::one_line(ui.painter(), &node.name, font, f32::INFINITY);
+    let whole = CARET + SYMBOL + SYMBOL_GAP + name.size().x;
+    let tag = rows.word(node).map(|word| {
+        let width = widgets::mark_width(ui, &t, &word) + MARK_GAP;
+        (word, width)
+    });
+    let with_tag = tag.as_ref().map(|(_, w)| whole + w);
+    let show_tag = with_tag.is_some_and(|w| w <= room);
+    Fit {
+        tag,
+        show_tag,
+        tight: whole > room,
+    }
+}
+
+fn note_width(ui: &Ui, t: &Tokens, note: &Note) -> f32 {
+    let font = t.type_scale.body_small.font();
+    let text = widgets::one_line(ui.painter(), note.text(), font, f32::INFINITY);
+    let spinner = match note {
+        Note::Reading => SPINNER + MARK_GAP,
+        Note::Problem(_) => 0.0,
+    };
+    text.size().x + spinner
+}
+
+/// The triangle of a row that unfolds: pointing down while `open`.
+fn paint_caret(ui: &Ui, rect: egui::Rect, open: bool, ink: egui::Color32) {
+    let icon = if open {
+        Icon::ExpandMore
+    } else {
+        Icon::ChevronRight
+    };
+    widgets::paint_icon(ui.painter(), icon, false, rect.center(), SYMBOL, ink);
+}
+
+fn caret_rect(place: Place) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(place.x, place.line.top()),
+        egui::vec2(CARET, place.line.height()),
+    )
+}
+
+/// Draws a row's symbol and name at `place`, up to `right`; whether the name was cut.
+fn paint_name(
+    ui: &Ui,
+    t: &Tokens,
+    place: Place,
+    (icon, ink): (Icon, egui::Color32),
+    (name, content, selected): (&str, egui::Color32, bool),
+    right: f32,
+) -> bool {
+    let y = place.line.center().y;
+    let mut x = place.x + CARET;
+    let font = if selected {
+        t.type_scale.title_small.font()
+    } else {
+        t.type_scale.body_medium.font()
+    };
+    // far in, a name that is cut needs the symbol's room
+    let whole = widgets::one_line(ui.painter(), name, font.clone(), f32::INFINITY);
+    let least = whole.size().x.min(NAME_LEAST);
+    if right - x >= SYMBOL + SYMBOL_GAP + least {
+        let at = egui::pos2(x + SYMBOL / 2.0, y);
+        widgets::paint_icon(ui.painter(), icon, selected, at, SYMBOL, ink);
+        x += SYMBOL + SYMBOL_GAP;
+    }
+    let galley = widgets::one_line(ui.painter(), name, font, right - x);
+    let cut = galley.elided;
+    ui.painter()
+        .galley(egui::pos2(x, y - galley.size().y / 2.0), galley, content);
+    cut
+}
+
+/// The symbol of a file by what it holds.
+fn symbol(node: &FileNode, rows: &Rows) -> Icon {
+    if citrustool::front::files::is_container(node) && !node.children.is_empty() {
+        return Icon::FolderZip;
+    }
+    match rows.held(node).or(node.kind.as_ref().map(|k| k.category)) {
+        Some(Category::Text) => Icon::Chat,
+        Some(Category::Model) => Icon::DeployedCode,
+        Some(Category::Texture) => Icon::Image,
+        Some(Category::Animation) => Icon::Animation,
+        Some(Category::Layout) => Icon::Dashboard,
+        Some(Category::Archive) => Icon::FolderZip,
+        Some(Category::Font) => Icon::FontDownload,
+        Some(Category::Sound) => Icon::VolumeUp,
+        Some(Category::Shader) => Icon::Gradient,
+        Some(Category::Effect) => Icon::AutoAwesome,
+        Some(Category::Code) => Icon::Code,
+        Some(Category::System) => Icon::Memory,
+        Some(Category::Compressed) => Icon::Compress,
+        Some(Category::Empty) => Icon::CheckBoxOutlineBlank,
+        None => Icon::Draft,
+    }
+}
+
 /// One row of the tree: a folder (expanded when it holds changes) or a file with its state.
 fn tree_row(
     ui: &mut Ui,
-    p: &Palette,
     node: &FileNode,
     selected: Option<&str>,
     chosen: &mut Option<String>,
@@ -555,117 +743,268 @@ fn tree_row(
         return;
     }
     if citrustool::front::files::is_container(node) && !node.children.is_empty() {
-        super::archive::archive_row(ui, p, node, selected, chosen, rows);
+        super::archive::archive_row(ui, node, selected, chosen, rows);
         return;
     }
+    let width = ui.available_width();
+    let (line, slot) =
+        ui.allocate_exact_size(egui::vec2(width, row_height()), egui::Sense::hover());
+    let place = Place::on(line);
     if node.dir {
-        // a search's folders start open under ids of their own, so the tree's own folders stay
-        // as they were
-        let salt = if rows.open_all {
-            "files-search"
-        } else {
-            "files"
-        };
-        let open_by_default = rows.open_all || node.state != FileState::Unchanged;
-        // the folder's row comes before its children, whose ids the body pushes first
-        let slot = rows.visible.borrow().len();
-        rows.visible.borrow_mut().push(egui::Id::NULL);
-        let shown = egui::CollapsingHeader::new(&node.name)
-            .id_salt((salt, &node.path))
-            .default_open(open_by_default)
-            .show(ui, |ui| {
-                for child in &node.children {
-                    tree_row(ui, p, child, selected, chosen, rows);
-                }
-            });
-        rows.visible.borrow_mut()[slot] = shown.header_response.id;
-        hold_arrows(ui, &shown.header_response);
-        // Right opens and Left closes the focused folder
-        if shown.header_response.has_focus() {
-            let right =
-                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
-            let left = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
-            if right || left {
-                let id = shown.header_response.id;
-                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
-                    ui.ctx(),
-                    id,
-                    open_by_default,
-                );
-                state.set_open(right);
-                state.store(ui.ctx());
-                ui.request_repaint();
-            }
-        }
+        folder_row(ui, node, &slot, place, selected, chosen, rows);
         return;
     }
-    ui.horizontal(|ui| file_row(ui, p, node, selected, chosen, rows));
-}
-
-/// A file's row: its name to choose it, its tag and its state. Returns the name's response.
-pub(super) fn file_row(
-    ui: &mut Ui,
-    p: &Palette,
-    node: &FileNode,
-    selected: Option<&str>,
-    chosen: &mut Option<String>,
-    rows: &Rows,
-) -> egui::Response {
-    let response = file_name(ui, node, selected, chosen, rows, false, None);
-    file_chips(ui, p, node, rows, false);
-    response
-}
-
-/// A file's name to choose it (the scroll, focus and double-click of the tree's rows), cut with
-/// an ellipsis to the width left when `truncate` (the full name on hover then); `tag`, a kind
-/// tag given way for room, is named on hover too.
-pub(super) fn file_name(
-    ui: &mut Ui,
-    node: &FileNode,
-    selected: Option<&str>,
-    chosen: &mut Option<String>,
-    rows: &Rows,
-    truncate: bool,
-    tag: Option<&str>,
-) -> egui::Response {
-    let is_open = selected == Some(node.path.as_str());
-    let button = egui::Button::selectable(is_open, node.name.as_str());
-    let response = if truncate {
-        let full = egui::WidgetText::from(node.name.as_str())
-            .into_galley(
-                ui,
-                Some(egui::TextWrapMode::Extend),
-                f32::INFINITY,
-                egui::TextStyle::Button,
-            )
-            .size()
-            .x;
-        let response = ui.add(button.truncate());
-        let room = response.rect.width() - 2.0 * ui.spacing().button_padding.x;
-        match tag {
-            Some(tag) => response.on_hover_text(format!("{}, {tag}", node.name)),
-            None if full > room + 0.5 => response.on_hover_text(&node.name),
-            None => response,
-        }
-    } else {
-        ui.add(button)
+    let look = RowLook {
+        place,
+        caret: None,
+        fit: fit(ui, node, place, None, rows),
+        note: None,
     };
-    rows.visible.borrow_mut().push(response.id);
-    hold_arrows(ui, &response);
+    let id = ui.make_persistent_id(("file", &node.path));
+    file_row(ui, id, node, look, selected, chosen, rows);
+}
+
+/// The row of a folder, its whole width folding and unfolding it, and its children.
+fn folder_row(
+    ui: &mut Ui,
+    node: &FileNode,
+    slot: &egui::Response,
+    place: Place,
+    selected: Option<&str>,
+    chosen: &mut Option<String>,
+    rows: &Rows,
+) {
+    let t = crate::look::of(ui);
+    // a search's folders start open under ids of their own, so the tree's own folders stay
+    // as they were
+    let salt = if rows.open_all {
+        "files-search"
+    } else {
+        "files"
+    };
+    let open_by_default = rows.open_all || node.state != FileState::Unchanged;
+    let id = ui.make_persistent_id((salt, &node.path));
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        id,
+        open_by_default,
+    );
+    let pill = rows.pill(place.line);
+    let press = ui.interact(pill, id.with("line"), egui::Sense::CLICK);
+    let own = egui::Rect::from_min_max(egui::pos2(place.x, pill.top()), pill.max);
+    let header = ui.interact(own, id, egui::Sense::click());
+    rows.visible.borrow_mut().push(header.id);
+    hold_arrows(ui, &header);
+    let mut row = header.union(press);
+    // tooltips stand at the name
+    row.rect = own;
+    row.interact_rect = own;
+    if row.clicked() {
+        state.toggle(ui);
+    }
+    // Right opens and Left closes the focused folder
+    if row.has_focus() {
+        let right = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
+        let left = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
+        if right || left {
+            state.set_open(right);
+            ui.request_repaint();
+        }
+    }
+    let open = state.is_open();
+    row.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::accesskit::Role::DisclosureTriangle,
+            ui.is_enabled(),
+            &node.name,
+        )
+    });
+    ui.ctx()
+        .accesskit_node_builder(row.id, |n| n.set_expanded(open));
+    let mut cut = false;
+    if ui.is_rect_visible(pill) {
+        let content = widgets::paint_tree_row(ui, &t, &row, pill, false);
+        let quiet = t.roles.on_surface_variant;
+        paint_caret(ui, caret_rect(place), open, quiet);
+        let icon = if open { Icon::FolderOpen } else { Icon::Folder };
+        let right = place.line.right() - PAD_RIGHT;
+        let symbol = (icon, quiet);
+        cut = paint_name(ui, &t, place, symbol, (&node.name, content, false), right);
+    }
+    if cut {
+        row.on_hover_text(&node.name);
+    }
+    state.show_body_indented(slot, ui, |ui| {
+        for child in &node.children {
+            tree_row(ui, child, selected, chosen, rows);
+        }
+    });
+}
+
+/// How a file's row is drawn: where, with a triangle (pointing down while open) if it unfolds,
+/// what fits and what it says of a reading.
+pub(super) struct RowLook<'a> {
+    pub(super) place: Place,
+    pub(super) caret: Option<bool>,
+    pub(super) fit: Fit,
+    pub(super) note: Option<Note<'a>>,
+}
+
+/// A file's row: its name to choose it (the scroll, focus and double-click of the
+/// tree's rows), its kind tag and its state; with `caret`, a triangle to fold or unfold it
+/// before the name. Returns the row's response and the triangle's.
+pub(super) fn file_row(
+    ui: &Ui,
+    id: egui::Id,
+    node: &FileNode,
+    look: RowLook,
+    selected: Option<&str>,
+    chosen: &mut Option<String>,
+    rows: &Rows,
+) -> (egui::Response, Option<egui::Response>) {
+    let t = crate::look::of(ui);
+    let r = &t.roles;
+    let RowLook {
+        place,
+        caret,
+        fit,
+        note,
+    } = look;
+    let is_open = selected == Some(node.path.as_str());
+    let pill = rows.pill(place.line);
+    // a press beside the name chooses the file too; it takes no place in the Tab order
+    let press = ui.interact(pill, id.with("line"), egui::Sense::CLICK);
+    let caret = caret.map(|open| {
+        let rect = caret_rect(place);
+        let response = ui.interact(rect, id.with("caret"), egui::Sense::click());
+        let word = if open { "Fold" } else { "Unfold" };
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::accesskit::Role::Button,
+                true,
+                format!("{word} {}", node.name),
+            )
+        });
+        (response, open)
+    });
+    let own = egui::Rect::from_min_max(egui::pos2(place.x + CARET, pill.top()), pill.max);
+    let name = ui.interact(own, id, egui::Sense::click());
+    name.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::Button,
+            ui.is_enabled(),
+            is_open,
+            &node.name,
+        )
+    });
+    let mut row = name.union(press);
+    // tooltips stand at the name
+    row.rect = own;
+    row.interact_rect = own;
+    let mut content = r.on_surface;
+    let visible = ui.is_rect_visible(pill);
+    if visible {
+        content = widgets::paint_tree_row(ui, &t, &row, pill, is_open);
+        let quiet = if is_open {
+            content
+        } else {
+            r.on_surface_variant
+        };
+        if let Some((caret, open)) = &caret {
+            let rect = caret.rect;
+            if let Some(layer) =
+                widgets::state_layer(quiet, caret.hovered(), caret.is_pointer_button_down_on())
+            {
+                ui.painter()
+                    .circle_filled(rect.center(), CARET / 2.0, layer);
+            }
+            if caret.has_focus() {
+                let round = egui::Rect::from_center_size(
+                    rect.center(),
+                    egui::Vec2::splat(CARET + t.size.focus_ring + t.size.focus_gap),
+                );
+                widgets::inner_focus_ring(ui, &t, round, t.radius.full);
+            }
+            paint_caret(ui, rect, *open, quiet);
+        }
+    }
+    // the marks from the right: the state, what an archive's reading says, the kind tag
+    let mut right = egui::pos2(place.line.right() - PAD_RIGHT, place.line.center().y);
+    let mut over_mark = false;
+    if let Some(word) = node.state.word() {
+        let (fill, on) = match node.state {
+            FileState::Removed => (r.error_container, r.on_error_container),
+            _ => (r.tertiary_container, r.on_tertiary_container),
+        };
+        let mark = widgets::mark(ui, &t, id.with("state"), right, word, Some(fill), on);
+        right.x = mark.rect.left() - MARK_GAP;
+    }
+    if let Some(note) = note {
+        right.x = row_note(ui, &t, id, right, &note, is_open) - MARK_GAP;
+    }
+    if let Some((word, _)) = &fit.tag {
+        if fit.show_tag {
+            let (tint, hover) = tag_look(&t, node, rows);
+            let (fill, on) = match tint {
+                Some((fill, on)) => (Some(fill), on),
+                None if is_open => (None, content),
+                None => (None, r.on_surface_variant),
+            };
+            let tag = widgets::mark(ui, &t, id.with("tag"), right, word, fill, on);
+            right.x = tag.rect.left() - MARK_GAP;
+            if let Some(hover) = hover {
+                over_mark = tag.contains_pointer();
+                tag.on_hover_text(hover);
+            }
+        } else {
+            // given way for room: still named to a screen reader (and on hover below)
+            let at = egui::Rect::from_min_size(right, egui::vec2(0.0, 1.0));
+            let hidden = ui.interact(at, id.with("tag"), egui::Sense::hover());
+            hidden.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::accesskit::Role::Label, true, word.as_str())
+            });
+        }
+    }
+    let mut cut = false;
+    if visible {
+        let icon = symbol(node, rows);
+        let ink = match (is_open, icon) {
+            (true, _) => content,
+            (false, Icon::FolderZip | Icon::Draft) => r.on_surface_variant,
+            (false, _) => r.primary,
+        };
+        let symbol = (icon, ink);
+        cut = paint_name(
+            ui,
+            &t,
+            place,
+            symbol,
+            (&node.name, content, is_open),
+            right.x,
+        );
+    }
+    let row = match &fit.tag {
+        _ if over_mark => row,
+        Some((word, _)) if !fit.show_tag => row.on_hover_text(format!("{}, {word}", node.name)),
+        _ if cut => row.on_hover_text(&node.name),
+        _ => row,
+    };
+    rows.visible.borrow_mut().push(row.id);
+    hold_arrows(ui, &row);
     // the file just opened comes into view, once
     if is_open {
         let key = egui::Id::NULL.with("explorer-scrolled");
         let seen = ui.data(|d| d.get_temp::<(u64, String)>(key));
         let now = (rows.generation, node.path.clone());
         if seen.as_ref() != Some(&now) {
-            response.scroll_to_me(None);
+            row.scroll_to_me(None);
             // a search's tree is not the one to settle in
             if !rows.open_all {
                 ui.data_mut(|d| d.insert_temp(key, now));
             }
         }
     }
-    if response.clicked() || response.double_clicked() {
+    if row.clicked() || row.double_clicked() {
         *chosen = Some(node.path.clone());
     }
     // a double-click on an editable text or texture file opens its expert view
@@ -673,161 +1012,114 @@ pub(super) fn file_name(
     let texture = rows.textures.contains(&node.path) || layout;
     let audio = rows.audio.contains(&node.path);
     let model = rows.models.contains(&node.path);
-    if response.double_clicked()
+    if row.double_clicked()
         && (texture || audio || model || super::text::editable_text(rows.pane, &node.path))
     {
         *rows.expert.borrow_mut() = true;
     }
-    response
+    (row, caret.map(|(response, _)| response))
 }
 
-/// A file's tag and state beside its name; `rtl`: drawn into a right-to-left layout (the state
-/// first, so it ends up rightmost).
-pub(super) fn file_chips(ui: &mut Ui, p: &Palette, node: &FileNode, rows: &Rows, rtl: bool) {
-    if rtl {
-        state_chip(ui, p, node);
-        tag_chip(ui, p, node, rows);
-    } else {
-        tag_chip(ui, p, node, rows);
-        state_chip(ui, p, node);
-    }
-}
-
-/// The width a text takes in the small style, as the chips draw it.
-pub(super) fn small_width(ui: &Ui, text: &str) -> f32 {
-    egui::WidgetText::from(RichText::new(text).small())
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::TextStyle::Small,
-        )
-        .size()
-        .x
-}
-
-/// The width a name takes on its button with `padding` at each side, whole or cut to `chars`
-/// characters and an ellipsis.
-pub(super) fn name_width(ui: &Ui, name: &str, chars: usize, padding: f32) -> f32 {
-    let shown: String = if name.chars().count() > chars {
-        name.chars()
-            .take(chars)
-            .chain(std::iter::once('…'))
-            .collect()
-    } else {
-        name.to_string()
+/// Draws `note` with its right end at `right`; returns its left end.
+fn row_note(
+    ui: &Ui,
+    t: &Tokens,
+    id: egui::Id,
+    right: egui::Pos2,
+    note: &Note,
+    selected: bool,
+) -> f32 {
+    let r = &t.roles;
+    let ink = match note {
+        _ if selected => r.on_secondary_container,
+        Note::Reading => r.on_surface_variant,
+        Note::Problem(_) => r.warning,
     };
-    egui::WidgetText::from(shown)
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::TextStyle::Button,
-        )
-        .size()
-        .x
-        + 2.0 * padding
-}
-
-/// The kind tag's word and the width its chip takes (the coloured chips' margin counted).
-pub(super) fn tag_of(ui: &Ui, node: &FileNode, rows: &Rows) -> Option<(String, f32)> {
-    let word = rows.word(node)?;
-    let width = small_width(ui, &word) + 12.0;
-    Some((word, width))
-}
-
-pub(super) fn state_chip(ui: &mut Ui, p: &Palette, node: &FileNode) {
-    if let Some(word) = node.state.word() {
-        let colour = match node.state {
-            FileState::Removed => p.warn,
-            _ => p.on_surface_variant,
-        };
-        ui.label(RichText::new(word).small().color(colour));
+    let font = t.type_scale.body_small.font();
+    let galley = widgets::one_line(ui.painter(), note.text(), font, f32::INFINITY);
+    let size = galley.size();
+    let rect =
+        egui::Rect::from_min_size(egui::pos2(right.x - size.x, right.y - size.y / 2.0), size);
+    let label = ui.interact(rect, id.with("note"), egui::Sense::hover());
+    label
+        .widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Label, true, note.text()));
+    ui.painter().galley(rect.min, galley, ink);
+    match note {
+        Note::Reading => {
+            let at = egui::Rect::from_center_size(
+                egui::pos2(rect.left() - MARK_GAP - SPINNER / 2.0, right.y),
+                egui::Vec2::splat(SPINNER),
+            );
+            egui::Spinner::new().color(ink).paint_at(ui, at);
+            at.left()
+        }
+        Note::Problem(why) => {
+            label.on_hover_text(*why);
+            rect.left()
+        }
     }
 }
 
-pub(super) fn tag_chip(ui: &mut Ui, p: &Palette, node: &FileNode, rows: &Rows) {
+/// The colours of a file's kind tag (one of the four tag roles for what a tool edits, none for
+/// the outlined tag of other kinds) and what its hover says.
+fn tag_look(
+    t: &Tokens,
+    node: &FileNode,
+    rows: &Rows,
+) -> (Option<(egui::Color32, egui::Color32)>, Option<&'static str>) {
+    let r = &t.roles;
     let layout = rows.layouts.contains(&node.path);
     let texture = rows.textures.contains(&node.path) || layout;
-    let audio = rows.audio.contains(&node.path);
-    let model = rows.models.contains(&node.path);
-    let Some(word) = rows.word(node) else {
-        return;
-    };
-    if model {
-        // a model to look at and export: the model tag, the tree's fourth hue
-        egui::Frame::new()
-            .fill(p.model_tag)
-            .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(6, 1))
-            .show(ui, |ui| {
-                ui.label(RichText::new(word).small().color(p.on_model_tag));
-            })
-            .response
-            .on_hover_text(
-                "A 3D model: select the file to see it, double-click for all its settings",
-            );
+    if rows.models.contains(&node.path) {
+        (
+            Some((r.model_container, r.on_model_container)),
+            Some("A 3D model: select the file to see it, double-click for all its settings"),
+        )
     } else if texture {
-        // editable as textures: the texture tag, the tree's second hue
-        egui::Frame::new()
-            .fill(p.texture_tag)
-            .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(6, 1))
-            .show(ui, |ui| {
-                ui.label(RichText::new(word).small().color(p.on_texture_tag));
-            })
-            .response
-            .on_hover_text(if layout {
+        (
+            Some((r.tertiary_container, r.on_tertiary_container)),
+            Some(if layout {
                 "A layout, a screen of the game's menus: select the file to see it, double-click for all its settings"
             } else {
                 "Editable textures: select the file to see them"
-            });
-    } else if audio {
-        // editable as audio: the audio tag, the tree's third hue
-        egui::Frame::new()
-            .fill(p.audio_tag)
-            .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(6, 1))
-            .show(ui, |ui| {
-                ui.label(RichText::new(word).small().color(p.on_audio_tag));
-            })
-            .response
-            .on_hover_text("Editable audio: select the file to listen and replace it");
+            }),
+        )
+    } else if rows.audio.contains(&node.path) {
+        (
+            Some((r.audio_container, r.on_audio_container)),
+            Some("Editable audio: select the file to listen and replace it"),
+        )
     } else if super::text::editable_text(rows.pane, &node.path)
         || super::text::holds_text(rows.pane, &node.path)
     {
-        // editable as text: a blue tag, the one coloured mark in the tree
-        egui::Frame::new()
-            .fill(p.text_tag)
-            .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(6, 1))
-            .show(ui, |ui| {
-                ui.label(RichText::new(word).small().color(p.on_text_tag));
-            })
-            .response
-            .on_hover_text("Editable text: select the file to edit it");
+        (
+            Some((r.primary_container, r.on_primary_container)),
+            Some("Editable text: select the file to edit it"),
+        )
     } else {
-        ui.label(RichText::new(word).small().color(p.on_surface_variant));
+        (None, None)
     }
 }
 
 /// The selected file: where it is, how big, what changed, and what a build or mod does with it.
-pub(super) fn details(
-    ui: &mut Ui,
-    p: &Palette,
-    project: &std::path::Path,
-    node: Option<&FileNode>,
-) {
+pub(super) fn details(ui: &mut Ui, project: &std::path::Path, node: Option<&FileNode>) {
+    let t = crate::look::of(ui);
+    let r = &t.roles;
+    let ts = &t.type_scale;
     let Some(node) = node else {
         ui.label(
-            RichText::new("Select a file to see what happens to it.").color(p.on_surface_variant),
+            RichText::new("Select a file to see what happens to it.").color(r.on_surface_variant),
         );
         return;
     };
-    ui.label(RichText::new(&node.name).family(FontFamily::Name(MEDIUM.into())));
+    ui.label(
+        RichText::new(&node.name)
+            .font(ts.title_medium.font())
+            .color(r.on_surface),
+    );
     ui.label(
         RichText::new(&node.path)
-            .color(p.on_surface_variant)
+            .color(r.on_surface_variant)
             .small(),
     );
     if let Some(kind) = &node.kind {
@@ -839,15 +1131,10 @@ pub(super) fn details(
             } else {
                 "An archive: unfold it on the left to open its members, or use Archives in step 2 to write them to a folder and back."
             };
-            ui.add(
-                egui::Label::new(RichText::new(line).color(p.on_surface_variant).small()).wrap(),
-            );
+            widgets::info_card(ui, &t, line);
         } else if !node.dir {
-            ui.label(
-                RichText::new("No tool opens this yet: a build or mod still carries it.")
-                    .color(p.on_surface_variant)
-                    .small(),
-            );
+            let line = "No tool opens this yet: a build or mod still carries it.";
+            widgets::info_card(ui, &t, line);
         }
     }
     let mut facts = Vec::new();
@@ -866,12 +1153,12 @@ pub(super) fn details(
         }
         FileState::Patch => "A build or mod applies this patch to the code.",
     };
-    ui.add(egui::Label::new(RichText::new(effect).color(p.on_surface_variant)).wrap());
+    ui.add(egui::Label::new(RichText::new(effect).color(r.on_surface_variant)).wrap());
     ui.add_space(8.0);
     let on_disk = on_disk_of(project, &node.path);
     let entry = on_disk != project.join(&node.path);
     ui.horizontal(|ui| {
-        let button = ui.add_enabled(on_disk.exists(), outlined(p, "Show in folder"));
+        let button = ui.add(widgets::outlined(&t, "Show in folder").enabled(on_disk.exists()));
         let button = if entry {
             button.on_hover_text("Shows the archive that holds this entry")
         } else {

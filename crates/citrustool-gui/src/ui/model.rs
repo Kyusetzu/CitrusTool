@@ -56,7 +56,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             .num_columns(2)
             .spacing([16.0, 10.0])
             .show(ui, |ui| {
-                let (_, entered) = output_row(ui, p, &mut card.output, &browse_dir, false);
+                let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
                 run |= entered;
                 let label = ui.label("Only under");
                 ui.add(super::text_input(
