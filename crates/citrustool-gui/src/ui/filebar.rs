@@ -38,8 +38,8 @@ pub(super) fn bar(ui: &mut Ui, state: &mut GuiState) {
     let mut to = None;
     // in a narrow middle the title and the switch go below
     let gap = ui.spacing().item_spacing.x;
-    let switch_width = switch.as_ref().map_or(0.0, |s| s.width(ui, &t) + gap);
-    let wide = START + TITLE_LEAST + switch_width + t.size.button <= ui.available_width();
+    let switch_width = widgets::segmented_width(ui, &t, &MODES) + gap;
+    let wide = START + TITLE_LEAST + switch_width + t.size.button + gap <= ui.available_width();
     let path = open.path.as_deref();
     let row = egui::vec2(ui.available_width(), HEIGHT);
     let line = Layout::left_to_right(Align::Center);
@@ -60,7 +60,12 @@ pub(super) fn bar(ui: &mut Ui, state: &mut GuiState) {
                 to = switch.show(ui, &t);
             }
             if let Some(switch) = &switch {
-                switch.tool_label(ui, &t);
+                // the title comes first, then the tool's label
+                let title = match path {
+                    Some(path) if wide => title_width(ui, &t, path).max(TITLE_LEAST) + gap,
+                    _ => 0.0,
+                };
+                switch.tool_label(ui, &t, ui.available_width() - title);
             }
             if wide && let Some(path) = path {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -98,7 +103,11 @@ pub(super) fn bar(ui: &mut Ui, state: &mut GuiState) {
 /// beside the rest.
 const HEIGHT: f32 = 48.0;
 const START: f32 = 190.0;
-const TITLE_LEAST: f32 = 260.0;
+const TITLE_LEAST: f32 = 140.0;
+/// Below this room the tool's label is not drawn.
+const LABEL_LEAST: f32 = 60.0;
+/// The modes' names on the switch.
+const MODES: [&str; 2] = ["Simple", "Expert"];
 
 /// The way back to the path and the path's three steps; whether to go back.
 fn start(ui: &mut Ui, t: &Tokens) -> bool {
@@ -120,30 +129,61 @@ fn start(ui: &mut Ui, t: &Tokens) -> bool {
     back
 }
 
-/// The open file: where it lies over its name, named by its whole path.
-fn title(ui: &mut Ui, t: &Tokens, path: &str) {
-    let (r, ts) = (&t.roles, &t.type_scale);
+/// The folders a path lies in, as breadcrumbs, and its file's name.
+fn crumbs(path: &str) -> (String, &str) {
     let (parent, name) = match path.rfind(['/', ':']) {
         Some(at) => (path[..at].trim_end_matches(':'), &path[at + 1..]),
         None => ("", path),
     };
+    (parent.replace("::", "/").replace('/', " / "), name)
+}
+
+/// The fonts of the breadcrumbs and of the title.
+fn title_fonts(t: &Tokens) -> (FontId, FontId) {
+    let ts = &t.type_scale;
+    (
+        FontId::monospace(ts.body_small.size),
+        ts.headline_small.font(),
+    )
+}
+
+/// The width the title of `path` takes whole.
+fn title_width(ui: &Ui, t: &Tokens, path: &str) -> f32 {
+    let (crumbs, name) = crumbs(path);
+    let (mono, head) = title_fonts(t);
+    let width = |text: &str, font| {
+        let galley = widgets::one_line(ui.painter(), text, font, f32::INFINITY);
+        galley.size().x
+    };
+    width(&crumbs, mono).max(width(name, head)).ceil()
+}
+
+/// The open file: where it lies over its name, which is named by its whole path; both can be
+/// selected and copied.
+fn title(ui: &mut Ui, t: &Tokens, path: &str) {
+    let r = &t.roles;
+    let (crumbs, name) = crumbs(path);
+    let (mono, head) = title_fonts(t);
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, HEIGHT), Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, path));
-    let mono = FontId::monospace(ts.body_small.size);
     let glyph = ui.fonts_mut(|f| f.glyph_width(&mono, 'm')).max(1.0);
     // the folders are cut at their start: the last ones tell more
-    let crumbs = parent.replace("::", "/").replace('/', " / ");
     let crumbs = super::path::ellipsised(&crumbs, (width / glyph) as usize);
-    let crumbs = widgets::one_line(ui.painter(), &crumbs, mono, width);
-    let head = widgets::one_line(ui.painter(), name, ts.headline_small.font(), width);
-    let top = rect.center().y - (crumbs.size().y + head.size().y) / 2.0;
-    let below = top + crumbs.size().y;
-    ui.painter()
-        .galley(egui::pos2(rect.left(), top), crumbs, r.on_surface_variant);
-    ui.painter()
-        .galley(egui::pos2(rect.left(), below), head, r.on_surface);
-    response.on_hover_text(path);
+    let label = |text: RichText| {
+        egui::Label::new(text)
+            .truncate()
+            .show_tooltip_when_elided(false)
+    };
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let lines = ui.fonts_mut(|f| f.row_height(&mono) + f.row_height(&head));
+        ui.add_space(((HEIGHT - lines) / 2.0).max(0.0));
+        let crumbs = RichText::new(crumbs).font(mono).color(r.on_surface_variant);
+        ui.add(label(crumbs)).on_hover_text(path);
+        let name = RichText::new(name).font(head).color(r.on_surface);
+        let name = ui.add(label(name));
+        name.widget_info(|| WidgetInfo::labeled(Role::Label, true, path));
+        name.on_hover_text(path);
+    });
 }
 
 /// The Simple/Expert switch of the open file.
@@ -161,30 +201,36 @@ impl Switch {
         format!("{}, {mode}", tool_name(self.shown))
     }
 
-    fn tool_label(&self, ui: &mut Ui, t: &Tokens) {
-        let text = RichText::new(self.words())
-            .font(t.type_scale.body_small.font())
-            .color(t.roles.on_surface_variant);
-        ui.add(egui::Label::new(text).truncate());
-    }
-
-    /// The room of the switch and the tool's label.
-    fn width(&self, ui: &Ui, t: &Tokens) -> f32 {
+    /// The tool's label in at most `room`, cut short there; without enough room only a screen
+    /// reader is told.
+    fn tool_label(&self, ui: &mut Ui, t: &Tokens, room: f32) {
+        let words = self.words();
         let font = t.type_scale.body_small.font();
-        let label = widgets::one_line(ui.painter(), &self.words(), font, f32::INFINITY);
-        let gap = ui.spacing().item_spacing.x;
-        widgets::segmented_width(ui, t, &["Simple", "Expert"]) + gap + label.size().x
+        let whole = widgets::one_line(ui.painter(), &words, font.clone(), f32::INFINITY);
+        let width = whole.size().x.ceil().min(room);
+        if width < LABEL_LEAST.min(whole.size().x) {
+            let (_, hidden) = ui.allocate_exact_size(egui::vec2(0.0, 1.0), Sense::hover());
+            hidden.widget_info(|| WidgetInfo::labeled(Role::Label, true, words.as_str()));
+            return;
+        }
+        let galley = widgets::one_line(ui.painter(), &words, font, width);
+        let size = egui::vec2(width, galley.size().y);
+        let (rect, label) = ui.allocate_exact_size(size, Sense::hover());
+        label.widget_info(|| WidgetInfo::labeled(Role::Label, true, words.as_str()));
+        let cut = galley.elided;
+        ui.painter()
+            .galley(rect.min, galley, t.roles.on_surface_variant);
+        if cut {
+            label.on_hover_text(words);
+        }
     }
 
     /// The segmented button; the mode chosen, if a new one.
     fn show(&self, ui: &mut Ui, t: &Tokens) -> Option<bool> {
         let can = self.expert || self.tool.is_some();
         // the switch keeps its own left-to-right order inside the right-to-left row
-        let choices = [(false, "Simple"), (true, "Expert")];
-        let size = egui::vec2(
-            widgets::segmented_width(ui, t, &["Simple", "Expert"]),
-            t.size.button,
-        );
+        let choices = [(false, MODES[0]), (true, MODES[1])];
+        let size = egui::vec2(widgets::segmented_width(ui, t, &MODES), t.size.button);
         let mut current = self.expert;
         let switch = ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
             // the segments' own height, so the row of them is centred

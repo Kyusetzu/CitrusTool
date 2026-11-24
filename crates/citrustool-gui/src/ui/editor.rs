@@ -128,8 +128,8 @@ fn head(
     detail: Option<String>,
     file: Option<String>,
 ) {
-    // a wide view lies over the path: the way back sits at the right of the title, inside the
-    // title's own height, so the view below sits where it always did
+    // a wide view lies over the path: the way back sits at the right of the title, around the
+    // title's own line, so the view below sits where it always did
     let back_width = if wide { BACK_WIDTH } else { 0.0 };
     let title = ui
         .allocate_ui(
@@ -143,16 +143,16 @@ fn head(
             egui::pos2(ui.max_rect().right() - back_width + 8.0, title.top()),
             egui::pos2(ui.max_rect().right(), title.bottom()),
         );
-        // a child that does not move the editor's cursor
+        // a child that does not move the editor's cursor, a button high around the title's line
+        let grow = (crate::look::SIZE.button - at.height()) / 2.0;
         let mut back = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(at)
+                .max_rect(at.expand2(egui::vec2(0.0, grow)))
                 .layout(Layout::right_to_left(Align::Center)),
         );
-        // small text at a button's normal height, as in the file bar
-        let tall = egui::vec2(0.0, back.spacing().interact_size.y);
+        let t = crate::look::of(&back);
         if back
-            .add(outlined(p, "Back to the path").small().min_size(tall))
+            .add(crate::widgets::outlined(&t, "Back to the path"))
             .on_hover_text("Esc")
             .clicked()
         {
@@ -237,7 +237,7 @@ pub(super) fn action_card(
 }
 
 /// The room "Back to the path" takes at the right of the title.
-const BACK_WIDTH: f32 = 132.0;
+const BACK_WIDTH: f32 = 176.0;
 
 /// The action's title and what it does, at the top of its card.
 pub(super) fn action_head(ui: &mut Ui, p: &Palette, title: &str, purpose: &str) {
@@ -512,10 +512,15 @@ pub(super) enum Pick {
 /// A labelled text row of a grid.
 fn text_row(ui: &mut Ui, label: &str, text: &mut String, hint: &str) {
     let label = ui.label(label);
-    ui.add(super::text_input(
-        egui::TextEdit::singleline(text).hint_text(hint),
-    ))
-    .labelled_by(label.id);
+    field_row(ui, |ui| {
+        ui.add(super::text_input(
+            egui::TextEdit::singleline(text)
+                .hint_text(hint)
+                .min_size(field_height())
+                .align(egui::Align2::LEFT_CENTER),
+        ))
+        .labelled_by(label.id);
+    });
     ui.end_row();
 }
 
@@ -524,13 +529,13 @@ fn field_height() -> egui::Vec2 {
     egui::vec2(0.0, crate::look::SIZE.button)
 }
 
-/// Makes the next `ui.horizontal` start as high as the button in it, so the row is centred on its
-/// label; returns the height to put back after it.
-fn field_row_height(ui: &mut Ui) -> f32 {
-    std::mem::replace(
-        &mut ui.spacing_mut().interact_size.y,
-        crate::look::SIZE.button,
-    )
+/// A row of a grid's fields, as high as the button in it, so it is centred on its label.
+fn field_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let button = crate::look::SIZE.button;
+    let height = std::mem::replace(&mut ui.spacing_mut().interact_size.y, button);
+    let inner = ui.horizontal(add).inner;
+    ui.spacing_mut().interact_size.y = height;
+    inner
 }
 
 /// A labelled path row of a grid with a Browse… button.
@@ -543,8 +548,7 @@ pub(super) fn path_row(
     hint: &str,
 ) {
     let label = ui.label(label);
-    let height = field_row_height(ui);
-    ui.horizontal(|ui| {
+    field_row(ui, |ui| {
         ui.add(super::text_input(
             egui::TextEdit::singleline(text)
                 .hint_text(hint)
@@ -565,7 +569,6 @@ pub(super) fn path_row(
             }
         }
     });
-    ui.spacing_mut().interact_size.y = height;
     ui.end_row();
 }
 
@@ -1238,8 +1241,7 @@ pub(super) fn output_row(
     let label = ui.label(field::OUTPUT);
     let mut changed = false;
     let mut entered = false;
-    let height = field_row_height(ui);
-    ui.horizontal(|ui| {
+    field_row(ui, |ui| {
         let field = ui
             .add(super::text_input(
                 egui::TextEdit::singleline(output)
@@ -1264,7 +1266,6 @@ pub(super) fn output_row(
             }
         }
     });
-    ui.spacing_mut().interact_size.y = height;
     ui.end_row();
     (changed, entered)
 }

@@ -6,7 +6,7 @@ use eframe::egui::{self, RichText, Ui};
 use crate::icons::Icon;
 use crate::look::Tokens;
 use crate::state::GuiState;
-use crate::widgets;
+use crate::widgets::{self, MarkGround};
 use citrustool::front::files::{FileNode, FileState};
 use citrustool::front::kinds::Category;
 
@@ -936,24 +936,38 @@ pub(super) fn file_row(
             FileState::Removed => (r.error_container, r.on_error_container),
             _ => (r.tertiary_container, r.on_tertiary_container),
         };
-        let mark = widgets::mark(ui, &t, id.with("state"), right, word, Some(fill), on);
+        let mark = widgets::mark(
+            ui,
+            &t,
+            id.with("state"),
+            right,
+            word,
+            MarkGround::Filled(fill),
+            on,
+        );
         right.x = mark.rect.left() - MARK_GAP;
     }
     if let Some(note) = note {
-        right.x = row_note(ui, &t, id, right, &note, is_open) - MARK_GAP;
+        let (left, over) = row_note(ui, &t, id, right, &note, is_open);
+        right.x = left - MARK_GAP;
+        over_mark = over;
     }
     if let Some((word, _)) = &fit.tag {
         if fit.show_tag {
             let (tint, hover) = tag_look(&t, node, rows);
-            let (fill, on) = match tint {
-                Some((fill, on)) => (Some(fill), on),
-                None if is_open => (None, content),
-                None => (None, r.on_surface_variant),
+            // on the selection's container the outline takes the content's colour to show
+            let (ground, on) = match tint {
+                Some((fill, on)) => (MarkGround::Filled(fill), on),
+                None if is_open => (MarkGround::Outlined(content), content),
+                None => (
+                    MarkGround::Outlined(r.outline_variant),
+                    r.on_surface_variant,
+                ),
             };
-            let tag = widgets::mark(ui, &t, id.with("tag"), right, word, fill, on);
+            let tag = widgets::mark(ui, &t, id.with("tag"), right, word, ground, on);
             right.x = tag.rect.left() - MARK_GAP;
             if let Some(hover) = hover {
-                over_mark = tag.contains_pointer();
+                over_mark |= tag.contains_pointer();
                 tag.on_hover_text(hover);
             }
         } else {
@@ -1020,7 +1034,8 @@ pub(super) fn file_row(
     (row, caret.map(|(response, _)| response))
 }
 
-/// Draws `note` with its right end at `right`; returns its left end.
+/// Draws `note` with its right end at `right`; returns its left end and whether the pointer is
+/// over a hover text of its own.
 fn row_note(
     ui: &Ui,
     t: &Tokens,
@@ -1028,7 +1043,7 @@ fn row_note(
     right: egui::Pos2,
     note: &Note,
     selected: bool,
-) -> f32 {
+) -> (f32, bool) {
     let r = &t.roles;
     let ink = match note {
         _ if selected => r.on_secondary_container,
@@ -1051,11 +1066,12 @@ fn row_note(
                 egui::Vec2::splat(SPINNER),
             );
             egui::Spinner::new().color(ink).paint_at(ui, at);
-            at.left()
+            (at.left(), false)
         }
         Note::Problem(why) => {
+            let over = label.contains_pointer();
             label.on_hover_text(*why);
-            rect.left()
+            (rect.left(), over)
         }
     }
 }

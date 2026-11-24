@@ -1231,30 +1231,75 @@ pub fn info_card(ui: &mut Ui, t: &Tokens, text: &str) -> Response {
         .corner_radius(t.radius.card)
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                let (icon, _) = ui.allocate_exact_size(Vec2::splat(ROW_ICON), Sense::hover());
-                let ink = r.on_secondary_container;
-                paint_icon(
-                    ui.painter(),
-                    Icon::Info,
-                    false,
-                    icon.center(),
-                    ROW_ICON,
-                    ink,
-                );
-                let text = egui::RichText::new(text)
-                    .font(t.type_scale.body_medium.font())
-                    .color(ink);
-                ui.add(egui::Label::new(text).wrap())
-            })
-            .inner
+            let font = t.type_scale.body_medium.font();
+            icon_text(
+                ui,
+                (Icon::Info, ROW_ICON),
+                r.on_secondary_container,
+                font,
+                text,
+            )
         })
         .inner
 }
 
+/// A symbol and `text` beside it, wrapped, the symbol in the middle of the first line.
+pub fn icon_text(
+    ui: &mut Ui,
+    (icon, size): (Icon, f32),
+    ink: Color32,
+    font: FontId,
+    text: &str,
+) -> Response {
+    let line = ui.fonts_mut(|f| f.row_height(&font));
+    // the row is as high as its lines, not as a control
+    let height = std::mem::replace(&mut ui.spacing_mut().interact_size.y, line);
+    let response = ui
+        .horizontal_top(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(size, line), Sense::hover());
+            paint_icon(ui.painter(), icon, false, rect.center(), size, ink);
+            let text = egui::RichText::new(text).font(font).color(ink);
+            ui.add(egui::Label::new(text).wrap())
+        })
+        .inner;
+    ui.spacing_mut().interact_size.y = height;
+    response
+}
+
+/// A field that opens a menu of choices, `selected` on it: as high as a button, with the corner
+/// of the text fields. `menu` draws the choices.
+pub fn select(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: &str,
+    selected: &str,
+    width: f32,
+    menu: impl FnOnce(&mut Ui),
+) -> Response {
+    let ink = t.roles.on_surface_variant;
+    let height = std::mem::replace(&mut ui.spacing_mut().interact_size.y, t.size.button);
+    let response = egui::ComboBox::from_id_salt(id)
+        .selected_text(selected)
+        .width(width)
+        .icon(move |ui, rect, _, _| {
+            let at = rect.center();
+            paint_icon(ui.painter(), Icon::ArrowDropDown, false, at, 24.0, ink);
+        })
+        .show_ui(ui, |ui| {
+            ui.spacing_mut().interact_size.y = height;
+            menu(ui);
+        })
+        .response;
+    ui.spacing_mut().interact_size.y = height;
+    response
+}
+
+/// The height of a [`progress_bar`].
+pub const PROGRESS_HEIGHT: f32 = 4.0;
+
 /// A linear progress bar at `fraction` (0 to 1).
 pub fn progress_bar(ui: &mut Ui, t: &Tokens, fraction: f32) -> Response {
-    let height = 4.0;
+    let height = PROGRESS_HEIGHT;
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let fraction = fraction.clamp(0.0, 1.0);
@@ -1282,15 +1327,21 @@ pub fn mark_width(ui: &Ui, t: &Tokens, text: &str) -> f32 {
     one_line(ui.painter(), text, font, f32::INFINITY).size().x + 2.0 * MARK_PAD
 }
 
-/// A small status mark or kind tag with its right end at `right`: `text` in `on` on `fill`, or
-/// outlined without one.
+/// A [`mark`]'s ground: a container, or an outline of that colour.
+#[derive(Debug, Clone, Copy)]
+pub enum MarkGround {
+    Filled(Color32),
+    Outlined(Color32),
+}
+
+/// A small status mark or kind tag with its right end at `right`: `text` in `on` on `ground`.
 pub fn mark(
     ui: &Ui,
     t: &Tokens,
     id: egui::Id,
     right: egui::Pos2,
     text: &str,
-    fill: Option<Color32>,
+    ground: MarkGround,
     on: Color32,
 ) -> Response {
     let font = t.type_scale.label_small.font();
@@ -1301,10 +1352,10 @@ pub fn mark(
     response.widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), text));
     if ui.is_rect_visible(rect) {
         let corner = CornerRadius::same(t.radius.chip);
-        match fill {
-            Some(fill) => ui.painter().rect_filled(rect, corner, fill),
-            None => {
-                let edge = Stroke::new(1.0, t.roles.outline_variant);
+        match ground {
+            MarkGround::Filled(fill) => ui.painter().rect_filled(rect, corner, fill),
+            MarkGround::Outlined(edge) => {
+                let edge = Stroke::new(1.0, edge);
                 ui.painter()
                     .rect_stroke(rect, corner, edge, StrokeKind::Inside)
             }
@@ -2037,6 +2088,25 @@ mod tests {
             });
             let note = h.get_by_label_contains("A long note").rect();
             assert!(note.height() > 25.0, "wrapped: {note:?}");
+            // one line lies in the middle of its card
+            let one = harness(theme, true, |ui, t, _, _| {
+                info_card(ui, t, "Short");
+            });
+            let line = one.get_by_label("Short").rect();
+            let fill = tokens(theme).roles.secondary_container;
+            let card = one
+                .output()
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::epaint::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+                    _ => None,
+                })
+                .expect("its card");
+            assert!(
+                (line.center().y - card.center().y).abs() < 1.0,
+                "{line:?} {card:?}"
+            );
             let container = tokens(theme).roles.secondary_container;
             assert!(h.output().shapes.iter().any(|s| match &s.shape {
                 egui::epaint::Shape::Rect(r) => r.fill == container && r.rect.contains_rect(note),

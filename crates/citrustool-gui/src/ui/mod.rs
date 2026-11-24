@@ -1118,6 +1118,7 @@ pub(crate) mod tests {
                         .join(file);
                     std::fs::create_dir_all(original.parent().unwrap()).unwrap();
                     std::fs::write(original, b"as unpacked").unwrap();
+                    std::fs::write(f.dir.path().join("hello.elf"), sample_elf()).unwrap();
                     let mut state = state_at(&f, name);
                     state.settings.explain_steps = explain;
                     if name == "project/" {
@@ -1145,6 +1146,7 @@ pub(crate) mod tests {
                 shot("default", "project/", false, [1100.0, 700.0], "");
                 shot("narrow", "project/", true, [1024.0, 700.0], "");
                 shot("smallest", "project/", true, [640.0, 700.0], "");
+                shot("new", "hello.elf", false, wide, "");
             }
         }
     }
@@ -3724,6 +3726,9 @@ pub(crate) mod tests {
         let f = fixture();
         std::fs::write(f.dir.path().join("hello.elf"), sample_elf()).unwrap();
         let mut harness = harness(state_at(&f, "hello.elf"));
+        // every field is as high as the button beside the paths
+        let name = harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Name");
+        assert_eq!(name.rect().height(), crate::look::SIZE.button);
         for label in [
             "Output",
             "Name",

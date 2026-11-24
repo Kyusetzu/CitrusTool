@@ -339,23 +339,13 @@ fn entries(
     }
 }
 
-/// How far a floating scroll bar reaches over the content at its right edge.
-#[cfg(test)]
-fn bar_overlay(s: &egui::style::ScrollStyle) -> f32 {
-    (s.bar_inner_margin + s.bar_width + s.bar_outer_margin - s.allocated_width()).max(0.0)
-}
-
 /// The Archives card: an archive of the project to a folder of numbered files, and such a
 /// folder back into the archive with a check first.
 pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let t = crate::look::of(ui);
     let idle = state.running().is_none();
-    // how far the card's own job got, where it says so
-    let packed = state
-        .archive_job
-        .then(|| state.progress())
-        .flatten()
-        .and_then(|text| percent(&text));
+    // how far the card's own job got, once it says so
+    let packed = state.archive_job.then(|| state.progress_share());
     let browse_dir = state.listing.dir.clone();
     let project = state.text_project();
     let read = state.files_here().is_some();
@@ -410,32 +400,28 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     .as_deref()
                     .map(|a| super::path::ellipsised(a, 40))
                     .unwrap_or_else(|| "none".into());
-                egui::ComboBox::from_id_salt("archive-choice")
-                    .selected_text(shown)
-                    .width(260.0)
-                    .show_ui(ui, |ui| {
-                        // thousands in a large project: only the lines in view are drawn
-                        let choices: Vec<&String> = member.iter().chain(archives.iter()).collect();
-                        let height = ui.spacing().interact_size.y;
-                        egui::ScrollArea::vertical().max_height(320.0).show_rows(
-                            ui,
-                            height,
-                            choices.len(),
-                            |ui, range| {
-                                for archive in &choices[range] {
-                                    let on = chosen.as_deref() == Some(archive.as_str());
-                                    if ui
-                                        .selectable_label(on, super::path::ellipsised(archive, 48))
-                                        .clicked()
-                                    {
-                                        card.archive = (*archive).clone();
-                                    }
+                widgets::select(ui, &t, "archive-choice", &shown, 260.0, |ui| {
+                    // thousands in a large project: only the lines in view are drawn
+                    let choices: Vec<&String> = member.iter().chain(archives.iter()).collect();
+                    let height = ui.spacing().interact_size.y;
+                    egui::ScrollArea::vertical().max_height(320.0).show_rows(
+                        ui,
+                        height,
+                        choices.len(),
+                        |ui, range| {
+                            for archive in &choices[range] {
+                                let on = chosen.as_deref() == Some(archive.as_str());
+                                if ui
+                                    .selectable_label(on, super::path::ellipsised(archive, 48))
+                                    .clicked()
+                                {
+                                    card.archive = (*archive).clone();
                                 }
-                            },
-                        );
-                    })
-                    .response
-                    .labelled_by(label.id);
+                            }
+                        },
+                    );
+                })
+                .labelled_by(label.id);
                 ui.end_row();
                 match card.task {
                     ArchiveTask::ToFolder => {
@@ -478,7 +464,16 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         }
         if let Some(fraction) = packed {
             ui.add_space(6.0);
-            widgets::progress_bar(ui, &t, fraction);
+            let height = widgets::PROGRESS_HEIGHT;
+            match fraction {
+                Some(fraction) => {
+                    widgets::progress_bar(ui, &t, fraction);
+                }
+                // its room, so nothing moves when the job first reports
+                None => {
+                    ui.allocate_space(egui::vec2(ui.available_width(), height));
+                }
+            }
         }
         ui.add_space(10.0);
         let ours = |pr: &std::path::PathBuf, a: &String| {
@@ -571,12 +566,6 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     }
 }
 
-/// The share done of a progress text such as "42% packed".
-fn percent(text: &str) -> Option<f32> {
-    let (number, _) = text.split_once('%')?;
-    number.trim().parse::<f32>().ok().map(|n| n / 100.0)
-}
-
 /// What a line of the card says happened.
 #[derive(Clone, Copy, PartialEq)]
 enum Tone {
@@ -593,12 +582,8 @@ fn outcome(ui: &mut Ui, t: &Tokens, tone: Tone, text: &str) {
         Tone::Info => (Icon::Info, r.on_surface_variant),
         Tone::Warning => (Icon::Warning, r.warning),
     };
-    ui.horizontal_top(|ui| {
-        let size = t.size.icon_small;
-        let (at, _) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
-        widgets::paint_icon(ui.painter(), icon, false, at.center(), size, ink);
-        ui.add(egui::Label::new(RichText::new(text).color(ink)).wrap());
-    });
+    let font = t.type_scale.body_medium.font();
+    widgets::icon_text(ui, (icon, t.size.icon_small), ink, font, text);
 }
 
 /// The members a folder changes and what is refused, on a card of their own.
@@ -848,6 +833,14 @@ mod tests {
             h.query_by_label("Model cannot read BCH yet; it opens in hex.")
                 .is_some()
         );
+        // the open row's outlined tag keeps its edge on the selection's container
+        let row = get(&h, "0000").rect();
+        let edge = super::super::tests::roles_in(&h.ctx, h.ctx.theme()).on_secondary_container;
+        assert!(h.output().shapes.iter().any(|s| match &s.shape {
+            egui::epaint::Shape::Rect(r) =>
+                r.stroke.color == edge && r.stroke.width == 1.0 && row.contains_rect(r.rect),
+            _ => false,
+        }));
     }
 
     #[test]
@@ -2685,12 +2678,6 @@ mod tests {
     }
 
     #[test]
-    fn a_progress_text_gives_the_share_done() {
-        assert_eq!(super::percent("42% packed"), Some(0.42));
-        assert_eq!(super::percent("12 of 30 files"), None);
-    }
-
-    #[test]
     fn archive_card_dry_run_in_new_style() {
         use super::super::tests::{painted_rects, roles_in};
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
@@ -2737,6 +2724,27 @@ mod tests {
             assert_eq!(rect("Apply").height(), 40.0);
             assert!(filled(rect("Apply"), r.primary));
             assert_eq!(rect("Browse…").height(), 40.0);
+            // the choice of the archive is as high as the fields
+            let choice = h
+                .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Archive")
+                .rect();
+            assert_eq!(choice.height(), 40.0);
+            // the way back over the card is a kit button
+            assert_eq!(rect("Back to the path").height(), 40.0);
+            // an outcome's line has nothing under its one line
+            let line = h
+                .get_all_by_label("1 entry would change, 2 unchanged")
+                .map(|n| n.rect())
+                .min_by(|a, b| a.top().total_cmp(&b.top()))
+                .unwrap();
+            let card_top = painted_rects(&h.output().shapes)
+                .into_iter()
+                .filter(|(c, fill)| {
+                    *fill == r.surface_container_highest && c.contains_rect(rect("Entry 0002"))
+                })
+                .map(|(c, _)| c.top())
+                .fold(f32::MAX, f32::min);
+            assert!(card_top - line.bottom() <= 20.0, "{line:?} over {card_top}");
             // the changes on a card of their own
             let change = rect("Entry 0002");
             assert!(
@@ -2795,7 +2803,7 @@ mod tests {
                     .iter()
                     .find(|(t, r, _)| t == "changed" && same_line(r, row) && r.left() > row.left())
                     .unwrap_or_else(|| panic!("changed beside {name}"));
-                let bar = super::bar_overlay(&h.ctx.style_of(h.ctx.theme()).spacing.scroll);
+                let bar = crate::theme::SCROLL_GUTTER;
                 assert!(
                     clip.contains_rect(*drawn) && drawn.right() <= right - bar + 0.5,
                     "changed beside {name} is drawn whole, clear of the scroll bar: {drawn:?} in {clip:?}, explorer to {right}"
@@ -2953,6 +2961,12 @@ mod tests {
             h.query_all_by_label_contains(&progress).next().is_some(),
             "shown with the job"
         );
+        let bar = h
+            .get_by_role_and_label(egui::accesskit::Role::ProgressIndicator, "Progress")
+            .accesskit_node()
+            .numeric_value()
+            .expect("the share done");
+        assert!((0.0..=100.0).contains(&bar), "{bar}");
         h.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel")
             .click();
         h.run_steps(2);
@@ -3061,6 +3075,22 @@ mod tests {
                 settle(&mut h);
                 h.run_steps(4);
                 save(&mut h, "nested");
+                // a note on its card, and an archive not read whole
+                let f = garc_fixture(&garc_bytes(0x0400, 4, &[one(b"BCH\0ABCDEFGH".to_vec())]));
+                let mut h = browse(state_at(&f, "project/"), wide);
+                open_folders(&mut h);
+                press(&mut h, "7", egui::Key::ArrowRight);
+                settle(&mut h);
+                get(&h, "0000").click();
+                settle(&mut h);
+                h.state_mut()
+                    .files
+                    .as_mut()
+                    .unwrap()
+                    .archive_problems
+                    .insert(GARC.into(), "a member cannot be read".into());
+                h.run_steps(4);
+                save(&mut h, "note");
                 // the Archives card: idle, its dry run and the question before an Apply
                 let f = garc_fixture(&sample_garc());
                 let mut state = state_at(&f, "project/");

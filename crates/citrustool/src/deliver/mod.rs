@@ -53,6 +53,15 @@ impl Progress {
         }
     }
 
+    /// The share done (0 to 1) of a packing; none for a transfer or before the first update.
+    pub fn share(&self) -> Option<f32> {
+        match (*self.0.lock().ok()?)? {
+            Through::Share(_, 0) => Some(0.0),
+            Through::Share(done, total) => Some((done.min(total) as f64 / total as f64) as f32),
+            Through::Files(..) => None,
+        }
+    }
+
     /// The progress as a short text, for example `3/12 files, 1.2 MB` or `45% packed`; none
     /// before the first update.
     pub fn text(&self) -> Option<String> {
@@ -154,10 +163,13 @@ mod tests {
         progress.set_share(1, 4);
         assert_eq!(progress.text().as_deref(), Some("25% packed"));
         assert_eq!(progress.files(), None);
+        assert_eq!(progress.share(), Some(0.25));
         progress.set_share(0, 0);
+        assert_eq!(progress.share(), Some(0.0));
         assert_eq!(progress.text().as_deref(), Some("0% packed"));
         progress.set(1, 2, 10);
         assert_eq!(progress.text().as_deref(), Some("1/2 files, 10 B"));
+        assert_eq!(progress.share(), None);
     }
 
     #[test]

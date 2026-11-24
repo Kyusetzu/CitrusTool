@@ -1807,6 +1807,11 @@ impl GuiState {
         self.job.as_ref().and_then(|(job, _)| job.progress())
     }
 
+    /// The share done (0 to 1) of the running job, if it packs.
+    pub fn progress_share(&self) -> Option<f32> {
+        self.job.as_ref().and_then(|(job, _)| job.share())
+    }
+
     /// Whether something still needs frames: a running action or files not yet detected.
     pub fn is_busy(&self) -> bool {
         self.job.is_some() || self.listing.has_pending()

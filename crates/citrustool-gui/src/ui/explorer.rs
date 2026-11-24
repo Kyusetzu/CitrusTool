@@ -32,6 +32,7 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
         .map(|e| library_texts(e).0)
         .unwrap_or_default();
     let t = crate::look::of(ui);
+    let pane_height = ui.available_height();
     head(ui, state, &name);
     ui.add_space(2.0);
     // the scroll bar's gutter lies beside the rows; the head keeps clear of it
@@ -51,48 +52,7 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
     let idle = state.running().is_none();
     let mut refresh = false;
     if let Some(view) = state.files.as_mut() {
-        // the chips scroll in a low window, so some of the tree always shows
-        let room = (ui.available_height() - t.size.button - TREE_LEFT).max(t.size.chip + 8.0);
-        egui::ScrollArea::vertical()
-            .id_salt("explorer-chips")
-            .max_height(room)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.set_max_width(width);
-                // room for the focus ring of the first and last row
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(4, 4))
-                    .show(ui, |ui| chips(ui, view));
-            });
-        ui.add_space(-ui.spacing().item_spacing.y);
-        // beside each other, or below each other in a narrow explorer
-        let changes = widgets::filter_chip(&t, "Only changes", view.only_changes);
-        let again = widgets::text(&t, "Refresh").enabled(idle);
-        let gap = ui.spacing().item_spacing.x;
-        let fits = 4.0 + changes.width(ui) + gap + again.width(ui) <= width;
-        let hint = "Read the project's files again";
-        let row = |ui: &mut Ui| {
-            ui.add_space(4.0);
-            if ui.add(changes).clicked() {
-                view.only_changes = !view.only_changes;
-            }
-        };
-        if fits {
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, t.size.button),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_width(width);
-                    row(ui);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        refresh = ui.add(again).on_hover_text(hint).clicked();
-                    });
-                },
-            );
-        } else {
-            ui.horizontal(row);
-            refresh = ui.add(again).on_hover_text(hint).clicked();
-        }
+        refresh = filters(ui, view, idle, pane_height, width);
     }
     // the tree for the query and the chip, filtered again only when they or the files change
     let query = state.explorer_query.trim().to_lowercase();
@@ -144,8 +104,174 @@ pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
     }
 }
 
-/// The height the tree keeps under the chips in a low window.
+/// The height the tree keeps under the chips, and the pane's height below which they always take
+/// one row.
 const TREE_LEFT: f32 = 120.0;
+const LOW_PANE: f32 = 400.0;
+/// The room around the chips for their focus rings.
+const CHIP_RING: f32 = 4.0;
+const CHIP_GAP: egui::Vec2 = egui::vec2(6.0, 4.0);
+/// What Refresh does.
+const REFRESH_HINT: &str = "Read the project's files again";
+
+/// The category chips, Only changes and Refresh: the chips wrapped over a row of the other two,
+/// or in a low pane all in one row that scrolls sideways. Returns whether to refresh.
+fn filters(
+    ui: &mut Ui,
+    view: &mut crate::state::FilesView,
+    idle: bool,
+    pane_height: f32,
+    width: f32,
+) -> bool {
+    let t = crate::look::of(ui);
+    let room = ui.available_height() - t.size.button - TREE_LEFT;
+    if pane_height < LOW_PANE || chips_height(ui, view, width - 2.0 * CHIP_RING) > room {
+        return one_row(ui, view, idle, width);
+    }
+    egui::Frame::new()
+        .inner_margin(egui::Margin::same(CHIP_RING as i8))
+        .show(ui, |ui| {
+            ui.set_max_width(width - 2.0 * CHIP_RING);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = CHIP_GAP;
+                chips(ui, view);
+            });
+        });
+    ui.add_space(-ui.spacing().item_spacing.y);
+    let mut refresh = false;
+    // beside each other, or below each other in a narrow explorer
+    let changes = changes_chip(&t, view);
+    let again = widgets::text(&t, "Refresh").enabled(idle);
+    let gap = ui.spacing().item_spacing.x;
+    let fits = CHIP_RING + changes.width(ui) + gap + again.width(ui) <= width;
+    let row = |ui: &mut Ui| {
+        ui.add_space(CHIP_RING);
+        if ui.add(changes).clicked() {
+            view.only_changes = !view.only_changes;
+        }
+    };
+    if fits {
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, t.size.button),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_width(width);
+                row(ui);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    refresh = ui.add(again).on_hover_text(REFRESH_HINT).clicked();
+                });
+            },
+        );
+    } else {
+        ui.horizontal(row);
+        refresh = ui.add(again).on_hover_text(REFRESH_HINT).clicked();
+    }
+    refresh
+}
+
+/// Only changes, the chips and Refresh in one row; the chips scroll sideways, and the focused
+/// and the chosen one come into view.
+fn one_row(ui: &mut Ui, view: &mut crate::state::FilesView, idle: bool, width: f32) -> bool {
+    let t = crate::look::of(ui);
+    let row = egui::vec2(width, t.size.button);
+    ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = CHIP_GAP.x;
+        ui.style_mut().always_scroll_the_only_direction = true;
+        // the bar lies in the ring's room under the chips
+        ui.spacing_mut().scroll.floating_width = 2.0;
+        ui.spacing_mut().scroll.bar_width = CHIP_RING;
+        ui.spacing_mut().scroll.bar_inner_margin = 0.0;
+        let chips_width = width - t.size.button - CHIP_GAP.x;
+        egui::ScrollArea::horizontal()
+            .id_salt("explorer-chips")
+            .max_width(chips_width)
+            .min_scrolled_width(0.0)
+            .auto_shrink([false, false])
+            .max_height(t.size.button)
+            .min_scrolled_height(0.0)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(CHIP_RING);
+                    let changes = ui.add(changes_chip(&t, view));
+                    if changes.gained_focus() {
+                        changes.scroll_to_me(None);
+                    }
+                    if changes.clicked() {
+                        view.only_changes = !view.only_changes;
+                    }
+                    let chosen = chips(ui, view);
+                    // the chosen chip once it is another one
+                    let key = egui::Id::NULL.with("explorer-chip-shown");
+                    let shown = ui.data(|d| d.get_temp::<u64>(key));
+                    let now = egui::Id::NULL.with(view.show.map(|c| c.label())).value();
+                    if shown != Some(now) {
+                        ui.data_mut(|d| d.insert_temp(key, now));
+                        // All, the start's choice, leaves the row at its start
+                        if let Some(chosen) = chosen
+                            && view.show.is_some()
+                        {
+                            chosen.scroll_to_me(None);
+                        }
+                    }
+                    ui.add_space(CHIP_RING);
+                });
+            });
+        ui.add(widgets::icon_button(&t, Icon::Refresh, "Refresh").enabled(idle))
+            .on_hover_text(REFRESH_HINT)
+            .clicked()
+    })
+    .inner
+}
+
+/// The chip that keeps only what changed.
+fn changes_chip<'t>(
+    t: &'t crate::look::Tokens,
+    view: &crate::state::FilesView,
+) -> widgets::Button<'t> {
+    widgets::filter_chip(t, "Only changes", view.only_changes)
+}
+
+/// The categories a chip stands for: all files, then each the project has (empty slots are
+/// hidden in the tree, so they get no chip).
+fn choices(view: &crate::state::FilesView) -> Vec<Option<citrustool::front::kinds::Category>> {
+    std::iter::once(None)
+        .chain(
+            view.categories
+                .iter()
+                .copied()
+                .filter(|c| *c != citrustool::front::kinds::Category::Empty)
+                .map(Some),
+        )
+        .collect()
+}
+
+/// The chip of `choice`.
+fn category_chip<'t>(
+    t: &'t crate::look::Tokens,
+    view: &crate::state::FilesView,
+    choice: Option<citrustool::front::kinds::Category>,
+) -> widgets::Button<'t> {
+    let (shown, name) = match choice {
+        None => ("All".to_string(), "All files".to_string()),
+        Some(c) => (c.label().to_string(), super::files::files_of(c)),
+    };
+    widgets::filter_chip(t, &shown, view.show == choice).name(&name)
+}
+
+/// The height of the chips wrapped at `width`, their rings' room included.
+fn chips_height(ui: &Ui, view: &crate::state::FilesView, width: f32) -> f32 {
+    let t = crate::look::of(ui);
+    let (mut rows, mut x) = (1.0, 0.0);
+    for choice in choices(view) {
+        let chip = category_chip(&t, view, choice).width(ui);
+        if x > 0.0 && x + chip > width {
+            rows += 1.0;
+            x = 0.0;
+        }
+        x += chip + CHIP_GAP.x;
+    }
+    rows * (t.size.chip + CHIP_GAP.y) - CHIP_GAP.y + 2.0 * CHIP_RING
+}
 
 /// The project's name with how many files changed, and the button that folds the explorer.
 fn head(ui: &mut Ui, state: &mut GuiState, name: &str) {
@@ -188,33 +314,24 @@ fn head(ui: &mut Ui, state: &mut GuiState, name: &str) {
     });
 }
 
-/// A filter chip per category the project has, and All.
-fn chips(ui: &mut Ui, view: &mut crate::state::FilesView) {
+/// The category chips; returns the chosen one's response.
+fn chips(ui: &mut Ui, view: &mut crate::state::FilesView) -> Option<egui::Response> {
     let t = crate::look::of(ui);
-    // empty slots are hidden below, so they get no chip
-    let choices: Vec<_> = std::iter::once(None)
-        .chain(
-            view.categories
-                .iter()
-                .copied()
-                .filter(|c| *c != citrustool::front::kinds::Category::Empty)
-                .map(Some),
-        )
-        .collect();
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-        for choice in choices {
-            let (shown, name) = match choice {
-                None => ("All".to_string(), "All files".to_string()),
-                Some(c) => (c.label().to_string(), super::files::files_of(c)),
-            };
-            let on = view.show == choice;
-            let chip = widgets::filter_chip(&t, &shown, on).name(&name);
-            if ui.add(chip).clicked() {
-                view.show = choice;
-            }
+    let mut chosen = None;
+    for choice in choices(view) {
+        let on = view.show == choice;
+        let chip = ui.add(category_chip(&t, view, choice));
+        if chip.clicked() {
+            view.show = choice;
         }
-    });
+        if chip.gained_focus() {
+            chip.scroll_to_me(None);
+        }
+        if on {
+            chosen = Some(chip);
+        }
+    }
+    chosen
 }
 
 /// The folded explorer: the way back to it, how many files changed and the open file's tag.
@@ -259,7 +376,7 @@ pub(super) fn rail(ui: &mut Ui, state: &mut GuiState) {
             let width = widgets::mark_width(ui, &t, &word);
             let (at, slot) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::hover());
             // short names that fit whole: nothing is cut
-            let fill = Some(r.secondary_container);
+            let fill = widgets::MarkGround::Filled(r.secondary_container);
             widgets::mark(
                 ui,
                 &t,
@@ -555,19 +672,151 @@ mod tests {
     fn a_low_window_keeps_some_of_the_tree() {
         let f = fixture();
         super::super::text::tests::with_text(&f);
+        super::super::texture::tests::with_textures(&f);
         let mut state = state_at(&f, "project/");
         state.sync_form();
         state.load_files();
         state.tick();
         state.open_files(None);
         // the smallest window
-        let h = harness_sized(state, 0.25, egui::vec2(640.0, 420.0));
-        let only = h.get_by_label("Only changes").rect();
-        let status = h.ctx.content_rect().bottom() - 60.0;
-        assert!(status - only.bottom() > 32.0, "{only:?} in {status}");
+        let mut h = harness_sized(state, 0.25, egui::vec2(640.0, 420.0));
+        // one row: Only changes, the chips, Refresh; none cut above or below
+        let again = button(&h, "Refresh").rect();
+        let chips = ["Only changes", "All files", "Text files", "System files"];
+        for name in chips {
+            let chip = button(&h, name).rect();
+            assert_eq!(chip.center().y, again.center().y, "{name}");
+        }
+        let cut = h.output().shapes.iter().filter(|s| match &s.shape {
+            egui::epaint::Shape::Rect(r) => {
+                r.rect.height() == 32.0
+                    && (r.rect.center().y - again.center().y).abs() < 1.0
+                    && s.clip_rect.y_range().intersection(r.rect.y_range()) != r.rect.y_range()
+            }
+            _ => false,
+        });
+        assert_eq!(cut.count(), 0, "a chip is cut above or below");
+        let only = button(&h, "Only changes").rect();
+        assert!(again.left() >= only.right());
+        // the row starts at its start
+        let search = h.get_by_label("Search files").rect();
+        assert!(
+            only.left() >= 20.0 + 12.0 && only.left() < search.left(),
+            "{only:?}"
+        );
+        // two whole rows of the tree over the pane's end
+        let low = super::super::tests::roles_in(&h.ctx, h.ctx.theme()).surface_container_low;
+        let pane = filled(&h, low)
+            .into_iter()
+            .find(|r| r.contains_rect(again))
+            .expect("the explorer's pane");
+        assert!(
+            pane.bottom() - again.bottom() >= 64.0 + 8.0,
+            "{again:?} in {pane:?}"
+        );
+        for name in ["0000", "romfs"] {
+            let row = h.get_by_label(name).rect();
+            let left = pane.bottom() - 8.0;
+            assert!(name != "0000" || (row.top() >= again.bottom() && row.bottom() <= left));
+        }
+        // a chip that gets the focus scrolls into the row
+        assert!(
+            button(&h, "System files").rect().right() > again.left(),
+            "out of view"
+        );
+        button(&h, "System files").focus();
+        h.run_steps(8);
+        let chip = button(&h, "System files").rect();
+        assert!(
+            chip.right() <= again.left() + 1.0,
+            "{chip:?} left of {again:?}"
+        );
+        // and so does the chosen one
+        button(&h, "All files").focus();
+        h.run_steps(8);
+        h.state_mut().files.as_mut().unwrap().show =
+            Some(citrustool::front::kinds::Category::System);
+        h.run_steps(8);
+        let chip = button(&h, "System files").rect();
+        assert!(
+            chip.right() <= again.left() + 1.0,
+            "{chip:?} left of {again:?}"
+        );
         // and the file bar fits its middle
         let help = button(&h, "Explain this view").rect();
         assert!(help.right() <= h.ctx.content_rect().right(), "{help:?}");
+    }
+
+    #[test]
+    fn the_file_bar_is_one_line_at_the_default_window() {
+        // a short tool name and the longest
+        for (file, expert) in [("NPC_Test.umsbt", true), ("a.txt", false), ("Z.bin", false)] {
+            let f = fixture();
+            super::super::text::tests::with_text(&f);
+            let mut state = state_at(&f, "project/");
+            state.sync_form();
+            state.load_files();
+            state.tick();
+            let path = match file {
+                "NPC_Test.umsbt" => "0000/romfs/Script/Talk/NPC_Test.umsbt".to_string(),
+                name => format!("0000/romfs/{name}"),
+            };
+            state.open_files(Some(path));
+            let mut h = harness_sized(state, 0.25, egui::vec2(1100.0, 700.0));
+            let one_line = |h: &Harness<'static, GuiState>| {
+                let y = button(h, "Explain this view").rect().center().y;
+                for name in ["Back to the path", "Simple", "Expert"] {
+                    let at = button(h, name).rect().center().y;
+                    assert!((at - y).abs() < 2.0, "{file}: {name} at {at}, not {y}");
+                }
+            };
+            one_line(&h);
+            if expert {
+                button(&h, "Expert").click();
+                h.run();
+                one_line(&h);
+            }
+        }
+    }
+
+    #[test]
+    fn the_open_files_name_can_be_copied() {
+        let f = fixture();
+        let mut h = browse(&f);
+        h.get_by_label("a.txt").click();
+        h.run();
+        let title = h
+            .get_all_by_label(A)
+            .map(|n| n.rect())
+            .find(|r| r.top() < 130.0 && r.left() > super::WIDTH)
+            .expect("the title");
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (from, to) = (
+            title.left_center() + egui::vec2(1.0, 0.0),
+            title.right_center() - egui::vec2(1.0, 0.0),
+        );
+        h.event(egui::Event::PointerMoved(from));
+        h.step();
+        h.event(press(from, true));
+        h.step();
+        h.event(egui::Event::PointerMoved(to));
+        h.step();
+        h.event(press(to, false));
+        h.step();
+        h.event(egui::Event::Copy);
+        h.step();
+        let copied = h
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t.contains("a.tx")));
+        assert!(copied, "{:?}", h.output().platform_output.commands);
     }
 
     #[test]

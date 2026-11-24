@@ -84,6 +84,11 @@ impl Job {
         self.progress.as_ref().and_then(|progress| progress.text())
     }
 
+    /// The share done (0 to 1), if the job packs and has started reporting.
+    pub fn share(&self) -> Option<f32> {
+        self.progress.as_ref().and_then(|progress| progress.share())
+    }
+
     /// Runs `f` on this thread (for tests and headless use), as a finished job.
     pub fn now(what: impl Into<String>, f: impl FnOnce(&Cancel) -> Result<Outcome>) -> Job {
         let cancel = Cancel::default();
