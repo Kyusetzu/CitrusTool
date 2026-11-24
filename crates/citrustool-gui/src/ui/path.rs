@@ -36,6 +36,12 @@ const CHANGE_ICON: f32 = 18.0;
 /// at the content's edge is not cut.
 const INSET: i8 = 16;
 const INSET_INSIDE: i8 = 4;
+/// The least room the scrolled part of a step keeps above actions that stay in place.
+const SCROLLED_MIN: f32 = 140.0;
+/// Between two actions, and above and below one drawn as a button.
+const ACTION_GAP: f32 = 2.0;
+const BUTTON_ABOVE: f32 = 4.0;
+const BUTTON_BELOW: f32 = 6.0;
 /// The disc with a step's number, and the header card's tile.
 const DISC: f32 = 28.0;
 const TILE: f32 = 64.0;
@@ -231,17 +237,31 @@ fn column(
                     .inner_margin(Margin::same(INSET))
                     .show(ui, |ui| {
                         ui.set_width(inner);
+                        let pinned = height.and_then(|height| {
+                            let room = height - 2.0 * f32::from(INSET);
+                            pinned_height(ui, state, &entry.kind, at, step, open)
+                                .filter(|pinned| room - pinned >= SCROLLED_MIN)
+                        });
+                        let contents = |ui: &mut Ui, state: &mut GuiState| {
+                            let kind = &entry.kind;
+                            contents(ui, &p, &t, state, kind, at, step, open, pinned.is_some());
+                        };
                         match height {
                             Some(height) => {
                                 egui::ScrollArea::vertical()
                                     .id_salt(("path-step", &entry.path, at))
                                     .auto_shrink([false, false])
-                                    .max_height(height - 2.0 * f32::from(INSET))
-                                    .show(ui, |ui| {
-                                        contents(ui, &p, &t, state, &entry.kind, at, step, open)
-                                    });
+                                    .max_height(
+                                        height - 2.0 * f32::from(INSET) - pinned.unwrap_or(0.0),
+                                    )
+                                    .show(ui, |ui| contents(ui, state));
                             }
-                            None => contents(ui, &p, &t, state, &entry.kind, at, step, open),
+                            None => contents(ui, state),
+                        }
+                        if pinned.is_some() {
+                            Frame::new()
+                                .inner_margin(Margin::symmetric(INSET_INSIDE, 0))
+                                .show(ui, |ui| actions(ui, &t, state, &entry.kind, step, open));
                         }
                     });
             },
@@ -269,7 +289,7 @@ fn frame(rect: egui::Rect, state: StepState, t: &Tokens) -> Shape {
     .into()
 }
 
-/// What a step holds, top to bottom.
+/// What a step holds, top to bottom; `pinned`: without its actions, which stay below.
 #[allow(clippy::too_many_arguments)]
 fn contents(
     ui: &mut Ui,
@@ -280,13 +300,14 @@ fn contents(
     at: usize,
     step: &PathStep,
     open: Option<(usize, QuickAction)>,
+    pinned: bool,
 ) {
     Frame::new()
         .inner_margin(Margin::same(INSET_INSIDE))
         .show(ui, |ui| {
             header(ui, t, at + 1, step);
             ui.add_space(6.0);
-            body(ui, p, t, state, kind, at, step, open);
+            body(ui, p, t, state, kind, at, step, open, pinned);
         });
 }
 
@@ -301,6 +322,7 @@ fn body(
     at: usize,
     step: &PathStep,
     open: Option<(usize, QuickAction)>,
+    pinned: bool,
 ) {
     if !step.body.is_empty() {
         let text = RichText::new(&step.body).color(t.roles.on_surface_variant);
@@ -320,7 +342,7 @@ fn body(
     };
     // a project's build step chooses its target in rows; the mod is one of them. With the build
     // or mod card open the rows are short and the card follows them, so it fits the window
-    let targets = *kind == EntryKind::Project && step.actions.contains(&QuickAction::Build);
+    let targets = has_targets(kind, step);
     let building = open.filter(|a| targets && matches!(a, QuickAction::Build | QuickAction::Mod));
     if targets {
         let with_mod = step.actions.contains(&QuickAction::Mod);
@@ -337,26 +359,81 @@ fn body(
         changes(ui, t, state);
         ui.add_space(4.0);
     }
-    ui.spacing_mut().item_spacing.y = 2.0;
-    for action in &step.actions {
-        if targets && *action == QuickAction::Mod {
-            continue;
-        }
-        let text = if targets && *action == QuickAction::Build {
-            Some(build_text(state))
-        } else if tools {
-            tool_text(state, *action)
-        } else {
-            None
-        };
-        let main = targets && *action == QuickAction::Build && building.is_none();
-        action_row(ui, t, state, *action, text, main);
+    if !pinned {
+        actions(ui, t, state, kind, step, open.map(|a| (at, a)));
     }
     if let Some(action) = open.filter(|_| building.is_none()) {
         ui.add_space(12.0);
-        ui.spacing_mut().item_spacing.y = 6.0;
         card(ui, &card_palette, state, action);
     }
+}
+
+/// Whether `kind`'s `step` chooses a build target (a project's last step).
+fn has_targets(kind: &EntryKind, step: &PathStep) -> bool {
+    *kind == EntryKind::Project && step.actions.contains(&QuickAction::Build)
+}
+
+/// The actions of a step that are rows or buttons of their own (a project's mod is a target).
+fn rows<'s>(kind: &EntryKind, step: &'s PathStep) -> impl Iterator<Item = QuickAction> + 's {
+    let targets = has_targets(kind, step);
+    step.actions
+        .iter()
+        .copied()
+        .filter(move |a| !(targets && *a == QuickAction::Mod))
+}
+
+/// The height of a project's build actions, which stay in place under its scrolled targets so
+/// Build is always at hand; none for another step, or with a card open in this one.
+fn pinned_height(
+    ui: &Ui,
+    state: &GuiState,
+    kind: &EntryKind,
+    at: usize,
+    step: &PathStep,
+    open: Option<(usize, QuickAction)>,
+) -> Option<f32> {
+    if !has_targets(kind, step) || open.is_some_and(|(o, _)| o == at) {
+        return None;
+    }
+    let size = crate::look::SIZE;
+    let button = |height: f32| BUTTON_ABOVE + height + BUTTON_BELOW;
+    let heights: f32 = rows(kind, step)
+        .map(|a| match a {
+            QuickAction::Build => button(size.large_action),
+            QuickAction::Send if state.action != Some(a) => button(size.button),
+            _ => size.list_row_one_line,
+        })
+        .map(|h| h + ACTION_GAP)
+        .sum();
+    Some(heights + ui.spacing().item_spacing.y)
+}
+
+/// The actions of a step, one under the other.
+fn actions(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut GuiState,
+    kind: &EntryKind,
+    step: &PathStep,
+    open: Option<(usize, QuickAction)>,
+) {
+    let targets = has_targets(kind, step);
+    let tools = *kind == EntryKind::Project && step.actions.contains(&QuickAction::Files);
+    let building = open.is_some_and(|(_, a)| matches!(a, QuickAction::Build | QuickAction::Mod));
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = ACTION_GAP;
+        for action in rows(kind, step) {
+            let build = targets && action == QuickAction::Build;
+            let text = if build {
+                Some(build_text(state))
+            } else if tools {
+                tool_text(state, action)
+            } else {
+                None
+            };
+            action_row(ui, t, state, action, text, build && !building);
+        }
+    });
 }
 
 /// How many changed files the step lists before "and N more".
@@ -718,16 +795,16 @@ fn action_row(
     let symbol = sidebar::icon(action);
     // the label stays on one line, cut short in a narrow step with the whole of it on hover
     let response = if main {
-        ui.add_space(4.0);
+        ui.add_space(BUTTON_ABOVE);
         let button = widgets::large_action(t, &text).icon(symbol).full_width();
         let response = ui.add(button.name(&name).trailing(&key));
-        ui.add_space(6.0);
+        ui.add_space(BUTTON_BELOW);
         response
     } else if action == QuickAction::Send && !selected {
-        ui.add_space(4.0);
+        ui.add_space(BUTTON_ABOVE);
         let button = widgets::outlined(t, &text).icon(symbol).full_width();
         let response = ui.add(button.name(&name).trailing(&key));
-        ui.add_space(6.0);
+        ui.add_space(BUTTON_BELOW);
         response
     } else {
         let row = widgets::list_row(t, &text).icon(symbol).selected(selected);
@@ -1745,6 +1822,37 @@ mod tests {
                 assert_eq!(painted(&h, &check, Some(row)), on, "{theme:?} {target:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_build_action_is_whole_at_the_default_window() {
+        let f = fixture();
+        for explain in [false, true] {
+            for size in [[1100.0, 700.0], [1280.0, 800.0], [1024.0, 700.0]] {
+                let mut state = state_at(&f, "project/");
+                state.settings.explain_steps = explain;
+                let h = harness_sized(state, 0.25, size.into());
+                let column = step(&h, 3);
+                for label in ["Build (B)", "Info (I)"] {
+                    let button = h.get_by_label(label).rect();
+                    assert!(
+                        column.contains_rect(button) && button.bottom() <= column.bottom() - 12.0,
+                        "{explain} {size:?} {label}: {button:?} in {column:?}"
+                    );
+                }
+                // below the targets, which scroll above it
+                assert!(h.get_by_label("Build (B)").rect().top() > column.top() + 100.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_low_window_scrolls_the_whole_step() {
+        // no room to keep the actions in place: they scroll with the targets
+        let f = fixture();
+        let h = harness_sized(state_at(&f, "project/"), 0.25, egui::vec2(1100.0, 420.0));
+        let build = h.get_by_label("Build (B)").rect();
+        assert!(build.top() >= h.get_by_label(&named(QuickAction::Mod)).rect().bottom());
     }
 
     #[test]

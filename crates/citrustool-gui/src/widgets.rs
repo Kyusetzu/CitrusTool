@@ -1714,12 +1714,15 @@ mod tests {
     }
 
     #[test]
-    fn the_row_ring_shows_on_a_selected_row() {
+    fn the_focus_ring_shows_on_the_containers_it_lies_on() {
         for (name, seed) in crate::scheme::SEEDS {
             for theme in THEMES {
                 let r = crate::look::tokens(seed, theme).roles;
-                let ratio = crate::look::contrast(r.primary, r.secondary_container);
-                assert!(ratio >= 3.0, "{name} {theme:?}: {ratio}");
+                // and on the explanation's close button, on the tertiary container
+                for under in [r.secondary_container, r.tertiary_container] {
+                    let ratio = crate::look::contrast(r.primary, under);
+                    assert!(ratio >= 3.0, "{name} {theme:?}: {ratio}");
+                }
             }
         }
     }

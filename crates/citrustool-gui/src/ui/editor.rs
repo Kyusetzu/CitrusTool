@@ -83,7 +83,7 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
     if on_path {
         if state.first_start() {
             first_start_card(ui, &p, state);
-            ui.add_space(12.0);
+            ui.add_space(super::path::GAP - ui.spacing().item_spacing.y);
         }
         if broken_card(ui, &p, state) {
             return;

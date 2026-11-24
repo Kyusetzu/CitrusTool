@@ -306,7 +306,7 @@ fn search(ui: &mut Ui, t: &Tokens, state: &mut GuiState, width: f32) {
                             Hit::Entry(i) => {
                                 let i = *i;
                                 let (name, detail) =
-                                    super::list::row_texts(&state.listing.entries[i]);
+                                    super::list::library_texts(&state.listing.entries[i]);
                                 (name, detail.unwrap_or_default())
                             }
                             Hit::Action(a) => (a.label().to_string(), "Action".to_string()),

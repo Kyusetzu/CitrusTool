@@ -1136,10 +1136,42 @@ pub(crate) mod tests {
                 shot("game", "game.cia", false, wide, "");
                 shot("menu", "notes.txt", true, wide, "Settings");
                 shot("start", "..", true, wide, "");
+                shot("default", "project/", false, [1100.0, 700.0], "");
                 shot("narrow", "project/", true, [1024.0, 700.0], "");
                 shot("smallest", "project/", true, [640.0, 700.0], "");
             }
         }
+    }
+
+    /// The search's results, the first start and a project that cannot be built, as PNGs into
+    /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_frames_other_states() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let theme = egui::Theme::Light;
+        let save = |state: GuiState, view: &str, search: bool| {
+            let mut h = gpu_sized(state, theme, 0, egui::vec2(1280.0, 800.0));
+            if search {
+                h.get_by_label("Search").focus();
+                h.run();
+                h.get_by_label("Search").type_text("e");
+                h.run();
+            }
+            h.render()
+                .unwrap()
+                .save(dir.join(format!("lime-light-{view}.png")))
+                .unwrap();
+        };
+        let f = fixture();
+        save(state_at(&f, "game.cia"), "search", true);
+        let mut state = state_at(&f, "game.cia");
+        state.keys = Some(f.dir.path().join("none/keys.txt"));
+        state.reread_keys();
+        save(state, "first-start", false);
+        let state = state_at(&f, "project/");
+        std::fs::write(f.dir.path().join("project/citrus.toml"), "broken").unwrap();
+        save(state, "broken", false);
     }
 
     /// The GUI at 1440 x 900 in `theme`.
@@ -3906,6 +3938,12 @@ pub(crate) mod tests {
             "rows are {} apart, show_rows assumes {pitch}",
             second.min.y - first.min.y
         );
+        // a title's two-line rows, each where the list counts on it
+        let first = harness.get_by_label("app.cxi").rect();
+        let second = harness.get_by_label("game.cia").rect();
+        assert_eq!(first.height(), crate::look::SIZE.list_row);
+        let pitch = crate::look::SIZE.list_row + style.spacing.item_spacing.y;
+        assert!(((second.min.y - first.min.y) - pitch).abs() < 0.5);
     }
 
     #[test]
