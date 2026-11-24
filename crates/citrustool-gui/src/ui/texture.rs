@@ -52,38 +52,32 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         ];
         widgets::segmented(ui, &t, &tasks, &mut card.task);
         ui.add_space(10.0);
-        super::card_fields(ui, "texture-fields-scroll", |ui| {
-            egui::Grid::new("texture-fields")
-                .num_columns(2)
-                .min_row_height(t.size.button)
-                .spacing([16.0, 10.0])
-                .show(ui, |ui| match card.task {
-                    TextureTask::Export => {
-                        let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
-                        run |= entered;
-                        let label = ui.label("Only this RomFS folder");
-                        ui.add(super::tall_text_input(
-                            egui::TextEdit::singleline(&mut card.only_folder)
-                                .hint_text("e.g. Fish; empty: every folder")
-                                .desired_width(f32::INFINITY),
-                        ))
-                        .labelled_by(label.id);
-                        ui.end_row();
-                        ui.label("");
-                        ui.checkbox(&mut card.only_changed, "Only files changed since unpacking");
-                        ui.end_row();
-                    }
-                    TextureTask::Import => {
-                        path_row(
-                            ui,
-                            "Folder",
-                            &mut card.folder,
-                            &browse_dir,
-                            Pick::Folder,
-                            "a folder made by Export",
-                        );
-                    }
-                });
+        super::card_fields(ui, "texture-fields", |ui| match card.task {
+            TextureTask::Export => {
+                let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
+                run |= entered;
+                let label = ui.label("Only this RomFS folder");
+                ui.add(super::tall_text_input(
+                    egui::TextEdit::singleline(&mut card.only_folder)
+                        .hint_text("e.g. Fish; empty: every folder")
+                        .desired_width(f32::INFINITY),
+                ))
+                .labelled_by(label.id);
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut card.only_changed, "Only files changed since unpacking");
+                ui.end_row();
+            }
+            TextureTask::Import => {
+                path_row(
+                    ui,
+                    "Folder",
+                    &mut card.folder,
+                    &browse_dir,
+                    Pick::Folder,
+                    "a folder made by Export",
+                );
+            }
         });
         ui.add_space(8.0);
         let (label, hint) = match card.task {

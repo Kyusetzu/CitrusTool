@@ -390,57 +390,51 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         ];
         widgets::segmented(ui, &t, &tasks, &mut card.task);
         ui.add_space(10.0);
-        super::card_fields(ui, "archive-fields-scroll", |ui| {
-            egui::Grid::new("archive-fields")
-                .num_columns(2)
-                .min_row_height(t.size.button)
-                .spacing([16.0, 10.0])
-                .show(ui, |ui| {
-                    let label = ui.label("Archive");
-                    let shown = chosen
-                        .as_deref()
-                        .map(|a| super::path::ellipsised(a, 40))
-                        .unwrap_or_else(|| "none".into());
-                    widgets::select(ui, &t, "archive-choice", &shown, 260.0, |ui| {
-                        // thousands in a large project: only the lines in view are drawn
-                        let choices: Vec<&String> = member.iter().chain(archives.iter()).collect();
-                        let height = ui.spacing().interact_size.y;
-                        egui::ScrollArea::vertical().max_height(320.0).show_rows(
-                            ui,
-                            height,
-                            choices.len(),
-                            |ui, range| {
-                                for archive in &choices[range] {
-                                    let on = chosen.as_deref() == Some(archive.as_str());
-                                    if ui
-                                        .selectable_label(on, super::path::ellipsised(archive, 48))
-                                        .clicked()
-                                    {
-                                        card.archive = (*archive).clone();
-                                    }
-                                }
-                            },
-                        );
-                    })
-                    .labelled_by(label.id);
-                    ui.end_row();
-                    match card.task {
-                        ArchiveTask::ToFolder => {
-                            let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
-                            run |= entered;
+        super::card_fields(ui, "archive-fields", |ui| {
+            let label = ui.label("Archive");
+            let shown = chosen
+                .as_deref()
+                .map(|a| super::path::ellipsised(a, 40))
+                .unwrap_or_else(|| "none".into());
+            widgets::select(ui, &t, "archive-choice", &shown, 260.0, |ui| {
+                // thousands in a large project: only the lines in view are drawn
+                let choices: Vec<&String> = member.iter().chain(archives.iter()).collect();
+                let height = ui.spacing().interact_size.y;
+                egui::ScrollArea::vertical().max_height(320.0).show_rows(
+                    ui,
+                    height,
+                    choices.len(),
+                    |ui, range| {
+                        for archive in &choices[range] {
+                            let on = chosen.as_deref() == Some(archive.as_str());
+                            if ui
+                                .selectable_label(on, super::path::ellipsised(archive, 48))
+                                .clicked()
+                            {
+                                card.archive = (*archive).clone();
+                            }
                         }
-                        ArchiveTask::FromFolder => {
-                            path_row(
-                                ui,
-                                "Folder",
-                                &mut card.folder,
-                                &browse_dir,
-                                Pick::Folder,
-                                "a folder made by Archive to folder",
-                            );
-                        }
-                    }
-                });
+                    },
+                );
+            })
+            .labelled_by(label.id);
+            ui.end_row();
+            match card.task {
+                ArchiveTask::ToFolder => {
+                    let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
+                    run |= entered;
+                }
+                ArchiveTask::FromFolder => {
+                    path_row(
+                        ui,
+                        "Folder",
+                        &mut card.folder,
+                        &browse_dir,
+                        Pick::Folder,
+                        "a folder made by Archive to folder",
+                    );
+                }
+            }
         });
         ui.add_space(8.0);
         let (label, hint) = match card.task {

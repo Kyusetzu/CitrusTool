@@ -59,13 +59,13 @@ pub(super) fn editor_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
             let head: f32 = ui.data(|d| d.get_temp(head_id())).unwrap_or(0.0);
             let room = ui.available_height();
             let roomy = room - head >= EDITOR_ROOM;
-            // the same areas in both, scrolling or not, so the fields keep their ids and the focus
-            caret = egui::ScrollArea::vertical()
-                .id_salt("text-expert-centre")
-                .scroll([false, !roomy])
-                .auto_shrink([false, false])
-                .show(ui, |ui| centre(ui, p, pane, roomy))
-                .inner;
+            let area = (!roomy).then(|| {
+                egui::ScrollArea::vertical()
+                    .id_salt("text-expert-centre")
+                    .auto_shrink([false, false])
+            });
+            let id = egui::Id::unique("text-expert-centre");
+            caret = super::scrolled(ui, id, area, |ui| centre(ui, p, pane, roomy));
         }
         _ => {
             egui::ScrollArea::vertical()
@@ -799,27 +799,18 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, scrolls: bool) -> Optio
         };
         (caret, shown)
     };
-    // in the scrolled column the body takes its own height
-    let left = if scrolls {
-        ui.available_height()
-    } else {
-        f32::INFINITY
-    };
-    let bar = if scrolls {
-        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
-    } else {
-        egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-    };
-    let (caret, shown) = egui::ScrollArea::vertical()
-        .id_salt(("text-expert-body", &path, part, index))
-        .scroll([false, scrolls])
-        .auto_shrink([false, !scrolls])
-        .scroll_bar_visibility(bar)
-        // what is left under the toolbar, never more: the Save row stays where it is
-        .max_height(left)
-        .min_scrolled_height(left.min(64.0))
-        .show(ui, body)
-        .inner;
+    // in a scrolled column the body takes its own height
+    let area = scrolls.then(|| {
+        egui::ScrollArea::vertical()
+            .id_salt(("text-expert-body", &path, part, index))
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            // what is left under the toolbar, never more: the Save row stays where it is
+            .max_height(ui.available_height())
+            .min_scrolled_height(ui.available_height().min(64.0))
+    });
+    let body_id = egui::Id::unique(("text-expert-body", &path, part, index));
+    let (caret, shown) = super::scrolled(ui, body_id, area, body);
     if replace == Some(None) {
         pane.undo_replace();
     } else if let Some(Some(all)) = replace {

@@ -179,6 +179,25 @@ pub(super) fn picture_well<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui, &Palette) -
 /// The room inside a [`picture_well`]'s edge.
 pub(super) const WELL_MARGIN: f32 = 6.0;
 
+/// Draws `add` in `area` or, without one, in `ui`: what is in it keeps its ids (and the focus)
+/// when the area comes and goes. An area that does not scroll is no stand-in for none: it
+/// swallows what asks to be scrolled into view. `id` is drawn once a frame.
+pub(super) fn scrolled<R>(
+    ui: &mut Ui,
+    id: egui::Id,
+    area: Option<egui::ScrollArea>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let anchored = |ui: &mut Ui| {
+        ui.scope_builder(egui::UiBuilder::new().scope_id(id), add)
+            .inner
+    };
+    match area {
+        Some(area) => area.show(ui, anchored).inner,
+        None => anchored(ui),
+    }
+}
+
 /// Draws `add` in the room there is or, where that is smaller than `min`, in `min` inside an
 /// area that scrolls both ways: nothing is cut off in a small window.
 pub(super) fn at_least<R>(
@@ -189,34 +208,36 @@ pub(super) fn at_least<R>(
 ) -> R {
     let room = ui.available_size();
     let size = room.max(min);
-    // the same area at every size, so what is in it keeps its ids and the focus
-    egui::ScrollArea::both()
-        .id_salt(salt)
-        .scroll([size.x > room.x, size.y > room.y])
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let layout = egui::Layout::top_down(egui::Align::Min);
-            ui.allocate_ui_with_layout(size, layout, |ui| {
-                ui.set_width(size.x);
-                add(ui)
-            })
-            .inner
+    let area = (size != room).then(|| {
+        egui::ScrollArea::both()
+            .id_salt(salt)
+            .auto_shrink([false, false])
+    });
+    scrolled(ui, egui::Id::unique(("at-least", salt)), area, |ui| {
+        let layout = egui::Layout::top_down(egui::Align::Min);
+        ui.allocate_ui_with_layout(size, layout, |ui| {
+            ui.set_width(size.x);
+            add(ui)
         })
         .inner
+    })
 }
 
-/// The fields of a card, in the width there is or, in a narrower card, in an area that scrolls
-/// sideways.
-pub(super) fn card_fields(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui)) {
-    let room = ui.available_width();
-    egui::ScrollArea::horizontal()
-        .id_salt(salt)
-        .scroll([room < CARD_FIELDS, false])
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.set_width(room.max(CARD_FIELDS));
-            add(ui);
-        });
+/// The fields of a card: a grid of labels and fields or, in a narrow card, each label over its
+/// field.
+pub(super) fn card_fields(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    let wide = ui.available_width() >= CARD_FIELDS;
+    scrolled(ui, egui::Id::unique(("card-fields", id)), None, |ui| {
+        if wide {
+            egui::Grid::new(id)
+                .num_columns(2)
+                .min_row_height(crate::look::SIZE.button)
+                .spacing([16.0, 10.0])
+                .show(ui, add);
+        } else {
+            ui.vertical(add);
+        }
+    });
 }
 
 /// The width a card's labels, fields and Browse buttons need.
