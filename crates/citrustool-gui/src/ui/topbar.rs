@@ -1,71 +1,166 @@
-//! The top bar: the CitrusTool menu behind the logo, the search and the state of the keys.
+//! The top bar: the CitrusTool menu behind the logo, the search, the state of the keys, the
+//! theme and the settings.
 
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, Ui};
 
-use super::{LOGO_SIZE, palette};
+use super::LOGO_SIZE;
+use crate::icons::Icon;
+use crate::look::Tokens;
 use crate::state::{GuiState, Hit, KeyStatus, SHEETS, Sheet, search_hits};
-use crate::theme::Palette;
+use crate::widgets;
 
-/// The width of the key status icon.
-const KEY_WIDTH: f32 = 28.0;
-/// The width of the search field.
-const SEARCH_WIDTH: f32 = 320.0;
+/// The widest the search pill gets.
+const SEARCH_WIDTH: f32 = 520.0;
+/// The search pill's width below which the program's name makes room for it.
+const NAME_FROM: f32 = 280.0;
+/// The logo button: a disc this wide.
+const MENU_SIZE: f32 = 48.0;
+/// The room between two parts of the bar.
+const GAP: f32 = 8.0;
 
 /// The search field's id (Ctrl K focuses it).
 pub(super) fn search_id() -> egui::Id {
     egui::Id::unique("top_bar_search")
 }
 
-/// The words beside the key status icon; none before there is a key file.
-fn key_label(state: &GuiState) -> Option<&'static str> {
-    match state.key_status() {
-        KeyStatus::Ready(_) => Some("Keys ready"),
-        KeyStatus::Broken => Some("Keys need attention"),
-        KeyStatus::Missing => None,
-    }
-}
-
 /// The CitrusTool menu's accessible name.
 pub const MENU_NAME: &str = "CitrusTool menu";
 
-/// The logo with its menu, the search and the key status.
+/// Where the bar keeps whether the menu was opened by the settings button (it then hangs from
+/// that button), not by the logo.
+fn at_settings_id() -> egui::Id {
+    egui::Id::unique("menu-at-settings")
+}
+
+/// The logo with its menu, the program's name, the search, the key status, the theme and the
+/// settings.
 pub(super) fn top_bar(ui: &mut Ui, state: &mut GuiState) {
-    let p = palette(ui);
-    let theme = if ui.visuals().dark_mode {
-        egui::Theme::Dark
-    } else {
-        egui::Theme::Light
-    };
-    let logo = crate::icon::logo_texture(ui.ctx(), theme);
+    let t = crate::look::of(ui);
+    let at_settings = state.menu_open
+        && ui
+            .data(|d| d.get_temp::<bool>(at_settings_id()))
+            .unwrap_or(false);
     ui.horizontal(|ui| {
-        let image = egui::Image::from_texture(egui::load::SizedTexture::new(
-            logo.id(),
-            egui::vec2(LOGO_SIZE, LOGO_SIZE),
-        ));
-        let button = ui
-            .add(egui::Button::image(image).frame(false))
-            .on_hover_text("CitrusTool menu (S)");
-        button.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, MENU_NAME)
-        });
-        if button.clicked() {
+        ui.spacing_mut().item_spacing.x = GAP;
+        ui.set_min_height(MENU_SIZE);
+        let logo = logo_button(ui, &t);
+        if logo.clicked() {
+            ui.data_mut(|d| d.insert_temp(at_settings_id(), false));
             state.menu_open = !state.menu_open;
         }
-        menu(&button, &p, state);
-        search(ui, state);
-        key_status(ui, &p, state);
+        if !at_settings {
+            menu(&logo, &t, state);
+        }
+        // the parts at the right take their room first, the search what is left
+        let keys = key_chip(&t, state);
+        let keys_width = keys
+            .as_ref()
+            .map_or(0.0, |(label, _)| chip_width(ui, &t, label) + GAP);
+        let right = keys_width + 2.0 * t.size.button + GAP;
+        let name = ui.painter().layout_no_wrap(
+            "CitrusTool".to_string(),
+            t.type_scale.title_large.font(),
+            t.roles.on_surface,
+        );
+        let room = ui.available_width() - right - 2.0 * GAP;
+        let named = room - name.size().x - 3.0 * GAP;
+        let room = if named >= NAME_FROM {
+            ui.add(egui::Label::new(name).selectable(false));
+            ui.add_space(2.0 * GAP);
+            named
+        } else {
+            room
+        };
+        search(ui, &t, state, room.clamp(100.0, SEARCH_WIDTH));
+        ui.add_space((ui.available_width() - right - GAP).max(0.0));
+        if let Some((_, chip)) = keys
+            && ui.add(chip).clicked()
+        {
+            state.sheet = Some(Sheet::Keys);
+        }
+        theme_button(ui, &t, state);
+        let settings = ui
+            .add(widgets::icon_button(&t, Icon::Settings, "Settings"))
+            .on_hover_text("Settings (S)");
+        if settings.clicked() {
+            ui.data_mut(|d| d.insert_temp(at_settings_id(), true));
+            state.menu_open = !state.menu_open;
+        }
+        if at_settings {
+            menu(&settings, &t, state);
+        }
     });
 }
 
-/// The menu below the logo: one entry per settings sheet, each with its current value.
-fn menu(button: &egui::Response, p: &Palette, state: &mut GuiState) {
+/// The logo on a disc of the primary container: the menu's button.
+fn logo_button(ui: &mut Ui, t: &Tokens) -> egui::Response {
+    let r = &t.roles;
+    let logo = crate::icon::logo_texture(ui.ctx(), t.theme);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::Vec2::splat(MENU_SIZE), egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, MENU_NAME));
+    let painter = ui.painter();
+    let round = egui::CornerRadius::same(t.radius.full);
+    painter.rect_filled(rect, round, r.primary_container);
+    super::paint_state_layer(ui, &response, r.on_primary_container, round);
+    egui::Image::from_texture(egui::load::SizedTexture::new(
+        logo.id(),
+        egui::Vec2::splat(LOGO_SIZE),
+    ))
+    .paint_at(
+        ui,
+        egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(LOGO_SIZE)),
+    );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(t.size.focus_gap),
+            round,
+            egui::Stroke::new(t.size.focus_ring, r.primary),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response.on_hover_text("CitrusTool menu (S)")
+}
+
+/// Switches between light and dark, as Appearance does.
+fn theme_button(ui: &mut Ui, t: &Tokens, state: &mut GuiState) {
+    let (other, hint) = match t.theme {
+        egui::Theme::Light => (egui::ThemePreference::Dark, "Switch to the dark theme"),
+        egui::Theme::Dark => (egui::ThemePreference::Light, "Switch to the light theme"),
+    };
+    if ui
+        .add(widgets::icon_button(t, Icon::DarkMode, "Switch theme"))
+        .on_hover_text(hint)
+        .clicked()
+    {
+        state.set_theme(other);
+        ui.ctx().set_theme(other);
+    }
+}
+
+/// The symbol of a settings sheet in the menu.
+fn sheet_icon(sheet: Sheet) -> Icon {
+    match sheet {
+        Sheet::Keys => Icon::Key,
+        Sheet::Console => Icon::Wifi,
+        Sheet::Emulator => Icon::SportsEsports,
+        Sheet::Appearance => Icon::Palette,
+        Sheet::Shortcuts => Icon::Keyboard,
+        Sheet::About => Icon::Info,
+    }
+}
+
+/// The menu below its button: one entry per settings sheet, each with its current value.
+fn menu(button: &egui::Response, t: &Tokens, state: &mut GuiState) {
     let mut open = state.menu_open;
     let mut chosen = None;
     egui::Popup::menu(button)
         .open_bool(&mut open)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.set_min_width(260.0);
+            ui.set_width(300.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
             for sheet in SHEETS {
                 if sheet == Sheet::Shortcuts {
                     super::rule(ui);
@@ -93,10 +188,12 @@ fn menu(button: &egui::Response, p: &Palette, state: &mut GuiState) {
                     Sheet::Shortcuts => "?".into(),
                     Sheet::About => String::new(),
                 };
-                let entry = egui::Button::new(sheet.title())
-                    .right_text(RichText::new(value).color(p.on_surface_variant))
-                    .frame(false);
-                if ui.add_sized([ui.available_width(), 28.0], entry).clicked() {
+                let name = format!("{} {value}", sheet.title());
+                let entry = widgets::list_row(t, sheet.title())
+                    .icon(sheet_icon(sheet))
+                    .trailing(&value)
+                    .name(name.trim());
+                if ui.add(entry).clicked() {
                     chosen = Some(sheet);
                 }
             }
@@ -108,81 +205,55 @@ fn menu(button: &egui::Response, p: &Palette, state: &mut GuiState) {
     state.menu_open = open;
 }
 
-/// The key status: a check when the keys are ready, an alert when the key file needs attention,
-/// nothing before there is one (the editor asks for the keys then).
-fn key_status(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
-    let (alert, colour, name) = match state.key_status() {
-        KeyStatus::Ready(n) => (false, p.on_surface_variant, format!("Keys ready: {n} keys")),
-        KeyStatus::Broken => (true, p.warn, "Keys need attention".to_string()),
-        KeyStatus::Missing => return,
-    };
-    let label = key_label(state).unwrap_or_default();
-    let size = egui::vec2(key_pill_width(ui, label), 28.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    let icon = egui::Rect::from_min_size(rect.min, egui::vec2(KEY_WIDTH, rect.height()));
-    let response = response.on_hover_text(&name);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, &name));
-    if response.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            egui::CornerRadius::same(8),
-            colour.gamma_multiply(0.08),
-        );
-    }
-    let stroke = egui::Stroke::new(2.0, colour);
-    let c = icon.center();
-    let at = |x: f32, y: f32| c + egui::vec2(x, y);
-    let painter = ui.painter();
-    if alert {
-        // a triangle with an exclamation mark
-        painter.add(egui::Shape::closed_line(
-            vec![at(0.0, -8.0), at(8.5, 7.0), at(-8.5, 7.0)],
-            stroke,
-        ));
-        painter.line_segment([at(0.0, -3.0), at(0.0, 2.0)], stroke);
-        painter.circle_filled(at(0.0, 4.6), 1.1, colour);
-    } else {
-        // a check mark in a circle
-        painter.circle_stroke(c, 8.5, egui::Stroke::new(1.5, colour));
-        painter.add(egui::Shape::line(
-            vec![at(-4.0, 0.2), at(-1.2, 3.0), at(4.2, -2.8)],
-            stroke,
-        ));
-    }
-    // painted beside the icon; the pill stays one accessible button with its own name
-    ui.painter().text(
-        egui::pos2(icon.right() + 2.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::TextStyle::Small.resolve(ui.style()),
-        colour,
-    );
-    if response.clicked() {
-        state.sheet = Some(Sheet::Keys);
-    }
+/// The key status as a chip with its label: on the tertiary container when the keys are ready,
+/// on the error container with a warning sign when the key file needs attention, nothing before
+/// there is one (the editor asks for the keys then).
+fn key_chip<'t>(t: &'t Tokens, state: &GuiState) -> Option<(&'static str, widgets::Button<'t>)> {
+    let r = &t.roles;
+    Some(match state.key_status() {
+        KeyStatus::Ready(n) => {
+            let label = "Keys ready";
+            let chip = widgets::chip(t, label)
+                .icon(Icon::Key)
+                .on_container(r.tertiary_container, r.on_tertiary_container)
+                .name(&format!("Keys ready: {n} keys"));
+            (label, chip)
+        }
+        KeyStatus::Broken => {
+            let label = "Keys need attention";
+            let chip = widgets::chip(t, label)
+                .icon(Icon::Warning)
+                .on_container(r.error_container, r.on_error_container);
+            (label, chip)
+        }
+        KeyStatus::Missing => return None,
+    })
 }
 
-/// The key status pill's width: the icon and its words.
-fn key_pill_width(ui: &Ui, label: &str) -> f32 {
+/// The width of a chip with a symbol and `label`.
+fn chip_width(ui: &Ui, t: &Tokens, label: &str) -> f32 {
     let text = ui.painter().layout_no_wrap(
         label.to_string(),
-        egui::TextStyle::Small.resolve(ui.style()),
-        egui::Color32::WHITE,
+        t.type_scale.label_large.font(),
+        t.roles.on_surface,
     );
-    KEY_WIDTH + 2.0 + text.size().x + 6.0
+    2.0 * 12.0 + t.size.icon_small + 8.0 + text.size().x
 }
 
-/// The search field with its result list under it.
-fn search(ui: &mut Ui, state: &mut GuiState) {
-    let field = ui.add(super::text_input(
-        egui::TextEdit::singleline(&mut state.search.text)
-            .id(search_id())
-            .hint_text("Search (Ctrl K)")
-            .desired_width(SEARCH_WIDTH),
-    ));
-    field.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Search")
+/// The search pill, `width` wide, with its result list under it.
+fn search(ui: &mut Ui, t: &Tokens, state: &mut GuiState, width: f32) {
+    let pill = ui.allocate_ui(egui::vec2(width, t.size.search), |ui| {
+        widgets::named_search_pill(
+            ui,
+            t,
+            &mut state.search.text,
+            "Search titles, files and actions",
+            Some("Ctrl K"),
+            Some(search_id()),
+            "Search",
+        )
     });
+    let (field, pill) = (pill.inner.inner, pill.inner.response.rect);
     let pressed = |key| ui.input(|i| i.key_pressed(key));
     if field.gained_focus() || field.changed() {
         state.search.open = true;
@@ -224,13 +295,12 @@ fn search(ui: &mut Ui, state: &mut GuiState) {
     let mut list_rect = None;
     let mut hit_ids = Vec::new();
     if !hits.is_empty() {
-        let p = palette(ui);
         let area = egui::Area::new(egui::Id::unique("top_bar_search_hits"))
             .order(egui::Order::Foreground)
-            .fixed_pos(field.rect.left_bottom() + egui::vec2(0.0, 4.0))
+            .fixed_pos(pill.left_bottom() + egui::vec2(0.0, 4.0))
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_width(SEARCH_WIDTH - 16.0);
+                    ui.set_width((pill.width() - 16.0).max(260.0));
                     for (at, hit) in hits.iter().enumerate() {
                         let (name, note) = match hit {
                             Hit::Entry(i) => {
@@ -245,14 +315,12 @@ fn search(ui: &mut Ui, state: &mut GuiState) {
                                 "File".to_string(),
                             ),
                         };
-                        let row = egui::Button::selectable(at == cursor, name.clone())
-                            .right_text(RichText::new(note).color(p.on_surface_variant))
-                            .truncate();
-                        let row = ui.add_sized([ui.available_width(), 28.0], row);
-                        let label = format!("Search result: {name}");
-                        row.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, &label)
-                        });
+                        let row = ui.add(
+                            widgets::list_row(t, &name)
+                                .selected(at == cursor)
+                                .trailing(&note)
+                                .name(&format!("Search result: {name}")),
+                        );
                         hit_ids.push(row.id);
                         if row.clicked() {
                             chosen = Some(hit.clone());
@@ -265,9 +333,9 @@ fn search(ui: &mut Ui, state: &mut GuiState) {
     // a click outside the field and the list closes it
     let outside = ui.input(|i| {
         i.pointer.primary_pressed()
-            && i.pointer.interact_pos().is_some_and(|at| {
-                !field.rect.contains(at) && !list_rect.is_some_and(|r| r.contains(at))
-            })
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|at| !pill.contains(at) && !list_rect.is_some_and(|r| r.contains(at)))
     });
     // another widget holding the keyboard focus (not the field, not a hit) closes it too
     let elsewhere = ui
@@ -279,5 +347,91 @@ fn search(ui: &mut Ui, state: &mut GuiState) {
     state.search.cursor = cursor;
     if let Some(hit) = chosen {
         state.choose_hit(hit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{Fixture, fixture, harness_sized, painted_rects, roles_in, state_at};
+    use crate::state::{GuiState, Sheet};
+    use eframe::egui;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    const THEMES: [egui::Theme; 2] = [egui::Theme::Light, egui::Theme::Dark];
+
+    fn at(f: &Fixture, theme: egui::Theme, width: f32) -> Harness<'static, GuiState> {
+        let mut state = state_at(f, "game.cia");
+        state.theme = theme.into();
+        let mut h = harness_sized(state, 0.25, egui::vec2(width, 800.0));
+        h.ctx.set_theme(theme);
+        h.run();
+        h
+    }
+
+    /// Whether a rectangle filled with `fill` lies on `rect`.
+    fn filled(h: &Harness<'_, GuiState>, rect: egui::Rect, fill: egui::Color32) -> bool {
+        painted_rects(&h.output().shapes)
+            .iter()
+            .any(|(r, f)| *f == fill && (r.center() - rect.center()).length() < 1.0)
+    }
+
+    #[test]
+    fn topbar_parts_in_order() {
+        let f = fixture();
+        for theme in THEMES {
+            let h = at(&f, theme, 1280.0);
+            let r = roles_in(&h.ctx, theme);
+            let parts = [
+                h.get_by_label(super::MENU_NAME).rect(),
+                h.get_by_label("CitrusTool").rect(),
+                h.get_by_label("Search").rect(),
+                h.get_by_label("Ctrl K").rect(),
+                h.get_by_label_contains("Keys ready:").rect(),
+                h.get_by_label("Switch theme").rect(),
+                h.get_by_label("Settings").rect(),
+            ];
+            for pair in parts.windows(2) {
+                assert!(pair[0].right() <= pair[1].left(), "{theme:?} {parts:?}");
+                let off = (pair[0].center().y - pair[1].center().y).abs();
+                assert!(off < 2.0, "{theme:?} {parts:?}");
+            }
+            assert!(filled(&h, parts[0], r.primary_container), "{theme:?} logo");
+            assert!(filled(&h, parts[4], r.tertiary_container), "{theme:?} keys");
+        }
+    }
+
+    #[test]
+    fn the_bar_fits_the_smallest_window() {
+        let f = fixture();
+        let h = at(&f, egui::Theme::Dark, 640.0);
+        let menu = h.get_by_label(super::MENU_NAME).rect();
+        let search = h.get_by_label("Search").rect();
+        let keys = h.get_by_label_contains("Keys ready:").rect();
+        let settings = h.get_by_label("Settings").rect();
+        assert!(menu.right() <= search.left() && search.right() <= keys.left());
+        assert!(search.width() >= 80.0, "{search:?}");
+        assert!(settings.right() <= 640.0, "{settings:?}");
+    }
+
+    #[test]
+    fn the_theme_button_switches_and_settings_opens_the_menu() {
+        let f = fixture();
+        for theme in THEMES {
+            let mut h = at(&f, theme, 1280.0);
+            h.get_by_label("Switch theme").click();
+            h.run();
+            assert_ne!(h.ctx.theme(), theme);
+            assert_eq!(h.state().theme, h.ctx.theme().into());
+            // open, close and open again: the toggle and the popup's own closing agree
+            for open in [true, false, true] {
+                h.get_by_label("Settings").click();
+                h.run();
+                assert_eq!(h.state().menu_open, open);
+            }
+            h.get_by_label_contains("Keys and seeds").click();
+            h.run();
+            assert_eq!(h.state().sheet, Some(Sheet::Keys));
+        }
     }
 }

@@ -2,31 +2,29 @@
 
 use eframe::egui::{self, Ui};
 
-use super::{list, palette};
+use super::list;
+use crate::icons::Icon;
 use crate::state::GuiState;
+use crate::widgets;
 use citrustool::front::actions::QuickAction;
 
-/// The width of the "Change…" button.
-const CHANGE_WIDTH: f32 = 76.0;
-
-/// The folder path (muted, mono, shortened at the start when not being edited) and "Change…".
+/// The library's title, the folder path (mono, shortened at the start when not being edited)
+/// and the button that opens another folder.
 fn header(ui: &mut Ui, state: &mut GuiState) {
-    let p = palette(ui);
+    let t = crate::look::of(ui);
+    let r = &t.roles;
     ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("Library")
+                .font(t.type_scale.title_medium.font())
+                .color(r.on_surface),
+        );
+    });
+    ui.horizontal(|ui| {
+        let height = t.size.button;
         let spacing = ui.spacing().item_spacing.x;
-        // the button's real width: its text and padding can exceed the minimum, and a field sized
-        // for the minimum would push the whole panel wider with every frame
-        let text = ui
-            .painter()
-            .layout_no_wrap(
-                "Change\u{2026}".to_string(),
-                egui::TextStyle::Button.resolve(ui.style()),
-                egui::Color32::WHITE,
-            )
-            .size()
-            .x;
-        let change_width = CHANGE_WIDTH.max(text + 2.0 * ui.spacing().button_padding.x);
-        let width = (ui.available_width() - change_width - spacing).max(60.0);
+        let width = (ui.available_width() - t.size.button - spacing).max(60.0);
         let font = egui::TextStyle::Monospace.resolve(ui.style());
         let id = egui::Id::unique("library_folder_path");
         let editing_key = id.with("editing");
@@ -38,7 +36,9 @@ fn header(ui: &mut Ui, state: &mut GuiState) {
                 egui::TextEdit::singleline(&mut state.path_input)
                     .id(id)
                     .font(font)
-                    .text_color(p.on_surface_variant)
+                    .text_color(r.on_surface)
+                    .min_size(egui::vec2(0.0, height))
+                    .align(egui::Align2::LEFT_CENTER)
                     .desired_width(width),
             ));
             field.widget_info(|| {
@@ -53,19 +53,22 @@ fn header(ui: &mut Ui, state: &mut GuiState) {
         } else {
             // the shortened path is only painted; the edit field always holds the full path
             let full = state.listing.dir.display().to_string();
-            let shown = shorten_start(ui, &full, &font, width - 16.0);
+            let shown = shorten_start(ui, &full, &font, width - 24.0);
             let (rect, label) =
-                ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::click());
+                ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
             label.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, "Folder path")
             });
-            ui.painter().rect_filled(rect, 6, p.container_high);
+            let round = egui::CornerRadius::same(t.radius.full);
+            ui.painter()
+                .rect_filled(rect, round, r.surface_container_high);
+            super::paint_state_layer(ui, &label, r.on_surface, round);
             ui.painter().text(
-                egui::pos2(rect.left() + 8.0, rect.center().y),
+                egui::pos2(rect.left() + 12.0, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 shown,
                 font,
-                p.on_surface_variant,
+                r.on_surface_variant,
             );
             let reached = ui.memory(|m| m.has_focus(label.id));
             if label.clicked() || reached {
@@ -77,11 +80,12 @@ fn header(ui: &mut Ui, state: &mut GuiState) {
             label.on_hover_text(state.listing.dir.display().to_string());
         }
         let change = ui
-            .add(egui::Button::new("Change…").min_size(egui::vec2(change_width, 0.0)))
+            .add(widgets::icon_button(
+                &t,
+                Icon::CreateNewFolder,
+                "Open folder",
+            ))
             .on_hover_text("Open folder");
-        change.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, "Open folder")
-        });
         if change.clicked()
             && let Some(dir) = rfd::FileDialog::new()
                 .set_directory(&state.listing.dir)
@@ -129,194 +133,23 @@ pub(super) fn sidebar(ui: &mut Ui, state: &mut GuiState) {
     list::folder_list(ui, state);
 }
 
-/// The outline icon of `action` in `rect`, drawn in `colour`: simple strokes in the spirit of
-/// Material's outlined icons, so no icon font is needed.
-pub(super) fn icon(
-    action: QuickAction,
-    rect: egui::Rect,
-    colour: egui::Color32,
-) -> Vec<egui::Shape> {
-    let stroke = egui::Stroke::new(1.5, colour);
-    let c = rect.center();
-    let at = |x: f32, y: f32| c + egui::vec2(x, y) * (rect.width() / 16.0);
-    let line = |points: Vec<egui::Pos2>| egui::Shape::line(points, stroke);
-    let closed = |points: Vec<egui::Pos2>| egui::Shape::closed_line(points, stroke);
-    let r = rect.width() / 16.0;
+/// The symbol of `action`.
+pub(super) fn icon(action: QuickAction) -> Icon {
     match action {
-        // a box with an arrow leaving it
-        QuickAction::Unpack => vec![
-            closed(vec![
-                at(-6.0, -1.0),
-                at(6.0, -1.0),
-                at(6.0, 6.0),
-                at(-6.0, 6.0),
-            ]),
-            line(vec![at(0.0, 3.0), at(0.0, -7.0)]),
-            line(vec![at(-3.0, -4.0), at(0.0, -7.0), at(3.0, -4.0)]),
-        ],
-        // arrows apart: the code grows back to its size
-        QuickAction::Decompress => vec![
-            line(vec![at(-7.0, 0.0), at(7.0, 0.0)]),
-            line(vec![at(-4.0, -3.0), at(-7.0, 0.0), at(-4.0, 3.0)]),
-            line(vec![at(4.0, -3.0), at(7.0, 0.0), at(4.0, 3.0)]),
-        ],
-        // an i in a circle
-        QuickAction::Info => vec![
-            egui::Shape::circle_stroke(c, 7.0 * r, stroke),
-            line(vec![at(0.0, -1.0), at(0.0, 4.0)]),
-            egui::Shape::circle_filled(at(0.0, -3.8), 1.0 * r, colour),
-        ],
-        // a shield with a check
-        QuickAction::Verify => vec![
-            closed(vec![
-                at(0.0, -7.0),
-                at(6.0, -4.5),
-                at(5.0, 2.5),
-                at(0.0, 7.0),
-                at(-5.0, 2.5),
-                at(-6.0, -4.5),
-            ]),
-            line(vec![at(-2.8, 0.0), at(-0.6, 2.4), at(3.0, -2.0)]),
-        ],
-        // a paper plane
-        QuickAction::Send => vec![
-            closed(vec![
-                at(-7.0, -1.0),
-                at(7.0, -6.0),
-                at(2.0, 7.0),
-                at(-1.0, 1.5),
-            ]),
-            line(vec![at(-1.0, 1.5), at(7.0, -6.0)]),
-        ],
-        // </>
-        QuickAction::Elf => vec![
-            line(vec![at(-3.5, -5.0), at(-7.0, 0.0), at(-3.5, 5.0)]),
-            line(vec![at(3.5, -5.0), at(7.0, 0.0), at(3.5, 5.0)]),
-            line(vec![at(1.5, -6.0), at(-1.5, 6.0)]),
-        ],
-        // a hammer
-        QuickAction::Build => vec![
-            closed(vec![
-                at(-6.0, -6.0),
-                at(2.0, -6.0),
-                at(2.0, -2.0),
-                at(-6.0, -2.0),
-            ]),
-            line(vec![at(-2.0, -2.0), at(-2.0, 7.0)]),
-            line(vec![at(2.0, -4.0), at(5.0, -4.0)]),
-        ],
-        // stacked layers
-        QuickAction::Mod => vec![
-            closed(vec![
-                at(0.0, -7.0),
-                at(7.0, -3.5),
-                at(0.0, 0.0),
-                at(-7.0, -3.5),
-            ]),
-            line(vec![at(-7.0, 0.5), at(0.0, 4.0), at(7.0, 0.5)]),
-            line(vec![at(-7.0, 4.0), at(0.0, 7.5), at(7.0, 4.0)]),
-        ],
-        // a folder
-        QuickAction::Files => vec![closed(vec![
-            at(-7.0, -5.0),
-            at(-2.0, -5.0),
-            at(0.0, -3.0),
-            at(7.0, -3.0),
-            at(7.0, 6.0),
-            at(-7.0, 6.0),
-        ])],
-        // lines of text in a speech bubble
-        QuickAction::Text => vec![
-            closed(vec![
-                at(-7.0, -6.0),
-                at(7.0, -6.0),
-                at(7.0, 3.0),
-                at(-1.0, 3.0),
-                at(-5.0, 7.0),
-                at(-5.0, 3.0),
-                at(-7.0, 3.0),
-            ]),
-            line(vec![at(-4.0, -3.0), at(4.0, -3.0)]),
-            line(vec![at(-4.0, 0.0), at(2.0, 0.0)]),
-        ],
-        // a picture: a frame, a hill and the sun
-        QuickAction::Textures => vec![
-            closed(vec![
-                at(-7.0, -6.0),
-                at(7.0, -6.0),
-                at(7.0, 6.0),
-                at(-7.0, 6.0),
-            ]),
-            line(vec![
-                at(-7.0, 4.0),
-                at(-2.0, -1.0),
-                at(2.0, 3.0),
-                at(4.0, 1.0),
-                at(7.0, 4.0),
-            ]),
-            closed(vec![
-                at(2.0, -4.0),
-                at(4.0, -4.0),
-                at(4.0, -2.0),
-                at(2.0, -2.0),
-            ]),
-        ],
-        // a box with a lid and a label: an archive of numbered entries
-        QuickAction::Archives => vec![
-            closed(vec![
-                at(-7.0, -6.0),
-                at(7.0, -6.0),
-                at(7.0, -2.0),
-                at(-7.0, -2.0),
-            ]),
-            closed(vec![
-                at(-6.0, -2.0),
-                at(6.0, -2.0),
-                at(6.0, 6.0),
-                at(-6.0, 6.0),
-            ]),
-            line(vec![at(-2.0, 1.0), at(2.0, 1.0)]),
-        ],
-        // a cube
-        QuickAction::Models => vec![
-            closed(vec![
-                at(-5.0, -3.0),
-                at(0.0, -6.0),
-                at(5.0, -3.0),
-                at(5.0, 3.0),
-                at(0.0, 6.0),
-                at(-5.0, 3.0),
-            ]),
-            line(vec![at(-5.0, -3.0), at(0.0, 0.0), at(5.0, -3.0)]),
-            line(vec![at(0.0, 0.0), at(0.0, 6.0)]),
-        ],
-        // a speaker and a sound wave
-        QuickAction::Audio => vec![
-            closed(vec![
-                at(-7.0, -2.0),
-                at(-4.0, -2.0),
-                at(0.0, -6.0),
-                at(0.0, 6.0),
-                at(-4.0, 2.0),
-                at(-7.0, 2.0),
-            ]),
-            line(vec![
-                at(3.0, -3.0),
-                at(4.0, -1.0),
-                at(4.0, 1.0),
-                at(3.0, 3.0),
-            ]),
-            line(vec![
-                at(5.5, -5.5),
-                at(7.0, -2.0),
-                at(7.0, 2.0),
-                at(5.5, 5.5),
-            ]),
-        ],
-        // a plus
-        QuickAction::New => vec![
-            line(vec![at(0.0, -6.0), at(0.0, 6.0)]),
-            line(vec![at(-6.0, 0.0), at(6.0, 0.0)]),
-        ],
+        QuickAction::Unpack => Icon::Unarchive,
+        QuickAction::Decompress => Icon::ArrowRange,
+        QuickAction::Info => Icon::Info,
+        QuickAction::Verify => Icon::VerifiedUser,
+        QuickAction::Send => Icon::Send,
+        QuickAction::Elf => Icon::Code,
+        QuickAction::Build => Icon::Hardware,
+        QuickAction::Mod => Icon::Layers,
+        QuickAction::Files => Icon::Folder,
+        QuickAction::Text => Icon::Chat,
+        QuickAction::Textures => Icon::Image,
+        QuickAction::Archives => Icon::Inventory2,
+        QuickAction::Models => Icon::DeployedCode,
+        QuickAction::Audio => Icon::VolumeUp,
+        QuickAction::New => Icon::Add,
     }
 }

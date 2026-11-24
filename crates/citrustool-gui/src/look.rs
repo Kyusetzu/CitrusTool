@@ -101,6 +101,7 @@ impl TypeRole {
 /// The Material 3 type scale with body at 14 px; titles and labels take the medium face.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TypeScale {
+    pub headline_medium: TypeRole,
     pub headline_small: TypeRole,
     pub title_large: TypeRole,
     pub title_medium: TypeRole,
@@ -144,6 +145,7 @@ pub const SIZE: Size = Size {
 pub const TYPE_SCALE: TypeScale = {
     use Weight::{Medium, Regular};
     TypeScale {
+        headline_medium: TypeRole::new(28.0, Regular),
         headline_small: TypeRole::new(24.0, Regular),
         title_large: TypeRole::new(22.0, Medium),
         title_medium: TypeRole::new(16.0, Medium),
@@ -329,6 +331,7 @@ mod tests {
         );
         let t = TYPE_SCALE;
         let sizes = [
+            t.headline_medium,
             t.headline_small,
             t.title_large,
             t.title_medium,
@@ -343,7 +346,9 @@ mod tests {
         .map(|r| r.size);
         assert_eq!(
             sizes,
-            [24.0, 22.0, 16.0, 14.0, 14.0, 12.0, 11.0, 16.0, 14.0, 12.0]
+            [
+                28.0, 24.0, 22.0, 16.0, 14.0, 14.0, 12.0, 11.0, 16.0, 14.0, 12.0
+            ]
         );
         for title in [
             t.title_large,

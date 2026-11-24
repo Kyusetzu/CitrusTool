@@ -48,8 +48,8 @@ pub const FOLDER_SHARE: f32 = 0.34;
 /// The room the Browse… button and its gap take beside the output field.
 const BROWSE_WIDTH: f32 = 105.0;
 
-/// The logo's edge length at the start of the top bar, about a button's height.
-const LOGO_SIZE: f32 = 28.0;
+/// The logo's edge length on its button at the start of the top bar.
+const LOGO_SIZE: f32 = 32.0;
 
 /// A fully rounded corner, for buttons and list rows.
 const PILL: CornerRadius = CornerRadius::same(255);
@@ -240,14 +240,20 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
         bottom: half,
     };
     // the bars lie on the surface itself; the panes are cards
-    let bar = Frame::new().inner_margin(Margin::symmetric(16, 10));
+    let bar = Frame::new().inner_margin(Margin {
+        left: 0,
+        right: 4,
+        top: 0,
+        bottom: 0,
+    });
+    let status = Frame::new().inner_margin(Margin::symmetric(16, 0));
     egui::Panel::top("top")
         .show_separator_line(false)
         .frame(bar.outer_margin(top))
         .show(ui, |ui| topbar::top_bar(ui, state));
     egui::Panel::bottom("bottom")
         .show_separator_line(false)
-        .frame(bar.outer_margin(bottom))
+        .frame(status.outer_margin(bottom))
         .show(ui, |ui| bottom_bar(ui, state));
     let widest = (ui.available_width() * FOLDER_SHARE).max(200.0);
     let side = pane(&t).outer_margin(left);
@@ -276,18 +282,26 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
                 .resizable(true)
                 .size_range(200.0..=widest)
                 .default_size(300.0_f32.min(widest))
-                .frame(side)
+                .frame(side.inner_margin(Margin::same(12)))
                 .show(ui, |ui| sidebar::sidebar(ui, state));
             explain::remember_width(ui, "folder", folder.response.rect.width());
         }
     }
     let explanation = if explain {
-        let right = pane(&t).outer_margin(Margin {
-            left: half,
-            right: edge,
-            top: half,
-            bottom: half,
-        });
+        let right = pane(&t)
+            .fill(t.roles.tertiary_container)
+            .inner_margin(Margin {
+                left: 20,
+                right: 12,
+                top: 12,
+                bottom: 20,
+            })
+            .outer_margin(Margin {
+                left: half,
+                right: edge,
+                top: half,
+                bottom: half,
+            });
         let column = egui::Panel::right("explanation")
             .show_separator_line(false)
             .resizable(true)
@@ -305,9 +319,14 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
     } else {
         None
     };
-    let middle = pane(&t)
-        .outer_margin(central)
-        .inner_margin(Margin::symmetric(24, 16));
+    // the path's header and steps are cards of their own on the surface
+    let middle = if file_view.is_none() && editor::shows_path(state) {
+        Frame::new().outer_margin(central)
+    } else {
+        pane(&t)
+            .outer_margin(central)
+            .inner_margin(Margin::symmetric(24, 16))
+    };
     egui::CentralPanel::default().frame(middle).show(ui, |ui| {
         if file_view.is_some() {
             filebar::bar(ui, state);
@@ -565,9 +584,11 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
 
 /// The running action with Cancel, the last status, or the keys that drive the workbench.
 fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
-    let p = palette(ui);
+    let t = crate::look::of(ui);
+    let r = &t.roles;
     ui.horizontal(|ui| {
-        ui.set_min_height(ui.spacing().interact_size.y);
+        // Cancel's height, so the bar keeps its own while an action starts and ends
+        ui.set_min_height(t.size.button);
         if let Some((what, elapsed)) = state.running() {
             ui.spinner();
             let closing = if state.is_closing() {
@@ -583,13 +604,13 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
                 "{what} … {}s{progress}{closing}",
                 elapsed.as_secs()
             ));
-            if ui.add(outlined(&p, "Cancel")).clicked() {
+            if ui.add(crate::widgets::outlined(&t, "Cancel")).clicked() {
                 state.cancel();
             }
         } else if let Some(status) = &state.status {
             let (text, colour) = match status {
-                Status::Info(text) => (text, p.on_surface_variant),
-                Status::Error(text) => (text, p.error),
+                Status::Info(text) => (text, r.on_surface_variant),
+                Status::Error(text) => (text, r.error),
             };
             ui.add(egui::Label::new(RichText::new(text).color(colour)).truncate());
         } else {
@@ -600,7 +621,9 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
                 .map(|action| format!("{} {}", action.key(), action.label()))
                 .collect();
             keys.extend(["S menu", "K key details", "? shortcuts"].map(String::from));
-            ui.label(RichText::new(keys.join(", ")).color(p.on_surface_variant));
+            let text = RichText::new(keys.join(", ")).color(r.on_surface_variant);
+            // cut short in a narrow window, with the whole of it on hover
+            ui.add(egui::Label::new(text).truncate());
         }
     });
 }
@@ -985,12 +1008,21 @@ pub(crate) mod tests {
     }
 
     /// `state` in a 1440 x 900 GPU harness in `theme` with the seed `seed`.
-    fn gpu(mut state: GuiState, theme: egui::Theme, seed: usize) -> Harness<'static, GuiState> {
+    fn gpu(state: GuiState, theme: egui::Theme, seed: usize) -> Harness<'static, GuiState> {
+        gpu_sized(state, theme, seed, eframe::egui::vec2(1440.0, 900.0))
+    }
+
+    fn gpu_sized(
+        mut state: GuiState,
+        theme: egui::Theme,
+        seed: usize,
+        size: egui::Vec2,
+    ) -> Harness<'static, GuiState> {
         state.theme = theme.into();
         state.seed = seed;
         let colour = state.seed_colour();
         let mut h = Harness::builder()
-            .with_size(eframe::egui::vec2(1440.0, 900.0))
+            .with_size(size)
             .with_step_dt(0.25)
             .wgpu()
             .with_context_setup(move |ctx| {
@@ -1055,6 +1087,57 @@ pub(crate) mod tests {
                 super::model::tests::open_file(&mut h);
                 h.run();
                 save(&mut h, "model");
+            }
+        }
+    }
+
+    /// The frame (top bar, library, path, explanation, menu) in light and dark for Lime and
+    /// Lemon, and in narrow windows, as PNGs into `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand
+    /// with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_frame() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        for (seed, seed_name) in [(0, "lime"), (2, "lemon")] {
+            for (theme, theme_name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")]
+            {
+                // a project with one change, its files read
+                let shot = |view: &str, name: &str, explain: bool, size: [f32; 2], act: &str| {
+                    let f = fixture();
+                    let project = f.dir.path().join("project");
+                    let file = "0000/romfs/a.txt";
+                    std::fs::write(project.join(file), b"edited").unwrap();
+                    let original = project
+                        .join(citrustool_texture::project::ORIGINALS)
+                        .join(file);
+                    std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+                    std::fs::write(original, b"as unpacked").unwrap();
+                    let mut state = state_at(&f, name);
+                    state.settings.explain_steps = explain;
+                    if name == "project/" {
+                        state.sync_form();
+                        state.load_files();
+                        state.tick();
+                        state.status = None;
+                    }
+                    let mut h = gpu_sized(state, theme, seed, size.into());
+                    if !act.is_empty() {
+                        h.get_by_label(act).click();
+                        h.run();
+                    }
+                    h.render()
+                        .unwrap()
+                        .save(dir.join(format!("{seed_name}-{theme_name}-{view}.png")))
+                        .unwrap();
+                };
+                let wide = [1280.0, 800.0];
+                shot("path", "project/", true, wide, "");
+                shot("build", "project/", true, [1440.0, 900.0], "Build (B)");
+                shot("game", "game.cia", false, wide, "");
+                shot("menu", "notes.txt", true, wide, "Settings");
+                shot("start", "..", true, wide, "");
+                shot("narrow", "project/", true, [1024.0, 700.0], "");
+                shot("smallest", "project/", true, [640.0, 700.0], "");
             }
         }
     }
@@ -1166,7 +1249,8 @@ pub(crate) mod tests {
         state.settings.explain_steps = true;
         let h = themed(state, egui::Theme::Light);
         assert!(h.query_by_label("An unpacked project").is_some());
-        assert_eq!(panes(&h).len(), 3);
+        // the library; the column is on the tertiary container, the path on the surface
+        assert_eq!(panes(&h).len(), 1);
         for folded in [false, true] {
             let mut state = state_at(&f, "project/");
             state.sync_form();
@@ -1253,7 +1337,7 @@ pub(crate) mod tests {
         let f = fixture();
         let mut h = themed(state_at(&f, "project/"), egui::Theme::Light);
         let lime = crate::look::tokens(crate::look::DEFAULT_SEED, egui::Theme::Light).roles;
-        assert_eq!(panes(&h).len(), 2);
+        assert_eq!(panes(&h).len(), 1);
         // a new seed: the very next frame draws its roles and none of the old seed's
         h.state_mut().set_seed(2);
         h.step();
@@ -3287,16 +3371,18 @@ pub(crate) mod tests {
     #[test]
     fn every_quick_action_has_an_icon() {
         use citrustool::front::actions::QuickAction::*;
+        let mut seen = Vec::new();
         for action in [
-            Unpack, Info, Verify, Send, Elf, Build, Mod, Files, New, Decompress,
+            Unpack, Info, Verify, Send, Elf, Build, Mod, Files, New, Decompress, Text, Textures,
+            Audio, Models, Archives,
         ] {
-            let shapes = sidebar::icon(
-                action,
-                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(16.0, 16.0)),
-                egui::Color32::GRAY,
-            );
-            assert!(!shapes.is_empty(), "{action:?}");
+            seen.push(sidebar::icon(action));
         }
+        // each its own symbol (`icons` checks that every symbol has a glyph)
+        let count = seen.len();
+        seen.sort_by_key(|i| i.name());
+        seen.dedup();
+        assert_eq!(seen.len(), count);
     }
 
     #[test]

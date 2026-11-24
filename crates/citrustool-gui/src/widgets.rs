@@ -104,6 +104,42 @@ fn paint_control(
     paint: Paint,
     enabled: bool,
 ) -> Color32 {
+    let content = paint_body(painter, t, response, rect, corner, paint, enabled);
+    if enabled && response.has_focus() {
+        focus_ring(painter, t, rect, corner);
+    }
+    content
+}
+
+/// [`paint_control`] with the focus ring just inside `rect`, for a full-width row of a scrolled
+/// list, whose edge would cut a ring outside.
+fn paint_row(
+    painter: &Painter,
+    t: &Tokens,
+    response: &Response,
+    rect: Rect,
+    corner: CornerRadius,
+    paint: Paint,
+    enabled: bool,
+) -> Color32 {
+    let content = paint_body(painter, t, response, rect, corner, paint, enabled);
+    if enabled && response.has_focus() {
+        let inner = rect.shrink(t.size.focus_ring + t.size.focus_gap);
+        focus_ring(painter, t, inner, corner);
+    }
+    content
+}
+
+/// A control's container, state layer and outline; returns the colour its content takes.
+fn paint_body(
+    painter: &Painter,
+    t: &Tokens,
+    response: &Response,
+    rect: Rect,
+    corner: CornerRadius,
+    paint: Paint,
+    enabled: bool,
+) -> Color32 {
     let paint = if enabled { paint } else { paint.disabled(t) };
     if let Some(container) = paint.container {
         painter.rect_filled(rect, corner, container);
@@ -120,14 +156,18 @@ fn paint_control(
     if let Some(outline) = paint.outline {
         painter.rect_stroke(rect, corner, Stroke::new(1.0, outline), StrokeKind::Inside);
     }
-    if enabled && response.has_focus() {
-        focus_ring(painter, t, rect, corner);
-    }
     paint.content
 }
 
 /// Draws `icon` centred at `at`.
-fn paint_icon(painter: &Painter, icon: Icon, filled: bool, at: egui::Pos2, size: f32, c: Color32) {
+pub(crate) fn paint_icon(
+    painter: &Painter,
+    icon: Icon,
+    filled: bool,
+    at: egui::Pos2,
+    size: f32,
+    c: Color32,
+) {
     let (family, ch) = icons::glyph(icon, filled);
     painter.text(
         at,
@@ -136,6 +176,37 @@ fn paint_icon(painter: &Painter, icon: Icon, filled: bool, at: egui::Pos2, size:
         FontId::new(size, family),
         c,
     );
+}
+
+/// `text` on one line, cut with an ellipsis at `width`.
+fn one_line(
+    painter: &Painter,
+    text: &str,
+    font: FontId,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    lines(painter, text, font, width, 1)
+}
+
+/// `text` on at most `rows` lines `width` wide, cut with an ellipsis.
+fn lines(
+    painter: &Painter,
+    text: &str,
+    font: FontId,
+    width: f32,
+    rows: usize,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job =
+        egui::text::LayoutJob::simple(text.to_string(), font, Color32::PLACEHOLDER, width.max(0.0));
+    job.break_on_newline = rows > 1;
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = rows == 1;
+    painter.layout_job(job)
+}
+
+/// The font of a shortcut letter at the end of a row or button.
+fn key_font(t: &Tokens) -> FontId {
+    FontId::monospace(t.type_scale.body_small.size)
 }
 
 /// A click sense for an enabled control, a hover sense for a disabled one.
@@ -165,6 +236,11 @@ pub struct Button<'t> {
     icon: Option<Icon>,
     enabled: bool,
     selected: bool,
+    name: Option<String>,
+    trailing: Option<String>,
+    full_width: bool,
+    container: Option<Color32>,
+    content: Option<Color32>,
 }
 
 impl<'t> Button<'t> {
@@ -176,7 +252,44 @@ impl<'t> Button<'t> {
             icon: None,
             enabled: true,
             selected: false,
+            name: None,
+            trailing: None,
+            full_width: false,
+            container: None,
+            content: None,
         }
+    }
+
+    /// What a screen reader says instead of the label.
+    pub fn name(mut self, name: &str) -> Self {
+        self.name = Some(name.to_string());
+        self
+    }
+
+    /// A shortcut letter at the end.
+    pub fn trailing(mut self, text: &str) -> Self {
+        self.trailing = Some(text.to_string());
+        self
+    }
+
+    /// As wide as the room, the label centred and cut short if it must be.
+    pub fn full_width(mut self) -> Self {
+        self.full_width = true;
+        self
+    }
+
+    /// On the container role `container`, with `content` drawn on it: a status chip, whose
+    /// symbol is filled.
+    pub fn on_container(mut self, container: Color32, content: Color32) -> Self {
+        self.container = Some(container);
+        self.content = Some(content);
+        self
+    }
+
+    /// Its content in `content`, for a button on a container other than a surface.
+    pub fn content(mut self, content: Color32) -> Self {
+        self.content = Some(content);
+        self
     }
 
     /// A symbol before the label (the icon button's own symbol).
@@ -279,48 +392,85 @@ impl Widget for Button<'_> {
             }
             Kind::FilterChip => Paint::new(None, r.on_surface_variant, Some(r.outline_variant)),
         };
+        let paint = Paint {
+            container: self.container.or(paint.container),
+            content: self.content.unwrap_or(paint.content),
+            outline: paint.outline.filter(|_| self.container.is_none()),
+        };
         // a chosen filter chip leads with a check
         let icon = match self.kind {
             Kind::FilterChip if self.selected => Some(Icon::Check),
             _ => self.icon,
         };
         let enabled = self.enabled && ui.is_enabled();
+        // a full-width button's label has its own room to be cut to
+        let pad = if self.full_width { 16.0 } else { pad };
+        let icon_w = icon.map_or(0.0, |_| icon_size + 8.0);
+        let key = self
+            .trailing
+            .as_ref()
+            .map(|k| one_line(ui.painter(), k, key_font(t), f32::INFINITY));
+        let key_w = key.as_ref().map_or(0.0, |k| k.size().x + 8.0);
+        let room = if self.full_width {
+            ui.available_width() - 2.0 * pad - icon_w - key_w
+        } else {
+            f32::INFINITY
+        };
         let galley = (self.kind != Kind::Icon).then(|| {
-            ui.painter()
-                .layout_no_wrap(self.label.clone(), font.font(), Color32::PLACEHOLDER)
+            let line = |font: FontId| one_line(ui.painter(), &self.label, font, room);
+            let galley = line(font.font());
+            // a large action that does not fit takes the other buttons' size, then a second line
+            if galley.elided && self.kind == Kind::Large {
+                let small = line(ts.label_large.font());
+                if small.elided {
+                    lines(ui.painter(), &self.label, ts.label_large.font(), room, 2)
+                } else {
+                    small
+                }
+            } else {
+                galley
+            }
         });
+        let text_w = galley.as_ref().map_or(0.0, |g| g.size().x);
         let width = match self.kind {
             Kind::Icon => t.size.button,
-            _ => {
-                let icon_w = icon.map_or(0.0, |_| icon_size + 8.0);
-                2.0 * pad + icon_w + galley.as_ref().map_or(0.0, |g| g.size().x)
-            }
+            _ if self.full_width => ui.available_width(),
+            _ => 2.0 * pad + icon_w + text_w + key_w,
         };
         let (rect, response) =
             ui.allocate_exact_size(vec2(width, height), sense(enabled, Sense::click()));
         let selectable = matches!(self.kind, Kind::FilterChip) || self.selected;
+        let name = self.name.as_ref().unwrap_or(&self.label);
         response.widget_info(|| {
             if selectable {
-                WidgetInfo::selected(Role::Button, enabled, self.selected, &self.label)
+                WidgetInfo::selected(Role::Button, enabled, self.selected, name)
             } else {
-                WidgetInfo::labeled(Role::Button, enabled, &self.label)
+                WidgetInfo::labeled(Role::Button, enabled, name)
             }
         });
         if ui.is_rect_visible(rect) {
             let painter = painter_for(ui);
             let content = paint_control(&painter, t, &response, rect, corner, paint, enabled);
             let mut x = rect.left() + pad;
+            if self.full_width {
+                x += ((room - text_w) / 2.0).max(0.0);
+            }
             if let Some(icon) = icon {
                 let at = match self.kind {
                     Kind::Icon => rect.center(),
                     _ => pos2(x + icon_size / 2.0, rect.center().y),
                 };
-                paint_icon(&painter, icon, self.selected, at, icon_size, content);
+                let filled = self.selected || self.container.is_some();
+                paint_icon(&painter, icon, filled, at, icon_size, content);
                 x += icon_size + 8.0;
             }
             if let Some(galley) = galley {
                 let y = rect.center().y - galley.size().y / 2.0;
                 painter.galley(pos2(x, y), galley, content);
+            }
+            if let Some(key) = key {
+                let y = rect.center().y - key.size().y / 2.0;
+                painter.galley(pos2(rect.right() - pad - key.size().x, y), key, content);
             }
         }
         response
@@ -585,6 +735,20 @@ pub fn search_pill(
     hint: &str,
     shortcut: Option<&str>,
 ) -> Response {
+    named_search_pill(ui, t, text, hint, shortcut, None, hint).inner
+}
+
+/// [`search_pill`] with the text field's `id` and the `name` a screen reader says. Returns the
+/// field inside the pill's own response.
+pub fn named_search_pill(
+    ui: &mut Ui,
+    t: &Tokens,
+    text: &mut String,
+    hint: &str,
+    shortcut: Option<&str>,
+    id: Option<egui::Id>,
+    name: &str,
+) -> egui::InnerResponse<Response> {
     let r = &t.roles;
     let enabled = ui.is_enabled();
     let full = CornerRadius::same(t.radius.full);
@@ -594,6 +758,13 @@ pub fn search_pill(
     let painter = painter_for(ui);
     let behind = painter.add(egui::Shape::Noop);
     let height = t.size.search;
+    // a press anywhere on the pill goes to its field; it takes no place in the Tab order itself
+    let whole = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), height));
+    let press = ui.interact(
+        whole,
+        ui.scope_id().with(("search-pill", name)),
+        Sense::CLICK,
+    );
     let inner = ui.allocate_ui_with_layout(
         vec2(ui.available_width(), height),
         egui::Layout::left_to_right(egui::Align::Center),
@@ -620,18 +791,20 @@ pub fn search_pill(
             let badge_w = badge.as_ref().map_or(0.0, |g| g.size().x + 16.0 + 8.0);
             let field_w = (ui.available_width() - badge_w - 8.0).max(40.0);
             let font = t.type_scale.body_large.font();
+            let id = id.unwrap_or_else(|| ui.scope_id().with(("search-field", name)));
             let response = ui.add(crate::ui::text_input(
                 egui::TextEdit::singleline(text)
+                    .id(id)
                     .frame(egui::Frame::NONE)
                     .font(font)
+                    .align(Align2::LEFT_CENTER)
                     .text_color(text_colour)
                     .hint_text(egui::RichText::new(hint).color(paint.content))
                     .desired_width(field_w),
             ));
             let response = response.on_hover_cursor(egui::CursorIcon::Text);
-            // a screen reader names the field by its hint
             ui.ctx()
-                .accesskit_node_builder(response.id, |node| node.set_label(hint));
+                .accesskit_node_builder(response.id, |node| node.set_label(name));
             if let Some(galley) = badge {
                 let size = galley.size() + vec2(16.0, 8.0);
                 let (rect, badge_response) = ui.allocate_exact_size(size, Sense::hover());
@@ -650,12 +823,15 @@ pub fn search_pill(
     );
     let pill = inner.response.rect;
     let response = inner.inner;
+    if press.clicked() && enabled {
+        response.request_focus();
+    }
     let mut shapes = vec![egui::Shape::rect_filled(
         pill,
         full,
         paint.container.unwrap_or(Color32::TRANSPARENT),
     )];
-    if enabled && response.hovered() {
+    if enabled && (response.hovered() || press.hovered()) {
         shapes.push(egui::Shape::rect_filled(
             pill,
             full,
@@ -666,7 +842,7 @@ pub fn search_pill(
     if enabled && response.has_focus() && !focused_by_pointer(ui, &response) {
         focus_ring(&painter, t, pill, full);
     }
-    response
+    egui::InnerResponse::new(response, inner.response)
 }
 
 /// Whether `response` (a text field, which takes the focus on a click) got its focus from a
@@ -686,7 +862,12 @@ pub struct ListRow<'t> {
     t: &'t Tokens,
     headline: String,
     supporting: Option<String>,
+    supporting_colour: Option<Color32>,
     icon: Option<Icon>,
+    tile: Option<(Color32, Color32)>,
+    trailing: Option<String>,
+    name: Option<String>,
+    role: Role,
     selected: bool,
     enabled: bool,
 }
@@ -697,7 +878,12 @@ pub fn list_row<'t>(t: &'t Tokens, headline: &str) -> ListRow<'t> {
         t,
         headline: headline.to_string(),
         supporting: None,
+        supporting_colour: None,
         icon: None,
+        tile: None,
+        trailing: None,
+        name: None,
+        role: Role::Button,
         selected: false,
         enabled: true,
     }
@@ -710,9 +896,40 @@ impl ListRow<'_> {
         self
     }
 
+    /// The second line's colour while the row is not selected.
+    pub fn supporting_colour(mut self, colour: Color32) -> Self {
+        self.supporting_colour = Some(colour);
+        self
+    }
+
     /// A leading symbol.
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    /// The leading symbol on a 40 px tile of `fill`, drawn in `on`. A row with a tile is always
+    /// as high as one with a second line.
+    pub fn tile(mut self, fill: Color32, on: Color32) -> Self {
+        self.tile = Some((fill, on));
+        self
+    }
+
+    /// A value or shortcut letter at the end.
+    pub fn trailing(mut self, text: &str) -> Self {
+        self.trailing = Some(text.to_string());
+        self
+    }
+
+    /// What a screen reader says instead of the headline.
+    pub fn name(mut self, name: &str) -> Self {
+        self.name = Some(name.to_string());
+        self
+    }
+
+    /// What the row is to a screen reader (a button unless said otherwise).
+    pub fn role(mut self, role: Role) -> Self {
+        self.role = role;
         self
     }
 
@@ -732,7 +949,8 @@ impl Widget for ListRow<'_> {
         let (t, r) = (self.t, &self.t.roles);
         let enabled = self.enabled && ui.is_enabled();
         let ts = &t.type_scale;
-        let height = if self.supporting.is_some() {
+        let tall = self.supporting.is_some() || self.tile.is_some();
+        let height = if tall {
             t.size.list_row
         } else {
             t.size.list_row_one_line
@@ -741,9 +959,8 @@ impl Widget for ListRow<'_> {
             vec2(ui.available_width(), height),
             sense(enabled, Sense::click()),
         );
-        response.widget_info(|| {
-            WidgetInfo::selected(Role::Button, enabled, self.selected, &self.headline)
-        });
+        let name = self.name.as_ref().unwrap_or(&self.headline);
+        response.widget_info(|| WidgetInfo::selected(self.role, enabled, self.selected, name));
         if ui.is_rect_visible(rect) {
             let painter = painter_for(ui);
             let paint = if self.selected {
@@ -752,39 +969,74 @@ impl Widget for ListRow<'_> {
                 Paint::new(None, r.on_surface, None)
             };
             let full = CornerRadius::same(t.radius.full);
-            let content = paint_control(&painter, t, &response, rect, full, paint, enabled);
-            let supporting_colour = match (enabled, self.selected) {
+            let content = paint_row(&painter, t, &response, rect, full, paint, enabled);
+            let quiet = match (enabled, self.selected) {
                 (false, _) => content,
                 (true, true) => r.on_secondary_container,
                 (true, false) => r.on_surface_variant,
             };
-            let mut x = rect.left() + 16.0;
+            // a tile or a symbol leaves the round end less room than bare text does
+            let mut x = rect.left()
+                + match (self.icon, self.tile) {
+                    (Some(_), Some(_)) => 12.0,
+                    (Some(_), None) => 10.0,
+                    (None, _) => 16.0,
+                };
             if let Some(icon) = self.icon {
-                let at = pos2(x + t.size.icon / 2.0, rect.center().y);
-                paint_icon(&painter, icon, self.selected, at, t.size.icon, content);
-                x += t.size.icon + 12.0;
+                let filled = self.selected;
+                let slot = match self.tile {
+                    Some((fill, on)) => {
+                        let tile = Rect::from_min_size(
+                            pos2(x, rect.center().y - TILE / 2.0),
+                            Vec2::splat(TILE),
+                        );
+                        painter.rect_filled(tile, TILE_CORNER, fill);
+                        let ink = if enabled { on } else { content };
+                        paint_icon(&painter, icon, filled, tile.center(), ROW_ICON, ink);
+                        TILE
+                    }
+                    None => {
+                        let at = pos2(x + ROW_ICON / 2.0, rect.center().y);
+                        let ink = if self.selected { content } else { quiet };
+                        paint_icon(&painter, icon, filled, at, ROW_ICON, ink);
+                        ROW_ICON
+                    }
+                };
+                x += slot + if self.tile.is_some() { 12.0 } else { 8.0 };
             }
-            let room = (rect.right() - 16.0 - x).max(0.0);
-            let line = |text: &str, font: FontId| {
-                let mut job = egui::text::LayoutJob::simple_singleline(
-                    text.to_string(),
-                    font,
-                    Color32::PLACEHOLDER,
-                );
-                job.wrap.max_width = room;
-                job.wrap.max_rows = 1;
-                job.wrap.break_anywhere = true;
-                ui.fonts_mut(|f| f.layout_job(job))
+            let mut right = rect.right() - 12.0;
+            if let Some(trailing) = &self.trailing {
+                // one letter is a key and takes the monospace face
+                let font = if trailing.chars().count() == 1 {
+                    key_font(t)
+                } else {
+                    ts.body_medium.font()
+                };
+                let galley = one_line(&painter, trailing, font, (right - x) / 2.0);
+                right -= galley.size().x;
+                let y = rect.center().y - galley.size().y / 2.0;
+                painter.galley(pos2(right, y), galley, quiet);
+                right -= 8.0;
+            }
+            let room = right - x;
+            let head_font = if self.tile.is_some() {
+                ts.title_small.font()
+            } else {
+                ts.body_medium.font()
             };
-            let head = line(&self.headline, ts.body_large.font());
+            let head = one_line(&painter, &self.headline, head_font, room);
             match &self.supporting {
                 Some(supporting) => {
-                    let sub = line(supporting, ts.body_medium.font());
+                    let sub = one_line(&painter, supporting, ts.body_small.font(), room);
                     let total = head.size().y + sub.size().y;
                     let top = rect.center().y - total / 2.0;
                     let below = top + head.size().y;
+                    let colour = self
+                        .supporting_colour
+                        .filter(|_| enabled && !self.selected)
+                        .unwrap_or(quiet);
                     painter.galley(pos2(x, top), head, content);
-                    painter.galley(pos2(x, below), sub, supporting_colour);
+                    painter.galley(pos2(x, below), sub, colour);
                 }
                 None => {
                     let y = rect.center().y - head.size().y / 2.0;
@@ -794,6 +1046,92 @@ impl Widget for ListRow<'_> {
         }
         response
     }
+}
+
+/// The tile of a list row, its corner and the symbol of a row.
+const TILE: f32 = 40.0;
+const TILE_CORNER: u8 = 12;
+const ROW_ICON: f32 = 20.0;
+
+/// One of several exclusive choices as an outlined card with a headline, `explain` under it
+/// (both wrapped, never cut) and a shortcut letter; the chosen one is on the secondary container with
+/// a check, as a segmented button's segment. `name` is what a screen reader says.
+pub fn choice_card(
+    ui: &mut Ui,
+    t: &Tokens,
+    headline: &str,
+    explain: Option<&str>,
+    key: Option<&str>,
+    selected: bool,
+    name: &str,
+) -> Response {
+    let r = &t.roles;
+    let ts = &t.type_scale;
+    let enabled = ui.is_enabled();
+    let width = ui.available_width();
+    let pad = 16.0;
+    let key = key.map(|k| one_line(ui.painter(), k, key_font(t), f32::INFINITY));
+    let key_w = key.as_ref().map_or(0.0, |k| k.size().x + 8.0);
+    let check_w = if selected {
+        t.size.icon_small + 8.0
+    } else {
+        0.0
+    };
+    let room = width - 2.0 * pad - key_w - check_w;
+    let head = ui.painter().layout(
+        headline.to_string(),
+        ts.title_small.font(),
+        Color32::PLACEHOLDER,
+        room,
+    );
+    let body = explain.map(|text| {
+        ui.painter().layout(
+            text.to_string(),
+            ts.body_small.font(),
+            Color32::PLACEHOLDER,
+            room,
+        )
+    });
+    let text_h = head.size().y + body.as_ref().map_or(0.0, |b| b.size().y + 2.0);
+    let height = (text_h + 2.0 * 10.0).max(t.size.button);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width, height), sense(enabled, Sense::click()));
+    response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, selected, name));
+    if ui.is_rect_visible(rect) {
+        let painter = painter_for(ui);
+        let paint = if selected {
+            Paint::new(
+                Some(r.secondary_container),
+                r.on_secondary_container,
+                Some(r.outline),
+            )
+        } else {
+            Paint::new(None, r.on_surface, Some(r.outline))
+        };
+        let corner = CornerRadius::same(t.radius.card);
+        let content = paint_row(&painter, t, &response, rect, corner, paint, enabled);
+        let quiet = match (enabled, selected) {
+            (true, false) => r.on_surface_variant,
+            _ => content,
+        };
+        let mut x = rect.left() + pad;
+        if selected {
+            let at = pos2(x + t.size.icon_small / 2.0, rect.center().y);
+            paint_icon(&painter, Icon::Check, false, at, t.size.icon_small, content);
+            x += check_w;
+        }
+        let top = rect.center().y - text_h / 2.0;
+        let below = top + head.size().y + 2.0;
+        painter.galley(pos2(x, top), head, content);
+        if let Some(body) = body {
+            painter.galley(pos2(x, below), body, quiet);
+        }
+        if let Some(key) = key {
+            let y = rect.center().y - key.size().y / 2.0;
+            painter.galley(pos2(rect.right() - pad - key.size().x, y), key, quiet);
+        }
+    }
+    response
 }
 
 /// A card inside a pane: surface container, 16 px corners, 16 px inside.
@@ -1308,6 +1646,81 @@ mod tests {
             let c = card(&t);
             assert_eq!(c.fill, r.surface_container);
             assert_eq!(c.corner_radius, egui::CornerRadius::same(16));
+        }
+    }
+
+    #[test]
+    fn choice_card_() {
+        check(
+            "Console",
+            |ui, t, enabled, probe| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.set_width(200.0);
+                    let on = probe.choice == 0;
+                    let r = choice_card(ui, t, "Console", Some("A CIA"), None, on, "Console");
+                    counted(probe, r);
+                });
+            },
+            egui::Key::Space,
+        );
+    }
+
+    #[test]
+    fn a_choice_wraps_and_a_full_width_action_keeps_its_whole_label() {
+        for theme in THEMES {
+            let h = harness(theme, true, |ui, t, _, _| {
+                ui.set_width(160.0);
+                let name = "As a mod (LayeredFS)";
+                choice_card(ui, t, name, Some("Only the files"), Some("M"), false, name);
+                let build = large_action(t, "Build, for the emulator").icon(Icon::Send);
+                ui.add(build.full_width().trailing("B").name("Build (B)"));
+            });
+            let mut seen = 0;
+            for s in &h.output().shapes {
+                if let egui::epaint::Shape::Text(text) = &s.shape {
+                    assert!(!text.galley.elided, "{theme:?} {}", text.galley.text());
+                    seen += 1;
+                }
+            }
+            // headline, explanation, key; symbol, label, key
+            assert_eq!(seen, 6);
+            let mod_card = h.get_by_label("As a mod (LayeredFS)").rect();
+            assert!(mod_card.height() > 56.0 && mod_card.width() <= 160.5);
+            let action = h.get_by_label("Build (B)").rect();
+            assert_eq!((action.width(), action.height()), (160.0, 56.0));
+        }
+    }
+
+    #[test]
+    fn a_press_on_the_search_symbol_goes_to_the_field() {
+        let mut h = harness(Theme::Light, true, |ui, t, _, probe| {
+            ui.set_width(400.0);
+            search_pill(ui, t, &mut probe.text, "Search titles", None);
+        });
+        let field = h.get_by_label("Search titles").rect();
+        let at = pos2(field.left() - 24.0, field.center().y);
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::PointerMoved(at));
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+            h.step();
+        }
+        h.run();
+        assert!(h.get_by_label("Search titles").is_focused());
+    }
+
+    #[test]
+    fn the_row_ring_shows_on_a_selected_row() {
+        for (name, seed) in crate::scheme::SEEDS {
+            for theme in THEMES {
+                let r = crate::look::tokens(seed, theme).roles;
+                let ratio = crate::look::contrast(r.primary, r.secondary_container);
+                assert!(ratio >= 3.0, "{name} {theme:?}: {ratio}");
+            }
         }
     }
 

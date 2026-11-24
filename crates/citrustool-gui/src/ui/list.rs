@@ -1,11 +1,12 @@
 //! The folder list: titles and projects named as titles, one row each.
 
 use citrustool::front::listing::{Entry, Listing};
-use eframe::egui::{self, CornerRadius, FontFamily, RichText, Stroke, Ui};
+use eframe::egui::{self, Color32, Ui};
 
-use super::palette;
+use crate::icons::Icon;
+use crate::scheme::Roles;
 use crate::state::GuiState;
-use crate::theme::MEDIUM;
+use crate::widgets;
 use citrustool::front::listing::EntryKind;
 
 /// The library's groups, in the order they are shown.
@@ -117,15 +118,45 @@ pub fn end_shown(listing: &mut Listing) {
     }
 }
 
-/// The height of one folder-list row: a name line and a detail line with padding, the same for
-/// every row so that `show_rows` lays rows out exactly where they are drawn.
-pub fn folder_row_height(style: &egui::Style) -> f32 {
-    let body = egui::TextStyle::Body.resolve(style).size;
-    (body * 1.3 * 2.0 + 10.0).round()
+/// The symbol of an entry and its tile: games on the primary container, projects on the
+/// secondary, everything else on the tertiary.
+pub(super) fn tile(kind: &EntryKind, r: &Roles) -> (Icon, Color32, Color32) {
+    use citrus_core::detect::FileKind;
+    let icon = match kind {
+        EntryKind::Parent => Icon::ArrowUpward,
+        EntryKind::Folder => Icon::Folder,
+        EntryKind::Project => Icon::FolderOpen,
+        EntryKind::Title(FileKind::Ncsd) => Icon::SdCard,
+        EntryKind::Title(_) => Icon::SportsEsports,
+        EntryKind::Elf | EntryKind::Code | EntryKind::ExportedCode => Icon::Code,
+        EntryKind::Other => Icon::Draft,
+        EntryKind::Unreadable(_) => Icon::Error,
+        EntryKind::Pending => Icon::HourglassTop,
+    };
+    let (fill, on) = match group_of(kind) {
+        Group::GamesAndUpdates => (r.primary_container, r.on_primary_container),
+        Group::Projects => (r.secondary_container, r.on_secondary_container),
+        Group::Folders | Group::Other => (r.tertiary_container, r.on_tertiary_container),
+    };
+    (icon, fill, on)
+}
+
+/// The height of a folder's row: M3's one-line row.
+pub fn folder_row_height(_: &egui::Style) -> f32 {
+    crate::look::SIZE.list_row_one_line
+}
+
+/// The height of an entry's row: folders take one line, titles, projects and files two. The
+/// list lays rows out by it, so it is exactly what is drawn.
+fn row_height(entry: &Entry, style: &egui::Style) -> f32 {
+    match group_of(&entry.kind) {
+        Group::Folders => folder_row_height(style),
+        _ => crate::look::SIZE.list_row,
+    }
 }
 
 /// The height of a group header.
-const HEADER_HEIGHT: f32 = 26.0;
+const HEADER_HEIGHT: f32 = 28.0;
 
 /// What a row shows: the title's clean name (or the file name), and the muted line under it with
 /// what is known about the title or why it cannot be read.
@@ -179,12 +210,12 @@ pub(super) fn row_tooltip(entry: &citrustool::front::listing::Entry) -> String {
 }
 
 pub(super) fn folder_list(ui: &mut Ui, state: &mut GuiState) {
-    let p = palette(ui);
-    let row = folder_row_height(ui.style());
+    let t = crate::look::of(ui);
+    let r = &t.roles;
     let mut clicked = None;
     let mut activated = None;
     let reveal = std::mem::take(&mut state.reveal_selection);
-    let pitch = row + ui.spacing().item_spacing.y;
+    let gap = ui.spacing().item_spacing.y;
     let selected = state.listing.selected;
     let area = egui::ScrollArea::vertical().auto_shrink(false);
     let lines = lines(&state.listing.entries);
@@ -196,7 +227,7 @@ pub(super) fn folder_list(ui: &mut Ui, state: &mut GuiState) {
         tops.push(y);
         y += match line {
             Line::Header(_) => HEADER_HEIGHT,
-            Line::Entry(_) => pitch,
+            Line::Entry(i) => row_height(&state.listing.entries[*i], ui.style()) + gap,
         };
     }
     tops.push(y);
@@ -207,7 +238,7 @@ pub(super) fn folder_list(ui: &mut Ui, state: &mut GuiState) {
         if reveal && let Some(at) = lines.iter().position(|l| *l == Line::Entry(selected)) {
             let target = egui::Rect::from_min_size(
                 egui::pos2(ui.max_rect().left(), origin + tops[at]),
-                egui::vec2(1.0, row),
+                egui::vec2(1.0, tops[at + 1] - tops[at] - gap),
             );
             ui.scroll_to_rect(target, Some(egui::Align::Center));
         }
@@ -232,11 +263,11 @@ pub(super) fn folder_list(ui: &mut Ui, state: &mut GuiState) {
                         )
                     });
                     ui.painter().text(
-                        egui::pos2(rect.left() + 12.0, rect.bottom() - 4.0),
+                        egui::pos2(rect.left() + 12.0, rect.bottom() - 6.0),
                         egui::Align2::LEFT_BOTTOM,
                         group.title(),
-                        egui::TextStyle::Small.resolve(ui.style()),
-                        p.on_surface_variant,
+                        t.type_scale.label_medium.font(),
+                        r.on_surface_variant,
                     );
                     continue;
                 }
@@ -244,67 +275,26 @@ pub(super) fn folder_list(ui: &mut Ui, state: &mut GuiState) {
             };
             let entry = &state.listing.entries[i];
             let selected = state.listing.selected == i;
-            // the click rect is the row; the gap below it is spaced, not clickable
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), row), egui::Sense::click());
-            ui.add_space(pitch - row);
-            // the selection shows by tone and outline; the only ink fill stays the primary action
-            if selected {
-                ui.painter().rect(
-                    rect,
-                    CornerRadius::same(12),
-                    p.container_highest,
-                    Stroke::new(1.0, p.outline),
-                    egui::StrokeKind::Inside,
-                );
-            } else if response.hovered() {
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(12), p.container_high);
-            }
-            // painted, not labelled: the row itself is the one accessible node, named by its file
             let (name, detail) = library_row_texts(entry);
-            let family = if selected || entry.kind == EntryKind::Project {
-                FontFamily::Name(MEDIUM.into())
-            } else {
-                FontFamily::Proportional
-            };
-            let inner = rect.shrink2(egui::vec2(12.0, 5.0));
-            let line = |text: String, family: FontFamily| {
-                egui::WidgetText::from(RichText::new(text).family(family)).into_galley(
-                    ui,
-                    Some(egui::TextWrapMode::Truncate),
-                    inner.width(),
-                    egui::TextStyle::Body,
-                )
-            };
-            let name = line(name, family);
-            match detail {
-                None => {
-                    let top = inner.center().y - name.size().y / 2.0;
-                    ui.painter()
-                        .galley(egui::pos2(inner.left(), top), name, p.on_surface);
-                }
-                Some(detail) => {
-                    let colour = if matches!(entry.kind, EntryKind::Unreadable(_)) {
-                        p.error
-                    } else {
-                        p.on_surface_variant
-                    };
-                    let detail = line(detail, FontFamily::Proportional);
-                    let gap = (inner.height() - name.size().y - detail.size().y).max(0.0) / 2.0;
-                    let below = inner.top() + gap + name.size().y;
-                    ui.painter().galley(
-                        egui::pos2(inner.left(), inner.top() + gap),
-                        name,
-                        p.on_surface,
-                    );
-                    ui.painter()
-                        .galley(egui::pos2(inner.left(), below), detail, colour);
-                }
+            let (icon, fill, on) = tile(&entry.kind, r);
+            // the row itself is the one accessible node, named by its file
+            let mut line = widgets::list_row(&t, &name)
+                .icon(icon)
+                .name(&entry.name)
+                .role(egui::Role::ListItem)
+                .selected(selected);
+            if group_of(&entry.kind) != Group::Folders {
+                line = line.tile(fill, on);
             }
-            response.widget_info(|| {
-                egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &entry.name)
-            });
+            if let Some(detail) = detail {
+                line = line.supporting(&detail);
+            }
+            if matches!(entry.kind, EntryKind::Unreadable(_)) {
+                line = line.supporting_colour(r.error);
+            }
+            // the click rect is the row; the gap below it is spaced, not clickable
+            let response = ui.add(line);
+            ui.add_space(gap);
             let response = response.on_hover_text(row_tooltip(entry));
             if response.double_clicked() {
                 activated = Some(i);
@@ -327,35 +317,70 @@ mod tests {
     use super::*;
     use citrustool::front::listing::{Entry, EntryKind};
 
-    /// The outline of the selected library row in `theme`.
-    fn selected_row_edge(theme: egui::Theme) -> Vec<egui::Color32> {
-        let f = super::super::tests::fixture();
-        let mut state = super::super::tests::state_at(&f, "project/");
-        state.theme = theme.into();
-        let mut h = super::super::tests::harness(state);
-        h.ctx.set_theme(theme);
-        h.run();
-        let fill = crate::theme::palette(crate::look::DEFAULT_SEED, theme).container_highest;
-        h.output()
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::epaint::Shape::Rect(r)
-                    if r.fill == fill && r.corner_radius == CornerRadius::same(12) =>
-                {
-                    Some(r.stroke.color)
-                }
-                _ => None,
-            })
-            .collect()
+    use super::super::tests::{fixture, harness, painted_rects, roles_in, state_at};
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn library_selection_uses_secondary_container() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let f = fixture();
+            let mut state = state_at(&f, "project/");
+            state.theme = theme.into();
+            let mut h = harness(state);
+            h.ctx.set_theme(theme);
+            h.run();
+            let r = roles_in(&h.ctx, theme);
+            let row = |name: &str| {
+                h.get_by_role_and_label(egui::accesskit::Role::ListItem, name)
+                    .rect()
+            };
+            let selected: Vec<_> = h
+                .output()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Rect(s) if s.fill == r.secondary_container => Some(s),
+                    _ => None,
+                })
+                .filter(|s| s.rect.width() > 100.0 && s.rect.height() > 40.0)
+                .collect();
+            assert_eq!(selected.len(), 1, "{theme:?}");
+            assert_eq!(selected[0].rect, row("project/"));
+            assert_eq!(selected[0].corner_radius, egui::CornerRadius::same(255));
+            // the tiles are tinted by kind
+            for (name, tint) in [
+                ("game.cia", r.primary_container),
+                ("project/", r.secondary_container),
+                ("notes.txt", r.tertiary_container),
+            ] {
+                let at = row(name);
+                assert!(
+                    painted_rects(&h.output().shapes).iter().any(|(t, fill)| {
+                        *fill == tint && t.size() == egui::vec2(40.0, 40.0) && at.contains_rect(*t)
+                    }),
+                    "{theme:?} {name}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn the_selected_row_has_the_outline() {
-        for theme in [egui::Theme::Light, egui::Theme::Dark] {
-            let outline = crate::theme::palette(crate::look::DEFAULT_SEED, theme).outline;
-            assert_eq!(selected_row_edge(theme), vec![outline], "{theme:?}");
-        }
+    fn a_focused_row_shows_the_ring_inside_the_list() {
+        let f = fixture();
+        let mut h = harness(state_at(&f, "project/"));
+        let row = h.get_by_role_and_label(egui::accesskit::Role::ListItem, "game.cia");
+        row.focus();
+        let rect = row.rect();
+        h.run();
+        let primary = roles_in(&h.ctx, h.ctx.theme()).primary;
+        assert!(h.output().shapes.iter().any(|s| match &s.shape {
+            egui::epaint::Shape::Rect(r) =>
+                r.stroke.color == primary
+                    && r.stroke.width == 2.0
+                    && rect.contains_rect(r.visual_bounding_rect())
+                    && s.clip_rect.contains_rect(r.visual_bounding_rect()),
+            _ => false,
+        }));
     }
 
     #[test]

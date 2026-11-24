@@ -17,20 +17,32 @@ use citrustool::front::path;
 use citrustool::front::requests::{BUILD_MODES, BuildRequest, LOGO_CHOICES, LogoChoice, field};
 use citrustool::front::settings::{MOD_DESTINATIONS, ModDestination};
 
+/// Whether the editor shows the selection's path (its header and steps, cards of their own):
+/// not for a folder, under a wide view or under a report.
+pub(super) fn shows_path(state: &GuiState) -> bool {
+    !super::explain::work_view(state)
+        && state
+            .listing
+            .selected()
+            .is_some_and(|e| path::scenario(&e.kind).is_some())
+}
+
 /// The editor for the selection: its header, then the chosen action, or a report after Info or
 /// Verify.
 pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
     let p = palette(ui);
+    // cards on a pane take the next container tone
+    let raised = raised(&p);
     let selected = state.listing.selected().cloned();
     // a file from elsewhere has no form but still its path
     let Some(entry) =
         selected.filter(|e| state.form.is_some() || path::scenario(&e.kind).is_some())
     else {
         if state.first_start() && state.report.is_none() {
-            first_start_card(ui, &p, state);
+            first_start_card(ui, &raised, state);
             ui.add_space(12.0);
         }
-        start_card(ui, &p);
+        start_card(ui, &raised);
         ui.add_space(12.0);
         report::report(ui, state, None);
         return;
@@ -40,62 +52,25 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
     let on_path = path::scenario(&entry.kind).is_some();
     let wide = on_path && state.pane == Pane::Job;
     let wide = state.action.filter(|a| wide && path::is_wide(*a));
-    // a wide view lies over the path: the way back sits at the right of the title, inside the
-    // title's own height, so the view below sits where it always did
-    let back_width = if wide.is_some() { BACK_WIDTH } else { 0.0 };
-    let title = ui
-        .allocate_ui(
-            egui::vec2((ui.available_width() - back_width).max(0.0), 0.0),
-            |ui| ui.add(egui::Label::new(RichText::new(&name).heading()).truncate()),
-        )
-        .response
-        .rect;
-    if wide.is_some() {
-        let at = egui::Rect::from_min_max(
-            egui::pos2(ui.max_rect().right() - back_width + 8.0, title.top()),
-            egui::pos2(ui.max_rect().right(), title.bottom()),
-        );
-        // a child that does not move the editor's cursor
-        let mut back = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(at)
-                .layout(Layout::right_to_left(Align::Center)),
-        );
-        // small text at a button's normal height, as in the file bar
-        let tall = egui::vec2(0.0, back.spacing().interact_size.y);
-        if back
-            .add(outlined(&p, "Back to the path").small().min_size(tall))
-            .on_hover_text("Esc")
-            .clicked()
-        {
-            state.back_to_the_path();
-        }
-    }
     let changed = state
         .files
         .as_ref()
         .filter(|files| files.project == entry.path)
         .map(|files| files.changed);
-    match (detail, changed) {
-        (Some(detail), Some(n)) => {
-            ui.label(
-                RichText::new(format!(
-                    "{detail}, {} changed since unpacking",
-                    citrustool::deliver::files_text(n)
-                ))
-                .color(p.on_surface_variant),
-            );
-        }
-        (Some(detail), None) => {
-            ui.label(RichText::new(detail).color(p.on_surface_variant));
-        }
-        _ => {}
-    }
+    let detail = match (detail, changed) {
+        (Some(detail), Some(n)) => Some(format!(
+            "{detail}, {} changed since unpacking",
+            citrustool::deliver::files_text(n)
+        )),
+        (detail, _) => detail,
+    };
     // the file name and title ID, readable without hovering
-    if let Some(line) = file_line(&entry, &name) {
-        ui.add(egui::Label::new(RichText::new(line).color(p.on_surface_variant).small()).wrap());
+    let file = file_line(&entry, &name);
+    if shows_path(state) {
+        super::path::head(ui, &entry, &name, detail.as_deref(), file.as_deref());
+    } else {
+        head(ui, &p, state, wide.is_some(), &name, detail, file);
     }
-    ui.add_space(12.0);
     let back = on_path.then_some("the path");
     if state.pane == Pane::Report && state.report.is_some() {
         report::report(ui, state, back);
@@ -131,16 +106,75 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
         .auto_shrink([false, true])
         .show(ui, |ui| {
             if state.first_start() {
-                first_start_card(ui, &p, state);
+                first_start_card(ui, &raised, state);
                 ui.add_space(12.0);
             }
-            if broken_card(ui, &p, state) {
+            if broken_card(ui, &raised, state) {
                 return;
             }
             if let Some(action) = state.action {
-                action_card(ui, &p, state, action, false);
+                action_card(ui, &raised, state, action, false);
             }
         });
+}
+
+/// The selection's name and details at the top of a pane, with the way back from a wide view.
+fn head(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut GuiState,
+    wide: bool,
+    name: &str,
+    detail: Option<String>,
+    file: Option<String>,
+) {
+    // a wide view lies over the path: the way back sits at the right of the title, inside the
+    // title's own height, so the view below sits where it always did
+    let back_width = if wide { BACK_WIDTH } else { 0.0 };
+    let title = ui
+        .allocate_ui(
+            egui::vec2((ui.available_width() - back_width).max(0.0), 0.0),
+            |ui| ui.add(egui::Label::new(RichText::new(name).heading()).truncate()),
+        )
+        .response
+        .rect;
+    if wide {
+        let at = egui::Rect::from_min_max(
+            egui::pos2(ui.max_rect().right() - back_width + 8.0, title.top()),
+            egui::pos2(ui.max_rect().right(), title.bottom()),
+        );
+        // a child that does not move the editor's cursor
+        let mut back = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(at)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        // small text at a button's normal height, as in the file bar
+        let tall = egui::vec2(0.0, back.spacing().interact_size.y);
+        if back
+            .add(outlined(p, "Back to the path").small().min_size(tall))
+            .on_hover_text("Esc")
+            .clicked()
+        {
+            state.back_to_the_path();
+        }
+    }
+    if let Some(detail) = detail {
+        ui.label(RichText::new(detail).color(p.on_surface_variant));
+    }
+    if let Some(line) = file {
+        ui.add(egui::Label::new(RichText::new(line).color(p.on_surface_variant).small()).wrap());
+    }
+    ui.add_space(12.0);
+}
+
+/// The palette of a card one container tone up.
+fn raised(p: &Palette) -> Palette {
+    Palette {
+        container_low: p.container,
+        container: p.container_high,
+        ..*p
+    }
 }
 
 /// Why the selected project cannot be built, if it cannot; whether it said so.
@@ -285,7 +319,7 @@ fn run_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, action: QuickAction,
         }
         ui.add_space(8.0);
         let hint = format!("{} ({})", action.label(), action.key());
-        if primary_button(ui, p, &format!("Run {}", action.label()), &hint, idle) {
+        if main_action(ui, &format!("Run {}", action.label()), &hint, idle) {
             run = true;
         }
     });
@@ -397,7 +431,7 @@ fn new_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     });
             });
         ui.add_space(8.0);
-        if primary_button(ui, p, "Create project", "Make the project (N)", idle) {
+        if main_action(ui, "Create project", "Make the project (N)", idle) {
             run = true;
         }
         if let Some(built) = &built {
@@ -438,7 +472,7 @@ fn decompress_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 ui.end_row();
             });
         ui.add_space(8.0);
-        if primary_button(ui, p, "Decompress", "Decompress the code (X)", idle) {
+        if main_action(ui, "Decompress", "Decompress the code (X)", idle) {
             run = true;
         }
         if let Some(built) = built.filter(|b| b.project == input) {
@@ -514,7 +548,7 @@ pub(super) fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) 
     Frame::new()
         .fill(p.container_low)
         .corner_radius(CornerRadius::same(16))
-        .inner_margin(Margin::same(20))
+        .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
@@ -537,6 +571,22 @@ pub(super) fn primary_button(
         hint,
         (!enabled).then_some("An action is running"),
     )
+}
+
+/// The main action of a card: the large filled button over its width; whether it was pressed.
+fn main_action(ui: &mut Ui, text: &str, hint: &str, enabled: bool) -> bool {
+    let t = crate::look::of(ui);
+    ui.add(
+        crate::widgets::large_action(&t, text)
+            .full_width()
+            .enabled(enabled),
+    )
+    .on_hover_text(if enabled {
+        hint
+    } else {
+        "An action is running"
+    })
+    .clicked()
 }
 
 /// [`primary_button`], disabled with `why` (shown on hover) when there is one.
@@ -628,7 +678,7 @@ fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
             });
         }
         ui.add_space(8.0);
-        if primary_button(ui, p, "Unpack", "Unpack the title (Ctrl+Enter)", idle) {
+        if main_action(ui, "Unpack", "Unpack the title (Ctrl+Enter)", idle) {
             run = true;
         }
     });
@@ -720,7 +770,7 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
         }
         ui.add_space(8.0);
         let ready = idle && ask.is_none();
-        if primary_button(ui, p, "Build", "Build the project (Ctrl+Enter)", ready) {
+        if main_action(ui, "Build", "Build the project (Ctrl+Enter)", ready) {
             run = true;
         }
         // the build's result, or "Created" right after New project made this project
@@ -848,7 +898,7 @@ fn mod_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         }
         ui.add_space(8.0);
         let ready = idle && blocked.is_none() && confirm.is_none();
-        if primary_button(ui, p, "Send mod", "Send the changes (Ctrl+Enter)", ready) {
+        if main_action(ui, "Send mod", "Send the changes (Ctrl+Enter)", ready) {
             run = true;
         }
         if let Some(built) = built.filter(|b| b.project == project && b.kind == BuiltKind::Mod) {
@@ -921,9 +971,8 @@ fn send_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
             }
         }
         ui.add_space(8.0);
-        if primary_button(
+        if main_action(
             ui,
-            p,
             "Send",
             "Send the CIA (Ctrl+Enter)",
             idle && ftp.is_some() && cia.is_some(),
@@ -966,7 +1015,7 @@ fn elf_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
                 ui.end_row();
             });
         ui.add_space(8.0);
-        if primary_button(ui, p, "Export", "Export the code (Ctrl+Enter)", idle) {
+        if main_action(ui, "Export", "Export the code (Ctrl+Enter)", idle) {
             run = true;
         }
         if let Some(built) =

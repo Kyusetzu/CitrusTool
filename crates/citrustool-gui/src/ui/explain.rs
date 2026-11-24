@@ -2,17 +2,17 @@
 
 use eframe::egui::{self, RichText, Ui};
 
-use super::{outlined, palette};
+use crate::icons::Icon;
 use crate::state::{GuiState, Pane};
-use crate::theme::MEDIUM;
+use crate::widgets;
 use citrustool::front::path;
 
 /// The outer width of the column (margins included) when the user has not dragged it.
 pub(super) const DEFAULT_WIDTH: f32 = 260.0;
 
-/// What the middle takes besides the two side panels: its inner margins (24 + 24) and its outer
-/// margins (8 + 8) beside them, the same in both themes.
-const AROUND: f32 = 16.0 + 48.0;
+/// What the middle takes besides the two side panels: the gaps beside it, the same in both
+/// themes (the path's cards stand on the surface, with no pane around them).
+const AROUND: f32 = 16.0;
 
 /// How much more room the column needs to come back than to stay, so that a window right at the
 /// threshold does not flip it with every resize step.
@@ -47,7 +47,7 @@ fn fits(ui: &Ui, needed: f32) -> bool {
 }
 
 /// Whether a wide view or a report has the middle: the column then steps aside for it.
-fn work_view(state: &GuiState) -> bool {
+pub(super) fn work_view(state: &GuiState) -> bool {
     match state.pane {
         Pane::Report => state.report.is_some(),
         Pane::Job => state.action.is_some_and(path::is_wide),
@@ -93,20 +93,21 @@ pub(super) fn below(ui: &Ui, state: &GuiState) -> Option<&'static str> {
 
 /// The paragraph under the steps, and the height it takes at `width` with the gap above it.
 pub(super) fn paragraph(ui: &Ui, text: &str, width: f32) -> (egui::Label, f32) {
-    let p = palette(ui);
-    let rich = RichText::new(text).color(p.on_surface_variant);
+    let r = crate::look::of(ui).roles;
+    let rich = RichText::new(text).color(r.on_surface_variant);
     let font = egui::TextStyle::Body.resolve(ui.style());
     let height = ui
         .painter()
-        .layout(text.to_string(), font, p.on_surface_variant, width)
+        .layout(text.to_string(), font, r.on_surface_variant, width)
         .size()
         .y;
-    (egui::Label::new(rich).wrap(), height + 12.0)
+    (egui::Label::new(rich).wrap(), height + super::path::GAP)
 }
 
 /// The column at the right of the path: the scenario's title and text, with a close button.
 pub(super) fn column(ui: &mut Ui, state: &mut GuiState) {
-    let p = palette(ui);
+    let t = crate::look::of(ui);
+    let on = t.roles.on_tertiary_container;
     let Some(explanation) = state
         .listing
         .selected()
@@ -114,41 +115,38 @@ pub(super) fn column(ui: &mut Ui, state: &mut GuiState) {
     else {
         return;
     };
-    ui.horizontal_top(|ui| {
-        ui.add(
-            egui::Label::new(
-                RichText::new(explanation.title)
-                    .heading()
-                    .family(egui::FontFamily::Name(MEDIUM.into())),
-            )
-            .wrap(),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+    let row = egui::vec2(ui.available_width(), t.size.button);
+    let middle = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(row, middle, |ui| {
+        let (symbol, _) =
+            ui.allocate_exact_size(egui::Vec2::splat(t.size.icon), egui::Sense::hover());
+        let bulb = Icon::Lightbulb;
+        widgets::paint_icon(ui.painter(), bulb, true, symbol.center(), t.size.icon, on);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let close = ui
-                .add(
-                    egui::Button::new(RichText::new("\u{d7}").size(20.0))
-                        .frame(false)
-                        .min_size(egui::vec2(24.0, 24.0)),
-                )
+                .add(widgets::icon_button(&t, Icon::Close, "Close the explanation").content(on))
                 .on_hover_text("Close the explanation");
-            close.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, true, "Close the explanation")
-            });
             if close.clicked() {
                 state.settings.explain_steps = false;
                 state.save_settings();
             }
         });
     });
+    ui.add_space(4.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new(explanation.title)
+                .font(t.type_scale.title_medium.font())
+                .color(on),
+        )
+        .wrap(),
+    );
     ui.add_space(8.0);
     egui::ScrollArea::vertical()
         .id_salt("explanation")
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(explanation.body).color(p.on_surface_variant))
-                    .wrap(),
-            );
+            ui.add(egui::Label::new(RichText::new(explanation.body).color(on)).wrap());
         });
 }
 
@@ -162,11 +160,11 @@ pub(super) fn closed(state: &GuiState) -> bool {
             .is_some_and(|e| path::explain(&e.kind).is_some())
 }
 
-/// The quiet button under the path's columns that brings the column back.
+/// The chip under the path's columns that brings the column back.
 pub(super) fn show_again(ui: &mut Ui, state: &mut GuiState) {
-    let p = palette(ui);
+    let t = crate::look::of(ui);
     if ui
-        .add(outlined(&p, "Show this for every step").small())
+        .add(widgets::chip(&t, "Show this for every step").icon(Icon::Lightbulb))
         .clicked()
     {
         state.settings.explain_steps = true;
@@ -174,8 +172,8 @@ pub(super) fn show_again(ui: &mut Ui, state: &mut GuiState) {
     }
 }
 
-/// The room the "show again" row takes under the columns.
-pub(super) const AGAIN_HEIGHT: f32 = 22.0;
+/// The room the "show again" row takes under the columns: its button and the gap above it.
+pub(super) const AGAIN_HEIGHT: f32 = crate::look::SIZE.chip + super::path::GAP;
 
 #[cfg(test)]
 mod tests {
@@ -206,21 +204,51 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_explanation_is_remembered() {
+    fn explanation_closes_and_is_remembered() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let f = fixture();
+            let file = f.dir.path().join("settings.toml");
+            let mut state = open(&f, "project/");
+            state.settings_file = Some(file.clone());
+            state.theme = theme.into();
+            let mut h = at(1440.0, state);
+            h.ctx.set_theme(theme);
+            h.run();
+            let r = super::super::tests::roles_in(&h.ctx, theme);
+            let close = h.get_by_label("Close the explanation").rect();
+            let column = super::super::tests::painted_rects(&h.output().shapes)
+                .iter()
+                .any(|(rect, fill)| *fill == r.tertiary_container && rect.contains_rect(close));
+            assert!(column, "{theme:?}: the column is on the tertiary container");
+            h.get_by_label("Close the explanation").click();
+            h.run();
+            assert!(h.query_by_label(TITLE).is_none());
+            assert!(!citrustool::front::settings::Settings::load(&file).explain_steps);
+            let mut again = open(&f, "project/");
+            again.settings = citrustool::front::settings::Settings::load(&file);
+            let h = at(1440.0, again);
+            assert!(h.query_by_label(TITLE).is_none());
+            assert!(h.query_by_label("Show this for every step").is_some());
+        }
+    }
+
+    #[test]
+    fn show_this_for_every_step_is_whole() {
         let f = fixture();
-        let file = f.dir.path().join("settings.toml");
-        let mut state = open(&f, "project/");
-        state.settings_file = Some(file.clone());
-        let mut h = at(1440.0, state);
-        h.get_by_label("Close the explanation").click();
-        h.run();
-        assert!(h.query_by_label(TITLE).is_none());
-        assert!(!citrustool::front::settings::Settings::load(&file).explain_steps);
-        let mut again = open(&f, "project/");
-        again.settings = citrustool::front::settings::Settings::load(&file);
-        let h = at(1440.0, again);
-        assert!(h.query_by_label(TITLE).is_none());
-        assert!(h.query_by_label("Show this for every step").is_some());
+        for height in [700.0, 900.0] {
+            let h = harness_sized(state_at(&f, "project/"), 0.25, egui::vec2(1440.0, height));
+            let button = h.get_by_label("Show this for every step").rect();
+            assert_eq!(button.height(), 32.0);
+            for s in &h.output().shapes {
+                if let egui::epaint::Shape::Text(t) = &s.shape
+                    && t.galley.text() == "Show this for every step"
+                {
+                    assert!(s.clip_rect.contains_rect(t.visual_bounding_rect()));
+                    assert!(button.contains_rect(t.visual_bounding_rect()));
+                }
+            }
+            assert!(button.top() >= step(&h, 1).bottom(), "{height}");
+        }
     }
 
     #[test]
