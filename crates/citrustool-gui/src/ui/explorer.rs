@@ -717,7 +717,10 @@ mod tests {
         for name in ["0000", "romfs"] {
             let row = h.get_by_label(name).rect();
             let left = pane.bottom() - 8.0;
-            assert!(name != "0000" || (row.top() >= again.bottom() && row.bottom() <= left));
+            assert!(
+                row.top() >= again.bottom() && row.bottom() <= left,
+                "{name}: {row:?} below {again:?}, above {left}"
+            );
         }
         // a chip that gets the focus scrolls into the row
         assert!(
