@@ -80,13 +80,13 @@ fn paint_state_layer(
     }
 }
 
-/// A "Not yet" chip: a feature that is planned but not built, in an outlined pill with words
-/// (never colour alone). A long text wraps inside the pill.
+/// A "Not yet" note: a feature that is planned but not built, on a card of its own with words
+/// (never colour alone). A long text wraps inside it.
 fn not_yet(ui: &mut Ui, p: &Palette, text: &str) -> egui::Response {
     egui::Frame::new()
-        .stroke(Stroke::new(1.0, p.outline_variant))
-        .corner_radius(CornerRadius::same(255))
-        .inner_margin(egui::Margin::symmetric(8, 2))
+        .fill(p.container_high)
+        .corner_radius(crate::look::RADIUS.card)
+        .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.add(egui::Label::new(RichText::new(text).small().color(p.on_surface_variant)).wrap())
         })
@@ -282,7 +282,10 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState) {
                 .resizable(true)
                 .size_range(200.0..=widest)
                 .default_size(300.0_f32.min(widest))
-                .frame(side.inner_margin(Margin::same(12)))
+                .frame(side.inner_margin(Margin {
+                    right: 12 - theme::SCROLL_GUTTER as i8,
+                    ..Margin::same(12)
+                }))
                 .show(ui, |ui| sidebar::sidebar(ui, state));
             explain::remember_width(ui, "folder", folder.response.rect.width());
         }
@@ -554,7 +557,7 @@ fn input(ui: &mut Ui, state: &mut GuiState) {
         state.run_primary();
     }
     if plain && pressed(egui::Key::S) {
-        state.menu_open = true;
+        topbar::open_menu(ui, state);
     }
     if ui.ctx().input(|i| {
         i.events
@@ -1149,29 +1152,32 @@ pub(crate) mod tests {
     #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
     fn renders_the_frames_other_states() {
         let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
-        let theme = egui::Theme::Light;
-        let save = |state: GuiState, view: &str, search: bool| {
-            let mut h = gpu_sized(state, theme, 0, egui::vec2(1280.0, 800.0));
-            if search {
-                h.get_by_label("Search").focus();
-                h.run();
-                h.get_by_label("Search").type_text("e");
-                h.run();
+        let save = |make: &dyn Fn() -> GuiState, view: &str, search: bool| {
+            for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
+                let mut h = gpu_sized(make(), theme, 0, egui::vec2(1280.0, 800.0));
+                if search {
+                    h.get_by_label("Search").focus();
+                    h.run();
+                    h.get_by_label("Search").type_text("e");
+                    h.run();
+                }
+                h.render()
+                    .unwrap()
+                    .save(dir.join(format!("lime-{name}-{view}.png")))
+                    .unwrap();
             }
-            h.render()
-                .unwrap()
-                .save(dir.join(format!("lime-light-{view}.png")))
-                .unwrap();
         };
         let f = fixture();
-        save(state_at(&f, "game.cia"), "search", true);
-        let mut state = state_at(&f, "game.cia");
-        state.keys = Some(f.dir.path().join("none/keys.txt"));
-        state.reread_keys();
-        save(state, "first-start", false);
-        let state = state_at(&f, "project/");
+        save(&|| state_at(&f, "game.cia"), "search", true);
+        let first = || {
+            let mut state = state_at(&f, "game.cia");
+            state.keys = Some(f.dir.path().join("none/keys.txt"));
+            state.reread_keys();
+            state
+        };
+        save(&first, "first-start", false);
         std::fs::write(f.dir.path().join("project/citrus.toml"), "broken").unwrap();
-        save(state, "broken", false);
+        save(&|| state_at(&f, "project/"), "broken", false);
     }
 
     /// The GUI at 1440 x 900 in `theme`.
@@ -3932,7 +3938,7 @@ pub(crate) mod tests {
         let first = harness.get_by_label("..").rect();
         let second = harness.get_by_label("keys/").rect();
         let style = harness.ctx.global_style();
-        let pitch = folder_row_height(&style) + style.spacing.item_spacing.y;
+        let pitch = folder_row_height() + style.spacing.item_spacing.y;
         assert!(
             ((second.min.y - first.min.y) - pitch).abs() < 0.5,
             "rows are {} apart, show_rows assumes {pitch}",
@@ -3944,6 +3950,45 @@ pub(crate) mod tests {
         assert_eq!(first.height(), crate::look::SIZE.list_row);
         let pitch = crate::look::SIZE.list_row + style.spacing.item_spacing.y;
         assert!(((second.min.y - first.min.y) - pitch).abs() < 0.5);
+    }
+
+    /// The corner radius and fill of the smallest rectangle around the label `label`.
+    fn card_around(h: &Harness<'static, GuiState>, label: &str) -> (CornerRadius, Color32) {
+        let at = h.get_by_label(label).rect();
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Rect(r) if r.rect.contains_rect(at) => Some(r),
+                _ => None,
+            })
+            .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+            .map(|r| (r.corner_radius, r.fill))
+            .unwrap()
+    }
+
+    #[test]
+    fn cards_on_the_path_take_the_pane_radius() {
+        let f = fixture();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let mut state = state_at(&f, "game.cia");
+            state.keys = Some(f.dir.path().join("none/keys.txt"));
+            state.reread_keys();
+            let h = themed(state, theme);
+            let low = roles_in(&h.ctx, theme).surface_container_low;
+            assert_eq!(
+                card_around(&h, "Set up your keys"),
+                (CornerRadius::same(24), low)
+            );
+            for button in ["Use console dump…", "Import key file…"] {
+                assert_eq!(h.get_by_label(button).rect().height(), 40.0, "{button}");
+            }
+            // a note is a card of its own in its step
+            let h = themed(state_at(&f, "notes.txt"), theme);
+            let note = citrustool::front::path::NOT_YET_PUT;
+            let high = roles_in(&h.ctx, theme).surface_container_high;
+            assert_eq!(card_around(&h, note), (CornerRadius::same(16), high));
+        }
     }
 
     #[test]

@@ -32,6 +32,12 @@ fn at_settings_id() -> egui::Id {
     egui::Id::unique("menu-at-settings")
 }
 
+/// Opens the menu by its key, always at the logo.
+pub(super) fn open_menu(ui: &Ui, state: &mut GuiState) {
+    ui.data_mut(|d| d.insert_temp(at_settings_id(), false));
+    state.menu_open = true;
+}
+
 /// The logo with its menu, the program's name, the search, the key status, the theme and the
 /// settings.
 pub(super) fn top_bar(ui: &mut Ui, state: &mut GuiState) {
@@ -53,9 +59,7 @@ pub(super) fn top_bar(ui: &mut Ui, state: &mut GuiState) {
         }
         // the parts at the right take their room first, the search what is left
         let keys = key_chip(&t, state);
-        let keys_width = keys
-            .as_ref()
-            .map_or(0.0, |(label, _)| chip_width(ui, &t, label) + GAP);
+        let keys_width = keys.as_ref().map_or(0.0, |(_, chip)| chip.width(ui) + GAP);
         let right = keys_width + 2.0 * t.size.button + GAP;
         let name = ui.painter().layout_no_wrap(
             "CitrusTool".to_string(),
@@ -73,8 +77,8 @@ pub(super) fn top_bar(ui: &mut Ui, state: &mut GuiState) {
         };
         search(ui, &t, state, room.clamp(100.0, SEARCH_WIDTH));
         ui.add_space((ui.available_width() - right - GAP).max(0.0));
-        if let Some((_, chip)) = keys
-            && ui.add(chip).clicked()
+        if let Some((says, chip)) = keys
+            && ui.add(chip).on_hover_text(says).clicked()
         {
             state.sheet = Some(Sheet::Keys);
         }
@@ -125,12 +129,13 @@ fn logo_button(ui: &mut Ui, t: &Tokens) -> egui::Response {
 
 /// Switches between light and dark, as Appearance does.
 fn theme_button(ui: &mut Ui, t: &Tokens, state: &mut GuiState) {
-    let (other, hint) = match t.theme {
-        egui::Theme::Light => (egui::ThemePreference::Dark, "Switch to the dark theme"),
-        egui::Theme::Dark => (egui::ThemePreference::Light, "Switch to the light theme"),
+    use egui::ThemePreference::{Dark, Light};
+    let (other, icon, hint) = match t.theme {
+        egui::Theme::Light => (Dark, Icon::DarkMode, "Switch to the dark theme"),
+        egui::Theme::Dark => (Light, Icon::LightMode, "Switch to the light theme"),
     };
     if ui
-        .add(widgets::icon_button(t, Icon::DarkMode, "Switch theme"))
+        .add(widgets::icon_button(t, icon, "Switch theme"))
         .on_hover_text(hint)
         .clicked()
     {
@@ -205,39 +210,33 @@ fn menu(button: &egui::Response, t: &Tokens, state: &mut GuiState) {
     state.menu_open = open;
 }
 
-/// The key status as a chip with its label: on the tertiary container when the keys are ready,
-/// on the error container with a warning sign when the key file needs attention, nothing before
-/// there is one (the editor asks for the keys then).
-fn key_chip<'t>(t: &'t Tokens, state: &GuiState) -> Option<(&'static str, widgets::Button<'t>)> {
+/// The key status as a chip with what it says in full: on the tertiary container when the keys
+/// are ready, on the error container with a warning sign when the key file needs attention,
+/// nothing before there is one (the editor asks for the keys then).
+fn key_chip<'t>(t: &'t Tokens, state: &GuiState) -> Option<(String, widgets::Button<'t>)> {
     let r = &t.roles;
-    Some(match state.key_status() {
-        KeyStatus::Ready(n) => {
-            let label = "Keys ready";
-            let chip = widgets::chip(t, label)
-                .icon(Icon::Key)
-                .on_container(r.tertiary_container, r.on_tertiary_container)
-                .name(&format!("Keys ready: {n} keys"));
-            (label, chip)
-        }
-        KeyStatus::Broken => {
-            let label = "Keys need attention";
-            let chip = widgets::chip(t, label)
-                .icon(Icon::Warning)
-                .on_container(r.error_container, r.on_error_container);
-            (label, chip)
-        }
+    let (label, says, icon, container, content) = match state.key_status() {
+        KeyStatus::Ready(n) => (
+            "Keys ready",
+            format!("Keys ready: {n} keys"),
+            Icon::Key,
+            r.tertiary_container,
+            r.on_tertiary_container,
+        ),
+        KeyStatus::Broken => (
+            "Keys need attention",
+            "Keys need attention".to_string(),
+            Icon::Warning,
+            r.error_container,
+            r.on_error_container,
+        ),
         KeyStatus::Missing => return None,
-    })
-}
-
-/// The width of a chip with a symbol and `label`.
-fn chip_width(ui: &Ui, t: &Tokens, label: &str) -> f32 {
-    let text = ui.painter().layout_no_wrap(
-        label.to_string(),
-        t.type_scale.label_large.font(),
-        t.roles.on_surface,
-    );
-    2.0 * 12.0 + t.size.icon_small + 8.0 + text.size().x
+    };
+    let chip = widgets::chip(t, label)
+        .icon(icon)
+        .on_container(container, content)
+        .name(&says);
+    Some((says, chip))
 }
 
 /// The search pill, `width` wide, with its result list under it.
@@ -401,17 +400,76 @@ mod tests {
         }
     }
 
+    /// `at` with a key file that cannot be read.
+    fn broken(f: &Fixture, width: f32) -> Harness<'static, GuiState> {
+        let keys = f.dir.path().join("broken-keys.txt");
+        std::fs::write(&keys, "garbage\n").unwrap();
+        let mut state = state_at(f, "game.cia");
+        state.keys = Some(keys);
+        state.reread_keys();
+        harness_sized(state, 0.25, egui::vec2(width, 800.0))
+    }
+
     #[test]
     fn the_bar_fits_the_smallest_window() {
         let f = fixture();
-        let h = at(&f, egui::Theme::Dark, 640.0);
-        let menu = h.get_by_label(super::MENU_NAME).rect();
-        let search = h.get_by_label("Search").rect();
-        let keys = h.get_by_label_contains("Keys ready:").rect();
-        let settings = h.get_by_label("Settings").rect();
-        assert!(menu.right() <= search.left() && search.right() <= keys.left());
-        assert!(search.width() >= 80.0, "{search:?}");
-        assert!(settings.right() <= 640.0, "{settings:?}");
+        for (h, keys) in [
+            (at(&f, egui::Theme::Dark, 640.0), "Keys ready:"),
+            (broken(&f, 640.0), "Keys need attention"),
+        ] {
+            let parts = [
+                h.get_by_label(super::MENU_NAME).rect(),
+                h.get_by_label("Search").rect(),
+                h.get_by_label_contains(keys).rect(),
+                h.get_by_label("Switch theme").rect(),
+                h.get_by_label("Settings").rect(),
+            ];
+            for pair in parts.windows(2) {
+                assert!(pair[0].right() <= pair[1].left(), "{keys} {parts:?}");
+            }
+            assert!(parts[1].width() >= 80.0, "{keys} {parts:?}");
+            assert!(parts[4].right() <= 640.0, "{keys} {parts:?}");
+        }
+    }
+
+    #[test]
+    fn the_key_chip_says_the_whole_on_hover() {
+        let f = fixture();
+        for (mut h, text) in [
+            (at(&f, egui::Theme::Light, 1280.0), "Keys ready: "),
+            (broken(&f, 1280.0), "Keys need attention"),
+        ] {
+            let tips = |h: &Harness<'_, GuiState>| {
+                h.query_all_by_role(egui::accesskit::Role::Label)
+                    .filter(|n| {
+                        use egui_kittest::kittest::NodeT;
+                        let node = n.accesskit_node();
+                        node.value()
+                            .or(node.label())
+                            .is_some_and(|l| l.starts_with(text))
+                    })
+                    .count()
+            };
+            assert_eq!(tips(&h), 0);
+            let chip = h.get_by_label_contains(text).rect().center();
+            h.hover_at(chip);
+            h.run_steps(8);
+            assert_eq!(tips(&h), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_theme_button_shows_the_theme_it_goes_to() {
+        use crate::icons::Icon;
+        let f = fixture();
+        for (theme, icon) in [
+            (egui::Theme::Light, Icon::DarkMode),
+            (egui::Theme::Dark, Icon::LightMode),
+        ] {
+            let h = at(&f, theme, 1280.0);
+            let texts = super::super::tests::painted_texts(&h.output().shapes);
+            assert!(texts.contains(&icon.code_point().to_string()), "{theme:?}");
+        }
     }
 
     #[test]
@@ -429,9 +487,18 @@ mod tests {
                 h.run();
                 assert_eq!(h.state().menu_open, open);
             }
-            h.get_by_label_contains("Keys and seeds").click();
+            let entry = h.get_by_label_contains("Keys and seeds");
+            assert!(entry.rect().left() > 640.0, "at the settings button");
+            entry.click();
             h.run();
             assert_eq!(h.state().sheet, Some(Sheet::Keys));
+            // S opens it at the logo, whichever button opened it last
+            h.key_press(egui::Key::Escape);
+            h.run();
+            h.key_press(egui::Key::S);
+            h.run();
+            let entry = h.get_by_label_contains("Keys and seeds").rect();
+            assert!(entry.right() < 640.0, "{entry:?}");
         }
     }
 }

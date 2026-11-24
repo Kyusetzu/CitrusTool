@@ -91,6 +91,7 @@ icons! {
     LeftPanelClose = "left_panel_close" 0xf717,
     LeftPanelOpen = "left_panel_open" 0xf716,
     Lightbulb = "lightbulb" 0xe90f,
+    LightMode = "light_mode" 0xe518,
     Lock = "lock" 0xe899,
     Memory = "memory" 0xe322,
     Movie = "movie" 0xe404,

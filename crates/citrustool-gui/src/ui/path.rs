@@ -30,12 +30,15 @@ pub(super) const GAP: f32 = crate::look::SIZE.gap;
 const PATH_KEEPS: f32 = 12.0;
 /// The room an Undo button takes beside a changed file.
 const UNDO_ROOM: f32 = 48.0;
-/// The symbol before a changed file, with its gap.
+/// The symbol before a changed file.
 const CHANGE_ICON: f32 = 18.0;
 /// A step's inner margin: part of it outside the scrolled content, part inside, so a focus ring
 /// at the content's edge is not cut.
 const INSET: i8 = 16;
 const INSET_INSIDE: i8 = 4;
+/// The same at the right, where the scroll bar stands between the content and the step's edge.
+const INSET_RIGHT: i8 = 4;
+const INSET_INSIDE_RIGHT: i8 = 16;
 /// The least room the scrolled part of a step keeps above actions that stay in place.
 const SCROLLED_MIN: f32 = 140.0;
 /// Between two actions, and above and below one drawn as a button.
@@ -90,31 +93,52 @@ pub(super) fn head(
         .inner_margin(Margin::symmetric(24, 16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 20.0;
-                let (tile, _) = ui.allocate_exact_size(egui::Vec2::splat(TILE), Sense::hover());
-                let (icon, fill, on) = list::tile(&entry.kind, r);
-                ui.painter()
-                    .rect_filled(tile, CornerRadius::same(t.radius.card), fill);
-                widgets::paint_icon(ui.painter(), icon, true, tile.center(), 32.0, on);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    let quiet = |text: &str, font: FontId| {
-                        RichText::new(text).font(font).color(r.on_surface_variant)
-                    };
-                    let title = RichText::new(name)
-                        .font(t.type_scale.headline_medium.font())
-                        .color(r.on_surface);
-                    ui.add(egui::Label::new(title).truncate());
-                    if let Some(detail) = detail {
-                        let text = quiet(detail, t.type_scale.body_medium.font());
-                        ui.add(egui::Label::new(text).wrap());
-                    }
-                    if let Some(file) = file {
-                        let text = quiet(file, t.type_scale.body_small.font());
-                        ui.add(egui::Label::new(text).wrap());
-                    }
-                });
+            let line = |text: &str, font: FontId, colour: Color32| {
+                RichText::new(text).font(font).color(colour)
+            };
+            let ts = &t.type_scale;
+            let mut lines = vec![(name, ts.headline_medium.font(), r.on_surface)];
+            let quiet = r.on_surface_variant;
+            lines.extend(detail.map(|text| (text, ts.body_medium.font(), quiet)));
+            lines.extend(file.map(|text| (text, ts.body_small.font(), quiet)));
+            // the name on one line, the rest wrapped; tile and text centred on the higher one
+            let between = 2.0;
+            let width = (ui.available_width() - TILE - 20.0).max(0.0);
+            let text_height: f32 = lines
+                .iter()
+                .enumerate()
+                .map(|(at, (text, font, colour))| {
+                    let wrap = if at == 0 { f32::INFINITY } else { width };
+                    let galley = ui
+                        .painter()
+                        .layout(text.to_string(), font.clone(), *colour, wrap);
+                    galley.size().y
+                })
+                .sum::<f32>()
+                + between * (lines.len() - 1) as f32;
+            let height = text_height.max(TILE);
+            let (row, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
+            let at = egui::pos2(row.left() + TILE / 2.0, row.center().y);
+            let tile = egui::Rect::from_center_size(at, egui::Vec2::splat(TILE));
+            let (icon, fill, on) = list::tile(&entry.kind, r);
+            ui.painter()
+                .rect_filled(tile, CornerRadius::same(t.radius.card), fill);
+            widgets::paint_icon(ui.painter(), icon, true, tile.center(), 32.0, on);
+            let text = egui::Rect::from_min_size(
+                egui::pos2(tile.right() + 20.0, row.center().y - text_height / 2.0),
+                egui::vec2(width, text_height),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(text), |ui| {
+                ui.spacing_mut().item_spacing.y = between;
+                for (at, (text, font, colour)) in lines.into_iter().enumerate() {
+                    let label = egui::Label::new(line(text, font, colour));
+                    ui.add(if at == 0 {
+                        label.truncate()
+                    } else {
+                        label.wrap()
+                    });
+                }
             });
         });
     ui.add_space(GAP - ui.spacing().item_spacing.y);
@@ -135,27 +159,34 @@ pub(super) fn path(ui: &mut Ui, state: &mut GuiState) {
     let again = super::explain::closed(state);
     let below = super::explain::below(ui, state);
     if width < stack_below {
-        egui::ScrollArea::vertical()
-            .id_salt(("path", &entry.path))
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for (at, step) in path.iter().enumerate() {
-                    if at > 0 {
-                        ui.add_space(GAP - ui.spacing().item_spacing.y);
+        // the scroll bar stands beside the cards, in the gap at the window's edge
+        let cards = width;
+        let mut room = ui.available_rect_before_wrap();
+        room.max.x += crate::theme::SCROLL_GUTTER;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("path", &entry.path))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_max_width(cards);
+                    for (at, step) in path.iter().enumerate() {
+                        if at > 0 {
+                            ui.add_space(GAP - ui.spacing().item_spacing.y);
+                        }
+                        let width = cards;
+                        column(ui, state, &entry, at, step, open, width, None);
                     }
-                    let width = ui.available_width();
-                    column(ui, state, &entry, at, step, open, width, None);
-                }
-                if again {
-                    ui.add_space(GAP);
-                    super::explain::show_again(ui, state);
-                }
-                if let Some(text) = below {
-                    ui.add_space(GAP);
-                    let (label, _) = super::explain::paragraph(ui, text, ui.available_width());
-                    ui.add(label);
-                }
-            });
+                    if again {
+                        ui.add_space(GAP);
+                        super::explain::show_again(ui, state);
+                    }
+                    if let Some(text) = below {
+                        ui.add_space(GAP);
+                        let (label, _) = super::explain::paragraph(ui, text, cards);
+                        ui.add(label);
+                    }
+                });
+        });
         return;
     }
     // the column with an open card takes two shares: the build and mod cards need the room
@@ -222,7 +253,7 @@ fn column(
     let behind = ui.painter().add(Shape::Noop);
     // the gap between the columns is not the gap inside one
     let spacing = ui.ctx().global_style().spacing.item_spacing;
-    let inner = width - 2.0 * f32::from(INSET);
+    let inner = width - f32::from(INSET + INSET_RIGHT);
     let response = ui
         .allocate_ui_with_layout(
             egui::vec2(width, height.unwrap_or(0.0)),
@@ -234,7 +265,10 @@ fn column(
                     ui.set_height(height);
                 }
                 Frame::new()
-                    .inner_margin(Margin::same(INSET))
+                    .inner_margin(Margin {
+                        right: INSET_RIGHT,
+                        ..Margin::same(INSET)
+                    })
                     .show(ui, |ui| {
                         ui.set_width(inner);
                         let pinned = height.and_then(|height| {
@@ -260,7 +294,11 @@ fn column(
                         }
                         if pinned.is_some() {
                             Frame::new()
-                                .inner_margin(Margin::symmetric(INSET_INSIDE, 0))
+                                .inner_margin(Margin {
+                                    left: INSET_INSIDE,
+                                    right: INSET_INSIDE_RIGHT,
+                                    ..Margin::ZERO
+                                })
                                 .show(ui, |ui| actions(ui, &t, state, &entry.kind, step, open));
                         }
                     });
@@ -303,7 +341,10 @@ fn contents(
     pinned: bool,
 ) {
     Frame::new()
-        .inner_margin(Margin::same(INSET_INSIDE))
+        .inner_margin(Margin {
+            right: INSET_INSIDE_RIGHT,
+            ..Margin::same(INSET_INSIDE)
+        })
         .show(ui, |ui| {
             header(ui, t, at + 1, step);
             ui.add_space(6.0);
@@ -584,7 +625,11 @@ fn changes(ui: &mut Ui, t: &Tokens, state: &mut GuiState) {
                     }
                 });
                 if !owner && !note_beside {
-                    ui.add(egui::Label::new(note(NOTE)).wrap());
+                    // under the path, not under its symbol
+                    ui.horizontal(|ui| {
+                        ui.add_space(CHANGE_ICON + gap);
+                        ui.add(egui::Label::new(note(NOTE)).wrap());
+                    });
                 }
             }
             if files.len() > LISTED {
@@ -1808,17 +1853,11 @@ mod tests {
                 let row = h
                     .get_by_role_and_label(egui::accesskit::Role::Button, target.label())
                     .rect();
-                let fill = if on {
-                    r.secondary_container
-                } else {
-                    egui::Color32::TRANSPARENT
-                };
-                assert!(
-                    h.output().shapes.iter().any(|s| matches!(&s.shape,
-                        egui::epaint::Shape::Rect(s) if s.rect == row && s.fill == fill))
-                        || !on,
-                    "{theme:?} {target:?}"
-                );
+                let filled = h.output().shapes.iter().any(|s| {
+                    matches!(&s.shape, egui::epaint::Shape::Rect(s)
+                        if s.rect == row && s.fill == r.secondary_container)
+                });
+                assert_eq!(filled, on, "{theme:?} {target:?}");
                 assert_eq!(painted(&h, &check, Some(row)), on, "{theme:?} {target:?}");
             }
         }
@@ -1844,6 +1883,111 @@ mod tests {
                 assert!(h.get_by_label("Build (B)").rect().top() > column.top() + 100.0);
             }
         }
+    }
+
+    /// The scroll bars `h` draws: thin, high rectangles.
+    fn bars(h: &Harness<'_, GuiState>) -> Vec<egui::Rect> {
+        super::super::tests::painted_rects(&h.output().shapes)
+            .into_iter()
+            .map(|(r, _)| r)
+            .filter(|r| r.width() > 0.5 && r.width() <= 10.0 && r.height() > 40.0)
+            .collect()
+    }
+
+    #[test]
+    fn scroll_bars_have_a_gutter() {
+        let f = fixture();
+        for size in [[640.0, 700.0], [1024.0, 700.0]] {
+            let mut h = harness_sized(state_at(&f, "project/"), 0.25, size.into());
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size.into());
+            let stacked = step(&h, 1).left() == step(&h, 2).left();
+            let mut places: Vec<egui::Pos2> = bars(&h).iter().map(|b| b.center()).collect();
+            assert!(places.len() >= 2, "{size:?}: {places:?}");
+            places.push(egui::pos2(5.0, 5.0));
+            // also with a bar under the pointer, at its full width
+            for place in places {
+                h.hover_at(place);
+                h.run_steps(8);
+                let mut rows: Vec<egui::Rect> = h
+                    .query_all_by_role(egui::accesskit::Role::ListItem)
+                    .map(|n| n.rect())
+                    .collect();
+                for label in [Target::Emulator.label(), "Files (F)", "Build (B)"] {
+                    rows.extend(h.query_by_label(label).map(|n| n.rect()));
+                }
+                if stacked {
+                    rows.extend([step(&h, 1), step(&h, 2), step(&h, 3)]);
+                }
+                for bar in bars(&h) {
+                    assert!(window.contains_rect(bar), "{size:?} {bar:?}");
+                    for row in &rows {
+                        assert!(
+                            bar.left() >= row.right() || bar.right() <= row.left(),
+                            "{size:?}: {bar:?} over {row:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_head_is_centred_on_its_tile() {
+        let f = fixture();
+        for (name, size) in [
+            ("notes.txt", [1280.0, 800.0]),
+            ("project/", [1280.0, 800.0]),
+            ("project/", [640.0, 700.0]),
+        ] {
+            let h = harness_sized(state_at(&f, name), 0.25, size.into());
+            let top = step(&h, 1).top();
+            let card = super::super::tests::painted_rects(&h.output().shapes)
+                .into_iter()
+                .map(|(r, _)| r)
+                .filter(|r| (top - r.bottom() - 12.0).abs() < 1.0 && r.width() > 200.0)
+                .map(|r| r.center().y)
+                .next()
+                .expect("the header card");
+            let inside: Vec<egui::Rect> = h
+                .output()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                    _ => None,
+                })
+                .filter(|r| {
+                    r.bottom() < top && r.top() > 70.0 && r.left() > step(&h, 1).left() + 90.0
+                })
+                .collect();
+            let text = inside.iter().skip(1).fold(inside[0], |a, b| a.union(*b));
+            assert!(
+                (text.center().y - card).abs() < 2.0,
+                "{name} {size:?} {text:?} {card}"
+            );
+            let tile = super::super::tests::painted_rects(&h.output().shapes)
+                .into_iter()
+                .find(|(r, _)| r.size() == egui::vec2(64.0, 64.0))
+                .unwrap()
+                .0;
+            assert!((tile.center().y - card).abs() < 1.0, "{name} {size:?}");
+        }
+    }
+
+    #[test]
+    fn the_note_under_a_path_is_indented_to_it() {
+        let f = fixture();
+        std::fs::write(f.dir.path().join("project").join(A), b"edited").unwrap();
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.load_files();
+        state.tick();
+        // three narrow steps: the note goes under the path
+        let h = harness_sized(state, 0.25, egui::vec2(1060.0, 800.0));
+        let note = h.get_by_label("Changed outside CitrusTool").rect();
+        let path = h.get_by_label_contains("a.txt").rect();
+        assert!(note.top() >= path.bottom(), "{note:?} {path:?}");
+        assert!((note.left() - path.left()).abs() < 1.0, "{note:?} {path:?}");
     }
 
     #[test]

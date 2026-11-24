@@ -129,7 +129,13 @@ fn shorten_start(ui: &Ui, text: &str, font: &egui::FontId, width: f32) -> String
 
 /// The folder path and the library, over the whole height of the sidebar.
 pub(super) fn sidebar(ui: &mut Ui, state: &mut GuiState) {
-    header(ui, state);
+    // the list's scroll bar has the room at the right of the rows
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            right: crate::theme::SCROLL_GUTTER as i8,
+            ..egui::Margin::ZERO
+        })
+        .show(ui, |ui| header(ui, state));
     list::folder_list(ui, state);
 }
 

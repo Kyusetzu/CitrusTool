@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 
 use crate::icons::{self, Icon};
-use crate::look::{DISABLED_CONTAINER, DISABLED_CONTENT, HOVER, PRESSED, Tokens};
+use crate::look::{DISABLED_CONTAINER, DISABLED_CONTENT, HOVER, PRESSED, Tokens, TypeRole};
 
 /// The Material state layer over a control: its content colour at 8 % while hovered and 12 %
 /// while pressed, so a fill that never changes still answers the pointer.
@@ -351,12 +351,20 @@ pub fn filter_chip<'t>(t: &'t Tokens, label: &str, selected: bool) -> Button<'t>
     Button::new(t, Kind::FilterChip, label).selected(selected)
 }
 
-impl Widget for Button<'_> {
-    fn ui(self, ui: &mut Ui) -> Response {
-        let (t, r) = (self.t, &self.t.roles);
+/// The measures of a kind of button.
+struct Measures {
+    height: f32,
+    corner: CornerRadius,
+    font: TypeRole,
+    pad: f32,
+    icon: f32,
+}
+
+impl Button<'_> {
+    fn measures(&self) -> Measures {
+        let (t, ts) = (self.t, &self.t.type_scale);
         let full = CornerRadius::same(t.radius.full);
-        let ts = &t.type_scale;
-        let (height, corner, font, pad, icon_size) = match self.kind {
+        let (height, corner, font, pad, icon) = match self.kind {
             Kind::Filled | Kind::Tonal | Kind::Outlined => {
                 (t.size.button, full, ts.label_large, 24.0, t.size.icon_small)
             }
@@ -377,6 +385,53 @@ impl Widget for Button<'_> {
                 t.size.icon_small,
             ),
         };
+        Measures {
+            height,
+            corner,
+            font,
+            // a full-width button's label has its own room to be cut to
+            pad: if self.full_width { 16.0 } else { pad },
+            icon,
+        }
+    }
+
+    /// The symbol drawn: a chosen filter chip leads with a check.
+    fn symbol(&self) -> Option<Icon> {
+        match self.kind {
+            Kind::FilterChip if self.selected => Some(Icon::Check),
+            _ => self.icon,
+        }
+    }
+
+    /// The room of the symbol with its gap, and of the shortcut letter with its gap.
+    fn sides(&self, ui: &Ui, m: &Measures) -> (f32, f32) {
+        let key = self.trailing.as_ref().map_or(0.0, |k| {
+            let galley = one_line(ui.painter(), k, key_font(self.t), f32::INFINITY);
+            galley.size().x + 8.0
+        });
+        (self.symbol().map_or(0.0, |_| m.icon + 8.0), key)
+    }
+
+    /// The width it takes in `ui`, for a layout that must know before it is added.
+    pub fn width(&self, ui: &Ui) -> f32 {
+        if self.kind == Kind::Icon {
+            return self.t.size.button;
+        }
+        if self.full_width {
+            return ui.available_width();
+        }
+        let m = self.measures();
+        let (symbol, key) = self.sides(ui, &m);
+        let label = one_line(ui.painter(), &self.label, m.font.font(), f32::INFINITY);
+        2.0 * m.pad + symbol + label.size().x + key
+    }
+}
+
+impl Widget for Button<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let (t, r) = (self.t, &self.t.roles);
+        let m = self.measures();
+        let (pad, icon_size, corner, font) = (m.pad, m.icon, m.corner, m.font);
         let paint = match self.kind {
             Kind::Filled | Kind::Large => Paint::new(Some(r.primary), r.on_primary, None),
             Kind::Tonal => Paint::new(Some(r.secondary_container), r.on_secondary_container, None),
@@ -397,22 +452,16 @@ impl Widget for Button<'_> {
             content: self.content.unwrap_or(paint.content),
             outline: paint.outline.filter(|_| self.container.is_none()),
         };
-        // a chosen filter chip leads with a check
-        let icon = match self.kind {
-            Kind::FilterChip if self.selected => Some(Icon::Check),
-            _ => self.icon,
-        };
+        let icon = self.symbol();
         let enabled = self.enabled && ui.is_enabled();
-        // a full-width button's label has its own room to be cut to
-        let pad = if self.full_width { 16.0 } else { pad };
-        let icon_w = icon.map_or(0.0, |_| icon_size + 8.0);
+        let width = self.width(ui);
+        let (icon_w, key_w) = self.sides(ui, &m);
         let key = self
             .trailing
             .as_ref()
             .map(|k| one_line(ui.painter(), k, key_font(t), f32::INFINITY));
-        let key_w = key.as_ref().map_or(0.0, |k| k.size().x + 8.0);
         let room = if self.full_width {
-            ui.available_width() - 2.0 * pad - icon_w - key_w
+            width - 2.0 * pad - icon_w - key_w
         } else {
             f32::INFINITY
         };
@@ -421,9 +470,15 @@ impl Widget for Button<'_> {
             let galley = line(font.font());
             // a large action that does not fit takes the other buttons' size, then a second line
             if galley.elided && self.kind == Kind::Large {
-                let small = line(ts.label_large.font());
+                let small = line(t.type_scale.label_large.font());
                 if small.elided {
-                    lines(ui.painter(), &self.label, ts.label_large.font(), room, 2)
+                    lines(
+                        ui.painter(),
+                        &self.label,
+                        t.type_scale.label_large.font(),
+                        room,
+                        2,
+                    )
                 } else {
                     small
                 }
@@ -432,13 +487,8 @@ impl Widget for Button<'_> {
             }
         });
         let text_w = galley.as_ref().map_or(0.0, |g| g.size().x);
-        let width = match self.kind {
-            Kind::Icon => t.size.button,
-            _ if self.full_width => ui.available_width(),
-            _ => 2.0 * pad + icon_w + text_w + key_w,
-        };
         let (rect, response) =
-            ui.allocate_exact_size(vec2(width, height), sense(enabled, Sense::click()));
+            ui.allocate_exact_size(vec2(width, m.height), sense(enabled, Sense::click()));
         let selectable = matches!(self.kind, Kind::FilterChip) || self.selected;
         let name = self.name.as_ref().unwrap_or(&self.label);
         response.widget_info(|| {
@@ -453,7 +503,10 @@ impl Widget for Button<'_> {
             let content = paint_control(&painter, t, &response, rect, corner, paint, enabled);
             let mut x = rect.left() + pad;
             if self.full_width {
-                x += ((room - text_w) / 2.0).max(0.0);
+                // symbol and label in the middle of the button, as far as the key leaves it free
+                let group = icon_w + text_w;
+                let last = rect.right() - pad - key_w - group;
+                x = (rect.center().x - group / 2.0).min(last).max(x);
             }
             if let Some(icon) = icon {
                 let at = match self.kind {
@@ -990,6 +1043,12 @@ impl Widget for ListRow<'_> {
                             pos2(x, rect.center().y - TILE / 2.0),
                             Vec2::splat(TILE),
                         );
+                        // on the selection's own container a tinted tile would vanish
+                        let (fill, on) = if self.selected {
+                            (r.surface_container_lowest, r.on_surface)
+                        } else {
+                            (fill, on)
+                        };
                         painter.rect_filled(tile, TILE_CORNER, fill);
                         let ink = if enabled { on } else { content };
                         paint_icon(&painter, icon, filled, tile.center(), ROW_ICON, ink);
@@ -1688,6 +1747,51 @@ mod tests {
             assert!(mod_card.height() > 56.0 && mod_card.width() <= 160.5);
             let action = h.get_by_label("Build (B)").rect();
             assert_eq!((action.width(), action.height()), (160.0, 56.0));
+        }
+    }
+
+    #[test]
+    fn a_full_width_button_centres_its_symbol_and_label() {
+        let h = harness(Theme::Light, true, |ui, t, _, _| {
+            ui.set_width(300.0);
+            let send = outlined(t, "Send to 3DS").icon(Icon::Send);
+            ui.add(send.full_width().trailing("T"));
+        });
+        let button = h.get_by_label("Send to 3DS").rect();
+        let texts: Vec<egui::Rect> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() != "T" => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 2);
+        let group = texts[0].union(texts[1]);
+        assert!(
+            (group.center().x - button.center().x).abs() < 1.5,
+            "{group:?}"
+        );
+    }
+
+    #[test]
+    fn a_button_knows_its_width() {
+        for draw in [
+            (|ui, t, _, _| {
+                let b = || chip(t, "Keys ready").icon(Icon::Key);
+                let width = b().width(ui);
+                assert_eq!(ui.add(b()).rect.width(), width);
+            }) as Draw,
+            |ui, t, _, _| {
+                let b = || filled(t, "Build");
+                let width = b().width(ui);
+                assert_eq!(ui.add(b()).rect.width(), width);
+            },
+        ] {
+            harness(Theme::Light, true, draw);
         }
     }
 

@@ -177,17 +177,35 @@ fn raised(p: &Palette) -> Palette {
     }
 }
 
+/// A card between the path's header and its steps: a pane of its own.
+fn path_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let t = crate::look::of(ui);
+    Frame::new()
+        .fill(t.roles.surface_container_low)
+        .corner_radius(t.radius.pane)
+        .inner_margin(Margin::symmetric(24, 16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
 /// Why the selected project cannot be built, if it cannot; whether it said so.
 fn broken_card(ui: &mut Ui, p: &Palette, state: &GuiState) -> bool {
     let Some(Form::Broken { error, .. }) = &state.form else {
         return false;
     };
-    card(ui, p, |ui| {
+    let say = |ui: &mut Ui| {
         ui.label(
             RichText::new("This project cannot be built.").family(FontFamily::Name(MEDIUM.into())),
         );
         ui.add(egui::Label::new(RichText::new(error).color(p.error)).wrap());
-    });
+    };
+    if shows_path(state) {
+        path_card(ui, say);
+    } else {
+        card(ui, p, say);
+    }
     true
 }
 
@@ -242,7 +260,9 @@ fn card_head(ui: &mut Ui, p: &Palette, title: &str, purpose: &str, in_path: bool
 fn first_start_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let idle = state.running().is_none();
     let start = state.listing.dir.clone();
-    card(ui, p, |ui| {
+    let on_path = shows_path(state);
+    let t = crate::look::of(ui);
+    let ask = |ui: &mut Ui| {
         ui.label(RichText::new("Set up your keys").heading());
         ui.add(
             egui::Label::new(
@@ -274,18 +294,14 @@ fn first_start_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             ui.add_space(6.0);
         }
         ui.horizontal_wrapped(|ui| {
-            let dump = ui.add_enabled(idle, filled(p, "Use console dump…"));
-            if idle {
-                paint_state_layer(ui, &dump, p.on_primary, PILL);
-            }
-            if dump.clicked()
+            let dump = crate::widgets::filled(&t, "Use console dump…").enabled(idle);
+            if ui.add(dump).clicked()
                 && let Some(dir) = rfd::FileDialog::new().set_directory(&start).pick_folder()
             {
                 state.setup_from_dump(dir);
             }
-            if ui
-                .add_enabled(idle, outlined(p, "Import key file…"))
-                .clicked()
+            let import = crate::widgets::outlined(&t, "Import key file…").enabled(idle);
+            if ui.add(import).clicked()
                 && let Some(file) = rfd::FileDialog::new().set_directory(&start).pick_file()
             {
                 state.setup_import(file);
@@ -296,7 +312,12 @@ fn first_start_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 .small()
                 .color(p.on_surface_variant),
         );
-    });
+    };
+    if on_path {
+        path_card(ui, ask);
+    } else {
+        card(ui, p, ask);
+    }
 }
 
 /// Info or Verify before it ran (an inspect-only file starts here).

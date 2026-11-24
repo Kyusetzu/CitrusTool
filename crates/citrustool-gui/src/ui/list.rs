@@ -142,15 +142,15 @@ pub(super) fn tile(kind: &EntryKind, r: &Roles) -> (Icon, Color32, Color32) {
 }
 
 /// The height of a folder's row: M3's one-line row.
-pub fn folder_row_height(_: &egui::Style) -> f32 {
+pub fn folder_row_height() -> f32 {
     crate::look::SIZE.list_row_one_line
 }
 
 /// The height of an entry's row: folders take one line, titles, projects and files two. The
 /// list lays rows out by it, so it is exactly what is drawn.
-fn row_height(entry: &Entry, style: &egui::Style) -> f32 {
+fn row_height(entry: &Entry) -> f32 {
     match group_of(&entry.kind) {
-        Group::Folders => folder_row_height(style),
+        Group::Folders => folder_row_height(),
         _ => crate::look::SIZE.list_row,
     }
 }
@@ -227,13 +227,15 @@ pub(super) fn folder_list(ui: &mut Ui, state: &mut GuiState) {
         tops.push(y);
         y += match line {
             Line::Header(_) => HEADER_HEIGHT,
-            Line::Entry(i) => row_height(&state.listing.entries[*i], ui.style()) + gap,
+            Line::Entry(i) => row_height(&state.listing.entries[*i]) + gap,
         };
     }
     tops.push(y);
     let total = y;
     area.show_viewport(ui, |ui, view| {
         ui.spacing_mut().item_spacing.y = 0.0;
+        // the scroll bar stands beside the rows
+        ui.set_max_width(ui.available_width() - crate::theme::SCROLL_GUTTER);
         let origin = ui.cursor().top();
         if reveal && let Some(at) = lines.iter().position(|l| *l == Line::Entry(selected)) {
             let target = egui::Rect::from_min_size(
@@ -350,7 +352,8 @@ mod tests {
             // the tiles are tinted by kind
             for (name, tint) in [
                 ("game.cia", r.primary_container),
-                ("project/", r.secondary_container),
+                // on the selection's own container a tinted tile would vanish
+                ("project/", r.surface_container_lowest),
                 ("notes.txt", r.tertiary_container),
             ] {
                 let at = row(name);
@@ -361,6 +364,10 @@ mod tests {
                     "{theme:?} {name}"
                 );
             }
+            assert_eq!(
+                super::tile(&EntryKind::Project, &r).1,
+                r.secondary_container
+            );
         }
     }
 

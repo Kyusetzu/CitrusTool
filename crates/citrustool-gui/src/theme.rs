@@ -202,6 +202,9 @@ pub const SYMBOLS: &str = "symbols";
 /// The named font family of the filled Material Symbols, for an active or selected state.
 pub const SYMBOLS_FILLED: &str = "symbols-filled";
 
+/// The room a scroll bar takes at its widest; a list leaves it free beside its rows.
+pub const SCROLL_GUTTER: f32 = 10.0;
+
 /// The egui style of `seed` in `theme`: the roles, Material 3 shapes and the type scale.
 pub fn style(seed: Color32, theme: Theme) -> egui::Style {
     let t = look::tokens(seed, theme);
@@ -261,6 +264,7 @@ pub fn style(seed: Color32, theme: Theme) -> egui::Style {
     // the resting scroll handle shows in the text tone, over any container
     s.scroll = egui::style::ScrollStyle {
         foreground_color: true,
+        bar_width: SCROLL_GUTTER,
         dormant_handle_opacity: 0.5,
         active_handle_opacity: 0.7,
         interact_handle_opacity: 1.0,
