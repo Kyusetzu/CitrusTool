@@ -793,6 +793,36 @@ pub(crate) mod tests {
         state
     }
 
+    /// Every filled rectangle `shapes` paint, nested shapes included: its rect and fill.
+    pub(crate) fn painted_rects(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<(egui::Rect, Color32)> {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<(egui::Rect, Color32)>) {
+            match shape {
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::epaint::Shape::Rect(r) => out.push((r.rect, r.fill)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+        out
+    }
+
+    /// The text of every galley `shapes` paint, nested shapes included.
+    pub(crate) fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+        out
+    }
+
     /// Every colour `shapes` paint: fills, strokes and text, nested shapes included.
     pub(crate) fn painted_colours(shapes: &[egui::epaint::ClippedShape]) -> Vec<Color32> {
         use egui::epaint::{ColorMode, Shape};

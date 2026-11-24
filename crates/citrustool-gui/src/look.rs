@@ -22,8 +22,10 @@ pub const DISABLED_CONTAINER: f32 = 0.12;
 /// Corner radii in points; 255 rounds fully.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Radius {
-    /// Panes and cards.
+    /// Panes.
     pub pane: u8,
+    /// Cards inside a pane.
+    pub card: u8,
     /// The large action of a step.
     pub large_action: u8,
     /// Chips, the kind tag and small marks.
@@ -110,6 +112,7 @@ pub struct TypeScale {
 
 pub const RADIUS: Radius = Radius {
     pane: 24,
+    card: 16,
     large_action: 16,
     chip: 8,
     dialog: 28,

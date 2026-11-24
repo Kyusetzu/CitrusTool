@@ -2,9 +2,15 @@
 //! theme: buttons, chips, the segmented button, switch, slider, search pill, list row, card and
 //! tabs. Each answers the pointer with M3 state layers and shows a ring on keyboard focus.
 
-use eframe::egui::Color32;
+use std::ops::RangeInclusive;
 
-use crate::look::{HOVER, PRESSED};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Frame, Margin, Painter, Rect, Response, Sense,
+    Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, accesskit::Role, pos2, vec2,
+};
+
+use crate::icons::{self, Icon};
+use crate::look::{DISABLED_CONTAINER, DISABLED_CONTENT, HOVER, PRESSED, Tokens};
 
 /// The Material state layer over a control: its content colour at 8 % while hovered and 12 %
 /// while pressed, so a fill that never changes still answers the pointer.
@@ -15,4 +21,1252 @@ pub fn state_layer(content: Color32, hovered: bool, pressed: bool) -> Option<Col
         (false, false) => return None,
     };
     Some(content.gamma_multiply(opacity))
+}
+
+/// The colours of a control: its container (if filled), content and outline (if any).
+#[derive(Debug, Clone, Copy)]
+struct Paint {
+    container: Option<Color32>,
+    content: Color32,
+    outline: Option<Color32>,
+}
+
+impl Paint {
+    fn new(container: Option<Color32>, content: Color32, outline: Option<Color32>) -> Self {
+        Self {
+            container,
+            content,
+            outline,
+        }
+    }
+
+    /// The same control disabled: on-surface at 38 % for the content, 12 % for the container
+    /// and the outline.
+    fn disabled(self, t: &Tokens) -> Self {
+        let on = t.roles.on_surface;
+        Self {
+            container: self
+                .container
+                .map(|_| on.gamma_multiply(DISABLED_CONTAINER)),
+            content: on.gamma_multiply(DISABLED_CONTENT),
+            outline: self.outline.map(|_| on.gamma_multiply(DISABLED_CONTAINER)),
+        }
+    }
+}
+
+/// The painter of `ui` with the opacity a disabled `ui` took away given back: a disabled
+/// control draws at M3's own 38 % and 12 %, not at those times egui's fade.
+fn painter_for(ui: &Ui) -> Painter {
+    let mut painter = ui.painter().clone();
+    let fade = ui.visuals().disabled_alpha();
+    if !ui.is_enabled() && fade > 0.0 {
+        painter.set_opacity((painter.opacity() / fade).min(1.0));
+    }
+    painter
+}
+
+/// `corner` grown by `by` points, so a ring outside keeps the control's shape.
+fn grown(corner: CornerRadius, by: f32) -> CornerRadius {
+    let g = |c: u8| {
+        if c == 255 {
+            255
+        } else {
+            c.saturating_add(by.round() as u8)
+        }
+    };
+    CornerRadius {
+        nw: g(corner.nw),
+        ne: g(corner.ne),
+        sw: g(corner.sw),
+        se: g(corner.se),
+    }
+}
+
+/// The keyboard focus ring: 2 px in primary, 2 px outside `rect`.
+fn focus_ring(painter: &Painter, t: &Tokens, rect: Rect, corner: CornerRadius) {
+    let gap = t.size.focus_gap;
+    painter.rect_stroke(
+        rect.expand(gap),
+        grown(corner, gap),
+        Stroke::new(t.size.focus_ring, t.roles.primary),
+        StrokeKind::Outside,
+    );
+}
+
+/// Paints a control's container, state layer, outline and focus ring; returns the colour its
+/// content takes.
+fn paint_control(
+    painter: &Painter,
+    t: &Tokens,
+    response: &Response,
+    rect: Rect,
+    corner: CornerRadius,
+    paint: Paint,
+    enabled: bool,
+) -> Color32 {
+    let paint = if enabled { paint } else { paint.disabled(t) };
+    if let Some(container) = paint.container {
+        painter.rect_filled(rect, corner, container);
+    }
+    if enabled
+        && let Some(layer) = state_layer(
+            paint.content,
+            response.hovered(),
+            response.is_pointer_button_down_on(),
+        )
+    {
+        painter.rect_filled(rect, corner, layer);
+    }
+    if let Some(outline) = paint.outline {
+        painter.rect_stroke(rect, corner, Stroke::new(1.0, outline), StrokeKind::Inside);
+    }
+    if enabled && response.has_focus() {
+        focus_ring(painter, t, rect, corner);
+    }
+    paint.content
+}
+
+/// Draws `icon` centred at `at`.
+fn paint_icon(painter: &Painter, icon: Icon, filled: bool, at: egui::Pos2, size: f32, c: Color32) {
+    let (family, ch) = icons::glyph(icon, filled);
+    painter.text(
+        at,
+        Align2::CENTER_CENTER,
+        ch.to_string(),
+        FontId::new(size, family),
+        c,
+    );
+}
+
+/// A click sense for an enabled control, a hover sense for a disabled one.
+fn sense(enabled: bool, sense: Sense) -> Sense {
+    if enabled { sense } else { Sense::hover() }
+}
+
+/// The kinds of [`Button`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Filled,
+    Tonal,
+    Outlined,
+    Text,
+    Large,
+    Icon,
+    Chip,
+    FilterChip,
+}
+
+/// A button, icon button or chip; add it with `ui.add`.
+#[must_use = "add it with `ui.add`"]
+pub struct Button<'t> {
+    t: &'t Tokens,
+    kind: Kind,
+    label: String,
+    icon: Option<Icon>,
+    enabled: bool,
+    selected: bool,
+}
+
+impl<'t> Button<'t> {
+    fn new(t: &'t Tokens, kind: Kind, label: &str) -> Self {
+        Self {
+            t,
+            kind,
+            label: label.to_string(),
+            icon: None,
+            enabled: true,
+            selected: false,
+        }
+    }
+
+    /// A symbol before the label (the icon button's own symbol).
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    /// Whether it can be used; disabled it draws at M3's 38 % and 12 %.
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Whether a filter chip or an icon button is on.
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+}
+
+/// The filled button: the one main action of a view.
+pub fn filled<'t>(t: &'t Tokens, label: &str) -> Button<'t> {
+    Button::new(t, Kind::Filled, label)
+}
+
+/// The tonal button, on the secondary container.
+pub fn tonal<'t>(t: &'t Tokens, label: &str) -> Button<'t> {
+    Button::new(t, Kind::Tonal, label)
+}
+
+/// The outlined button.
+pub fn outlined<'t>(t: &'t Tokens, label: &str) -> Button<'t> {
+    Button::new(t, Kind::Outlined, label)
+}
+
+/// The text button.
+pub fn text<'t>(t: &'t Tokens, label: &str) -> Button<'t> {
+    Button::new(t, Kind::Text, label)
+}
+
+/// The large action of a step: 56 px, 16 px corners.
+pub fn large_action<'t>(t: &'t Tokens, label: &str) -> Button<'t> {
+    Button::new(t, Kind::Large, label)
+}
+
+/// An icon button; `label` is what a screen reader says.
+pub fn icon_button<'t>(t: &'t Tokens, icon: Icon, label: &str) -> Button<'t> {
+    Button::new(t, Kind::Icon, label).icon(icon)
+}
+
+/// An assist chip.
+pub fn chip<'t>(t: &'t Tokens, label: &str) -> Button<'t> {
+    Button::new(t, Kind::Chip, label)
+}
+
+/// A filter chip, on or off.
+pub fn filter_chip<'t>(t: &'t Tokens, label: &str, selected: bool) -> Button<'t> {
+    Button::new(t, Kind::FilterChip, label).selected(selected)
+}
+
+impl Widget for Button<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let (t, r) = (self.t, &self.t.roles);
+        let full = CornerRadius::same(t.radius.full);
+        let ts = &t.type_scale;
+        let (height, corner, font, pad, icon_size) = match self.kind {
+            Kind::Filled | Kind::Tonal | Kind::Outlined => {
+                (t.size.button, full, ts.label_large, 24.0, t.size.icon_small)
+            }
+            Kind::Text => (t.size.button, full, ts.label_large, 12.0, t.size.icon_small),
+            Kind::Large => (
+                t.size.large_action,
+                CornerRadius::same(t.radius.large_action),
+                ts.title_medium,
+                24.0,
+                t.size.icon,
+            ),
+            Kind::Icon => (t.size.button, full, ts.label_large, 0.0, t.size.icon),
+            Kind::Chip | Kind::FilterChip => (
+                t.size.chip,
+                CornerRadius::same(t.radius.chip),
+                ts.label_large,
+                12.0,
+                t.size.icon_small,
+            ),
+        };
+        let paint = match self.kind {
+            Kind::Filled | Kind::Large => Paint::new(Some(r.primary), r.on_primary, None),
+            Kind::Tonal => Paint::new(Some(r.secondary_container), r.on_secondary_container, None),
+            Kind::Outlined => Paint::new(None, r.primary, Some(r.outline)),
+            Kind::Text => Paint::new(None, r.primary, None),
+            Kind::Icon if self.selected => {
+                Paint::new(Some(r.secondary_container), r.on_secondary_container, None)
+            }
+            Kind::Icon => Paint::new(None, r.on_surface_variant, None),
+            Kind::Chip => Paint::new(None, r.on_surface, Some(r.outline_variant)),
+            Kind::FilterChip if self.selected => {
+                Paint::new(Some(r.secondary_container), r.on_secondary_container, None)
+            }
+            Kind::FilterChip => Paint::new(None, r.on_surface_variant, Some(r.outline_variant)),
+        };
+        // a chosen filter chip leads with a check
+        let icon = match self.kind {
+            Kind::FilterChip if self.selected => Some(Icon::Check),
+            _ => self.icon,
+        };
+        let enabled = self.enabled && ui.is_enabled();
+        let galley = (self.kind != Kind::Icon).then(|| {
+            ui.painter()
+                .layout_no_wrap(self.label.clone(), font.font(), Color32::PLACEHOLDER)
+        });
+        let width = match self.kind {
+            Kind::Icon => t.size.button,
+            _ => {
+                let icon_w = icon.map_or(0.0, |_| icon_size + 8.0);
+                2.0 * pad + icon_w + galley.as_ref().map_or(0.0, |g| g.size().x)
+            }
+        };
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(width, height), sense(enabled, Sense::click()));
+        let selectable = matches!(self.kind, Kind::FilterChip) || self.selected;
+        response.widget_info(|| {
+            if selectable {
+                WidgetInfo::selected(Role::Button, enabled, self.selected, &self.label)
+            } else {
+                WidgetInfo::labeled(Role::Button, enabled, &self.label)
+            }
+        });
+        if ui.is_rect_visible(rect) {
+            let painter = painter_for(ui);
+            let content = paint_control(&painter, t, &response, rect, corner, paint, enabled);
+            let mut x = rect.left() + pad;
+            if let Some(icon) = icon {
+                let at = match self.kind {
+                    Kind::Icon => rect.center(),
+                    _ => pos2(x + icon_size / 2.0, rect.center().y),
+                };
+                paint_icon(&painter, icon, self.selected, at, icon_size, content);
+                x += icon_size + 8.0;
+            }
+            if let Some(galley) = galley {
+                let y = rect.center().y - galley.size().y / 2.0;
+                painter.galley(pos2(x, y), galley, content);
+            }
+        }
+        response
+    }
+}
+
+/// A segmented button of `choices` with a check on the chosen one; returns a new choice.
+pub fn segmented<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    t: &Tokens,
+    choices: &[(T, &str)],
+    current: &mut T,
+) -> Option<T> {
+    let r = &t.roles;
+    let enabled = ui.is_enabled();
+    let font = t.type_scale.label_large.font();
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let last = choices.len().saturating_sub(1);
+        for (i, &(value, label)) in choices.iter().enumerate() {
+            let selected = *current == value;
+            let end = |cond: bool| if cond { t.radius.full } else { 0 };
+            let corner = CornerRadius {
+                nw: end(i == 0),
+                sw: end(i == 0),
+                ne: end(i == last),
+                se: end(i == last),
+            };
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(label.to_string(), font.clone(), Color32::PLACEHOLDER);
+            let check = if selected {
+                t.size.icon_small + 8.0
+            } else {
+                0.0
+            };
+            let width = 24.0 + check + galley.size().x;
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(width, t.size.button), sense(enabled, Sense::click()));
+            response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, selected, label));
+            let paint = if selected {
+                Paint::new(
+                    Some(r.secondary_container),
+                    r.on_secondary_container,
+                    Some(r.outline),
+                )
+            } else {
+                Paint::new(None, r.on_surface, Some(r.outline))
+            };
+            if ui.is_rect_visible(rect) {
+                let painter = painter_for(ui);
+                let content = paint_control(&painter, t, &response, rect, corner, paint, enabled);
+                let mut x = rect.left() + 12.0;
+                if selected {
+                    let at = pos2(x + t.size.icon_small / 2.0, rect.center().y);
+                    paint_icon(&painter, Icon::Check, false, at, t.size.icon_small, content);
+                    x += check;
+                }
+                let y = rect.center().y - galley.size().y / 2.0;
+                painter.galley(pos2(x, y), galley, content);
+            }
+            if response.clicked() && !selected {
+                *current = value;
+                chosen = Some(value);
+            }
+        }
+    });
+    chosen
+}
+
+/// A switch with its label before it; a click anywhere on it flips `on`.
+pub fn switch(ui: &mut Ui, t: &Tokens, on: &mut bool, label: &str) -> Response {
+    let r = &t.roles;
+    let enabled = ui.is_enabled();
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        t.type_scale.body_medium.font(),
+        Color32::PLACEHOLDER,
+    );
+    let [w, h] = t.size.switch;
+    let size = vec2(galley.size().x + 16.0 + w, h.max(galley.size().y));
+    let (rect, mut response) = ui.allocate_exact_size(size, sense(enabled, Sense::click()));
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| WidgetInfo::selected(Role::Switch, enabled, *on, label));
+    if ui.is_rect_visible(rect) {
+        let painter = painter_for(ui);
+        let track = Rect::from_min_size(
+            pos2(rect.right() - w, rect.center().y - h / 2.0),
+            vec2(w, h),
+        );
+        let full = CornerRadius::same(t.radius.full);
+        let (paint, handle, handle_colour) = if *on {
+            (
+                Paint::new(Some(r.primary), r.on_primary, None),
+                24.0,
+                r.on_primary,
+            )
+        } else {
+            (
+                Paint::new(
+                    Some(r.surface_container_highest),
+                    r.outline,
+                    Some(r.outline),
+                ),
+                16.0,
+                r.outline,
+            )
+        };
+        let label_colour = if enabled {
+            r.on_surface
+        } else {
+            r.on_surface.gamma_multiply(DISABLED_CONTENT)
+        };
+        // the track's own state layer sits on the handle, so draw the track without it
+        let paint = if enabled { paint } else { paint.disabled(t) };
+        if let Some(fill) = paint.container {
+            painter.rect_filled(track, full, fill);
+        }
+        if let Some(outline) = paint.outline {
+            painter.rect_stroke(track, full, Stroke::new(2.0, outline), StrokeKind::Inside);
+        }
+        let x = if *on {
+            track.right() - h / 2.0
+        } else {
+            track.left() + h / 2.0
+        };
+        let centre = pos2(x, track.center().y);
+        if enabled
+            && let Some(layer) = state_layer(
+                handle_colour,
+                response.hovered(),
+                response.is_pointer_button_down_on(),
+            )
+        {
+            painter.circle_filled(centre, 20.0, layer);
+        }
+        let handle_colour = if enabled {
+            handle_colour
+        } else {
+            paint.content
+        };
+        painter.circle_filled(centre, handle / 2.0, handle_colour);
+        if enabled && response.has_focus() {
+            focus_ring(&painter, t, track, full);
+        }
+        let y = rect.center().y - galley.size().y / 2.0;
+        painter.galley(pos2(rect.left(), y), galley, label_colour);
+    }
+    response
+}
+
+/// A slider over `range`; the arrow keys move it by a hundredth.
+pub fn slider(
+    ui: &mut Ui,
+    t: &Tokens,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    label: &str,
+) -> Response {
+    let r = &t.roles;
+    let enabled = ui.is_enabled();
+    let [handle_w, handle_h] = t.size.slider_handle;
+    let width = ui.available_width().clamp(120.0, 320.0);
+    let (rect, mut response) = ui.allocate_exact_size(
+        vec2(width, handle_h),
+        sense(enabled, Sense::click_and_drag()),
+    );
+    let (lo, hi) = (*range.start(), *range.end());
+    let span = (hi - lo).max(f32::EPSILON);
+    let before = *value;
+    if let Some(pointer) = response.interact_pointer_pos() {
+        let f = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        *value = lo + f * span;
+    }
+    if response.has_focus() {
+        let step = span / 100.0;
+        let (right, left) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown),
+            )
+        });
+        if right {
+            *value += step;
+        }
+        if left {
+            *value -= step;
+        }
+    }
+    *value = value.clamp(lo, hi);
+    if *value != before {
+        response.mark_changed();
+    }
+    response.widget_info(|| WidgetInfo::slider(enabled, f64::from(*value), label));
+    if ui.is_rect_visible(rect) {
+        let painter = painter_for(ui);
+        let f = (*value - lo) / span;
+        let x = rect.left() + f * rect.width();
+        let track_h = t.size.slider_track;
+        let y = rect.center().y;
+        let corner = CornerRadius::same((track_h / 2.0) as u8);
+        let gap = 6.0;
+        let on = r.on_surface;
+        let (active, inactive, handle) = if enabled {
+            (r.primary, r.secondary_container, r.primary)
+        } else {
+            (
+                on.gamma_multiply(DISABLED_CONTENT),
+                on.gamma_multiply(DISABLED_CONTAINER),
+                on.gamma_multiply(DISABLED_CONTENT),
+            )
+        };
+        let track = |from: f32, to: f32| {
+            Rect::from_min_max(pos2(from, y - track_h / 2.0), pos2(to, y + track_h / 2.0))
+        };
+        if x - gap > rect.left() {
+            painter.rect_filled(track(rect.left(), x - gap), corner, active);
+        }
+        if x + gap < rect.right() {
+            painter.rect_filled(track(x + gap, rect.right()), corner, inactive);
+        }
+        let bar = Rect::from_center_size(pos2(x, y), vec2(handle_w, handle_h));
+        let bar_corner = CornerRadius::same((handle_w / 2.0) as u8);
+        if enabled
+            && let Some(layer) = state_layer(
+                handle,
+                response.hovered(),
+                response.is_pointer_button_down_on(),
+            )
+        {
+            painter.rect_filled(bar.expand2(vec2(6.0, 0.0)), bar_corner, layer);
+        }
+        painter.rect_filled(bar, bar_corner, handle);
+        if enabled && response.has_focus() {
+            focus_ring(&painter, t, bar, bar_corner);
+        }
+    }
+    response
+}
+
+/// The search pill: a 48 px field on surface container high with a symbol and, if given, its
+/// shortcut. Returns the text field's response.
+pub fn search_pill(
+    ui: &mut Ui,
+    t: &Tokens,
+    text: &mut String,
+    hint: &str,
+    shortcut: Option<&str>,
+) -> Response {
+    let r = &t.roles;
+    let enabled = ui.is_enabled();
+    let full = CornerRadius::same(t.radius.full);
+    let paint = Paint::new(Some(r.surface_container_high), r.on_surface_variant, None);
+    let paint = if enabled { paint } else { paint.disabled(t) };
+    let text_colour = if enabled { r.on_surface } else { paint.content };
+    let painter = painter_for(ui);
+    let behind = painter.add(egui::Shape::Noop);
+    let height = t.size.search;
+    let inner = ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_height(height);
+            ui.add_space(16.0);
+            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(t.size.icon), Sense::hover());
+            paint_icon(
+                &painter,
+                Icon::Search,
+                false,
+                icon_rect.center(),
+                t.size.icon,
+                paint.content,
+            );
+            ui.add_space(12.0);
+            let badge = shortcut.map(|keys| {
+                ui.painter().layout_no_wrap(
+                    keys.to_string(),
+                    t.type_scale.label_medium.font(),
+                    Color32::PLACEHOLDER,
+                )
+            });
+            let badge_w = badge.as_ref().map_or(0.0, |g| g.size().x + 16.0 + 8.0);
+            let field_w = (ui.available_width() - badge_w - 8.0).max(40.0);
+            let font = t.type_scale.body_large.font();
+            let response = ui.add(crate::ui::text_input(
+                egui::TextEdit::singleline(text)
+                    .frame(egui::Frame::NONE)
+                    .font(font)
+                    .text_color(text_colour)
+                    .hint_text(egui::RichText::new(hint).color(paint.content))
+                    .desired_width(field_w),
+            ));
+            let response = response.on_hover_cursor(egui::CursorIcon::Text);
+            // a screen reader names the field by its hint
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_label(hint));
+            if let Some(galley) = badge {
+                let size = galley.size() + vec2(16.0, 8.0);
+                let (rect, badge_response) = ui.allocate_exact_size(size, Sense::hover());
+                badge_response
+                    .widget_info(|| WidgetInfo::labeled(Role::Label, enabled, galley.text()));
+                let fill = if enabled {
+                    r.surface_container_highest
+                } else {
+                    Color32::TRANSPARENT
+                };
+                painter.rect_filled(rect, CornerRadius::same(t.radius.chip), fill);
+                painter.galley(rect.min + vec2(8.0, 4.0), galley, paint.content);
+            }
+            response
+        },
+    );
+    let pill = inner.response.rect;
+    let response = inner.inner;
+    let mut shapes = vec![egui::Shape::rect_filled(
+        pill,
+        full,
+        paint.container.unwrap_or(Color32::TRANSPARENT),
+    )];
+    if enabled && response.hovered() {
+        shapes.push(egui::Shape::rect_filled(
+            pill,
+            full,
+            r.on_surface.gamma_multiply(HOVER),
+        ));
+    }
+    painter.set(behind, egui::Shape::Vec(shapes));
+    if enabled && response.has_focus() {
+        focus_ring(&painter, t, pill, full);
+    }
+    response
+}
+
+/// A list row; add it with `ui.add`.
+#[must_use = "add it with `ui.add`"]
+pub struct ListRow<'t> {
+    t: &'t Tokens,
+    headline: String,
+    supporting: Option<String>,
+    icon: Option<Icon>,
+    selected: bool,
+    enabled: bool,
+}
+
+/// A list row with `headline`, full width, fully rounded; selected in the secondary container.
+pub fn list_row<'t>(t: &'t Tokens, headline: &str) -> ListRow<'t> {
+    ListRow {
+        t,
+        headline: headline.to_string(),
+        supporting: None,
+        icon: None,
+        selected: false,
+        enabled: true,
+    }
+}
+
+impl ListRow<'_> {
+    /// A second line under the headline.
+    pub fn supporting(mut self, text: &str) -> Self {
+        self.supporting = Some(text.to_string());
+        self
+    }
+
+    /// A leading symbol.
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
+impl Widget for ListRow<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let (t, r) = (self.t, &self.t.roles);
+        let enabled = self.enabled && ui.is_enabled();
+        let ts = &t.type_scale;
+        let height = if self.supporting.is_some() {
+            t.size.list_row
+        } else {
+            t.size.button
+        };
+        let (rect, response) = ui.allocate_exact_size(
+            vec2(ui.available_width(), height),
+            sense(enabled, Sense::click()),
+        );
+        response.widget_info(|| {
+            WidgetInfo::selected(Role::Button, enabled, self.selected, &self.headline)
+        });
+        if ui.is_rect_visible(rect) {
+            let painter = painter_for(ui);
+            let paint = if self.selected {
+                Paint::new(Some(r.secondary_container), r.on_secondary_container, None)
+            } else {
+                Paint::new(None, r.on_surface, None)
+            };
+            let full = CornerRadius::same(t.radius.full);
+            let content = paint_control(&painter, t, &response, rect, full, paint, enabled);
+            let supporting_colour = match (enabled, self.selected) {
+                (false, _) => content,
+                (true, true) => r.on_secondary_container,
+                (true, false) => r.on_surface_variant,
+            };
+            let mut x = rect.left() + 16.0;
+            if let Some(icon) = self.icon {
+                let at = pos2(x + t.size.icon / 2.0, rect.center().y);
+                paint_icon(&painter, icon, self.selected, at, t.size.icon, content);
+                x += t.size.icon + 12.0;
+            }
+            let room = (rect.right() - 16.0 - x).max(0.0);
+            let line = |text: &str, font: FontId| {
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    text.to_string(),
+                    font,
+                    Color32::PLACEHOLDER,
+                );
+                job.wrap.max_width = room;
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                ui.fonts_mut(|f| f.layout_job(job))
+            };
+            let head = line(&self.headline, ts.body_large.font());
+            match &self.supporting {
+                Some(supporting) => {
+                    let sub = line(supporting, ts.body_medium.font());
+                    let total = head.size().y + sub.size().y;
+                    let top = rect.center().y - total / 2.0;
+                    let below = top + head.size().y;
+                    painter.galley(pos2(x, top), head, content);
+                    painter.galley(pos2(x, below), sub, supporting_colour);
+                }
+                None => {
+                    let y = rect.center().y - head.size().y / 2.0;
+                    painter.galley(pos2(x, y), head, content);
+                }
+            }
+        }
+        response
+    }
+}
+
+/// A card inside a pane: surface container, 16 px corners, 16 px inside.
+pub fn card(t: &Tokens) -> Frame {
+    Frame::new()
+        .fill(t.roles.surface_container)
+        .corner_radius(t.radius.card)
+        .inner_margin(Margin::same(16))
+}
+
+/// A row of tabs over a divider; returns a newly chosen tab.
+pub fn tabs(ui: &mut Ui, t: &Tokens, labels: &[&str], current: &mut usize) -> Option<usize> {
+    let r = &t.roles;
+    let enabled = ui.is_enabled();
+    let width = ui.available_width();
+    let each = width / labels.len().max(1) as f32;
+    let mut chosen = None;
+    let (row, _) = ui.allocate_exact_size(vec2(width, t.size.tab), Sense::hover());
+    let painter = painter_for(ui);
+    for (i, label) in labels.iter().enumerate() {
+        let rect = Rect::from_min_size(
+            pos2(row.left() + i as f32 * each, row.top()),
+            vec2(each, t.size.tab),
+        );
+        let response = ui.interact(
+            rect,
+            ui.scope_id().with(("tab", i)),
+            sense(enabled, Sense::click()),
+        );
+        let selected = *current == i;
+        response.widget_info(|| WidgetInfo::selected(Role::Tab, enabled, selected, *label));
+        let content = match (enabled, selected) {
+            (false, _) => r.on_surface.gamma_multiply(DISABLED_CONTENT),
+            (true, true) => r.primary,
+            (true, false) => r.on_surface_variant,
+        };
+        if enabled
+            && let Some(layer) = state_layer(
+                content,
+                response.hovered(),
+                response.is_pointer_button_down_on(),
+            )
+        {
+            painter.rect_filled(rect, 0, layer);
+        }
+        let galley = painter.layout_no_wrap(
+            label.to_string(),
+            t.type_scale.title_small.font(),
+            Color32::PLACEHOLDER,
+        );
+        let text_w = galley.size().x;
+        painter.galley(rect.center() - galley.size() / 2.0, galley, content);
+        if selected {
+            let indicator = Rect::from_center_size(
+                pos2(rect.center().x, rect.bottom() - 1.5),
+                vec2(text_w.max(24.0), 3.0),
+            );
+            let top = CornerRadius {
+                nw: 3,
+                ne: 3,
+                sw: 0,
+                se: 0,
+            };
+            painter.rect_filled(indicator, top, content);
+        }
+        if enabled && response.has_focus() {
+            let inner = rect.shrink(t.size.focus_ring + t.size.focus_gap);
+            focus_ring(&painter, t, inner, CornerRadius::same(8));
+        }
+        if response.clicked() && !selected {
+            *current = i;
+            chosen = Some(i);
+        }
+    }
+    painter.hline(
+        row.x_range(),
+        row.bottom(),
+        Stroke::new(1.0, r.outline_variant),
+    );
+    chosen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::look::{DISABLED_CONTAINER, DISABLED_CONTENT};
+    use egui::Theme;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
+
+    /// What a test widget changed: activations counted, and the values the stateful ones hold.
+    #[derive(Default)]
+    struct Probe {
+        activated: usize,
+        on: bool,
+        value: f32,
+        choice: usize,
+        text: String,
+    }
+
+    type Draw = fn(&mut Ui, &Tokens, bool, &mut Probe);
+
+    /// The widget drawn by `draw` (enabled or not) in `theme`, under a probe button that takes
+    /// the first Tab.
+    fn harness(theme: Theme, enabled: bool, draw: Draw) -> Harness<'static, Probe> {
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(500.0, 300.0))
+            .with_context_setup(move |ctx| {
+                crate::theme::install_fonts(ctx, false);
+                crate::theme::apply(ctx, crate::look::DEFAULT_SEED, theme.into());
+            })
+            .build_ui_state(
+                move |ui, probe: &mut Probe| {
+                    let t = crate::look::of(ui);
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        ui.vertical(|ui| draw(ui, &t, enabled, probe));
+                    });
+                },
+                Probe {
+                    choice: 1,
+                    ..Probe::default()
+                },
+            );
+        // the harness starts in its own theme
+        h.ctx.set_theme(theme);
+        h.run_steps(2);
+        h.run();
+        h
+    }
+
+    fn tokens(theme: Theme) -> Tokens {
+        crate::look::tokens(crate::look::DEFAULT_SEED, theme)
+    }
+
+    /// Whether a 2 px ring in primary is drawn on `rect`.
+    fn ring_around(h: &Harness<'static, Probe>, rect: egui::Rect, theme: Theme) -> bool {
+        let primary = tokens(theme).roles.primary;
+        fn walk(s: &egui::epaint::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match s {
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::epaint::Shape::Rect(r) => out.push(r.clone()),
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        h.output()
+            .shapes
+            .iter()
+            .for_each(|s| walk(&s.shape, &mut rects));
+        // around the control, or around its handle or track (slider, switch)
+        rects
+            .iter()
+            .any(|r| r.stroke.width == 2.0 && r.stroke.color == primary && r.rect.intersects(rect))
+    }
+
+    /// Checks one widget in both themes: a click and the keyboard activate it, keyboard focus
+    /// shows the ring, and disabled it draws at 38 % and does nothing.
+    fn check(label: &str, draw: Draw, keyboard: egui::Key) {
+        for theme in THEMES {
+            // a click
+            let mut h = harness(theme, true, draw);
+            h.get_by_label(label).click();
+            h.run();
+            assert_eq!(h.state().activated, 1, "{label} {theme:?}: click");
+            // the keyboard: Tab to it, then its key
+            let mut h = harness(theme, true, draw);
+            h.key_press(egui::Key::Tab);
+            h.run();
+            let rect = h.get_by_label(label).rect();
+            assert!(
+                ring_around(&h, rect, theme),
+                "{label} {theme:?}: no focus ring"
+            );
+            h.key_press(keyboard);
+            h.run();
+            assert_eq!(h.state().activated, 1, "{label} {theme:?}: keyboard");
+            // no ring without keyboard focus
+            let h = harness(theme, true, draw);
+            let rect = h.get_by_label(label).rect();
+            assert!(!ring_around(&h, rect, theme), "{label} {theme:?}: ring");
+            // disabled
+            let mut h = harness(theme, false, draw);
+            let colours = crate::ui::tests::painted_colours(&h.output().shapes);
+            let on = tokens(theme).roles.on_surface;
+            assert!(
+                colours.contains(&on.gamma_multiply(DISABLED_CONTENT)),
+                "{label} {theme:?}: no 38 % content in {colours:?}"
+            );
+            h.get_by_label(label).click();
+            h.run();
+            assert_eq!(h.state().activated, 0, "{label} {theme:?}: disabled click");
+        }
+    }
+
+    fn counted(probe: &mut Probe, response: Response) {
+        if response.clicked() {
+            probe.activated += 1;
+        }
+    }
+
+    #[test]
+    fn filled_button() {
+        check(
+            "Build",
+            |ui, t, on, p| counted(p, ui.add(filled(t, "Build").enabled(on))),
+            egui::Key::Enter,
+        );
+    }
+
+    #[test]
+    fn tonal_button() {
+        check(
+            "Unpack",
+            |ui, t, on, p| counted(p, ui.add(tonal(t, "Unpack").enabled(on))),
+            egui::Key::Space,
+        );
+    }
+
+    #[test]
+    fn outlined_button() {
+        check(
+            "Send",
+            |ui, t, on, p| counted(p, ui.add(outlined(t, "Send").icon(Icon::Send).enabled(on))),
+            egui::Key::Enter,
+        );
+    }
+
+    #[test]
+    fn text_button() {
+        check(
+            "Cancel",
+            |ui, t, on, p| counted(p, ui.add(text(t, "Cancel").enabled(on))),
+            egui::Key::Enter,
+        );
+    }
+
+    #[test]
+    fn large_action_button() {
+        check(
+            "Build for the emulator",
+            |ui, t, on, p| {
+                counted(
+                    p,
+                    ui.add(large_action(t, "Build for the emulator").enabled(on)),
+                )
+            },
+            egui::Key::Enter,
+        );
+    }
+
+    #[test]
+    fn icon_button_() {
+        check(
+            "Settings",
+            |ui, t, on, p| {
+                counted(
+                    p,
+                    ui.add(icon_button(t, Icon::Settings, "Settings").enabled(on)),
+                )
+            },
+            egui::Key::Enter,
+        );
+    }
+
+    #[test]
+    fn assist_chip() {
+        check(
+            "Open in Ghidra",
+            |ui, t, on, p| counted(p, ui.add(chip(t, "Open in Ghidra").enabled(on))),
+            egui::Key::Enter,
+        );
+    }
+
+    #[test]
+    fn filter_chip_toggles() {
+        check(
+            "Only changes",
+            |ui, t, on, p| {
+                let r = ui.add(filter_chip(t, "Only changes", p.on).enabled(on));
+                if r.clicked() {
+                    p.on = !p.on;
+                    p.activated += 1;
+                }
+            },
+            egui::Key::Enter,
+        );
+    }
+
+    #[test]
+    fn segmented_button() {
+        check(
+            "Console",
+            |ui, t, on, p| {
+                ui.add_enabled_ui(on, |ui| {
+                    let choices = [(0, "Console"), (1, "Emulator"), (2, "Game card")];
+                    if segmented(ui, t, &choices, &mut p.choice).is_some() {
+                        p.activated += 1;
+                    }
+                });
+            },
+            egui::Key::Enter,
+        );
+    }
+
+    #[test]
+    fn switch_flips() {
+        check(
+            "Loop",
+            |ui, t, on, p| {
+                ui.add_enabled_ui(on, |ui| {
+                    if switch(ui, t, &mut p.on, "Loop").changed() {
+                        p.activated += 1;
+                    }
+                });
+            },
+            egui::Key::Space,
+        );
+    }
+
+    #[test]
+    fn slider_moves() {
+        check(
+            "Volume",
+            |ui, t, on, p| {
+                ui.add_enabled_ui(on, |ui| {
+                    if slider(ui, t, &mut p.value, 0.0..=1.0, "Volume").changed() {
+                        p.activated += 1;
+                    }
+                });
+            },
+            egui::Key::ArrowRight,
+        );
+    }
+
+    #[test]
+    fn list_row_() {
+        check(
+            "Tomodachi Life",
+            |ui, t, on, p| {
+                let row = list_row(t, "Tomodachi Life")
+                    .supporting("Game, v2.3.0")
+                    .icon(Icon::SportsEsports)
+                    .selected(p.on)
+                    .enabled(on);
+                counted(p, ui.add(row));
+            },
+            egui::Key::Enter,
+        );
+    }
+
+    #[test]
+    fn tabs_() {
+        check(
+            "Editor",
+            |ui, t, on, p| {
+                ui.add_enabled_ui(on, |ui| {
+                    if tabs(ui, t, &["Editor", "Messages", "Source"], &mut p.choice).is_some() {
+                        p.activated += 1;
+                    }
+                });
+            },
+            egui::Key::Enter,
+        );
+    }
+
+    #[test]
+    fn search_pill_takes_text() {
+        for theme in THEMES {
+            let draw: Draw = |ui, t, on, p| {
+                ui.add_enabled_ui(on, |ui| {
+                    search_pill(ui, t, &mut p.text, "Search titles", Some("Ctrl K"));
+                });
+            };
+            let mut h = harness(theme, true, draw);
+            h.key_press(egui::Key::Tab);
+            h.run();
+            let field = h.get_by_label("Search titles").rect();
+            assert!(field.height() <= 48.0);
+            assert!(ring_around(&h, field, theme), "{theme:?}: no ring");
+            h.get_by_label("Search titles").type_text("acnl");
+            h.run();
+            assert_eq!(h.state().text, "acnl");
+            assert!(h.query_by_label("Ctrl K").is_some());
+            let h = harness(theme, false, draw);
+            let colours = crate::ui::tests::painted_colours(&h.output().shapes);
+            let on = tokens(theme).roles.on_surface;
+            assert!(colours.contains(&on.gamma_multiply(DISABLED_CONTAINER)));
+        }
+    }
+
+    #[test]
+    fn the_pill_is_48_high_on_surface_container_high() {
+        for theme in THEMES {
+            let draw: Draw = |ui, t, _, p| {
+                search_pill(ui, t, &mut p.text, "Search titles", None);
+            };
+            let h = harness(theme, true, draw);
+            let high = tokens(theme).roles.surface_container_high;
+            let pill = crate::ui::tests::painted_rects(&h.output().shapes)
+                .into_iter()
+                .find(|(_, fill)| *fill == high)
+                .expect("the pill")
+                .0;
+            assert_eq!(pill.height(), 48.0, "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn sizes_and_fills_are_material_3() {
+        for theme in THEMES {
+            let t = tokens(theme);
+            let r = t.roles;
+            for (draw, height, fill) in [
+                (
+                    (|ui, t, _, _| {
+                        ui.add(filled(t, "A"));
+                    }) as Draw,
+                    40.0,
+                    r.primary,
+                ),
+                (
+                    |ui, t, _, _| {
+                        ui.add(tonal(t, "A"));
+                    },
+                    40.0,
+                    r.secondary_container,
+                ),
+                (
+                    |ui, t, _, _| {
+                        ui.add(large_action(t, "A"));
+                    },
+                    56.0,
+                    r.primary,
+                ),
+                (
+                    |ui, t, _, _| {
+                        ui.add(filter_chip(t, "A", true));
+                    },
+                    32.0,
+                    r.secondary_container,
+                ),
+                (
+                    |ui, t, _, _| {
+                        ui.add(list_row(t, "A").selected(true));
+                    },
+                    40.0,
+                    r.secondary_container,
+                ),
+            ] {
+                let h = harness(theme, true, draw);
+                let rects = crate::ui::tests::painted_rects(&h.output().shapes);
+                let found = rects
+                    .iter()
+                    .any(|(rect, f)| *f == fill && (rect.height() - height).abs() < 0.01);
+                assert!(
+                    found,
+                    "{theme:?}: no {height} px control in {fill:?}: {rects:?}"
+                );
+            }
+            // a disabled filled button: its container at 12 %
+            let h = harness(theme, false, |ui, t, on, _| {
+                ui.add(filled(t, "A").enabled(on));
+            });
+            let disabled = r.on_surface.gamma_multiply(DISABLED_CONTAINER);
+            let rects = crate::ui::tests::painted_rects(&h.output().shapes);
+            assert!(rects.iter().any(|(_, f)| *f == disabled), "{theme:?}");
+            // a card
+            let c = card(&t);
+            assert_eq!(c.fill, r.surface_container);
+            assert_eq!(c.corner_radius, egui::CornerRadius::same(16));
+        }
+    }
+
+    #[test]
+    fn the_chosen_segment_shows_a_check_and_its_container() {
+        for theme in THEMES {
+            let h = harness(theme, true, |ui, t, _, p| {
+                let choices = [(0, "Console"), (1, "Emulator")];
+                segmented(ui, t, &choices, &mut p.choice);
+            });
+            let r = tokens(theme).roles;
+            let colours = crate::ui::tests::painted_colours(&h.output().shapes);
+            assert!(colours.contains(&r.secondary_container));
+            assert!(colours.contains(&r.on_secondary_container));
+            let check = Icon::Check.code_point().to_string();
+            let texts = crate::ui::tests::painted_texts(&h.output().shapes);
+            assert_eq!(
+                texts.iter().filter(|t| **t == check).count(),
+                1,
+                "{texts:?}"
+            );
+        }
+    }
 }
