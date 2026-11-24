@@ -696,6 +696,7 @@ pub(super) fn editor_id(path: &str, part: usize, index: usize) -> egui::Id {
     super::text_editor::editor_id(("text-editor", path, part, index))
 }
 
+// Task 6: the paper colours move onto the roles (or stay as the game's own box, with a reason).
 /// The paper of the text box preview and its ink: the game draws dark text on a light box.
 const PAPER: Color32 = Color32::from_rgb(0xF4, 0xF1, 0xEA);
 const PAPER_INK: Color32 = Color32::from_rgb(0x2A, 0x26, 0x22);

@@ -43,7 +43,7 @@ pub struct Palette {
     /// The tag of a file CitrusTool can edit as audio: the secondary container.
     pub audio_tag: Color32,
     pub on_audio_tag: Color32,
-    /// The tag of a model: the tertiary container too (the tag always carries its word).
+    /// The tag of a model: its own container, a green harmonised to the seed.
     pub model_tag: Color32,
     pub on_model_tag: Color32,
 }
@@ -63,6 +63,7 @@ pub fn palette_of(t: &Tokens) -> Palette {
         container: r.surface_container,
         container_high: r.surface_container_high,
         container_highest: r.surface_container_highest,
+        // Task 6: the checkerboard greys move onto the roles (picture backgrounds on N6)
         checker: match t.theme {
             Theme::Light => [grey(0xFF), grey(0xCC)],
             Theme::Dark => [grey(0x3A), grey(0x4A)],
@@ -82,8 +83,8 @@ pub fn palette_of(t: &Tokens) -> Palette {
         on_texture_tag: r.on_tertiary_container,
         audio_tag: r.secondary_container,
         on_audio_tag: r.on_secondary_container,
-        model_tag: r.tertiary_container,
-        on_model_tag: r.on_tertiary_container,
+        model_tag: r.model_container,
+        on_model_tag: r.on_model_container,
     }
 }
 
@@ -347,7 +348,7 @@ pub fn fonts() -> egui::FontDefinitions {
 
 /// Gives `ctx` the fonts the styles need (with the platform's faces as fallbacks when
 /// `system_fonts`).
-/// They apply from the next pass, so [`install_style`] follows once a pass has run.
+/// They apply from the next pass, so [`apply`] follows once a pass has run.
 pub fn install_fonts(ctx: &egui::Context, system_fonts: bool) {
     let mut fonts = fonts();
     if system_fonts {
@@ -824,20 +825,37 @@ mod tests {
             );
             assert_eq!([p.primary, p.on_primary], [r.primary, r.on_primary]);
             assert_eq!([p.error, p.warn, p.ok], [r.error, r.warning, r.success]);
-            // the tags are the tinted containers: text primary, texture and model tertiary,
-            // audio secondary
+            // the tags are the tinted containers: text primary, texture tertiary, audio
+            // secondary, model its own harmonised custom container
             assert_eq!(
                 [p.text_tag, p.on_text_tag],
                 [r.primary_container, r.on_primary_container]
             );
             assert_eq!(
-                [p.texture_tag, p.model_tag],
-                [r.tertiary_container, r.tertiary_container]
+                [p.texture_tag, p.on_texture_tag],
+                [r.tertiary_container, r.on_tertiary_container]
+            );
+            assert_eq!(
+                [p.model_tag, p.on_model_tag],
+                [r.model_container, r.on_model_container]
             );
             assert_eq!(
                 [p.audio_tag, p.on_audio_tag],
                 [r.secondary_container, r.on_secondary_container]
             );
+        }
+    }
+
+    #[test]
+    fn the_four_kind_tags_differ() {
+        for (name, seed, theme) in every_scheme() {
+            let p = palette(seed, theme);
+            let tags = [p.text_tag, p.texture_tag, p.audio_tag, p.model_tag];
+            for (i, a) in tags.iter().enumerate() {
+                for b in &tags[i + 1..] {
+                    assert_ne!(a, b, "{name} {theme:?}: two tags share {a:?}");
+                }
+            }
         }
     }
 

@@ -1304,6 +1304,7 @@ pub(super) fn combo<T: Copy + PartialEq>(
         });
 }
 
+// Task 7: the hint moves onto the roles with the model view's N6 background.
 /// The hint over the model picture: a light grey in both themes, since the picture keeps its own
 /// dark gradient whatever the theme.
 const PICTURE_HINT: Color32 = Color32::from_rgb(0xA7, 0xAB, 0xB2);

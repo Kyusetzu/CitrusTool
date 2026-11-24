@@ -28,6 +28,8 @@ pub enum Pal {
     Error,
     Success,
     Warning,
+    /// The model tag's own tint, a custom colour like the status colours.
+    Model,
 }
 
 /// The Material 3 colour roles of one seed in one theme.
@@ -41,6 +43,10 @@ pub struct Roles {
     pub on_secondary_container: Color32,
     pub tertiary_container: Color32,
     pub on_tertiary_container: Color32,
+    /// The model tag's container: a fixed green harmonised to the seed, so the four kind tags
+    /// differ.
+    pub model_container: Color32,
+    pub on_model_container: Color32,
     pub surface: Color32,
     pub surface_container_lowest: Color32,
     pub surface_container_low: Color32,
@@ -66,6 +72,9 @@ pub struct Roles {
 /// chroma raised to at least 48, as M3 does for custom colours.
 pub const SUCCESS_SOURCE: Color32 = Color32::from_rgb(0x2F, 0x6B, 0x34);
 pub const WARNING_SOURCE: Color32 = Color32::from_rgb(0x7A, 0x53, 0x00);
+/// The colour the model tag's container starts from: Graphite citrus' model tag ink, harmonised
+/// to the seed like the status colours.
+pub const MODEL_SOURCE: Color32 = Color32::from_rgb(0x23, 0x52, 0x32);
 
 /// HCT chroma per palette; the seed's own chroma is ignored (as in Material's tonal spot).
 const PRIMARY_CHROMA: f64 = 29.0;
@@ -106,6 +115,7 @@ fn palette(seed: Color32, pal: Pal) -> TonalPalette {
         Pal::Error => TonalPalette::of(ERROR_HUE, ERROR_CHROMA),
         Pal::Success => custom(SUCCESS_SOURCE),
         Pal::Warning => custom(WARNING_SOURCE),
+        Pal::Model => custom(MODEL_SOURCE),
     }
 }
 
@@ -168,7 +178,7 @@ const SURFACES: [&str; 6] = [
 ];
 
 /// The background roles: (role, palette, light tone, dark tone). They never move.
-const BACKGROUNDS: [(&str, Pal, u8, u8); 11] = [
+const BACKGROUNDS: [(&str, Pal, u8, u8); 12] = [
     ("surface", Pal::Neutral, 98, 6),
     ("surface_container_lowest", Pal::Neutral, 100, 4),
     ("surface_container_low", Pal::Neutral, 96, 10),
@@ -178,13 +188,14 @@ const BACKGROUNDS: [(&str, Pal, u8, u8); 11] = [
     ("primary_container", Pal::Primary, 85, 25),
     ("secondary_container", Pal::Secondary, 90, 30),
     ("tertiary_container", Pal::Tertiary, 88, 22),
+    ("model_container", Pal::Model, 90, 30),
     ("error_container", Pal::Error, 90, 30),
     ("outline_variant", Pal::NeutralVariant, 80, 30),
 ];
 
 /// The foreground roles in fitting order, fills before what is drawn on them:
 /// (role, palette, light tone, dark tone, drawn on, minimum contrast).
-const FOREGROUNDS: [(&str, Pal, u8, u8, On, f64); 15] = [
+const FOREGROUNDS: [(&str, Pal, u8, u8, On, f64); 16] = [
     ("on_surface", Pal::Neutral, 10, 90, On::Surfaces, AA_TEXT),
     (
         "on_surface_variant",
@@ -233,6 +244,14 @@ const FOREGROUNDS: [(&str, Pal, u8, u8, On, f64); 15] = [
         10,
         85,
         On::Container("tertiary_container"),
+        AA_TEXT,
+    ),
+    (
+        "on_model_container",
+        Pal::Model,
+        10,
+        90,
+        On::Container("model_container"),
         AA_TEXT,
     ),
     ("error", Pal::Error, 40, 80, On::Surfaces, AA_TEXT),
@@ -344,6 +363,8 @@ fn plan(seed: Color32, dark: bool) -> Plan {
         on_secondary_container: get("on_secondary_container"),
         tertiary_container: get("tertiary_container"),
         on_tertiary_container: get("on_tertiary_container"),
+        model_container: get("model_container"),
+        on_model_container: get("on_model_container"),
         surface: get("surface"),
         surface_container_lowest: get("surface_container_lowest"),
         surface_container_low: get("surface_container_low"),
@@ -425,7 +446,7 @@ mod tests {
     }
 
     /// Every role by name, written out field by field.
-    fn named(r: &Roles) -> [(&'static str, Color32); 26] {
+    fn named(r: &Roles) -> [(&'static str, Color32); 28] {
         [
             ("primary", r.primary),
             ("on_primary", r.on_primary),
@@ -435,6 +456,8 @@ mod tests {
             ("on_secondary_container", r.on_secondary_container),
             ("tertiary_container", r.tertiary_container),
             ("on_tertiary_container", r.on_tertiary_container),
+            ("model_container", r.model_container),
+            ("on_model_container", r.on_model_container),
             ("surface", r.surface),
             ("surface_container_lowest", r.surface_container_lowest),
             ("surface_container_low", r.surface_container_low),
@@ -470,6 +493,7 @@ mod tests {
             ("primary_container", Primary, 85, 25),
             ("secondary_container", Secondary, 90, 30),
             ("tertiary_container", Tertiary, 88, 22),
+            ("model_container", Model, 90, 30),
             ("error_container", Error, 90, 30),
             ("outline_variant", NeutralVariant, 80, 30),
         ];
@@ -479,6 +503,7 @@ mod tests {
             ("on_primary_container", Primary, 10, 90),
             ("on_secondary_container", Secondary, 10, 90),
             ("on_tertiary_container", Tertiary, 10, 85),
+            ("on_model_container", Model, 10, 90),
             ("on_surface", Neutral, 10, 90),
             ("on_surface_variant", NeutralVariant, 30, 80),
             ("outline", NeutralVariant, 50, 60),
@@ -492,7 +517,7 @@ mod tests {
         ];
         assert_eq!(
             backgrounds.len() + foregrounds.len(),
-            26,
+            28,
             "every role is pinned"
         );
         for (name, s) in SEEDS {
@@ -520,13 +545,14 @@ mod tests {
     }
 
     #[test]
-    fn status_palettes_are_m3_custom_colours() {
+    fn custom_palettes_are_m3_custom_colours() {
         // M3 custom colours take the harmonised colour's hue with at least chroma 48
         // (`CorePalette.of`, palette a1).
         for (name, s) in SEEDS {
             for (pal, source) in [
                 (Pal::Success, SUCCESS_SOURCE),
                 (Pal::Warning, WARNING_SOURCE),
+                (Pal::Model, MODEL_SOURCE),
             ] {
                 let h = Hct::new(harmonize(argb(source), argb(s)));
                 let p = palette(s, pal);
@@ -558,8 +584,8 @@ mod tests {
                     .map(move |b| (f, get(f), b, get(b), min))
             })
             .collect();
-        // 4 on-fill roles × 1, 4 on-container roles × 7, 7 roles over the 6 surfaces
-        assert_eq!(out.len(), 4 + 4 * 7 + 7 * 6);
+        // 4 on-fill roles × 1, 5 on-container roles × 7, 7 roles over the 6 surfaces
+        assert_eq!(out.len(), 4 + 5 * 7 + 7 * 6);
         out
     }
 

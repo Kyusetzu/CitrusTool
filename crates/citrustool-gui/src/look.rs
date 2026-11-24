@@ -49,8 +49,11 @@ pub struct Size {
     pub large_action: f32,
     pub chip: f32,
     pub search: f32,
-    /// A one-line list row.
+    /// A two-line list row (headline and supporting text), as the mockup's library rows.
     pub list_row: f32,
+    /// A one-line list row: 40, not M3's 56, as the mockup's explorer tree and animation rows,
+    /// so long lists stay dense.
+    pub list_row_one_line: f32,
     /// A tab of a tab row.
     pub tab: f32,
     /// The switch's track; its handle is 16 off and 24 on.
@@ -127,6 +130,7 @@ pub const SIZE: Size = Size {
     chip: 32.0,
     search: 48.0,
     list_row: 56.0,
+    list_row_one_line: 40.0,
     tab: 48.0,
     switch: [52.0, 32.0],
     slider_track: 16.0,
@@ -350,6 +354,7 @@ mod tests {
         ] {
             assert_eq!(title.weight, Weight::Medium);
         }
+        assert_eq!(t.label_medium.weight, Weight::Medium);
         assert_eq!(t.body_medium.weight, Weight::Regular);
     }
 

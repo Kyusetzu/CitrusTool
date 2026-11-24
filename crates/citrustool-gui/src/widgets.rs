@@ -500,6 +500,17 @@ pub fn slider(
         *value = lo + f * span;
     }
     if response.has_focus() {
+        // the arrow keys move the slider, not the focus
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
         let step = span / 100.0;
         let (right, left) = ui.input(|i| {
             (
@@ -652,10 +663,21 @@ pub fn search_pill(
         ));
     }
     painter.set(behind, egui::Shape::Vec(shapes));
-    if enabled && response.has_focus() {
+    if enabled && response.has_focus() && !focused_by_pointer(ui, &response) {
         focus_ring(&painter, t, pill, full);
     }
     response
+}
+
+/// Whether `response` (a text field, which takes the focus on a click) got its focus from a
+/// pointer press rather than the keyboard; the focus ring is for keyboard focus only.
+fn focused_by_pointer(ui: &Ui, response: &Response) -> bool {
+    let id = response.id.with("focused-by-pointer");
+    if response.gained_focus() {
+        let pointer = ui.input(|i| i.pointer.any_pressed() || i.pointer.any_down());
+        ui.data_mut(|d| d.insert_temp(id, pointer));
+    }
+    ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false)
 }
 
 /// A list row; add it with `ui.add`.
@@ -713,7 +735,7 @@ impl Widget for ListRow<'_> {
         let height = if self.supporting.is_some() {
             t.size.list_row
         } else {
-            t.size.button
+            t.size.list_row_one_line
         };
         let (rect, response) = ui.allocate_exact_size(
             vec2(ui.available_width(), height),
@@ -876,8 +898,7 @@ mod tests {
 
     type Draw = fn(&mut Ui, &Tokens, bool, &mut Probe);
 
-    /// The widget drawn by `draw` (enabled or not) in `theme`, under a probe button that takes
-    /// the first Tab.
+    /// The widget drawn by `draw` (enabled or not) in `theme`; the first Tab goes to it.
     fn harness(theme: Theme, enabled: bool, draw: Draw) -> Harness<'static, Probe> {
         let mut h = Harness::builder()
             .with_size(egui::vec2(500.0, 300.0))
@@ -940,6 +961,11 @@ mod tests {
             h.get_by_label(label).click();
             h.run();
             assert_eq!(h.state().activated, 1, "{label} {theme:?}: click");
+            let rect = h.get_by_label(label).rect();
+            assert!(
+                !ring_around(&h, rect, theme),
+                "{label} {theme:?}: a ring after a pointer click"
+            );
             // the keyboard: Tab to it, then its key
             let mut h = harness(theme, true, draw);
             h.key_press(egui::Key::Tab);
@@ -1096,6 +1122,32 @@ mod tests {
     }
 
     #[test]
+    fn the_slider_keeps_focus_on_its_arrow_keys() {
+        for theme in THEMES {
+            // a button beside the slider: an arrow key that left the slider would move there
+            let mut h = harness(theme, true, |ui, t, _, p| {
+                ui.horizontal(|ui| {
+                    slider(ui, t, &mut p.value, 0.0..=1.0, "Volume");
+                    ui.add(filled(t, "Next"));
+                });
+            });
+            h.key_press(egui::Key::Tab);
+            h.run();
+            for _ in 0..2 {
+                h.key_press(egui::Key::ArrowRight);
+                h.run();
+            }
+            assert!(
+                (h.state().value - 0.02).abs() < 1e-4,
+                "{theme:?}: {}",
+                h.state().value
+            );
+            let slider = h.get_by_label("Volume");
+            assert!(slider.is_focused(), "{theme:?}: the slider lost focus");
+        }
+    }
+
+    #[test]
     fn slider_moves() {
         check(
             "Volume",
@@ -1149,6 +1201,16 @@ mod tests {
                     search_pill(ui, t, &mut p.text, "Search titles", Some("Ctrl K"));
                 });
             };
+            // a pointer click focuses the field but shows no ring
+            let mut h = harness(theme, true, draw);
+            h.get_by_label("Search titles").click();
+            h.run();
+            assert!(h.get_by_label("Search titles").is_focused());
+            let field = h.get_by_label("Search titles").rect();
+            assert!(
+                !ring_around(&h, field, theme),
+                "{theme:?}: ring after a click"
+            );
             let mut h = harness(theme, true, draw);
             h.key_press(egui::Key::Tab);
             h.run();
