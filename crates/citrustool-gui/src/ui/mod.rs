@@ -80,17 +80,135 @@ fn paint_state_layer(
     }
 }
 
-/// A "Not yet" note: a feature that is planned but not built, on a card of its own with words
-/// (never colour alone). A long text wraps inside it.
-fn not_yet(ui: &mut Ui, p: &Palette, text: &str) -> egui::Response {
+/// A "Not yet" note: a feature that is planned but not built, with the info symbol on the
+/// secondary container, which stands out on every card. A long text wraps inside it.
+fn not_yet(ui: &mut Ui, text: &str) -> egui::Response {
+    let t = crate::look::of(ui);
     egui::Frame::new()
-        .fill(p.container_high)
-        .corner_radius(crate::look::RADIUS.card)
-        .inner_margin(Margin::same(12))
+        .fill(t.roles.secondary_container)
+        .corner_radius(t.radius.chip)
+        .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(text).small().color(p.on_surface_variant)).wrap())
+            let font = t.type_scale.body_small.font();
+            let icon = (crate::icons::Icon::Info, t.size.icon_small);
+            crate::widgets::icon_text(ui, icon, t.roles.on_secondary_container, font, text)
         })
         .inner
+}
+
+/// A column of a tool: a card `size` big on `fill`, which its content never leaves.
+pub(super) fn tool_card<R>(
+    ui: &mut Ui,
+    fill: Color32,
+    size: egui::Vec2,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let t = crate::look::of(ui);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect_filled(rect, t.radius.card, fill);
+    // on the pane's own container a card shows no edge, so its content keeps the pane's
+    let flat = fill == t.roles.surface_container_low;
+    let inner = rect.shrink(if flat { 0.0 } else { TOOL_CARD_MARGIN });
+    // a child of its own: the parent goes on after the card, not after its content
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(ui.clip_rect().intersect(rect));
+    child.set_width(inner.width().max(0.0));
+    add(&mut child)
+}
+
+/// The room inside a [`tool_card`]'s edge.
+pub(super) const TOOL_CARD_MARGIN: f32 = 12.0;
+
+/// The columns of a tool side by side: one [`tool_card`] per `(fill, width)`, all `height` high.
+/// The last one takes the width left.
+pub(super) fn columns<const N: usize>(
+    ui: &mut Ui,
+    height: f32,
+    cards: [(Color32, f32); N],
+    mut add: impl FnMut(&mut Ui, usize),
+) {
+    let room = ui.available_width();
+    ui.horizontal_top(|ui| {
+        let gap = crate::look::SIZE.gap;
+        ui.spacing_mut().item_spacing.x = gap;
+        let before: f32 = cards[..N - 1].iter().map(|(_, w)| w + gap).sum();
+        for (i, &(fill, width)) in cards.iter().enumerate() {
+            let width = if i + 1 == N { room - before } else { width };
+            tool_card(ui, fill, egui::vec2(width.max(0.0), height), |ui| {
+                // the cards' gap is not the gap inside them
+                ui.spacing_mut().item_spacing.x = 8.0;
+                add(ui, i)
+            });
+        }
+    });
+}
+
+/// A card as high as its content and as wide as the column, on `fill`.
+pub(super) fn section_card<R>(ui: &mut Ui, fill: Color32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let t = crate::look::of(ui);
+    Frame::new()
+        .fill(fill)
+        .corner_radius(t.radius.card)
+        .inner_margin(Margin::same(TOOL_CARD_MARGIN as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+/// Draws `add` in the room there is or, where that is smaller than `min`, in `min` inside an
+/// area that scrolls both ways: nothing is cut off in a small window.
+pub(super) fn at_least<R>(
+    ui: &mut Ui,
+    salt: &str,
+    min: egui::Vec2,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let room = ui.available_size();
+    if room.x >= min.x && room.y >= min.y {
+        return add(ui);
+    }
+    let size = room.max(min);
+    egui::ScrollArea::both()
+        .id_salt(salt)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let layout = egui::Layout::top_down(egui::Align::Min);
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                ui.set_width(size.x);
+                add(ui)
+            })
+            .inner
+        })
+        .inner
+}
+
+/// A single-line text input as high as a button, with its text in the middle.
+pub(super) fn tall_text_input(edit: egui::TextEdit<'_>) -> Input<'_> {
+    text_input(
+        edit.min_size(egui::vec2(0.0, crate::look::SIZE.button))
+            .align(egui::Align2::LEFT_CENTER),
+    )
+}
+
+/// A chip that opens a menu.
+pub(super) fn menu_chip(
+    ui: &mut Ui,
+    label: &str,
+    chip: impl FnOnce(crate::widgets::Button<'_>) -> crate::widgets::Button<'_>,
+    menu: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    let t = crate::look::of(ui);
+    let response = ui.add(chip(
+        crate::widgets::chip(&t, label).icon(crate::icons::Icon::ArrowDropDown),
+    ));
+    egui::Popup::menu(&response).show(menu);
+    response
 }
 
 /// A secondary action next to content: an outlined pill.
@@ -928,10 +1046,12 @@ pub(crate) mod tests {
         .collect()
     }
 
-    /// Clicks the first button labelled `label` (a tab) and lets the view settle.
+    /// Clicks the first button or tab labelled `label` and lets the view settle.
     pub(crate) fn click_button(h: &mut Harness<'static, GuiState>, label: &str) {
-        h.query_all_by_role_and_label(egui::accesskit::Role::Button, label)
-            .next()
+        use egui::accesskit::Role;
+        [Role::Button, Role::Tab]
+            .into_iter()
+            .find_map(|role| h.query_all_by_role_and_label(role, label).next())
             .unwrap_or_else(|| panic!("no button {label}"))
             .click();
         h.run();
@@ -3994,8 +4114,8 @@ pub(crate) mod tests {
             // a note is a card of its own in its step
             let h = themed(state_at(&f, "notes.txt"), theme);
             let note = citrustool::front::path::NOT_YET_PUT;
-            let high = roles_in(&h.ctx, theme).surface_container_high;
-            assert_eq!(card_around(&h, note), (CornerRadius::same(16), high));
+            let fill = roles_in(&h.ctx, theme).secondary_container;
+            assert_eq!(card_around(&h, note), (CornerRadius::same(8), fill));
         }
     }
 

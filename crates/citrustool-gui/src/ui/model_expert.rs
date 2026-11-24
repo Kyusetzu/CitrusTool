@@ -63,7 +63,7 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bo
     });
     ui.add_space(4.0);
     let tabs = Tab::ALL.map(|t| (t, t.label()));
-    if let Some(tab) = tab_bar(ui, p, &tabs, open.tab) {
+    if let Some(tab) = tab_bar(ui, &tabs, open.tab) {
         open.tab = tab;
     }
     ui.add_space(6.0);
@@ -1748,7 +1748,7 @@ fn curves(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool) {
             };
             animation_facts(ui, p, open);
             ui.add_space(4.0);
-            super::not_yet(ui, p, "Edit keys: Not yet");
+            super::not_yet(ui, "Edit keys: Not yet");
             ui.add_space(8.0);
             let frame = open.player.frame.floor() as usize;
             let chosen = open.player.chosen.is_some();

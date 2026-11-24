@@ -235,7 +235,7 @@ pub(super) fn expert(
     }
     ui.add_space(4.0);
     let tabs = StreamTab::ALL.map(|t| (t, t.label()));
-    if let Some(tab) = tab_bar(ui, p, &tabs, pane.tab) {
+    if let Some(tab) = tab_bar(ui, &tabs, pane.tab) {
         pane.tab = tab;
     }
     ui.add_space(6.0);
@@ -355,7 +355,7 @@ fn archive_tabs(
 ) {
     ui.add_space(4.0);
     let tabs = ArchiveTab::ALL.map(|t| (t, t.label()));
-    if let Some(tab) = tab_bar(ui, p, &tabs, pane.archive_tab) {
+    if let Some(tab) = tab_bar(ui, &tabs, pane.archive_tab) {
         pane.archive_tab = tab;
     }
     ui.add_space(6.0);
@@ -694,7 +694,7 @@ fn sound_facts(ui: &mut Ui, p: &Palette, d: &Detail) {
                 ui.end_row();
                 if *key == "Volume" && d.pan {
                     ui.label(RichText::new("Pan").color(p.on_surface_variant));
-                    not_yet(ui, p, "Not read yet");
+                    not_yet(ui, "Not read yet");
                     ui.end_row();
                 }
             }

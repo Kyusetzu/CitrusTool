@@ -60,7 +60,7 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
         return;
     };
     let tabs = Tab::ALL.map(|t| (t, t.label()));
-    if let Some(tab) = tab_bar(ui, p, &tabs, open.tab) {
+    if let Some(tab) = tab_bar(ui, &tabs, open.tab) {
         open.tab = tab;
     }
     open.in_expert = true;
@@ -819,7 +819,7 @@ fn track_list(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
 /// The chosen track's keys (frame, value, slope), the animation's facts and the note that
 /// keys cannot be changed yet.
 fn key_side(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
-    not_yet(ui, p, "Edit keys: Not yet");
+    not_yet(ui, "Edit keys: Not yet");
     ui.add_space(6.0);
     if let Some((i, anim)) = &open.anim {
         let name = open.anims.get(*i).map_or("", |e| e.name.as_str());

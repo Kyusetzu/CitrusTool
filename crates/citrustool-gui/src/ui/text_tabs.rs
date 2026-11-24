@@ -6,10 +6,11 @@
 use eframe::egui::{self, Align, Color32, FontFamily, Key, Layout, RichText, Sense, Ui};
 
 use super::text_editor_tab::{heading, inspector, list_keys, selection};
-use super::{filled, outlined};
+use crate::icons::Icon;
 use crate::state::Status;
 use crate::text::{Column, ExpertTab, TextPane};
 use crate::theme::{MEDIUM, Palette};
+use crate::widgets;
 
 /// The id of the Source tab's field for (path, part, index).
 pub(super) fn source_id(path: &str, part: usize, index: usize) -> egui::Id {
@@ -53,13 +54,14 @@ pub(super) fn table_row(
             );
         });
     }
-    let painter = ui.painter();
+    let t = crate::look::of(ui);
+    let content = widgets::paint_dense_row(ui, &t, &response, rect, selected, t.radius.chip);
     if selected {
-        painter.rect_filled(rect, 6.0, p.container_highest);
-        let mark = egui::Rect::from_min_size(rect.left_top(), egui::vec2(3.0, row));
-        painter.rect_filled(mark, 1.5, p.on_surface);
-    } else if response.hovered() {
-        painter.rect_filled(rect, 6.0, p.container_high);
+        let mark = egui::Rect::from_min_size(
+            rect.left_top() + egui::vec2(2.0, 6.0),
+            egui::vec2(3.0, row - 12.0),
+        );
+        ui.painter().rect_filled(mark, 1.5, content);
     }
     let mut x = rect.left();
     for (width, (text, warn)) in widths.iter().zip(cells) {
@@ -67,7 +69,7 @@ pub(super) fn table_row(
             egui::pos2(x + 8.0, rect.top()),
             egui::vec2((width - 12.0).max(0.0), row),
         );
-        let tone = if *warn { p.warn } else { p.on_surface };
+        let tone = if *warn && !selected { p.warn } else { content };
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(cell)
@@ -94,7 +96,7 @@ pub(super) fn table_row(
 }
 
 /// The header of a table: buttons with the column names (the column the rows are ordered by,
-/// `sorted` (its number, going down), carries a triangle); the one clicked.
+/// `sorted` (its number, going down), carries an arrow); the one clicked.
 fn table_head(
     ui: &mut Ui,
     p: &Palette,
@@ -125,25 +127,14 @@ fn table_head(
                 );
                 if let Some((_, down)) = sorted.filter(|(at, _)| *at == n) {
                     let r = response.rect;
-                    let (x, y) = (r.right() + 6.0, r.center().y);
-                    let points = if down {
-                        vec![
-                            egui::pos2(x, y - 3.0),
-                            egui::pos2(x + 8.0, y - 3.0),
-                            egui::pos2(x + 4.0, y + 3.0),
-                        ]
+                    let icon = if down {
+                        Icon::ArrowDropDown
                     } else {
-                        vec![
-                            egui::pos2(x, y + 3.0),
-                            egui::pos2(x + 8.0, y + 3.0),
-                            egui::pos2(x + 4.0, y - 3.0),
-                        ]
+                        Icon::ArrowDropUp
                     };
-                    ui.painter().add(egui::Shape::convex_polygon(
-                        points,
-                        p.on_surface,
-                        egui::Stroke::NONE,
-                    ));
+                    let at = egui::pos2(r.right() + 8.0, r.center().y);
+                    let painter = ui.painter();
+                    widgets::paint_icon(painter, icon, false, at, 20.0, p.on_surface);
                     response = response.on_hover_text(if down {
                         "Ordered by this, going down; click to turn round"
                     } else {
@@ -196,29 +187,22 @@ const COLUMNS: [(Column, &str); 6] = [
 /// to turn it round; Up, Down, Home, End move; Enter opens the message in Editor) and the
 /// Editor tab's inspector for the selected row on the right.
 pub(super) fn messages_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
+    let r = crate::look::of(ui).roles;
     let width = ui.available_width();
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, height),
-        Layout::left_to_right(Align::Min),
-        |ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(width * 0.64, height),
-                Layout::top_down(Align::Min),
-                |ui| messages_table(ui, p, pane, height),
-            );
-            super::rule(ui);
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("text-expert-messages-inspector")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| inspector(ui, p, pane, None));
-                },
-            );
-        },
-    );
+    let cards = [
+        (r.surface_container_low, width * 0.64),
+        (r.surface_container, 0.0),
+    ];
+    super::columns(ui, height, cards, |ui, column| {
+        if column == 0 {
+            messages_table(ui, p, pane, height);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("text-expert-messages-inspector")
+                .auto_shrink([false, false])
+                .show(ui, |ui| inspector(ui, p, pane, None));
+        }
+    });
 }
 
 fn messages_table(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
@@ -307,34 +291,25 @@ fn dump(bytes: &[u8], base: usize) -> String {
 /// The Source tab, `height` high: each language's sections with offset and size on the left;
 /// the selected message's source (tags marked) and the bytes of the selection on the right.
 pub(super) fn source_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
+    let r = crate::look::of(ui).roles;
     let width = ui.available_width();
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, height),
-        Layout::left_to_right(Align::Min),
-        |ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(width * 0.3, height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("text-expert-sections")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| section_tree(ui, p, pane));
-                },
-            );
-            super::rule(ui);
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("text-expert-source-body")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| source_body(ui, p, pane));
-                },
-            );
-        },
-    );
+    let cards = [
+        (r.surface_container, width * 0.3),
+        (r.surface_container_low, 0.0),
+    ];
+    super::columns(ui, height, cards, |ui, column| {
+        if column == 0 {
+            egui::ScrollArea::vertical()
+                .id_salt("text-expert-sections")
+                .auto_shrink([false, false])
+                .show(ui, |ui| section_tree(ui, p, pane));
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("text-expert-source-body")
+                .auto_shrink([false, false])
+                .show(ui, |ui| source_body(ui, p, pane));
+        }
+    });
 }
 
 fn section_tree(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
@@ -349,6 +324,7 @@ fn section_tree(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         "Offsets from the start of the file, as Save would write them."
     };
     ui.label(RichText::new(what).small().color(p.on_surface_variant));
+    let t = crate::look::of(ui);
     let mut show = None;
     for (part, list) in sections.iter().enumerate() {
         let name = pane.text.profile.part_name(part);
@@ -379,7 +355,7 @@ fn section_tree(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
                     });
                 if !current
                     && ui
-                        .add(outlined(p, "Show this language"))
+                        .add(widgets::tonal(&t, "Show this language"))
                         .on_hover_text("Show this language's messages here and in the other tabs")
                         .clicked()
                 {
@@ -457,7 +433,7 @@ fn source_body(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     let mut shown = markup.as_str();
     egui::Frame::new()
         .fill(p.container_lowest)
-        .corner_radius(8.0)
+        .corner_radius(crate::look::RADIUS.chip)
         .show(ui, |ui| {
             let response = super::text_input(
                 egui::TextEdit::multiline(&mut shown)
@@ -554,71 +530,69 @@ pub(super) fn languages_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, heigh
         1 + r.errors.len().min(3) + usize::from(blocked.is_some() && !r.changed.is_empty())
     }) + usize::from(csv.result.is_some())
         + usize::from(!widths_known);
-    let foot = 56.0 + 22.0 * lines as f32;
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), (height - foot).max(80.0)),
-        Layout::top_down(Align::Min),
-        |ui| {
-            let w = ui.available_width() - 8.0;
-            let widest = if widths_known { 160.0 } else { 0.0 };
-            let label = (w * 0.16).max(80.0);
-            let cell = ((w - label - widest) / parts.max(1) as f32).max(60.0);
-            let mut widths = vec![label];
-            widths.extend(std::iter::repeat_n(cell, parts));
-            let mut names = vec!["Label".to_string()];
-            names.extend((0..parts).map(|part| profile.part_name(part)));
-            if widths_known {
-                widths.push(widest);
-                names.push("Widest line".into());
-            }
-            table_head(ui, p, &widths, &names, None);
-            let order: Vec<usize> = rows.iter().map(|r| r.index).collect();
-            let (mut chosen, open_in_editor) = table_keys(ui, "languages", &order, open.index);
-            let row = ui.spacing().interact_size.y;
-            let mut scroll = egui::ScrollArea::vertical()
-                .id_salt(("text-expert-languages", &open.path))
-                .auto_shrink([false, false]);
-            if let Some(at) = chosen.and_then(|i| order.iter().position(|&v| v == i)) {
-                scroll = scroll.vertical_scroll_offset(keyed_scroll(ui, at, height));
-            }
-            let mut double = false;
-            scroll.show_rows(ui, row, rows.len(), |ui, range| {
-                for r in &rows[range] {
-                    let mut cells: Vec<Cell> = vec![(r.label.clone(), false)];
-                    cells.extend(
-                        r.cells
-                            .iter()
-                            .map(|c| (c.clone().unwrap_or_else(|| "none".into()), false)),
-                    );
-                    if widths_known {
-                        cells.push(match r.widest {
-                            Some((px, part, over)) => {
-                                let name = profile.part_name(part);
-                                if over {
-                                    (format!("{px} px, {name}, too wide"), true)
-                                } else {
-                                    (format!("{px} px, {name}"), false)
-                                }
+    let foot = 54.0 + 22.0 * lines as f32;
+    let t = crate::look::of(ui);
+    let size = egui::vec2(ui.available_width(), (height - foot).max(80.0));
+    super::tool_card(ui, t.roles.surface_container_low, size, |ui| {
+        let w = ui.available_width() - 8.0;
+        let widest = if widths_known { 160.0 } else { 0.0 };
+        let label = (w * 0.16).max(80.0);
+        let cell = ((w - label - widest) / parts.max(1) as f32).max(60.0);
+        let mut widths = vec![label];
+        widths.extend(std::iter::repeat_n(cell, parts));
+        let mut names = vec!["Label".to_string()];
+        names.extend((0..parts).map(|part| profile.part_name(part)));
+        if widths_known {
+            widths.push(widest);
+            names.push("Widest line".into());
+        }
+        table_head(ui, p, &widths, &names, None);
+        let order: Vec<usize> = rows.iter().map(|r| r.index).collect();
+        let (mut chosen, open_in_editor) = table_keys(ui, "languages", &order, open.index);
+        let row = ui.spacing().interact_size.y;
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt(("text-expert-languages", &open.path))
+            .auto_shrink([false, false]);
+        if let Some(at) = chosen.and_then(|i| order.iter().position(|&v| v == i)) {
+            scroll = scroll.vertical_scroll_offset(keyed_scroll(ui, at, height));
+        }
+        let mut double = false;
+        scroll.show_rows(ui, row, rows.len(), |ui, range| {
+            for r in &rows[range] {
+                let mut cells: Vec<Cell> = vec![(r.label.clone(), false)];
+                cells.extend(
+                    r.cells
+                        .iter()
+                        .map(|c| (c.clone().unwrap_or_else(|| "none".into()), false)),
+                );
+                if widths_known {
+                    cells.push(match r.widest {
+                        Some((px, part, over)) => {
+                            let name = profile.part_name(part);
+                            if over {
+                                (format!("{px} px, {name}, too wide"), true)
+                            } else {
+                                (format!("{px} px, {name}"), false)
                             }
-                            None => ("-".into(), false),
-                        });
-                    }
-                    let id = row_id("languages", r.index);
-                    let response = table_row(ui, p, &widths, &cells, r.index == open.index, id);
-                    if response.clicked() {
-                        chosen = Some(r.index);
-                    }
-                    double |= response.double_clicked();
+                        }
+                        None => ("-".into(), false),
+                    });
                 }
-            });
-            if let Some(i) = chosen {
-                open.index = i;
+                let id = row_id("languages", r.index);
+                let response = table_row(ui, p, &widths, &cells, r.index == open.index, id);
+                if response.clicked() {
+                    chosen = Some(r.index);
+                }
+                double |= response.double_clicked();
             }
-            if (open_in_editor || double) && open.has_message() {
-                pane.view.tab = ExpertTab::Editor;
-            }
-        },
-    );
+        });
+        if let Some(i) = chosen {
+            open.index = i;
+        }
+        if (open_in_editor || double) && open.has_message() {
+            pane.view.tab = ExpertTab::Editor;
+        }
+    });
     if !widths_known {
         ui.label(
             RichText::new("Widths need the game profile's text box and the game font.")
@@ -632,30 +606,39 @@ pub(super) fn languages_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, heigh
 /// CSV out and in for the open file: Export writes the CSV; Check import is the dry run (nothing
 /// written); Apply import writes what the check found.
 fn csv_box(ui: &mut Ui, p: &Palette, pane: &mut TextPane, blocked: Option<&'static str>) {
-    super::rule(ui);
+    let t = crate::look::of(ui);
     let (mut export, mut check, mut apply) = (false, false, false);
     let csv = &mut pane.view.csv;
-    ui.horizontal(|ui| {
+    super::editor::field_row(ui, |ui| {
+        let ready = !csv.path.trim().is_empty();
+        let buttons = [
+            widgets::text(&t, "Export CSV").enabled(ready),
+            widgets::tonal(&t, "Check import").enabled(ready),
+            widgets::filled(&t, "Apply import").enabled(blocked.is_none()),
+        ];
+        let taken: f32 = buttons.iter().map(|b| b.width(ui) + 8.0).sum();
         let label = ui.label("CSV file");
-        ui.add(super::text_input(
+        // the checkbox and the buttons keep their room
+        let width = (ui.available_width() - taken - 200.0).clamp(80.0, 360.0);
+        ui.add(super::tall_text_input(
             egui::TextEdit::singleline(&mut csv.path)
                 .id_salt("text-expert-csv")
                 .hint_text("a path outside the project")
-                .desired_width(360.0),
+                .desired_width(width),
         ))
         .labelled_by(label.id);
         ui.checkbox(&mut csv.replace, "Replace a file there");
-        let ready = !csv.path.trim().is_empty();
+        let [out, look, write] = buttons;
         export = ui
-            .add_enabled(ready, outlined(p, "Export CSV"))
+            .add(out)
             .on_hover_text("Write every language of this file as CSV")
             .clicked();
         check = ui
-            .add_enabled(ready, outlined(p, "Check import"))
+            .add(look)
             .on_hover_text("Read the CSV and show what would change; nothing is written")
             .clicked();
         apply = ui
-            .add_enabled(blocked.is_none(), filled(p, "Apply import"))
+            .add(write)
             .on_hover_text(blocked.unwrap_or("Write the changes the check found"))
             .clicked();
     });
@@ -758,7 +741,7 @@ mod gui_tests {
             "Format",
         ] {
             harness
-                .get_by_role_and_label(egui::accesskit::Role::Button, tab)
+                .get_by_role_and_label(egui::accesskit::Role::Tab, tab)
                 .click();
             harness.run();
             assert_reads_in_light(&harness, &[tab]);

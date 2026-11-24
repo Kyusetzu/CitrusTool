@@ -530,7 +530,7 @@ fn field_height() -> egui::Vec2 {
 }
 
 /// A row of a grid's fields, as high as the button in it, so it is centred on its label.
-fn field_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub(super) fn field_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let button = crate::look::SIZE.button;
     let height = std::mem::replace(&mut ui.spacing_mut().interact_size.y, button);
     let inner = ui.horizontal(add).inner;
@@ -612,7 +612,7 @@ pub(super) fn primary_button(
 }
 
 /// The main action of a card: the large filled button over its width; whether it was pressed.
-fn main_action(ui: &mut Ui, text: &str, hint: &str, enabled: bool) -> bool {
+pub(super) fn main_action(ui: &mut Ui, text: &str, hint: &str, enabled: bool) -> bool {
     main_action_unless(ui, text, hint, (!enabled).then_some("An action is running"))
 }
 

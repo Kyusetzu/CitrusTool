@@ -12,10 +12,11 @@ use eframe::egui::{
     text_edit::TextEditState,
 };
 
-use super::{outlined, segmented};
+use crate::icons::Icon;
 use crate::state::Status;
 use crate::text::{Complete, FindScope, ListFilter, TextPane};
 use crate::theme::{MEDIUM, Palette};
+use crate::widgets;
 use citrustool_text::lms::Token;
 use citrustool_text::msbp::{Catalogue, ParamKind};
 use citrustool_text::profile::Profile;
@@ -34,45 +35,39 @@ pub(super) const REFUSED: &str =
 
 /// The Editor tab, `height` high.
 pub(super) fn editor_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
+    let r = crate::look::of(ui).roles;
     let width = ui.available_width();
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, height),
-        Layout::left_to_right(Align::Min),
-        |ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(width * 0.2, height),
-                Layout::top_down(Align::Min),
-                |ui| message_list(ui, p, pane, height),
-            );
-            super::rule(ui);
-            let caret = ui
-                .allocate_ui_with_layout(
-                    egui::vec2(width * 0.52, height),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        // the toolbar stays; the body under it scrolls on its own
-                        centre(ui, p, pane)
-                    },
-                )
+    let cards = [
+        (r.surface_container_low, width * 0.2),
+        (r.surface_container_lowest, width * 0.55),
+        (r.surface_container, 0.0),
+    ];
+    let mut caret = None;
+    super::columns(ui, height, cards, |ui, column| match column {
+        0 => message_list(ui, p, pane),
+        // the toolbar stays; the body under it scrolls on its own
+        1 => {
+            // a low window scrolls the toolbar and the find bar away with the body
+            let room = ui.available_height();
+            caret = egui::ScrollArea::vertical()
+                .id_salt("text-expert-centre")
+                .auto_shrink([false, false])
+                .show(ui, |ui| centre(ui, p, pane, room))
                 .inner;
-            super::rule(ui);
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("text-expert-inspector")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| inspector(ui, p, pane, caret));
-                },
-            );
-        },
-    );
+        }
+        _ => {
+            egui::ScrollArea::vertical()
+                .id_salt("text-expert-inspector")
+                .auto_shrink([false, false])
+                .show(ui, |ui| inspector(ui, p, pane, caret.take()));
+        }
+    });
 }
 
 /// Every message of the part, marked changed, too wide or with problems; filtered by label or
 /// text, and by All, Changed, Problems or a tag.
-fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
+fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
+    let t = crate::look::of(ui);
     let text = pane.text.clone();
     let font = pane.font();
     let problems: std::collections::BTreeMap<usize, usize> = {
@@ -98,52 +93,45 @@ fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
-    ui.horizontal(|ui| {
-        let label = ui.label("Filter");
-        ui.add(super::text_input(
-            egui::TextEdit::singleline(&mut open.filter)
-                .id_salt("text-expert-filter")
-                .hint_text("label or text")
-                .desired_width(f32::INFINITY),
-        ))
-        .labelled_by(label.id);
-    });
+    let label = ui.label("Filter");
+    ui.add(super::tall_text_input(
+        egui::TextEdit::singleline(&mut open.filter)
+            .id_salt("text-expert-filter")
+            .hint_text("label or text")
+            .desired_width(f32::INFINITY),
+    ))
+    .labelled_by(label.id);
     ui.horizontal_wrapped(|ui| {
-        // a button never breaks inside: the row wraps instead
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        let current = match &list {
-            ListFilter::All => Some(0),
-            ListFilter::Changed => Some(1),
-            ListFilter::Problems => Some(2),
-            ListFilter::Tag(_) => None,
-        };
-        match segmented(
-            ui,
-            p,
-            &[(0, "All"), (1, "Changed"), (2, "Problems")],
-            current,
-        ) {
-            Some(0) => list = ListFilter::All,
-            Some(1) => list = ListFilter::Changed,
-            Some(2) => list = ListFilter::Problems,
-            _ => {}
+        for (filter, name) in [
+            (ListFilter::All, "All"),
+            (ListFilter::Changed, "Changed"),
+            (ListFilter::Problems, "Problems"),
+        ] {
+            if ui
+                .add(widgets::filter_chip(&t, name, list == filter))
+                .clicked()
+            {
+                list = filter;
+            }
         }
         let shown = match &list {
             ListFilter::Tag(name) => format!("Tag: {name}"),
             _ => "By tag".to_string(),
         };
-        ui.add_enabled_ui(!tag_names.is_empty(), |ui| {
-            ui.menu_button(shown, |ui| {
+        super::menu_chip(
+            ui,
+            &shown,
+            |chip| chip.enabled(!tag_names.is_empty()),
+            |ui| {
                 for name in &tag_names {
                     if ui.button(RichText::new(name).monospace()).clicked() {
                         list = ListFilter::Tag(name.clone());
                         ui.close();
                     }
                 }
-            })
-            .response
-            .on_hover_text("Only the messages with this tag");
-        });
+            },
+        )
+        .on_hover_text("Only the messages with this tag");
     });
     let visible: Vec<usize> = open
         .visible(&text)
@@ -156,12 +144,14 @@ fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
             ListFilter::Tag(_) => tagged.binary_search(&i).is_ok(),
         })
         .collect();
-    let row = ui.spacing().interact_size.y;
+    let row = t.size.tree_row;
+    ui.spacing_mut().item_spacing.y = 2.0;
+    let height = ui.available_height();
     let text_box = open.class.and_then(|c| c.text_box.clone());
     let mut chosen = list_keys(ui, &visible, open.index);
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(("text-expert-messages", &open.path, open.part))
-        .max_height(height - row * 3.0)
+        .max_height(height)
         .auto_shrink([false, false]);
     // a row reached by the keys comes into view
     if let Some(at) = chosen.and_then(|i| visible.iter().position(|&v| v == i)) {
@@ -169,7 +159,6 @@ fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
         scroll = scroll.vertical_scroll_offset((at as f32 * pitch - height / 3.0).max(0.0));
     }
     scroll.show_rows(ui, row, visible.len(), |ui, range| {
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         for &i in &visible[range] {
             let label = open.file.parts[open.part].labels[i]
                 .clone()
@@ -210,11 +199,8 @@ fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
                 }
             };
             let line = format!("{mark}{label}  {}", open.preview(&text, i));
-            let mut shown = RichText::new(line);
-            if wide || problems.contains_key(&i) {
-                shown = shown.color(p.warn);
-            }
-            if ui.selectable_label(open.index == i, shown).clicked() {
+            let warn = (wide || problems.contains_key(&i)).then_some(p.warn);
+            if widgets::dense_row(ui, &t, &line, warn, open.index == i).clicked() {
                 chosen = Some(i);
             }
         }
@@ -407,7 +393,8 @@ pub(super) struct Caret {
 
 /// The part chooser, the toolbar, the mode row, find and replace, the editor with its gutter
 /// and width bars, the diff, the tags of the file and the text box preview.
-fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
+fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) -> Option<Caret> {
+    let top = ui.cursor().top();
     let text = pane.text.clone();
     let colors = pane.colors().to_vec();
     let file_tags = pane.file_tags().to_vec();
@@ -419,6 +406,7 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
     let find_count = pane.find_count();
     let can_undo_replace = pane.can_undo_replace();
     let epoch = pane.undo_epoch(true);
+    let t = crate::look::of(ui);
     let open = pane.open.as_mut()?;
     if !open.has_message() {
         ui.label(RichText::new("This part has no messages.").color(p.on_surface_variant));
@@ -447,16 +435,14 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
             );
             if parts > 1 {
                 ui.add_space(12.0);
-                let names: Vec<String> = (0..parts).map(|i| text.profile.part_name(i)).collect();
-                let choices: Vec<(usize, &str)> = names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, n)| (i, n.as_str()))
-                    .collect();
-                if let Some(part) = segmented(ui, p, &choices, Some(open.part)) {
-                    open.part = part;
-                    let count = open.file.parts[part].messages.len();
-                    open.index = open.index.min(count.saturating_sub(1));
+                for i in 0..parts {
+                    let name = text.profile.part_name(i);
+                    let selected = open.part == i;
+                    if ui.add(widgets::filter_chip(&t, &name, selected)).clicked() && !selected {
+                        open.part = i;
+                        let count = open.file.parts[i].messages.len();
+                        open.index = open.index.min(count.saturating_sub(1));
+                    }
                 }
             }
             heading
@@ -485,8 +471,10 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
     ui.add_space(4.0);
     toolbar(ui, p, text.profile, &colors, &offers, raw, &mut insert);
     // Chips or Raw, Diff, Find
-    ui.horizontal(|ui| {
-        if let Some(chosen) = segmented(ui, p, &[(false, "Chips"), (true, "Raw")], Some(raw)) {
+    ui.horizontal_wrapped(|ui| {
+        let mut form = raw;
+        let forms = [(false, "Chips"), (true, "Raw")];
+        if let Some(chosen) = widgets::segmented(ui, &t, &forms, &mut form) {
             if chosen && raw_text.is_none() {
                 open.result = Some(Status::Error(
                     "The markup does not parse, so it has no raw form yet.".into(),
@@ -501,13 +489,16 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
                 view.complete = None;
             }
         }
-        ui.add_space(8.0);
-        ui.toggle_value(&mut view.diff, "Diff")
-            .on_hover_text("The message against its original");
-        ui.add_space(8.0);
+        if ui
+            .add(widgets::filter_chip(&t, "Diff", view.diff))
+            .on_hover_text("The message against its original")
+            .clicked()
+        {
+            view.diff = !view.diff;
+        }
         let open_find = view.find.is_some();
         if ui
-            .selectable_label(open_find, "Find and replace")
+            .add(widgets::filter_chip(&t, "Find and replace", open_find))
             .on_hover_text("Ctrl F, Ctrl H")
             .clicked()
         {
@@ -562,13 +553,14 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane) -> Option<Caret> {
     let mut raw_error = broken.map(|(_, why)| why);
     // under the toolbar: the editor, the diff and the preview scroll, with a bar that shows
     // there is more
+    let room = (height - (ui.cursor().top() - top)).max(140.0);
     let (caret, shown) = egui::ScrollArea::vertical()
         .id_salt(("text-expert-body", &path, part, index))
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         // what is left under the toolbar, never more: the Save row stays where it is
-        .max_height(ui.available_height())
-        .min_scrolled_height(ui.available_height().min(64.0))
+        .max_height(room)
+        .min_scrolled_height(room)
         .show(ui, |ui| {
             let row_start = ui.cursor().left();
             let (galley, galley_pos, editor_rect) = ui
@@ -905,8 +897,8 @@ fn complete_keys(
 fn complete_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.container_high)
-        .stroke(egui::Stroke::new(1.0, p.outline_variant))
-        .corner_radius(CornerRadius::same(12))
+        .shadow(crate::theme::MENU_SHADOW)
+        .corner_radius(crate::look::RADIUS.menu)
         .inner_margin(egui::Margin::same(8))
 }
 
@@ -1141,7 +1133,7 @@ fn diff(ui: &mut Ui, p: &Palette, original: &str, now: &str) {
     ui.add_space(6.0);
     egui::Frame::new()
         .stroke(egui::Stroke::new(1.0, p.outline_variant))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(crate::look::RADIUS.chip)
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1164,95 +1156,106 @@ fn find_bar(
     can_undo: bool,
     replace: &mut Option<Option<bool>>,
 ) {
-    egui::Frame::new()
-        .fill(p.container_low)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let focus = find.focus.take();
-                let label = ui.label("Find");
-                let field = ui
-                    .add(super::text_input(
-                        egui::TextEdit::singleline(&mut find.replace.pattern)
-                            .id_salt("text-expert-find")
-                            .desired_width(140.0),
-                    ))
-                    .labelled_by(label.id);
-                if focus == Some(false) {
-                    field.request_focus();
+    let t = crate::look::of(ui);
+    super::section_card(ui, t.roles.surface_container, |ui| {
+        // dense: the bar's two rows of chips and fields leave the editor its room
+        ui.spacing_mut().interact_size.y = t.size.chip;
+        ui.horizontal_wrapped(|ui| {
+            let focus = find.focus.take();
+            // both fields and the two switches on one row where they fit
+            let field = ((ui.available_width() - 330.0) / 2.0).clamp(64.0, 200.0);
+            let label = ui.label("Find");
+            let input = ui
+                .add(super::text_input(
+                    egui::TextEdit::singleline(&mut find.replace.pattern)
+                        .min_size(egui::vec2(0.0, t.size.chip))
+                        .align(egui::Align2::LEFT_CENTER)
+                        .id_salt("text-expert-find")
+                        .desired_width(field),
+                ))
+                .labelled_by(label.id);
+            if focus == Some(false) {
+                input.request_focus();
+            }
+            let label = ui.label("Replace with");
+            let input = ui
+                .add(super::text_input(
+                    egui::TextEdit::singleline(&mut find.replace.with)
+                        .min_size(egui::vec2(0.0, t.size.chip))
+                        .align(egui::Align2::LEFT_CENTER)
+                        .id_salt("text-expert-replace")
+                        .desired_width(field),
+                ))
+                .labelled_by(label.id);
+            if focus == Some(true) {
+                input.request_focus();
+            }
+            for (on, name, hint) in [
+                (&mut find.replace.regex, ".*", "Regular expression"),
+                (&mut find.replace.case, "Aa", "Match case"),
+            ] {
+                let chip = widgets::filter_chip(&t, name, *on);
+                if ui.add(chip).on_hover_text(hint).clicked() {
+                    *on = !*on;
                 }
-                let label = ui.label("Replace with");
-                let field = ui
-                    .add(super::text_input(
-                        egui::TextEdit::singleline(&mut find.replace.with)
-                            .id_salt("text-expert-replace")
-                            .desired_width(140.0),
-                    ))
-                    .labelled_by(label.id);
-                if focus == Some(true) {
-                    field.request_focus();
-                }
-                ui.toggle_value(&mut find.replace.regex, ".*")
-                    .on_hover_text("Regular expression");
-                ui.toggle_value(&mut find.replace.case, "Aa")
-                    .on_hover_text("Match case");
-            });
-            ui.horizontal_wrapped(|ui| {
-                if let Some(scope) = segmented(
-                    ui,
-                    p,
-                    &[
-                        (FindScope::Message, "This message"),
-                        (FindScope::Language, "This language"),
-                        (FindScope::All, "All languages"),
-                    ],
-                    Some(find.scope),
-                ) {
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let scopes = [
+                (FindScope::Message, "This message"),
+                (FindScope::Language, "This language"),
+                (FindScope::All, "All languages"),
+            ];
+            for (scope, name) in scopes {
+                if ui
+                    .add(widgets::filter_chip(&t, name, find.scope == scope))
+                    .clicked()
+                {
                     find.scope = scope;
                 }
-                match count {
-                    Some(Ok((n, m))) if !find.replace.pattern.is_empty() => {
-                        ui.label(format!(
-                            "{n} {} in {m} {}",
-                            if *n == 1 { "match" } else { "matches" },
-                            if *m == 1 { "message" } else { "messages" }
-                        ));
-                    }
-                    Some(Err(err)) => {
-                        ui.label(RichText::new(err).color(p.warn));
-                    }
-                    _ => {}
+            }
+            match count {
+                Some(Ok((n, m))) if !find.replace.pattern.is_empty() => {
+                    ui.label(format!(
+                        "{n} {} in {m} {}",
+                        if *n == 1 { "match" } else { "matches" },
+                        if *m == 1 { "message" } else { "messages" }
+                    ));
                 }
-                let can = !find.replace.pattern.is_empty();
-                if ui
-                    .add_enabled(can, outlined(p, "Replace"))
-                    .on_hover_text("In this message, not saved yet")
-                    .clicked()
-                {
-                    *replace = Some(Some(false));
+                Some(Err(err)) => {
+                    ui.label(RichText::new(err).color(p.warn));
                 }
-                if ui
-                    .add_enabled(can, outlined(p, "Replace all"))
-                    .on_hover_text("Everywhere in the scope, not saved yet")
-                    .clicked()
-                {
-                    *replace = Some(Some(true));
-                }
-                if ui
-                    .add_enabled(can_undo, outlined(p, "Undo replace all"))
-                    .on_hover_text("Put back what the last Replace all changed")
-                    .clicked()
-                {
-                    *replace = Some(None);
-                }
-            });
-            ui.label(
-                RichText::new("Tags are never changed; only the text between them.")
-                    .small()
-                    .color(p.on_surface_variant),
-            );
+                _ => {}
+            }
+            let can = !find.replace.pattern.is_empty();
+            if ui
+                .add_enabled(can, widgets::chip(&t, "Replace"))
+                .on_hover_text("In this message, not saved yet")
+                .clicked()
+            {
+                *replace = Some(Some(false));
+            }
+            if ui
+                .add_enabled(can, widgets::chip(&t, "Replace all"))
+                .on_hover_text("Everywhere in the scope, not saved yet")
+                .clicked()
+            {
+                *replace = Some(Some(true));
+            }
+            if ui
+                .add_enabled(can_undo, widgets::chip(&t, "Undo replace all"))
+                .on_hover_text("Put back what the last Replace all changed")
+                .clicked()
+            {
+                *replace = Some(None);
+            }
         });
+        ui.label(
+            RichText::new("Tags are never changed; only the text between them.")
+                .small()
+                .color(p.on_surface_variant),
+        );
+    });
 }
 
 /// The text box: its size, the pages as the game shows them, and the file's size.
@@ -1285,7 +1288,7 @@ fn preview(
     }
     match fit {
         Some(Ok(fit)) => {
-            super::text::paper_box(ui, &fit, lines, colors);
+            super::text::text_box(ui, &fit, lines, colors);
             for problem in crate::text::problems(&fit) {
                 ui.label(RichText::new(problem).color(p.warn));
             }
@@ -1640,9 +1643,10 @@ pub(super) fn inspector(ui: &mut Ui, p: &Palette, pane: &mut TextPane, caret: Op
             ui.label(RichText::new("No original of this message.").color(p.on_surface_variant));
         }
     }
+    let t = crate::look::of(ui);
     let has_original = open.original.is_some();
     if ui
-        .add_enabled(has_original, outlined(p, "Restore this message"))
+        .add_enabled(has_original, widgets::tonal(&t, "Restore this message"))
         .on_hover_text("Put this message back as unpacked, and save")
         .clicked()
     {
@@ -1650,7 +1654,7 @@ pub(super) fn inspector(ui: &mut Ui, p: &Palette, pane: &mut TextPane, caret: Op
         pane.view.raw_text = None;
     }
     ui.add_space(4.0);
-    super::not_yet(ui, p, "Longer history: Not yet");
+    super::not_yet(ui, "Longer history: Not yet");
 }
 
 fn encoding_name(encoding: citrustool_text::lms::Encoding) -> &'static str {
@@ -1726,50 +1730,59 @@ fn toolbar(
     raw: bool,
     insert: &mut Option<(String, Option<String>)>,
 ) {
+    let t = crate::look::of(ui);
     ui.horizontal_wrapped(|ui| {
-        ui.menu_button("Tag…", |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(320.0)
-                .show(ui, |ui| {
-                    for offer in offers {
-                        if ui
-                            .button(format!("{}  {}, {}", offer.id, offer.name, offer.params))
-                            .clicked()
-                        {
-                            let what = if raw { &offer.raw } else { &offer.markup };
-                            *insert = Some((what.clone(), None));
-                            ui.close();
+        super::menu_chip(
+            ui,
+            "Tag…",
+            |chip| chip,
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        for offer in offers {
+                            if ui
+                                .button(format!("{}  {}, {}", offer.id, offer.name, offer.params))
+                                .clicked()
+                            {
+                                let what = if raw { &offer.raw } else { &offer.markup };
+                                *insert = Some((what.clone(), None));
+                                ui.close();
+                            }
                         }
-                    }
-                });
-        })
-        .response
+                    });
+            },
+        )
         .on_hover_text("Every tag the project's MSBP or the game profile names");
         // the raw form has no names: the named buttons go in as markup only
-        ui.add_enabled_ui(!raw, |ui| {
-            if ui
-                .add(outlined(p, "Page break"))
-                .on_hover_text(explain(profile, "page"))
-                .clicked()
-            {
-                *insert = Some(("{page}".into(), None));
-            }
-            let pause = egui::Id::unique("text-expert-pause");
-            let mut frames = ui.data(|d| d.get_temp::<u32>(pause)).unwrap_or(30);
-            if ui
-                .add(outlined(p, "Pause"))
-                .on_hover_text(explain(profile, "wait_frames"))
-                .clicked()
-            {
-                *insert = Some((format!("{{wait_frames:{frames}}}"), None));
-            }
-            ui.add(
-                egui::DragValue::new(&mut frames)
-                    .range(0..=6000)
-                    .suffix(" frames"),
-            );
-            ui.data_mut(|d| d.insert_temp(pause, frames));
-            ui.menu_button("Size", |ui| {
+        if ui
+            .add_enabled(!raw, widgets::chip(&t, "Page break").icon(Icon::Draft))
+            .on_hover_text(explain(profile, "page"))
+            .clicked()
+        {
+            *insert = Some(("{page}".into(), None));
+        }
+        let pause = egui::Id::unique("text-expert-pause");
+        let mut frames = ui.data(|d| d.get_temp::<u32>(pause)).unwrap_or(30);
+        if ui
+            .add_enabled(!raw, widgets::chip(&t, "Pause").icon(Icon::HourglassTop))
+            .on_hover_text(explain(profile, "wait_frames"))
+            .clicked()
+        {
+            *insert = Some((format!("{{wait_frames:{frames}}}"), None));
+        }
+        ui.add_enabled(
+            !raw,
+            egui::DragValue::new(&mut frames)
+                .range(0..=6000)
+                .suffix(" frames"),
+        );
+        ui.data_mut(|d| d.insert_temp(pause, frames));
+        super::menu_chip(
+            ui,
+            "Size",
+            |chip| chip.enabled(!raw),
+            |ui| {
                 ui.label(
                     RichText::new(explain(profile, "size"))
                         .small()
@@ -1781,13 +1794,12 @@ fn toolbar(
                         ui.close();
                     }
                 }
-            })
-            .response
-            .on_hover_text(explain(profile, "size"));
-            ui.menu_button("Colour", |ui| colours(ui, p, profile, colors, insert))
-                .response
-                .on_hover_text(explain(profile, "color"));
-        });
+            },
+        )
+        .on_hover_text(explain(profile, "size"));
+        let menu = |ui: &mut Ui| colours(ui, p, profile, colors, insert);
+        super::menu_chip(ui, "Colour", |chip| chip.enabled(!raw), menu)
+            .on_hover_text(explain(profile, "color"));
     });
 }
 
@@ -1840,8 +1852,9 @@ fn colours(
             }
         }
     });
+    let t = crate::look::of(ui);
     if ui
-        .add(outlined(p, "Default colour"))
+        .add(widgets::text(&t, "Default colour"))
         .on_hover_text(explain(profile, "color"))
         .clicked()
     {
@@ -1879,28 +1892,35 @@ fn tag_list(
         // a name never breaks inside: the row wraps instead
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         ui.label(RichText::new("Tags").small().color(p.on_surface_variant))
-            .on_hover_text("The tags of this file; the ones in this message are in full ink");
+            .on_hover_text("The tags of this file; the ones in this message are filled");
         for (name, uses) in &names {
-            let shown = RichText::new(name).small().monospace();
-            let shown = if here.contains(name) {
-                shown.color(p.on_surface).strong()
-            } else {
-                shown.color(p.on_surface_variant)
-            };
-            ui.menu_button(shown, |ui| {
-                ui.label(
-                    RichText::new(explain(profile, name))
-                        .small()
-                        .color(p.on_surface_variant),
-                );
-                for tag in uses {
-                    if ui.button(tag).clicked() {
-                        *insert = Some((tag.clone(), None));
-                        ui.close();
+            let here = here.contains(name);
+            // the ones in this message on a container
+            let r = crate::look::of(ui).roles;
+            super::menu_chip(
+                ui,
+                name,
+                |chip| {
+                    if here {
+                        chip.on_container(r.secondary_container, r.on_secondary_container)
+                    } else {
+                        chip.content(r.on_surface_variant)
                     }
-                }
-            })
-            .response
+                },
+                |ui| {
+                    ui.label(
+                        RichText::new(explain(profile, name))
+                            .small()
+                            .color(p.on_surface_variant),
+                    );
+                    for tag in uses {
+                        if ui.button(tag).clicked() {
+                            *insert = Some((tag.clone(), None));
+                            ui.close();
+                        }
+                    }
+                },
+            )
             .on_hover_text(explain(profile, name));
         }
     });
@@ -2164,11 +2184,11 @@ mod gui_tests {
         harness.run();
         // one list: the file's tags and this message's, each once
         assert!(harness.query_by_label("Tags here").is_none());
-        // the list's caption (the tab of that name is a button)
+        // the list's caption (the tab has that name too)
         let caption = || {
             harness
                 .get_all_by_label("Tags")
-                .filter(|n| n.accesskit_node().role() != egui::accesskit::Role::Button)
+                .filter(|n| n.accesskit_node().role() != egui::accesskit::Role::Tab)
                 .collect::<Vec<_>>()
         };
         assert_eq!(caption().len(), 1);
@@ -2323,7 +2343,7 @@ mod gui_tests {
             "Limits",
             "Format",
         ] {
-            harness.get_by_role_and_label(egui::accesskit::Role::Button, name);
+            harness.get_by_role_and_label(egui::accesskit::Role::Tab, name);
         }
         assert_eq!(tab(&harness), ExpertTab::Editor);
         // from the editor too: the key changes the tab and types no tab character
@@ -2347,7 +2367,7 @@ mod gui_tests {
         harness.get_by_label("Writing back");
         // a click goes back
         harness
-            .get_by_role_and_label(egui::accesskit::Role::Button, "Editor")
+            .get_by_role_and_label(egui::accesskit::Role::Tab, "Editor")
             .click();
         harness.run();
         harness.get_by_label(EXPERT_EDITOR);

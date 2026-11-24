@@ -1375,22 +1375,67 @@ pub(crate) fn paint_tree_row(
     rect: Rect,
     selected: bool,
 ) -> Color32 {
+    paint_dense_row(ui, t, response, rect, selected, t.radius.full)
+}
+
+/// [`paint_tree_row`] with corners of `radius`.
+pub(crate) fn paint_dense_row(
+    ui: &Ui,
+    t: &Tokens,
+    response: &Response,
+    rect: Rect,
+    selected: bool,
+    radius: u8,
+) -> Color32 {
     let r = &t.roles;
     let paint = if selected {
         Paint::new(Some(r.secondary_container), r.on_secondary_container, None)
     } else {
         Paint::new(None, r.on_surface, None)
     };
-    let full = CornerRadius::same(t.radius.full);
+    let corner = CornerRadius::same(radius);
     paint_row(
         &painter_for(ui),
         t,
         response,
         rect,
-        full,
+        corner,
         paint,
         ui.is_enabled(),
     )
+}
+
+/// A row of a dense list: one line of `text`, cut with an ellipsis (whole on hover), in `ink`
+/// unless it is selected.
+pub fn dense_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    text: &str,
+    ink: Option<Color32>,
+    selected: bool,
+) -> Response {
+    let enabled = ui.is_enabled();
+    let size = vec2(ui.available_width(), t.size.tree_row);
+    let (rect, response) = ui.allocate_exact_size(size, sense(enabled, Sense::click()));
+    response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, selected, text));
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let content = paint_tree_row(ui, t, &response, rect, selected);
+    let ink = match ink {
+        Some(ink) if enabled && !selected => ink,
+        _ => content,
+    };
+    let font = t.type_scale.body_medium.font();
+    let galley = one_line(ui.painter(), text, font, rect.width() - 24.0);
+    let at = pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0);
+    let elided = galley.elided;
+    painter_for(ui).galley(at, galley, ink);
+    if elided {
+        response.on_hover_text(text)
+    } else {
+        response
+    }
 }
 
 /// The focus ring of a control drawn by a view itself, inside `rect`.

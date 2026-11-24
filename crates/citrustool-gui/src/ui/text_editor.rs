@@ -5,11 +5,12 @@ use std::ops::Range;
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Event, FontId, Galley, Id, Key, Margin, Rect, Response,
-    Shape, TextFormat, Ui,
+    Shape, Stroke, StrokeKind, TextFormat, Ui,
     text::{CCursor, CCursorRange, LayoutJob},
     text_edit::TextEditState,
 };
 
+use crate::icons::Icon;
 use crate::theme::Palette;
 
 /// How the chip editor behaves.
@@ -96,8 +97,46 @@ pub(crate) fn out_of_tags(caret: usize, before: Option<usize>, tags: &[Range<usi
 /// The room between a mark and the text beside it, in points.
 const GAP: f32 = 5.0;
 
+/// The symbol of a tag (`{color:2}`) whose meaning is known by its name.
+pub(crate) fn symbol(tag: &str) -> Option<Icon> {
+    let name = crate::text::tag_name(tag).trim_start_matches('/');
+    Some(match name {
+        "page" => Icon::Draft,
+        "wait_button" => Icon::PauseCircle,
+        "size" => Icon::FontDownload,
+        "color" if tag == "{color:65535}" || tag.starts_with("{/") => Icon::FormatColorReset,
+        "color" => Icon::Palette,
+        "song_note" | "song_note_hold" | "kk_song" | "kk_song_var" => Icon::MusicNote,
+        "sound" | "jingle_start" | "jingle_punchline" => Icon::VolumeUp,
+        "item_name_var" => Icon::Inventory2,
+        "player_name"
+        | "player_name_var"
+        | "player_nickname"
+        | "other_player_name"
+        | "villager_name"
+        | "villager_name_var"
+        | "villager_name_var2"
+        | "villager_name_slot"
+        | "other_villager_name"
+        | "other_villager_name_2"
+        | "mayor_name"
+        | "mayor_name_alt"
+        | "sender_name" => Icon::Person,
+        _ if name.starts_with("wait_") || name.starts_with("auto_") => Icon::HourglassTop,
+        _ if name.starts_with("voice_") => Icon::RecordVoiceOver,
+        _ if name.starts_with("emote_") => Icon::SentimentVerySatisfied,
+        _ => return None,
+    })
+}
+
+/// The room of a mark's symbol, before the tag's word.
+fn symbol_room(size: f32) -> f32 {
+    (size * 0.75).round()
+}
+
 /// The layout of `text`: plain text in `normal`, each tag in monospace `muted` (its mark is
-/// painted under it by [`chip_editor`]).
+/// painted under it by [`chip_editor`]). A tag with a [`symbol`] shows it in place of its braces,
+/// which stay in the text.
 pub(crate) fn chip_job(text: &str, size: f32, normal: Color32, muted: Color32) -> LayoutJob {
     // both on one baseline (the bottom), so the marks sit on the text's line
     let line_height = Some((size * 1.7).round());
@@ -125,7 +164,19 @@ pub(crate) fn chip_job(text: &str, size: f32, normal: Color32, muted: Color32) -
         // a line that starts with a tag keeps its left edge
         let line_start = range.start == 0 || text[..range.start].ends_with('\n');
         let gap = if line_start { 0.0 } else { GAP };
-        job.append(&text[range.clone()], gap, tag.clone());
+        let shown = &text[range.clone()];
+        match shown.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            Some(word) if symbol(shown).is_some() => {
+                let brace = TextFormat {
+                    color: Color32::TRANSPARENT,
+                    ..tag.clone()
+                };
+                job.append("{", gap, brace.clone());
+                job.append(word, symbol_room(size), tag.clone());
+                job.append("}", 0.0, brace);
+            }
+            _ => job.append(shown, gap, tag.clone()),
+        }
         from = range.end;
     }
     if from < text.len() || job.sections.is_empty() {
@@ -135,8 +186,8 @@ pub(crate) fn chip_job(text: &str, size: f32, normal: Color32, muted: Color32) -
     job
 }
 
-/// The marks under the tags of `galley`, relative to the galley.
-fn mark_rects(galley: &Galley) -> Vec<Rect> {
+/// The marks under the tags of `galley`, relative to the galley, each with its tag's number.
+fn mark_rects(galley: &Galley) -> Vec<(usize, Rect)> {
     let tags = tag_ranges(galley.text());
     let mut out = Vec::new();
     let mut index = 0;
@@ -159,16 +210,16 @@ fn mark_rects(galley: &Galley) -> Vec<Rect> {
             current = match (current, tag) {
                 (Some((t, r)), Some(n)) if t == n => Some((t, r.union(rect))),
                 (done, now) => {
-                    out.extend(done.map(|(_, r)| r));
+                    out.extend(done);
                     now.map(|n| (n, rect))
                 }
             };
         }
-        out.extend(current.map(|(_, r)| r));
+        out.extend(current);
         index += row.char_count_including_newline().0;
     }
     out.into_iter()
-        .map(|r| r.expand2(egui::vec2(GAP * 0.4, 1.0)))
+        .map(|(n, r)| (n, r.expand2(egui::vec2(GAP * 0.4, 1.0))))
         .collect()
 }
 
@@ -251,8 +302,7 @@ pub(crate) fn chip_editor(
             .id(id)
             .desired_rows(opts.rows)
             .desired_width(f32::INFINITY)
-            .background_color(Color32::TRANSPARENT)
-            .margin(Margin::symmetric(16, 12))
+            .frame(egui::Frame::new().inner_margin(Margin::symmetric(16, 12)))
             .layouter(&mut layouter),
     )
     .show(ui);
@@ -289,23 +339,46 @@ pub(crate) fn chip_editor(
         ui.data_mut(|d| d.insert_temp(caret_key, (secondary, primary)));
     }
     let rect = output.response.rect;
-    let mut shapes = vec![Shape::rect_filled(
-        rect,
-        CornerRadius::same(14),
-        p.container_lowest,
-    )];
+    let corner = CornerRadius::same(crate::look::RADIUS.card);
+    let edge = if output.response.has_focus() {
+        Stroke::new(2.0, p.primary)
+    } else {
+        Stroke::new(1.0, p.outline)
+    };
+    let mut shapes = vec![
+        Shape::rect_filled(rect, corner, p.container_lowest),
+        Shape::rect_stroke(rect, corner, edge, StrokeKind::Inside),
+    ];
     let origin = output.galley_pos.to_vec2();
     let clip = output.text_clip_rect;
-    let marks: Vec<Rect> = mark_rects(&output.galley)
+    let marks: Vec<(usize, Rect)> = mark_rects(&output.galley)
         .into_iter()
-        .map(|r| r.translate(origin))
-        .filter(|r| clip.intersects(*r))
+        .map(|(n, r)| (n, r.translate(origin)))
+        .filter(|(_, r)| clip.intersects(*r))
         .collect();
-    shapes.extend(
-        marks
-            .iter()
-            .map(|r| Shape::rect_filled(*r, CornerRadius::same(6), p.container_highest)),
-    );
+    let shown = output.galley.text();
+    let symbols: Vec<Option<Icon>> = tag_bytes(shown)
+        .into_iter()
+        .map(|r| symbol(&shown[r]))
+        .collect();
+    let icon_size = symbol_room(size) + 2.0;
+    let mut before = None;
+    for (n, r) in &marks {
+        let corner = CornerRadius::same(6);
+        shapes.push(Shape::rect_filled(*r, corner, p.container_highest));
+        // at the start of a tag, not where it goes on in the next line
+        if before != Some(*n)
+            && let Some(icon) = symbols.get(*n).copied().flatten()
+        {
+            let (family, ch) = crate::icons::glyph(icon, false);
+            let at = egui::pos2(r.left() + 3.0, r.center().y);
+            let font = FontId::new(icon_size, family);
+            shapes.push(
+                ui.fonts_mut(|f| Shape::text(f, at, egui::Align2::LEFT_CENTER, ch, font, muted)),
+            );
+        }
+        before = Some(*n);
+    }
     ui.painter().set(backdrop, Shape::Vec(shapes));
     let mut response = output.response.response;
     if let Some(label) = opts.label {
@@ -316,7 +389,7 @@ pub(crate) fn chip_editor(
         changed,
         refused,
         #[cfg(test)]
-        marks,
+        marks: marks.into_iter().map(|(_, r)| r).collect(),
         galley: (output.galley.clone(), output.galley_pos),
     }
 }
@@ -341,6 +414,7 @@ mod tests {
     fn field(text: &str, whole_tags: bool) -> Harness<'static, Field> {
         let mut h = Harness::builder()
             .with_size(egui::vec2(600.0, 300.0))
+            .with_context_setup(|ctx| crate::theme::install_fonts(ctx, false))
             .build_ui_state(
                 |ui, f: &mut Field| {
                     let p = crate::theme::palette(crate::look::DEFAULT_SEED, egui::Theme::Dark);
@@ -424,13 +498,66 @@ mod tests {
             .filter(|s| s.format.color == Color32::GRAY)
             .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
             .collect();
-        assert_eq!(tags, vec!["{page}"]);
+        assert_eq!(tags, vec!["page"]);
+        // the braces stay in the text, the symbol is drawn in their place
+        assert_eq!(job.text, "Hi {page} you");
+        let job = chip_job("Hi {5.8:00} you", 16.0, Color32::WHITE, Color32::GRAY);
+        assert!(job.sections.iter().any(|s| {
+            &job.text[s.byte_range.start.0..s.byte_range.end.0] == "{5.8:00}"
+                && s.format.color == Color32::GRAY
+        }));
         assert!(
             job.sections
                 .iter()
                 .filter(|s| s.format.color == Color32::GRAY)
                 .all(|s| s.format.font_id.family == egui::FontFamily::Monospace)
         );
+    }
+
+    #[test]
+    fn codes_render_as_marks_with_symbol() {
+        for (tag, icon) in [
+            ("{page}", Some(Icon::Draft)),
+            ("{wait_frames:30}", Some(Icon::HourglassTop)),
+            ("{color:2}", Some(Icon::Palette)),
+            ("{color:65535}", Some(Icon::FormatColorReset)),
+            ("{player_name}", Some(Icon::Person)),
+            ("{5.8:00}", None),
+        ] {
+            let h = field(&format!("Hi {tag} you"), false);
+            assert_eq!(h.state().marks.len(), 1, "{tag}");
+            let mark = h.state().marks[0];
+            let symbols: Vec<(String, Rect)> = h
+                .output()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Vec(v) => Some(v),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|s| match s {
+                    Shape::Text(t) => Some((t.galley.text().to_string(), s.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect();
+            match icon {
+                Some(icon) => {
+                    let (shown, at) = &symbols[0];
+                    assert_eq!(*shown, icon.code_point().to_string(), "{tag}");
+                    assert!(mark.contains(at.center()), "{tag}: {at:?} in {mark:?}");
+                }
+                None => assert!(symbols.is_empty(), "{tag}"),
+            }
+            // the caret before the code stands before the symbol
+            let (galley, pos) = h.state().galley.clone().unwrap();
+            let caret = galley
+                .pos_from_cursor(CCursor::new(3))
+                .translate(pos.to_vec2());
+            let at = symbols.first().map_or(mark.right(), |(_, r)| r.left());
+            assert!(caret.left() <= at + 1.0, "{tag}");
+            assert!(galley.text().contains(tag), "the word stays");
+        }
     }
 
     #[test]

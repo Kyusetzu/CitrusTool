@@ -34,7 +34,7 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: 
     });
     ui.add_space(4.0);
     let tabs = ImageTab::ALL.map(|t| (t, t.label()));
-    if let Some(tab) = tab_bar(ui, p, &tabs, pane.tab) {
+    if let Some(tab) = tab_bar(ui, &tabs, pane.tab) {
         pane.tab = tab;
     }
     ui.add_space(6.0);
@@ -652,7 +652,7 @@ fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: bool) {
     ];
     facts(ui, p, "texture-expert-replace", &rows);
     ui.add_space(4.0);
-    super::not_yet(ui, p, "Choose another format: Not yet")
+    super::not_yet(ui, "Choose another format: Not yet")
         .on_hover_text("Writing another format has not been tried in the emulator yet");
     ui.add_space(6.0);
     if ui

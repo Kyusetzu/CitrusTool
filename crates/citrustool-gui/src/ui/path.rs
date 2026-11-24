@@ -371,7 +371,7 @@ fn body(
     }
     if let Some(text) = step.not_yet {
         ui.add_space(6.0);
-        super::not_yet(ui, p, text);
+        super::not_yet(ui, text);
     }
     ui.add_space(6.0);
     let open = open.filter(|(open_at, _)| *open_at == at).map(|(_, a)| a);

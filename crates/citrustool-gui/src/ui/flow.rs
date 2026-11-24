@@ -8,7 +8,8 @@ use crate::theme::{MEDIUM, Palette};
 use citrustool::front::text::count;
 use citrustool_text::flow::{self, FlowEdit, Kind, Node};
 
-use super::outlined;
+use crate::icons::Icon;
+use crate::widgets;
 
 fn way(t: u16) -> String {
     if t == flow::NOWHERE {
@@ -41,7 +42,8 @@ fn target_row(ui: &mut Ui, label: &str, target: u16, max: usize) -> Option<u16> 
     out
 }
 
-fn details(ui: &mut Ui, p: &Palette, open: &mut OpenFlow) {
+fn details(ui: &mut Ui, open: &mut OpenFlow) {
+    let t = crate::look::of(ui);
     let Some(node) = open.flow.nodes.get(open.node).cloned() else {
         return;
     };
@@ -97,7 +99,7 @@ fn details(ui: &mut Ui, p: &Palette, open: &mut OpenFlow) {
         });
     }
     if ui
-        .add(outlined(p, "Add event node"))
+        .add(widgets::tonal(&t, "Add event node").icon(Icon::Add))
         .on_hover_text("A new event after the last node; point another node at it to reach it")
         .clicked()
     {
@@ -117,6 +119,7 @@ fn details(ui: &mut Ui, p: &Palette, open: &mut OpenFlow) {
 
 /// A plain text file in the Files view; false when it does not read as text (then its bytes show).
 pub(super) fn plain_pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) -> bool {
+    let t = crate::look::of(ui);
     let name = path.rsplit('/').next().unwrap_or(path);
     if let Err(why) = pane.choose_plain(path) {
         ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
@@ -151,13 +154,19 @@ pub(super) fn plain_pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &s
     let mut restore = false;
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(unsaved, outlined(p, "Save to project"))
+            .add_enabled(
+                unsaved,
+                widgets::filled(&t, "Save to project").icon(Icon::Save),
+            )
             .on_hover_text("Write it in the file's own encoding; its original is kept")
             .clicked()
         {
             save = true;
         }
-        if ui.add(outlined(p, "Restore original")).clicked() {
+        if ui
+            .add(widgets::text(&t, "Restore original").icon(Icon::History))
+            .clicked()
+        {
             restore = true;
         }
     });
@@ -181,6 +190,7 @@ pub(super) fn plain_pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &s
 
 /// The flow at `path` in the Files view.
 pub(super) fn pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) {
+    let t = crate::look::of(ui);
     let name = path.rsplit('/').next().unwrap_or(path);
     if let Err(why) = pane.choose_flow(path) {
         ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
@@ -223,6 +233,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) {
         .max_height(170.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
             for (i, n) in open.flow.nodes.iter().enumerate() {
                 let ways: Vec<String> = open.flow.targets(i).into_iter().map(way).collect();
                 let ways = if ways.is_empty() {
@@ -231,7 +242,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) {
                     ways.join(", ")
                 };
                 let text = format!("{i}  {} -> {ways}", n.kind.word());
-                if ui.selectable_label(open.node == i, text).clicked() {
+                if widgets::dense_row(ui, &t, &text, None, open.node == i).clicked() {
                     go_to = Some(i);
                 }
             }
@@ -240,20 +251,24 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) {
         open.node = node;
     }
     ui.add_space(4.0);
-    details(ui, p, open);
+    super::section_card(ui, t.roles.surface_container, |ui| details(ui, open));
+    ui.add_space(4.0);
     let unsaved = open.unsaved();
     let mut save = false;
     let mut restore = false;
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(unsaved, outlined(p, "Save to project"))
+            .add_enabled(
+                unsaved,
+                widgets::filled(&t, "Save to project").icon(Icon::Save),
+            )
             .on_hover_text("Write the changes into the file; its original is kept")
             .clicked()
         {
             save = true;
         }
         if ui
-            .add_enabled(unsaved, outlined(p, "Discard"))
+            .add_enabled(unsaved, widgets::tonal(&t, "Discard").icon(Icon::Undo))
             .on_hover_text("Forget what is not saved")
             .clicked()
         {
@@ -261,7 +276,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) {
             open.change(|_| Ok(saved));
         }
         if ui
-            .add(outlined(p, "Restore original"))
+            .add(widgets::text(&t, "Restore original").icon(Icon::History))
             .on_hover_text("Put this file back as unpacked")
             .clicked()
         {

@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Ui};
 
-use super::segmented;
 use super::text_editor_tab::{heading, kind_name};
 use super::text_tabs::{Cell, table_row};
 use crate::text::{
@@ -19,7 +18,7 @@ use citrustool::front::text::count;
 use citrustool_text::checks::Rule;
 use citrustool_text::msbp::{Catalogue, ParamInfo, ParamKind};
 
-/// Two panes `height` high: `left` on `share` of the width, a line, `right` on the rest; each
+/// Two panes `height` high: `left` on a card `share` of the width, `right` on one over the rest; each
 /// scrolls on its own (the Tags tab's list scrolls its rows itself).
 fn split(
     ui: &mut Ui,
@@ -30,39 +29,31 @@ fn split(
     left: impl FnOnce(&mut Ui, &mut TextPane),
     right: impl FnOnce(&mut Ui, &mut TextPane),
 ) {
+    let r = crate::look::of(ui).roles;
     let width = ui.available_width();
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, height),
-        Layout::left_to_right(Align::Min),
-        |ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(width * share, height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    if id == "text-expert-tags" {
-                        // the tag list scrolls its rows itself (a profile names hundreds)
-                        left(ui, pane);
-                    } else {
-                        egui::ScrollArea::vertical()
-                            .id_salt((id, "left"))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| left(ui, pane));
-                    }
-                },
-            );
-            super::rule(ui);
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt((id, "right"))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| right(ui, pane));
-                },
-            );
-        },
-    );
+    let cards = [
+        (r.surface_container_low, width * share),
+        (r.surface_container, 0.0),
+    ];
+    let (mut left, mut right) = (Some(left), Some(right));
+    super::columns(ui, height, cards, |ui, column| {
+        if column > 0 {
+            egui::ScrollArea::vertical()
+                .id_salt((id, "right"))
+                .auto_shrink([false, false])
+                .show(ui, |ui| right.take().map(|right| right(ui, pane)));
+        } else if id == "text-expert-tags" {
+            // the tag list scrolls its rows itself (a profile names hundreds)
+            if let Some(left) = left.take() {
+                left(ui, pane);
+            }
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt((id, "left"))
+                .auto_shrink([false, false])
+                .show(ui, |ui| left.take().map(|left| left(ui, pane)));
+        }
+    });
 }
 
 fn muted(ui: &mut Ui, p: &Palette, text: impl Into<String>) {
@@ -181,16 +172,14 @@ fn tag_list(
         TagSource::Catalogue => TagFilter::All,
         _ => TagFilter::Used,
     });
-    if let Some(chosen) = segmented(
-        ui,
-        p,
-        &[
-            (TagFilter::All, "All"),
-            (TagFilter::Used, "Used"),
-            (TagFilter::Unknown, "Unknown"),
-        ],
-        Some(filter),
-    ) {
+    let t = crate::look::of(ui);
+    let mut shown = filter;
+    let choices = [
+        (TagFilter::All, "All"),
+        (TagFilter::Used, "Used"),
+        (TagFilter::Unknown, "Unknown"),
+    ];
+    if let Some(chosen) = crate::widgets::segmented(ui, &t, &choices, &mut shown) {
         pane.view.tag_filter = Some(chosen);
     }
     ui.add_space(4.0);
@@ -293,7 +282,9 @@ fn tag_details(ui: &mut Ui, p: &Palette, pane: &mut TextPane, table: &TagTable) 
         "Used {} in this file",
         count(row.used, "time", "times")
     ));
-    if row.used > 0 && ui.add(super::outlined(p, "Show in Editor")).clicked() {
+    let t = crate::look::of(ui);
+    let show = crate::widgets::tonal(&t, "Show in Editor");
+    if row.used > 0 && ui.add(show).clicked() {
         // the name the markup writes: the profile's, else the numbers
         let name = pane
             .text
@@ -528,20 +519,10 @@ pub(super) fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
     let parts = pane.open.as_ref().map_or(0, |o| o.file.parts.len());
     let height = if parts > 1 {
         let names: Vec<String> = (0..parts).map(|i| pane.text.profile.part_name(i)).collect();
-        let choices: Vec<(usize, &str)> = names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (i, n.as_str()))
-            .collect();
-        if let Some(open) = pane.open.as_mut()
-            && let Some(part) = segmented(ui, p, &choices, Some(open.part))
-        {
-            open.part = part;
-            let count = open.file.parts[part].messages.len();
-            open.index = open.index.min(count.saturating_sub(1));
-        }
+        let top = ui.cursor().top();
+        super::text::language_chips(ui, pane, &names);
         ui.add_space(4.0);
-        height - ui.spacing().interact_size.y - 8.0
+        height - (ui.cursor().top() - top)
     } else {
         height
     };
