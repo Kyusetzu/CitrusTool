@@ -984,65 +984,79 @@ pub(crate) mod tests {
         assert_reads_in_light(&h, &[&text]);
     }
 
-    /// `state` in a 1440 x 900 GPU harness in the light look.
-    fn gpu_light(mut state: GuiState) -> Harness<'static, GuiState> {
-        state.theme = egui::ThemePreference::Light;
+    /// `state` in a 1440 x 900 GPU harness in `theme` with the seed `seed`.
+    fn gpu(mut state: GuiState, theme: egui::Theme, seed: usize) -> Harness<'static, GuiState> {
+        state.theme = theme.into();
+        state.seed = seed;
+        let colour = state.seed_colour();
         let mut h = Harness::builder()
             .with_size(eframe::egui::vec2(1440.0, 900.0))
             .with_step_dt(0.25)
             .wgpu()
-            .with_context_setup(|ctx| {
+            .with_context_setup(move |ctx| {
                 crate::theme::install_fonts(ctx, false);
-                crate::theme::install_style(ctx, egui::ThemePreference::Light);
+                crate::theme::apply(ctx, colour, theme.into());
             })
             .build_ui_state(|ui, state: &mut GuiState| draw(ui, state), state);
-        h.ctx.set_theme(egui::Theme::Light);
+        h.ctx.set_theme(theme);
         h.run();
         h
     }
 
+    /// The main views (library and path, files with a texture, text, audio, model) in light and
+    /// dark for Lime and Lemon, as PNGs into `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with
+    /// `-- --ignored`).
     #[test]
     #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
-    fn renders_the_views_in_light() {
+    fn renders_the_material_you_views() {
         let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
-        let save = |h: &mut Harness<'static, GuiState>, name: &str| {
-            h.render()
-                .unwrap()
-                .save(dir.join(format!("stage8-light-{name}.png")))
-                .unwrap();
-        };
-        let files = |f: &Fixture| {
-            let mut h = gpu_light(state_at(f, "project/"));
-            h.get_by_label("Files (F)").click();
-            h.run();
-            h
-        };
-        // the path of a project
-        let f = fixture();
-        let mut h = gpu_light(state_at(&f, "project/"));
-        save(&mut h, "path");
-        // a text expert
-        super::text::tests::with_text(&f);
-        let mut h = files(&f);
-        super::text::tests::open_talk(&mut h);
-        click_button(&mut h, "Expert");
-        save(&mut h, "text-expert");
-        // an audio simple
-        let f = fixture();
-        super::audio::tests::with_audio(&f);
-        let mut h = files(&f);
-        h.get_by_label("town.bcstm").click();
-        h.run();
-        save(&mut h, "audio-simple");
-        // a model scene
-        let f = fixture();
-        super::model::tests::with_model(&f);
-        let mut h = files(&f);
-        super::model::tests::open_file(&mut h);
-        click_button(&mut h, "Expert");
-        click_button(&mut h, "Scene");
-        h.run();
-        save(&mut h, "model-scene");
+        for (seed, seed_name) in [(0, "lime"), (2, "lemon")] {
+            for (theme, theme_name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")]
+            {
+                let save = |h: &mut Harness<'static, GuiState>, view: &str| {
+                    h.render()
+                        .unwrap()
+                        .save(dir.join(format!("{seed_name}-{theme_name}-{view}.png")))
+                        .unwrap();
+                };
+                let files = |f: &Fixture| {
+                    let mut h = gpu(state_at(f, "project/"), theme, seed);
+                    h.get_by_label("Files (F)").click();
+                    h.run();
+                    h
+                };
+                // the library and the path of a project
+                let f = fixture();
+                let mut h = gpu(state_at(&f, "project/"), theme, seed);
+                save(&mut h, "path");
+                // files with a texture
+                let f = fixture();
+                super::texture::tests::with_textures(&f);
+                let mut h = files(&f);
+                super::texture::tests::open_model(&mut h);
+                save(&mut h, "texture");
+                // text
+                let f = fixture();
+                super::text::tests::with_text(&f);
+                let mut h = files(&f);
+                super::text::tests::open_talk(&mut h);
+                save(&mut h, "text");
+                // audio
+                let f = fixture();
+                super::audio::tests::with_audio(&f);
+                let mut h = files(&f);
+                h.get_by_label("town.bcstm").click();
+                h.run();
+                save(&mut h, "audio");
+                // model
+                let f = fixture();
+                super::model::tests::with_model(&f);
+                let mut h = files(&f);
+                super::model::tests::open_file(&mut h);
+                h.run();
+                save(&mut h, "model");
+            }
+        }
     }
 
     /// The GUI at 1440 x 900 in `theme`.
