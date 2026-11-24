@@ -284,6 +284,12 @@ pub fn of(ui: &Ui) -> Tokens {
     tokens(seed(ui.ctx()), theme_of(ui))
 }
 
+/// The tokens of what lies on a picture's ground: the dark theme's, whose surface is neutral 6,
+/// in both themes.
+pub fn picture_tokens(ui: &Ui) -> Tokens {
+    tokens(seed(ui.ctx()), Theme::Dark)
+}
+
 /// WCAG contrast ratio of two colours (alpha ignored).
 pub fn contrast(fg: Color32, bg: Color32) -> f32 {
     scheme::contrast(fg, bg) as f32

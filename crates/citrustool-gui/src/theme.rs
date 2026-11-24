@@ -48,10 +48,6 @@ pub struct Palette {
     pub on_model_tag: Color32,
 }
 
-const fn grey(v: u8) -> Color32 {
-    Color32::from_rgb(v, v, v)
-}
-
 /// The palette of `tokens`.
 pub fn palette_of(t: &Tokens) -> Palette {
     let r = &t.roles;
@@ -63,11 +59,8 @@ pub fn palette_of(t: &Tokens) -> Palette {
         container: r.surface_container,
         container_high: r.surface_container_high,
         container_highest: r.surface_container_highest,
-        // Task 6: the checkerboard greys move onto the roles (picture backgrounds on N6)
-        checker: match t.theme {
-            Theme::Light => [grey(0xFF), grey(0xCC)],
-            Theme::Dark => [grey(0x3A), grey(0x4A)],
-        },
+        // far enough apart to show beside any picture, in both themes
+        checker: [r.surface_container_lowest, r.outline_variant],
         on_surface: r.on_surface,
         on_surface_variant: r.on_surface_variant,
         outline: r.outline,

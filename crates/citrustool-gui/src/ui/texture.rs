@@ -4,20 +4,28 @@
 
 use eframe::egui::{self, Color32, FontFamily, RichText, Ui};
 
-use super::editor::{Pick, action_head, card as card_frame, output_row, path_row, primary_button};
-use super::{filled, outlined, segmented};
+use super::editor::{Pick, action_head, card as card_frame, main_action, output_row, path_row};
+use crate::icons::Icon;
 use crate::state::{GuiState, Status};
 use crate::texture::{Channel, TexturePane, TextureTask, view};
 use crate::theme::{MEDIUM, Palette};
+use crate::widgets;
 use citrustool::front::text::count;
 use citrustool::front::texture::holder_word;
 use citrustool_texture::project::Holder;
+
+/// The room the view of a file of several images needs; a smaller window scrolls it.
+const MIN: egui::Vec2 = egui::vec2(520.0, 240.0);
+/// The width of the cards beside a picture, and the width from which they lie beside it.
+const SIDE: f32 = 260.0;
+const BESIDE: f32 = 620.0;
 
 /// A thumbnail's box.
 const THUMB: f32 = 72.0;
 
 /// The Textures card.
 pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+    let t = crate::look::of(ui);
     let idle = state.running().is_none();
     let browse_dir = state.listing.dir.clone();
     let project = state.text_project();
@@ -42,19 +50,18 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             (TextureTask::Export, "Export"),
             (TextureTask::Import, "Import"),
         ];
-        if let Some(task) = segmented(ui, p, &tasks, Some(card.task)) {
-            card.task = task;
-        }
+        widgets::segmented(ui, &t, &tasks, &mut card.task);
         ui.add_space(10.0);
         egui::Grid::new("texture-fields")
             .num_columns(2)
+            .min_row_height(t.size.button)
             .spacing([16.0, 10.0])
             .show(ui, |ui| match card.task {
                 TextureTask::Export => {
                     let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
                     run |= entered;
                     let label = ui.label("Only this RomFS folder");
-                    ui.add(super::text_input(
+                    ui.add(super::tall_text_input(
                         egui::TextEdit::singleline(&mut card.only_folder)
                             .hint_text("e.g. Fish; empty: every folder")
                             .desired_width(f32::INFINITY),
@@ -84,7 +91,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             ),
             TextureTask::Import => ("Check", "Show which textures the changed PNGs replace"),
         };
-        if primary_button(ui, p, label, hint, idle) {
+        if main_action(ui, label, hint, idle) {
             run = true;
         }
         ui.add_space(10.0);
@@ -146,7 +153,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     if !*applied && !report.changes.is_empty() && *folder == card.folder.trim() {
                         ui.add_space(6.0);
                         if ui
-                            .add_enabled(idle, filled(p, "Apply"))
+                            .add_enabled(idle, widgets::filled(&t, "Apply"))
                             .on_hover_text("Write the changed textures into the project")
                             .clicked()
                         {
@@ -240,9 +247,8 @@ pub(super) fn big_texture(ui: &Ui, pane: &mut TexturePane) -> Option<egui::Textu
 /// The icon file in the Files view: its pictures, or its names on the HOME Menu.
 pub(super) fn icon_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
     let tabs = [(false, "Icon"), (true, "Names")];
-    if let Some(choice) = super::segmented(ui, p, &tabs, Some(state.icon_names)) {
-        state.icon_names = choice;
-    }
+    let t = crate::look::of(ui);
+    widgets::segmented(ui, &t, &tabs, &mut state.icon_names);
     ui.add_space(4.0);
     if !state.icon_names {
         return self::pane(ui, p, state, path);
@@ -256,13 +262,15 @@ pub(super) fn icon_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &s
     };
     use citrustool_texture::smdh::LANGUAGES;
     let mut language = names.language.min(LANGUAGES.len() - 1);
-    egui::ComboBox::new("icon-language", "Language")
-        .selected_text(LANGUAGES[language])
-        .show_ui(ui, |ui| {
+    super::editor::field_row(ui, |ui| {
+        let label = ui.label("Language");
+        widgets::select(ui, &t, "icon-language", LANGUAGES[language], 220.0, |ui| {
             for (i, name) in LANGUAGES.iter().enumerate() {
                 ui.selectable_value(&mut language, i, *name);
             }
-        });
+        })
+        .labelled_by(label.id);
+    });
     names.language = language;
     let title = &mut names.titles[language];
     for (label, text, lines) in [
@@ -283,7 +291,7 @@ pub(super) fn icon_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &s
     let mut save = false;
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(unsaved, outlined(p, "Save names"))
+            .add_enabled(unsaved, widgets::filled(&t, "Save names").icon(Icon::Save))
             .on_hover_text("Write them into the icon file; its original is kept")
             .clicked()
         {
@@ -344,14 +352,33 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         }
         ui.label(RichText::new(facts.join(", ")).color(p.on_surface_variant));
     });
-    ui.add_space(6.0);
+    ui.add_space(4.0);
+    let t = crate::look::of(ui);
+    egui::ScrollArea::vertical()
+        .id_salt(("texture-pane", path))
+        .auto_shrink([false, false])
+        .show(ui, |ui| pane_body(ui, p, pane, path, holder, &t));
+    true
+}
+
+/// The images of a file, the chosen one large on its picture card, and the file's actions.
+fn pane_body(
+    ui: &mut Ui,
+    p: &Palette,
+    pane: &mut TexturePane,
+    path: &str,
+    holder: Option<Holder>,
+    t: &crate::look::Tokens,
+) {
     // above the sheets, of which a font may have a hundred
     if matches!(holder, Some(Holder::Font | Holder::PackedFont)) {
-        font_section(ui, p, pane, path);
+        super::section_card(ui, t.roles.surface_container, |ui| {
+            font_section(ui, p, pane, path);
+        });
         ui.add_space(6.0);
     }
     let Some(open) = pane.open.as_mut() else {
-        return true;
+        return;
     };
     let mut chosen = None;
     egui::ScrollArea::vertical()
@@ -372,16 +399,23 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
                         })
                         .clone();
                     let selected = i == open.selected;
+                    let r = &t.roles;
+                    // the outline says it too, not only the tone
                     let response = egui::Frame::new()
+                        .fill(if selected {
+                            r.secondary_container
+                        } else {
+                            r.surface_container
+                        })
                         .stroke(egui::Stroke::new(
                             if selected { 2.0 } else { 1.0 },
                             if selected {
-                                p.on_surface
+                                r.primary
                             } else {
-                                p.outline_variant
+                                r.outline_variant
                             },
                         ))
-                        .corner_radius(egui::CornerRadius::same(6))
+                        .corner_radius(t.radius.chip)
                         .inner_margin(egui::Margin::same(4))
                         .show(ui, |ui| {
                             ui.set_width(THUMB);
@@ -389,7 +423,14 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
                                 let picture =
                                     picture(ui, p, &thumb, egui::vec2(THUMB, THUMB - 16.0), 4.0);
                                 ui.add(
-                                    egui::Label::new(RichText::new(&entry.name).small()).truncate(),
+                                    egui::Label::new(RichText::new(&entry.name).small().color(
+                                        if selected {
+                                            r.on_secondary_container
+                                        } else {
+                                            r.on_surface
+                                        },
+                                    ))
+                                    .truncate(),
                                 );
                                 picture
                             })
@@ -413,61 +454,63 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     }
     let Some((entry, _)) = open.images.get(open.selected).cloned() else {
         ui.label(RichText::new("This file has no textures.").color(p.on_surface_variant));
-        return true;
+        return;
     };
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(&entry.name).family(FontFamily::Name(MEDIUM.into())));
-        ui.label(RichText::new(entry.facts_list()).color(p.on_surface_variant));
+    super::section_card(ui, t.roles.surface_container_lowest, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&entry.name).family(FontFamily::Name(MEDIUM.into())));
+            ui.label(RichText::new(entry.facts_list()).color(p.on_surface_variant));
+        });
+        let key = (open.selected, open.pane_alpha);
+        if open.pane_big.as_ref().is_none_or(|(k, _)| *k != key)
+            && let Some((_, image)) = open.images.get(open.selected)
+        {
+            let channel = if open.pane_alpha {
+                Channel::Rgba
+            } else {
+                Channel::Rgb
+            };
+            let texture = ui.ctx().load_texture(
+                format!("texture-pane-{}-{key:?}", open.path),
+                view(image, channel),
+                egui::TextureOptions::NEAREST,
+            );
+            open.pane_big = Some((key, texture));
+        }
+        if let Some((_, texture)) = open.pane_big.clone() {
+            // a font's characters follow, and have to stay on screen
+            let height = if matches!(holder, Some(Holder::Font | Holder::PackedFont)) {
+                128.0
+            } else {
+                320.0
+            };
+            super::picture_well(ui, |ui, _| {
+                let max = egui::vec2(ui.available_width(), height);
+                ui.vertical_centered(|ui| picture(ui, p, &texture, max, 8.0));
+            });
+        }
+        // the pane's own view: alpha on or off at level 1; the expert view keeps its choices
+        widgets::switch(ui, t, &mut open.pane_alpha, "Alpha")
+            .on_hover_text("Show transparency on a checkerboard; off shows the colours alone");
     });
-    // the pane's own view: alpha on or off at level 1; the expert view keeps its choices
-    ui.checkbox(&mut open.pane_alpha, "Alpha")
-        .on_hover_text("Show transparency on a checkerboard; off shows the colours alone");
-    let key = (open.selected, open.pane_alpha);
-    if open.pane_big.as_ref().is_none_or(|(k, _)| *k != key)
-        && let Some((_, image)) = open.images.get(open.selected)
-    {
-        let channel = if open.pane_alpha {
-            Channel::Rgba
-        } else {
-            Channel::Rgb
-        };
-        let texture = ui.ctx().load_texture(
-            format!("texture-pane-{}-{key:?}", open.path),
-            view(image, channel),
-            egui::TextureOptions::NEAREST,
-        );
-        open.pane_big = Some((key, texture));
-    }
-    if let Some((_, texture)) = open.pane_big.clone() {
-        // a font's characters follow, and have to stay on screen
-        let height = if matches!(holder, Some(Holder::Font | Holder::PackedFont)) {
-            128.0
-        } else {
-            320.0
-        };
-        let max = egui::vec2(ui.available_width(), height);
-        picture(ui, p, &texture, max, 8.0);
-    }
+    ui.add_space(8.0);
     let changed = open.changed;
-    ui.add_space(6.0);
     let mut restore = false;
-    ui.horizontal(|ui| {
+    super::section_card(ui, t.roles.surface_container, |ui| {
         if changed
             && ui
-                .add(outlined(p, "Restore original"))
+                .add(widgets::text(t, "Restore original").icon(Icon::History))
                 .on_hover_text("Put this file back as unpacked")
                 .clicked()
         {
             restore = true;
         }
+        if restore {
+            pane.restore();
+        }
+        transfer(ui, p, pane);
     });
-    if restore {
-        pane.restore();
-    }
-    ui.add_space(4.0);
-    transfer(ui, p, pane);
-    true
 }
 
 /// An image file's simple view: its stored sizes side by side, colour or alpha only, and
@@ -511,16 +554,17 @@ pub(super) fn image_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &
         return true;
     }
     if total > 1 {
-        let width = (ui.available_width() * 0.3).clamp(160.0, 260.0);
-        let height = ui.available_height();
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| image_list(ui, p, pane),
-            );
-            super::rule(ui);
-            ui.vertical(|ui| sizes_view(ui, p, pane));
+        super::at_least(ui, "texture-simple", MIN, |ui| {
+            let low = crate::look::of(ui).roles.surface_container_low;
+            let width = (ui.available_width() * 0.3).clamp(160.0, 260.0);
+            let height = ui.available_height();
+            super::columns(ui, height, [(low, width), (low, 0.0)], |ui, column| {
+                if column == 0 {
+                    image_list(ui, p, pane);
+                } else {
+                    sizes_view(ui, p, pane);
+                }
+            });
         });
     } else {
         sizes_view(ui, p, pane);
@@ -575,7 +619,9 @@ pub(super) fn image_rows(
 ) -> Option<usize> {
     let list = ui.make_persistent_id((salt, &open.path));
     let len = open.images.len();
-    let row = ui.spacing().interact_size.y;
+    let t = crate::look::of(ui);
+    ui.spacing_mut().item_spacing.y = 2.0;
+    let row = t.size.tree_row;
     let step = row + ui.spacing().item_spacing.y;
     // last frame's rows in view and the scroll area's offset and height
     let seen: Option<ListView> = ui.data(|d| d.get_temp(list));
@@ -616,11 +662,10 @@ pub(super) fn image_rows(
     }
     let mut shown = Vec::new();
     let output = area.show_rows(ui, row, len, |ui, range| {
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         for i in range {
             let (entry, _) = &open.images[i];
             let marked = chosen.map_or(open.selected == i, |c| c == i);
-            let response = ui.selectable_label(marked, line(entry));
+            let response = widgets::dense_row(ui, &t, &line(entry), None, marked);
             if response.clicked() {
                 chosen = Some(i);
             }
@@ -675,7 +720,8 @@ fn size_textures(ui: &Ui, pane: &mut TexturePane) -> Vec<egui::TextureHandle> {
         .unwrap_or_default()
 }
 
-/// The chosen image: its sizes side by side, the switch, the note and the actions.
+/// The chosen image: its picture card, and beside it (below it in a narrow view) its facts, the
+/// actions and the note.
 fn sizes_view(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
     let textures = size_textures(ui, pane);
     let Some(open) = pane.open.as_mut() else {
@@ -685,96 +731,216 @@ fn sizes_view(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
         return;
     };
     let entry = entry.clone();
-    let changed = open.changed;
-    let several = textures.len() > 1;
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(&entry.name)
-                .family(FontFamily::Name(MEDIUM.into()))
-                .size(16.0),
-        );
-        let mut facts = format!("{}×{}, {}", entry.width, entry.height, entry.format.name());
-        if several {
-            facts.push_str(&format!(", {}", count(textures.len(), "size", "sizes")));
-        }
-        ui.label(RichText::new(facts).color(p.on_surface_variant));
-    });
-    ui.add_space(6.0);
-    let choices = [(false, "Colour"), (true, "Alpha only")];
-    if let Some(choice) = segmented(ui, p, &choices, Some(open.alpha_only)) {
-        open.alpha_only = choice;
-    }
-    ui.add_space(10.0);
-    if let Some(first) = textures.first() {
-        let gap = 20.0;
-        let h0 = first.size()[1] as f32;
-        let total: f32 = textures.iter().map(|t| t.size()[0] as f32).sum();
-        let room = ui.available_width() - gap * (textures.len() - 1) as f32;
-        // a small size's column is as wide as its label
-        let label = 96.0;
-        let first_try = room / total;
-        let extra: f32 = textures
-            .iter()
-            .map(|t| (label - t.size()[0] as f32 * first_try).max(0.0))
-            .sum();
-        let scale = ((room - extra) / total).min(300.0 / h0).clamp(0.01, 8.0);
-        let tallest = h0 * scale;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for (n, texture) in textures.iter().enumerate() {
-                let [w, h] = texture.size().map(|v| v as f32 * scale);
-                ui.vertical(|ui| {
-                    // the pictures stand on one line, their labels under them
-                    let (rect, _) = ui
-                        .allocate_exact_size(egui::vec2(w.max(1.0), tallest), egui::Sense::hover());
-                    let picture = egui::Rect::from_min_size(
-                        egui::pos2(rect.left(), rect.bottom() - h),
-                        egui::vec2(w, h),
-                    );
-                    checkerboard(ui, p, picture);
-                    ui.painter().image(
-                        texture.id(),
-                        picture,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                    ui.painter().rect_stroke(
-                        picture,
-                        0.0,
-                        egui::Stroke::new(1.0, p.outline_variant),
-                        egui::StrokeKind::Outside,
-                    );
-                    let [tw, th] = texture.size();
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("Level {}, {tw}×{th}", n + 1))
-                                .small()
-                                .color(p.on_surface_variant),
-                        )
-                        .extend(),
-                    );
-                });
+    let r = crate::look::of(ui).roles;
+    let room = ui.available_size();
+    if room.x >= BESIDE {
+        let width = room.x - SIDE - crate::look::SIZE.gap;
+        let cards = [
+            (r.surface_container_lowest, width),
+            (r.surface_container_low, 0.0),
+        ];
+        super::columns(ui, room.y, cards, |ui, column| {
+            if column == 0 {
+                let height = ui.available_height();
+                egui::ScrollArea::vertical()
+                    .id_salt("texture-picture-card")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| picture_card(ui, p, pane, &textures, Some(height)));
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("texture-side-cards")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| side_cards(ui, p, pane, &entry, textures.len()));
             }
         });
+    } else {
+        egui::ScrollArea::vertical()
+            .id_salt("texture-sizes")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                super::section_card(ui, r.surface_container_lowest, |ui| {
+                    picture_card(ui, p, pane, &textures, None);
+                });
+                side_cards(ui, p, pane, &entry, textures.len());
+            });
     }
-    if several {
-        ui.add_space(8.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "The game keeps smaller copies for things far away. When you replace the \
-                     image, the smaller copies are made again from yours.",
-                )
-                .color(p.on_surface_variant),
-            )
-            .wrap(),
-        );
+}
+
+/// The image's sizes side by side on their ground, filling `height` if given, and the switch
+/// between its colours and its alpha.
+fn picture_card(
+    ui: &mut Ui,
+    p: &Palette,
+    pane: &mut TexturePane,
+    textures: &[egui::TextureHandle],
+    height: Option<f32>,
+) {
+    let t = crate::look::of(ui);
+    if textures.is_empty() {
+        return;
     }
-    ui.add_space(10.0);
+    // the well's margins, a size's label under it, the switch
+    let below = t.size.button + 8.0;
+    let well = height.map(|h| (h - below - 2.0 * super::WELL_MARGIN).max(80.0));
+    super::picture_well(ui, |ui, dark| {
+        let label_row = 34.0;
+        let most = (well.map_or(300.0, |h| h - 8.0) - label_row).max(40.0);
+        let gap = 20.0;
+        let sizes: Vec<egui::Vec2> = textures
+            .iter()
+            .map(|t| egui::vec2(t.size()[0] as f32, t.size()[1] as f32))
+            .collect();
+        let (first, width) = (sizes[0], ui.available_width());
+        // a small size's column is as wide as its label
+        let label = 112.0;
+        let gaps = gap * (sizes.len() - 1) as f32;
+        let total: f32 = sizes.iter().map(|s| s.x).sum();
+        let first_try = (width - gaps) / total;
+        let extra: f32 = sizes
+            .iter()
+            .map(|s| (label - s.x * first_try).max(0.0))
+            .sum();
+        let beside = ((width - gaps - extra) / total).min(most / first.y);
+        // the smaller ones under the full size, where that shows it much larger
+        let below = match sizes.get(1) {
+            Some(second) => (width / first.x).min((most - label_row) / (first.y + second.y)),
+            None => 0.0,
+        };
+        let stacked = below > beside * 1.5;
+        // the first row holds the full size alone or all of them
+        let (above, under) = sizes.split_at(if stacked { 1 } else { sizes.len() });
+        let rows = [(0, above), (above.len(), under)];
+        // the height of the rows at a scale, wrapped where a row is wider than the well
+        let height_at = |scale: f32| {
+            let mut tall = 0.0;
+            for (_, row) in rows {
+                let mut x = 0.0;
+                let mut lines = 1.0;
+                for size in row {
+                    let w = (size.x * scale).max(label);
+                    if x > 0.0 && x + w > width {
+                        lines += 1.0;
+                        x = 0.0;
+                    }
+                    x += w + gap;
+                }
+                tall += lines * row.first().map_or(0.0, |s| s.y * scale + label_row);
+            }
+            tall
+        };
+        let mut scale = if stacked { below } else { beside }.clamp(0.01, 8.0);
+        while scale > 0.05 && height_at(scale) > most + label_row {
+            scale *= 0.95;
+        }
+        let tall = height_at(scale);
+        if let Some(well) = well {
+            ui.set_min_height(well);
+            ui.add_space(((well - tall) / 2.0 - 4.0).max(0.0));
+        }
+        for (start, row) in rows {
+            let Some(tallest) = row.first().map(|s| s.y * scale) else {
+                continue;
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (n, size) in row.iter().enumerate() {
+                    let (n, size) = (start + n, *size * scale);
+                    // a sized child, so the row wraps
+                    let column = egui::vec2(size.x.max(label), tallest + label_row);
+                    let layout = egui::Layout::top_down(egui::Align::Min);
+                    ui.allocate_ui_with_layout(column, layout, |ui| {
+                        let room = egui::vec2(size.x.max(1.0), tallest);
+                        let (rect, _) = ui.allocate_exact_size(room, egui::Sense::hover());
+                        // the pictures stand on one line, their labels under them
+                        size_picture(ui, p, &textures[n], rect.left_bottom(), size);
+                        size_label(ui, dark, n, textures[n].size());
+                    });
+                }
+            });
+        }
+    });
+    ui.add_space(8.0 - ui.spacing().item_spacing.y);
+    if let Some(open) = pane.open.as_mut() {
+        let choices = [(false, "Colour"), (true, "Alpha only")];
+        widgets::segmented(ui, &t, &choices, &mut open.alpha_only);
+    }
+}
+
+/// One stored size on its checkerboard, its lower left corner at `at`.
+fn size_picture(
+    ui: &Ui,
+    p: &Palette,
+    texture: &egui::TextureHandle,
+    at: egui::Pos2,
+    size: egui::Vec2,
+) {
+    let picture = egui::Rect::from_min_size(egui::pos2(at.x, at.y - size.y), size);
+    checkerboard(ui, p, picture);
+    ui.painter().image(
+        texture.id(),
+        picture,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    ui.painter().rect_stroke(
+        picture,
+        0.0,
+        egui::Stroke::new(1.0, p.outline_variant),
+        egui::StrokeKind::Outside,
+    );
+}
+
+/// "Level 2, 64×32" under a stored size.
+fn size_label(ui: &mut Ui, p: &Palette, level: usize, [w, h]: [usize; 2]) {
+    egui::Frame::new()
+        .stroke(egui::Stroke::new(1.0, p.outline_variant))
+        .corner_radius(crate::look::RADIUS.chip)
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            let text = RichText::new(format!("Level {}, {w}×{h}", level + 1));
+            ui.add(egui::Label::new(text.small().color(p.on_surface)).extend());
+        });
+}
+
+/// The image's facts, its actions, and the note on its smaller sizes.
+fn side_cards(
+    ui: &mut Ui,
+    p: &Palette,
+    pane: &mut TexturePane,
+    entry: &citrustool_texture::project::TextureEntry,
+    sizes: usize,
+) {
+    let t = crate::look::of(ui);
+    let several = sizes > 1;
+    let changed = pane.open.as_ref().is_some_and(|o| o.changed);
+    super::section_card(ui, t.roles.surface_container, |ui| {
+        ui.horizontal_top(|ui| {
+            let (tile, _) = ui.allocate_exact_size(egui::Vec2::splat(40.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(tile, 12.0, t.roles.tertiary_container);
+            let ink = t.roles.on_tertiary_container;
+            widgets::paint_icon(ui.painter(), Icon::Image, false, tile.center(), 24.0, ink);
+            ui.vertical(|ui| {
+                let name = RichText::new(&entry.name).font(t.type_scale.title_medium.font());
+                ui.add(egui::Label::new(name).wrap());
+                let mut facts =
+                    format!("{}×{}, {}", entry.width, entry.height, entry.format.name());
+                if several {
+                    facts.push_str(&format!(", {}", count(sizes, "size", "sizes")));
+                }
+                let facts = RichText::new(facts).color(p.on_surface_variant);
+                ui.add(egui::Label::new(facts).wrap());
+            });
+        });
+    });
     let (mut replace, mut save, mut save_all, mut restore) = (false, false, false, false);
-    ui.horizontal_wrapped(|ui| {
+    super::section_card(ui, t.roles.surface_container, |ui| {
         replace = ui
-            .add(filled(p, "Replace with a PNG"))
+            .add(
+                widgets::filled(&t, "Replace with a PNG")
+                    .icon(Icon::Upload)
+                    .full_width(),
+            )
             .on_hover_text(format!(
                 "Choose a PNG of {}×{}: it is stored as {}{}; the original is kept",
                 entry.width,
@@ -788,21 +954,38 @@ fn sizes_view(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
             ))
             .clicked();
         save = ui
-            .add(outlined(p, "Save as PNG"))
+            .add(
+                widgets::tonal(&t, "Save as PNG")
+                    .icon(Icon::Download)
+                    .full_width(),
+            )
             .on_hover_text("Write this image, full size, as a PNG file of your choice")
             .clicked();
         if several {
             save_all = ui
-                .add(outlined(p, "Save all sizes"))
+                .add(widgets::tonal(&t, "Save all sizes").full_width())
                 .on_hover_text("Write every size as its own PNG into a folder of your choice")
                 .clicked();
         }
         restore = ui
-            .add_enabled(changed, outlined(p, "Restore original"))
+            .add_enabled(
+                changed,
+                widgets::text(&t, "Restore original")
+                    .icon(Icon::History)
+                    .full_width(),
+            )
             .on_hover_text("Put this file back as unpacked")
             .on_disabled_hover_text("Nothing in this file has changed yet")
             .clicked();
     });
+    if several {
+        widgets::info_card(
+            ui,
+            &t,
+            "The game keeps smaller copies for things far away. When you replace the \
+             image, the smaller copies are made again from yours.",
+        );
+    }
     let stem = crate::texture::file_stem(&entry.name);
     if replace
         && let Some(png) = rfd::FileDialog::new()
@@ -830,19 +1013,18 @@ fn sizes_view(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
             Status::Info(line) => (line, p.on_surface_variant),
             Status::Error(line) => (line, p.warn),
         };
-        ui.add_space(4.0);
         ui.add(egui::Label::new(RichText::new(line).color(tone)).wrap());
     }
 }
 
 /// A font's characters: finding one, its widths, adding one.
 fn font_section(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, path: &str) {
-    ui.add_space(6.0);
+    let t = crate::look::of(ui);
     ui.label(RichText::new("Characters").family(FontFamily::Name(MEDIUM.into())));
-    ui.horizontal(|ui| {
+    super::editor::field_row(ui, |ui| {
         let name = ui.label("Character");
         let typed = ui
-            .add(super::text_input(
+            .add(super::tall_text_input(
                 egui::TextEdit::singleline(&mut pane.font_char).desired_width(40.0),
             ))
             .labelled_by(name.id);
@@ -867,7 +1049,7 @@ fn font_section(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, path: &str) {
                 .labelled_by(name.id);
         });
         if ui
-            .add(outlined(p, "Save widths"))
+            .add(widgets::tonal(&t, "Save widths").icon(Icon::Save))
             .on_hover_text("Write them into the font; its original is kept")
             .clicked()
         {
@@ -875,7 +1057,7 @@ fn font_section(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, path: &str) {
         }
     } else if !pane.font_char.is_empty()
         && ui
-            .add(outlined(p, "Add from PNG…"))
+            .add(widgets::tonal(&t, "Add from PNG…").icon(Icon::Add))
             .on_hover_text(
                 "This font lacks the character: its picture goes in a free cell, or on a new sheet",
             )
@@ -917,9 +1099,10 @@ pub(super) fn transfer(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
         .as_ref()
         .is_some_and(|(checked, _)| Some(checked) == path.as_ref());
     let mut job = None;
-    ui.horizontal(|ui| {
+    let t = crate::look::of(ui);
+    ui.horizontal_wrapped(|ui| {
         if ui
-            .add(outlined(p, "Export"))
+            .add(widgets::tonal(&t, "Export"))
             .on_hover_text(format!(
                 "Write this file's textures as PNG files to {folder}, to edit in any image \
                  program (only the full-size images; Import rebuilds the mipmaps)"
@@ -929,7 +1112,7 @@ pub(super) fn transfer(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
             job = Some(0);
         }
         if ui
-            .add(outlined(p, "Import"))
+            .add(widgets::tonal(&t, "Import"))
             .on_hover_text(format!(
                 "Check which edited PNGs in {folder} replace a texture; Apply writes them"
             ))
@@ -937,7 +1120,12 @@ pub(super) fn transfer(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
         {
             job = Some(1);
         }
-        if ready && primary_button(ui, p, "Apply", "Write the checked PNGs into the file", true) {
+        if ready
+            && ui
+                .add(widgets::filled(&t, "Apply"))
+                .on_hover_text("Write the checked PNGs into the file")
+                .clicked()
+        {
             job = Some(2);
         }
     });
@@ -1461,12 +1649,79 @@ pub(super) mod tests {
         harness.get_by_label("Level 1, 8×8");
     }
 
-    /// The simple image view at 1440 × 900 dark, one synthetic image of four sizes, to
+    /// The fills painted around `at`, the smallest rectangle first.
+    fn around(
+        h: &egui_kittest::Harness<'static, crate::state::GuiState>,
+        at: eframe::egui::Rect,
+    ) -> Vec<eframe::egui::Color32> {
+        use eframe::egui::epaint::Shape;
+        let mut rects: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect.contains_rect(at) && r.fill.a() > 0 => {
+                    Some((r.rect.area(), r.fill))
+                }
+                _ => None,
+            })
+            .collect();
+        rects.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rects.into_iter().map(|(_, fill)| fill).collect()
+    }
+
+    #[test]
+    fn alpha_switch_toggles() {
+        use eframe::egui::{Theme, accesskit::Role};
+        let f = fixture();
+        for theme in [Theme::Light, Theme::Dark] {
+            // an icon keeps the pane with one large picture
+            let path = f.dir.path().join("project/0000/exefs/icon.bin");
+            std::fs::write(&path, citrustool_texture::testing::smdh_bytes()).unwrap();
+            let mut h = files_harness(&f);
+            h.state_mut().theme = theme.into();
+            h.ctx.set_theme(theme);
+            h.state_mut().open_files(Some("0000/exefs/icon.bin".into()));
+            h.run_steps(6);
+            let on = |h: &egui_kittest::Harness<'static, crate::state::GuiState>| {
+                h.state().texture_panes[0].open.as_ref().unwrap().pane_alpha
+            };
+            let before = on(&h);
+            let switch = h.get_by_role_and_label(Role::Switch, "Alpha");
+            assert_eq!(switch.rect().height(), 32.0);
+            switch.click();
+            h.run();
+            assert_eq!(on(&h), !before, "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn the_picture_lies_on_neutral_6_in_both_themes() {
+        use super::super::tests::roles_in;
+        use eframe::egui::Theme;
+        let f = fixture();
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut h = files_harness(&f);
+            h.state_mut().theme = theme.into();
+            h.ctx.set_theme(theme);
+            h.state_mut().open_files(Some(MODEL.into()));
+            h.run_steps(6);
+            let n6 = roles_in(&h.ctx, Theme::Dark).surface;
+            let label = h.get_by_label_contains("Level 1, ").rect();
+            assert_eq!(around(&h, label)[0], n6, "{theme:?}");
+            let lowest = roles_in(&h.ctx, theme).surface_container_lowest;
+            assert_eq!(around(&h, label)[1], lowest, "{theme:?}");
+            // the checkerboard takes the roles of the theme
+            let p = crate::theme::palette(crate::look::DEFAULT_SEED, theme);
+            assert_eq!(p.checker[0], lowest);
+        }
+    }
+
+    /// The simple image view in both themes, one synthetic image of four sizes, to
     /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
     #[test]
     #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
     fn renders_the_simple_image_view() {
-        use eframe::egui;
         let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
         let f = fixture();
         with_textures(&f);
@@ -1490,28 +1745,18 @@ pub(super) mod tests {
             };
         }
         textures.replace(SKY, &[(entry, image)]).unwrap();
-        let mut state = super::super::tests::state_at(&f, "project/");
-        state.theme = egui::ThemePreference::Dark;
-        state.sync_form();
-        state.open_files(Some(SKY.into()));
-        state.tick();
-        let mut h = egui_kittest::Harness::builder()
-            .with_size(egui::vec2(1440.0, 900.0))
-            .wgpu()
-            .with_accessibility_check(false)
-            .with_context_setup(|ctx| {
-                crate::theme::install_fonts(ctx, false);
-                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
-            })
-            .build_ui_state(
-                |ui, state: &mut crate::state::GuiState| super::super::draw(ui, state),
-                state,
-            );
-        h.run();
-        h.render()
-            .unwrap()
-            .save(dir.join("stage5-image-simple.png"))
-            .unwrap();
+        for (look, theme, seed, size) in super::super::tests::looks() {
+            let mut state = super::super::tests::state_at(&f, "project/");
+            state.sync_form();
+            state.open_files(Some(SKY.into()));
+            state.tick();
+            let mut h = super::super::tests::gpu_sized(state, theme, seed, size);
+            h.run_steps(8);
+            h.render()
+                .unwrap()
+                .save(dir.join(format!("{look}image-simple.png")))
+                .unwrap();
+        }
     }
 
     pub(crate) fn find_png(dir: &std::path::Path, stem: &str) -> std::path::PathBuf {

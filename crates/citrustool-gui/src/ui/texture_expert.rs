@@ -6,16 +6,19 @@ use eframe::egui::{self, Color32, FontFamily, RichText, Ui};
 
 use super::expert::{bytes_text, hex_lines, tab_bar};
 use super::texture::{big_texture, checkerboard, level_name, picture, transfer};
-use super::{filled, outlined, segmented};
+use crate::icons::Icon;
 use crate::texture::{Channel, GPU_FORMATS, ImageTab, PIXEL_ZOOMS, TexturePane, view};
 use crate::theme::{MEDIUM, Palette};
+use crate::widgets;
 use citrustool::front::text::count;
 use citrustool::front::texture::holder_word;
 use citrustool_texture::pica::{self, Format};
 use citrustool_texture::project::TextureEntry;
 
 /// The right column's width.
-const SIDE: f32 = 230.0;
+const SIDE: f32 = 254.0;
+/// The room the view needs; a smaller window scrolls it.
+const MIN: egui::Vec2 = egui::vec2(760.0, 360.0);
 
 /// The expert view's content, drawn in the file view's middle.
 pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: bool) {
@@ -24,67 +27,57 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: 
     };
     keys(ui, pane);
     let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(&name)
-                .family(FontFamily::Name(MEDIUM.into()))
-                .size(18.0),
-        );
-        ui.label(RichText::new(count(total, "texture", "textures")).color(p.on_surface_variant));
-    });
-    ui.add_space(4.0);
-    let tabs = ImageTab::ALL.map(|t| (t, t.label()));
-    if let Some(tab) = tab_bar(ui, &tabs, pane.tab) {
-        pane.tab = tab;
-    }
-    ui.add_space(6.0);
-    let height = ui.available_height() - 40.0;
-    let width = ui.available_width();
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(width * 0.2, height),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| texture_list(ui, pane),
-        );
-        super::rule(ui);
-        let middle =
-            (ui.available_width() - SIDE - 2.0 * ui.spacing().item_spacing.x - 8.0).max(160.0);
-        ui.allocate_ui_with_layout(
-            egui::vec2(middle, height),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_width(middle);
-                if pane.tab == ImageTab::Pixels {
-                    pixels_tab(ui, p, pane, height);
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("texture-expert-tab", pane.tab.label()))
-                        .max_height(height)
-                        .max_width(middle)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| match pane.tab {
-                            ImageTab::Channels => channels_tab(ui, p, pane, height),
-                            ImageTab::Format => format_tab(ui, p, pane, threads),
-                            ImageTab::File => file_tab(ui, p, pane),
-                            ImageTab::Pixels => {}
-                        });
-                }
-            },
-        );
-        super::rule(ui);
-        ui.allocate_ui_with_layout(
-            egui::vec2(SIDE.min(ui.available_width()), height),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_max_width(SIDE.min(ui.available_width()));
-                // a short window still reaches the facts and the export
+    super::at_least(ui, "texture-expert", MIN, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(&name)
+                    .family(FontFamily::Name(MEDIUM.into()))
+                    .size(18.0),
+            );
+            let total = count(total, "texture", "textures");
+            ui.label(RichText::new(total).color(p.on_surface_variant));
+        });
+        let tabs = ImageTab::ALL.map(|t| (t, t.label()));
+        if let Some(tab) = tab_bar(ui, &tabs, pane.tab) {
+            pane.tab = tab;
+        }
+        ui.add_space(6.0);
+        let r = crate::look::of(ui).roles;
+        let height = ui.available_height();
+        let width = ui.available_width();
+        let list = width * 0.2;
+        let middle = (width - list - SIDE - 2.0 * crate::look::SIZE.gap).max(160.0);
+        let cards = [
+            (r.surface_container_low, list),
+            (r.surface_container_lowest, middle),
+            (r.surface_container, 0.0),
+        ];
+        super::columns(ui, height, cards, |ui, column| match column {
+            0 => texture_list(ui, pane),
+            1 if pane.tab == ImageTab::Pixels => {
+                let height = ui.available_height();
+                pixels_tab(ui, p, pane, height);
+            }
+            1 => {
+                let height = ui.available_height();
+                egui::ScrollArea::vertical()
+                    .id_salt(("texture-expert-tab", pane.tab.label()))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| match pane.tab {
+                        ImageTab::Channels => channels_tab(ui, p, pane, height),
+                        ImageTab::Format => format_tab(ui, p, pane, threads),
+                        ImageTab::File => file_tab(ui, p, pane),
+                        ImageTab::Pixels => {}
+                    });
+            }
+            // a short window still reaches the facts and the export
+            _ => {
                 egui::ScrollArea::vertical()
                     .id_salt("texture-expert-side")
-                    .max_height(height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| side(ui, p, pane));
-            },
-        );
+            }
+        });
     });
     if pane.comparing() {
         ui.ctx()
@@ -185,8 +178,8 @@ fn level_choice(ui: &mut Ui, pane: &mut TexturePane, entry: &TextureEntry, id: &
         return;
     }
     // a sized child, so a wrapping row moves it whole
-    ui.allocate_ui(egui::vec2(220.0, ui.spacing().interact_size.y), |ui| {
-        ui.horizontal(|ui| level_combo(ui, open, entry, id));
+    ui.allocate_ui(egui::vec2(220.0, crate::look::SIZE.button), |ui| {
+        super::editor::field_row(ui, |ui| level_combo(ui, open, entry, id));
     });
 }
 
@@ -196,17 +189,16 @@ fn level_combo(
     entry: &TextureEntry,
     id: &str,
 ) {
+    let t = crate::look::of(ui);
     let label = ui.label("Level");
     let current = open.level.min(entry.levels - 1);
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(level_name(entry, current))
-        .show_ui(ui, |ui| {
-            for level in 0..entry.levels {
-                ui.selectable_value(&mut open.level, level, level_name(entry, level));
-            }
-        })
-        .response
-        .labelled_by(label.id);
+    let shown = level_name(entry, current);
+    widgets::select(ui, &t, id, &shown, 150.0, |ui| {
+        for level in 0..entry.levels {
+            ui.selectable_value(&mut open.level, level, level_name(entry, level));
+        }
+    })
+    .labelled_by(label.id);
 }
 
 /// A two-column grid of facts.
@@ -318,9 +310,16 @@ fn channels_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, height: f32) {
     let mut zoom = pane.open.as_ref().map_or(1.0, |o| o.zoom);
     if let Some(open) = pane.open.as_mut() {
         let channels: Vec<(Channel, &str)> = Channel::ALL.iter().map(|&c| (c, c.label())).collect();
-        if let Some(c) = segmented(ui, p, &channels, Some(open.channel)) {
-            open.channel = c;
-        }
+        // chips wrap where a segmented button would be cut
+        let t = crate::look::of(ui);
+        ui.horizontal_wrapped(|ui| {
+            for (channel, name) in channels {
+                let chip = widgets::filter_chip(&t, name, open.channel == channel);
+                if ui.add(chip).clicked() {
+                    open.channel = channel;
+                }
+            }
+        });
     }
     // child rows do not wrap: every row stays narrower than the column
     ui.horizontal_wrapped(|ui| {
@@ -380,7 +379,9 @@ fn channels_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, height: f32) {
         .show(ui, |ui| {
             if let Some(texture) = big_texture(ui, pane) {
                 let [w, h] = texture.size().map(|v| v as f32 * zoom);
-                picture(ui, p, &texture, egui::vec2(w, h), zoom);
+                super::picture_well(ui, |ui, _| {
+                    picture(ui, p, &texture, egui::vec2(w, h), zoom);
+                });
             }
         });
     ui.add_space(8.0);
@@ -489,26 +490,34 @@ fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: bool) {
         (s.images.get(selected).copied().flatten(), s.packed)
     });
     let (sw, sh) = image.map_or((entry.width, entry.height), |i| (i.width, i.height));
-    egui::Grid::new("texture-expert-sizes")
-        .num_columns(4)
-        .spacing([16.0, 4.0])
-        .striped(true)
+    // a narrow card scrolls the table sideways
+    egui::ScrollArea::horizontal()
+        .id_salt("texture-expert-sizes-scroll")
+        .auto_shrink([false, true])
         .show(ui, |ui| {
-            for title in ["Level", "Pixels", "Bytes", "Offset"] {
-                ui.label(RichText::new(title).color(p.on_surface_variant));
-            }
-            ui.end_row();
-            let mut at = image.map(|i| i.offset);
-            for level in 0..entry.levels.max(1) {
-                let (w, h) = pica::level_size(sw, sh, level);
-                let bytes = pica::data_size(entry.format, w, h, 1);
-                ui.label((level + 1).to_string());
-                ui.label(format!("{w} × {h}"));
-                ui.label(bytes_text(bytes));
-                ui.label(at.map_or("not stored as one stretch".into(), |a| format!("0x{a:06X}")));
-                ui.end_row();
-                at = at.map(|a| a + bytes);
-            }
+            egui::Grid::new("texture-expert-sizes")
+                .num_columns(4)
+                .spacing([16.0, 4.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    for title in ["Level", "Pixels", "Bytes", "Offset"] {
+                        ui.label(RichText::new(title).color(p.on_surface_variant));
+                    }
+                    ui.end_row();
+                    let mut at = image.map(|i| i.offset);
+                    for level in 0..entry.levels.max(1) {
+                        let (w, h) = pica::level_size(sw, sh, level);
+                        let bytes = pica::data_size(entry.format, w, h, 1);
+                        ui.label((level + 1).to_string());
+                        ui.label(format!("{w} × {h}"));
+                        ui.label(bytes_text(bytes));
+                        ui.label(
+                            at.map_or("not stored as one stretch".into(), |a| format!("0x{a:06X}")),
+                        );
+                        ui.end_row();
+                        at = at.map(|a| a + bytes);
+                    }
+                });
         });
     let note = if image.is_none() {
         None
@@ -550,50 +559,56 @@ fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: bool) {
         Some(Err(why)) => (None, Some(why)),
         None => (None, None),
     };
-    egui::Grid::new("texture-expert-formats")
-        .num_columns(6)
-        .spacing([16.0, 4.0])
-        .striped(true)
+    // a narrow card scrolls the table sideways
+    egui::ScrollArea::horizontal()
+        .id_salt("texture-expert-formats-scroll")
+        .auto_shrink([false, true])
         .show(ui, |ui| {
-            for title in [
-                "Format",
-                "Bits per pixel",
-                "Compressed",
-                "Size here",
-                "Quality",
-                "Error",
-            ] {
-                ui.label(RichText::new(title).color(p.on_surface_variant));
-            }
-            ui.end_row();
-            for format in GPU_FORMATS {
-                let name = if format == entry.format {
-                    format!("{}, current", format.name())
-                } else {
-                    format.name().to_string()
-                };
-                let mut text = RichText::new(name);
-                if format == entry.format {
-                    text = text.family(FontFamily::Name(MEDIUM.into()));
-                }
-                ui.label(text);
-                ui.label(format.bits().to_string());
-                ui.label(if format.lossy() { "yes" } else { "no" });
-                ui.label(bytes_text(pica::data_size(format, sw, sh, entry.levels)));
-                ui.label(quality(format));
-                let error = candidates
-                    .as_ref()
-                    .and_then(|c| c.iter().find(|c| c.format == format))
-                    .map_or("–".to_string(), |c| {
-                        if c.mean_error == 0.0 {
-                            "none".into()
+            egui::Grid::new("texture-expert-formats")
+                .num_columns(6)
+                .spacing([16.0, 4.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    for title in [
+                        "Format",
+                        "Bits per pixel",
+                        "Compressed",
+                        "Size here",
+                        "Quality",
+                        "Error",
+                    ] {
+                        ui.label(RichText::new(title).color(p.on_surface_variant));
+                    }
+                    ui.end_row();
+                    for format in GPU_FORMATS {
+                        let name = if format == entry.format {
+                            format!("{}, current", format.name())
                         } else {
-                            format!("{:.1}", c.mean_error)
+                            format.name().to_string()
+                        };
+                        let mut text = RichText::new(name);
+                        if format == entry.format {
+                            text = text.family(FontFamily::Name(MEDIUM.into()));
                         }
-                    });
-                ui.label(error);
-                ui.end_row();
-            }
+                        ui.label(text);
+                        ui.label(format.bits().to_string());
+                        ui.label(if format.lossy() { "yes" } else { "no" });
+                        ui.label(bytes_text(pica::data_size(format, sw, sh, entry.levels)));
+                        ui.label(quality(format));
+                        let error = candidates
+                            .as_ref()
+                            .and_then(|c| c.iter().find(|c| c.format == format))
+                            .map_or("–".to_string(), |c| {
+                                if c.mean_error == 0.0 {
+                                    "none".into()
+                                } else {
+                                    format!("{:.1}", c.mean_error)
+                                }
+                            });
+                        ui.label(error);
+                        ui.end_row();
+                    }
+                });
         });
     if let Some(c) = candidates.as_ref().and_then(|c| c.first())
         && c.compared != [entry.width, entry.height]
@@ -607,9 +622,10 @@ fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: bool) {
             .color(p.on_surface_variant),
         );
     }
+    let t = crate::look::of(ui);
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(!running, outlined(p, "Compare encodings"))
+            .add_enabled(!running, widgets::tonal(&t, "Compare encodings"))
             .on_hover_text(
                 "Encode this image in each format and read it back: the mean error per channel \
                  (0 to 255). Only reads; takes a moment",
@@ -655,8 +671,9 @@ fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, threads: bool) {
     super::not_yet(ui, "Choose another format: Not yet")
         .on_hover_text("Writing another format has not been tried in the emulator yet");
     ui.add_space(6.0);
+    let t = crate::look::of(ui);
     if ui
-        .add(filled(p, "Replace with a PNG"))
+        .add(widgets::filled(&t, "Replace with a PNG").icon(Icon::Upload))
         .on_hover_text(format!(
             "Choose a PNG of {}×{}: it is stored as {}; the original is kept",
             entry.width,
@@ -969,6 +986,7 @@ fn pinned_pixel(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, x: usize, y: u
 /// File: the file's sections, its header facts and the bytes of its start.
 /// "Used by" and the model files whose materials name `name`, once "Find models" read them.
 fn used_by(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, name: &str) {
+    let t = crate::look::of(ui);
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Used by").color(p.on_surface_variant));
         match pane.used_by.as_ref() {
@@ -993,7 +1011,7 @@ fn used_by(ui: &mut Ui, p: &Palette, pane: &mut TexturePane, name: &str) {
             },
             None => {
                 if ui
-                    .add(outlined(p, "Find models"))
+                    .add(widgets::tonal(&t, "Find models"))
                     .on_hover_text(
                         "Read every model file for the textures its materials name (takes a moment)",
                     )
@@ -1057,25 +1075,32 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut TexturePane) {
                 .color(p.on_surface_variant),
         );
     }
-    egui::Grid::new("texture-expert-sections")
-        .num_columns(4)
-        .spacing([16.0, 4.0])
-        .striped(true)
+    // a narrow card scrolls the table sideways
+    egui::ScrollArea::horizontal()
+        .id_salt("texture-expert-sections-scroll")
+        .auto_shrink([false, true])
         .show(ui, |ui| {
-            for title in ["Section", "Offset", "Size", ""] {
-                ui.label(RichText::new(title).color(p.on_surface_variant));
-            }
-            ui.end_row();
-            for s in sections {
-                ui.label(RichText::new(&s.name).monospace());
-                ui.label(format!("0x{:X}", s.offset));
-                ui.label(format!("0x{:X}, {}", s.size, bytes_text(s.size)));
-                let holds = image.is_some_and(|i| {
-                    (s.offset..s.offset + s.size.max(1)).contains(&i.offset) && s.name != "header"
+            egui::Grid::new("texture-expert-sections")
+                .num_columns(4)
+                .spacing([16.0, 4.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    for title in ["Section", "Offset", "Size", ""] {
+                        ui.label(RichText::new(title).color(p.on_surface_variant));
+                    }
+                    ui.end_row();
+                    for s in sections {
+                        ui.label(RichText::new(&s.name).monospace());
+                        ui.label(format!("0x{:X}", s.offset));
+                        ui.label(format!("0x{:X}, {}", s.size, bytes_text(s.size)));
+                        let holds = image.is_some_and(|i| {
+                            (s.offset..s.offset + s.size.max(1)).contains(&i.offset)
+                                && s.name != "header"
+                        });
+                        ui.label(if holds { "holds this image" } else { "" });
+                        ui.end_row();
+                    }
                 });
-                ui.label(if holds { "holds this image" } else { "" });
-                ui.end_row();
-            }
         });
     ui.add_space(10.0);
     heading(ui, "Header");
@@ -1623,7 +1648,7 @@ mod tests {
         h.get_by_label("CGFX");
     }
 
-    /// The four tabs at 1440 × 900 dark, a synthetic ETC1 image of four sizes, to
+    /// The four tabs in both themes, a synthetic ETC1 image of four sizes, to
     /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
     #[test]
     #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
@@ -1651,49 +1676,39 @@ mod tests {
             };
         }
         textures.replace(SKY, &[(entry, image)]).unwrap();
-        for (tab, png) in [
-            (ImageTab::Channels, "channels"),
-            (ImageTab::Format, "format"),
-            (ImageTab::Pixels, "pixels"),
-            (ImageTab::File, "file"),
-        ] {
-            let mut state = state_at(&f, "project/");
-            state.theme = egui::ThemePreference::Dark;
-            state.sync_form();
-            state.open_files(Some(SKY.into()));
-            state.tick();
-            state
-                .expert_views
-                .insert(citrustool::front::path::View::Texture);
-            let mut h = egui_kittest::Harness::builder()
-                .with_size(egui::vec2(1440.0, 900.0))
-                .wgpu()
-                .with_accessibility_check(false)
-                .with_context_setup(|ctx| {
-                    crate::theme::install_fonts(ctx, false);
-                    crate::theme::install_style(ctx, egui::ThemePreference::Dark);
-                })
-                .build_ui_state(
-                    |ui, state: &mut crate::state::GuiState| super::super::draw(ui, state),
-                    state,
-                );
-            h.run();
-            h.state_mut().texture_panes[0].tab = tab;
-            if tab == ImageTab::Format {
-                h.state_mut().texture_panes[0].compare(false);
+        for (look, theme, seed, size) in super::super::tests::looks() {
+            for (tab, png) in [
+                (ImageTab::Channels, "channels"),
+                (ImageTab::Format, "format"),
+                (ImageTab::Pixels, "pixels"),
+                (ImageTab::File, "file"),
+            ] {
+                let mut state = state_at(&f, "project/");
+                state.sync_form();
+                state.open_files(Some(SKY.into()));
+                state.tick();
+                state
+                    .expert_views
+                    .insert(citrustool::front::path::View::Texture);
+                let mut h = super::super::tests::gpu_sized(state, theme, seed, size);
+                h.run_steps(8);
+                h.state_mut().texture_panes[0].tab = tab;
+                if tab == ImageTab::Format {
+                    h.state_mut().texture_panes[0].compare(false);
+                }
+                if tab == ImageTab::Pixels {
+                    h.state_mut().texture_panes[0].open.as_mut().unwrap().pinned = Some((9, 6));
+                }
+                h.run_steps(8);
+                if tab == ImageTab::Pixels {
+                    h.state_mut().texture_panes[0].open.as_mut().unwrap().pinned = Some((9, 6));
+                    h.run_steps(8);
+                }
+                h.render()
+                    .unwrap()
+                    .save(dir.join(format!("{look}image-{png}.png")))
+                    .unwrap();
             }
-            if tab == ImageTab::Pixels {
-                h.state_mut().texture_panes[0].open.as_mut().unwrap().pinned = Some((9, 6));
-            }
-            h.run();
-            if tab == ImageTab::Pixels {
-                h.state_mut().texture_panes[0].open.as_mut().unwrap().pinned = Some((9, 6));
-                h.run();
-            }
-            h.render()
-                .unwrap()
-                .save(dir.join(format!("stage5-image-{png}.png")))
-                .unwrap();
         }
     }
 

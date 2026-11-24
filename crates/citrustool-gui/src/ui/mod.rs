@@ -161,6 +161,24 @@ pub(super) fn section_card<R>(ui: &mut Ui, fill: Color32, add: impl FnOnce(&mut 
         .inner
 }
 
+/// The ground behind a picture, neutral 6 in both themes, as wide as the column. What is drawn
+/// in it takes the dark theme's colours, which `add` gets.
+pub(super) fn picture_well<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui, &Palette) -> R) -> R {
+    let dark = crate::look::picture_tokens(ui);
+    Frame::new()
+        .fill(dark.roles.surface)
+        .corner_radius(dark.radius.card)
+        .inner_margin(Margin::same(WELL_MARGIN as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui, &theme::palette_of(&dark))
+        })
+        .inner
+}
+
+/// The room inside a [`picture_well`]'s edge.
+pub(super) const WELL_MARGIN: f32 = 6.0;
+
 /// Draws `add` in the room there is or, where that is smaller than `min`, in `min` inside an
 /// area that scrolls both ways: nothing is cut off in a small window.
 pub(super) fn at_least<R>(
@@ -1033,8 +1051,8 @@ pub(crate) mod tests {
             l.primary,
             l.outline,
         ];
+        // not the dark surface itself: it is the ground of pictures in both themes
         [
-            d.surface,
             d.surface_container_lowest,
             d.surface_container_low,
             d.surface_container,
@@ -1136,6 +1154,23 @@ pub(crate) mod tests {
     /// `state` in a 1440 x 900 GPU harness in `theme` with the seed `seed`.
     fn gpu(state: GuiState, theme: egui::Theme, seed: usize) -> Harness<'static, GuiState> {
         gpu_sized(state, theme, seed, eframe::egui::vec2(1440.0, 900.0))
+    }
+
+    /// The looks the tools' views are rendered in: a name, the theme, the seed and the size.
+    pub(crate) fn looks() -> Vec<(String, egui::Theme, usize, egui::Vec2)> {
+        let mut looks = Vec::new();
+        for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
+            for (seed, seed_name, size_name, size) in [
+                (0, "lime", "", (1280.0, 800.0)),
+                (0, "lime", "smallest-", (640.0, 420.0)),
+                (0, "lime", "test-", (1100.0, 700.0)),
+                (2, "lemon", "", (1280.0, 800.0)),
+            ] {
+                let size = egui::vec2(size.0, size.1);
+                looks.push((format!("{seed_name}-{name}-{size_name}"), theme, seed, size));
+            }
+        }
+        looks
     }
 
     pub(crate) fn gpu_sized(
