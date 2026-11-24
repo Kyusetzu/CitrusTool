@@ -6,13 +6,15 @@ use eframe::egui::{self, Color32, FontFamily, RichText, Ui};
 use super::expert::tab_bar;
 use super::expert::{bytes_text, hex_lines};
 use super::layout::{fill_background, layout_choice, save_buttons, status};
+use super::not_yet;
 use super::texture_expert::{facts, heading};
-use super::{not_yet, outlined};
+use crate::icons::Icon;
 use crate::layout::{
     Background, FRAMES_PER_SECOND, LayoutPane, MATERIAL_COLUMNS, OpenLayout, PANE_COLUMNS, Sort,
     Tab, blend_word, number_text,
 };
 use crate::theme::{MEDIUM, Palette};
+use crate::widgets;
 use citrustool::front::text::count;
 use citrustool_texture::layout::PaneKind;
 
@@ -22,9 +24,11 @@ const SIDE: f32 = 280.0;
 const ROW: f32 = 20.0;
 /// What the Animations tab keeps under its picture: transport, timeline, buttons and the
 /// heading, header and four rows of the tracks.
-const UNDER_PICTURE: f32 = 270.0;
+const UNDER_PICTURE: f32 = 320.0;
 /// What the status lines under the tabs are given at least (and before they were measured).
-const BELOW: f32 = 44.0;
+const BELOW: f32 = 26.0;
+/// The room the view needs; a smaller window scrolls it.
+const MIN: egui::Vec2 = egui::vec2(760.0, 480.0);
 
 /// The expert view's content, drawn in the file view's middle.
 pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
@@ -46,55 +50,49 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
     if open.unsaved() {
         facts_line.push("changes not saved".to_string());
     }
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(&name)
-                .family(FontFamily::Name(MEDIUM.into()))
-                .size(18.0),
-        );
-        ui.label(RichText::new(facts_line.join(", ")).color(p.on_surface_variant));
+    super::at_least(ui, "layout-expert", MIN, |ui| {
+        super::editor::field_row(ui, |ui| {
+            ui.label(
+                RichText::new(&name)
+                    .family(FontFamily::Name(MEDIUM.into()))
+                    .size(18.0),
+            );
+            ui.label(RichText::new(facts_line.join(", ")).color(p.on_surface_variant));
+            ui.add_space(12.0);
+            layout_choice(ui, pane);
+        });
+        let Some(open) = pane.open.as_mut() else {
+            return;
+        };
+        let tabs = Tab::ALL.map(|t| (t, t.label()));
+        if let Some(tab) = tab_bar(ui, &tabs, open.tab) {
+            open.tab = tab;
+        }
+        open.in_expert = true;
+        // only the Animations tab plays: elsewhere nothing moves and nothing repaints
+        if open.tab != Tab::Animations && open.playing {
+            open.play(false);
+        }
+        open.refresh(ui.ctx());
+        ui.add_space(6.0);
+        let room = egui::Id::unique("layout-expert-below");
+        let below = ui.data(|d| d.get_temp::<f32>(room)).unwrap_or(BELOW);
+        let height = (ui.available_height() - below).max(120.0);
+        match open.tab {
+            Tab::Layout => layout_tab(ui, p, pane, height),
+            Tab::Animations => animations_tab(ui, p, pane, height),
+            Tab::Tables => tables_tab(ui, p, pane, height),
+            Tab::File => file_tab(ui, p, pane, height),
+        }
+        let top = ui.cursor().top();
+        status(ui, p, pane);
+        // the status lines take what they took last time, measured
+        let used = (ui.cursor().top() - top + 8.0).max(BELOW);
+        if (used - below).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(room, used));
+            ui.ctx().request_repaint();
+        }
     });
-    ui.add_space(4.0);
-    layout_choice(ui, pane);
-    let Some(open) = pane.open.as_mut() else {
-        return;
-    };
-    let tabs = Tab::ALL.map(|t| (t, t.label()));
-    if let Some(tab) = tab_bar(ui, &tabs, open.tab) {
-        open.tab = tab;
-    }
-    open.in_expert = true;
-    // only the Animations tab plays: elsewhere nothing moves and nothing repaints
-    if open.tab != Tab::Animations && open.playing {
-        open.play(false);
-    }
-    open.refresh(ui.ctx());
-    ui.add_space(6.0);
-    let room = egui::Id::unique("layout-expert-below");
-    let below = ui.data(|d| d.get_temp::<f32>(room)).unwrap_or(BELOW);
-    let height = (ui.available_height() - below).max(120.0);
-    let tab = open.tab;
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), height),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            ui.set_height(height);
-            match tab {
-                Tab::Layout => layout_tab(ui, p, pane, height),
-                Tab::Animations => animations_tab(ui, p, pane, height),
-                Tab::Tables => tables_tab(ui, p, pane, height),
-                Tab::File => file_tab(ui, p, pane, height),
-            }
-        },
-    );
-    let top = ui.cursor().top();
-    status(ui, p, pane);
-    // the status lines take what they took last time, measured
-    let used = (ui.cursor().top() - top + 8.0).max(BELOW);
-    if (used - below).abs() > 0.5 {
-        ui.data_mut(|d| d.insert_temp(room, used));
-        ui.ctx().request_repaint();
-    }
 }
 
 /// Ctrl Tab and Ctrl Shift Tab change the tab; in the Animations tab Space plays and pauses
@@ -121,71 +119,84 @@ fn keys(ui: &mut Ui, open: &mut OpenLayout) {
     }
 }
 
-/// A fixed-width column of `height`, top down.
-fn column<R>(ui: &mut Ui, width: f32, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, height),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            ui.set_width(width);
-            add(ui)
-        },
-    )
-    .inner
-}
-
 // ---------------------------------------------------------------- Layout
 
 /// The pane tree on the left, the view in the middle, the inspector on the right.
 fn layout_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
+    let r = crate::look::of(ui).roles;
     let width = ui.available_width();
     let tree = (width * 0.2).clamp(160.0, 280.0);
     let side = SIDE.min(width * 0.3);
-    ui.horizontal_top(|ui| {
-        column(ui, tree, height, |ui| {
-            if let Some(open) = pane.open.as_mut() {
-                tree_list(ui, p, open, height);
+    let middle = (width - tree - side - 2.0 * crate::look::SIZE.gap).max(160.0);
+    let cards = [
+        (r.surface_container_low, tree),
+        (r.surface_container_lowest, middle),
+        (r.surface_container, 0.0),
+    ];
+    super::columns(ui, height, cards, |ui, column| {
+        let height = ui.available_height();
+        match column {
+            0 => {
+                if let Some(open) = pane.open.as_mut() {
+                    tree_list(ui, p, open);
+                }
             }
-        });
-        super::rule(ui);
-        let middle = (ui.available_width() - side - 24.0).max(160.0);
-        column(ui, middle, height, |ui| {
-            if let Some(open) = pane.open.as_mut() {
-                view_controls(ui, open);
-                ui.add_space(4.0);
-                let max = egui::vec2(middle, (height - 96.0).max(80.0));
-                picture(ui, p, open, max, open.zoom);
+            1 => {
+                if let Some(open) = pane.open.as_mut() {
+                    let top = ui.cursor().top();
+                    view_controls(ui, open);
+                    ui.add_space(4.0);
+                    let used = ui.cursor().top() - top;
+                    // the well's margins and the buttons under it
+                    let room = height - used - 78.0;
+                    super::picture_well(ui, |ui, _| {
+                        let max = egui::vec2(ui.available_width(), room.max(60.0));
+                        let zoom = open.zoom;
+                        ui.vertical_centered(|ui| picture(ui, p, open, max, zoom));
+                    });
+                }
+                ui.horizontal_wrapped(|ui| save_buttons(ui, pane));
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| save_buttons(ui, p, pane));
-        });
-        super::rule(ui);
-        column(ui, ui.available_width(), height, |ui| {
-            inspector(ui, p, pane, height)
-        });
+            _ => inspector(ui, p, pane, height),
+        }
     });
 }
 
 /// Outlines, bounding panes, zoom and background (today's View tab), in one row.
 fn view_controls(ui: &mut Ui, open: &mut OpenLayout) {
+    let t = crate::look::of(ui);
+    ui.spacing_mut().interact_size.y = t.size.chip;
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut open.outlines, "Outlines of the panes");
         ui.checkbox(&mut open.bounding, "Bounding panes")
             .on_hover_text("Panes the game uses as touch areas; they draw nothing");
-        ui.add(
-            egui::Slider::new(&mut open.zoom, 1.0..=8.0)
-                .text("Zoom")
-                .step_by(1.0),
-        );
+        // a sized child, so the row wraps
+        ui.allocate_ui(egui::vec2(220.0, t.size.chip), |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Slider::new(&mut open.zoom, 1.0..=8.0)
+                        .text("Zoom")
+                        .step_by(1.0),
+                );
+            });
+        });
         ui.label("Background");
-        ui.selectable_value(&mut open.background, Background::Checkers, "Checkers");
-        ui.selectable_value(&mut open.background, Background::Black, "Black");
-        ui.selectable_value(&mut open.background, Background::White, "White");
+        for (background, name) in [
+            (Background::Checkers, "Checkers"),
+            (Background::Black, "Black"),
+            (Background::White, "White"),
+        ] {
+            let chip = widgets::filter_chip(&t, name, open.background == background);
+            if ui.add(chip).clicked() {
+                open.background = background;
+            }
+        }
     });
 }
 
 /// The panes as a tree: name and kind, hidden ones in the quieter tone and marked "hidden".
-fn tree_list(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
+fn tree_list(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
+    let t = crate::look::of(ui);
     heading(ui, &format!("Panes, {}", open.base.panes.len()));
     ui.label(
         RichText::new("Click a pane here or in the picture.")
@@ -196,9 +207,9 @@ fn tree_list(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
     let mut chosen = None;
     egui::ScrollArea::vertical()
         .id_salt(("layout-tree", &open.path, open.chosen))
-        .max_height(height - 40.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
             for (i, pane) in open.base.panes.iter().enumerate() {
                 depth[i] = pane.parent.filter(|&q| q < i).map_or(0, |q| depth[q] + 1);
                 ui.horizontal(|ui| {
@@ -207,11 +218,8 @@ fn tree_list(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
                     if !pane.visible {
                         text.push_str(", hidden");
                     }
-                    let mut text = RichText::new(text);
-                    if !pane.visible {
-                        text = text.color(p.on_surface_variant);
-                    }
-                    if ui.selectable_label(open.pane == Some(i), text).clicked() {
+                    let ink = (!pane.visible).then_some(p.on_surface_variant);
+                    if widgets::dense_row(ui, &t, &text, ink, open.pane == Some(i)).clicked() {
                         chosen = Some(i);
                     }
                 });
@@ -314,12 +322,13 @@ fn number(ui: &mut Ui, label: &str, value: f32, speed: f64) -> Option<f32> {
 /// The chosen pane's values to change (today's Edit tab), and Save to project, Discard and
 /// Restore original under them.
 fn inspector(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
+    let t = crate::look::of(ui);
     let mut save = false;
     let mut restore = false;
     if let Some(open) = pane.open.as_mut() {
         // the buttons keep the room they took last time, measured (they wrap when narrow)
         let room = egui::Id::unique("layout-inspector-buttons");
-        let buttons = ui.data(|d| d.get_temp::<f32>(room)).unwrap_or(44.0);
+        let buttons = ui.data(|d| d.get_temp::<f32>(room)).unwrap_or(92.0);
         egui::ScrollArea::vertical()
             .id_salt("layout-inspector")
             .max_height((height - buttons).max(40.0))
@@ -329,7 +338,10 @@ fn inspector(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(open.unsaved(), outlined(p, "Save to project"))
+                .add_enabled(
+                    open.unsaved(),
+                    widgets::filled(&t, "Save to project").icon(Icon::Save),
+                )
                 .on_hover_text("Write the changes into the file; its original is kept")
                 .on_disabled_hover_text("Nothing has changed")
                 .clicked()
@@ -337,7 +349,7 @@ fn inspector(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                 save = true;
             }
             if ui
-                .add_enabled(open.unsaved(), outlined(p, "Discard"))
+                .add_enabled(open.unsaved(), widgets::tonal(&t, "Discard"))
                 .on_hover_text("Forget what is not saved")
                 .clicked()
             {
@@ -345,7 +357,7 @@ fn inspector(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
             }
             if open.changed
                 && ui
-                    .add(outlined(p, "Restore original"))
+                    .add(widgets::text(&t, "Restore original").icon(Icon::History))
                     .on_hover_text("Put this file back as unpacked")
                     .clicked()
             {
@@ -524,59 +536,78 @@ fn animations_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) 
         ui.label(RichText::new("This layout has no animations.").color(p.on_surface_variant));
         return;
     }
+    let r = crate::look::of(ui).roles;
     let width = ui.available_width();
     let list = (width * 0.18).clamp(150.0, 260.0);
     let side = SIDE.min(width * 0.25);
-    ui.horizontal_top(|ui| {
-        column(ui, list, height, |ui| anim_list(ui, p, pane, height));
-        super::rule(ui);
-        let middle = (ui.available_width() - side - 24.0).max(200.0);
-        column(ui, middle, height, |ui| {
-            let Some(open) = pane.open.as_mut() else {
-                return;
-            };
-            // the picture takes the width it can at one scale, leaving the transport, the
-            // timeline and a few tracks their room
-            let max = egui::vec2(middle, (height - UNDER_PICTURE).max(80.0));
-            picture(ui, p, open, max, f32::INFINITY);
-            ui.add_space(4.0);
-            if open.anim.is_none() {
-                ui.label(
-                    RichText::new("Choose an animation to see its keys.")
-                        .color(p.on_surface_variant),
-                );
-                return;
+    let middle = (width - list - side - 2.0 * crate::look::SIZE.gap).max(200.0);
+    let cards = [
+        (r.surface_container_low, list),
+        (r.surface_container_lowest, middle),
+        (r.surface_container, 0.0),
+    ];
+    super::columns(ui, height, cards, |ui, column| {
+        let height = ui.available_height();
+        match column {
+            0 => anim_list(ui, p, pane),
+            1 => {
+                // a low window scrolls to the tracks
+                egui::ScrollArea::vertical()
+                    .id_salt("layout-animation-card")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| animation_card(ui, p, pane, height));
             }
-            transport(ui, p, open);
-            timeline(ui, p, open, middle);
-            ui.add_space(4.0);
-            ui.horizontal(|ui| save_buttons(ui, p, pane));
-            ui.add_space(4.0);
-            let Some(open) = pane.open.as_mut() else {
-                return;
-            };
-            let left = ui.available_height();
-            track_list(ui, p, open, left);
-        });
-        super::rule(ui);
-        column(ui, ui.available_width(), height, |ui| {
-            if let Some(open) = pane.open.as_mut() {
-                key_side(ui, p, open, height);
+            _ => {
+                if let Some(open) = pane.open.as_mut() {
+                    key_side(ui, p, open, height);
+                }
             }
-        });
+        }
     });
 }
 
+/// The picture at the frame shown, the transport, the timeline and the tracks.
+fn animation_card(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
+    // the scroll bar lies beside the timeline's end, not on it
+    ui.set_width(ui.available_width() - crate::theme::SCROLL_GUTTER);
+    let top = ui.cursor().top();
+    let Some(open) = pane.open.as_mut() else {
+        return;
+    };
+    // the picture takes the width it can at one scale, leaving the transport, the timeline and
+    // a few tracks their room
+    super::picture_well(ui, |ui, _| {
+        let max = egui::vec2(ui.available_width(), (height - UNDER_PICTURE).max(60.0));
+        ui.vertical_centered(|ui| picture(ui, p, open, max, f32::INFINITY));
+    });
+    if open.anim.is_none() {
+        ui.label(RichText::new("Choose an animation to see its keys.").color(p.on_surface_variant));
+        return;
+    }
+    transport(ui, p, open);
+    let width = ui.available_width();
+    timeline(ui, p, open, width);
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| save_buttons(ui, pane));
+    ui.add_space(4.0);
+    let Some(open) = pane.open.as_mut() else {
+        return;
+    };
+    let left = (height - (ui.cursor().top() - top)).max(5.0 * ROW);
+    track_list(ui, p, open, left);
+}
+
 /// The animations of the layout, with a filter when there are many.
-fn anim_list(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
+fn anim_list(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
     heading(ui, &format!("Animations, {}", open.anims.len()));
+    let t = crate::look::of(ui);
     let chosen_now = open.anim.as_ref().map(|(i, _)| *i);
     let mut chosen = None;
     if open.anims.len() > 8 {
-        ui.add(super::text_input(
+        ui.add(super::tall_text_input(
             egui::TextEdit::singleline(&mut open.filter)
                 .hint_text("Find an animation")
                 .desired_width(f32::INFINITY),
@@ -585,13 +616,10 @@ fn anim_list(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
     let filter = open.filter.to_lowercase();
     egui::ScrollArea::vertical()
         .id_salt(("layout-expert-anims", &open.path, open.chosen))
-        .max_height(height - 48.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if ui
-                .selectable_label(chosen_now.is_none(), "As in the file")
-                .clicked()
-            {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if widgets::dense_row(ui, &t, "As in the file", None, chosen_now.is_none()).clicked() {
                 chosen = Some(None);
             }
             let others = open.anims.iter().position(|e| e.other);
@@ -602,10 +630,7 @@ fn anim_list(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                 if others == Some(i) {
                     ui.label(RichText::new("Others").small().color(p.on_surface_variant));
                 }
-                if ui
-                    .selectable_label(chosen_now == Some(i), &e.name)
-                    .clicked()
-                {
+                if widgets::dense_row(ui, &t, &e.name, None, chosen_now == Some(i)).clicked() {
                     chosen = Some(Some(i));
                 }
             }
@@ -617,26 +642,32 @@ fn anim_list(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
 
 /// Play or pause, a frame back and on, where it is, Loop.
 fn transport(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
+    let t = crate::look::of(ui);
     let end = open.frames();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let (label, hover) = if open.playing {
             ("Pause", "Pause (Space)")
         } else {
             ("Play", "Play (Space)")
         };
-        if ui.add(outlined(p, label)).on_hover_text(hover).clicked() {
+        let play = if open.playing {
+            widgets::tonal(&t, label).icon(Icon::Pause)
+        } else {
+            widgets::filled(&t, label).icon(Icon::PlayArrow)
+        };
+        if ui.add(play).on_hover_text(hover).clicked() {
             let on = !open.playing;
             open.play(on);
         }
         if ui
-            .add(outlined(p, "<"))
+            .add(widgets::icon_button(&t, Icon::ChevronLeft, "<"))
             .on_hover_text("One frame back (Left, on the timeline)")
             .clicked()
         {
             open.step_frame(-1.0);
         }
         if ui
-            .add(outlined(p, ">"))
+            .add(widgets::icon_button(&t, Icon::ChevronRight, ">"))
             .on_hover_text("One frame on (Right, on the timeline)")
             .clicked()
         {
@@ -699,7 +730,7 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
         }
     }
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, p.container_low);
+    painter.rect_filled(rect, 4.0, p.container);
     // the focus shows as a frame, not only a tone
     painter.rect_stroke(
         rect,
@@ -768,7 +799,9 @@ fn track_list(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
     };
     let images = &anim.images;
     heading(ui, &count(open.tracks.len(), "track", "tracks"));
-    let widths = [170.0, 170.0, 120.0, 90.0];
+    // narrower columns in a narrow card, so the last one shows
+    let share = ((ui.available_width() - 40.0) / 550.0).clamp(0.5, 1.0);
+    let widths = [170.0, 170.0, 120.0, 90.0].map(|w| w * share);
     let header = ["Pane or material", "Track", "Curve", "Now"];
     ui.horizontal(|ui| {
         for (w, title) in widths.iter().zip(header) {
@@ -797,7 +830,11 @@ fn track_list(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
                         |ui| {
                             ui.set_width(widths[1]);
                             let label = format!("{} {}", t.code(), t.target());
-                            if ui.selectable_label(open.track == Some(i), label).clicked() {
+                            let chosen_now = open.track == Some(i);
+                            if ui
+                                .add(egui::Button::selectable(chosen_now, label).truncate())
+                                .clicked()
+                            {
                                 chosen = Some(i);
                             }
                         },
@@ -947,17 +984,13 @@ fn header(
                     });
                     // the direction as a shape beside the words
                     if let Some(up) = how {
-                        let c = egui::pos2(response.rect.right() + 7.0, response.rect.center().y);
-                        let (tip, base) = if up { (-4.0, 3.0) } else { (4.0, -3.0) };
-                        ui.painter().add(egui::Shape::convex_polygon(
-                            vec![
-                                c + egui::vec2(0.0, tip),
-                                c + egui::vec2(4.0, base),
-                                c + egui::vec2(-4.0, base),
-                            ],
-                            p.on_surface,
-                            egui::Stroke::NONE,
-                        ));
+                        let at = egui::pos2(response.rect.right() + 9.0, response.rect.center().y);
+                        let icon = if up {
+                            Icon::ArrowDropUp
+                        } else {
+                            Icon::ArrowDropDown
+                        };
+                        widgets::paint_icon(ui.painter(), icon, false, at, 20.0, p.on_surface);
                     }
                     if response.on_hover_text(hover).clicked() {
                         clicked = Some(i);
@@ -986,114 +1019,118 @@ fn tables_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
     let material_widths = [180.0, 240.0, 150.0, 120.0, 60.0, 60.0];
     let (panes, materials) = open.tables();
     let pane_room = (height * 0.6 - 48.0).max(ROW * 3.0);
-    egui::ScrollArea::horizontal()
-        .id_salt("layout-tables")
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            heading(ui, &format!("Panes, {}", panes.len()));
-            if let Some(c) = header(ui, p, "pane", &PANE_COLUMNS, &pane_widths, pane_sort) {
-                sort = Some((false, c));
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("layout-table-panes")
-                .max_height(pane_room)
-                .auto_shrink([false, true])
-                .show_rows(ui, ROW, panes.len(), |ui, range| {
-                    for (index, row) in &panes[range] {
-                        ui.horizontal(|ui| {
-                            let w = pane_widths;
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(w[0], ROW),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.set_width(w[0]);
-                                    ui.spacing_mut().button_padding.x = 0.0;
-                                    if pane_sort.is_none() {
-                                        ui.add_space(row.depth.min(12) as f32 * 8.0);
-                                    }
-                                    let chosen = chosen_pane == Some(*index);
-                                    if ui
-                                        .add(
-                                            egui::Button::selectable(chosen, &row.name)
-                                                .frame_when_inactive(false)
-                                                .truncate(),
-                                        )
-                                        .on_hover_text("Open this pane in the Layout tab")
-                                        .clicked()
-                                    {
-                                        choose = Some(*index);
-                                    }
-                                },
-                            );
-                            cell(ui, w[1], RichText::new(row.kind));
-                            cell(
-                                ui,
-                                w[2],
-                                RichText::new(row.parent.as_deref().unwrap_or("none")),
-                            );
-                            cell(
-                                ui,
-                                w[3],
-                                RichText::new(xy([row.position[0], row.position[1]])),
-                            );
-                            cell(
-                                ui,
-                                w[4],
-                                RichText::new(format!(
-                                    "{} × {}",
-                                    number_text(row.size[0]),
-                                    number_text(row.size[1])
-                                )),
-                            );
-                            cell(ui, w[5], RichText::new(row.alpha.to_string()));
-                            cell(
-                                ui,
-                                w[6],
-                                RichText::new(if row.visible { "yes" } else { "no" }),
-                            );
-                            cell(
-                                ui,
-                                w[7],
-                                RichText::new(row.material.as_deref().unwrap_or("none")),
-                            );
-                        });
-                    }
-                });
-            ui.add_space(8.0);
-            heading(ui, "Materials");
-            if let Some(c) = header(
-                ui,
-                p,
-                "material",
-                &MATERIAL_COLUMNS,
-                &material_widths,
-                material_sort,
-            ) {
-                sort = Some((true, c));
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("layout-table-materials")
-                .max_height(ui.available_height().max(ROW * 3.0))
-                .auto_shrink([false, true])
-                .show_rows(ui, ROW, materials.len(), |ui, range| {
-                    for row in &materials[range] {
-                        ui.horizontal(|ui| {
-                            let w = material_widths;
-                            cell(ui, w[0], RichText::new(&row.name));
-                            let images = if row.textures.is_empty() {
-                                "none".to_string()
-                            } else {
-                                row.textures.join(", ")
-                            };
-                            cell(ui, w[1], RichText::new(images));
-                            swatches(ui, w[2], row.black, &row.colors);
-                            cell(ui, w[3], RichText::new(blend_word(row.blend)));
-                            cell(ui, w[4], RichText::new(row.stages.to_string()));
-                            cell(ui, w[5], RichText::new(row.panes.to_string()));
-                        });
-                    }
-                });
-        });
+    let low = crate::look::of(ui).roles.surface_container_low;
+    let size = egui::vec2(ui.available_width(), height);
+    super::tool_card(ui, low, size, |ui| {
+        egui::ScrollArea::horizontal()
+            .id_salt("layout-tables")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                heading(ui, &format!("Panes, {}", panes.len()));
+                if let Some(c) = header(ui, p, "pane", &PANE_COLUMNS, &pane_widths, pane_sort) {
+                    sort = Some((false, c));
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("layout-table-panes")
+                    .max_height(pane_room)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, ROW, panes.len(), |ui, range| {
+                        for (index, row) in &panes[range] {
+                            ui.horizontal(|ui| {
+                                let w = pane_widths;
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(w[0], ROW),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_width(w[0]);
+                                        ui.spacing_mut().button_padding.x = 0.0;
+                                        if pane_sort.is_none() {
+                                            ui.add_space(row.depth.min(12) as f32 * 8.0);
+                                        }
+                                        let chosen = chosen_pane == Some(*index);
+                                        if ui
+                                            .add(
+                                                egui::Button::selectable(chosen, &row.name)
+                                                    .frame_when_inactive(false)
+                                                    .truncate(),
+                                            )
+                                            .on_hover_text("Open this pane in the Layout tab")
+                                            .clicked()
+                                        {
+                                            choose = Some(*index);
+                                        }
+                                    },
+                                );
+                                cell(ui, w[1], RichText::new(row.kind));
+                                cell(
+                                    ui,
+                                    w[2],
+                                    RichText::new(row.parent.as_deref().unwrap_or("none")),
+                                );
+                                cell(
+                                    ui,
+                                    w[3],
+                                    RichText::new(xy([row.position[0], row.position[1]])),
+                                );
+                                cell(
+                                    ui,
+                                    w[4],
+                                    RichText::new(format!(
+                                        "{} × {}",
+                                        number_text(row.size[0]),
+                                        number_text(row.size[1])
+                                    )),
+                                );
+                                cell(ui, w[5], RichText::new(row.alpha.to_string()));
+                                cell(
+                                    ui,
+                                    w[6],
+                                    RichText::new(if row.visible { "yes" } else { "no" }),
+                                );
+                                cell(
+                                    ui,
+                                    w[7],
+                                    RichText::new(row.material.as_deref().unwrap_or("none")),
+                                );
+                            });
+                        }
+                    });
+                ui.add_space(8.0);
+                heading(ui, "Materials");
+                if let Some(c) = header(
+                    ui,
+                    p,
+                    "material",
+                    &MATERIAL_COLUMNS,
+                    &material_widths,
+                    material_sort,
+                ) {
+                    sort = Some((true, c));
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("layout-table-materials")
+                    .max_height(ui.available_height().max(ROW * 3.0))
+                    .auto_shrink([false, true])
+                    .show_rows(ui, ROW, materials.len(), |ui, range| {
+                        for row in &materials[range] {
+                            ui.horizontal(|ui| {
+                                let w = material_widths;
+                                cell(ui, w[0], RichText::new(&row.name));
+                                let images = if row.textures.is_empty() {
+                                    "none".to_string()
+                                } else {
+                                    row.textures.join(", ")
+                                };
+                                cell(ui, w[1], RichText::new(images));
+                                swatches(ui, w[2], row.black, &row.colors);
+                                cell(ui, w[3], RichText::new(blend_word(row.blend)));
+                                cell(ui, w[4], RichText::new(row.stages.to_string()));
+                                cell(ui, w[5], RichText::new(row.panes.to_string()));
+                            });
+                        }
+                    });
+            });
+    });
     if let Some(index) = choose {
         open.pane = Some(index);
         open.tab = Tab::Layout;
@@ -1152,9 +1189,14 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
     let Some(file) = open.file.take() else {
         return;
     };
+    let r = crate::look::of(ui).roles;
     let width = ui.available_width();
-    ui.horizontal_top(|ui| {
-        column(ui, (width * 0.45).max(260.0), height, |ui| {
+    let cards = [
+        (r.surface_container_low, (width * 0.45).max(260.0)),
+        (r.surface_container, 0.0),
+    ];
+    super::columns(ui, height, cards, |ui, column| {
+        if column == 0 {
             heading(ui, "Archive members");
             match &file.members {
                 Ok(members) => {
@@ -1196,12 +1238,9 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                     (s.name.as_str(), s.offset, s.size)
                 },
             );
-        });
-        super::rule(ui);
-        column(ui, ui.available_width(), height, |ui| {
+        } else {
             egui::ScrollArea::vertical()
                 .id_salt("layout-file-side")
-                .max_height(height)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     heading(ui, "Writing back");
@@ -1240,7 +1279,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                     heading(ui, "Bytes, start of the layout");
                     hex_lines(ui, &open.bytes, 16, 8);
                 });
-        });
+        }
     });
     open.file = Some(file);
     if show {
@@ -1393,8 +1432,9 @@ fn layout_facts(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) -> (bool, bool)
         });
     }
     ui.add_space(6.0);
+    let t = crate::look::of(ui);
     let again = ui
-        .add(outlined(p, "Read again"))
+        .add(widgets::tonal(&t, "Read again").icon(Icon::Refresh))
         .on_hover_text("Read the file again: changed images show on the layout")
         .clicked();
     (again, show)
@@ -1998,7 +2038,7 @@ mod tests {
 
     const DEMO: &str = "0000/romfs/Layout/title.arc";
 
-    /// The four tabs at 1440 × 900 dark, a synthetic layout, to `$CITRUSTOOL_PNG_DIR` (needs a
+    /// The four tabs in both themes, a synthetic layout, to `$CITRUSTOOL_PNG_DIR` (needs a
     /// GPU; run by hand with `-- --ignored`).
     #[test]
     #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
@@ -2007,51 +2047,41 @@ mod tests {
         let f = fixture();
         with_layouts(&f);
         with_demo(&f);
-        for (tab, png) in [
-            (Tab::Layout, "layout"),
-            (Tab::Animations, "animations"),
-            (Tab::Tables, "tables"),
-            (Tab::File, "file"),
-        ] {
-            let mut state = state_at(&f, "project/");
-            state.theme = egui::ThemePreference::Dark;
-            state.sync_form();
-            state.open_files(Some(DEMO.into()));
-            state.tick();
-            state
-                .expert_views
-                .insert(citrustool::front::path::View::Layout);
-            let mut h = egui_kittest::Harness::builder()
-                .with_size(egui::vec2(1440.0, 900.0))
-                .wgpu()
-                .with_accessibility_check(false)
-                .with_context_setup(|ctx| {
-                    crate::theme::install_fonts(ctx, false);
-                    crate::theme::install_style(ctx, egui::ThemePreference::Dark);
-                })
-                .build_ui_state(
-                    |ui, state: &mut GuiState| super::super::draw(ui, state),
-                    state,
-                );
-            h.run();
-            {
-                let p = pane(&mut h);
-                p.choose_anim(Some(0));
-                let open = p.open.as_mut().unwrap();
-                open.tab = tab;
-                open.pane = Some(3);
-                open.outlines = true;
-                open.track = Some(0);
-                open.set_frame(24.0);
-                if tab == Tab::Tables {
-                    open.sort_by(false, 0);
+        for (look, theme, seed, size) in super::super::tests::looks() {
+            for (tab, png) in [
+                (Tab::Layout, "layout"),
+                (Tab::Animations, "animations"),
+                (Tab::Tables, "tables"),
+                (Tab::File, "file"),
+            ] {
+                let mut state = state_at(&f, "project/");
+                state.sync_form();
+                state.open_files(Some(DEMO.into()));
+                state.tick();
+                state
+                    .expert_views
+                    .insert(citrustool::front::path::View::Layout);
+                let mut h = super::super::tests::gpu_sized(state, theme, seed, size);
+                h.run_steps(8);
+                {
+                    let p = pane(&mut h);
+                    p.choose_anim(Some(0));
+                    let open = p.open.as_mut().unwrap();
+                    open.tab = tab;
+                    open.pane = Some(3);
+                    open.outlines = true;
+                    open.track = Some(0);
+                    open.set_frame(24.0);
+                    if tab == Tab::Tables {
+                        open.sort_by(false, 0);
+                    }
                 }
+                h.run_steps(8);
+                h.render()
+                    .unwrap()
+                    .save(dir.join(format!("{look}layout-{png}.png")))
+                    .unwrap();
             }
-            h.run();
-            h.render()
-                .unwrap()
-                .save(dir.join(format!("stage5-layout-{png}.png")))
-                .unwrap();
         }
     }
 }
