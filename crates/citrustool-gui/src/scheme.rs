@@ -28,7 +28,9 @@ pub enum Pal {
     Error,
     Success,
     Warning,
-    /// The model tag's own tint, a custom colour like the status colours.
+    /// The audio tag's tint: the seed's hue turned by 180 degrees.
+    Audio,
+    /// The model tag's tint: the seed's hue turned by 270 degrees.
     Model,
 }
 
@@ -43,8 +45,11 @@ pub struct Roles {
     pub on_secondary_container: Color32,
     pub tertiary_container: Color32,
     pub on_tertiary_container: Color32,
-    /// The model tag's container: a fixed green harmonised to the seed, so the four kind tags
-    /// differ.
+    /// The kind tags' own containers, turned around the seed's hue so the four tags (text on the
+    /// primary container, texture on the tertiary at 60 degrees) stay apart: audio at 180 degrees,
+    /// model at 270.
+    pub audio_container: Color32,
+    pub on_audio_container: Color32,
     pub model_container: Color32,
     pub on_model_container: Color32,
     pub surface: Color32,
@@ -72,15 +77,17 @@ pub struct Roles {
 /// chroma raised to at least 48, as M3 does for custom colours.
 pub const SUCCESS_SOURCE: Color32 = Color32::from_rgb(0x2F, 0x6B, 0x34);
 pub const WARNING_SOURCE: Color32 = Color32::from_rgb(0x7A, 0x53, 0x00);
-/// The colour the model tag's container starts from: Graphite citrus' model tag ink, harmonised
-/// to the seed like the status colours.
-pub const MODEL_SOURCE: Color32 = Color32::from_rgb(0x23, 0x52, 0x32);
 
 /// HCT chroma per palette; the seed's own chroma is ignored (as in Material's tonal spot).
 const PRIMARY_CHROMA: f64 = 29.0;
 const SECONDARY_CHROMA: f64 = 16.0;
 const TERTIARY_CHROMA: f64 = 12.0;
 const TERTIARY_HUE_SHIFT: f64 = 60.0;
+/// The audio and model tags' palettes: their chroma and their turn from the seed's hue. More
+/// chroma no longer moves the closest two tags apart (text and texture decide it from here on).
+const TAG_CHROMA: f64 = 16.0;
+const AUDIO_HUE_SHIFT: f64 = 180.0;
+const MODEL_HUE_SHIFT: f64 = 270.0;
 const NEUTRAL_CHROMA: f64 = 6.0;
 const NEUTRAL_VARIANT_CHROMA: f64 = 8.0;
 /// Material 3's standard error palette.
@@ -115,7 +122,8 @@ fn palette(seed: Color32, pal: Pal) -> TonalPalette {
         Pal::Error => TonalPalette::of(ERROR_HUE, ERROR_CHROMA),
         Pal::Success => custom(SUCCESS_SOURCE),
         Pal::Warning => custom(WARNING_SOURCE),
-        Pal::Model => custom(MODEL_SOURCE),
+        Pal::Audio => TonalPalette::of((hue + AUDIO_HUE_SHIFT).rem_euclid(360.0), TAG_CHROMA),
+        Pal::Model => TonalPalette::of((hue + MODEL_HUE_SHIFT).rem_euclid(360.0), TAG_CHROMA),
     }
 }
 
@@ -178,7 +186,7 @@ const SURFACES: [&str; 6] = [
 ];
 
 /// The background roles: (role, palette, light tone, dark tone). They never move.
-const BACKGROUNDS: [(&str, Pal, u8, u8); 12] = [
+const BACKGROUNDS: [(&str, Pal, u8, u8); 13] = [
     ("surface", Pal::Neutral, 98, 6),
     ("surface_container_lowest", Pal::Neutral, 100, 4),
     ("surface_container_low", Pal::Neutral, 96, 10),
@@ -188,6 +196,7 @@ const BACKGROUNDS: [(&str, Pal, u8, u8); 12] = [
     ("primary_container", Pal::Primary, 85, 25),
     ("secondary_container", Pal::Secondary, 90, 30),
     ("tertiary_container", Pal::Tertiary, 88, 22),
+    ("audio_container", Pal::Audio, 90, 30),
     ("model_container", Pal::Model, 90, 30),
     ("error_container", Pal::Error, 90, 30),
     ("outline_variant", Pal::NeutralVariant, 80, 30),
@@ -195,7 +204,7 @@ const BACKGROUNDS: [(&str, Pal, u8, u8); 12] = [
 
 /// The foreground roles in fitting order, fills before what is drawn on them:
 /// (role, palette, light tone, dark tone, drawn on, minimum contrast).
-const FOREGROUNDS: [(&str, Pal, u8, u8, On, f64); 16] = [
+const FOREGROUNDS: [(&str, Pal, u8, u8, On, f64); 17] = [
     ("on_surface", Pal::Neutral, 10, 90, On::Surfaces, AA_TEXT),
     (
         "on_surface_variant",
@@ -244,6 +253,14 @@ const FOREGROUNDS: [(&str, Pal, u8, u8, On, f64); 16] = [
         10,
         85,
         On::Container("tertiary_container"),
+        AA_TEXT,
+    ),
+    (
+        "on_audio_container",
+        Pal::Audio,
+        10,
+        90,
+        On::Container("audio_container"),
         AA_TEXT,
     ),
     (
@@ -363,6 +380,8 @@ fn plan(seed: Color32, dark: bool) -> Plan {
         on_secondary_container: get("on_secondary_container"),
         tertiary_container: get("tertiary_container"),
         on_tertiary_container: get("on_tertiary_container"),
+        audio_container: get("audio_container"),
+        on_audio_container: get("on_audio_container"),
         model_container: get("model_container"),
         on_model_container: get("on_model_container"),
         surface: get("surface"),
@@ -446,7 +465,7 @@ mod tests {
     }
 
     /// Every role by name, written out field by field.
-    fn named(r: &Roles) -> [(&'static str, Color32); 28] {
+    fn named(r: &Roles) -> [(&'static str, Color32); 30] {
         [
             ("primary", r.primary),
             ("on_primary", r.on_primary),
@@ -456,6 +475,8 @@ mod tests {
             ("on_secondary_container", r.on_secondary_container),
             ("tertiary_container", r.tertiary_container),
             ("on_tertiary_container", r.on_tertiary_container),
+            ("audio_container", r.audio_container),
+            ("on_audio_container", r.on_audio_container),
             ("model_container", r.model_container),
             ("on_model_container", r.on_model_container),
             ("surface", r.surface),
@@ -493,6 +514,7 @@ mod tests {
             ("primary_container", Primary, 85, 25),
             ("secondary_container", Secondary, 90, 30),
             ("tertiary_container", Tertiary, 88, 22),
+            ("audio_container", Audio, 90, 30),
             ("model_container", Model, 90, 30),
             ("error_container", Error, 90, 30),
             ("outline_variant", NeutralVariant, 80, 30),
@@ -503,6 +525,7 @@ mod tests {
             ("on_primary_container", Primary, 10, 90),
             ("on_secondary_container", Secondary, 10, 90),
             ("on_tertiary_container", Tertiary, 10, 85),
+            ("on_audio_container", Audio, 10, 90),
             ("on_model_container", Model, 10, 90),
             ("on_surface", Neutral, 10, 90),
             ("on_surface_variant", NeutralVariant, 30, 80),
@@ -517,7 +540,7 @@ mod tests {
         ];
         assert_eq!(
             backgrounds.len() + foregrounds.len(),
-            28,
+            30,
             "every role is pinned"
         );
         for (name, s) in SEEDS {
@@ -545,19 +568,30 @@ mod tests {
     }
 
     #[test]
-    fn custom_palettes_are_m3_custom_colours() {
+    fn status_palettes_are_m3_custom_colours() {
         // M3 custom colours take the harmonised colour's hue with at least chroma 48
         // (`CorePalette.of`, palette a1).
         for (name, s) in SEEDS {
             for (pal, source) in [
                 (Pal::Success, SUCCESS_SOURCE),
                 (Pal::Warning, WARNING_SOURCE),
-                (Pal::Model, MODEL_SOURCE),
             ] {
                 let h = Hct::new(harmonize(argb(source), argb(s)));
                 let p = palette(s, pal);
                 assert_eq!(p.hue(), h.get_hue(), "{name} {pal:?}");
                 assert_eq!(p.chroma(), h.get_chroma().max(48.0), "{name} {pal:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_tag_palettes_turn_with_the_seed() {
+        for (name, s) in SEEDS {
+            let hue = Hct::new(argb(s)).get_hue();
+            for (pal, shift) in [(Pal::Audio, 180.0), (Pal::Model, 270.0)] {
+                let p = palette(s, pal);
+                assert_eq!(p.hue(), (hue + shift).rem_euclid(360.0), "{name} {pal:?}");
+                assert_eq!(p.chroma(), TAG_CHROMA, "{name} {pal:?}");
             }
         }
     }
@@ -584,8 +618,8 @@ mod tests {
                     .map(move |b| (f, get(f), b, get(b), min))
             })
             .collect();
-        // 4 on-fill roles × 1, 5 on-container roles × 7, 7 roles over the 6 surfaces
-        assert_eq!(out.len(), 4 + 5 * 7 + 7 * 6);
+        // 4 on-fill roles × 1, 6 on-container roles × 7, 7 roles over the 6 surfaces
+        assert_eq!(out.len(), 4 + 6 * 7 + 7 * 6);
         out
     }
 

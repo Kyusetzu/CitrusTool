@@ -40,10 +40,10 @@ pub struct Palette {
     /// The tag of a file CitrusTool can edit as textures: the tertiary container.
     pub texture_tag: Color32,
     pub on_texture_tag: Color32,
-    /// The tag of a file CitrusTool can edit as audio: the secondary container.
+    /// The tag of a file CitrusTool can edit as audio: the audio container (seed hue + 180).
     pub audio_tag: Color32,
     pub on_audio_tag: Color32,
-    /// The tag of a model: its own container, a green harmonised to the seed.
+    /// The tag of a model: the model container (seed hue + 270).
     pub model_tag: Color32,
     pub on_model_tag: Color32,
 }
@@ -81,8 +81,8 @@ pub fn palette_of(t: &Tokens) -> Palette {
         on_text_tag: r.on_primary_container,
         texture_tag: r.tertiary_container,
         on_texture_tag: r.on_tertiary_container,
-        audio_tag: r.secondary_container,
-        on_audio_tag: r.on_secondary_container,
+        audio_tag: r.audio_container,
+        on_audio_tag: r.on_audio_container,
         model_tag: r.model_container,
         on_model_tag: r.on_model_container,
     }
@@ -706,7 +706,7 @@ mod tests {
             let r = crate::look::tokens(seed, theme).roles;
             let m = palette(seed, theme).mark_colours();
             assert_eq!(m.playhead, r.on_surface);
-            assert_eq!(m.loop_edge, r.on_secondary_container);
+            assert_eq!(m.loop_edge, r.on_audio_container);
             assert_eq!((m.focus, m.selection), (r.primary, r.primary));
             assert_eq!(m.keys, r.on_surface_variant);
             assert_eq!(m.frame, r.success);
@@ -825,8 +825,8 @@ mod tests {
             );
             assert_eq!([p.primary, p.on_primary], [r.primary, r.on_primary]);
             assert_eq!([p.error, p.warn, p.ok], [r.error, r.warning, r.success]);
-            // the tags are the tinted containers: text primary, texture tertiary, audio
-            // secondary, model its own harmonised custom container
+            // the tags are tinted containers around the seed's hue: text the primary container,
+            // texture the tertiary (+60), audio +180 and model +270
             assert_eq!(
                 [p.text_tag, p.on_text_tag],
                 [r.primary_container, r.on_primary_container]
@@ -841,22 +841,169 @@ mod tests {
             );
             assert_eq!(
                 [p.audio_tag, p.on_audio_tag],
-                [r.secondary_container, r.on_secondary_container]
+                [r.audio_container, r.on_audio_container]
             );
         }
     }
 
+    /// CIELAB (D65) of an sRGB colour.
+    fn lab(c: Color32) -> [f64; 3] {
+        let lin = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.040_45 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let (r, g, b) = (lin(c.r()), lin(c.g()), lin(c.b()));
+        let x = (0.412_456_4 * r + 0.357_576_1 * g + 0.180_437_5 * b) / 0.950_47;
+        let y = 0.212_672_9 * r + 0.715_152_2 * g + 0.072_175 * b;
+        let z = (0.019_333_9 * r + 0.119_192 * g + 0.950_304_1 * b) / 1.088_83;
+        let f = |t: f64| {
+            if t > 216.0 / 24389.0 {
+                t.cbrt()
+            } else {
+                (24389.0 / 27.0 * t + 16.0) / 116.0
+            }
+        };
+        let (fx, fy, fz) = (f(x), f(y), f(z));
+        [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    }
+
+    /// The CIEDE2000 colour difference of two colours.
+    fn delta_e2000(c1: Color32, c2: Color32) -> f64 {
+        delta_e2000_lab(lab(c1), lab(c2))
+    }
+
+    /// The CIEDE2000 difference of two Lab colours.
+    fn delta_e2000_lab([l1, a1, b1]: [f64; 3], [l2, a2, b2]: [f64; 3]) -> f64 {
+        use std::f64::consts::PI;
+        let deg = |r: f64| r * 180.0 / PI;
+        let rad = |d: f64| d * PI / 180.0;
+        let c_bar = (a1.hypot(b1) + a2.hypot(b2)) / 2.0;
+        let g = 0.5 * (1.0 - (c_bar.powi(7) / (c_bar.powi(7) + 25f64.powi(7))).sqrt());
+        let (a1p, a2p) = ((1.0 + g) * a1, (1.0 + g) * a2);
+        let (c1p, c2p) = (a1p.hypot(b1), a2p.hypot(b2));
+        let hue = |b: f64, a: f64| {
+            if a == 0.0 && b == 0.0 {
+                0.0
+            } else {
+                deg(b.atan2(a)).rem_euclid(360.0)
+            }
+        };
+        let (h1p, h2p) = (hue(b1, a1p), hue(b2, a2p));
+        let dl = l2 - l1;
+        let dc = c2p - c1p;
+        let dh = if c1p * c2p == 0.0 {
+            0.0
+        } else if (h2p - h1p).abs() <= 180.0 {
+            h2p - h1p
+        } else if h2p - h1p > 180.0 {
+            h2p - h1p - 360.0
+        } else {
+            h2p - h1p + 360.0
+        };
+        let dh_big = 2.0 * (c1p * c2p).sqrt() * rad(dh / 2.0).sin();
+        let l_bar = (l1 + l2) / 2.0;
+        let c_bar_p = (c1p + c2p) / 2.0;
+        let h_bar = if c1p * c2p == 0.0 {
+            h1p + h2p
+        } else if (h1p - h2p).abs() <= 180.0 {
+            (h1p + h2p) / 2.0
+        } else if h1p + h2p < 360.0 {
+            (h1p + h2p + 360.0) / 2.0
+        } else {
+            (h1p + h2p - 360.0) / 2.0
+        };
+        let t = 1.0 - 0.17 * rad(h_bar - 30.0).cos()
+            + 0.24 * rad(2.0 * h_bar).cos()
+            + 0.32 * rad(3.0 * h_bar + 6.0).cos()
+            - 0.20 * rad(4.0 * h_bar - 63.0).cos();
+        let d_theta = 30.0 * (-((h_bar - 275.0) / 25.0).powi(2)).exp();
+        let rc = 2.0 * (c_bar_p.powi(7) / (c_bar_p.powi(7) + 25f64.powi(7))).sqrt();
+        let sl = 1.0 + 0.015 * (l_bar - 50.0).powi(2) / (20.0 + (l_bar - 50.0).powi(2)).sqrt();
+        let sc = 1.0 + 0.045 * c_bar_p;
+        let sh = 1.0 + 0.015 * c_bar_p * t;
+        let rt = -rad(2.0 * d_theta).sin() * rc;
+        ((dl / sl).powi(2)
+            + (dc / sc).powi(2)
+            + (dh_big / sh).powi(2)
+            + rt * (dc / sc) * (dh_big / sh))
+            .sqrt()
+    }
+
+    #[test]
+    fn delta_e2000_matches_sharma() {
+        // pairs from Sharma, Wu and Dalal's CIEDE2000 test data, given in Lab
+        let cases = [
+            ([50.0, 2.6772, -79.7751], [50.0, 0.0, -82.7485], 2.0425),
+            ([50.0, -1.3802, -84.2814], [50.0, 0.0, -82.7485], 1.0),
+            ([50.0, 2.5, 0.0], [73.0, 25.0, -18.0], 27.1492),
+            (
+                [60.2574, -34.0099, 36.2677],
+                [60.4626, -34.1751, 39.4387],
+                1.2644,
+            ),
+            (
+                [22.7233, 20.0904, -46.6940],
+                [23.0331, 14.9730, -42.5619],
+                2.0373,
+            ),
+        ];
+        for (a, b, want) in cases {
+            let got = delta_e2000_lab(a, b);
+            assert!((got - want).abs() < 1e-3, "{a:?} {b:?}: {got} not {want}");
+        }
+        assert!(delta_e2000(Color32::WHITE, Color32::WHITE).abs() < 1e-9);
+    }
+
+    /// The four kind tags' fills of `p`, named.
+    fn tags(p: &Palette) -> [(&'static str, Color32); 4] {
+        [
+            ("text", p.text_tag),
+            ("texture", p.texture_tag),
+            ("audio", p.audio_tag),
+            ("model", p.model_tag),
+        ]
+    }
+
     #[test]
     fn the_four_kind_tags_differ() {
+        // the tags sit at the seed's hue, +60, +180 and +270: every two at least 30 degrees
+        // apart in HCT hue and 10 apart in CIEDE2000, each visibly coloured (chroma 8 or more)
+        let hct = |c: Color32| {
+            material_colors::hct::Hct::new(material_colors::color::Argb::new(
+                255,
+                c.r(),
+                c.g(),
+                c.b(),
+            ))
+        };
+        let mut close = Vec::new();
         for (name, seed, theme) in every_scheme() {
-            let p = palette(seed, theme);
-            let tags = [p.text_tag, p.texture_tag, p.audio_tag, p.model_tag];
-            for (i, a) in tags.iter().enumerate() {
-                for b in &tags[i + 1..] {
-                    assert_ne!(a, b, "{name} {theme:?}: two tags share {a:?}");
+            let tags = tags(&palette(seed, theme));
+            for (a, ca) in tags {
+                let chroma = hct(ca).get_chroma();
+                if chroma < 8.0 {
+                    close.push(format!("{name} {theme:?}: {a} chroma {chroma:.1}"));
+                }
+            }
+            for (i, (a, ca)) in tags.iter().enumerate() {
+                for (b, cb) in &tags[i + 1..] {
+                    let d = (hct(*ca).get_hue() - hct(*cb).get_hue()).rem_euclid(360.0);
+                    let d = d.min(360.0 - d);
+                    if d < 30.0 {
+                        close.push(format!("{name} {theme:?}: {a}/{b} hue {d:.1}"));
+                    }
+                    let e = delta_e2000(*ca, *cb);
+                    if e < 10.0 {
+                        close.push(format!("{name} {theme:?}: {a}/{b} CIEDE2000 {e:.1}"));
+                    }
                 }
             }
         }
+        assert!(close.is_empty(), "{close:#?}");
     }
 
     #[test]
