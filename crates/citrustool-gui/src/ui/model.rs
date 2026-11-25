@@ -320,12 +320,17 @@ fn speed_select(ui: &mut Ui, player: &mut crate::model::Player) {
 pub(super) fn play_controls(ui: &mut Ui, player: &mut crate::model::Player, speed: bool) {
     let t = crate::look::of(ui);
     ui.horizontal_wrapped(|ui| {
-        let play = if player.running {
-            widgets::tonal(&t, "Pause").icon(Icon::Pause)
+        // one row high and centred, whatever of it is a chip or a button
+        ui.spacing_mut().interact_size.y = t.size.button;
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let (icon, word) = if player.running {
+            (Icon::Pause, "Pause")
         } else {
-            widgets::tonal(&t, "Play").icon(Icon::PlayArrow)
+            (Icon::PlayArrow, "Play")
         };
-        if ui.add(play).clicked() {
+        let play = widgets::icon_button(&t, icon, word)
+            .on_container(t.roles.secondary_container, t.roles.on_secondary_container);
+        if ui.add(play).on_hover_text(word).clicked() {
             toggle_play(player);
         }
         let whole = player.frame.floor();
@@ -346,7 +351,9 @@ pub(super) fn play_controls(ui: &mut Ui, player: &mut crate::model::Player, spee
             player.frame = (whole + 1.0).min(player.frames);
         }
         let frames = player.frames;
-        if slider(ui, "Frame", &mut player.frame, 0.0..=frames) {
+        if slider_of(ui, "Frame", &mut player.frame, 0.0..=frames, |s| {
+            s.width(FRAMES)
+        }) {
             player.running = false;
         }
         if speed {
@@ -387,22 +394,29 @@ pub(super) fn slider_of(
         egui::TextStyle::Body.resolve(ui.style()),
         f32::INFINITY,
     );
-    let size = egui::vec2(name.size().x + RAIL + 76.0, t.size.chip);
-    ui.allocate_ui(size, |ui| {
-        ui.horizontal(|ui| {
-            let name = ui.label(label);
-            with(widgets::Slider::new(&t, range, label).width(RAIL).dense())
-                .show_with_value(ui, value)
-                .labelled_by(name.id)
-                .changed()
-        })
-        .inner
+    let slider = with(widgets::Slider::new(&t, range, label).width(RAIL).dense());
+    let size = egui::vec2(
+        name.size().x + slider.track() + NUMBER + 2.0 * ui.spacing().item_spacing.x,
+        ui.spacing().interact_size.y.max(t.size.chip),
+    );
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.set_min_height(size.y);
+        let name = ui.label(label);
+        slider
+            .show_with_value(ui, value)
+            .labelled_by(name.id)
+            .changed()
     })
     .inner
 }
 
-/// A [`slider`]'s track.
+/// The room of the number after a [`slider`].
+const NUMBER: f32 = 52.0;
+
+/// A [`slider`]'s track, and the one of the expert's frames.
 const RAIL: f32 = 100.0;
+const FRAMES: f32 = 72.0;
 
 pub(super) fn bytes(pixels: &[[u8; 4]]) -> &[u8] {
     pixels.as_flattened()
@@ -547,7 +561,7 @@ pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: 
                 program_choice = Some(program);
             }
         }
-        widgets::info_card(
+        widgets::warning_card(
             ui,
             &t,
             "It keeps its length. A wrong value can crash the game: only a run shows.",
@@ -727,7 +741,7 @@ fn emitters_of(
             im.format.name()
         ));
     }
-    widgets::info_card(
+    widgets::warning_card(
         ui,
         t,
         "What the words mean is not known. A wrong value can crash the game.",
@@ -1121,7 +1135,7 @@ fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
     let top = ui.cursor().top();
     let dark = crate::look::picture_tokens(ui);
     if let Some(open) = pane.open.as_mut() {
-        hint(ui, &dark, rect, &open.settings);
+        hint(ui, &dark, rect, &open.still_settings());
         if info.is_some() {
             playback(ui, &dark, rect, &mut open.player);
         }
@@ -1198,7 +1212,15 @@ const BELOW: f32 = 56.0;
 /// The play bar's height, its gap to the view's edges and its corners.
 const BAR: f32 = 64.0;
 const BAR_GAP: f32 = 12.0;
-const BAR_CORNER: u8 = 20;
+const BAR_CORNER: u8 = crate::look::RADIUS.play;
+
+/// Whether `shape` is the play bar, which is dark in both themes.
+#[cfg(test)]
+pub(super) fn is_play_bar(shape: &egui::epaint::RectShape) -> bool {
+    shape.rect.height() == BAR
+        && shape.rect.width() > 2.0 * BAR
+        && shape.corner_radius == egui::CornerRadius::same(BAR_CORNER)
+}
 
 /// The dark bar over the foot of the `view`: play or pause, the frames as a slider, "n / N", Loop
 /// and Slow.
@@ -1216,8 +1238,8 @@ fn playback(
         ui.scope_id().with("model-play-bar"),
         Sense::CLICK | Sense::DRAG,
     );
-    let fill = dark.roles.surface_container_highest.gamma_multiply(0.92);
-    ui.painter().rect_filled(bar, BAR_CORNER, fill);
+    ui.painter()
+        .rect_filled(bar, BAR_CORNER, dark.roles.surface_container_high);
     let layout = egui::Layout::left_to_right(egui::Align::Center);
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -1395,18 +1417,14 @@ fn hint(
 }
 
 /// The plate under the hint, if the picture's background needs one: none where the hint reads on
-/// every pixel of the background the view draws (its own ground among them), else an opaque plate
+/// every pixel of the background drawn (the Dark one among them), else an opaque plate
 /// in that ground. What is transparent shows the ground.
 fn hint_plate(
     settings: &citrustool_model::render::Settings,
     dark: &crate::look::Tokens,
 ) -> Option<Color32> {
     let ground = dark.roles.surface;
-    let shown = citrustool_model::render::Settings {
-        background: crate::model::on_screen(settings, ground),
-        ..settings.clone()
-    };
-    let image = citrustool_model::render::background_image(&shown, HINT_PROBE, HINT_PROBE);
+    let image = citrustool_model::render::background_image(settings, HINT_PROBE, HINT_PROBE);
     let reads = image.pixels.iter().all(|&[r, g, b, a]| {
         let under = if a == 0 {
             ground
@@ -1440,8 +1458,14 @@ pub(super) mod tests {
         for (_, seed) in crate::scheme::SEEDS {
             let dark = crate::look::tokens(seed, eframe::egui::Theme::Dark);
             let (ink, ground) = (dark.roles.on_surface_variant, dark.roles.surface);
+            let default = Settings {
+                background: Background::Solid(
+                    [ground.r(), ground.g(), ground.b()].map(|v| f32::from(v) / 255.0),
+                ),
+                ..Settings::default()
+            };
             assert_eq!(
-                super::hint_plate(&Settings::default(), &dark),
+                super::hint_plate(&default, &dark),
                 None,
                 "the default stays"
             );
@@ -1455,12 +1479,7 @@ pub(super) mod tests {
                         gamma,
                         ..Settings::default()
                     };
-                    // the background as the view draws it
-                    let shown = Settings {
-                        background: crate::model::on_screen(&settings, ground),
-                        ..settings.clone()
-                    };
-                    let image = background_image(&shown, super::HINT_PROBE, super::HINT_PROBE);
+                    let image = background_image(&settings, super::HINT_PROBE, super::HINT_PROBE);
                     let reads = image.pixels.iter().all(|[r, g, b, a]| {
                         let under = match a {
                             0 => ground,
@@ -1853,9 +1872,27 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_frame_bar_has_a_tick_at_each_end() {
-        assert_eq!(super::TICKS, 10);
-        assert_eq!((0..=super::TICKS).filter(|t| t % 5 == 0).count(), 3);
+    fn the_frame_slider_has_a_dot_at_each_tick_but_under_the_handle() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        choose_wave(&mut h);
+        let pane = &mut h.state_mut().model_panes[0];
+        pane.open.as_mut().unwrap().player.frame = 5.0;
+        h.run();
+        let slider = h.get_by_role_and_label(Role::Slider, "Frame").rect();
+        let dots: Vec<f32> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                eframe::egui::Shape::Circle(c) if c.radius == 2.0 => Some(c.center.x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dots.len(), super::TICKS, "eleven but the middle one");
+        assert!((dots[0] - slider.left()).abs() < 6.0);
+        assert!((dots[dots.len() - 1] - slider.right()).abs() < 6.0);
+        assert!(dots.iter().all(|x| (x - slider.center().x).abs() > 9.0));
     }
 
     #[test]
@@ -2103,10 +2140,11 @@ pub(super) mod tests {
         h.run();
         let (a, b) = (corner(&h), dark(&h).surface);
         assert!(a.r().abs_diff(b.r()) <= 1 && a.g().abs_diff(b.g()) <= 1);
-        // what is saved keeps the renderer's own background
+        // a saved picture has the same ground; the renderer's default stays
         let open = h.state().model_panes[0].open.as_ref().unwrap();
-        assert_eq!(open.settings.background, Background::Gradient);
-        assert_eq!(open.still_settings().background, Background::Gradient);
+        let still = open.still_settings();
+        let shown = &open.asked.as_ref().unwrap().1;
+        assert_eq!(still.background, shown.background);
         assert_eq!(
             citrustool_model::render::Settings::default().background,
             Background::Gradient
@@ -2124,6 +2162,14 @@ pub(super) mod tests {
         assert!(view.contains_rect(play));
         let bar = h.get_by_role_and_label(Role::Slider, "Frame").rect();
         assert!(view.contains_rect(bar));
+        // opaque, so it reads over any model
+        let ground = dark(&h).surface_container_high;
+        let drawn = super::super::tests::painted_rects(&h.output().shapes);
+        assert!(
+            drawn
+                .iter()
+                .any(|(r, c)| *c == ground && r.contains_rect(play) && r.contains_rect(bar))
+        );
         let camera = |h: &H| h.state().model_panes[0].open.as_ref().unwrap().camera;
         let before = camera(&h);
         for (from, to) in [

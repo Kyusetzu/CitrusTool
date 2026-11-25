@@ -372,7 +372,11 @@ pub fn filter_chip<'t>(t: &'t Tokens, label: &str, selected: bool) -> Button<'t>
 pub fn play_button(ui: &mut Ui, t: &Tokens, playing: bool, size: f32) -> Response {
     let (r, corner) = (
         &t.roles,
-        CornerRadius::same((size * 0.3).round().min(20.0) as u8),
+        CornerRadius::same(if size < t.size.play {
+            t.radius.large_action
+        } else {
+            t.radius.play
+        }),
     );
     let enabled = ui.is_enabled();
     let (rect, response) =
@@ -805,6 +809,11 @@ impl<'t> Slider<'t> {
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
         self
+    }
+
+    /// The track's width, where it is set.
+    pub fn track(&self) -> f32 {
+        self.width.unwrap_or_default()
     }
 
     /// As high as a chip, for a row of chips or an inspector.
@@ -1457,6 +1466,31 @@ pub fn info_card(ui: &mut Ui, t: &Tokens, text: &str) -> Response {
                 font,
                 text,
             )
+        })
+        .inner
+}
+
+/// A note on a risk: the warning symbol and the word in the warning tone over `text`, in an
+/// outline of that tone.
+pub fn warning_card(ui: &mut Ui, t: &Tokens, text: &str) -> Response {
+    let r = &t.roles;
+    Frame::new()
+        .fill(r.surface_container_high)
+        .stroke(Stroke::new(1.0, r.warning))
+        .corner_radius(t.radius.card)
+        .inner_margin(Margin::symmetric(16, 8))
+        .show(ui, |ui| {
+            let title = t.type_scale.title_small.font();
+            // one line high, so the word and the text share it
+            let line = ui.fonts_mut(|f| f.row_height(&title));
+            ui.spacing_mut().interact_size.y = line;
+            ui.horizontal_wrapped(|ui| {
+                icon_text(ui, (Icon::Warning, ROW_ICON), r.warning, title, "Warning");
+                let font = t.type_scale.body_medium.font();
+                let text = egui::RichText::new(text).font(font).color(r.on_surface);
+                ui.add(egui::Label::new(text).wrap())
+            })
+            .inner
         })
         .inner
 }

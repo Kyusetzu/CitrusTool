@@ -295,7 +295,7 @@ fn simple(
     if !shown {
         let room = ui.available_height();
         eframe::egui::ScrollArea::vertical()
-            .id_salt("file-details")
+            .id_salt(("file-details", node.as_ref().map(|n| &n.path)))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // the scroll bar lies beside the content

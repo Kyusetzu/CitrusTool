@@ -28,6 +28,8 @@ pub struct Radius {
     pub card: u8,
     /// The large action of a step.
     pub large_action: u8,
+    /// The large play button, and the bar a player floats in.
+    pub play: u8,
     /// Chips, the kind tag and small marks.
     pub chip: u8,
     /// Dialogs and sheets.
@@ -47,6 +49,8 @@ pub struct Size {
     pub button: f32,
     /// The large action of a step.
     pub large_action: f32,
+    /// The large play button of a player.
+    pub play: f32,
     pub chip: f32,
     pub search: f32,
     /// A two-line list row (headline and supporting text), as the mockup's library rows.
@@ -120,6 +124,7 @@ pub const RADIUS: Radius = Radius {
     pane: 24,
     card: 16,
     large_action: 16,
+    play: 20,
     chip: 8,
     dialog: 28,
     menu: 4,
@@ -130,6 +135,7 @@ pub const SIZE: Size = Size {
     gap: 12.0,
     button: 40.0,
     large_action: 56.0,
+    play: 64.0,
     chip: 32.0,
     search: 48.0,
     list_row: 56.0,

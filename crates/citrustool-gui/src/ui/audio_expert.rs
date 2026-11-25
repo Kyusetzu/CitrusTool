@@ -461,6 +461,7 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
     let (mut clicked, mut fold, mut focused, mut focus_given) = (None, None, false, false);
     let shown_tree = &*tree;
     let out = area.show_rows(ui, row_h, shown_tree.shown().len(), |ui, range| {
+        ui.set_max_width(ui.available_width() - crate::theme::SCROLL_GUTTER);
         for line in &shown_tree.shown()[range] {
             let salt = match *line {
                 TreeLine::Kind(kind, _) => ("sound-tree-kind", kind as usize),
@@ -2032,6 +2033,24 @@ mod tests {
             .find(|(rect, c)| *c == secondary && rect.contains_rect(note))
             .expect("its container");
         assert!(card.0.height() <= 22.0, "{:?}", card.0);
+    }
+
+    #[test]
+    fn not_read_yet_stands_on_its_line_and_the_tree_beside_its_bar() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        let filter = h.get_by_label("Filter").rect();
+        let row = h.get_by_label("STRM_X").rect();
+        let gutter = crate::theme::SCROLL_GUTTER;
+        assert!(
+            row.right() <= filter.right() - gutter + 0.5,
+            "{row:?} {filter:?}"
+        );
+        h.get_all_by_label("SE_WAVE").next().unwrap().click();
+        h.run();
+        let off = h.get_by_label("Not read yet").rect().center().y
+            - h.get_by_label("Pan").rect().center().y;
+        assert!(off.abs() < 1.5, "{off}");
     }
 
     #[test]

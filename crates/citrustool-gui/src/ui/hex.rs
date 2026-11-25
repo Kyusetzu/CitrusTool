@@ -22,7 +22,7 @@ pub struct OpenHex {
 }
 
 /// What the pane draws around its grid, and the rows the grid shows at least.
-const REST: f32 = 230.0;
+const REST: f32 = 250.0;
 const ROWS: f32 = 4.0;
 
 /// The file at `path` byte by byte, with a field to write bytes at an offset, in `room` points
@@ -61,7 +61,7 @@ pub(super) fn pane(
     ui.add_space(6.0);
     super::texture_expert::heading(ui, "Bytes");
     ui.add_space(4.0);
-    widgets::info_card(
+    widgets::warning_card(
         ui,
         &t,
         "No tool reads this file. Changes keep its length; a wrong byte can break the game.",
@@ -418,9 +418,33 @@ mod tests {
                     .iter()
                     .any(|(rect, c)| *c == fill && rect.contains_rect(text))
             };
-            assert!(under(NOTE, r.secondary_container), "{theme:?}");
+            // a risk, in words and with the warning symbol and tone
+            let note = h.get_by_label_contains(NOTE).rect();
+            h.get_by_label("Warning");
+            let edged = h.output().shapes.iter().any(|s| match &s.shape {
+                eframe::egui::Shape::Rect(b) => {
+                    b.stroke.color == r.warning && b.rect.contains_rect(note)
+                }
+                _ => false,
+            });
+            assert!(edged, "{theme:?}");
             let grid = r.surface_container_lowest;
             assert!(under("00000000  41 42 43", grid), "{theme:?}");
+            // what no tool reads is an info card
+            let mut h = opened(&f, "Model/a.bch", b"BCH\0ABCD", size);
+            h.state_mut().theme = theme.into();
+            h.ctx.set_theme(theme);
+            h.run();
+            let note = h
+                .get_by_label("Model cannot read BCH yet; it opens in hex.")
+                .rect();
+            let drawn = painted_rects(&h.output().shapes);
+            assert!(
+                drawn
+                    .iter()
+                    .any(|(rect, c)| *c == r.secondary_container && rect.contains_rect(note)),
+                "{theme:?}"
+            );
         }
     }
 
@@ -445,6 +469,26 @@ mod tests {
             let field = h.get_by_role_and_label(eframe::egui::accesskit::Role::TextInput, "Bytes");
             assert!(field.accesskit_node().is_focused(), "{size:?}");
         }
+    }
+
+    #[test]
+    fn another_file_starts_at_its_top() {
+        use super::super::audio::tests::wheel_to;
+        let f = fixture();
+        let other = f.dir.path().join("project/0000/romfs/Param/b.bin");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, b"12345678").unwrap();
+        let size = eframe::egui::vec2(640.0, 420.0);
+        let mut h = opened(&f, "Param/a.bin", b"ABCDEFGH", size);
+        wheel_to(&mut h, "Restore original");
+        h.state_mut()
+            .open_files(Some("0000/romfs/Param/b.bin".into()));
+        h.run_steps(6);
+        let bar = h.get_by_label("Simple").rect().bottom();
+        let seen = h
+            .query_all_by_label("0000/romfs/Param/b.bin")
+            .any(|n| n.rect().top() > bar);
+        assert!(seen, "its path is in view");
     }
 
     #[test]

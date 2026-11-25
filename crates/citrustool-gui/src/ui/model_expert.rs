@@ -58,7 +58,14 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bo
         return;
     };
     let models = open.models.iter().filter(|m| m.name != ALL_MODELS).count();
-    super::at_least(ui, "model-expert", MIN, |ui| {
+    let mut min = MIN;
+    if open.tab == Tab::Scene {
+        // what is above and under the view is measured, so the view keeps its least height
+        let rest = ui.data(|d| d.get_temp::<f32>(scene_rest())).unwrap_or(0.0);
+        let settings = if open.view_settings { SETTINGS } else { 0.0 };
+        min.y = min.y.max(HEAD + rest + SCENE_VIEW + settings);
+    }
+    super::at_least(ui, "model-expert", min, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(&name)
@@ -87,6 +94,17 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bo
             Tab::File => file(ui, p, pane, &model, threads),
         }
     });
+}
+
+/// The name, the tabs and the card's margins over a tab's content.
+const HEAD: f32 = 110.0;
+/// The least the Scene tab's view is high, and its settings folded out.
+const SCENE_VIEW: f32 = 184.0;
+const SETTINGS: f32 = 170.0;
+
+/// Where the Scene tab keeps how high what is around its view was.
+fn scene_rest() -> egui::Id {
+    egui::Id::unique("model-scene-rest")
 }
 
 /// What the Scene tab asks for, done once it is drawn.
@@ -669,19 +687,23 @@ fn scene_middle(
     act: &mut SceneAction,
 ) {
     let t = crate::look::of(ui);
+    ui.spacing_mut().item_spacing.y = 4.0;
+    let top = ui.cursor().top();
     toolbar(ui, p, pane);
-    if let Some(open) = pane.open.as_mut() {
-        switches(ui, open);
-    }
     let Some(open) = pane.open.as_ref() else {
         return;
     };
     let unfolded = open.view_settings;
     // the facts, the status and the fold's button under the view
-    let below = 40.0 + if open.status.is_some() { 28.0 } else { 0.0 };
+    let below = 36.0 + if open.status.is_some() { 28.0 } else { 0.0 };
+    let rest = ui.cursor().top() - top + below;
+    if ui.data(|d| d.get_temp::<f32>(scene_rest())) != Some(rest) {
+        ui.data_mut(|d| d.insert_temp(scene_rest(), rest));
+        ui.ctx().request_repaint();
+    }
     let left = (ui.available_height() - below).max(80.0);
     let height = if unfolded {
-        (left * 0.5).max(80.0)
+        (left * 0.5).max(left - 260.0)
     } else {
         left
     };
@@ -703,17 +725,34 @@ fn scene_middle(
             .clicked()
         {
             open.view_settings = !unfolded;
+            if !unfolded {
+                ui.data_mut(|d| d.insert_temp(unfolding(), UNFOLD));
+            }
         }
         let facts = RichText::new(scene_facts(open, model)).color(p.on_surface_variant);
         ui.add(egui::Label::new(facts).truncate());
     });
     status_line(ui, p, &open.status);
     if unfolded {
+        // just folded out: in view, once the pane has made room for them
+        let frames = ui.data(|d| d.get_temp::<u8>(unfolding())).unwrap_or(0);
+        if frames > 0 {
+            let room = ui.available_rect_before_wrap();
+            ui.scroll_to_rect_animation(room, None, egui::style::ScrollAnimation::none());
+            ui.data_mut(|d| d.insert_temp(unfolding(), frames - 1));
+            ui.ctx().request_repaint();
+        }
         scroll(ui, "model-view-settings", |ui| {
             view_settings(ui, p, open, model, act)
         });
     }
 }
+
+/// How many frames the view settings just folded out are still scrolled to.
+fn unfolding() -> egui::Id {
+    egui::Id::unique("model-view-unfolding")
+}
+const UNFOLD: u8 = 2;
 
 /// Triangles, vertices, meshes and what is chosen.
 fn scene_facts(open: &OpenModel, model: &Model) -> String {
@@ -741,44 +780,41 @@ fn scene_facts(open: &OpenModel, model: &Model) -> String {
 fn switches(ui: &mut Ui, open: &mut OpenModel) {
     let t = crate::look::of(ui);
     let s = &mut open.settings;
-    ui.horizontal_wrapped(|ui| {
-        let shaded = s.shading != Shading::Wireframe;
-        if ui
-            .add(widgets::filter_chip(&t, "Shaded", shaded))
-            .on_hover_text("The surfaces; off leaves only the wireframe")
-            .clicked()
-        {
-            if shaded {
-                open.shaded = s.shading;
-                s.shading = Shading::Wireframe;
-            } else {
-                s.shading = open.shaded;
-            }
+    let shaded = s.shading != Shading::Wireframe;
+    if ui
+        .add(widgets::filter_chip(&t, "Shaded", shaded))
+        .on_hover_text("The surfaces; off leaves only the wireframe")
+        .clicked()
+    {
+        if shaded {
+            open.shaded = s.shading;
+            s.shading = Shading::Wireframe;
+        } else {
+            s.shading = open.shaded;
         }
-        if ui
-            .add(widgets::filter_chip(&t, "Wire", s.wireframe))
-            .on_hover_text("The wireframe over the model")
-            .clicked()
-        {
-            s.wireframe = !s.wireframe;
-        }
-        if ui
-            .add(widgets::filter_chip(&t, "Bones", s.skeleton))
-            .on_hover_text("The skeleton over the model")
-            .clicked()
-        {
-            s.skeleton = !s.skeleton;
-            open.skeleton_by_focus = false;
-        }
-        if ui
-            .add(widgets::filter_chip(&t, "Normals", s.normals))
-            .on_hover_text("Each vertex's normal as a short line")
-            .clicked()
-        {
-            s.normals = !s.normals;
-        }
-    });
-    ui.add_space(4.0);
+    }
+    if ui
+        .add(widgets::filter_chip(&t, "Wire", s.wireframe))
+        .on_hover_text("The wireframe over the model")
+        .clicked()
+    {
+        s.wireframe = !s.wireframe;
+    }
+    if ui
+        .add(widgets::filter_chip(&t, "Bones", s.skeleton))
+        .on_hover_text("The skeleton over the model")
+        .clicked()
+    {
+        s.skeleton = !s.skeleton;
+        open.skeleton_by_focus = false;
+    }
+    if ui
+        .add(widgets::filter_chip(&t, "Normals", s.normals))
+        .on_hover_text("Each vertex's normal as a short line")
+        .clicked()
+    {
+        s.normals = !s.normals;
+    }
 }
 
 /// Today's View and Light settings, and which meshes the view shows.
@@ -946,7 +982,7 @@ fn materials(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, thre
             }
         }),
         _ => {
-            view(ui, pane, threads, (ui.available_height() * 0.45).max(120.0));
+            view(ui, pane, threads, (ui.available_height() * 0.48).max(120.0));
             scroll(ui, "model-material-map", |ui| {
                 if let Some(open) = pane.open.as_mut() {
                     map_picture(ui, p, open, model);
@@ -1737,25 +1773,31 @@ fn curves(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool) {
                     curve_middle(ui, p, open);
                 }
             }),
-            _ => scroll(ui, "model-curve-side", |ui| {
-                let Some(open) = pane.open.as_ref() else {
-                    return;
-                };
-                animation_facts(ui, p, open);
-                ui.add_space(4.0);
-                super::not_yet(ui, "Edit keys: Not yet");
-                ui.add_space(8.0);
-                let frame = open.player.frame.floor() as usize;
-                let chosen = open.player.chosen.is_some();
-                view(ui, pane, threads, 200.0);
-                if chosen {
-                    ui.label(
-                        RichText::new(format!("The view at frame {frame}"))
-                            .small()
-                            .color(p.on_surface_variant),
-                    );
-                }
-            }),
+            _ => {
+                let card = ui.available_height();
+                scroll(ui, "model-curve-side", |ui| {
+                    let top = ui.cursor().top();
+                    let Some(open) = pane.open.as_ref() else {
+                        return;
+                    };
+                    // close lines, so the view keeps its room
+                    ui.spacing_mut().interact_size.y = 20.0;
+                    animation_facts(ui, p, open);
+                    super::not_yet(ui, "Edit keys: Not yet");
+                    ui.add_space(4.0);
+                    let frame = open.player.frame.floor() as usize;
+                    let chosen = open.player.chosen.is_some();
+                    let room = card - (ui.cursor().top() - top) - 24.0;
+                    view(ui, pane, threads, room.clamp(120.0, 420.0));
+                    if chosen {
+                        ui.label(
+                            RichText::new(format!("The view at frame {frame}"))
+                                .small()
+                                .color(p.on_surface_variant),
+                        );
+                    }
+                });
+            }
         },
     );
     if let Some(choice) = choose {
@@ -2458,6 +2500,9 @@ fn animation_facts(ui: &mut Ui, p: &Palette, open: &OpenModel) {
     );
 }
 
+/// The width the File tab needs for its parts beside each other.
+const BESIDE: f32 = 1000.0;
+
 /// The file: its sections and header, writing back (with a mesh from an editor), the exports,
 /// the files that use it and the bytes it starts with.
 fn file(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads: bool) {
@@ -2469,24 +2514,45 @@ fn file(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads: 
     let fill = crate::look::of(ui).roles.surface_container_lowest;
     super::tool_card(ui, fill, ui.available_size(), |ui| {
         scroll(ui, "model-file", |ui| {
-            ui.columns(2, |c| {
-                sections_table(&mut c[0], p, open);
-                again = header_facts(&mut c[1], p, open, model);
-            });
-            ui.add_space(12.0);
-            ui.columns(2, |c| {
-                heading(&mut c[0], "Writing back");
-                for line in [
-                    "Colour edits are patches, in the bytes they were read from.",
-                    "Meshes from glTF: same buffers or appended at the end of the file.",
-                    "The original is kept for Restore original.",
-                ] {
-                    c[0].add(egui::Label::new(line).wrap());
+            let mut part = |ui: &mut Ui, part: usize| match part {
+                0 => sections_table(ui, p, open),
+                1 => again = header_facts(ui, p, open, model),
+                2 => {
+                    heading(ui, "Writing back");
+                    for line in [
+                        "Colour edits are patches, in the bytes they were read from.",
+                        "Meshes from glTF: same buffers or appended at the end of the file.",
+                        "The original is kept for Restore original.",
+                    ] {
+                        ui.add(egui::Label::new(line).wrap());
+                    }
+                    out = mesh_import(ui, p, open, model);
                 }
-                out = mesh_import(&mut c[0], p, open, model);
-                heading(&mut c[1], "Exports");
-                export = export_tab(&mut c[1], p, open);
-            });
+                _ => {
+                    heading(ui, "Exports");
+                    export = export_tab(ui, p, open);
+                }
+            };
+            // the same ids beside each other and one under the other, so a field keeps the focus
+            let mut draw = |ui: &mut Ui, n: usize| {
+                let id = egui::Id::unique(("model-file-part", n));
+                super::scrolled(ui, id, None, |ui| part(ui, n));
+            };
+            for pair in [0, 2] {
+                if ui.available_width() >= BESIDE {
+                    ui.columns(2, |c| {
+                        draw(&mut c[0], pair);
+                        draw(&mut c[1], pair + 1);
+                    });
+                } else {
+                    draw(ui, pair);
+                    ui.add_space(12.0);
+                    draw(ui, pair + 1);
+                }
+                if pair == 0 {
+                    ui.add_space(12.0);
+                }
+            }
             ui.add_space(12.0);
             used_by(ui, p, open);
             ui.add_space(12.0);
@@ -2748,6 +2814,7 @@ fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane) {
             {
                 save_frames = rfd::FileDialog::new().pick_folder();
             }
+            switches(ui, open);
         });
     }
     if let Some(target) = save {
@@ -2759,7 +2826,6 @@ fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane) {
     if let Some(folder) = save_frames {
         pane.save_frames(&folder, (640, 480), true);
     }
-    ui.add_space(4.0);
 }
 
 /// `new` on top of `edits`: one entry stays per thing changed.
@@ -2894,18 +2960,25 @@ fn view_tab(ui: &mut Ui, open: &mut OpenModel, model: &Model) {
         Background::Solid(c) => c,
         _ => [0.5, 0.5, 0.5],
     };
+    // none: the Dark ground
+    let mut background = (!open.dark).then_some(s.background);
     combo(
         ui,
         "Background",
-        &mut s.background,
+        &mut background,
         &[
-            (Background::Gradient, "Gradient"),
-            (Background::Checker, "Checker"),
-            (Background::Transparent, "Transparent"),
-            (Background::Solid(solid), "Solid colour"),
+            (None, "Dark"),
+            (Some(Background::Gradient), "Gradient"),
+            (Some(Background::Checker), "Checker"),
+            (Some(Background::Transparent), "Transparent"),
+            (Some(Background::Solid(solid)), "Solid colour"),
         ],
     );
-    if matches!(s.background, Background::Solid(_)) {
+    open.dark = background.is_none();
+    if let Some(background) = background {
+        s.background = background;
+    }
+    if !open.dark && matches!(s.background, Background::Solid(_)) {
         ui.horizontal(|ui| {
             ui.label("Colour");
             if ui.color_edit_button_rgb(&mut solid).changed() {
@@ -2922,6 +2995,7 @@ fn view_tab(ui: &mut Ui, open: &mut OpenModel, model: &Model) {
         let hidden = std::mem::take(&mut s.hidden);
         let focus = s.focus;
         *s = Default::default();
+        open.dark = true;
         s.hidden = hidden;
         s.focus = focus;
     }
@@ -3256,6 +3330,176 @@ mod tests {
             let drawn = super::super::tests::painted_rects(&h.output().shapes);
             assert!(drawn.contains(&(row, r.secondary_container)), "{theme:?}");
         }
+    }
+
+    /// How much of the model view shows, per size, tab and whether an animation is chosen.
+    fn seen_views() -> Vec<(u32, Tab, bool, f32)> {
+        let mut out = Vec::new();
+        for size in [egui::vec2(1100.0, 700.0), egui::vec2(1280.0, 800.0)] {
+            for (tab, animated) in [
+                (Tab::Scene, false),
+                (Tab::Scene, true),
+                (Tab::Curves, true),
+                (Tab::Materials, true),
+            ] {
+                let f = fixture();
+                let path = f.dir.path().join("project").join(FILE);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, citrustool_model::testing::cgfx_animated()).unwrap();
+                let mut state = state_at(&f, "project/");
+                state.sync_form();
+                state.open_files(Some(FILE.into()));
+                state.tick();
+                let mut h = super::super::tests::harness_sized(state, 0.25, size);
+                h.state_mut().model_panes[0].expert = true;
+                h.run_steps(4);
+                if animated {
+                    h.state_mut().model_panes[0].choose_animation(Some(0));
+                }
+                h.state_mut().model_panes[0].open.as_mut().unwrap().tab = tab;
+                h.run_steps(8);
+                let view = h.get_by_label("Model view").rect();
+                // what is painted of it: its ground, in its clip rect
+                let seen = h
+                    .output()
+                    .shapes
+                    .iter()
+                    .filter(|s| match &s.shape {
+                        egui::Shape::Rect(r) => r.rect == view,
+                        _ => false,
+                    })
+                    .map(|s| s.clip_rect.intersect(view).height())
+                    .fold(0.0, f32::max);
+                out.push((size.x as u32, tab, animated, seen));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_view_is_not_squeezed() {
+        // what showed of it before the kit's larger controls
+        let base = [114.0, 80.0, 85.9, 159.3, 248.0, 180.0, 137.9, 204.3];
+        let seen = seen_views();
+        assert_eq!(seen.len(), base.len());
+        let less: Vec<_> = seen
+            .iter()
+            .zip(base)
+            .filter(|((.., now), then)| now < then)
+            .collect();
+        assert!(less.is_empty(), "{less:?}");
+    }
+
+    #[test]
+    fn unfolding_the_view_settings_scrolls_to_them() {
+        for size in [egui::vec2(1100.0, 700.0), egui::vec2(640.0, 420.0)] {
+            let f = fixture();
+            super::super::model::tests::with_model(&f);
+            let mut state = state_at(&f, "project/");
+            state.sync_form();
+            state.open_files(Some(FILE.into()));
+            state.tick();
+            let mut h = super::super::tests::harness_sized(state, 0.25, size);
+            h.state_mut().model_panes[0].expert = true;
+            h.run_steps(6);
+            h.get_by_label("View settings").focus();
+            h.run();
+            h.key_press(egui::Key::Enter);
+            h.run_steps(20);
+            assert!(open(&h).view_settings);
+            let bar = h
+                .get_by_label_contains("changed since unpacking")
+                .rect()
+                .top();
+            let first = h.get_by_label("Show every mesh").rect();
+            assert!(first.bottom() <= bar, "{size:?} {first:?} {bar}");
+        }
+    }
+
+    #[test]
+    fn the_sections_do_not_run_into_the_header() {
+        for size in [(900.0, 700.0), (1100.0, 700.0), (1440.0, 900.0)].map(egui::Vec2::from) {
+            let f = fixture();
+            let mut h = file_tab(&f);
+            h.set_size(size);
+            h.run_steps(6);
+            let holds = h.get_by_label_contains("dictionaries in use").rect();
+            let header = h.get_by_label("Header").rect();
+            assert!(
+                holds.right() < header.left() || holds.bottom() < header.top(),
+                "{size:?} {holds:?} {header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_and_speed_are_centred_on_their_controls() {
+        use egui::accesskit::Role;
+        let f = fixture();
+        let h = wide_curves_tab(&f);
+        for (label, role) in [("Frame", Role::Slider), ("Speed", Role::ComboBox)] {
+            let control = h.get_by_role_and_label(role, label).rect();
+            let text = h
+                .output()
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos.y + t.galley.rect.center().y)
+                    }
+                    _ => None,
+                })
+                .expect(label);
+            let off = text - control.center().y;
+            assert!(off.abs() < 1.5, "{label} {off}");
+        }
+    }
+
+    #[test]
+    fn the_background_starts_dark_and_the_gradient_can_be_chosen() {
+        use citrustool_model::render::{Background, Settings, background_image};
+        let f = fixture();
+        let mut h = scene(&f);
+        // the view's and a saved picture's corner
+        let corners = |h: &H| {
+            let open = open(h);
+            let (_, shown, ..) = open.asked.as_ref().unwrap();
+            [shown.clone(), open.still_settings()].map(|s| background_image(&s, 8, 8).pixels[0])
+        };
+        let choose = |h: &mut H, word: &str| {
+            h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Background")
+                .scroll_to_me();
+            h.run();
+            h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Background")
+                .click();
+            h.run();
+            h.get_by_role_and_label(egui::accesskit::Role::Button, word)
+                .click();
+            h.run();
+        };
+        h.get_by_label("View settings").click();
+        h.run();
+        let dark = super::super::tests::roles_in(&h.ctx, egui::Theme::Dark).surface;
+        let ground = dark.to_array();
+        assert_eq!(corners(&h), [ground, ground]);
+        // another seed: a picture saved has its ground too
+        h.state_mut().set_seed(4);
+        h.run();
+        let other = super::super::tests::roles_in(&h.ctx, egui::Theme::Dark).surface;
+        assert_eq!(corners(&h), [other.to_array(); 2]);
+        choose(&mut h, "Gradient");
+        let own = background_image(&Settings::default(), 8, 8).pixels[0];
+        assert_eq!(corners(&h), [own, own], "the renderer's own gradient");
+        h.get_by_label("Reset").scroll_to_me();
+        h.run();
+        h.get_by_label("Reset").click();
+        h.run();
+        assert_eq!(
+            corners(&h),
+            [other.to_array(); 2],
+            "Reset goes back to Dark"
+        );
+        assert_eq!(Settings::default().background, Background::Gradient);
     }
 
     #[test]

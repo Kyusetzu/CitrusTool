@@ -21,7 +21,7 @@ use citrustool_model::project::{
     AnimationIndex, AnimationInfo, FileCamera, LightSet, ModelProject, TextureIndex,
 };
 use citrustool_model::render::{
-    Camera, Channel, Focus, Image, Projection, Settings, Shading, Textures, render,
+    Background, Camera, Channel, Focus, Image, Projection, Settings, Shading, Textures, render,
 };
 use citrustool_model::scene::{LightTables, Model, Stage};
 
@@ -58,21 +58,12 @@ struct Drawing {
     generation: u64,
 }
 
-/// The background the view draws for `settings`: its own, or `ground` for the renderer's, which
-/// exposure and gamma leave as it is.
-pub fn on_screen(
-    settings: &Settings,
-    ground: eframe::egui::Color32,
-) -> citrustool_model::render::Background {
-    use citrustool_model::render::Background;
-    match settings.background {
-        Background::Gradient => {
-            let [r, g, b, _] = ground.to_array();
-            let (gamma, exposure) = (settings.gamma.max(0.01), settings.exposure.max(0.01));
-            Background::Solid([r, g, b].map(|v| (f32::from(v) / 255.0).powf(gamma) / exposure))
-        }
-        own => own,
-    }
+/// The background that is `ground` in a picture drawn with `settings`, which exposure and gamma
+/// leave as it is.
+fn ground_of(settings: &Settings, ground: eframe::egui::Color32) -> Background {
+    let [r, g, b, _] = ground.to_array();
+    let (gamma, exposure) = (settings.gamma.max(0.01), settings.exposure.max(0.01));
+    Background::Solid([r, g, b].map(|v| (f32::from(v) / 255.0).powf(gamma) / exposure))
 }
 
 /// Draws pictures: the newest asked for wins, and at most one thread runs.
@@ -464,6 +455,9 @@ pub struct OpenModel {
     pub selected: usize,
     pub camera: Camera,
     pub settings: Settings,
+    /// The Dark background is chosen, `ground`, whatever `settings` hold.
+    pub dark: bool,
+    pub ground: eframe::egui::Color32,
     /// The turntable's speed, in radians a second, when it runs.
     pub turntable: Option<f32>,
     pub options: Options,
@@ -599,7 +593,18 @@ impl OpenModel {
     pub fn still_settings(&self) -> Settings {
         Settings {
             focus: None,
+            background: self.background(),
             ..self.settings.clone()
+        }
+    }
+
+    /// The background the view and what is saved from it are drawn with: the dark ground, or the
+    /// one chosen.
+    pub fn background(&self) -> Background {
+        if self.dark {
+            ground_of(&self.settings, self.ground)
+        } else {
+            self.settings.background
         }
     }
 
@@ -1074,49 +1079,53 @@ impl ModelPane {
         // what was chosen for the last file holds for the next
 
         let mut file_light = None;
-        let (settings, options, target, tab, turntable, animation_export) = match self.open.take() {
-            Some(o) => {
-                file_light = o.file_light;
-                let mut settings = o.settings;
-                settings.hidden.clear();
-                settings.focus = None;
-                if o.skeleton_by_focus {
-                    settings.skeleton = false;
-                }
-                if let Some(own) = o.own_projection {
-                    settings.projection = own;
-                }
-                (
-                    settings,
-                    o.options,
-                    o.target,
-                    o.tab,
-                    o.turntable,
-                    o.animation_export,
-                )
-            }
-            None => {
-                let mut settings = Settings::default();
-                let mut target = Target::Blender;
-                if let Some(view) = &self.view {
-                    settings.grid = view.grid;
-                    settings.antialias = view.antialias.clamp(1, 4);
-                    settings.game_lighting = view.game_lighting;
-                    if let Some(s) = Shading::ALL.into_iter().find(|s| s.word() == view.shading) {
-                        settings.shading = s;
+        let (settings, dark, options, target, tab, turntable, animation_export) =
+            match self.open.take() {
+                Some(o) => {
+                    file_light = o.file_light;
+                    let mut settings = o.settings;
+                    settings.hidden.clear();
+                    settings.focus = None;
+                    if o.skeleton_by_focus {
+                        settings.skeleton = false;
                     }
-                    target = Target::parse(&view.target).unwrap_or(target);
+                    if let Some(own) = o.own_projection {
+                        settings.projection = own;
+                    }
+                    (
+                        settings,
+                        o.dark,
+                        o.options,
+                        o.target,
+                        o.tab,
+                        o.turntable,
+                        o.animation_export,
+                    )
                 }
-                (
-                    settings,
-                    target.options(),
-                    Some(target),
-                    Tab::default(),
-                    None,
-                    AnimationExport::default(),
-                )
-            }
-        };
+                None => {
+                    let mut settings = Settings::default();
+                    let mut target = Target::Blender;
+                    if let Some(view) = &self.view {
+                        settings.grid = view.grid;
+                        settings.antialias = view.antialias.clamp(1, 4);
+                        settings.game_lighting = view.game_lighting;
+                        if let Some(s) = Shading::ALL.into_iter().find(|s| s.word() == view.shading)
+                        {
+                            settings.shading = s;
+                        }
+                        target = Target::parse(&view.target).unwrap_or(target);
+                    }
+                    (
+                        settings,
+                        true,
+                        target.options(),
+                        Some(target),
+                        Tab::default(),
+                        None,
+                        AnimationExport::default(),
+                    )
+                }
+            };
         let name = self
             .project
             .file_name()
@@ -1136,6 +1145,11 @@ impl ModelPane {
             textures: loaded.textures,
             selected: 0,
             settings,
+            dark,
+            // the view gives it the theme's own
+            ground: crate::look::tokens(crate::look::DEFAULT_SEED, eframe::egui::Theme::Dark)
+                .roles
+                .surface,
             turntable,
             options,
             target,
@@ -1610,8 +1624,8 @@ impl ModelPane {
     }
 
     /// Asks for the picture of the camera and settings as they are, unless it is on its way.
-    /// While dragging, one sample per pixel keeps it quick. Where a saved picture has the
-    /// renderer's own background, the view has `ground`.
+    /// While dragging, one sample per pixel keeps it quick. `ground` is the colour of the
+    /// Dark background.
     pub fn ask_picture(
         &mut self,
         size: (usize, usize),
@@ -1628,7 +1642,8 @@ impl ModelPane {
         };
         let mut settings = open.settings.clone();
         settings.focus = open.view_focus(self.expert);
-        settings.background = on_screen(&settings, ground);
+        open.ground = ground;
+        settings.background = open.background();
         if moving {
             settings.antialias = 1;
         }

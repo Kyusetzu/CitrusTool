@@ -225,6 +225,46 @@ enum Marker {
     LoopEnd,
 }
 
+/// How far the edge of a `rect` with round corners of `radius` lies inside it at `x`.
+fn corner_inset(rect: egui::Rect, radius: f32, x: f32) -> f32 {
+    let into = (x - rect.left()).min(rect.right() - x).clamp(0.0, radius);
+    radius - (radius * radius - (radius - into).powi(2)).max(0.0).sqrt()
+}
+
+/// The part of a rounded `rect` between two x, as the points of a convex polygon.
+fn slab(rect: egui::Rect, radius: f32, x: std::ops::RangeInclusive<f32>) -> Vec<egui::Pos2> {
+    let (from, to) = (x.start().max(rect.left()), x.end().min(rect.right()));
+    let mut xs: Vec<f32> = vec![from, to];
+    for step in 0..=8 {
+        let into = radius * (1.0 - (step as f32 / 8.0 * std::f32::consts::FRAC_PI_2).cos());
+        xs.extend([rect.left() + into, rect.right() - into]);
+    }
+    xs.retain(|x| (from..=to).contains(x));
+    xs.sort_by(f32::total_cmp);
+    xs.dedup();
+    let inset = |x: f32| corner_inset(rect, radius, x);
+    let top = xs.iter().map(|&x| egui::pos2(x, rect.top() + inset(x)));
+    let bottom = xs
+        .iter()
+        .rev()
+        .map(|&x| egui::pos2(x, rect.bottom() - inset(x)));
+    top.chain(bottom).collect()
+}
+
+/// Fills the part of a rounded `rect` between two x.
+fn fill_slab(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    radius: f32,
+    x: std::ops::RangeInclusive<f32>,
+    fill: Color32,
+) {
+    if x.end() - x.start() > 0.1 {
+        let points = slab(rect, radius, x);
+        painter.add(egui::Shape::convex_polygon(points, fill, Stroke::NONE));
+    }
+}
+
 /// The loop region's tint on a waveform.
 fn loop_tint(t: &crate::look::Tokens) -> Color32 {
     t.roles.audio_container.gamma_multiply(0.55)
@@ -259,6 +299,8 @@ pub(super) fn waveform(
     let t = crate::look::of(ui);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, t.radius.card, t.roles.surface_container);
+    // what lies on it keeps to its round corners
+    let radius = f32::from(t.radius.card);
     let len = len.max(1);
     let (va, vb) = view.as_deref().copied().unwrap_or((0, len));
     let span = vb.saturating_sub(va).max(1) as f32;
@@ -288,8 +330,7 @@ pub(super) fn waveform(
         }
     }
     if let Some((a, b)) = marks.looping {
-        let r = egui::Rect::from_x_y_ranges(x_of(a)..=x_of(b), rect.y_range());
-        painter.rect_filled(r, 0.0, loop_tint(&t));
+        fill_slab(&painter, rect, radius, x_of(a)..=x_of(b), loop_tint(&t));
     }
     let mid = rect.center().y;
     let half = rect.height() / 2.0 - 4.0;
@@ -318,47 +359,29 @@ pub(super) fn waveform(
             Stroke::new((rect.width() / n as f32).max(1.0), tone),
         );
     }
+    let line = |sample: usize, width: f32, colour: Color32| {
+        let x = x_of(sample);
+        if rect.x_range().expand(1.0).contains(x) {
+            let inset = corner_inset(rect, radius, x);
+            let y = rect.top() + inset..=rect.bottom() - inset;
+            painter.vline(x, y, Stroke::new(width, colour));
+        }
+    };
     if let Some((a, b)) = marks.trim {
         let shade = trim_shade(&t);
-        painter.rect_filled(
-            egui::Rect::from_x_y_ranges(rect.left()..=x_of(a), rect.y_range()),
-            0.0,
-            shade,
-        );
-        painter.rect_filled(
-            egui::Rect::from_x_y_ranges(x_of(b)..=rect.right(), rect.y_range()),
-            0.0,
-            shade,
-        );
+        fill_slab(&painter, rect, radius, rect.left()..=x_of(a), shade);
+        fill_slab(&painter, rect, radius, x_of(b)..=rect.right(), shade);
         for s in [a, b] {
-            painter.line_segment(
-                [
-                    egui::pos2(x_of(s), rect.top()),
-                    egui::pos2(x_of(s), rect.bottom()),
-                ],
-                Stroke::new(2.0, p.mark_colours().playhead),
-            );
+            line(s, 2.0, p.mark_colours().playhead);
         }
     }
     if let Some((a, b)) = marks.looping {
         for s in [a, b] {
-            painter.line_segment(
-                [
-                    egui::pos2(x_of(s), rect.top()),
-                    egui::pos2(x_of(s), rect.bottom()),
-                ],
-                Stroke::new(2.0, p.mark_colours().loop_edge),
-            );
+            line(s, 2.0, p.mark_colours().loop_edge);
         }
     }
     if let Some(at) = marks.playhead {
-        painter.line_segment(
-            [
-                egui::pos2(x_of(at), rect.top()),
-                egui::pos2(x_of(at), rect.bottom()),
-            ],
-            Stroke::new(1.5, p.mark_colours().playhead),
-        );
+        line(at, 1.5, p.mark_colours().playhead);
     }
     if let Some(form) = form {
         let id = response.id.with("marker");
@@ -453,6 +476,7 @@ pub(super) fn item_list(ui: &mut Ui, pane: &mut AudioPane, height: f32) -> Optio
     let (mut focused, mut focus_given) = (false, false);
     let o = &*open;
     let out = area.show_rows(ui, row_h, shown.len(), |ui, range| {
+        ui.set_max_width(ui.available_width() - crate::theme::SCROLL_GUTTER);
         for &i in &shown[range] {
             let it = &o.items[i];
             let label = format!(
@@ -651,7 +675,9 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
             choose_item(pane, player, i);
         }
     };
-    let list_id = egui::Id::unique("audio-list");
+    // the same ids (the focus, the offsets) however wide the pane is
+    let [list_id, area_id, item_id] =
+        ["audio-list", "audio-item-area", "audio-item"].map(egui::Id::unique);
     if total > 1 && ui.available_width() >= SIDE_BY_SIDE {
         let height = ui.available_height();
         let width = (ui.available_width() * 0.3).clamp(220.0, 320.0);
@@ -669,26 +695,26 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
                 return;
             }
             let room = ui.available_height();
-            egui::ScrollArea::vertical()
-                .id_salt("audio-simple")
-                .auto_shrink([false, false])
-                .show(ui, |ui| simple(ui, p, pane, player, room));
+            super::scrolled(ui, area_id, None, |ui| {
+                item_area(ui, |ui| {
+                    super::scrolled(ui, item_id, None, |ui| simple(ui, p, pane, player, room));
+                });
+            });
         });
     } else {
         let room = ui.available_height() - 2.0 * super::TOOL_CARD_MARGIN;
-        egui::ScrollArea::vertical()
-            .id_salt("audio-simple")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        super::scrolled(ui, area_id, None, |ui| {
+            item_area(ui, |ui| {
                 // a narrow pane has the list above the item
                 if total > 1 {
                     super::scrolled(ui, list_id, None, |ui| list(ui, pane, player, 2.0 * ITEMS));
                     ui.add_space(8.0);
                 }
                 super::section_card(ui, r.surface_container_lowest, |ui| {
-                    simple(ui, p, pane, player, room);
+                    super::scrolled(ui, item_id, None, |ui| simple(ui, p, pane, player, room));
                 });
             });
+        });
     }
     if player.playing().is_some() {
         ui.ctx()
@@ -721,6 +747,17 @@ pub(super) fn toggle(pane: &mut AudioPane, player: &mut Player) {
     }
 }
 
+/// The area the item scrolls in, its scroll bar beside the content.
+fn item_area(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    egui::ScrollArea::vertical()
+        .id_salt("audio-simple")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(ui.available_width() - crate::theme::SCROLL_GUTTER);
+            add(ui);
+        });
+}
+
 /// The width an item list and the simple view side by side need.
 const SIDE_BY_SIDE: f32 = 560.0;
 /// What a column of items keeps for its filter and its count, and the least its rows get.
@@ -728,7 +765,7 @@ pub(super) const LIST_REST: f32 = 76.0;
 pub(super) const ITEMS: f32 = 2.0 * crate::look::SIZE.tree_row;
 
 /// The edge length of the simple view's play button.
-const PLAY: f32 = 64.0;
+const PLAY: f32 = crate::look::SIZE.play;
 /// The simple view's waveform, its least and its most height, and what is drawn around it.
 const WAVE: std::ops::RangeInclusive<f32> = 96.0..=260.0;
 const WAVE_REST: f32 = 300.0;
@@ -1718,6 +1755,128 @@ pub(super) mod tests {
             let field = h.get_by_label("Filter");
             assert!(field.accesskit_node().is_focused(), "{size:?}");
         }
+    }
+
+    #[test]
+    fn the_simple_audio_keeps_focus_and_offset_past_the_stacking_width() {
+        use citrustool_audio::testing::{ArchiveSpec, csar_bytes, cwar_bytes, tone};
+        let f = fixture();
+        with_audio(&f);
+        let wave = citrustool_audio::cwav::write(
+            0x0201_0000,
+            16_000,
+            &[tone(64, 16_000, 300.0, 9000.0)],
+            None,
+        )
+        .unwrap();
+        let small = cwar_bytes(&[wave.clone(), wave.clone()]);
+        let big = cwar_bytes(&vec![wave; 200]);
+        let bytes = csar_bytes(&ArchiveSpec {
+            wave_archives: vec![small.clone(), small, big],
+            extra_sounds: 0,
+        });
+        std::fs::write(f.dir.path().join("project").join(ARCHIVE), bytes).unwrap();
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.open_files(Some(ARCHIVE.into()));
+        state.tick();
+        let mut h = super::super::tests::harness_sized(state, 0.25, (1280.0, 800.0).into());
+        h.run_steps(6);
+        let at = h.get_by_label_contains("BANK_A/000, ").rect().center();
+        h.hover_at(at);
+        h.event(eframe::egui::Event::MouseWheel {
+            unit: eframe::egui::MouseWheelUnit::Point,
+            delta: eframe::egui::vec2(0.0, -1500.0),
+            phase: eframe::egui::TouchPhase::Move,
+            source: eframe::egui::MouseWheelSource::Wheel,
+            modifiers: eframe::egui::Modifiers::NONE,
+        });
+        h.run_steps(8);
+        let offset = |h: &egui_kittest::Harness<'static, crate::state::GuiState>| {
+            h.state().audio_panes[0].open.as_ref().unwrap().list_view.0
+        };
+        let scrolled = offset(&h);
+        assert!(scrolled > 1000.0, "{scrolled}");
+        h.get_by_label("Save as WAV").focus();
+        h.run();
+        for size in [(640.0, 420.0), (1280.0, 800.0)] {
+            h.set_size(size.into());
+            h.run_steps(6);
+            let button = h.get_by_label("Save as WAV");
+            assert!(button.accesskit_node().is_focused(), "{size:?}");
+            assert_eq!(offset(&h), scrolled, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn the_scroll_bars_lie_beside_the_content() {
+        let f = fixture();
+        let h = in_window(&f, STREAM, eframe::egui::vec2(640.0, 420.0));
+        let wave = h.get_by_label("Waveform").rect();
+        let card = super::super::tests::painted_rects(&h.output().shapes)
+            .into_iter()
+            .filter(|(r, c)| c.a() == 255 && r.contains_rect(wave) && *r != wave)
+            .min_by(|a, b| a.0.area().total_cmp(&b.0.area()))
+            .unwrap()
+            .0;
+        let pane = super::super::tests::painted_rects(&h.output().shapes)
+            .into_iter()
+            .filter(|(r, c)| {
+                c.a() == 255 && r.contains(wave.center_top()) && r.width() > card.width()
+            })
+            .min_by(|a, b| a.0.area().total_cmp(&b.0.area()))
+            .unwrap()
+            .0;
+        let (left, right) = (card.left() - pane.left(), pane.right() - card.right());
+        assert!(
+            right >= left + crate::theme::SCROLL_GUTTER - 0.5,
+            "{left} {right}"
+        );
+    }
+
+    #[test]
+    fn what_lies_on_a_waveform_keeps_to_its_corners() {
+        use eframe::egui::{Rect, pos2, vec2};
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 100.0));
+        let inside = |p: eframe::egui::Pos2| {
+            let c = pos2(
+                p.x.clamp(rect.left() + 16.0, rect.right() - 16.0),
+                p.y.clamp(rect.top() + 16.0, rect.bottom() - 16.0),
+            );
+            (p - c).length() <= 16.1
+        };
+        for (a, b) in [(10.0, 60.0), (14.0, 206.0), (100.0, 210.0), (10.0, 210.0)] {
+            let points = super::slab(rect, 16.0, a..=b);
+            assert!(points.len() >= 4);
+            for p in points {
+                assert!(inside(p), "{a} {b} {p:?}");
+            }
+        }
+        let f = fixture();
+        let mut h = open_town(&f);
+        expert(&mut h);
+        let wave = h.get_by_label("Waveform with the edits, left").rect();
+        let ends: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                eframe::egui::Shape::LineSegment { points, .. }
+                    if wave.y_range().contains(points[0].y)
+                        && points[0].x == points[1].x
+                        && (points[0].x - wave.left()).abs() < 1.0 =>
+                {
+                    Some(points[0].y)
+                }
+                _ => None,
+            })
+            .filter(|y| *y < wave.center().y)
+            .collect();
+        assert!(!ends.is_empty(), "the trim start");
+        assert!(
+            ends.iter().all(|y| *y >= wave.top() + 12.0),
+            "{ends:?} {wave:?}"
+        );
     }
 
     #[test]
