@@ -271,12 +271,12 @@ pub enum Sheet {
     About,
 }
 
-/// The sheets in the order the menu lists them.
+/// The sheets in the order the menu and the settings' list of pages show them.
 pub const SHEETS: [Sheet; 6] = [
+    Sheet::Appearance,
     Sheet::Keys,
     Sheet::Console,
     Sheet::Emulator,
-    Sheet::Appearance,
     Sheet::Shortcuts,
     Sheet::About,
 ];

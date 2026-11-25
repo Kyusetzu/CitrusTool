@@ -1178,16 +1178,15 @@ fn advanced(ui: &mut Ui, roles: &Roles, request: &mut BuildRequest) {
         .spacing([16.0, 10.0])
         .show(ui, |ui| {
             let label = ui.label(field::CRYPTO);
-            egui::ComboBox::from_id_salt("crypto")
-                .width(ui.available_width())
-                .selected_text(request.mode.label())
-                .show_ui(ui, |ui| {
-                    for mode in BUILD_MODES {
-                        ui.selectable_value(&mut request.mode, mode, mode.label());
-                    }
-                })
-                .response
-                .labelled_by(label.id);
+            let t = crate::look::of(ui);
+            let width = ui.available_width();
+            let shown = request.mode.label();
+            crate::widgets::select(ui, &t, "crypto", shown, width, |ui| {
+                for mode in BUILD_MODES {
+                    ui.selectable_value(&mut request.mode, mode, mode.label());
+                }
+            })
+            .labelled_by(label.id);
             ui.end_row();
             ui.label("");
             ui.add(
@@ -1199,16 +1198,12 @@ fn advanced(ui: &mut Ui, roles: &Roles, request: &mut BuildRequest) {
             ui.end_row();
             let label = ui.label(field::BUILD_AS);
             let mut kind = request.kind;
-            egui::ComboBox::from_id_salt("build-as")
-                .width(ui.available_width())
-                .selected_text(kind.label())
-                .show_ui(ui, |ui| {
-                    for choice in request.kinds() {
-                        ui.selectable_value(&mut kind, choice, choice.label());
-                    }
-                })
-                .response
-                .labelled_by(label.id);
+            crate::widgets::select(ui, &t, "build-as", kind.label(), width, |ui| {
+                for choice in request.kinds() {
+                    ui.selectable_value(&mut kind, choice, choice.label());
+                }
+            })
+            .labelled_by(label.id);
             if kind != request.kind {
                 request.set_kind(kind);
             }

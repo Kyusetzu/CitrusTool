@@ -144,18 +144,6 @@ fn theme_button(ui: &mut Ui, t: &Tokens, state: &mut GuiState) {
     }
 }
 
-/// The symbol of a settings sheet in the menu.
-fn sheet_icon(sheet: Sheet) -> Icon {
-    match sheet {
-        Sheet::Keys => Icon::Key,
-        Sheet::Console => Icon::Wifi,
-        Sheet::Emulator => Icon::SportsEsports,
-        Sheet::Appearance => Icon::Palette,
-        Sheet::Shortcuts => Icon::Keyboard,
-        Sheet::About => Icon::Info,
-    }
-}
-
 /// The menu below its button: one entry per settings sheet, each with its current value.
 fn menu(button: &egui::Response, t: &Tokens, state: &mut GuiState) {
     let mut open = state.menu_open;
@@ -195,7 +183,7 @@ fn menu(button: &egui::Response, t: &Tokens, state: &mut GuiState) {
                 };
                 let name = format!("{} {value}", sheet.title());
                 let entry = widgets::list_row(t, sheet.title())
-                    .icon(sheet_icon(sheet))
+                    .icon(sheet.icon())
                     .trailing(&value)
                     .name(name.trim());
                 if ui.add(entry).clicked() {

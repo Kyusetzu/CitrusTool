@@ -533,15 +533,15 @@ fn pane(t: &crate::look::Tokens) -> Frame {
         .inner_margin(Margin::same(8))
 }
 
-/// The frame of a modal sheet: a dialog on surface container high, with 28 px corners and the
-/// Material 3 dialog shadow.
-pub(super) fn sheet_frame(ui: &Ui) -> Frame {
+/// The frame of the settings sheet, a dialog the window's cards lie on: the surface, with 28 px
+/// corners and the Material 3 dialog shadow. `edge` is the room inside it.
+pub(super) fn sheet_frame(ui: &Ui, edge: f32) -> Frame {
     let t = crate::look::of(ui);
     Frame::new()
-        .fill(t.roles.surface_container_high)
+        .fill(t.roles.surface)
         .corner_radius(t.radius.dialog)
         .shadow(theme::DIALOG_SHADOW)
-        .inner_margin(Margin::same(16))
+        .inner_margin(edge)
 }
 
 /// Dropped files, the folder list's keys and the action letters (X unpack,
@@ -1465,6 +1465,60 @@ pub(crate) mod tests {
         save(&|| state_at(&f, "project/"), "broken", false);
     }
 
+    /// The questions asked before something is replaced or left out, the mod card and a report,
+    /// as PNGs into `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_questions() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        for (look, theme, seed, size) in looks() {
+            let save = |h: &mut Harness<'static, GuiState>, view: &str| {
+                h.render()
+                    .unwrap()
+                    .save(dir.join(format!("{look}{view}.png")))
+                    .unwrap();
+            };
+            let f = fixture();
+            edited(&f);
+            let az = tempfile::tempdir().unwrap();
+            let title = az.path().join("load/mods/0004000000ABC000");
+            std::fs::create_dir_all(title.join("romfs")).unwrap();
+            std::fs::write(title.join("romfs/x.bin"), b"theirs").unwrap();
+            let mut state = state_at(&f, "project/");
+            state.settings.azahar_dir = Some(az.path().to_path_buf());
+            state.settings.mod_destination =
+                Some(citrustool::front::settings::ModDestination::Azahar);
+            let mut h = gpu_sized(state, theme, seed, size);
+            h.get_by_label("As a mod (M)").click_accesskit();
+            h.run();
+            save(&mut h, "mod");
+            button(&h, "Send mod").click_accesskit();
+            h.run();
+            button(&h, "Replace").scroll_to_me();
+            h.run();
+            save(&mut h, "ask-replace");
+            let f = fixture();
+            grown_tail_project(&f);
+            let mut state = state_at(&f, "card/");
+            state.sync_form();
+            state.choose_action(citrustool::front::actions::QuickAction::Build);
+            state.choose_target(Target::GameCard);
+            state.run_form();
+            state.tick();
+            let mut h = gpu_sized(state, theme, seed, size);
+            button(&h, "Build without it").scroll_to_me();
+            h.run();
+            save(&mut h, "ask-tail");
+            let f = fixture();
+            let mut h = gpu_sized(state_at(&f, "game.cia"), theme, seed, size);
+            h.key_press(egui::Key::I);
+            h.run();
+            h.state_mut().tick();
+            h.run();
+            save(&mut h, "report");
+        }
+    }
+
     /// The GUI at 1440 x 900 in `theme`.
     fn themed(state: GuiState, theme: egui::Theme) -> Harness<'static, GuiState> {
         let mut state = state;
@@ -1641,14 +1695,14 @@ pub(crate) mod tests {
             let mut frame = None;
             let mut h = Harness::builder()
                 .with_context_setup(move |ctx| theme::install_style(ctx, t.into()))
-                .build_ui(|ui| frame = Some(sheet_frame(ui)));
+                .build_ui(|ui| frame = Some(sheet_frame(ui, 12.0)));
             h.ctx.set_theme(t);
             h.step();
             h.step();
             drop(h);
             let frame = frame.unwrap();
             let roles = crate::look::tokens(crate::look::DEFAULT_SEED, t).roles;
-            assert_eq!(frame.fill, roles.surface_container_high, "{t:?}");
+            assert_eq!(frame.fill, roles.surface, "{t:?}");
             assert_eq!(frame.corner_radius, CornerRadius::same(28));
             assert_eq!(frame.shadow, theme::DIALOG_SHADOW);
             assert_eq!(frame.stroke, Stroke::NONE);

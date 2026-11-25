@@ -520,7 +520,9 @@ fn changes(ui: &mut Ui, t: &Tokens, state: &mut GuiState) {
     let muted = r.on_surface_variant;
     let Some(view) = state.files_here() else {
         let idle = state.running().is_none();
-        let show = widgets::tonal(t, "Show what changed").icon(Icon::History);
+        let show = widgets::tonal(t, "Show what changed")
+            .icon(Icon::History)
+            .full_width();
         if ui.add(show.enabled(idle)).clicked() {
             state.files_failed = None;
             state.load_files();
@@ -1571,6 +1573,24 @@ mod tests {
         h.ctx.set_theme(egui::ThemePreference::Dark);
         h.run();
         h
+    }
+
+    #[test]
+    fn an_open_cards_steps_end_where_the_header_does() {
+        let f = fixture();
+        let project = f.dir.path().join("project/0000/romfs/a.txt");
+        std::fs::write(project, b"edited").unwrap();
+        for (w, h) in [(1280.0, 800.0), (1100.0, 700.0)] {
+            let mut h = harness_sized(state_at(&f, "project/"), 0.25, egui::vec2(w, h));
+            h.key_press(egui::Key::M);
+            h.run();
+            let right = h.ctx.content_rect().right() - crate::look::SIZE.gap;
+            assert!(
+                step(&h, 3).right() <= right + 0.5,
+                "{w} {:?} {right}",
+                step(&h, 3)
+            );
+        }
     }
 
     #[test]

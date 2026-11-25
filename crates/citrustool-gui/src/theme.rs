@@ -86,6 +86,9 @@ pub const DIALOG_SHADOW: Shadow = Shadow {
     color: Color32::from_rgba_premultiplied(0, 0, 0, 38),
 };
 
+/// What lies over the window under a dialog: Material 3's scrim, black at 32 %.
+pub const SCRIM: Color32 = Color32::from_black_alpha(82);
+
 /// The text selection inside inputs: primary under on-primary text. The style's selection (the
 /// secondary container) is too close in tone to the input's surface container highest to show.
 pub fn input_selection(t: &Tokens) -> egui::style::Selection {
