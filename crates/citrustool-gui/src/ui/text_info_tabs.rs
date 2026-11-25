@@ -10,10 +10,10 @@ use eframe::egui::{self, Align, Color32, Layout, RichText, Ui};
 
 use super::text_editor_tab::{heading, kind_name};
 use super::text_tabs::{Cell, table_row};
+use crate::scheme::Roles;
 use crate::text::{
     ExpertTab, FormatInfo, ListFilter, TagFilter, TagKnown, TagRow, TagSource, TagTable, TextPane,
 };
-use crate::theme::Palette;
 use citrustool::front::text::count;
 use citrustool_text::checks::Rule;
 use citrustool_text::msbp::{Catalogue, ParamInfo, ParamKind};
@@ -56,8 +56,8 @@ fn split(
     });
 }
 
-fn muted(ui: &mut Ui, p: &Palette, text: impl Into<String>) {
-    ui.add(egui::Label::new(RichText::new(text.into()).color(p.on_surface_variant)).wrap());
+fn muted(ui: &mut Ui, roles: &Roles, text: impl Into<String>) {
+    ui.add(egui::Label::new(RichText::new(text.into()).color(roles.on_surface_variant)).wrap());
 }
 
 /// A parameter as the table shows it: name and kind, a list with its items.
@@ -142,7 +142,7 @@ fn tag_summary(table: &TagTable, catalogue: Option<&Catalogue>) -> String {
 
 /// The Tags tab, `height` high: every tag with its uses on the left (All, Used, Unknown; a
 /// click shows the tag's details), the chosen tag and the MSBP's colour table on the right.
-pub(super) fn tags_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
+pub(super) fn tags_tab(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height: f32) {
     let table = pane.tag_table();
     let catalogue = pane.catalogue();
     split(
@@ -151,22 +151,22 @@ pub(super) fn tags_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f3
         0.62,
         "text-expert-tags",
         pane,
-        |ui, pane| tag_list(ui, p, pane, &table, catalogue.as_deref()),
+        |ui, pane| tag_list(ui, roles, pane, &table, catalogue.as_deref()),
         |ui, pane| {
-            tag_details(ui, p, pane, &table);
-            colour_table(ui, p, catalogue.as_deref(), &table.source);
+            tag_details(ui, roles, pane, &table);
+            colour_table(ui, roles, catalogue.as_deref(), &table.source);
         },
     );
 }
 
 fn tag_list(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     pane: &mut TextPane,
     table: &Arc<TagTable>,
     catalogue: Option<&Catalogue>,
 ) {
-    muted(ui, p, tag_summary(table, catalogue));
+    muted(ui, roles, tag_summary(table, catalogue));
     ui.add_space(4.0);
     let filter = pane.view.tag_filter.unwrap_or(match table.source {
         TagSource::Catalogue => TagFilter::All,
@@ -196,12 +196,12 @@ fn tag_list(
     let widths = [56.0, w * 0.24, w * 0.18, w * 0.58 - 120.0, 64.0];
     column_names(
         ui,
-        p,
+        roles,
         &widths,
         &["ID", "Tag", "Group", "Parameters", "Used"],
     );
     if rows.is_empty() {
-        muted(ui, p, "No tag matches.");
+        muted(ui, roles, "No tag matches.");
     }
     let selected = pane.view.tag_selected;
     let height = ui.spacing().interact_size.y;
@@ -212,7 +212,7 @@ fn tag_list(
             for row in &rows[range] {
                 let id = egui::Id::unique(("text-tags-row", row.group, row.kind));
                 let at = Some((row.group, row.kind));
-                if table_row(ui, p, &widths, &tag_cells(row), selected == at, id).clicked() {
+                if table_row(ui, roles, &widths, &tag_cells(row), selected == at, id).clicked() {
                     pane.view.tag_selected = at;
                 }
             }
@@ -220,7 +220,7 @@ fn tag_list(
 }
 
 /// A plain header line of column names.
-fn column_names(ui: &mut Ui, p: &Palette, widths: &[f32], names: &[&str]) {
+fn column_names(ui: &mut Ui, roles: &Roles, widths: &[f32], names: &[&str]) {
     let row = ui.spacing().interact_size.y;
     let total: f32 = widths.iter().sum();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(total, row), egui::Sense::hover());
@@ -235,7 +235,7 @@ fn column_names(ui: &mut Ui, p: &Palette, widths: &[f32], names: &[&str]) {
             |ui| {
                 ui.label(
                     RichText::new(*name)
-                        .color(p.on_surface_variant)
+                        .color(roles.on_surface_variant)
                         .family(egui::FontFamily::Name(crate::theme::MEDIUM.into())),
                 );
             },
@@ -245,31 +245,31 @@ fn column_names(ui: &mut Ui, p: &Palette, widths: &[f32], names: &[&str]) {
     ui.painter().hline(
         rect.x_range(),
         rect.bottom(),
-        egui::Stroke::new(1.0, p.outline_variant),
+        egui::Stroke::new(1.0, roles.outline_variant),
     );
 }
 
-fn tag_details(ui: &mut Ui, p: &Palette, pane: &mut TextPane, table: &TagTable) {
+fn tag_details(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, table: &TagTable) {
     let Some(row) = pane
         .view
         .tag_selected
         .and_then(|(g, k)| table.rows.iter().find(|r| (r.group, r.kind) == (g, k)))
     else {
-        muted(ui, p, "Choose a tag to see its parameters and uses.");
+        muted(ui, roles, "Choose a tag to see its parameters and uses.");
         return;
     };
     heading(ui, &format!("{}, {}.{}", row.name, row.group, row.kind));
     match row.known {
-        TagKnown::Catalogue if row.params.is_empty() => muted(ui, p, "No parameters"),
+        TagKnown::Catalogue if row.params.is_empty() => muted(ui, roles, "No parameters"),
         TagKnown::Catalogue => {
             for param in &row.params {
                 ui.label(param_text(param));
             }
         }
-        TagKnown::Profile => muted(ui, p, "The MSBP does not list its parameters."),
+        TagKnown::Profile => muted(ui, roles, "The MSBP does not list its parameters."),
         TagKnown::Unknown => muted(
             ui,
-            p,
+            roles,
             "Neither the MSBP nor the profile knows this tag; its bytes are kept as they are.",
         ),
     }
@@ -277,7 +277,7 @@ fn tag_details(ui: &mut Ui, p: &Palette, pane: &mut TextPane, table: &TagTable) 
         .text
         .profile
         .describe(&format!("{}.{}", row.group, row.kind));
-    muted(ui, p, description);
+    muted(ui, roles, description);
     ui.label(format!(
         "Used {} in this file",
         count(row.used, "time", "times")
@@ -297,12 +297,12 @@ fn tag_details(ui: &mut Ui, p: &Palette, pane: &mut TextPane, table: &TagTable) 
 }
 
 /// The MSBP's colours: a swatch, always with the index, name and value in words.
-fn colour_table(ui: &mut Ui, p: &Palette, catalogue: Option<&Catalogue>, source: &TagSource) {
+fn colour_table(ui: &mut Ui, roles: &Roles, catalogue: Option<&Catalogue>, source: &TagSource) {
     let Some(catalogue) = catalogue else {
         heading(ui, "Colours");
         muted(
             ui,
-            p,
+            roles,
             if matches!(source, TagSource::Unreadable(_)) {
                 "No colour table: the MSBP cannot be read."
             } else {
@@ -313,7 +313,7 @@ fn colour_table(ui: &mut Ui, p: &Palette, catalogue: Option<&Catalogue>, source:
     };
     heading(ui, &format!("Colours, CLR1: {}", catalogue.colors.len()));
     if catalogue.colors.is_empty() {
-        muted(ui, p, "The MSBP has no colours.");
+        muted(ui, roles, "The MSBP has no colours.");
     }
     for c in &catalogue.colors {
         ui.horizontal(|ui| {
@@ -324,7 +324,7 @@ fn colour_table(ui: &mut Ui, p: &Palette, catalogue: Option<&Catalogue>, source:
             ui.painter().rect_stroke(
                 rect,
                 4.0,
-                egui::Stroke::new(1.0, p.outline),
+                egui::Stroke::new(1.0, roles.outline),
                 egui::StrokeKind::Inside,
             );
             ui.label(format!(
@@ -353,7 +353,7 @@ fn rule_name(rule: Rule) -> &'static str {
 
 /// The Limits tab, `height` high: the rules the file breaks, by rule and message (a click
 /// opens the message in Editor), beside the limits the profile states.
-pub(super) fn limits_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
+pub(super) fn limits_tab(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height: f32) {
     let groups = pane.limit_groups();
     let unparsed = pane.unparsed();
     split(
@@ -374,10 +374,10 @@ pub(super) fn limits_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
                         },
                         if unparsed == 1 { "it" } else { "them" }
                     ))
-                    .color(p.warn),
+                    .color(roles.warning),
                 );
             } else if groups.is_empty() {
-                muted(ui, p, "No rule is broken.");
+                muted(ui, roles, "No rule is broken.");
             }
             let w = ui.available_width() - 8.0;
             let widths = [w * 0.22, w * 0.16, w * 0.62];
@@ -410,7 +410,7 @@ pub(super) fn limits_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
                         .open
                         .as_ref()
                         .is_some_and(|o| Some(o.part) == row.part && Some(o.index) == row.message);
-                    if table_row(ui, p, &widths, &cells, current, id)
+                    if table_row(ui, roles, &widths, &cells, current, id)
                         .on_hover_text(row.details.join("\n"))
                         .clicked()
                         && let (Some(part), Some(index)) = (row.part, row.message)
@@ -429,12 +429,12 @@ pub(super) fn limits_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
                 }
             }
         },
-        |ui, pane| limits_stated(ui, p, pane),
+        |ui, pane| limits_stated(ui, roles, pane),
     );
 }
 
 /// The limits the profile states for the open file, and what is checked without one.
-fn limits_stated(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
+fn limits_stated(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
     let profile = pane.text.profile;
     let class = pane.open.as_ref().and_then(|o| o.class);
     let heap = class.and_then(|c| c.heap_limit);
@@ -442,10 +442,10 @@ fn limits_stated(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     let size_now = pane.size_report().and_then(Result::ok).map(|r| r.size);
     let tag_list = pane.catalogue().is_some_and(|c| !c.groups.is_empty());
     if profile.is_generic() {
-        muted(ui, p, citrustool_text::profile::NO_PROFILE);
+        muted(ui, roles, citrustool_text::profile::NO_PROFILE);
         heading(ui, "Checked without a profile");
     } else {
-        muted(ui, p, format!("Game profile: {}", profile.name));
+        muted(ui, roles, format!("Game profile: {}", profile.name));
         match class.and_then(|c| c.text_box.as_ref()) {
             Some(text_box) => {
                 heading(ui, "Text box");
@@ -462,13 +462,13 @@ fn limits_stated(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             }
             None => muted(
                 ui,
-                p,
+                roles,
                 "The profile states no text box for this kind of file, so its lines are not measured.",
             ),
         }
         if !profile.variables.is_empty() {
             heading(ui, "Name and item tags");
-            muted(ui, p, "Counted at the room the game keeps for them:");
+            muted(ui, roles, "Counted at the room the game keeps for them:");
             for v in &profile.variables {
                 let name = profile
                     .tag(v.group, v.kind)
@@ -504,7 +504,7 @@ fn limits_stated(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
 /// The Format tab, `height` high: the open language's header, sections and how saving writes
 /// the file on the left; its label table, attributes, styles and the MSBP's sections on the
 /// right.
-pub(super) fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
+pub(super) fn format_tab(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height: f32) {
     let Some(info) = pane.format_info() else {
         return;
     };
@@ -534,14 +534,14 @@ pub(super) fn format_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
         pane,
         |ui, _| {
             header(ui, &info);
-            sections(ui, p, &info);
-            writing_back(ui, p, heap, size_now);
+            sections(ui, roles, &info);
+            writing_back(ui, roles, heap, size_now);
         },
         |ui, _| {
-            label_table(ui, p, &info);
-            attributes(ui, p, &info, catalogue.as_deref());
-            styles(ui, p, &info, catalogue.as_deref());
-            msbp_contents(ui, p, catalogue.as_deref(), problem.as_deref());
+            label_table(ui, roles, &info);
+            attributes(ui, roles, &info, catalogue.as_deref());
+            styles(ui, roles, &info, catalogue.as_deref());
+            msbp_contents(ui, roles, catalogue.as_deref(), problem.as_deref());
         },
     );
 }
@@ -573,11 +573,11 @@ fn header(ui: &mut Ui, info: &FormatInfo) {
     ));
 }
 
-fn sections(ui: &mut Ui, p: &Palette, info: &FormatInfo) {
+fn sections(ui: &mut Ui, roles: &Roles, info: &FormatInfo) {
     heading(ui, "Sections");
     let w = ui.available_width() - 8.0;
     let widths = [64.0, 80.0, 96.0, (w - 240.0).max(80.0)];
-    column_names(ui, p, &widths, &["Block", "Offset", "Size", "Notes"]);
+    column_names(ui, roles, &widths, &["Block", "Offset", "Size", "Notes"]);
     for (n, s) in info.sections.iter().enumerate() {
         let note = match &s.magic {
             b"LBL1" => info.label_slots.map_or(String::new(), |slots| {
@@ -600,7 +600,7 @@ fn sections(ui: &mut Ui, p: &Palette, info: &FormatInfo) {
         ];
         table_row(
             ui,
-            p,
+            roles,
             &widths,
             &cells,
             false,
@@ -609,26 +609,26 @@ fn sections(ui: &mut Ui, p: &Palette, info: &FormatInfo) {
     }
 }
 
-fn label_table(ui: &mut Ui, p: &Palette, info: &FormatInfo) {
+fn label_table(ui: &mut Ui, roles: &Roles, info: &FormatInfo) {
     heading(ui, "Label table, LBL1");
     match info.label_slots {
         Some(slots) => {
             ui.label(format!("Slots: {slots}"));
             muted(
                 ui,
-                p,
+                roles,
                 "Hash: h = h × 0x492 + byte over the label's bytes, slot = h mod slots, as LibMessageStudio finds a label.",
             );
         }
-        None => muted(ui, p, "The file has no label table."),
+        None => muted(ui, roles, "The file has no label table."),
     }
 }
 
-fn writing_back(ui: &mut Ui, p: &Palette, heap: Option<u64>, size_now: Option<u64>) {
+fn writing_back(ui: &mut Ui, roles: &Roles, heap: Option<u64>, size_now: Option<u64>) {
     heading(ui, "Writing back");
     muted(
         ui,
-        p,
+        roles,
         "Sections CitrusTool does not change stay byte for byte. Edited messages are encoded again into TXT2, whose size, the offsets after it and the file size are written anew.",
     );
     let now = size_now.map_or_else(String::new, |s| {
@@ -636,7 +636,7 @@ fn writing_back(ui: &mut Ui, p: &Palette, heap: Option<u64>, size_now: Option<u6
     });
     muted(
         ui,
-        p,
+        roles,
         match heap {
             Some(limit) => format!("The game keeps {limit} B for this file.{now}"),
             None => format!("No size limit is known for this file.{now}"),
@@ -644,10 +644,10 @@ fn writing_back(ui: &mut Ui, p: &Palette, heap: Option<u64>, size_now: Option<u6
     );
 }
 
-fn attributes(ui: &mut Ui, p: &Palette, info: &FormatInfo, catalogue: Option<&Catalogue>) {
+fn attributes(ui: &mut Ui, roles: &Roles, info: &FormatInfo, catalogue: Option<&Catalogue>) {
     let Some((n, size)) = info.attributes else {
         heading(ui, "Attributes");
-        muted(ui, p, "The file has no ATR1.");
+        muted(ui, roles, "The file has no ATR1.");
         return;
     };
     let named = catalogue.filter(|c| !c.attributes.is_empty());
@@ -674,10 +674,10 @@ fn attributes(ui: &mut Ui, p: &Palette, info: &FormatInfo, catalogue: Option<&Ca
     }
 }
 
-fn styles(ui: &mut Ui, p: &Palette, info: &FormatInfo, catalogue: Option<&Catalogue>) {
+fn styles(ui: &mut Ui, roles: &Roles, info: &FormatInfo, catalogue: Option<&Catalogue>) {
     let Some((n, uses)) = &info.styles else {
         heading(ui, "Styles");
-        muted(ui, p, "The file has no TSY1.");
+        muted(ui, roles, "The file has no TSY1.");
         return;
     };
     let used = |i: u32| uses.iter().find(|(s, _)| *s == i).map_or(0, |(_, u)| *u);
@@ -709,12 +709,12 @@ fn styles(ui: &mut Ui, p: &Palette, info: &FormatInfo, catalogue: Option<&Catalo
     }
 }
 
-fn msbp_contents(ui: &mut Ui, p: &Palette, catalogue: Option<&Catalogue>, problem: Option<&str>) {
+fn msbp_contents(ui: &mut Ui, roles: &Roles, catalogue: Option<&Catalogue>, problem: Option<&str>) {
     heading(ui, "Project file, MSBP");
     let Some(c) = catalogue else {
         muted(
             ui,
-            p,
+            roles,
             problem.map_or_else(
                 || "This project has no MSBP.".to_string(),
                 |why| format!("The MSBP cannot be read: {why}"),
@@ -724,7 +724,7 @@ fn msbp_contents(ui: &mut Ui, p: &Palette, catalogue: Option<&Catalogue>, proble
     };
     let w = ui.available_width() - 8.0;
     let widths = [64.0, 120.0, (w - 184.0).max(80.0)];
-    column_names(ui, p, &widths, &["Block", "Entries", "Size"]);
+    column_names(ui, roles, &widths, &["Block", "Entries", "Size"]);
     for (n, s) in c.sections.iter().enumerate() {
         let entries = c
             .counts
@@ -739,7 +739,7 @@ fn msbp_contents(ui: &mut Ui, p: &Palette, catalogue: Option<&Catalogue>, proble
         ];
         table_row(
             ui,
-            p,
+            roles,
             &widths,
             &cells,
             false,
@@ -748,7 +748,9 @@ fn msbp_contents(ui: &mut Ui, p: &Palette, catalogue: Option<&Catalogue>, proble
     }
     for problem in &c.problems {
         let magic = String::from_utf8_lossy(&problem.magic).into_owned();
-        ui.label(RichText::new(format!("Could not read {magic}: {}", problem.why)).color(p.warn));
+        ui.label(
+            RichText::new(format!("Could not read {magic}: {}", problem.why)).color(roles.warning),
+        );
     }
 }
 

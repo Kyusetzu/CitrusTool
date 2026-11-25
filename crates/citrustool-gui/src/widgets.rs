@@ -587,6 +587,20 @@ pub fn segmented<T: Copy + PartialEq>(
     choices: &[(T, &str)],
     current: &mut T,
 ) -> Option<T> {
+    let chosen = segmented_of(ui, t, choices, Some(*current));
+    if let Some(value) = chosen {
+        *current = value;
+    }
+    chosen
+}
+
+/// [`segmented`] with perhaps none of `choices` chosen.
+pub fn segmented_of<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    t: &Tokens,
+    choices: &[(T, &str)],
+    current: Option<T>,
+) -> Option<T> {
     let r = &t.roles;
     let enabled = ui.is_enabled();
     let font = t.type_scale.label_large.font();
@@ -595,7 +609,7 @@ pub fn segmented<T: Copy + PartialEq>(
         ui.spacing_mut().item_spacing.x = 0.0;
         let last = choices.len().saturating_sub(1);
         for (i, &(value, label)) in choices.iter().enumerate() {
-            let selected = *current == value;
+            let selected = current == Some(value);
             let end = |cond: bool| if cond { t.radius.full } else { 0 };
             let corner = CornerRadius {
                 nw: end(i == 0),
@@ -637,7 +651,6 @@ pub fn segmented<T: Copy + PartialEq>(
                 painter.galley(pos2(x, y), galley, content);
             }
             if response.clicked() && !selected {
-                *current = value;
                 chosen = Some(value);
             }
         }

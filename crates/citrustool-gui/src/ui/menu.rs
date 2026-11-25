@@ -3,9 +3,10 @@
 
 use eframe::egui::{self, FontFamily, RichText, ThemePreference, Ui};
 
-use super::{PILL, filled, outlined, paint_state_layer, palette, segmented};
+use crate::look::Tokens;
 use crate::state::{GuiState, Sheet, Status};
-use crate::theme::{MEDIUM, Palette};
+use crate::theme::MEDIUM;
+use crate::widgets::{filled, outlined, segmented_of};
 use citrustool::front::guide;
 use citrustool::front::setup::seeddb_ready;
 use citrustool::keys_cmd::ExportFormat;
@@ -50,7 +51,7 @@ pub(super) fn sheet(ui: &mut Ui, state: &mut GuiState) {
     let Some(sheet) = state.sheet else {
         return;
     };
-    let p = palette(ui);
+    let t = crate::look::of(ui);
     let key_file = state.key_file();
     let shown = key_file
         .clone()
@@ -84,34 +85,36 @@ pub(super) fn sheet(ui: &mut Ui, state: &mut GuiState) {
                     for section in sections.iter().filter(|s| shows.contains(&s.title)) {
                         // a sheet of one section has its title as the heading already
                         let title = (section.title != sheet.title()).then_some(section.title);
-                        section_head(ui, &p, title, section.status.as_deref());
+                        section_head(ui, &t, title, section.status.as_deref());
                         for line in &section.lines {
                             ui.add(
-                                egui::Label::new(RichText::new(line).color(p.on_surface_variant))
-                                    .wrap(),
+                                egui::Label::new(
+                                    RichText::new(line).color(t.roles.on_surface_variant),
+                                )
+                                .wrap(),
                             );
                         }
                         ui.add_space(6.0);
                         match section.title {
-                            "Keys" => key_actions(ui, &p, state, idle),
-                            "Console" => console_fields(ui, &p, state, idle),
-                            "Emulator" => emulator_folder(ui, &p, state),
+                            "Keys" => key_actions(ui, &t, state, idle),
+                            "Console" => console_fields(ui, &t, state, idle),
+                            "Emulator" => emulator_folder(ui, &t, state),
                             _ => {}
                         }
                         ui.add_space(16.0);
                     }
                     match sheet {
                         Sheet::Appearance => {
-                            ui.horizontal(|ui| theme_switch(ui, &p, state));
+                            ui.horizontal(|ui| theme_switch(ui, &t, state));
                         }
-                        Sheet::Shortcuts => shortcuts(ui, &p),
-                        Sheet::About => about(ui, &p),
+                        Sheet::Shortcuts => shortcuts(ui, &t),
+                        Sheet::About => about(ui, &t),
                         _ => {}
                     }
                 });
             ui.add_space(16.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(outlined(&p, "Close")).on_hover_text("Esc").clicked() {
+                if ui.add(outlined(&t, "Close")).on_hover_text("Esc").clicked() {
                     close = true;
                 }
             });
@@ -125,7 +128,7 @@ pub(super) fn sheet(ui: &mut Ui, state: &mut GuiState) {
 }
 
 /// A section's title with its status in the ok or warn tone.
-fn section_head(ui: &mut Ui, p: &Palette, title: Option<&str>, status: Option<&str>) {
+fn section_head(ui: &mut Ui, t: &Tokens, title: Option<&str>, status: Option<&str>) {
     ui.horizontal(|ui| {
         if let Some(title) = title {
             ui.label(RichText::new(title).family(FontFamily::Name(MEDIUM.into())));
@@ -135,9 +138,9 @@ fn section_head(ui: &mut Ui, p: &Palette, title: Option<&str>, status: Option<&s
                 .iter()
                 .any(|word| status.starts_with(word))
             {
-                p.ok
+                t.roles.success
             } else {
-                p.warn
+                t.roles.warning
             };
             ui.label(RichText::new(status).color(colour));
         }
@@ -145,13 +148,17 @@ fn section_head(ui: &mut Ui, p: &Palette, title: Option<&str>, status: Option<&s
 }
 
 /// The keys and what they do.
-fn shortcuts(ui: &mut Ui, p: &Palette) {
+fn shortcuts(ui: &mut Ui, t: &Tokens) {
     egui::Grid::new("shortcuts")
         .num_columns(2)
         .spacing([24.0, 8.0])
         .show(ui, |ui| {
             for (keys, what) in SHORTCUTS {
-                ui.label(RichText::new(*keys).monospace().color(p.on_surface_variant));
+                ui.label(
+                    RichText::new(*keys)
+                        .monospace()
+                        .color(t.roles.on_surface_variant),
+                );
                 ui.label(*what);
                 ui.end_row();
             }
@@ -159,7 +166,7 @@ fn shortcuts(ui: &mut Ui, p: &Palette) {
 }
 
 /// The version, and where the keys come from.
-fn about(ui: &mut Ui, p: &Palette) {
+fn about(ui: &mut Ui, t: &Tokens) {
     ui.label(RichText::new("CitrusTool").family(FontFamily::Name(MEDIUM.into())));
     ui.label(concat!("Version ", env!("CARGO_PKG_VERSION")));
     ui.label("Licence: none yet; CitrusTool is a private project.");
@@ -169,27 +176,24 @@ fn about(ui: &mut Ui, p: &Palette) {
             RichText::new(
                 "Unpacks and rebuilds Nintendo 3DS titles. It ships no keys: they come from your own console.",
             )
-            .color(p.on_surface_variant),
+            .color(t.roles.on_surface_variant),
         )
         .wrap(),
     );
 }
 
 /// Putting the keys in place: from a console dump or an existing key file.
-pub(super) fn key_actions(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: bool) {
+pub(super) fn key_actions(ui: &mut Ui, t: &Tokens, state: &mut GuiState, idle: bool) {
     let start = state.listing.dir.clone();
     ui.horizontal_wrapped(|ui| {
-        let dump = ui.add_enabled(idle, filled(p, "Use console dump…"));
-        if idle {
-            paint_state_layer(ui, &dump, p.on_primary, PILL);
-        }
+        let dump = ui.add(filled(t, "Use console dump…").enabled(idle));
         if dump.clicked()
             && let Some(dir) = rfd::FileDialog::new().set_directory(&start).pick_folder()
         {
             state.setup_from_dump(dir);
         }
         if ui
-            .add_enabled(idle, outlined(p, "Import key file…"))
+            .add(outlined(t, "Import key file…").enabled(idle))
             .clicked()
             && let Some(file) = rfd::FileDialog::new().set_directory(&start).pick_file()
         {
@@ -197,7 +201,7 @@ pub(super) fn key_actions(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: 
         }
         let has_keys = state.keys_count.is_some();
         if ui
-            .add_enabled(idle && has_keys, outlined(p, "Export key file…"))
+            .add(outlined(t, "Export key file…").enabled(idle && has_keys))
             .on_hover_text("Writes the keys for another emulator, in the format chosen beside")
             .clicked()
             && let Some(file) = rfd::FileDialog::new()
@@ -215,11 +219,11 @@ pub(super) fn key_actions(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: 
             (ExportFormat::Azahar, "Azahar"),
             (ExportFormat::Legacy, "Citra"),
         ];
-        if let Some(format) = segmented(ui, p, &formats, Some(state.keys_format)) {
+        if let Some(format) = segmented_of(ui, t, &formats, Some(state.keys_format)) {
             state.keys_format = format;
         }
         if ui
-            .add_enabled(idle, outlined(p, "Show key details"))
+            .add(outlined(t, "Show key details").enabled(idle))
             .clicked()
         {
             state.keys_status();
@@ -232,15 +236,15 @@ pub(super) fn key_actions(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: 
     }
     if let Some(result) = &state.setup_result {
         let (text, colour) = match result {
-            Status::Info(text) => (text, p.on_surface_variant),
-            Status::Error(text) => (text, p.error),
+            Status::Info(text) => (text, t.roles.on_surface_variant),
+            Status::Error(text) => (text, t.roles.error),
         };
         ui.add(egui::Label::new(RichText::new(text).color(colour)).wrap());
     }
 }
 
 /// The 3DS on the network: its address, ftpd's port and the folder CIAs are copied to.
-fn console_fields(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: bool) {
+fn console_fields(ui: &mut Ui, t: &Tokens, state: &mut GuiState, idle: bool) {
     let mut changed = false;
     egui::Grid::new("console-fields")
         .num_columns(2)
@@ -287,7 +291,7 @@ fn console_fields(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: bool) {
     }
     let ready = idle && state.settings.console.is_some();
     if ui
-        .add_enabled(ready, outlined(p, "Test connection"))
+        .add(outlined(t, "Test connection").enabled(ready))
         .on_hover_text("Logs in to ftpd on the 3DS and out again")
         .clicked()
     {
@@ -295,23 +299,23 @@ fn console_fields(ui: &mut Ui, p: &Palette, state: &mut GuiState, idle: bool) {
     }
     if let Some(result) = &state.console_result {
         let (text, colour) = match result {
-            Status::Info(text) => (text, p.on_surface_variant),
-            Status::Error(text) => (text, p.error),
+            Status::Info(text) => (text, t.roles.on_surface_variant),
+            Status::Error(text) => (text, t.roles.error),
         };
         ui.add(egui::Label::new(RichText::new(text).color(colour)).wrap());
     }
 }
 
 /// AzaharPlus's data folder, when it is not where CitrusTool looks.
-fn emulator_folder(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+fn emulator_folder(ui: &mut Ui, t: &Tokens, state: &mut GuiState) {
     ui.horizontal_wrapped(|ui| {
-        if ui.add(outlined(p, "Choose folder…")).clicked()
+        if ui.add(outlined(t, "Choose folder…")).clicked()
             && let Some(dir) = rfd::FileDialog::new().pick_folder()
         {
             state.settings.azahar_dir = Some(dir);
             state.save_settings();
         }
-        if state.settings.azahar_dir.is_some() && ui.add(outlined(p, "Find it again")).clicked() {
+        if state.settings.azahar_dir.is_some() && ui.add(outlined(t, "Find it again")).clicked() {
             state.settings.azahar_dir = None;
             state.save_settings();
         }
@@ -319,13 +323,13 @@ fn emulator_folder(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
 }
 
 /// The light/dark switch: a segmented button of System, Light and Dark.
-fn theme_switch(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+fn theme_switch(ui: &mut Ui, t: &Tokens, state: &mut GuiState) {
     let choices = [
         (ThemePreference::System, "System"),
         (ThemePreference::Light, "Light"),
         (ThemePreference::Dark, "Dark"),
     ];
-    if let Some(choice) = segmented(ui, p, &choices, Some(state.theme)) {
+    if let Some(choice) = segmented_of(ui, t, &choices, Some(state.theme)) {
         state.set_theme(choice);
         ui.ctx().set_theme(choice);
     }

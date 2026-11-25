@@ -7,9 +7,10 @@ use eframe::egui::{self, Align, Color32, FontFamily, Key, Layout, RichText, Sens
 
 use super::text_editor_tab::{heading, inspector, list_keys, selection};
 use crate::icons::Icon;
+use crate::scheme::Roles;
 use crate::state::Status;
 use crate::text::{Column, ExpertTab, TextPane};
-use crate::theme::{MEDIUM, Palette};
+use crate::theme::MEDIUM;
 use crate::widgets;
 
 /// The id of the Source tab's field for (path, part, index).
@@ -30,7 +31,7 @@ fn row_id(table: &str, index: usize) -> egui::Id {
 /// (shape, not only tone).
 pub(super) fn table_row(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     widths: &[f32],
     cells: &[Cell],
     selected: bool,
@@ -69,7 +70,11 @@ pub(super) fn table_row(
             egui::pos2(x + 8.0, rect.top()),
             egui::vec2((width - 12.0).max(0.0), row),
         );
-        let tone = if *warn && !selected { p.warn } else { content };
+        let tone = if *warn && !selected {
+            roles.warning
+        } else {
+            content
+        };
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(cell)
@@ -99,7 +104,7 @@ pub(super) fn table_row(
 /// `sorted` (its number, going down), carries an arrow); the one clicked.
 fn table_head(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     widths: &[f32],
     names: &[String],
     sorted: Option<(usize, bool)>,
@@ -118,7 +123,7 @@ fn table_head(
             |ui| {
                 ui.spacing_mut().button_padding.x = 8.0;
                 let text = RichText::new(name)
-                    .color(p.on_surface_variant)
+                    .color(roles.on_surface_variant)
                     .family(FontFamily::Name(MEDIUM.into()));
                 let mut response = ui.add(
                     egui::Button::new(text)
@@ -134,7 +139,7 @@ fn table_head(
                     };
                     let at = egui::pos2(r.right() + 8.0, r.center().y);
                     let painter = ui.painter();
-                    widgets::paint_icon(painter, icon, false, at, 20.0, p.on_surface);
+                    widgets::paint_icon(painter, icon, false, at, 20.0, roles.on_surface);
                     response = response.on_hover_text(if down {
                         "Ordered by this, going down; click to turn round"
                     } else {
@@ -151,7 +156,7 @@ fn table_head(
     ui.painter().hline(
         rect.x_range(),
         rect.bottom(),
-        egui::Stroke::new(1.0, p.outline_variant),
+        egui::Stroke::new(1.0, roles.outline_variant),
     );
     clicked
 }
@@ -186,7 +191,7 @@ const COLUMNS: [(Column, &str); 6] = [
 /// The Messages tab, `height` high: the table on the left (click a column to order by it, again
 /// to turn it round; Up, Down, Home, End move; Enter opens the message in Editor) and the
 /// Editor tab's inspector for the selected row on the right.
-pub(super) fn messages_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
+pub(super) fn messages_tab(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height: f32) {
     let r = crate::look::of(ui).roles;
     let width = ui.available_width();
     let cards = [
@@ -195,17 +200,17 @@ pub(super) fn messages_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height
     ];
     super::columns(ui, height, cards, |ui, column| {
         if column == 0 {
-            messages_table(ui, p, pane, height);
+            messages_table(ui, roles, pane, height);
         } else {
             egui::ScrollArea::vertical()
                 .id_salt("text-expert-messages-inspector")
                 .auto_shrink([false, false])
-                .show(ui, |ui| inspector(ui, p, pane, None));
+                .show(ui, |ui| inspector(ui, roles, pane, None));
         }
     });
 }
 
-fn messages_table(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
+fn messages_table(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height: f32) {
     let (column, down) = pane.view.sort;
     let rows = pane.messages_table();
     let Some(open) = pane.open.as_mut() else {
@@ -220,7 +225,7 @@ fn messages_table(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
     if parts > 1 {
         facts.push(format!("{parts} languages"));
     }
-    ui.label(RichText::new(facts.join(", ")).color(p.on_surface_variant));
+    ui.label(RichText::new(facts.join(", ")).color(roles.on_surface_variant));
     let w = ui.available_width() - 8.0;
     let widths = [48.0, w * 0.18, w * 0.62 - 160.0, 56.0, 56.0, w * 0.2];
     let names: Vec<String> = COLUMNS
@@ -228,7 +233,7 @@ fn messages_table(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
         .map(|(_, name)| (*name).to_string())
         .collect();
     let sorted = COLUMNS.iter().position(|(c, _)| *c == column);
-    if let Some(n) = table_head(ui, p, &widths, &names, sorted.map(|at| (at, down))) {
+    if let Some(n) = table_head(ui, roles, &widths, &names, sorted.map(|at| (at, down))) {
         let chosen = COLUMNS[n].0;
         pane.view.sort = (chosen, chosen == column && !down);
     }
@@ -255,7 +260,7 @@ fn messages_table(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
                 (r.state(), warn),
             ];
             let id = row_id("messages", r.index);
-            let response = table_row(ui, p, &widths, &cells, r.index == open.index, id);
+            let response = table_row(ui, roles, &widths, &cells, r.index == open.index, id);
             if response.clicked() {
                 chosen = Some(r.index);
             }
@@ -265,7 +270,7 @@ fn messages_table(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
         }
     });
     if rows.is_empty() {
-        ui.label(RichText::new("This language has no messages.").color(p.on_surface_variant));
+        ui.label(RichText::new("This language has no messages.").color(roles.on_surface_variant));
     }
     if let Some(i) = chosen {
         open.index = i;
@@ -290,7 +295,7 @@ fn dump(bytes: &[u8], base: usize) -> String {
 
 /// The Source tab, `height` high: each language's sections with offset and size on the left;
 /// the selected message's source (tags marked) and the bytes of the selection on the right.
-pub(super) fn source_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
+pub(super) fn source_tab(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height: f32) {
     let r = crate::look::of(ui).roles;
     let width = ui.available_width();
     let cards = [
@@ -302,17 +307,17 @@ pub(super) fn source_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
             egui::ScrollArea::vertical()
                 .id_salt("text-expert-sections")
                 .auto_shrink([false, false])
-                .show(ui, |ui| section_tree(ui, p, pane));
+                .show(ui, |ui| section_tree(ui, roles, pane));
         } else {
             egui::ScrollArea::vertical()
                 .id_salt("text-expert-source-body")
                 .auto_shrink([false, false])
-                .show(ui, |ui| source_body(ui, p, pane));
+                .show(ui, |ui| source_body(ui, roles, pane));
         }
     });
 }
 
-fn section_tree(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
+fn section_tree(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
     let sections = pane.sections();
     let Some(open) = pane.open.as_mut() else {
         return;
@@ -323,7 +328,7 @@ fn section_tree(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     } else {
         "Offsets from the start of the file, as Save would write them."
     };
-    ui.label(RichText::new(what).small().color(p.on_surface_variant));
+    ui.label(RichText::new(what).small().color(roles.on_surface_variant));
     let t = crate::look::of(ui);
     let mut show = None;
     for (part, list) in sections.iter().enumerate() {
@@ -343,7 +348,7 @@ fn section_tree(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
                     .spacing([16.0, 4.0])
                     .show(ui, |ui| {
                         for head in ["Section", "Offset", "Size"] {
-                            ui.label(RichText::new(head).small().color(p.on_surface_variant));
+                            ui.label(RichText::new(head).small().color(roles.on_surface_variant));
                         }
                         ui.end_row();
                         for s in list {
@@ -369,7 +374,7 @@ fn section_tree(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     }
 }
 
-fn source_body(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
+fn source_body(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
     let profile = pane.text.profile;
     let Some(open) = pane.open.as_mut() else {
         return;
@@ -377,7 +382,7 @@ fn source_body(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     let part = open.part;
     let count = open.file.parts[part].messages.len();
     if open.index >= count {
-        ui.label(RichText::new("This language has no messages.").color(p.on_surface_variant));
+        ui.label(RichText::new("This language has no messages.").color(roles.on_surface_variant));
         return;
     }
     let order: Vec<usize> = (0..count).collect();
@@ -400,10 +405,14 @@ fn source_body(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             index + 1
         ))
         .small()
-        .color(p.on_surface_variant),
+        .color(roles.on_surface_variant),
     );
     let id = source_id(&open.path, part, index);
-    let (normal, tag, under) = (p.on_surface, p.on_surface, p.container_highest);
+    let (normal, tag, under) = (
+        roles.on_surface,
+        roles.on_surface,
+        roles.surface_container_highest,
+    );
     let mut layouter = |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap: f32| {
         let text = buffer.as_str();
         let mut job = egui::text::LayoutJob::default();
@@ -432,7 +441,7 @@ fn source_body(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     };
     let mut shown = markup.as_str();
     egui::Frame::new()
-        .fill(p.container_lowest)
+        .fill(roles.surface_container_lowest)
         .corner_radius(crate::look::RADIUS.chip)
         .show(ui, |ui| {
             let response = super::text_input(
@@ -508,14 +517,14 @@ fn source_body(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
                 }
             ))
             .small()
-            .color(p.on_surface_variant),
+            .color(roles.on_surface_variant),
         );
     }
 }
 
 /// The Languages tab, `height` high: each message in every language side by side, its widest
 /// line where the game profile and font allow; CSV out and in under the table.
-pub(super) fn languages_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
+pub(super) fn languages_tab(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height: f32) {
     let rows = pane.language_rows();
     let blocked = pane.csv_blocked();
     let Some(open) = pane.open.as_mut() else {
@@ -546,7 +555,7 @@ pub(super) fn languages_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, heigh
             widths.push(widest);
             names.push("Widest line".into());
         }
-        table_head(ui, p, &widths, &names, None);
+        table_head(ui, roles, &widths, &names, None);
         let order: Vec<usize> = rows.iter().map(|r| r.index).collect();
         let (mut chosen, open_in_editor) = table_keys(ui, "languages", &order, open.index);
         let row = ui.spacing().interact_size.y;
@@ -579,7 +588,7 @@ pub(super) fn languages_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, heigh
                     });
                 }
                 let id = row_id("languages", r.index);
-                let response = table_row(ui, p, &widths, &cells, r.index == open.index, id);
+                let response = table_row(ui, roles, &widths, &cells, r.index == open.index, id);
                 if response.clicked() {
                     chosen = Some(r.index);
                 }
@@ -597,15 +606,15 @@ pub(super) fn languages_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, heigh
         ui.label(
             RichText::new("Widths need the game profile's text box and the game font.")
                 .small()
-                .color(p.on_surface_variant),
+                .color(roles.on_surface_variant),
         );
     }
-    csv_box(ui, p, pane, blocked);
+    csv_box(ui, roles, pane, blocked);
 }
 
 /// CSV out and in for the open file: Export writes the CSV; Check import is the dry run (nothing
 /// written); Apply import writes what the check found.
-fn csv_box(ui: &mut Ui, p: &Palette, pane: &mut TextPane, blocked: Option<&'static str>) {
+fn csv_box(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, blocked: Option<&'static str>) {
     let t = crate::look::of(ui);
     let (mut export, mut check, mut apply) = (false, false, false);
     let csv = &mut pane.view.csv;
@@ -644,9 +653,9 @@ fn csv_box(ui: &mut Ui, p: &Palette, pane: &mut TextPane, blocked: Option<&'stat
     });
     if let Some((_, report)) = &csv.checked {
         let tone = if report.errors.is_empty() {
-            p.ok
+            roles.success
         } else {
-            p.warn
+            roles.warning
         };
         let mut line = format!(
             "{} would change",
@@ -663,17 +672,17 @@ fn csv_box(ui: &mut Ui, p: &Palette, pane: &mut TextPane, blocked: Option<&'stat
             ui.label(
                 RichText::new(format!("Line {}: {}", error.line, error.what))
                     .small()
-                    .color(p.warn),
+                    .color(roles.warning),
             );
         }
         if let Some(why) = blocked.filter(|_| !report.changed.is_empty()) {
-            ui.label(RichText::new(why).small().color(p.on_surface_variant));
+            ui.label(RichText::new(why).small().color(roles.on_surface_variant));
         }
     }
     if let Some(result) = &csv.result {
         let (line, tone) = match result {
-            Status::Info(line) => (line, p.ok),
-            Status::Error(line) => (line, p.warn),
+            Status::Info(line) => (line, roles.success),
+            Status::Error(line) => (line, roles.warning),
         };
         ui.add(egui::Label::new(RichText::new(line).color(tone)).truncate());
     }

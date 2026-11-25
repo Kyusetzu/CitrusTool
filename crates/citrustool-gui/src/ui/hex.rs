@@ -2,8 +2,8 @@
 
 use eframe::egui::{self, RichText, Ui};
 
+use crate::scheme::Roles;
 use crate::state::{GuiState, Status};
-use crate::theme::Palette;
 use citrustool::front::hex;
 
 use crate::icons::Icon;
@@ -29,7 +29,7 @@ const ROWS: f32 = 4.0;
 /// of height.
 pub(super) fn pane(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     state: &mut GuiState,
     project: &std::path::Path,
     path: &str,
@@ -171,10 +171,10 @@ pub(super) fn pane(
     let wrote_path = (write || restore).then(|| open.path.clone());
     match &open.status {
         Some(Status::Info(line)) => {
-            ui.label(RichText::new(line).color(p.on_surface_variant));
+            ui.label(RichText::new(line).color(roles.on_surface_variant));
         }
         Some(Status::Error(line)) => {
-            ui.label(RichText::new(line).color(p.warn));
+            ui.label(RichText::new(line).color(roles.warning));
         }
         None => {}
     }

@@ -23,8 +23,8 @@ License 2.0.
 
 ## Cuts
 
-- `RobotoFlex-Regular.ttf`, `-Medium.ttf`, `-SemiBold.ttf`: `wght` 400, 500, 600, every other axis
-  at its default, named Roboto Flex Regular, Medium and SemiBold.
+- `RobotoFlex-Regular.ttf`, `-Medium.ttf`: `wght` 400, 500, every other axis
+  at its default, named Roboto Flex Regular and Medium.
 - `MaterialSymbolsRounded-Outlined.ttf`, `-Filled.ttf`: the symbols in `src/icons.rs` only, `FILL`
   0 and 1, `wght` 400, `opsz` 24, `GRAD` 0, without layout tables (egui has no ligatures). `cut.py` checks the `SAME_WHEN_FILLED` list in
   `src/icons.rs` against the outlines.

@@ -9,21 +9,22 @@ use eframe::egui::{
 use super::editor::{Pick, action_head, card as card_frame, main_action, output_row, path_row};
 use crate::icons::Icon;
 use crate::look::Tokens;
+use crate::scheme::Roles;
 use crate::state::{GuiState, Status};
 use crate::text::{Leave, TextPane, TextTask};
-use crate::theme::{MEDIUM, Palette};
+use crate::theme::MEDIUM;
 use crate::widgets::{self, MarkGround};
 use citrustool::front::text::count;
 
 /// The Text card of a project: search, export or import its text.
-pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+pub(super) fn card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
     let t = crate::look::of(ui);
     let idle = state.running().is_none();
     let browse_dir = state.listing.dir.clone();
     let project = state.text_project();
     let Some(pane) = state.text_pane() else {
-        card_frame(ui, p, |ui| {
-            action_head(ui, p, "Text", "This project's text cannot be read.");
+        card_frame(ui, roles, |ui| {
+            action_head(ui, roles, "Text", "This project's text cannot be read.");
         });
         return;
     };
@@ -43,10 +44,10 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let mut apply = false;
     let mut open_hit = None;
     let card = &mut state.text_card;
-    card_frame(ui, p, |ui| {
+    card_frame(ui, roles, |ui| {
         action_head(
             ui,
-            p,
+            roles,
             "Text",
             &format!(
                 "Search, export or import the game text: {} ({}).",
@@ -174,7 +175,9 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             TextTask::Check => {
                 if let Some((_, report, unreadable)) = card.checked.as_ref() {
                     if *unreadable {
-                        ui.label(RichText::new("Some files could not be read.").color(p.warn));
+                        ui.label(
+                            RichText::new("Some files could not be read.").color(roles.warning),
+                        );
                     }
                     egui::ScrollArea::vertical()
                         .id_salt("text-check")
@@ -195,7 +198,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                             count(summary.hits, "hit", "hits"),
                             count(summary.files, "file", "files")
                         ))
-                        .color(p.on_surface_variant),
+                        .color(roles.on_surface_variant),
                     );
                     ui.spacing_mut().item_spacing.y = 2.0;
                     egui::ScrollArea::vertical()
@@ -226,7 +229,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     .as_ref()
                     .filter(|(p, _)| Some(p) == project.as_ref())
                 {
-                    ui.label(RichText::new(line).color(p.ok));
+                    ui.label(RichText::new(line).color(roles.success));
                 }
             }
             TextTask::Import => {
@@ -236,9 +239,9 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     .filter(|(p, ..)| Some(p) == project.as_ref())
                 {
                     let tone = if report.errors.is_empty() {
-                        p.ok
+                        roles.success
                     } else {
-                        p.warn
+                        roles.warning
                     };
                     let head = if *applied {
                         format!("{} written", count(report.written.len(), "file", "files"))
@@ -257,7 +260,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                             for error in &report.errors {
                                 ui.label(
                                     RichText::new(format!("Line {}: {}", error.line, error.what))
-                                        .color(p.warn),
+                                        .color(roles.warning),
                                 );
                             }
                             for path in &report.skipped_files {
@@ -265,11 +268,11 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                                     RichText::new(format!(
                                         "Not written: {path} (a row has an error)"
                                     ))
-                                    .color(p.warn),
+                                    .color(roles.warning),
                                 );
                             }
                             for warning in &report.warnings {
-                                ui.label(RichText::new(warning).color(p.on_surface_variant));
+                                ui.label(RichText::new(warning).color(roles.on_surface_variant));
                             }
                         });
                     let ready = !*applied && !report.changed.is_empty() && *csv == card.csv.trim();
@@ -339,7 +342,7 @@ pub(super) fn holds_text(pane: Option<&TextPane>, path: &str) -> bool {
 /// The text files of an archive: a list to choose from, and the one chosen.
 pub(super) fn archive_pane(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     state: &mut GuiState,
     path: &str,
     members: &[String],
@@ -357,7 +360,7 @@ pub(super) fn archive_pane(
             "text file inside",
             "text files inside",
         ))
-        .color(p.on_surface_variant)
+        .color(roles.on_surface_variant)
         .small(),
     );
     let t = crate::look::of(ui);
@@ -389,15 +392,15 @@ pub(super) fn archive_pane(
     super::rule(ui);
     let open = state.text_pane().and_then(|pane| pane.member.clone());
     match open.filter(|m| members.contains(m)) {
-        Some(member) => self::pane(ui, p, state, &member),
+        Some(member) => self::pane(ui, roles, state, &member),
         None => {
             // from another archive: no file of this one is open to ask it
             if let Some(pane) = state.text_pane()
                 && let Some(target) = pane.leave.clone()
             {
-                leave_block(ui, p, pane, &target);
+                leave_block(ui, roles, pane, &target);
             }
-            ui.label(RichText::new("Choose a file above.").color(p.on_surface_variant));
+            ui.label(RichText::new("Choose a file above.").color(roles.on_surface_variant));
             true
         }
     }
@@ -405,7 +408,7 @@ pub(super) fn archive_pane(
 
 /// The selected text file in the Files view's right column. Returns false when `path` is not a
 /// text file (the plain details show instead).
-pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
+pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str) -> bool {
     let Some(pane) = state.text_pane() else {
         return false;
     };
@@ -419,32 +422,32 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     if is_flow(path, &entry) {
         super::at_least(ui, "flow", egui::vec2(300.0, 460.0), |ui| {
-            super::flow::pane(ui, p, pane, path);
+            super::flow::pane(ui, roles, pane, path);
         });
         return true;
     }
     if path.to_ascii_lowercase().ends_with(".rst") {
-        super::flow::plain(ui, p, pane, path);
+        super::flow::plain(ui, roles, pane, path);
         return true;
     }
     if !entry.editable() {
         ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));
-        ui.label(RichText::new(path).color(p.on_surface_variant).small());
+        ui.label(RichText::new(path).color(roles.on_surface_variant).small());
         ui.label(format!(
             "{label}, {}",
             citrustool::deliver::size_text(entry.size)
         ));
         ui.add_space(6.0);
-        ui.label(RichText::new("Shown, not edited.").color(p.on_surface_variant));
+        ui.label(RichText::new("Shown, not edited.").color(roles.on_surface_variant));
         return true;
     }
     pane.choose(path);
     if let Some(target) = pane.leave.clone() {
-        leave_block(ui, p, pane, &target);
+        leave_block(ui, roles, pane, &target);
     }
     if let Some((failed, why)) = pane.load_error.clone().filter(|(f, _)| f == path) {
         ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));
-        ui.label(RichText::new(format!("This file cannot be read: {why}")).color(p.warn));
+        ui.label(RichText::new(format!("This file cannot be read: {why}")).color(roles.warning));
         let _ = failed;
         return true;
     }
@@ -456,7 +459,6 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     let parts = open.file.parts.len();
     let names: Vec<String> = (0..parts).map(|i| profile.part_name(i)).collect();
     super::at_least(ui, "text-simple", MIN, |ui| {
-        let roles = crate::look::of(ui).roles;
         let room = ui.available_size();
         let gap = crate::look::SIZE.gap;
         let list_width = (room.x * 0.3).clamp(180.0, 300.0);
@@ -464,7 +466,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
             ui.spacing_mut().item_spacing.x = gap;
             let list = egui::vec2(list_width, room.y);
             super::tool_card(ui, roles.surface_container_low, list, |ui| {
-                message_list(ui, p, pane);
+                message_list(ui, roles, pane);
             });
             ui.vertical(|ui| {
                 egui::ScrollArea::vertical()
@@ -475,7 +477,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
                             language_chips(ui, pane, &names);
                             ui.add_space(8.0);
                         }
-                        editor(ui, p, pane);
+                        editor(ui, roles, pane);
                     });
             });
         });
@@ -484,7 +486,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
 }
 
 /// "The open file has unsaved edits": Save, Discard or Cancel before another file opens.
-pub(super) fn leave_block(ui: &mut Ui, p: &Palette, pane: &mut TextPane, target: &str) {
+pub(super) fn leave_block(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, target: &str) {
     let open = pane
         .open
         .as_ref()
@@ -497,7 +499,7 @@ pub(super) fn leave_block(ui: &mut Ui, p: &Palette, pane: &mut TextPane, target:
     super::section_card(ui, t.roles.surface_container_high, |ui| {
         ui.label(
             RichText::new(format!("{open_name} has unsaved edits"))
-                .color(p.warn)
+                .color(roles.warning)
                 .family(FontFamily::Name(MEDIUM.into())),
         );
         ui.label(format!("Save them before opening {target_name}?"));
@@ -544,7 +546,7 @@ pub(super) fn language_chips(ui: &mut Ui, pane: &mut TextPane, names: &[String])
 
 /// The messages of the selected language: how many, a filter, then each with its label (muted)
 /// over its first line.
-fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
+fn message_list(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
     let text = pane.text.clone();
     let Some(open) = pane.open.as_mut() else {
         return;
@@ -565,7 +567,7 @@ fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     ui.add_space(4.0);
     ui.label(
         RichText::new(head)
-            .color(p.on_surface_variant)
+            .color(roles.on_surface_variant)
             .family(FontFamily::Name(MEDIUM.into())),
     );
     ui.add_space(4.0);
@@ -589,7 +591,7 @@ fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             }
         });
     if visible.is_empty() {
-        ui.label(RichText::new("No message matches.").color(p.on_surface_variant));
+        ui.label(RichText::new("No message matches.").color(roles.on_surface_variant));
     }
     if let Some(i) = chosen {
         open.index = i;
@@ -667,7 +669,7 @@ fn paper(ui: &Ui) -> Tokens {
 
 /// The selected message's label, the chip editor, the text box preview with the fit, and the
 /// buttons.
-fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
+fn editor(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
     let text = pane.text.clone();
     let epoch = pane.undo_epoch(false);
     let fit = pane.fit();
@@ -678,7 +680,7 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     };
     let (part, index) = (open.part, open.index);
     if !open.has_message() {
-        ui.label(RichText::new("This part has no messages.").color(p.on_surface_variant));
+        ui.label(RichText::new("This part has no messages.").color(roles.on_surface_variant));
         return;
     }
     let label = open.file.parts[part].labels[index]
@@ -696,7 +698,7 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
     super::section_card(ui, t.roles.surface_container_lowest, |ui| {
         // "English, greeting_morning": the language, then the label in monospace
         let mut job = LayoutJob::default();
-        let muted = p.on_surface_variant;
+        let muted = roles.on_surface_variant;
         job.append(
             &format!("{}, ", text.profile.part_name(part)),
             0.0,
@@ -724,7 +726,7 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             size: 16.0,
             epoch,
         };
-        let out = super::text_editor::chip_editor(ui, p, &mut markup_text, options, &gate);
+        let out = super::text_editor::chip_editor(ui, roles, &mut markup_text, options, &gate);
         if out.changed {
             open.edit(&text, markup_text);
         } else if out.refused {
@@ -732,21 +734,27 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         }
         ui.add_space(6.0);
         let font = t.type_scale.body_small.font();
-        widgets::icon_text(ui, (Icon::Lock, 16.0), p.on_surface_variant, font, CODES);
+        widgets::icon_text(
+            ui,
+            (Icon::Lock, 16.0),
+            roles.on_surface_variant,
+            font,
+            CODES,
+        );
         ui.add_space(10.0);
         let mut beside = |ui: &mut Ui| {
             if let Some(Ok(fit)) = &fit {
                 let (fits, line) = crate::text::fit_line(fit, lines);
                 // the shape says it, not only the tone
                 let (icon, tone) = if fits {
-                    (Icon::CheckCircle, p.ok)
+                    (Icon::CheckCircle, roles.success)
                 } else {
-                    (Icon::Warning, p.warn)
+                    (Icon::Warning, roles.warning)
                 };
                 let font = t.type_scale.body_medium.font();
                 widgets::icon_text(ui, (icon, t.size.icon_small), tone, font, &line);
                 for note in &fit.notes {
-                    ui.label(RichText::new(note).small().color(p.on_surface_variant));
+                    ui.label(RichText::new(note).small().color(roles.on_surface_variant));
                 }
                 ui.add_space(6.0);
             }
@@ -770,8 +778,8 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             });
             if let Some(result) = &open.result {
                 let (line, tone) = match result {
-                    Status::Info(line) => (line, p.ok),
-                    Status::Error(line) => (line, p.warn),
+                    Status::Info(line) => (line, roles.success),
+                    Status::Error(line) => (line, roles.warning),
                 };
                 ui.add(egui::Label::new(RichText::new(line).color(tone)).wrap());
             }
@@ -785,7 +793,7 @@ fn editor(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
                 });
             }
             Some(Err(err)) => {
-                ui.label(RichText::new(err.to_string()).color(p.warn));
+                ui.label(RichText::new(err.to_string()).color(roles.warning));
                 beside(ui);
             }
             None if text.profile.is_generic() => {
@@ -914,12 +922,16 @@ pub(super) fn line_job(line: &citrustool_text::measure::LineFit, ink: &Ink) -> L
 }
 
 /// "212 / 320 px" with a bar, in the warn tone past the limit.
-pub(super) fn width_bar(ui: &mut Ui, p: &Palette, width: u32, limit: u32) {
+pub(super) fn width_bar(ui: &mut Ui, roles: &Roles, width: u32, limit: u32) {
     let over = width > limit;
-    let tone = if over { p.warn } else { p.on_surface_variant };
+    let tone = if over {
+        roles.warning
+    } else {
+        roles.on_surface_variant
+    };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(60.0, 6.0), egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, p.container_highest);
+    painter.rect_filled(rect, 3.0, roles.surface_container_highest);
     let share = if limit == 0 {
         1.0
     } else {
@@ -927,7 +939,7 @@ pub(super) fn width_bar(ui: &mut Ui, p: &Palette, width: u32, limit: u32) {
     };
     let mut fill = rect;
     fill.set_width(rect.width() * share);
-    painter.rect_filled(fill, 3.0, if over { p.warn } else { p.primary });
+    painter.rect_filled(fill, 3.0, if over { roles.warning } else { roles.primary });
     ui.label(
         RichText::new(format!("{width} / {limit} px"))
             .small()

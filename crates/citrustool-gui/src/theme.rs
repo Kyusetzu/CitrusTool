@@ -5,86 +5,11 @@
 use std::path::Path;
 
 use crate::look::{self, Tokens};
+use crate::scheme::Roles;
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle, Theme,
     ThemePreference, Vec2,
 };
-
-/// The colour roles the views read, by their old names. An adapter, removed in Task 8: every
-/// field is a Material 3 role of the seed and theme (see [`palette`]).
-#[derive(Debug, Clone, Copy)]
-pub struct Palette {
-    /// The look this palette belongs to.
-    pub theme: Theme,
-    pub surface: Color32,
-    pub container_lowest: Color32,
-    pub container_low: Color32,
-    pub container: Color32,
-    pub container_high: Color32,
-    pub container_highest: Color32,
-    /// The two tones of the checkerboard behind transparent pixels.
-    pub checker: [Color32; 2],
-    pub on_surface: Color32,
-    pub on_surface_variant: Color32,
-    pub outline: Color32,
-    pub outline_variant: Color32,
-    /// The fill of the one primary action per view.
-    pub primary: Color32,
-    pub on_primary: Color32,
-    pub error: Color32,
-    pub warn: Color32,
-    pub ok: Color32,
-    /// The tag of a file CitrusTool can edit as text: the primary container.
-    pub text_tag: Color32,
-    pub on_text_tag: Color32,
-    /// The tag of a file CitrusTool can edit as textures: the tertiary container.
-    pub texture_tag: Color32,
-    pub on_texture_tag: Color32,
-    /// The tag of a file CitrusTool can edit as audio: the audio container (seed hue + 180).
-    pub audio_tag: Color32,
-    pub on_audio_tag: Color32,
-    /// The tag of a model: the model container (seed hue + 270).
-    pub model_tag: Color32,
-    pub on_model_tag: Color32,
-}
-
-/// The palette of `tokens`.
-pub fn palette_of(t: &Tokens) -> Palette {
-    let r = &t.roles;
-    Palette {
-        theme: t.theme,
-        surface: r.surface,
-        container_lowest: r.surface_container_lowest,
-        container_low: r.surface_container_low,
-        container: r.surface_container,
-        container_high: r.surface_container_high,
-        container_highest: r.surface_container_highest,
-        // far enough apart to show beside any picture, in both themes
-        checker: [r.surface_container_lowest, r.outline_variant],
-        on_surface: r.on_surface,
-        on_surface_variant: r.on_surface_variant,
-        outline: r.outline,
-        outline_variant: r.outline_variant,
-        primary: r.primary,
-        on_primary: r.on_primary,
-        error: r.error,
-        warn: r.warning,
-        ok: r.success,
-        text_tag: r.primary_container,
-        on_text_tag: r.on_primary_container,
-        texture_tag: r.tertiary_container,
-        on_texture_tag: r.on_tertiary_container,
-        audio_tag: r.audio_container,
-        on_audio_tag: r.on_audio_container,
-        model_tag: r.model_container,
-        on_model_tag: r.on_model_container,
-    }
-}
-
-/// The palette of `seed` in `theme`.
-pub fn palette(seed: Color32, theme: Theme) -> Palette {
-    palette_of(&look::tokens(seed, theme))
-}
 
 /// The colours views draw marks with over their glass, plot wells and pictures: lines and
 /// frames, not fills. Each reads at 3:1 at least on what it is drawn over, in both looks.
@@ -114,32 +39,34 @@ pub struct MarkColours {
     pub zero: Color32,
 }
 
-impl Palette {
-    /// The mark colours of this palette.
+impl Roles {
+    /// The mark colours of these roles.
     pub fn mark_colours(&self) -> MarkColours {
-        let light = self.theme == Theme::Light;
         MarkColours {
             playhead: self.on_surface,
-            loop_edge: self.on_audio_tag,
+            loop_edge: self.on_audio_container,
             focus: self.primary,
             pointer: Color32::WHITE,
             pointer_under: Color32::BLACK,
             keys: self.on_surface_variant,
             selection: self.primary,
-            selection_under: if light {
-                Color32::WHITE
-            } else {
-                Color32::BLACK
-            },
+            // white in light, next to black in dark
+            selection_under: self.surface_container_lowest,
             curves: [self.on_surface, self.primary, self.on_surface_variant],
-            frame: self.ok,
+            frame: self.success,
             zero: self.outline,
         }
     }
 
+    /// The two tones of the checkerboard behind transparent pixels: far enough apart to show
+    /// beside any picture, in both themes.
+    pub fn checker(&self) -> [Color32; 2] {
+        [self.surface_container_lowest, self.outline_variant]
+    }
+
     /// The spectrum's colours from quiet to loud: silence is the ground the picture lies on.
     pub fn spectrum_ramp(&self) -> [Color32; 3] {
-        [self.surface, self.audio_tag, self.on_audio_tag]
+        [self.surface, self.audio_container, self.on_audio_container]
     }
 }
 
@@ -172,10 +99,6 @@ pub fn input_selection(t: &Tokens) -> egui::style::Selection {
 pub const REGULAR: &str = "regular";
 /// The named font family for medium-weight titles and buttons (Roboto Flex 500).
 pub const MEDIUM: &str = "medium";
-/// The named font family for emphasis (Roboto Flex 600).
-pub const SEMIBOLD: &str = "semibold";
-/// The named font family for names and numbers that line up (egui's monospace).
-pub const MONO: &str = "mono";
 /// The named font family of the outlined Material Symbols (see [`crate::icons`]).
 pub const SYMBOLS: &str = "symbols";
 /// The named font family of the filled Material Symbols, for an active or selected state.
@@ -188,7 +111,6 @@ pub const SCROLL_GUTTER: f32 = 10.0;
 pub fn style(seed: Color32, theme: Theme) -> egui::Style {
     let t = look::tokens(seed, theme);
     let r = &t.roles;
-    let p = palette_of(&t);
     let mut style = egui::Style::default();
     let v = &mut style.visuals;
     *v = match theme {
@@ -225,10 +147,14 @@ pub fn style(seed: Color32, theme: Theme) -> egui::Style {
     w.noninteractive.fg_stroke = Stroke::new(1.0, r.on_surface);
     w.noninteractive.corner_radius = radius;
     let states = [
-        (&mut w.inactive, p.container_high, r.outline),
-        (&mut w.hovered, p.container_highest, r.on_surface_variant),
-        (&mut w.active, p.container_highest, r.on_surface),
-        (&mut w.open, p.container_highest, r.on_surface),
+        (&mut w.inactive, r.surface_container_high, r.outline),
+        (
+            &mut w.hovered,
+            r.surface_container_highest,
+            r.on_surface_variant,
+        ),
+        (&mut w.active, r.surface_container_highest, r.on_surface),
+        (&mut w.open, r.surface_container_highest, r.on_surface),
     ];
     for (state, fill, stroke) in states {
         state.bg_fill = fill;
@@ -271,9 +197,9 @@ pub fn style(seed: Color32, theme: Theme) -> egui::Style {
     style
 }
 
-/// The embedded fonts: Roboto Flex at 400, 500 and 600 (SIL OFL) and Material Symbols Rounded
+/// The embedded fonts: Roboto Flex at 400 and 500 (SIL OFL) and Material Symbols Rounded
 /// outlined and filled (Apache 2.0), cut by `assets/fonts/cut.py`.
-const EMBEDDED: [(&str, &[u8]); 5] = [
+const EMBEDDED: [(&str, &[u8]); 4] = [
     (
         "roboto-flex-400",
         include_bytes!("../assets/fonts/RobotoFlex-Regular.ttf"),
@@ -281,10 +207,6 @@ const EMBEDDED: [(&str, &[u8]); 5] = [
     (
         "roboto-flex-500",
         include_bytes!("../assets/fonts/RobotoFlex-Medium.ttf"),
-    ),
-    (
-        "roboto-flex-600",
-        include_bytes!("../assets/fonts/RobotoFlex-SemiBold.ttf"),
     ),
     (
         "symbols-outlined",
@@ -319,8 +241,6 @@ pub fn fonts() -> egui::FontDefinitions {
     for (family, list) in [
         (REGULAR, regular),
         (MEDIUM, led_by("roboto-flex-500")),
-        (SEMIBOLD, led_by("roboto-flex-600")),
-        (MONO, fonts.families[&FontFamily::Monospace].clone()),
         (SYMBOLS, vec!["symbols-outlined".into()]),
         (SYMBOLS_FILLED, vec!["symbols-filled".into()]),
     ] {
@@ -443,8 +363,8 @@ fn add_system_fonts(fonts: &mut egui::FontDefinitions) {
     });
     let named = |name: &str| FontFamily::Name(name.into());
     let text = [FontFamily::Proportional, named(REGULAR)];
-    let titles = [named(MEDIUM), named(SEMIBOLD)];
-    let mono = [FontFamily::Monospace, named(MONO)];
+    let titles = [named(MEDIUM)];
+    let mono = [FontFamily::Monospace];
     // without a heavier face, titles fall back to the text face rather than egui's bundled one
     let regular_families: Vec<FontFamily> = if heavier.is_some() {
         text.to_vec()
@@ -603,22 +523,15 @@ mod tests {
     }
 
     /// The surface and its five containers in `p`: what text and marks are drawn on.
-    fn surfaces(p: &Palette) -> [Color32; 6] {
+    fn surfaces(p: &Roles) -> [Color32; 6] {
         [
             p.surface,
-            p.container_lowest,
-            p.container_low,
-            p.container,
-            p.container_high,
-            p.container_highest,
+            p.surface_container_lowest,
+            p.surface_container_low,
+            p.surface_container,
+            p.surface_container_high,
+            p.surface_container_highest,
         ]
-    }
-
-    #[test]
-    fn palettes_report_their_theme() {
-        for (_, seed, theme) in every_scheme() {
-            assert_eq!(palette(seed, theme).theme, theme);
-        }
     }
 
     /// Whether a line `over` a wider line `under` (if any) reads at 3:1 on `bg`.
@@ -631,14 +544,14 @@ mod tests {
     #[test]
     fn overlay_colours_read_for_every_seed() {
         for (name, seed, theme) in every_scheme() {
-            let p = palette(seed, theme);
+            let p = look::tokens(seed, theme).roles;
             // the panes, windows and the plot wells and cards laid on them
             let under = surfaces(&p).to_vec();
             let m = p.mark_colours();
             // the waveform's loop region, under the playhead, trim and loop lines
             let looped: Vec<_> = under
                 .iter()
-                .map(|bg| veil_over(p.audio_tag.gamma_multiply(0.55), *bg))
+                .map(|bg| veil_over(p.audio_container.gamma_multiply(0.55), *bg))
                 .collect();
             // the spectrum, under the pointer line: its quiet and loud ends
             let spectrum = p.spectrum_ramp().to_vec();
@@ -660,7 +573,7 @@ mod tests {
                     m.selection,
                     Some(m.selection_under),
                     // over a layout picture: its black, white and checker backgrounds
-                    [&[Color32::BLACK, Color32::WHITE][..], &p.checker].concat(),
+                    [&[Color32::BLACK, Color32::WHITE][..], &p.checker()].concat(),
                 ),
             ];
             marks.extend(m.curves.iter().map(|c| ("curve", *c, None, under.clone())));
@@ -687,7 +600,7 @@ mod tests {
     fn mark_colours_come_from_the_roles() {
         for (_, seed, theme) in every_scheme() {
             let r = crate::look::tokens(seed, theme).roles;
-            let m = palette(seed, theme).mark_colours();
+            let m = look::tokens(seed, theme).roles.mark_colours();
             assert_eq!(m.playhead, r.on_surface);
             assert_eq!(m.loop_edge, r.on_audio_container);
             assert_eq!((m.focus, m.selection), (r.primary, r.primary));
@@ -701,13 +614,17 @@ mod tests {
     #[test]
     fn the_pointer_is_white_over_black() {
         for theme in THEMES {
-            let m = palette(crate::look::DEFAULT_SEED, theme).mark_colours();
+            let m = look::tokens(crate::look::DEFAULT_SEED, theme)
+                .roles
+                .mark_colours();
             assert_eq!(
                 (m.pointer, m.pointer_under),
                 (Color32::WHITE, Color32::BLACK)
             );
         }
-        let m = palette(crate::look::DEFAULT_SEED, Theme::Light).mark_colours();
+        let m = look::tokens(crate::look::DEFAULT_SEED, Theme::Light)
+            .roles
+            .mark_colours();
         assert_eq!(m.selection_under, Color32::WHITE);
     }
 
@@ -734,8 +651,14 @@ mod tests {
     #[test]
     fn text_meets_aa_on_every_surface() {
         for (name, seed, theme) in every_scheme() {
-            let p = palette(seed, theme);
-            let texts = [p.on_surface, p.on_surface_variant, p.error, p.warn, p.ok];
+            let p = look::tokens(seed, theme).roles;
+            let texts = [
+                p.on_surface,
+                p.on_surface_variant,
+                p.error,
+                p.warning,
+                p.success,
+            ];
             for surface in surfaces(&p) {
                 for text in texts {
                     let ratio = contrast(text, surface);
@@ -758,12 +681,12 @@ mod tests {
             // row on the secondary container, a tag's own word)
             let t = crate::look::tokens(seed, theme);
             for (fill, on) in [
-                (p.text_tag, p.on_text_tag),
-                (p.texture_tag, p.on_texture_tag),
-                (p.audio_tag, p.on_audio_tag),
-                (p.model_tag, p.on_model_tag),
-                (t.selected, p.on_surface),
-                (t.selected, p.on_surface_variant),
+                (p.primary_container, p.on_primary_container),
+                (p.tertiary_container, p.on_tertiary_container),
+                (p.audio_container, p.on_audio_container),
+                (p.model_container, p.on_model_container),
+                (t.roles.secondary_container, p.on_surface),
+                (t.roles.secondary_container, p.on_surface_variant),
             ] {
                 let ratio = contrast(on, fill);
                 assert!(
@@ -771,61 +694,6 @@ mod tests {
                     "{name} {theme:?}: {on:?} on {fill:?} is {ratio:.2}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn the_palette_maps_the_roles() {
-        for (_, seed, theme) in every_scheme() {
-            let r = crate::look::tokens(seed, theme).roles;
-            let p = palette(seed, theme);
-            assert_eq!(surfaces(&p)[0], r.surface);
-            assert_eq!(
-                [p.container_lowest, p.container_low, p.container],
-                [
-                    r.surface_container_lowest,
-                    r.surface_container_low,
-                    r.surface_container
-                ]
-            );
-            assert_eq!(
-                [p.container_high, p.container_highest],
-                [r.surface_container_high, r.surface_container_highest]
-            );
-            assert_eq!(
-                [
-                    p.on_surface,
-                    p.on_surface_variant,
-                    p.outline,
-                    p.outline_variant
-                ],
-                [
-                    r.on_surface,
-                    r.on_surface_variant,
-                    r.outline,
-                    r.outline_variant
-                ]
-            );
-            assert_eq!([p.primary, p.on_primary], [r.primary, r.on_primary]);
-            assert_eq!([p.error, p.warn, p.ok], [r.error, r.warning, r.success]);
-            // the tags are tinted containers around the seed's hue: text the primary container,
-            // texture the tertiary (+60), audio +180 and model +270
-            assert_eq!(
-                [p.text_tag, p.on_text_tag],
-                [r.primary_container, r.on_primary_container]
-            );
-            assert_eq!(
-                [p.texture_tag, p.on_texture_tag],
-                [r.tertiary_container, r.on_tertiary_container]
-            );
-            assert_eq!(
-                [p.model_tag, p.on_model_tag],
-                [r.model_container, r.on_model_container]
-            );
-            assert_eq!(
-                [p.audio_tag, p.on_audio_tag],
-                [r.audio_container, r.on_audio_container]
-            );
         }
     }
 
@@ -942,12 +810,12 @@ mod tests {
     }
 
     /// The four kind tags' fills of `p`, named.
-    fn tags(p: &Palette) -> [(&'static str, Color32); 4] {
+    fn tags(p: &Roles) -> [(&'static str, Color32); 4] {
         [
-            ("text", p.text_tag),
-            ("texture", p.texture_tag),
-            ("audio", p.audio_tag),
-            ("model", p.model_tag),
+            ("text", p.primary_container),
+            ("texture", p.tertiary_container),
+            ("audio", p.audio_container),
+            ("model", p.model_container),
         ]
     }
 
@@ -965,7 +833,7 @@ mod tests {
         };
         let mut close = Vec::new();
         for (name, seed, theme) in every_scheme() {
-            let tags = tags(&palette(seed, theme));
+            let tags = tags(&look::tokens(seed, theme).roles);
             for (a, ca) in tags {
                 let chroma = hct(ca).get_chroma();
                 if chroma < 8.0 {
@@ -1029,7 +897,7 @@ mod tests {
     fn scroll_bars_show_on_every_container() {
         for (name, seed, theme) in every_scheme() {
             let st = style(seed, theme);
-            for container in surfaces(&palette(seed, theme)) {
+            for container in surfaces(&look::tokens(seed, theme).roles) {
                 let handle = veil_over(resting_handle(&st), container);
                 let ratio = contrast(handle, container);
                 assert!(
@@ -1097,7 +965,7 @@ mod tests {
     /// Every family text is set in.
     fn text_families() -> Vec<FontFamily> {
         let mut families = vec![FontFamily::Proportional, FontFamily::Monospace];
-        families.extend([REGULAR, MEDIUM, SEMIBOLD, MONO].map(|n| FontFamily::Name(n.into())));
+        families.extend([REGULAR, MEDIUM].map(|n| FontFamily::Name(n.into())));
         families
     }
 
@@ -1107,7 +975,6 @@ mod tests {
         for name in [
             "roboto-flex-400",
             "roboto-flex-500",
-            "roboto-flex-600",
             "symbols-outlined",
             "symbols-filled",
         ] {
@@ -1127,11 +994,6 @@ mod tests {
         assert_eq!(first(FontFamily::Proportional), "roboto-flex-400");
         assert_eq!(first(FontFamily::Name(REGULAR.into())), "roboto-flex-400");
         assert_eq!(first(FontFamily::Name(MEDIUM.into())), "roboto-flex-500");
-        assert_eq!(first(FontFamily::Name(SEMIBOLD.into())), "roboto-flex-600");
-        assert_eq!(
-            fonts.families[&FontFamily::Name(MONO.into())],
-            fonts.families[&FontFamily::Monospace]
-        );
         // the symbol families hold their own font alone, so a missing symbol shows as missing
         assert_eq!(
             fonts.families[&FontFamily::Name(SYMBOLS.into())],

@@ -2,9 +2,10 @@
 
 use eframe::egui::{self, FontFamily, RichText, Ui};
 
+use crate::scheme::Roles;
 use crate::state::Status;
 use crate::text::{OpenFlow, TextPane};
-use crate::theme::{MEDIUM, Palette};
+use crate::theme::MEDIUM;
 use citrustool::front::text::count;
 use citrustool_text::flow::{self, FlowEdit, Kind, Node};
 
@@ -118,18 +119,20 @@ fn details(ui: &mut Ui, open: &mut OpenFlow) {
 }
 
 /// [`plain_pane`], scrolled in a small window.
-pub(super) fn plain(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) -> bool {
+pub(super) fn plain(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, path: &str) -> bool {
     let min = egui::vec2(260.0, 260.0);
-    super::at_least(ui, "plain-text", min, |ui| plain_pane(ui, p, pane, path))
+    super::at_least(ui, "plain-text", min, |ui| {
+        plain_pane(ui, roles, pane, path)
+    })
 }
 
 /// A plain text file in the Files view; false when it does not read as text (then its bytes show).
-fn plain_pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) -> bool {
+fn plain_pane(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, path: &str) -> bool {
     let t = crate::look::of(ui);
     let name = path.rsplit('/').next().unwrap_or(path);
     if let Err(why) = pane.choose_plain(path) {
         ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
-        ui.label(RichText::new(format!("This text cannot be read: {why}")).color(p.warn));
+        ui.label(RichText::new(format!("This text cannot be read: {why}")).color(roles.warning));
         return false;
     }
     let Some(open) = pane.plain.as_mut() else {
@@ -139,7 +142,7 @@ fn plain_pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) -> bool
         ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
         ui.label(
             RichText::new(format!("Plain text, {}", open.encoding.name()))
-                .color(p.on_surface_variant),
+                .color(roles.on_surface_variant),
         );
     });
     let height = (ui.available_height() - 70.0).max(120.0);
@@ -178,10 +181,10 @@ fn plain_pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) -> bool
     });
     match &open.status {
         Some(Status::Info(line)) => {
-            ui.label(RichText::new(line).color(p.on_surface_variant));
+            ui.label(RichText::new(line).color(roles.on_surface_variant));
         }
         Some(Status::Error(line)) => {
-            ui.label(RichText::new(line).color(p.warn));
+            ui.label(RichText::new(line).color(roles.warning));
         }
         None => {}
     }
@@ -195,12 +198,12 @@ fn plain_pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) -> bool
 }
 
 /// The flow at `path` in the Files view.
-pub(super) fn pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) {
+pub(super) fn pane(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, path: &str) {
     let t = crate::look::of(ui);
     let name = path.rsplit('/').next().unwrap_or(path);
     if let Err(why) = pane.choose_flow(path) {
         ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
-        ui.label(RichText::new(format!("This flow cannot be read: {why}")).color(p.warn));
+        ui.label(RichText::new(format!("This flow cannot be read: {why}")).color(roles.warning));
         return;
     }
     let Some(open) = pane.flow.as_mut() else {
@@ -214,7 +217,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) {
                 count(open.flow.nodes.len(), "node", "nodes"),
                 count(open.flow.entries.len(), "entry", "entries"),
             ))
-            .color(p.on_surface_variant),
+            .color(roles.on_surface_variant),
         );
     });
     let entry_now = open
@@ -293,10 +296,10 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, pane: &mut TextPane, path: &str) {
     });
     match &open.status {
         Some(Status::Info(line)) => {
-            ui.label(RichText::new(line).color(p.on_surface_variant));
+            ui.label(RichText::new(line).color(roles.on_surface_variant));
         }
         Some(Status::Error(line)) => {
-            ui.label(RichText::new(line).color(p.warn));
+            ui.label(RichText::new(line).color(roles.warning));
         }
         None => {}
     }

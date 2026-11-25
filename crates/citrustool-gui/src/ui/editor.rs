@@ -2,13 +2,15 @@
 //! action's card inside its step), a wide view such as the project's files over the path, or the
 //! report of Info and Verify.
 
-use eframe::egui::{self, Align, CornerRadius, FontFamily, Frame, Layout, Margin, RichText, Ui};
+use eframe::egui::{self, Align, FontFamily, Frame, Layout, Margin, RichText, Ui};
 
 use super::list::library_texts;
 use super::report;
-use super::{BROWSE_WIDTH, file_name, filled, outlined, palette, segmented};
+use super::{BROWSE_WIDTH, file_name};
+use crate::scheme::Roles;
 use crate::state::{BuiltKind, Form, GuiState, Pane, Sheet};
-use crate::theme::{MEDIUM, Palette};
+use crate::theme::MEDIUM;
+use crate::widgets::{filled, outlined, segmented_of};
 use citrustool::front::actions::QuickAction;
 use citrustool::front::guide::{self, SEND_CHOICES, SendChoice, Target};
 use citrustool::front::path;
@@ -28,9 +30,9 @@ pub(super) fn shows_path(state: &GuiState) -> bool {
 /// The editor for the selection: its header, then the chosen action, or a report after Info or
 /// Verify.
 pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
-    let p = palette(ui);
+    let roles = crate::look::of(ui).roles;
     // cards on a pane take the next container tone
-    let raised = raised(&p);
+    let raised = raised(&roles);
     let selected = state.listing.selected().cloned();
     // a file from elsewhere has no form but still its path
     let Some(entry) =
@@ -67,7 +69,7 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
     if shows_path(state) {
         super::path::head(ui, &entry, &name, detail.as_deref(), file.as_deref());
     } else {
-        head(ui, &p, state, wide.is_some(), &name, detail, file);
+        head(ui, &roles, state, wide.is_some(), &name, detail, file);
     }
     let back = on_path.then_some("the path");
     if state.pane == Pane::Report && state.report.is_some() {
@@ -80,10 +82,10 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
     }
     if on_path {
         if state.first_start() {
-            first_start_card(ui, &p, state);
+            first_start_card(ui, &roles, state);
             ui.add_space(super::path::GAP - ui.spacing().item_spacing.y);
         }
-        if broken_card(ui, &p, state) {
+        if broken_card(ui, &roles, state) {
             return;
         }
         match wide.filter(|a| state.action == Some(*a)) {
@@ -91,7 +93,7 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
                 egui::ScrollArea::vertical()
                     .id_salt(("editor", &entry.path, action.key()))
                     .auto_shrink([false, true])
-                    .show(ui, |ui| action_card(ui, &p, state, action, false));
+                    .show(ui, |ui| action_card(ui, &roles, state, action, false));
             }
             None => super::path::path(ui, state),
         }
@@ -119,7 +121,7 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
 /// The selection's name and details at the top of a pane, with the way back from a wide view.
 fn head(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     state: &mut GuiState,
     wide: bool,
     name: &str,
@@ -159,24 +161,26 @@ fn head(
     }
     if let Some(detail) = detail {
         // clear of the way back, whose button is taller than the title's line
-        let text = RichText::new(detail).color(p.on_surface_variant);
+        let text = RichText::new(detail).color(roles.on_surface_variant);
         let width = (ui.available_width() - back_width).max(0.0);
         ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
             ui.add(egui::Label::new(text).wrap());
         });
     }
     if let Some(line) = file {
-        ui.add(egui::Label::new(RichText::new(line).color(p.on_surface_variant).small()).wrap());
+        ui.add(
+            egui::Label::new(RichText::new(line).color(roles.on_surface_variant).small()).wrap(),
+        );
     }
     ui.add_space(12.0);
 }
 
-/// The palette of a card one container tone up.
-fn raised(p: &Palette) -> Palette {
-    Palette {
-        container_low: p.container,
-        container: p.container_high,
-        ..*p
+/// The roles of a card one container tone up.
+fn raised(roles: &Roles) -> Roles {
+    Roles {
+        surface_container_low: roles.surface_container,
+        surface_container: roles.surface_container_high,
+        ..*roles
     }
 }
 
@@ -194,7 +198,7 @@ fn path_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 }
 
 /// Why the selected project cannot be built, if it cannot; whether it said so.
-fn broken_card(ui: &mut Ui, p: &Palette, state: &GuiState) -> bool {
+fn broken_card(ui: &mut Ui, roles: &Roles, state: &GuiState) -> bool {
     let Some(Form::Broken { error, .. }) = &state.form else {
         return false;
     };
@@ -202,12 +206,12 @@ fn broken_card(ui: &mut Ui, p: &Palette, state: &GuiState) -> bool {
         ui.label(
             RichText::new("This project cannot be built.").family(FontFamily::Name(MEDIUM.into())),
         );
-        ui.add(egui::Label::new(RichText::new(error).color(p.error)).wrap());
+        ui.add(egui::Label::new(RichText::new(error).color(roles.error)).wrap());
     };
     if shows_path(state) {
         path_card(ui, say);
     } else {
-        card(ui, p, say);
+        card(ui, roles, say);
     }
     true
 }
@@ -216,26 +220,26 @@ fn broken_card(ui: &mut Ui, p: &Palette, state: &GuiState) -> bool {
 /// the target switch to the step's target rows).
 pub(super) fn action_card(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     state: &mut GuiState,
     action: QuickAction,
     in_path: bool,
 ) {
     match action {
-        QuickAction::Unpack => unpack_card(ui, p, state, in_path),
-        QuickAction::Build => build_card(ui, p, state, in_path),
-        QuickAction::Mod => mod_card(ui, p, state),
-        QuickAction::Send => send_card(ui, p, state, in_path),
-        QuickAction::Elf => elf_card(ui, p, state, in_path),
-        QuickAction::New => new_card(ui, p, state),
-        QuickAction::Decompress => decompress_card(ui, p, state),
+        QuickAction::Unpack => unpack_card(ui, roles, state, in_path),
+        QuickAction::Build => build_card(ui, roles, state, in_path),
+        QuickAction::Mod => mod_card(ui, roles, state),
+        QuickAction::Send => send_card(ui, roles, state, in_path),
+        QuickAction::Elf => elf_card(ui, roles, state, in_path),
+        QuickAction::New => new_card(ui, roles, state),
+        QuickAction::Decompress => decompress_card(ui, roles, state),
         QuickAction::Files => super::single::view(ui, state),
-        QuickAction::Text => super::text::card(ui, p, state),
-        QuickAction::Textures => super::texture::card(ui, p, state),
-        QuickAction::Audio => super::audio::card(ui, p, state),
-        QuickAction::Models => super::model::card(ui, p, state),
-        QuickAction::Archives => super::archive::card(ui, p, state),
-        QuickAction::Info | QuickAction::Verify => run_card(ui, p, state, action, in_path),
+        QuickAction::Text => super::text::card(ui, roles, state),
+        QuickAction::Textures => super::texture::card(ui, roles, state),
+        QuickAction::Audio => super::audio::card(ui, roles, state),
+        QuickAction::Models => super::model::card(ui, roles, state),
+        QuickAction::Archives => super::archive::card(ui, roles, state),
+        QuickAction::Info | QuickAction::Verify => run_card(ui, roles, state, action, in_path),
     }
 }
 
@@ -243,24 +247,24 @@ pub(super) fn action_card(
 const BACK_WIDTH: f32 = 176.0;
 
 /// The action's title and what it does, at the top of its card.
-pub(super) fn action_head(ui: &mut Ui, p: &Palette, title: &str, purpose: &str) {
+pub(super) fn action_head(ui: &mut Ui, roles: &Roles, title: &str, purpose: &str) {
     ui.label(RichText::new(title).family(FontFamily::Name(MEDIUM.into())));
-    ui.add(egui::Label::new(RichText::new(purpose).color(p.on_surface_variant)).wrap());
+    ui.add(egui::Label::new(RichText::new(purpose).color(roles.on_surface_variant)).wrap());
     ui.add_space(10.0);
 }
 
 /// The head of a card: in the path only its title, since the step above says what it does.
-fn card_head(ui: &mut Ui, p: &Palette, title: &str, purpose: &str, in_path: bool) {
+fn card_head(ui: &mut Ui, roles: &Roles, title: &str, purpose: &str, in_path: bool) {
     if in_path {
         ui.label(RichText::new(title).family(FontFamily::Name(MEDIUM.into())));
         ui.add_space(10.0);
     } else {
-        action_head(ui, p, title, purpose);
+        action_head(ui, roles, title, purpose);
     }
 }
 
 /// Before there are keys: where they come from, and the two ways to put them in place.
-fn first_start_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+fn first_start_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
     let idle = state.running().is_none();
     let start = state.listing.dir.clone();
     let on_path = shows_path(state);
@@ -270,7 +274,7 @@ fn first_start_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         ui.add(
             egui::Label::new(
                 RichText::new("CitrusTool ships no keys. They come from your own console, once.")
-                    .color(p.on_surface_variant),
+                    .color(roles.on_surface_variant),
             )
             .wrap(),
         );
@@ -288,10 +292,12 @@ fn first_start_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             ),
         ] {
             ui.horizontal_top(|ui| {
-                ui.label(RichText::new(n).color(p.on_surface_variant));
+                ui.label(RichText::new(n).color(roles.on_surface_variant));
                 ui.vertical(|ui| {
                     ui.label(RichText::new(step).family(FontFamily::Name(MEDIUM.into())));
-                    ui.add(egui::Label::new(RichText::new(how).color(p.on_surface_variant)).wrap());
+                    ui.add(
+                        egui::Label::new(RichText::new(how).color(roles.on_surface_variant)).wrap(),
+                    );
                 });
             });
             ui.add_space(6.0);
@@ -313,32 +319,34 @@ fn first_start_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         ui.label(
             RichText::new("Unencrypted files work without keys.")
                 .small()
-                .color(p.on_surface_variant),
+                .color(roles.on_surface_variant),
         );
     };
     if on_path {
         path_card(ui, ask);
     } else {
-        card(ui, p, ask);
+        card(ui, roles, ask);
     }
 }
 
 /// Info or Verify before it ran (an inspect-only file starts here).
-fn run_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, action: QuickAction, in_path: bool) {
+fn run_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState, action: QuickAction, in_path: bool) {
     let idle = state.running().is_none();
     let inspect_only = matches!(state.form, Some(Form::Inspect(_)));
     let mut run = false;
-    card(ui, p, |ui| {
+    card(ui, roles, |ui| {
         let purpose = match action {
             QuickAction::Verify => "Check the structure, every hash and every signature.",
             _ => "What the file or project holds.",
         };
-        card_head(ui, p, action.label(), purpose, in_path);
+        card_head(ui, roles, action.label(), purpose, in_path);
         // in the path the step above already says so
         if inspect_only && !in_path {
             ui.add(
-                egui::Label::new(RichText::new(guide::INSPECT_ONLY).color(p.on_surface_variant))
-                    .wrap(),
+                egui::Label::new(
+                    RichText::new(guide::INSPECT_ONLY).color(roles.on_surface_variant),
+                )
+                .wrap(),
             );
         }
         ui.add_space(8.0);
@@ -353,7 +361,7 @@ fn run_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, action: QuickAction,
 }
 
 /// Making a project from the selected homebrew ELF, with `citrustool new`'s fields.
-fn new_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+fn new_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
     let browse_dir = state.listing.dir.clone();
     let idle = state.running().is_none();
     let built = state.built.clone();
@@ -364,7 +372,7 @@ fn new_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     // only this ELF's result: another ELF's card must not show "Created …" for it
     let built =
         built.filter(|b| b.kind == BuiltKind::New && b.output == request.output_in(&browse_dir));
-    card(ui, p, |ui| {
+    card(ui, roles, |ui| {
         ui.label(
             RichText::new("Make a project from this homebrew ELF.")
                 .family(FontFamily::Name(MEDIUM.into())),
@@ -411,7 +419,7 @@ fn new_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 ui.checkbox(&mut request.replace, "Replace if it exists");
                 ui.end_row();
             });
-        egui::CollapsingHeader::new(RichText::new("Advanced").color(p.on_surface_variant))
+        egui::CollapsingHeader::new(RichText::new("Advanced").color(roles.on_surface_variant))
             .id_salt("new-advanced")
             .show(ui, |ui| {
                 egui::Grid::new("new-advanced-fields")
@@ -434,7 +442,9 @@ fn new_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                         ui.label("Logo");
                         let choices: Vec<(LogoChoice, &str)> =
                             LOGO_CHOICES.iter().map(|c| (*c, c.label())).collect();
-                        if let Some(choice) = segmented(ui, p, &choices, Some(request.logo)) {
+                        if let Some(choice) =
+                            segmented_of(ui, &crate::look::of(ui), &choices, Some(request.logo))
+                        {
                             request.logo = choice;
                         }
                         ui.end_row();
@@ -456,7 +466,7 @@ fn new_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         }
         if let Some(built) = &built {
             ui.add_space(12.0);
-            result(ui, p, built, false);
+            result(ui, roles, built, false);
         }
     });
     if run {
@@ -465,7 +475,7 @@ fn new_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
 }
 
 /// Decompressing the selected BLZ code, as `citrustool decompress` does.
-fn decompress_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+fn decompress_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
     let browse_dir = state.listing.dir.clone();
     let idle = state.running().is_none();
     let built = state.built.clone();
@@ -474,7 +484,7 @@ fn decompress_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         return;
     };
     let input = request.input.clone();
-    card(ui, p, |ui| {
+    card(ui, roles, |ui| {
         ui.label(
             RichText::new("Decompress this code into plain code.")
                 .family(FontFamily::Name(MEDIUM.into())),
@@ -497,7 +507,7 @@ fn decompress_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         }
         if let Some(built) = built.filter(|b| b.project == input) {
             ui.add_space(12.0);
-            result(ui, p, &built, false);
+            result(ui, roles, &built, false);
         }
     });
     if run {
@@ -585,10 +595,10 @@ fn file_line(entry: &citrustool::front::listing::Entry, heading: &str) -> Option
 }
 
 /// A card: a tonal surface with a generous inset.
-pub(super) fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub(super) fn card<R>(ui: &mut Ui, roles: &Roles, add: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new()
-        .fill(p.container_low)
-        .corner_radius(CornerRadius::same(16))
+        .fill(roles.surface_container_low)
+        .corner_radius(crate::look::RADIUS.card)
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -612,10 +622,10 @@ pub(super) fn main_action_unless(ui: &mut Ui, text: &str, hint: &str, why: Optio
 }
 
 /// The three steps when nothing to work on is selected.
-fn start_card(ui: &mut Ui, p: &Palette) {
+fn start_card(ui: &mut Ui, roles: &Roles) {
     ui.label(RichText::new("Unpack, change, build again").heading());
     ui.add_space(12.0);
-    card(ui, p, |ui| {
+    card(ui, roles, |ui| {
         for (i, step) in guide::start_steps().iter().enumerate() {
             if i > 0 {
                 ui.add_space(14.0);
@@ -624,12 +634,12 @@ fn start_card(ui: &mut Ui, p: &Palette) {
                 ui.label(
                     RichText::new(format!("{}", i + 1))
                         .family(FontFamily::Name(MEDIUM.into()))
-                        .color(p.on_surface_variant),
+                        .color(roles.on_surface_variant),
                 );
                 ui.vertical(|ui| {
                     ui.label(RichText::new(step.title).family(FontFamily::Name(MEDIUM.into())));
                     ui.add(
-                        egui::Label::new(RichText::new(&step.body).color(p.on_surface_variant))
+                        egui::Label::new(RichText::new(&step.body).color(roles.on_surface_variant))
                             .wrap(),
                     );
                 });
@@ -639,7 +649,7 @@ fn start_card(ui: &mut Ui, p: &Palette) {
 }
 
 /// Unpacking the selected title into a project folder.
-fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
+fn unpack_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState, in_path: bool) {
     let browse_dir = state.listing.dir.clone();
     let idle = state.running().is_none();
     let keys_missing = state.keys_count.is_none();
@@ -648,10 +658,10 @@ fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
     let Some(Form::Unpack(request)) = &mut state.form else {
         return;
     };
-    card(ui, p, |ui| {
+    card(ui, roles, |ui| {
         card_head(
             ui,
-            p,
+            roles,
             "Unpack",
             "Unpack into a project folder you can edit.",
             in_path,
@@ -669,7 +679,10 @@ fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
         if keys_missing {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Encrypted titles need your console's keys.").color(p.warn));
+                ui.label(
+                    RichText::new("Encrypted titles need your console's keys.")
+                        .color(roles.warning),
+                );
                 if ui.link("Keys and seeds…").clicked() {
                     open_keys = true;
                 }
@@ -689,7 +702,7 @@ fn unpack_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
 }
 
 /// Building the selected project into an installable file.
-fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
+fn build_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState, in_path: bool) {
     let browse_dir = state.listing.dir.clone();
     let idle = state.running().is_none();
     let built = state.built.clone();
@@ -705,20 +718,20 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
         return;
     };
     let project = request.project.clone();
-    card(ui, p, |ui| {
+    card(ui, roles, |ui| {
         card_head(
             ui,
-            p,
+            roles,
             "Build",
             "Pack the project into an installable file.",
             in_path,
         );
         if !in_path {
-            chosen_target = target_switch(ui, p, request, &targets);
+            chosen_target = target_switch(ui, request, &targets);
         }
         if let Some(target) = guide::target_of(request) {
             ui.add(
-                egui::Label::new(RichText::new(target.explain()).color(p.on_surface_variant))
+                egui::Label::new(RichText::new(target.explain()).color(roles.on_surface_variant))
                     .wrap(),
             );
         }
@@ -738,29 +751,32 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
                 ui.checkbox(&mut request.verify, "Verify after building");
                 ui.end_row();
             });
-        egui::CollapsingHeader::new(RichText::new("Advanced").color(p.on_surface_variant))
+        egui::CollapsingHeader::new(RichText::new("Advanced").color(roles.on_surface_variant))
             .id_salt("build-advanced")
-            .show(ui, |ui| advanced(ui, p, request));
+            .show(ui, |ui| advanced(ui, roles, request));
         if let Some(ask) = &ask {
             ui.add_space(10.0);
             Frame::new()
-                .fill(p.container)
-                .corner_radius(CornerRadius::same(12))
+                .fill(roles.surface_container)
+                .corner_radius(crate::look::RADIUS.card)
                 .inner_margin(Margin::symmetric(16, 12))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new("Leave the extra data out?")
-                            .color(p.warn)
+                            .color(roles.warning)
                             .family(FontFamily::Name(MEDIUM.into())),
                     );
                     ui.add(egui::Label::new(ask.text()).wrap());
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.add(filled(p, "Build without it")).clicked() {
+                        if ui
+                            .add(filled(&crate::look::of(ui), "Build without it"))
+                            .clicked()
+                        {
                             answer = Some(true);
                         }
-                        if ui.add(outlined(p, "Cancel")).clicked() {
+                        if ui.add(outlined(&crate::look::of(ui), "Cancel")).clicked() {
                             answer = Some(false);
                         }
                     });
@@ -777,9 +793,9 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
         };
         if let Some(built) = built.filter(ours) {
             ui.add_space(12.0);
-            send |= result(ui, p, &built, console_set && idle);
+            send |= result(ui, roles, &built, console_set && idle);
             if !console_set {
-                no_console_hint(ui, p);
+                no_console_hint(ui, roles);
             }
         }
     });
@@ -804,7 +820,7 @@ fn build_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
 }
 
 /// Sending only the project's changes as a mod: to AzaharPlus, a folder, an SD card or the 3DS.
-fn mod_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+fn mod_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
     let browse_dir = state.listing.dir.clone();
     let idle = state.running().is_none();
     let built = state.built.clone();
@@ -819,12 +835,17 @@ fn mod_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         return;
     };
     let project = request.project.clone();
-    card(ui, p, |ui| {
-        action_head(ui, p, "As a mod", Target::Mod.explain());
-        ui.label(RichText::new("Send to").color(p.on_surface_variant));
+    card(ui, roles, |ui| {
+        action_head(ui, roles, "As a mod", Target::Mod.explain());
+        ui.label(RichText::new("Send to").color(roles.on_surface_variant));
         let choices: Vec<(ModDestination, &str)> =
             MOD_DESTINATIONS.iter().map(|d| (*d, d.label())).collect();
-        chosen_destination = segmented(ui, p, &choices, Some(request.destination));
+        chosen_destination = segmented_of(
+            ui,
+            &crate::look::of(ui),
+            &choices,
+            Some(request.destination),
+        );
         match &preview {
             Some(Ok(preview)) => {
                 ui.label(format!(
@@ -833,18 +854,20 @@ fn mod_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 ));
                 for line in &preview.not_exported {
                     ui.add(
-                        egui::Label::new(RichText::new(format!("not sent: {line}")).color(p.warn))
-                            .wrap(),
+                        egui::Label::new(
+                            RichText::new(format!("not sent: {line}")).color(roles.warning),
+                        )
+                        .wrap(),
                     );
                 }
             }
             Some(Err(error)) => {
-                ui.add(egui::Label::new(RichText::new(error).color(p.warn)).wrap());
+                ui.add(egui::Label::new(RichText::new(error).color(roles.warning)).wrap());
             }
             None => {}
         }
         if let Some(reason) = blocked {
-            ui.add(egui::Label::new(RichText::new(reason).color(p.warn)).wrap());
+            ui.add(egui::Label::new(RichText::new(reason).color(roles.warning)).wrap());
         }
         ui.add_space(10.0);
         let shows_output = matches!(
@@ -872,23 +895,23 @@ fn mod_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         if let Some(confirm) = &confirm {
             ui.add_space(10.0);
             Frame::new()
-                .fill(p.container)
-                .corner_radius(CornerRadius::same(12))
+                .fill(roles.surface_container)
+                .corner_radius(crate::look::RADIUS.card)
                 .inner_margin(Margin::symmetric(16, 12))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new("Replace the mod?")
-                            .color(p.warn)
+                            .color(roles.warning)
                             .family(FontFamily::Name(MEDIUM.into())),
                     );
                     ui.add(egui::Label::new(&confirm.text).wrap());
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.add(filled(p, "Replace")).clicked() {
+                        if ui.add(filled(&crate::look::of(ui), "Replace")).clicked() {
                             answer = Some(true);
                         }
-                        if ui.add(outlined(p, "Cancel")).clicked() {
+                        if ui.add(outlined(&crate::look::of(ui), "Cancel")).clicked() {
                             answer = Some(false);
                         }
                     });
@@ -901,7 +924,7 @@ fn mod_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         }
         if let Some(built) = built.filter(|b| b.project == project && b.kind == BuiltKind::Mod) {
             ui.add_space(12.0);
-            result(ui, p, &built, false);
+            result(ui, roles, &built, false);
         }
     });
     if let Some(destination) = chosen_destination {
@@ -922,7 +945,7 @@ fn mod_card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
 }
 
 /// Sending the CIA to the 3DS: copied onto the SD card over FTP, or installed with FBI.
-fn send_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
+fn send_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState, in_path: bool) {
     let idle = state.running().is_none();
     let cia = state.sendable();
     let ftp = state.settings.ftp_addr();
@@ -931,18 +954,18 @@ fn send_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
     let mut choice = state.send_choice;
     let mut run = false;
     let mut open_console = false;
-    card(ui, p, |ui| {
+    card(ui, roles, |ui| {
         let name = cia.as_deref().map(file_name).unwrap_or_default();
         card_head(
             ui,
-            p,
+            roles,
             "Send to 3DS",
             &format!("Send {name} to the 3DS."),
             in_path,
         );
         let choices: Vec<(SendChoice, &str)> =
             SEND_CHOICES.iter().map(|c| (*c, c.label())).collect();
-        if let Some(chosen) = segmented(ui, p, &choices, Some(choice)) {
+        if let Some(chosen) = segmented_of(ui, &crate::look::of(ui), &choices, Some(choice)) {
             choice = chosen;
         }
         ui.add_space(6.0);
@@ -956,12 +979,12 @@ fn send_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
                         "To FBI at {host}: open Remote Install, then Receive URLs over the network."
                     ),
                 };
-                ui.add(egui::Label::new(RichText::new(to).color(p.on_surface_variant)).wrap());
+                ui.add(egui::Label::new(RichText::new(to).color(roles.on_surface_variant)).wrap());
             }
             _ => {
                 ui.label(
                     RichText::new("Set the console address in the CitrusTool menu > Console.")
-                        .color(p.warn),
+                        .color(roles.warning),
                 );
                 if ui.link("Open Console settings").clicked() {
                     open_console = true;
@@ -988,16 +1011,16 @@ fn send_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
 }
 
 /// Exporting the code as an ARM ELF for Ghidra.
-fn elf_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
+fn elf_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState, in_path: bool) {
     let browse_dir = state.listing.dir.clone();
     let idle = state.running().is_none();
     let built = state.built.clone();
     let subject = state.form.as_ref().map(|f| f.subject().to_path_buf());
     let mut run = false;
-    card(ui, p, |ui| {
+    card(ui, roles, |ui| {
         card_head(
             ui,
-            p,
+            roles,
             "Code for Ghidra",
             "Write the game code as an ARM ELF that Ghidra can analyse.",
             in_path,
@@ -1020,7 +1043,7 @@ fn elf_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
             built.filter(|b| Some(&b.project) == subject.as_ref() && b.kind == BuiltKind::Elf)
         {
             ui.add_space(12.0);
-            result(ui, p, &built, false);
+            result(ui, roles, &built, false);
         }
     });
     if run {
@@ -1029,20 +1052,20 @@ fn elf_card(ui: &mut Ui, p: &Palette, state: &mut GuiState, in_path: bool) {
 }
 
 /// Why Send to 3DS cannot run yet.
-fn no_console_hint(ui: &mut Ui, p: &Palette) {
+fn no_console_hint(ui: &mut Ui, roles: &Roles) {
     ui.label(
         RichText::new("Set the console address in the CitrusTool menu > Console to send it.")
-            .color(p.on_surface_variant),
+            .color(roles.on_surface_variant),
     );
 }
 
 /// The end of the loop: what was made, where it is, and what to do with it. Whether the user
 /// asked to send the built CIA to the 3DS.
-fn result(ui: &mut Ui, p: &Palette, built: &crate::state::Built, can_send: bool) -> bool {
+fn result(ui: &mut Ui, roles: &Roles, built: &crate::state::Built, can_send: bool) -> bool {
     let mut send = false;
     Frame::new()
-        .fill(p.container)
-        .corner_radius(CornerRadius::same(12))
+        .fill(roles.surface_container)
+        .corner_radius(crate::look::RADIUS.card)
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1055,14 +1078,14 @@ fn result(ui: &mut Ui, p: &Palette, built: &crate::state::Built, can_send: bool)
             };
             ui.label(
                 RichText::new(heading)
-                    .color(p.ok)
+                    .color(roles.success)
                     .family(FontFamily::Name(MEDIUM.into())),
             );
             if !built.output.as_os_str().is_empty() {
                 ui.add(
                     egui::Label::new(
                         RichText::new(built.output.display().to_string())
-                            .color(p.on_surface_variant),
+                            .color(roles.on_surface_variant),
                     )
                     .wrap(),
                 );
@@ -1080,7 +1103,11 @@ fn result(ui: &mut Ui, p: &Palette, built: &crate::state::Built, can_send: bool)
             }
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                if built.output.exists() && ui.add(outlined(p, "Show in folder")).clicked() {
+                if built.output.exists()
+                    && ui
+                        .add(outlined(&crate::look::of(ui), "Show in folder"))
+                        .clicked()
+                {
                     if built.output.is_dir() {
                         open_folder(&built.output);
                     } else {
@@ -1094,7 +1121,7 @@ fn result(ui: &mut Ui, p: &Palette, built: &crate::state::Built, can_send: bool)
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("cia"));
                 if cia
                     && ui
-                        .add_enabled(can_send, outlined(p, "Send to 3DS"))
+                        .add(outlined(&crate::look::of(ui), "Send to 3DS").enabled(can_send))
                         .on_hover_text("Copy it to the SD card or install it with FBI (T)")
                         .clicked()
                 {
@@ -1132,12 +1159,7 @@ pub(super) fn show_in_folder(file: &std::path::Path) {
 }
 
 /// The build targets as a segmented button; the one chosen this frame.
-fn target_switch(
-    ui: &mut Ui,
-    p: &Palette,
-    request: &mut BuildRequest,
-    targets: &[Target],
-) -> Option<Target> {
+fn target_switch(ui: &mut Ui, request: &mut BuildRequest, targets: &[Target]) -> Option<Target> {
     // a mod is its own action now
     let targets: Vec<Target> = targets
         .iter()
@@ -1146,11 +1168,11 @@ fn target_switch(
         .collect();
     let current = guide::target_of(request);
     let choices: Vec<(Target, &str)> = targets.iter().map(|t| (*t, t.label())).collect();
-    segmented(ui, p, &choices, current)
+    segmented_of(ui, &crate::look::of(ui), &choices, current)
 }
 
 /// The crypto mode and the kind to build, for builds the targets do not cover.
-fn advanced(ui: &mut Ui, p: &Palette, request: &mut BuildRequest) {
+fn advanced(ui: &mut Ui, roles: &Roles, request: &mut BuildRequest) {
     egui::Grid::new("build-advanced-fields")
         .num_columns(2)
         .spacing([16.0, 10.0])
@@ -1169,8 +1191,10 @@ fn advanced(ui: &mut Ui, p: &Palette, request: &mut BuildRequest) {
             ui.end_row();
             ui.label("");
             ui.add(
-                egui::Label::new(RichText::new(request.mode.outcome()).color(p.on_surface_variant))
-                    .wrap(),
+                egui::Label::new(
+                    RichText::new(request.mode.outcome()).color(roles.on_surface_variant),
+                )
+                .wrap(),
             );
             ui.end_row();
             let label = ui.label(field::BUILD_AS);

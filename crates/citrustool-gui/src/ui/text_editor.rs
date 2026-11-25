@@ -11,7 +11,7 @@ use eframe::egui::{
 };
 
 use crate::icons::Icon;
-use crate::theme::Palette;
+use crate::scheme::Roles;
 
 /// How the chip editor behaves.
 #[derive(Debug, Clone, Copy)]
@@ -235,7 +235,7 @@ fn pressed(ui: &Ui, key: Key) -> bool {
 /// The editor for `markup`; `accept(before, after)` is the gate an edit passes.
 pub(crate) fn chip_editor(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     markup: &mut String,
     opts: ChipOptions,
     accept: &dyn Fn(&str, &str) -> bool,
@@ -291,7 +291,7 @@ pub(crate) fn chip_editor(
     }
     // the field's own fill goes under the marks, which go under the text
     let backdrop = ui.painter().add(Shape::Noop);
-    let (normal, muted, size) = (p.on_surface, p.on_surface_variant, opts.size);
+    let (normal, muted, size) = (roles.on_surface, roles.on_surface_variant, opts.size);
     let mut layouter = |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap: f32| {
         let mut job = chip_job(buffer.as_str(), size, normal, muted);
         job.wrap.max_width = wrap;
@@ -341,12 +341,12 @@ pub(crate) fn chip_editor(
     let rect = output.response.rect;
     let corner = CornerRadius::same(crate::look::RADIUS.card);
     let edge = if output.response.has_focus() {
-        Stroke::new(2.0, p.primary)
+        Stroke::new(2.0, roles.primary)
     } else {
-        Stroke::new(1.0, p.outline)
+        Stroke::new(1.0, roles.outline)
     };
     let mut shapes = vec![
-        Shape::rect_filled(rect, corner, p.container_lowest),
+        Shape::rect_filled(rect, corner, roles.surface_container_lowest),
         Shape::rect_stroke(rect, corner, edge, StrokeKind::Inside),
     ];
     let origin = output.galley_pos.to_vec2();
@@ -366,7 +366,11 @@ pub(crate) fn chip_editor(
     let mut over = Vec::new();
     for (n, r) in &marks {
         let corner = CornerRadius::same(6);
-        shapes.push(Shape::rect_filled(*r, corner, p.container_highest));
+        shapes.push(Shape::rect_filled(
+            *r,
+            corner,
+            roles.surface_container_highest,
+        ));
         // at the start of a tag, not where it goes on in the next line
         if before != Some(*n)
             && let Some(icon) = symbols.get(*n).copied().flatten()
@@ -459,7 +463,8 @@ mod tests {
             .with_context_setup(|ctx| crate::theme::install_fonts(ctx, false))
             .build_ui_state(
                 |ui, f: &mut Field| {
-                    let p = crate::theme::palette(crate::look::DEFAULT_SEED, egui::Theme::Dark);
+                    let roles =
+                        crate::look::tokens(crate::look::DEFAULT_SEED, egui::Theme::Dark).roles;
                     let label = ui.label("Message");
                     let opts = ChipOptions {
                         id: editor_id("test"),
@@ -473,7 +478,7 @@ mod tests {
                         f.whole_tags || citrustool_text::markup::protected_edit(a, b)
                     };
                     let mut text = f.text.clone();
-                    let out = chip_editor(ui, &p, &mut text, opts, &gate);
+                    let out = chip_editor(ui, &roles, &mut text, opts, &gate);
                     if out.refused {
                         f.refused += 1;
                     }

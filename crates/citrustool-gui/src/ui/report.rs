@@ -1,11 +1,12 @@
 //! The report of Info, Verify and the other actions: the summary card, the verdict, and the
 //! report text with its tones and headings.
 
-use eframe::egui::{self, Color32, CornerRadius, FontFamily, Frame, Margin, RichText, Ui};
+use eframe::egui::{self, Color32, FontFamily, Frame, Margin, RichText, Ui};
 
-use super::{outlined, palette};
+use crate::scheme::Roles;
 use crate::state::{GuiState, Pane, ResultLine, ScrollTo};
-use crate::theme::{MEDIUM, Palette};
+use crate::theme::MEDIUM;
+use crate::widgets::outlined;
 use citrustool::front::summary::{Ready, Summary};
 use citrustool::front::tone::{Tone, exception_suffix};
 
@@ -20,18 +21,19 @@ pub fn report_row_height(style: &egui::Style) -> f32 {
 }
 
 /// The colour of a report row of `tone`.
-fn tone_colour(p: &Palette, tone: Tone) -> Color32 {
+fn tone_colour(roles: &Roles, tone: Tone) -> Color32 {
     match tone {
-        Tone::Plain => p.on_surface,
-        Tone::Warn => p.warn,
-        Tone::Error | Tone::Failed => p.error,
-        Tone::Ok => p.ok,
+        Tone::Plain => roles.on_surface,
+        Tone::Warn => roles.warning,
+        Tone::Error | Tone::Failed => roles.error,
+        Tone::Ok => roles.success,
     }
 }
 
 /// The report pane; `back` names the job card it returns to (Esc), if any.
 pub(super) fn report(ui: &mut Ui, state: &mut GuiState, back: Option<&str>) {
-    let p = palette(ui);
+    let t = crate::look::of(ui);
+    let p = t.roles;
     let jump = state.scroll_to.take();
     let Some(report) = &state.report else {
         return;
@@ -56,26 +58,26 @@ pub(super) fn report(ui: &mut Ui, state: &mut GuiState, back: Option<&str>) {
         |ui| {
             if let Some(job) = back
                 && ui
-                    .add(outlined(&p, &format!("Back to {job}")))
+                    .add(outlined(&t, &format!("Back to {job}")))
                     .on_hover_text("Esc")
                     .clicked()
             {
                 go_back = true;
             }
-            if ui.add(outlined(&p, "Bottom")).clicked() {
+            if ui.add(outlined(&t, "Bottom")).clicked() {
                 clicked = Some(ScrollTo::Bottom);
             }
-            if ui.add(outlined(&p, "Top")).clicked() {
+            if ui.add(outlined(&t, "Top")).clicked() {
                 clicked = Some(ScrollTo::Top);
             }
-            if ui.add(outlined(&p, "Copy")).clicked() {
+            if ui.add(outlined(&t, "Copy")).clicked() {
                 ui.ctx().copy_text(report.text());
             }
         },
     );
     ui.add_space(4.0);
     for note in &report.notes {
-        ui.label(RichText::new(note).color(p.warn));
+        ui.label(RichText::new(note).color(p.warning));
     }
     if let Some(summary) = &report.summary {
         summary_card(ui, &p, summary);
@@ -86,7 +88,7 @@ pub(super) fn report(ui: &mut Ui, state: &mut GuiState, back: Option<&str>) {
     let suffix = exception_suffix(report.exceptions());
     let verdict = match &report.result {
         ResultLine::None => None,
-        ResultLine::Verified => Some(("verified".to_string(), p.ok)),
+        ResultLine::Verified => Some(("verified".to_string(), p.success)),
         ResultLine::Problems(problem) => Some((format!("problems found: {problem}"), p.error)),
         ResultLine::Failed(error) => Some((error.clone(), p.error)),
     };
@@ -110,7 +112,7 @@ pub(super) fn report(ui: &mut Ui, state: &mut GuiState, back: Option<&str>) {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.label(job);
             if !suffix.is_empty() {
-                let link = egui::Button::new(RichText::new(&suffix).color(p.warn).underline())
+                let link = egui::Button::new(RichText::new(&suffix).color(p.warning).underline())
                     .frame(false);
                 if ui
                     .add(link)
@@ -126,8 +128,8 @@ pub(super) fn report(ui: &mut Ui, state: &mut GuiState, back: Option<&str>) {
     // only the visible rows are laid out, so a report of any length draws quickly
     let row = report_row_height(ui.style());
     Frame::new()
-        .fill(p.container_low)
-        .corner_radius(CornerRadius::same(12))
+        .fill(p.surface_container_low)
+        .corner_radius(crate::look::RADIUS.card)
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             // rows sit flush, like lines of text; show_rows reads this spacing too
@@ -176,20 +178,20 @@ pub(super) fn report(ui: &mut Ui, state: &mut GuiState, back: Option<&str>) {
 }
 
 /// The three answers above a title's report: what it is, the emulator, the console.
-fn summary_card(ui: &mut Ui, p: &Palette, summary: &Summary) {
+fn summary_card(ui: &mut Ui, roles: &Roles, summary: &Summary) {
     let tone = |ready: Ready| match ready {
-        Ready::Yes => p.ok,
-        Ready::No => p.warn,
-        Ready::Unknown => p.on_surface_variant,
+        Ready::Yes => roles.success,
+        Ready::No => roles.warning,
+        Ready::Unknown => roles.on_surface_variant,
     };
     answer_card(
         ui,
-        p,
+        roles,
         [
             (
                 "What",
                 summary.title.name.clone(),
-                p.on_surface,
+                roles.on_surface,
                 summary.title.detail(),
             ),
             (
@@ -209,11 +211,11 @@ fn summary_card(ui: &mut Ui, p: &Palette, summary: &Summary) {
 }
 
 /// A card of three answers: label, headline in its tone, and the reason below it.
-pub(super) fn answer_card(ui: &mut Ui, p: &Palette, rows: [(&str, String, Color32, String); 3]) {
+pub(super) fn answer_card(ui: &mut Ui, roles: &Roles, rows: [(&str, String, Color32, String); 3]) {
     let medium = FontFamily::Name(MEDIUM.into());
     Frame::new()
-        .fill(p.container)
-        .corner_radius(CornerRadius::same(12))
+        .fill(roles.surface_container)
+        .corner_radius(crate::look::RADIUS.card)
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -222,12 +224,12 @@ pub(super) fn answer_card(ui: &mut Ui, p: &Palette, rows: [(&str, String, Color3
                 .spacing([24.0, 10.0])
                 .show(ui, |ui| {
                     for (label, headline, colour, reason) in rows {
-                        ui.label(RichText::new(label).color(p.on_surface_variant));
+                        ui.label(RichText::new(label).color(roles.on_surface_variant));
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.label(RichText::new(headline).color(colour).family(medium.clone()));
                             if !reason.is_empty() {
-                                ui.label(RichText::new(reason).color(p.on_surface_variant));
+                                ui.label(RichText::new(reason).color(roles.on_surface_variant));
                             }
                         });
                         ui.end_row();

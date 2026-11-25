@@ -36,8 +36,9 @@ mod topbar;
 
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 
+use crate::scheme::Roles;
 use crate::state::{GuiState, Status};
-use crate::theme::{self, Palette};
+use crate::theme;
 
 pub use list::{folder_row_height, row_texts};
 pub use report::report_row_height;
@@ -50,22 +51,6 @@ const BROWSE_WIDTH: f32 = 122.0;
 
 /// The logo's edge length on its button at the start of the top bar.
 const LOGO_SIZE: f32 = 32.0;
-
-/// A fully rounded corner, for buttons and list rows.
-const PILL: CornerRadius = CornerRadius::same(255);
-
-/// The palette of the context's seed in the theme `ui` is drawn in.
-fn palette(ui: &Ui) -> Palette {
-    theme::palette_of(&crate::look::of(ui))
-}
-
-/// The one primary action of a view: filled with the strongest neutral.
-fn filled(p: &Palette, text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(p.on_primary))
-        .fill(p.primary)
-        .stroke(Stroke::NONE)
-        .corner_radius(PILL)
-}
 
 /// Paints the state layer of a filled control drawn as `response`.
 fn paint_state_layer(
@@ -186,7 +171,7 @@ pub(super) fn section_card<R>(ui: &mut Ui, fill: Color32, add: impl FnOnce(&mut 
 
 /// The ground behind a picture, neutral 6 in both themes, as wide as the column. What is drawn
 /// in it takes the dark theme's colours, which `add` gets.
-pub(super) fn picture_well<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui, &Palette) -> R) -> R {
+pub(super) fn picture_well<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui, &Roles) -> R) -> R {
     let dark = crate::look::picture_tokens(ui);
     Frame::new()
         .fill(dark.roles.surface)
@@ -194,7 +179,7 @@ pub(super) fn picture_well<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui, &Palette) -
         .inner_margin(Margin::same(WELL_MARGIN as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            add(ui, &theme::palette_of(&dark))
+            add(ui, &dark.roles)
         })
         .inner
 }
@@ -297,14 +282,6 @@ pub(super) fn menu_chip(
     response
 }
 
-/// A secondary action next to content: an outlined pill.
-fn outlined(p: &Palette, text: &str) -> egui::Button<'static> {
-    egui::Button::new(text.to_string())
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::new(1.0, p.outline))
-        .corner_radius(PILL)
-}
-
 /// A text input whose text selection uses the input selection colours (`theme::input_selection`):
 /// the style's selection is the selected-row tone, which barely shows on a light well.
 pub(crate) struct Input<'t>(egui::TextEdit<'t>);
@@ -338,51 +315,6 @@ fn file_name(path: &std::path::Path) -> String {
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     )
-}
-
-/// A segmented button of `choices`: joined outlined segments with pill ends. The selected one
-/// shows by tone, outline and weight, never by the ink fill (that stays the primary action's).
-/// The choice clicked this frame, if it is a new one.
-fn segmented<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    p: &Palette,
-    choices: &[(T, &str)],
-    current: Option<T>,
-) -> Option<T> {
-    let mut chosen = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        let last = choices.len().saturating_sub(1);
-        for (i, (value, label)) in choices.iter().enumerate() {
-            let end = |cond: bool| if cond { 255 } else { 0 };
-            let corner = CornerRadius {
-                nw: end(i == 0),
-                sw: end(i == 0),
-                ne: end(i == last),
-                se: end(i == last),
-            };
-            let selected = current == Some(*value);
-            let mut text = RichText::new(*label).color(p.on_surface);
-            if selected {
-                text = text.family(egui::FontFamily::Name(theme::MEDIUM.into()));
-            }
-            let button = egui::Button::selectable(selected, text)
-                .fill(if selected {
-                    p.container_highest
-                } else {
-                    Color32::TRANSPARENT
-                })
-                .stroke(Stroke::new(
-                    1.0,
-                    if selected { p.on_surface } else { p.outline },
-                ))
-                .corner_radius(corner);
-            if ui.add(button).clicked() && !selected {
-                chosen = Some(*value);
-            }
-        }
-    });
-    chosen
 }
 
 /// Draws `state` into `ui` and applies what the user clicked, typed or dropped.
@@ -853,8 +785,8 @@ fn bottom_bar(ui: &mut Ui, state: &mut GuiState) {
 
 /// The box around a chosen part of a picture: a wide contrasting line under the thin one, so
 /// it shows on black and on white pictures alike.
-pub(crate) fn selection_box(painter: &egui::Painter, p: &Palette, points: Vec<egui::Pos2>) {
-    let m = p.mark_colours();
+pub(crate) fn selection_box(painter: &egui::Painter, roles: &Roles, points: Vec<egui::Pos2>) {
+    let m = roles.mark_colours();
     painter.add(egui::Shape::closed_line(
         points.clone(),
         Stroke::new(4.0, m.selection_under),
@@ -971,6 +903,129 @@ pub(crate) mod tests {
             assert_eq!(ui.visuals().selection, before);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn adapter_is_gone() {
+        // compile level: a token field beyond these, as the adapter had, breaks this pattern
+        let t = crate::look::tokens(crate::look::DEFAULT_SEED, egui::Theme::Light);
+        let crate::look::Tokens {
+            theme: _,
+            seed: _,
+            roles: _,
+            radius: _,
+            size: _,
+            type_scale: _,
+        } = t;
+        // and no type or function of it is left to call
+        for file in rust_files(concat!(env!("CARGO_MANIFEST_DIR"), "/src")) {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for old in [
+                concat!("&Pal", "ette"),
+                concat!("struct Pal", "ette"),
+                concat!("palette_", "of("),
+            ] {
+                assert!(!text.contains(old), "{}: {old}", file.display());
+            }
+        }
+    }
+
+    /// The colour literals the views may hold outside their tests: what is on the line, how
+    /// often, and why it is not a role.
+    const COLOUR_LITERALS: [(&str, &str, usize, &str); 12] = [
+        (
+            "audio_expert.rs",
+            "Color32::WHITE,",
+            1,
+            "the spectrum's untinted picture",
+        ),
+        ("layout.rs", "Color32::WHITE,", 2, "untinted pictures"),
+        (
+            "layout.rs",
+            "rect_filled(rect, 0.0, Color32::BLACK)",
+            1,
+            "the black background chosen",
+        ),
+        (
+            "layout.rs",
+            "rect_filled(rect, 0.0, Color32::WHITE)",
+            1,
+            "the white background chosen",
+        ),
+        (
+            "layout_expert.rs",
+            "Color32::WHITE,",
+            1,
+            "an untinted picture",
+        ),
+        (
+            "layout_expert.rs",
+            "Color32::from_rgba_unmultiplied(r, g, b, a)",
+            1,
+            "a game colour",
+        ),
+        (
+            "model.rs",
+            "Color32::from_rgb(r, g, b)",
+            1,
+            "a pixel of the picture's background",
+        ),
+        (
+            "text.rs",
+            "Color32::from_rgb(c.rgba[0], c.rgba[1], c.rgba[2])",
+            1,
+            "a game colour",
+        ),
+        (
+            "text_editor_tab.rs",
+            "Color32::",
+            3,
+            "a game colour and what reads on it",
+        ),
+        (
+            "text_info_tabs.rs",
+            "Color32::from_rgba_unmultiplied(r, g, b, a)",
+            1,
+            "a game colour",
+        ),
+        ("texture.rs", "Color32::WHITE,", 2, "untinted pictures"),
+        (
+            "texture_expert.rs",
+            "Color32::",
+            4,
+            "a picture, a pixel, the pinned pixel's two rings",
+        ),
+    ];
+
+    #[test]
+    fn the_views_hard_code_no_colours() {
+        let mut found = Vec::new();
+        for file in rust_files(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui")) {
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&file).unwrap();
+            let views = text.split("mod tests {").next().unwrap();
+            for line in views.lines() {
+                // a constant or a constructor, not a conversion or what stands for no colour
+                let literal = line.split("Color32::").skip(1).any(|rest| {
+                    let word: String = rest
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    let constant = word.chars().all(|c| c.is_uppercase() || c == '_');
+                    !["TRANSPARENT", "PLACEHOLDER"].contains(&word.as_str())
+                        && (constant || word.starts_with("from_") || word == "hex")
+                });
+                if literal || line.contains("hex_color!") {
+                    found.push((name.clone(), line.trim().to_string()));
+                }
+            }
+        }
+        for (file, what, times, why) in COLOUR_LITERALS {
+            let before = found.len();
+            found.retain(|(f, line)| f != file || !line.contains(what));
+            assert_eq!(before - found.len(), times, "{file}: {what} ({why})");
+        }
+        assert!(found.is_empty(), "take a role instead: {found:#?}");
     }
 
     pub(crate) fn harness(state: GuiState) -> Harness<'static, GuiState> {

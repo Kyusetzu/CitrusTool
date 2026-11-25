@@ -16,8 +16,9 @@ use super::texture_expert::{facts, heading};
 use crate::audio::{ArchiveTab, AudioPane, Listen, StreamTab, frequency_at, level_colour, listen};
 use crate::icons::Icon;
 use crate::player::Player;
+use crate::scheme::Roles;
 use crate::sound_tree::{Detail, TreeLine, grouped};
-use crate::theme::{MEDIUM, Palette};
+use crate::theme::MEDIUM;
 use crate::widgets;
 use citrustool::front::audio::{holder_word, loop_block_note, time};
 use citrustool::front::text::count;
@@ -25,13 +26,13 @@ use citrustool_audio::inspect::Levels;
 use citrustool_audio::project::{AudioItem, Holder, Placement, Target};
 
 /// Checkboxes for the tracks to listen to and draw; true when one changed.
-fn track_row(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, item: &AudioItem) -> bool {
+fn track_row(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, item: &AudioItem) -> bool {
     if item.tracks.len() < 2 {
         return false;
     }
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Listen to").color(p.on_surface_variant));
+        ui.label(RichText::new("Listen to").color(roles.on_surface_variant));
         for t in 0..item.tracks.len() {
             let mut on = pane.listens_to(t);
             let ch: Vec<String> = item.tracks[t].iter().map(u8::to_string).collect();
@@ -83,7 +84,7 @@ fn listen_button(
 
 /// Export and Import of the open file's own WAV folder, with Apply after a check and the last
 /// result line; the pane and the expert view both show it.
-fn transfer(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
+fn transfer(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane) {
     let folder = pane
         .file_folder()
         .map(|f| f.display().to_string())
@@ -131,7 +132,7 @@ fn transfer(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
     let mut others = None;
     if ready
         && ask
-        && let Some(choice) = apply_buttons(ui, p, true, true)
+        && let Some(choice) = apply_buttons(ui, roles, true, true)
     {
         job = Some(2);
         others = choice;
@@ -142,14 +143,14 @@ fn transfer(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
         Some(2) => pane.import_file(true, others),
         _ => {}
     }
-    status_line(ui, p, &pane.status);
+    status_line(ui, roles, &pane.status);
 }
 
 /// Zooming the expert waveform: in and out around the playhead (else the middle), back to all
 /// of it, and which part is shown.
 fn zoom_row(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     view: &mut (usize, usize),
     len: usize,
     around: Option<usize>,
@@ -188,7 +189,7 @@ fn zoom_row(
         if *view != (0, len) {
             ui.label(
                 RichText::new(format!("{} – {}", time(view.0, rate), time(view.1, rate)))
-                    .color(p.on_surface_variant),
+                    .color(roles.on_surface_variant),
             );
         }
     });
@@ -216,7 +217,7 @@ const MIN: egui::Vec2 = egui::vec2(760.0, 420.0);
 /// spectrogram is worked out off the UI thread.
 pub(super) fn expert(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     pane: &mut AudioPane,
     player: &mut Player,
     threads: bool,
@@ -243,15 +244,15 @@ pub(super) fn expert(
                     .family(FontFamily::Name(MEDIUM.into()))
                     .size(18.0),
             );
-            ui.label(RichText::new(holder_word(holder)).color(p.on_surface_variant));
+            ui.label(RichText::new(holder_word(holder)).color(roles.on_surface_variant));
         });
         if tabbed {
-            stream_tabs(ui, p, pane, player, changed, threads);
+            stream_tabs(ui, roles, pane, player, changed, threads);
         } else if archive {
-            archive_tabs(ui, p, pane, player, changed);
+            archive_tabs(ui, roles, pane, player, changed);
         } else {
             ui.add_space(8.0);
-            archive_view(ui, p, pane, player, changed);
+            archive_view(ui, roles, pane, player, changed);
         }
     });
     // a spectrogram still running is not waited for outside its tab
@@ -263,7 +264,7 @@ pub(super) fn expert(
 /// A stream's or a single wave's tabs: Wave and stream, Spectrum and regions, File.
 fn stream_tabs(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     pane: &mut AudioPane,
     player: &mut Player,
     changed: bool,
@@ -287,17 +288,19 @@ fn stream_tabs(
             super::columns(ui, height, cards, |ui, column| {
                 if column == 0 {
                     scroll_card(ui, "audio-expert-detail", |ui| {
-                        expert_detail(ui, p, pane, player, changed, true)
+                        expert_detail(ui, roles, pane, player, changed, true)
                     });
                 } else {
-                    scroll_card(ui, "audio-expert-side", |ui| info_side(ui, p, pane));
+                    scroll_card(ui, "audio-expert-side", |ui| info_side(ui, roles, pane));
                 }
             });
         }
         StreamTab::Spectrum => one_card(ui, "audio-expert-spectrum", |ui| {
-            spectrum_tab(ui, p, pane, threads)
+            spectrum_tab(ui, roles, pane, threads)
         }),
-        StreamTab::File => one_card(ui, "audio-expert-file", |ui| file_tab(ui, p, pane, threads)),
+        StreamTab::File => one_card(ui, "audio-expert-file", |ui| {
+            file_tab(ui, roles, pane, threads)
+        }),
     }
 }
 
@@ -330,7 +333,7 @@ fn keys(ui: &mut Ui, pane: &mut AudioPane) {
 /// the right): the expert view of one wave.
 fn archive_view(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     pane: &mut AudioPane,
     player: &mut Player,
     changed: bool,
@@ -342,7 +345,7 @@ fn archive_view(
         .is_some_and(|o| o.holder == Holder::Archive);
     if !list {
         one_card(ui, "audio-expert-detail", |ui| {
-            expert_detail(ui, p, pane, player, changed, true)
+            expert_detail(ui, roles, pane, player, changed, true)
         });
         return;
     }
@@ -358,7 +361,7 @@ fn archive_view(
             }
         } else {
             scroll_card(ui, "audio-expert-detail", |ui| {
-                expert_detail(ui, p, pane, player, changed, true)
+                expert_detail(ui, roles, pane, player, changed, true)
             });
         }
     });
@@ -370,7 +373,7 @@ const TREE: f32 = 300.0;
 /// A sound archive's or a wave archive's tabs: Sounds and File.
 fn archive_tabs(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     pane: &mut AudioPane,
     player: &mut Player,
     changed: bool,
@@ -390,20 +393,22 @@ fn archive_tabs(
             ];
             super::columns(ui, ui.available_height(), cards, |ui, column| {
                 if column == 0 {
-                    tree_column(ui, p, pane, player);
+                    tree_column(ui, roles, pane, player);
                 } else {
                     scroll_card(ui, "audio-sound-detail", |ui| {
-                        sound_detail(ui, p, pane, player, changed)
+                        sound_detail(ui, roles, pane, player, changed)
                     });
                 }
             });
         }
-        ArchiveTab::File => one_card(ui, "audio-archive-file", |ui| archive_file_tab(ui, p, pane)),
+        ArchiveTab::File => one_card(ui, "audio-archive-file", |ui| {
+            archive_file_tab(ui, roles, pane)
+        }),
     }
 }
 
 /// The arrow of a row that folds: to the right when `folded`, down when not.
-fn fold_mark(ui: &mut Ui, p: &Palette, folded: bool) {
+fn fold_mark(ui: &mut Ui, roles: &Roles, folded: bool) {
     let size = crate::look::SIZE.icon_small;
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
     let icon = if folded {
@@ -417,14 +422,14 @@ fn fold_mark(ui: &mut Ui, p: &Palette, folded: bool) {
         false,
         rect.center(),
         size,
-        p.on_surface_variant,
+        roles.on_surface_variant,
     );
 }
 
 /// The filter and the tree by kind: only the lines in view are drawn, the lines are worked out
 /// when the filter or a fold changes. Up and Down walk the rows, Right and Left open and close a
 /// wave archive.
-fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Player) {
+fn tree_column(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, player: &mut Player) {
     let t = crate::look::of(ui);
     let height = ui.available_height();
     let Some(open) = pane.open.as_mut() else {
@@ -473,9 +478,9 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
                 match *line {
                     TreeLine::Kind(kind, n) => {
                         let folded = shown_tree.folded(kind);
-                        fold_mark(ui, p, folded);
+                        fold_mark(ui, roles, folded);
                         let text = format!("{}, {}", kind.label(), grouped(n));
-                        let ink = Some(p.on_surface_variant);
+                        let ink = Some(roles.on_surface_variant);
                         let r = widgets::dense_row(ui, &t, &text, ink, false)
                             .on_hover_text(if folded { "Show them" } else { "Fold them" });
                         if r.clicked() {
@@ -486,7 +491,7 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
                         let row = &shown_tree.rows[i];
                         ui.add_space(if row.child { 44.0 } else { 26.0 });
                         if row.children > 0 {
-                            fold_mark(ui, p, !shown_tree.is_open(i));
+                            fold_mark(ui, roles, !shown_tree.is_open(i));
                         }
                         let chosen = shown_tree.chosen == Some(i);
                         let r = widgets::dense_row(ui, &t, &row.name, None, chosen);
@@ -569,7 +574,7 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
 /// Replace the wave, Save as WAV and Restore original for a wave, and the wave's edits.
 fn sound_detail(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     pane: &mut AudioPane,
     player: &mut Player,
     changed: bool,
@@ -583,7 +588,7 @@ fn sound_detail(
     let Some(chosen) = tree.chosen else {
         ui.label(
             RichText::new("Choose a sound, a wave or a group on the left.")
-                .color(p.on_surface_variant),
+                .color(roles.on_surface_variant),
         );
         return;
     };
@@ -607,13 +612,13 @@ fn sound_detail(
     ui.add_space(4.0);
     if ui.available_width() > 640.0 {
         ui.columns(2, |c| {
-            sound_facts(&mut c[0], p, &d);
-            relations(&mut c[1], p, &d);
+            sound_facts(&mut c[0], roles, &d);
+            relations(&mut c[1], roles, &d);
         });
     } else {
-        sound_facts(ui, p, &d);
+        sound_facts(ui, roles, &d);
         ui.add_space(10.0);
-        relations(ui, p, &d);
+        relations(ui, roles, &d);
     }
     let wave = d.item.filter(|&i| i == selected);
     if wave.is_some() {
@@ -676,30 +681,32 @@ fn sound_detail(
             pane.restore();
         }
         if let Some(err) = &player.error {
-            ui.label(RichText::new(format!("Cannot play: {err}")).color(p.warn));
+            ui.label(RichText::new(format!("Cannot play: {err}")).color(roles.warning));
         }
-        status_line(ui, p, &pane.status);
+        status_line(ui, roles, &pane.status);
     }
     if wave.is_some() {
         ui.add_space(10.0);
         egui::CollapsingHeader::new("Edit the wave")
             .id_salt("audio-sound-edit")
-            .show(ui, |ui| expert_detail(ui, p, pane, player, changed, false));
+            .show(ui, |ui| {
+                expert_detail(ui, roles, pane, player, changed, false)
+            });
     }
 }
 
 /// A chosen row's facts, the pan as not read yet, and its note.
-fn sound_facts(ui: &mut Ui, p: &Palette, d: &Detail) {
+fn sound_facts(ui: &mut Ui, roles: &Roles, d: &Detail) {
     egui::Grid::new("audio-sound-facts")
         .num_columns(2)
         .spacing([12.0, 4.0])
         .show(ui, |ui| {
             for (key, value) in &d.facts {
-                ui.label(RichText::new(*key).color(p.on_surface_variant));
+                ui.label(RichText::new(*key).color(roles.on_surface_variant));
                 ui.label(value);
                 ui.end_row();
                 if *key == "Volume" && d.pan {
-                    ui.label(RichText::new("Pan").color(p.on_surface_variant));
+                    ui.label(RichText::new("Pan").color(roles.on_surface_variant));
                     not_yet_inline(ui, "Not read yet");
                     ui.end_row();
                 }
@@ -707,23 +714,23 @@ fn sound_facts(ui: &mut Ui, p: &Palette, d: &Detail) {
         });
     if let Some(note) = d.note {
         ui.add_space(4.0);
-        ui.add(egui::Label::new(RichText::new(note).color(p.on_surface_variant)).wrap());
+        ui.add(egui::Label::new(RichText::new(note).color(roles.on_surface_variant)).wrap());
     }
 }
 
 /// A chosen row's groups, the sounds that play the same wave, and the wave's first bytes.
-fn relations(ui: &mut Ui, p: &Palette, d: &Detail) {
+fn relations(ui: &mut Ui, roles: &Roles, d: &Detail) {
     heading(ui, "In groups");
     if d.groups.is_empty() {
-        ui.label(RichText::new("No group holds it.").color(p.on_surface_variant));
+        ui.label(RichText::new("No group holds it.").color(roles.on_surface_variant));
     } else {
         egui::Grid::new("audio-sound-groups")
             .num_columns(2)
             .spacing([16.0, 4.0])
             .striped(true)
             .show(ui, |ui| {
-                ui.label(RichText::new("Group").color(p.on_surface_variant));
-                ui.label(RichText::new("Load").color(p.on_surface_variant));
+                ui.label(RichText::new("Group").color(roles.on_surface_variant));
+                ui.label(RichText::new("Load").color(roles.on_surface_variant));
                 ui.end_row();
                 for (group, load) in &d.groups {
                     ui.label(group);
@@ -737,7 +744,7 @@ fn relations(ui: &mut Ui, p: &Palette, d: &Detail) {
         heading(ui, d.same_title);
         if d.same.is_empty() {
             if let Some(none) = d.same_none {
-                ui.label(RichText::new(none).color(p.on_surface_variant));
+                ui.label(RichText::new(none).color(roles.on_surface_variant));
             }
         } else {
             egui::Grid::new("audio-sound-same")
@@ -745,8 +752,8 @@ fn relations(ui: &mut Ui, p: &Palette, d: &Detail) {
                 .spacing([16.0, 4.0])
                 .striped(true)
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Sound").color(p.on_surface_variant));
-                    ui.label(RichText::new("Volume").color(p.on_surface_variant));
+                    ui.label(RichText::new("Sound").color(roles.on_surface_variant));
+                    ui.label(RichText::new("Volume").color(roles.on_surface_variant));
                     ui.end_row();
                     for (sound, volume) in &d.same {
                         ui.label(sound);
@@ -758,7 +765,7 @@ fn relations(ui: &mut Ui, p: &Palette, d: &Detail) {
                 ui.label(
                     RichText::new(format!("and {} more", grouped(d.same_more)))
                         .small()
-                        .color(p.on_surface_variant),
+                        .color(roles.on_surface_variant),
                 );
             }
         }
@@ -772,19 +779,19 @@ fn relations(ui: &mut Ui, p: &Palette, d: &Detail) {
 
 /// The File tab of a sound archive or a wave archive: sections and what they hold, the counts
 /// per kind, what writing back keeps, and the first bytes.
-fn archive_file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
-    archive_file_facts(ui, p, pane);
+fn archive_file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane) {
+    archive_file_facts(ui, roles, pane);
     ui.add_space(10.0);
     heading(ui, "WAV folder");
-    transfer(ui, p, pane);
+    transfer(ui, roles, pane);
 }
 
-fn archive_file_facts(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
+fn archive_file_facts(ui: &mut Ui, roles: &Roles, pane: &AudioPane) {
     let Some(open) = pane.open.as_ref() else {
         return;
     };
     let Some(file) = open.file.as_ref() else {
-        ui.label(RichText::new("This file cannot be read.").color(p.warn));
+        ui.label(RichText::new("This file cannot be read.").color(roles.warning));
         return;
     };
     let tree = open.tree.as_ref();
@@ -811,7 +818,7 @@ fn archive_file_facts(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
         .striped(true)
         .show(ui, |ui| {
             for title in ["Section", "Offset", "Size", "Holds"] {
-                ui.label(RichText::new(title).color(p.on_surface_variant));
+                ui.label(RichText::new(title).color(roles.on_surface_variant));
             }
             ui.end_row();
             for s in &file.sections {
@@ -835,7 +842,7 @@ fn archive_file_facts(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
         .into_iter()
         .map(|(what, n)| (what, grouped(n)))
         .collect();
-    facts(ui, p, "audio-archive-counts", &counts);
+    facts(ui, roles, "audio-archive-counts", &counts);
     ui.add_space(10.0);
     heading(ui, "Writing back");
     let line = if open.holder == Holder::Archive {
@@ -851,7 +858,7 @@ fn archive_file_facts(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
 
 fn expert_detail(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     pane: &mut AudioPane,
     player: &mut Player,
     changed: bool,
@@ -861,13 +868,15 @@ fn expert_detail(
         return;
     };
     ui.label(RichText::new(&item.name).family(FontFamily::Name(MEDIUM.into())));
-    ui.label(RichText::new(item.facts_list()).color(p.on_surface_variant));
-    decoding_line(ui, p, pane);
+    ui.label(RichText::new(item.facts_list()).color(roles.on_surface_variant));
+    decoding_line(ui, roles, pane);
     if let Some(users) = used_by(&item) {
-        ui.add(egui::Label::new(RichText::new(users).small().color(p.on_surface_variant)).wrap());
+        ui.add(
+            egui::Label::new(RichText::new(users).small().color(roles.on_surface_variant)).wrap(),
+        );
     }
     let mut relisten = false;
-    if track_row(ui, p, pane, &item) {
+    if track_row(ui, roles, pane, &item) {
         relisten = player
             .playing()
             .is_some_and(|(k, _)| k.starts_with(&item.key()));
@@ -881,7 +890,7 @@ fn expert_detail(
         let labels: Vec<(Target, &str)> = targets.iter().map(|(t, l)| (*t, l.as_str())).collect();
         let t = crate::look::of(ui);
         super::editor::field_row(ui, |ui| {
-            ui.label(RichText::new("Import into").color(p.on_surface_variant));
+            ui.label(RichText::new("Import into").color(roles.on_surface_variant));
             widgets::segmented(ui, &t, &labels, &mut open.import_target);
         });
     }
@@ -904,7 +913,7 @@ fn expert_detail(
     });
     let cursor = pane.open.as_ref().and_then(|o| o.cursor);
     let mut shown = view.unwrap_or((0, len));
-    zoom_row(ui, p, &mut shown, len, playhead.or(cursor), item.rate);
+    zoom_row(ui, roles, &mut shown, len, playhead.or(cursor), item.rate);
     // one waveform per channel, each with the markers
     let names = channel_names(peaks.len());
     let height = if peaks.len() < 2 {
@@ -928,11 +937,15 @@ fn expert_detail(
             _ => format!("Waveform with the edits, {}", names[c].to_ascii_lowercase()),
         };
         if names.len() > 1 {
-            ui.label(RichText::new(&names[c]).small().color(p.on_surface_variant));
+            ui.label(
+                RichText::new(&names[c])
+                    .small()
+                    .color(roles.on_surface_variant),
+            );
         }
         let (response, at) = waveform(
             ui,
-            p,
+            roles,
             channel,
             len,
             Some(&mut shown),
@@ -1039,7 +1052,7 @@ fn expert_detail(
         egui::Label::new(
             RichText::new(loop_block_note(pane.block_samples()))
                 .small()
-                .color(p.on_surface_variant),
+                .color(roles.on_surface_variant),
         )
         .wrap(),
     );
@@ -1100,7 +1113,7 @@ fn expert_detail(
                 .clicked();
         }
     });
-    others_question(ui, p, pane, player, &item);
+    others_question(ui, roles, pane, player, &item);
     ui.add_space(6.0);
     if ui
         .add(widgets::filled(&t, "Apply edits").icon(Icon::Save))
@@ -1110,11 +1123,11 @@ fn expert_detail(
         apply = true;
     }
     if let Some(err) = &player.error {
-        ui.label(RichText::new(format!("Cannot play: {err}")).color(p.warn));
+        ui.label(RichText::new(format!("Cannot play: {err}")).color(roles.warning));
     }
     if whole_file {
         ui.add_space(6.0);
-        transfer(ui, p, pane);
+        transfer(ui, roles, pane);
     }
     if reset && let Some(open) = pane.open.as_mut() {
         open.form = None;
@@ -1241,14 +1254,14 @@ fn coef_rows(c: &[i16; 16]) -> Vec<String> {
 }
 
 /// The Wave and stream tab's right column: the header's facts and each channel's ADPCM state.
-fn info_side(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
+fn info_side(ui: &mut Ui, roles: &Roles, pane: &AudioPane) {
     let Some(open) = pane.open.as_ref() else {
         return;
     };
     let stream = open.holder == Holder::Stream;
     heading(ui, if stream { "Stream info" } else { "Wave info" });
     let Some(f) = open.facts.as_ref() else {
-        ui.label(RichText::new("The header cannot be read.").color(p.warn));
+        ui.label(RichText::new("The header cannot be read.").color(roles.warning));
         return;
     };
     let mut rows = vec![
@@ -1274,10 +1287,12 @@ fn info_side(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
         rows.push(("Blocks", grouped(f.blocks as usize)));
         rows.push(("Last block", bytes_text(f.last_block as usize)));
     }
-    facts(ui, p, "audio-expert-info", &rows);
+    facts(ui, roles, "audio-expert-info", &rows);
     if let Some(line) = mix_line(pane) {
         ui.add_space(6.0);
-        ui.add(egui::Label::new(RichText::new(line).small().color(p.on_surface_variant)).wrap());
+        ui.add(
+            egui::Label::new(RichText::new(line).small().color(roles.on_surface_variant)).wrap(),
+        );
     }
     if let Some(levels) = pane.source_levels() {
         ui.add_space(10.0);
@@ -1294,13 +1309,13 @@ fn info_side(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
         } else {
             format!("{} holds no ADPCM state.", f.codec)
         };
-        ui.label(RichText::new(line).color(p.on_surface_variant));
+        ui.label(RichText::new(line).color(roles.on_surface_variant));
         return;
     }
     for (c, a) in f.adpcm.iter().enumerate() {
         heading(ui, &format!("Channel {}, ADPCM", c + 1));
         // the coefficients take the column's whole width
-        ui.label(RichText::new("Coefs").color(p.on_surface_variant));
+        ui.label(RichText::new("Coefs").color(roles.on_surface_variant));
         for row in coef_rows(&a.coefs) {
             ui.label(RichText::new(row).monospace().size(11.0));
         }
@@ -1309,7 +1324,7 @@ fn info_side(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
             .spacing([12.0, 4.0])
             .show(ui, |ui| {
                 let key = |ui: &mut Ui, k: &str| {
-                    ui.label(RichText::new(k).color(p.on_surface_variant));
+                    ui.label(RichText::new(k).color(roles.on_surface_variant));
                 };
                 for (k, v) in [
                     ("Pred/scale", format!("0x{:02X}", a.pred_scale)),
@@ -1331,7 +1346,7 @@ const LEGEND_DB: [i32; 5] = [-96, -72, -48, -24, 0];
 
 /// The Spectrum and regions tab: one spectrogram per channel, worked out once per item (off the
 /// UI thread with `threads`), with its legend in words, then the stream's regions.
-fn spectrum_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
+fn spectrum_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, threads: bool) {
     let Some(item) = pane.item().cloned() else {
         return;
     };
@@ -1349,10 +1364,12 @@ fn spectrum_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
         } else {
             format!("0 Hz to {} Hz, linear", grouped(nyquist as usize))
         };
-        ui.label(RichText::new(range).color(p.on_surface_variant));
+        ui.label(RichText::new(range).color(roles.on_surface_variant));
     });
     if let Some(line) = mix_line(pane) {
-        ui.add(egui::Label::new(RichText::new(line).small().color(p.on_surface_variant)).wrap());
+        ui.add(
+            egui::Label::new(RichText::new(line).small().color(roles.on_surface_variant)).wrap(),
+        );
     }
     ui.add_space(4.0);
     pane.start_spectrum(threads);
@@ -1361,34 +1378,34 @@ fn spectrum_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
         None => {
             ui.label(
                 RichText::new("The spectrum has not started for this item yet.")
-                    .color(p.on_surface_variant),
+                    .color(roles.on_surface_variant),
             );
         }
         Some(None) => {
             // words, not a spinner: nothing repaints every frame while it works
-            ui.label(RichText::new("Working out the spectrum…").color(p.on_surface_variant));
+            ui.label(RichText::new("Working out the spectrum…").color(roles.on_surface_variant));
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
         Some(Some(Err(why))) => {
-            ui.label(RichText::new(format!("No spectrum: {why}")).color(p.warn));
+            ui.label(RichText::new(format!("No spectrum: {why}")).color(roles.warning));
         }
         Some(Some(Ok(spectra))) => super::picture_well(ui, |ui, dark| {
             spectra_view(ui, dark, pane, &item, &spectra);
         }),
     }
     ui.add_space(6.0);
-    let dark = crate::theme::palette_of(&crate::look::picture_tokens(ui));
-    legend(ui, p, dark.spectrum_ramp());
+    let dark = crate::look::picture_tokens(ui).roles;
+    legend(ui, roles, dark.spectrum_ramp());
     ui.add_space(12.0);
-    regions(ui, p, pane);
+    regions(ui, roles, pane);
 }
 
 /// The spectrograms of `item`, their frequency range beside them, the loop as black and white
 /// lines (and in words), and what the pointer is on.
 fn spectra_view(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     pane: &mut AudioPane,
     item: &AudioItem,
     spectra: &[citrustool_audio::spectrum::Spectrogram],
@@ -1398,7 +1415,7 @@ fn spectra_view(
         return;
     };
     // drawn once per result, scale and colour ramp
-    let ramp = p.spectrum_ramp();
+    let ramp = roles.spectrum_ramp();
     if run
         .textures
         .as_ref()
@@ -1427,7 +1444,11 @@ fn spectra_view(
     let height = ((ui.available_height() - 200.0) / textures.len() as f32).clamp(90.0, 220.0);
     let mut pointed = None;
     for (c, texture) in textures.iter().enumerate() {
-        ui.label(RichText::new(&names[c]).small().color(p.on_surface_variant));
+        ui.label(
+            RichText::new(&names[c])
+                .small()
+                .color(roles.on_surface_variant),
+        );
         let width = (ui.available_width() - gutter).max(120.0);
         let (response, rect, whole) = ui
             .horizontal(|ui| {
@@ -1458,7 +1479,7 @@ fn spectra_view(
                 align,
                 text,
                 egui::FontId::proportional(11.0),
-                p.on_surface_variant,
+                roles.on_surface_variant,
             );
         }
         painter.image(
@@ -1470,16 +1491,17 @@ fn spectra_view(
         painter.rect_stroke(
             rect,
             egui::CornerRadius::ZERO,
-            egui::Stroke::new(1.0, p.outline_variant),
+            egui::Stroke::new(1.0, roles.outline_variant),
             egui::StrokeKind::Outside,
         );
         let x_of = |s: u32| rect.left() + rect.width() * (s as f32 / len as f32).min(1.0);
         if let Some((a, b)) = item.looping {
             // black under white: seen on any level and in either look
+            let marks = roles.mark_colours();
             for x in [x_of(a), x_of(b)] {
                 let line = [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())];
-                painter.line_segment(line, egui::Stroke::new(3.0, egui::Color32::BLACK));
-                painter.line_segment(line, egui::Stroke::new(1.0, egui::Color32::WHITE));
+                painter.line_segment(line, egui::Stroke::new(3.0, marks.pointer_under));
+                painter.line_segment(line, egui::Stroke::new(1.0, marks.pointer));
             }
         }
         if let Some(pos) = response.hover_pos() {
@@ -1496,7 +1518,7 @@ fn spectra_view(
                 egui::pos2(pos.x, rect.top()),
                 egui::pos2(pos.x, rect.bottom()),
             ];
-            let m = p.mark_colours();
+            let m = roles.mark_colours();
             painter.line_segment(line, egui::Stroke::new(3.0, m.pointer_under));
             painter.line_segment(line, egui::Stroke::new(1.0, m.pointer));
         }
@@ -1516,14 +1538,14 @@ fn spectra_view(
         }),
     ];
     for line in lines {
-        ui.label(RichText::new(line).color(p.on_surface_variant));
+        ui.label(RichText::new(line).color(roles.on_surface_variant));
     }
 }
 
 /// The spectrogram's colours named in dB.
-fn legend(ui: &mut Ui, p: &Palette, ramp: [egui::Color32; 3]) {
+fn legend(ui: &mut Ui, roles: &Roles, ramp: [egui::Color32; 3]) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Level").color(p.on_surface_variant));
+        ui.label(RichText::new("Level").color(roles.on_surface_variant));
         for db in LEGEND_DB {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
             ui.painter().rect_filled(
@@ -1534,7 +1556,7 @@ fn legend(ui: &mut Ui, p: &Palette, ramp: [egui::Color32; 3]) {
             ui.painter().rect_stroke(
                 rect,
                 egui::CornerRadius::same(3),
-                egui::Stroke::new(1.0, p.outline),
+                egui::Stroke::new(1.0, roles.outline),
                 egui::StrokeKind::Inside,
             );
             ui.label(if db == 0 {
@@ -1547,7 +1569,7 @@ fn legend(ui: &mut Ui, p: &Palette, ramp: [egui::Color32; 3]) {
 }
 
 /// The stream's regions as the format has them: 3DS streams normally have none.
-fn regions(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
+fn regions(ui: &mut Ui, roles: &Roles, pane: &AudioPane) {
     let Some(open) = pane.open.as_ref() else {
         return;
     };
@@ -1563,7 +1585,7 @@ fn regions(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
                     "{}, shown as their raw bytes",
                     count(r.len(), "region", "regions")
                 ))
-                .color(p.on_surface_variant),
+                .color(roles.on_surface_variant),
             );
             egui::Grid::new("audio-expert-regions")
                 .num_columns(2)
@@ -1583,7 +1605,7 @@ fn regions(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
         }
     };
     if let Some(line) = line {
-        ui.label(RichText::new(line).color(p.on_surface_variant));
+        ui.label(RichText::new(line).color(roles.on_surface_variant));
     }
 }
 
@@ -1601,7 +1623,7 @@ fn writing_back(stream: bool) -> &'static str {
 
 /// The File tab: sections, blocks and seek table, header, what writing back keeps, what plays
 /// the file, and its first bytes.
-fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
+fn file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, threads: bool) {
     let played = pane
         .played_by(threads)
         .map(|r| r.map(<[String]>::to_vec).map_err(str::to_string));
@@ -1615,7 +1637,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
     };
     let stream = open.holder == Holder::Stream;
     let Some(file) = open.file.as_ref() else {
-        ui.label(RichText::new("This file cannot be read.").color(p.warn));
+        ui.label(RichText::new("This file cannot be read.").color(roles.warning));
         return;
     };
     heading(ui, "Sections");
@@ -1625,7 +1647,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
         .striped(true)
         .show(ui, |ui| {
             for title in ["Section", "Offset", "Size"] {
-                ui.label(RichText::new(title).color(p.on_surface_variant));
+                ui.label(RichText::new(title).color(roles.on_surface_variant));
             }
             ui.end_row();
             for s in &file.sections {
@@ -1644,7 +1666,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
             });
             facts(
                 ui,
-                p,
+                roles,
                 "audio-expert-blocks",
                 &[
                     (
@@ -1674,7 +1696,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
             } else {
                 "A wave is one piece: it has no blocks and no seek table."
             };
-            ui.label(RichText::new(line).color(p.on_surface_variant));
+            ui.label(RichText::new(line).color(roles.on_surface_variant));
         }
     }
     ui.add_space(10.0);
@@ -1698,7 +1720,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
     }
     rows.push(("Kind", holder_word(open.holder).to_string()));
     rows.push(("Size", bytes_text(file.size)));
-    facts(ui, p, "audio-expert-header", &rows);
+    facts(ui, roles, "audio-expert-header", &rows);
     ui.add_space(10.0);
     heading(ui, "Writing back");
     ui.add(egui::Label::new(writing_back(stream)).wrap());
@@ -1706,10 +1728,10 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
     heading(ui, "Played by");
     match &played {
         None => {
-            ui.label(RichText::new("Looking for what plays it…").color(p.on_surface_variant));
+            ui.label(RichText::new("Looking for what plays it…").color(roles.on_surface_variant));
         }
         Some(Err(why)) => {
-            ui.label(RichText::new(why).color(p.warn));
+            ui.label(RichText::new(why).color(roles.warning));
         }
         Some(Ok(list)) if list.is_empty() => {
             let line = if stream {
@@ -1717,7 +1739,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
             } else {
                 "Nothing in this project is known to play this wave."
             };
-            ui.label(RichText::new(line).color(p.on_surface_variant));
+            ui.label(RichText::new(line).color(roles.on_surface_variant));
         }
         Some(Ok(list)) => {
             for who in list {

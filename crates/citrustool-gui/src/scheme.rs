@@ -73,7 +73,7 @@ pub struct Roles {
 }
 
 /// The fixed colours success and warning start from before they are harmonised to the seed:
-/// Graphite citrus' light "ok" and "warn". Their hue is rotated towards the seed and their
+/// a forest green and a dark amber. Their hue is rotated towards the seed and their
 /// chroma raised to at least 48, as M3 does for custom colours.
 pub const SUCCESS_SOURCE: Color32 = Color32::from_rgb(0x2F, 0x6B, 0x34);
 pub const WARNING_SOURCE: Color32 = Color32::from_rgb(0x7A, 0x53, 0x00);

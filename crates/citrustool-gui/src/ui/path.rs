@@ -6,11 +6,11 @@ use eframe::egui::{
     Shape, Stroke, Ui,
 };
 
-use super::{editor, list, palette, sidebar};
+use super::{editor, list, sidebar};
 use crate::icons::Icon;
 use crate::look::Tokens;
+use crate::scheme::Roles;
 use crate::state::{Form, GuiState};
-use crate::theme::Palette;
 use crate::widgets;
 use citrustool::front::actions::QuickAction;
 use citrustool::front::guide::{self, Target};
@@ -247,7 +247,6 @@ fn column(
     width: f32,
     height: Option<f32>,
 ) {
-    let p = palette(ui);
     let t = crate::look::of(ui);
     // the frame is painted behind the content once its size is known
     let behind = ui.painter().add(Shape::Noop);
@@ -278,7 +277,7 @@ fn column(
                         });
                         let contents = |ui: &mut Ui, state: &mut GuiState| {
                             let kind = &entry.kind;
-                            contents(ui, &p, &t, state, kind, at, step, open, pinned.is_some());
+                            contents(ui, &t, state, kind, at, step, open, pinned.is_some());
                         };
                         match height {
                             Some(height) => {
@@ -331,7 +330,6 @@ fn frame(rect: egui::Rect, state: StepState, t: &Tokens) -> Shape {
 #[allow(clippy::too_many_arguments)]
 fn contents(
     ui: &mut Ui,
-    p: &Palette,
     t: &Tokens,
     state: &mut GuiState,
     kind: &EntryKind,
@@ -348,7 +346,7 @@ fn contents(
         .show(ui, |ui| {
             header(ui, t, at + 1, step);
             ui.add_space(6.0);
-            body(ui, p, t, state, kind, at, step, open, pinned);
+            body(ui, t, state, kind, at, step, open, pinned);
         });
 }
 
@@ -356,7 +354,6 @@ fn contents(
 #[allow(clippy::too_many_arguments)]
 fn body(
     ui: &mut Ui,
-    p: &Palette,
     t: &Tokens,
     state: &mut GuiState,
     kind: &EntryKind,
@@ -376,10 +373,10 @@ fn body(
     ui.add_space(6.0);
     let open = open.filter(|(open_at, _)| *open_at == at).map(|(_, a)| a);
     // the card takes the tone above its step's
-    let card_palette = Palette {
-        container_low: p.container_high,
-        container: p.container_highest,
-        ..*p
+    let card_roles = Roles {
+        surface_container_low: t.roles.surface_container_high,
+        surface_container: t.roles.surface_container_highest,
+        ..t.roles
     };
     // a project's build step chooses its target in rows; the mod is one of them. With the build
     // or mod card open the rows are short and the card follows them, so it fits the window
@@ -391,7 +388,7 @@ fn body(
         ui.add_space(6.0);
     }
     if let Some(action) = building {
-        card(ui, &card_palette, state, action);
+        card(ui, &card_roles, state, action);
         ui.add_space(8.0);
     }
     // a project's tool step: what changed since unpacking comes first
@@ -405,7 +402,7 @@ fn body(
     }
     if let Some(action) = open.filter(|_| building.is_none()) {
         ui.add_space(12.0);
-        card(ui, &card_palette, state, action);
+        card(ui, &card_roles, state, action);
     }
 }
 
@@ -680,9 +677,9 @@ fn changes(ui: &mut Ui, t: &Tokens, state: &mut GuiState) {
 
 /// The card of `action` in its step; a result that just arrived (at the card's end) is scrolled
 /// into view once.
-fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState, action: QuickAction) {
+fn card(ui: &mut Ui, roles: &Roles, state: &mut GuiState, action: QuickAction) {
     let top = ui.cursor().top();
-    editor::action_card(ui, p, state, action, true);
+    editor::action_card(ui, roles, state, action, true);
     let subject = state.listing.selected().map(|e| e.path.clone());
     let ours = state
         .reveal_result
@@ -783,7 +780,7 @@ fn status_width(ui: &Ui, t: &Tokens, state: StepState) -> f32 {
     let font = t.type_scale.label_medium.font();
     let galley = ui
         .painter()
-        .layout_no_wrap(text.into(), font, Color32::WHITE);
+        .layout_no_wrap(text.into(), font, Color32::PLACEHOLDER);
     let symbol = if state == StepState::Done { 20.0 } else { 0.0 };
     galley.size().x + symbol + 20.0 + ui.spacing().item_spacing.x
 }
@@ -1636,8 +1633,9 @@ mod tests {
         h.key_press(egui::Key::B);
         h.run();
         let purpose = h.get_by_label(Target::Emulator.explain()).rect();
-        let step_fill =
-            crate::theme::palette(crate::look::DEFAULT_SEED, egui::Theme::Light).container;
+        let step_fill = crate::look::tokens(crate::look::DEFAULT_SEED, egui::Theme::Light)
+            .roles
+            .surface_container;
         let column = step(&h, 3);
         let card = h.output().shapes.iter().any(|s| match &s.shape {
             egui::epaint::Shape::Rect(r) => {

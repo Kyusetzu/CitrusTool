@@ -8,8 +8,9 @@ use super::editor::{Pick, action_head, card as card_frame, main_action, output_r
 use crate::audio::{AudioPane, AudioTask, EditForm, Listen, listen};
 use crate::icons::Icon;
 use crate::player::Player;
+use crate::scheme::Roles;
 use crate::state::{GuiState, Status};
-use crate::theme::{MEDIUM, Palette};
+use crate::theme::MEDIUM;
 use crate::widgets;
 use citrustool::front::audio::{holder_word, kind_word, length, replace_line, time};
 use citrustool::front::text::count;
@@ -17,7 +18,7 @@ use citrustool_audio::project::{AudioItem, Holder};
 use citrustool_audio::project::{Others, Placement, Target};
 
 /// The Audio card.
-pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+pub(super) fn card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
     let t = crate::look::of(ui);
     let idle = state.running().is_none();
     let browse_dir = state.listing.dir.clone();
@@ -30,7 +31,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let mut run = false;
     let mut apply: Option<Option<Others>> = None;
     let card = &mut state.audio_card;
-    card_frame(ui, p, |ui| {
+    card_frame(ui, roles, |ui| {
         let purpose = match files {
             Some(n) => format!(
                 "Export music and sound effects as WAV files, edit or replace them in any audio program, and import the changed ones: {}.",
@@ -38,7 +39,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             ),
             None => "Export music and sound effects as WAV files, edit or replace them in any audio program, and import the changed ones.".into(),
         };
-        action_head(ui, p, "Audio", &purpose);
+        action_head(ui, roles, "Audio", &purpose);
         let tasks = [(AudioTask::Export, "Export"), (AudioTask::Import, "Import")];
         widgets::segmented(ui, &t, &tasks, &mut card.task);
         ui.add_space(10.0);
@@ -95,12 +96,12 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                     .as_ref()
                     .filter(|(p, _)| Some(p) == project.as_ref())
                 {
-                    ui.add(egui::Label::new(RichText::new(line).color(p.ok)).wrap());
+                    ui.add(egui::Label::new(RichText::new(line).color(roles.success)).wrap());
                     ui.add(
                         egui::Label::new(
                             RichText::new("Edit a WAV (its loop is in the file), or put a .flac, .ogg or .mp3 of the same name beside it. Import converts the rate and the channels.")
                                 .small()
-                                .color(p.on_surface_variant),
+                                .color(roles.on_surface_variant),
                         )
                         .wrap(),
                     );
@@ -123,9 +124,9 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                         )
                     };
                     let tone = if report.refused.is_empty() {
-                        p.ok
+                        roles.success
                     } else {
-                        p.warn
+                        roles.warning
                     };
                     ui.label(RichText::new(head).color(tone));
                     egui::ScrollArea::vertical()
@@ -139,14 +140,15 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                             }
                             for (file, why) in &report.refused {
                                 ui.label(
-                                    RichText::new(format!("Refused: {file}: {why}")).color(p.warn),
+                                    RichText::new(format!("Refused: {file}: {why}"))
+                                        .color(roles.warning),
                                 );
                             }
                         });
                     if !*applied && !report.changes.is_empty() && *folder == card.folder.trim() {
                         ui.add_space(6.0);
                         if let Some(choice) =
-                            apply_buttons(ui, p, idle, !report.ask_others.is_empty())
+                            apply_buttons(ui, roles, idle, !report.ask_others.is_empty())
                         {
                             apply = Some(choice);
                         }
@@ -167,7 +169,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
 /// to the other tracks; returns the choice clicked.
 pub(super) fn apply_buttons(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     enabled: bool,
     ask: bool,
 ) -> Option<Option<Others>> {
@@ -182,7 +184,7 @@ pub(super) fn apply_buttons(
     ui.add(
         egui::Label::new(
             RichText::new("A whole piece goes into a stream of several tracks: it replaces track 1. The other tracks:")
-                .color(p.on_surface_variant),
+                .color(roles.on_surface_variant),
         )
         .wrap(),
     );
@@ -273,8 +275,7 @@ fn loop_tint(t: &crate::look::Tokens) -> Color32 {
 /// The veil over what a trim cuts away: the surface at two thirds, so the cut part fades toward
 /// the surface in both themes.
 fn trim_shade(t: &crate::look::Tokens) -> Color32 {
-    let g = t.roles.surface;
-    Color32::from_rgba_unmultiplied(g.r(), g.g(), g.b(), 170)
+    t.roles.surface.gamma_multiply(2.0 / 3.0)
 }
 
 /// A waveform of `len` samples drawn from `peaks` (of the part `view` shows, else of all); a
@@ -284,7 +285,7 @@ fn trim_shade(t: &crate::look::Tokens) -> Color32 {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn waveform(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     peaks: &[(f32, f32)],
     len: usize,
     mut view: Option<&mut (usize, usize)>,
@@ -336,7 +337,7 @@ pub(super) fn waveform(
     let half = rect.height() / 2.0 - 4.0;
     painter.line_segment(
         [egui::pos2(rect.left(), mid), egui::pos2(rect.right(), mid)],
-        Stroke::new(1.0, p.outline_variant),
+        Stroke::new(1.0, roles.outline_variant),
     );
     let n = peaks.len().max(1);
     let played_to = marks
@@ -372,16 +373,16 @@ pub(super) fn waveform(
         fill_slab(&painter, rect, radius, rect.left()..=x_of(a), shade);
         fill_slab(&painter, rect, radius, x_of(b)..=rect.right(), shade);
         for s in [a, b] {
-            line(s, 2.0, p.mark_colours().playhead);
+            line(s, 2.0, roles.mark_colours().playhead);
         }
     }
     if let Some((a, b)) = marks.looping {
         for s in [a, b] {
-            line(s, 2.0, p.mark_colours().loop_edge);
+            line(s, 2.0, roles.mark_colours().loop_edge);
         }
     }
     if let Some(at) = marks.playhead {
-        line(at, 1.5, p.mark_colours().playhead);
+        line(at, 1.5, roles.mark_colours().playhead);
     }
     if let Some(form) = form {
         let id = response.id.with("marker");
@@ -530,12 +531,12 @@ pub(super) fn item_list(ui: &mut Ui, pane: &mut AudioPane, height: f32) -> Optio
 
 /// "Decoding…" while the spectrum's worker decodes the item (the view waits for its samples
 /// rather than decoding them twice), repainting until they come.
-pub(super) fn decoding_line(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
+pub(super) fn decoding_line(ui: &mut Ui, roles: &Roles, pane: &AudioPane) {
     if pane.decoding() {
         ui.label(
             RichText::new("Decoding…")
                 .small()
-                .color(p.on_surface_variant),
+                .color(roles.on_surface_variant),
         );
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(50));
@@ -621,11 +622,11 @@ pub(super) fn used_by(item: &AudioItem) -> Option<String> {
 }
 
 /// The status line of a pane.
-pub(super) fn status_line(ui: &mut Ui, p: &Palette, status: &Option<Status>) {
+pub(super) fn status_line(ui: &mut Ui, roles: &Roles, status: &Option<Status>) {
     if let Some(result) = status {
         let (line, tone) = match result {
-            Status::Info(line) => (line, p.ok),
-            Status::Error(line) => (line, p.warn),
+            Status::Info(line) => (line, roles.success),
+            Status::Error(line) => (line, roles.warning),
         };
         ui.add(egui::Label::new(RichText::new(line).color(tone)).wrap());
     }
@@ -634,7 +635,7 @@ pub(super) fn status_line(ui: &mut Ui, p: &Palette, status: &Option<Status>) {
 /// The simple view of an audio file in the Files view: for a file of several items their list
 /// on the left; the chosen item with a large play button, its waveform and time, Replace with
 /// my sound, Save as WAV and Restore original. False when it shows nothing.
-pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
+pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str) -> bool {
     let Some(pane) = state.audio_pane() else {
         return false;
     };
@@ -650,14 +651,14 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     if let Some((_, why)) = pane.load_error.clone().filter(|(f, _)| f == path) {
         ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));
-        ui.label(RichText::new(format!("This audio cannot be read: {why}")).color(p.warn));
+        ui.label(RichText::new(format!("This audio cannot be read: {why}")).color(roles.warning));
         return true;
     }
     let Some((holder, total)) = pane.open.as_ref().map(|o| (o.holder, o.items.len())) else {
         return true;
     };
     if total == 0 {
-        ui.label(RichText::new("This file has no audio.").color(p.on_surface_variant));
+        ui.label(RichText::new("This file has no audio.").color(roles.on_surface_variant));
         return true;
     }
     let r = crate::look::of(ui).roles;
@@ -668,7 +669,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
                 holder_word(holder),
                 count(total, "wave", "waves")
             ))
-            .color(p.on_surface_variant),
+            .color(roles.on_surface_variant),
         );
         // the click shows its item in this very frame
         if let Some(i) = item_list(ui, pane, rows) {
@@ -697,7 +698,9 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
             let room = ui.available_height();
             super::scrolled(ui, area_id, None, |ui| {
                 item_area(ui, |ui| {
-                    super::scrolled(ui, item_id, None, |ui| simple(ui, p, pane, player, room));
+                    super::scrolled(ui, item_id, None, |ui| {
+                        simple(ui, roles, pane, player, room)
+                    });
                 });
             });
         });
@@ -711,7 +714,9 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
                     ui.add_space(8.0);
                 }
                 super::section_card(ui, r.surface_container_lowest, |ui| {
-                    super::scrolled(ui, item_id, None, |ui| simple(ui, p, pane, player, room));
+                    super::scrolled(ui, item_id, None, |ui| {
+                        simple(ui, roles, pane, player, room)
+                    });
                 });
             });
         });
@@ -771,7 +776,7 @@ const WAVE: std::ops::RangeInclusive<f32> = 96.0..=260.0;
 const WAVE_REST: f32 = 300.0;
 
 /// The chosen item of the simple view, in `room` points of height.
-fn simple(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Player, room: f32) {
+fn simple(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, player: &mut Player, room: f32) {
     let Some((holder, changed)) = pane.open.as_ref().map(|o| (o.holder, o.changed)) else {
         return;
     };
@@ -783,46 +788,49 @@ fn simple(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Player, r
         // one loop for the kind, the markers and the words: the item's
         RichText::new(kind_word(stream, item.looping.is_some()))
             .small()
-            .color(p.on_surface_variant),
+            .color(roles.on_surface_variant),
     );
     let t = crate::look::of(ui);
     ui.add(
         egui::Label::new(RichText::new(&item.name).font(t.type_scale.headline_small.font()))
             .truncate(),
     );
-    ui.add(egui::Label::new(RichText::new(item.facts_list()).color(p.on_surface_variant)).wrap());
+    ui.add(
+        egui::Label::new(RichText::new(item.facts_list()).color(roles.on_surface_variant)).wrap(),
+    );
     if let Some(users) = used_by(&item) {
         ui.add(
-            egui::Label::new(RichText::new(users).small().color(p.on_surface_variant)).truncate(),
+            egui::Label::new(RichText::new(users).small().color(roles.on_surface_variant))
+                .truncate(),
         )
         .on_hover_text(item.used_by.join(", "));
     }
     ui.add_space(8.0);
     let height = (room - WAVE_REST).clamp(*WAVE.start(), *WAVE.end());
-    transport(ui, p, pane, player, &item, height);
+    transport(ui, roles, pane, player, &item, height);
     ui.add_space(12.0);
     actions(ui, pane, player, &item, changed);
-    others_question(ui, p, pane, player, &item);
+    others_question(ui, roles, pane, player, &item);
     ui.add_space(8.0);
     ui.add(
         egui::Label::new(
             RichText::new(replace_line(&item, stream, pane.block_samples()))
-                .color(p.on_surface_variant),
+                .color(roles.on_surface_variant),
         )
         .wrap(),
     );
     if let Some(err) = &player.error {
-        ui.label(RichText::new(format!("Cannot play: {err}")).color(p.warn));
+        ui.label(RichText::new(format!("Cannot play: {err}")).color(roles.warning));
     }
     ui.add_space(4.0);
-    status_line(ui, p, &pane.status);
+    status_line(ui, roles, &pane.status);
 }
 
 /// The waveform on its card, and under it the play button, where it is, how long it is and its
 /// loop.
 fn transport(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     pane: &mut AudioPane,
     player: &mut Player,
     item: &AudioItem,
@@ -838,13 +846,13 @@ fn transport(
     let playhead = at.flatten();
     let cursor = pane.open.as_ref().and_then(|o| o.cursor);
     let peaks = pane.peaks().unwrap_or_default();
-    decoding_line(ui, p, pane);
+    decoding_line(ui, roles, pane);
     let len = pane
         .pcm()
         .map_or(item.samples as usize, |c| c.first().map_or(0, Vec::len));
     let (_, clicked) = waveform(
         ui,
-        p,
+        roles,
         &peaks,
         len,
         None,
@@ -874,7 +882,7 @@ fn transport(
             let now = playhead.or(cursor).unwrap_or(0);
             let large = t.type_scale.title_large.font();
             ui.label(RichText::new(time(now, item.rate)).font(large));
-            let quiet = |text: String| RichText::new(text).small().color(p.on_surface_variant);
+            let quiet = |text: String| RichText::new(text).small().color(roles.on_surface_variant);
             ui.label(quiet(time(len, item.rate)));
             if let Some((s, e)) = item.looping {
                 let (s, e) = (time(s as usize, item.rate), time(e as usize, item.rate));
@@ -965,7 +973,7 @@ fn actions(
 /// of what happens to the other tracks; the simple and the expert view both ask it.
 pub(super) fn others_question(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     pane: &mut AudioPane,
     player: &mut Player,
     item: &AudioItem,
@@ -976,7 +984,7 @@ pub(super) fn others_question(
     let t = crate::look::of(ui);
     let mut choice: Option<Option<Others>> = None;
     ui.add_space(4.0);
-    super::section_card(ui, p.container_high, |ui| {
+    super::section_card(ui, roles.surface_container_high, |ui| {
         ui.add(
             egui::Label::new(format!(
                 "{} goes into track 1 of {} tracks. The other tracks:",
@@ -1046,7 +1054,10 @@ pub(super) mod tests {
                 let t = crate::look::tokens(seed, theme);
                 let shade = super::trim_shade(&t);
                 assert_eq!(shade.a(), 170);
-                let line = crate::theme::palette(seed, theme).mark_colours().playhead;
+                let line = crate::look::tokens(seed, theme)
+                    .roles
+                    .mark_colours()
+                    .playhead;
                 for pane in [
                     t.roles.surface_container_low,
                     t.roles.surface_container_high,

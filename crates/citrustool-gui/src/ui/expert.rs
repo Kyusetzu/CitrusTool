@@ -5,16 +5,17 @@
 use eframe::egui::{self, FontFamily, RichText, Ui};
 
 use crate::icons::Icon;
+use crate::scheme::Roles;
 use crate::state::Status;
 use crate::text::{ExpertTab, TextPane};
-use crate::theme::{MEDIUM, Palette};
+use crate::theme::MEDIUM;
 use crate::widgets;
 
 /// The room the view needs; a smaller window scrolls it.
 const MIN: egui::Vec2 = egui::vec2(760.0, 420.0);
 
 /// The expert view's content, drawn in the file view's middle.
-pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
+pub(super) fn expert(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
     let Some(open) = pane.open.as_ref() else {
         return;
     };
@@ -42,7 +43,7 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
             if unsaved > 0 {
                 facts.push(format!("{unsaved} unsaved"));
             }
-            ui.label(RichText::new(facts.join(", ")).color(p.on_surface_variant));
+            ui.label(RichText::new(facts.join(", ")).color(roles.on_surface_variant));
         });
         let tabs = ExpertTab::ALL.map(|t| (t, t.label()));
         if let Some(tab) = tab_bar(ui, &tabs, pane.view.tab) {
@@ -53,15 +54,15 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         let rows = if pane.view.revert_all { 2.0 } else { 1.0 };
         let height = ui.available_height() - 14.0 - rows * 46.0;
         match pane.view.tab {
-            ExpertTab::Editor => super::text_editor_tab::editor_tab(ui, p, pane, height),
-            ExpertTab::Messages => super::text_tabs::messages_tab(ui, p, pane, height),
-            ExpertTab::Source => super::text_tabs::source_tab(ui, p, pane, height),
-            ExpertTab::Languages => super::text_tabs::languages_tab(ui, p, pane, height),
-            ExpertTab::Tags => super::text_info_tabs::tags_tab(ui, p, pane, height),
-            ExpertTab::Limits => super::text_info_tabs::limits_tab(ui, p, pane, height),
-            ExpertTab::Format => super::text_info_tabs::format_tab(ui, p, pane, height),
+            ExpertTab::Editor => super::text_editor_tab::editor_tab(ui, roles, pane, height),
+            ExpertTab::Messages => super::text_tabs::messages_tab(ui, roles, pane, height),
+            ExpertTab::Source => super::text_tabs::source_tab(ui, roles, pane, height),
+            ExpertTab::Languages => super::text_tabs::languages_tab(ui, roles, pane, height),
+            ExpertTab::Tags => super::text_info_tabs::tags_tab(ui, roles, pane, height),
+            ExpertTab::Limits => super::text_info_tabs::limits_tab(ui, roles, pane, height),
+            ExpertTab::Format => super::text_info_tabs::format_tab(ui, roles, pane, height),
         }
-        buttons(ui, p, pane);
+        buttons(ui, roles, pane);
     });
     // a file-wide check waiting for the edits to rest draws again then, whatever the tab
     if pane.settling() {
@@ -127,7 +128,7 @@ pub(super) fn tab_bar<T: Copy + PartialEq>(
 
 /// Save, Revert, Revert all (after a question), Restore original file, and what the last one
 /// did.
-fn buttons(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
+fn buttons(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -148,7 +149,7 @@ fn buttons(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
                     "Drop all {} of this file?",
                     citrustool::front::text::count(open.unsaved(), "unsaved edit", "unsaved edits")
                 ))
-                .color(p.warn),
+                .color(roles.warning),
             );
             if ui.add(widgets::filled(&t, "Drop all edits")).clicked() {
                 revert_all = Some(true);
@@ -201,8 +202,8 @@ fn buttons(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
         }
         if let Some(result) = &open.result {
             let (line, tone) = match result {
-                Status::Info(line) => (line, p.ok),
-                Status::Error(line) => (line, p.warn),
+                Status::Info(line) => (line, roles.success),
+                Status::Error(line) => (line, roles.warning),
             };
             ui.add(egui::Label::new(RichText::new(line).color(tone)).truncate());
         }

@@ -4,7 +4,6 @@
 use eframe::egui::{RichText, Ui};
 
 use super::files::{details, is_module, module_export, node_at};
-use super::palette;
 use crate::state::{FilesView, GuiState};
 use crate::text::TextPane;
 use crate::widgets;
@@ -14,7 +13,7 @@ use citrustool::front::path::View;
 
 /// The open file's view, or the project's counts while no file is chosen.
 pub(super) fn view(ui: &mut Ui, state: &mut GuiState) {
-    let p = &palette(ui);
+    let roles = &crate::look::of(ui).roles;
     let Some(project) = state.open.as_ref().map(|o| o.project.clone()) else {
         return;
     };
@@ -44,7 +43,7 @@ pub(super) fn view(ui: &mut Ui, state: &mut GuiState) {
         .cloned();
     let Some(node) = node else {
         set_expert(state, false);
-        simple(ui, p, state, &project, None);
+        simple(ui, roles, state, &project, None);
         return;
     };
     // the tools' expert flags belong to one file; a file opens in the mode last used for the
@@ -98,13 +97,15 @@ pub(super) fn view(ui: &mut Ui, state: &mut GuiState) {
     }
     if let Some(tool) = tool
         && ui
-            .add_enabled_ui(!rewriting, |ui| inline(ui, p, state, &project, &node, tool))
+            .add_enabled_ui(!rewriting, |ui| {
+                inline(ui, roles, state, &project, &node, tool)
+            })
             .inner
     {
         return;
     }
     ui.add_enabled_ui(!rewriting, |ui| {
-        simple(ui, p, state, &project, Some(&node));
+        simple(ui, roles, state, &project, Some(&node));
     });
     if flagged(state, &project).is_some() {
         ui.ctx().request_repaint();
@@ -133,7 +134,7 @@ fn shader_counts(state: &mut GuiState, project: &std::path::Path, path: &str) ->
 /// tool opens its details, its bytes and the way to Ghidra.
 fn simple(
     ui: &mut Ui,
-    p: &crate::theme::Palette,
+    p: &crate::scheme::Roles,
     state: &mut GuiState,
     project: &std::path::Path,
     node: Option<&FileNode>,
@@ -657,7 +658,7 @@ fn set_flag(state: &mut GuiState, tool: View) {
 /// (a text file that did not open): the simple view shows instead, and the mode is simple.
 fn inline(
     ui: &mut Ui,
-    p: &crate::theme::Palette,
+    p: &crate::scheme::Roles,
     state: &mut GuiState,
     project: &std::path::Path,
     node: &FileNode,

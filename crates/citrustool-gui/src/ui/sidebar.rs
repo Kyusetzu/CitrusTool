@@ -100,7 +100,7 @@ fn header(ui: &mut Ui, state: &mut GuiState) {
 fn shorten_start(ui: &Ui, text: &str, font: &egui::FontId, width: f32) -> String {
     let fits = |s: &str| {
         ui.painter()
-            .layout_no_wrap(s.to_string(), font.clone(), egui::Color32::WHITE)
+            .layout_no_wrap(s.to_string(), font.clone(), egui::Color32::PLACEHOLDER)
             .size()
             .x
             <= width

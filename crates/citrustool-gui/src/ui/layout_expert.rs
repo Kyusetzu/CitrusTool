@@ -13,7 +13,8 @@ use crate::layout::{
     Background, FRAMES_PER_SECOND, LayoutPane, MATERIAL_COLUMNS, OpenLayout, PANE_COLUMNS, Sort,
     Tab, blend_word, number_text,
 };
-use crate::theme::{MEDIUM, Palette};
+use crate::scheme::Roles;
+use crate::theme::MEDIUM;
 use crate::widgets;
 use citrustool::front::text::count;
 use citrustool_texture::layout::PaneKind;
@@ -31,7 +32,7 @@ const BELOW: f32 = 26.0;
 const MIN: egui::Vec2 = egui::vec2(760.0, 480.0);
 
 /// The expert view's content, drawn in the file view's middle.
-pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
+pub(super) fn expert(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -57,7 +58,7 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
                     .family(FontFamily::Name(MEDIUM.into()))
                     .size(18.0),
             );
-            ui.label(RichText::new(facts_line.join(", ")).color(p.on_surface_variant));
+            ui.label(RichText::new(facts_line.join(", ")).color(roles.on_surface_variant));
             ui.add_space(12.0);
             layout_choice(ui, pane);
         });
@@ -79,13 +80,13 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
         let below = ui.data(|d| d.get_temp::<f32>(room)).unwrap_or(BELOW);
         let height = (ui.available_height() - below).max(120.0);
         match open.tab {
-            Tab::Layout => layout_tab(ui, p, pane, height),
-            Tab::Animations => animations_tab(ui, p, pane, height),
-            Tab::Tables => tables_tab(ui, p, pane, height),
-            Tab::File => file_tab(ui, p, pane, height),
+            Tab::Layout => layout_tab(ui, roles, pane, height),
+            Tab::Animations => animations_tab(ui, roles, pane, height),
+            Tab::Tables => tables_tab(ui, roles, pane, height),
+            Tab::File => file_tab(ui, roles, pane, height),
         }
         let top = ui.cursor().top();
-        status(ui, p, pane);
+        status(ui, roles, pane);
         // the status lines take what they took last time, measured
         let used = (ui.cursor().top() - top + 8.0).max(BELOW);
         if (used - below).abs() > 0.5 {
@@ -122,7 +123,7 @@ fn keys(ui: &mut Ui, open: &mut OpenLayout) {
 // ---------------------------------------------------------------- Layout
 
 /// The pane tree on the left, the view in the middle, the inspector on the right.
-fn layout_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
+fn layout_tab(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane, height: f32) {
     let r = crate::look::of(ui).roles;
     let width = ui.available_width();
     let tree = (width * 0.2).clamp(160.0, 280.0);
@@ -138,7 +139,7 @@ fn layout_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
         match column {
             0 => {
                 if let Some(open) = pane.open.as_mut() {
-                    tree_list(ui, p, open);
+                    tree_list(ui, roles, open);
                 }
             }
             1 => {
@@ -152,12 +153,12 @@ fn layout_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                     super::picture_well(ui, |ui, _| {
                         let max = egui::vec2(ui.available_width(), room.max(60.0));
                         let zoom = open.zoom;
-                        ui.vertical_centered(|ui| picture(ui, p, open, max, zoom));
+                        ui.vertical_centered(|ui| picture(ui, roles, open, max, zoom));
                     });
                 }
                 ui.horizontal_wrapped(|ui| save_buttons(ui, pane));
             }
-            _ => inspector(ui, p, pane, height),
+            _ => inspector(ui, roles, pane, height),
         }
     });
 }
@@ -198,13 +199,13 @@ fn view_controls(ui: &mut Ui, open: &mut OpenLayout) {
 }
 
 /// The panes as a tree: name and kind, hidden ones in the quieter tone and marked "hidden".
-fn tree_list(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
+fn tree_list(ui: &mut Ui, roles: &Roles, open: &mut OpenLayout) {
     let t = crate::look::of(ui);
     heading(ui, &format!("Panes, {}", open.base.panes.len()));
     ui.label(
         RichText::new("Click a pane here or in the picture.")
             .small()
-            .color(p.on_surface_variant),
+            .color(roles.on_surface_variant),
     );
     let mut depth = vec![0usize; open.base.panes.len()];
     let mut chosen = None;
@@ -221,7 +222,7 @@ fn tree_list(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
                     if !pane.visible {
                         text.push_str(", hidden");
                     }
-                    let ink = (!pane.visible).then_some(p.on_surface_variant);
+                    let ink = (!pane.visible).then_some(roles.on_surface_variant);
                     if widgets::dense_row(ui, &t, &text, ink, open.pane == Some(i)).clicked() {
                         chosen = Some(i);
                     }
@@ -234,7 +235,7 @@ fn tree_list(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
 }
 
 /// The picture, fitted to `max`; the pane under the pointer is named, a click chooses it.
-fn picture(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, max: egui::Vec2, scale: f32) {
+fn picture(ui: &mut Ui, roles: &Roles, open: &mut OpenLayout, max: egui::Vec2, scale: f32) {
     let Some(texture) = open.texture(ui.ctx()) else {
         return;
     };
@@ -244,7 +245,7 @@ fn picture(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, max: egui::Vec2, sca
         ui.allocate_exact_size(egui::vec2(w * fit, h * fit), egui::Sense::click());
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "The layout's picture"));
-    fill_background(ui, p, rect, open.background);
+    fill_background(ui, roles, rect, open.background);
     ui.painter().image(
         texture.id(),
         rect,
@@ -269,12 +270,12 @@ fn picture(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, max: egui::Vec2, sca
             _ => open.outlines,
         };
         if show {
-            outline(i, p.outline_variant, 1.0);
+            outline(i, roles.outline_variant, 1.0);
         }
     }
     if let Some(c) = open.pane.and_then(|i| open.corners.get(i)) {
         let [a, b, c_, d] = c.map(to_screen);
-        super::selection_box(&painter, p, vec![a, b, d, c_]);
+        super::selection_box(&painter, roles, vec![a, b, d, c_]);
     }
     if let (Some(pos), Some(drawing)) = (response.hover_pos(), open.drawing.clone()) {
         let at = (pos - rect.min) / fit;
@@ -324,7 +325,7 @@ fn number(ui: &mut Ui, label: &str, value: f32, speed: f64) -> Option<f32> {
 
 /// The chosen pane's values to change (today's Edit tab), and Save to project, Discard and
 /// Restore original under them.
-fn inspector(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
+fn inspector(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane, height: f32) {
     let t = crate::look::of(ui);
     let mut save = false;
     let mut restore = false;
@@ -336,7 +337,7 @@ fn inspector(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
             .id_salt("layout-inspector")
             .max_height((height - buttons).max(40.0))
             .auto_shrink([false, true])
-            .show(ui, |ui| edit_fields(ui, p, open));
+            .show(ui, |ui| edit_fields(ui, roles, open));
         let top = ui.cursor().top();
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -381,11 +382,11 @@ fn inspector(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
     }
 }
 
-fn edit_fields(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
+fn edit_fields(ui: &mut Ui, roles: &Roles, open: &mut OpenLayout) {
     let Some(pane) = open.pane.and_then(|i| open.base.panes.get(i)).cloned() else {
         ui.label(
             RichText::new("Click a pane in the picture or the tree to change it.")
-                .color(p.on_surface_variant),
+                .color(roles.on_surface_variant),
         );
         return;
     };
@@ -396,7 +397,7 @@ fn edit_fields(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
         .map_or("none".to_string(), |q| q.name.clone());
     facts(
         ui,
-        p,
+        roles,
         "layout-inspector-facts",
         &[
             ("Kind", pane.kind.word().to_string()),
@@ -417,7 +418,7 @@ fn edit_fields(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
     {
         ui.label(
             RichText::new("Another pane has this name, so it cannot be changed by name.")
-                .color(p.warn),
+                .color(roles.warning),
         );
         return;
     }
@@ -426,7 +427,7 @@ fn edit_fields(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
             RichText::new(
                 "The chosen animation drives this pane: while it plays, it overrides these values.",
             )
-            .color(p.warn),
+            .color(roles.warning),
         );
     }
     ui.add_space(4.0);
@@ -503,7 +504,7 @@ fn edit_fields(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
     ui.add_space(6.0);
     heading(ui, &format!("Material {}", m.name));
     if let Some(image) = m.maps.first() {
-        ui.label(RichText::new(format!("Image {}", image.image)).color(p.on_surface_variant));
+        ui.label(RichText::new(format!("Image {}", image.image)).color(roles.on_surface_variant));
     }
     if open
         .base
@@ -514,7 +515,8 @@ fn edit_fields(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
         > 1
     {
         ui.label(
-            RichText::new("Another material has this name, so it cannot be changed.").color(p.warn),
+            RichText::new("Another material has this name, so it cannot be changed.")
+                .color(roles.warning),
         );
         return;
     }
@@ -538,12 +540,12 @@ fn edit_fields(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
 
 /// The animations on the left; the picture, the timeline and the tracks in the middle; the
 /// chosen track's keys on the right.
-fn animations_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
+fn animations_tab(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane, height: f32) {
     let Some(open) = pane.open.as_ref() else {
         return;
     };
     if open.anims.is_empty() {
-        ui.label(RichText::new("This layout has no animations.").color(p.on_surface_variant));
+        ui.label(RichText::new("This layout has no animations.").color(roles.on_surface_variant));
         return;
     }
     let r = crate::look::of(ui).roles;
@@ -559,17 +561,17 @@ fn animations_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) 
     super::columns(ui, height, cards, |ui, column| {
         let height = ui.available_height();
         match column {
-            0 => anim_list(ui, p, pane),
+            0 => anim_list(ui, roles, pane),
             1 => {
                 // a low window scrolls to the tracks
                 egui::ScrollArea::vertical()
                     .id_salt("layout-animation-card")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| animation_card(ui, p, pane, height));
+                    .show(ui, |ui| animation_card(ui, roles, pane, height));
             }
             _ => {
                 if let Some(open) = pane.open.as_mut() {
-                    key_side(ui, p, open, height);
+                    key_side(ui, roles, open, height);
                 }
             }
         }
@@ -577,7 +579,7 @@ fn animations_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) 
 }
 
 /// The picture at the frame shown, the transport, the timeline and the tracks.
-fn animation_card(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
+fn animation_card(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane, height: f32) {
     // the scroll bar lies beside the timeline's end, not on it
     ui.set_width(ui.available_width() - crate::theme::SCROLL_GUTTER);
     let top = ui.cursor().top();
@@ -588,15 +590,17 @@ fn animation_card(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) 
     // a few tracks their room
     super::picture_well(ui, |ui, _| {
         let max = egui::vec2(ui.available_width(), (height - UNDER_PICTURE).max(60.0));
-        ui.vertical_centered(|ui| picture(ui, p, open, max, f32::INFINITY));
+        ui.vertical_centered(|ui| picture(ui, roles, open, max, f32::INFINITY));
     });
     if open.anim.is_none() {
-        ui.label(RichText::new("Choose an animation to see its keys.").color(p.on_surface_variant));
+        ui.label(
+            RichText::new("Choose an animation to see its keys.").color(roles.on_surface_variant),
+        );
         return;
     }
-    transport(ui, p, open);
+    transport(ui, roles, open);
     let width = ui.available_width();
-    timeline(ui, p, open, width);
+    timeline(ui, roles, open, width);
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| save_buttons(ui, pane));
     ui.add_space(4.0);
@@ -604,11 +608,11 @@ fn animation_card(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) 
         return;
     };
     let left = (height - (ui.cursor().top() - top)).max(5.0 * ROW);
-    track_list(ui, p, open, left);
+    track_list(ui, roles, open, left);
 }
 
 /// The animations of the layout, with a filter when there are many.
-fn anim_list(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
+fn anim_list(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -638,7 +642,11 @@ fn anim_list(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
                     continue;
                 }
                 if others == Some(i) {
-                    ui.label(RichText::new("Others").small().color(p.on_surface_variant));
+                    ui.label(
+                        RichText::new("Others")
+                            .small()
+                            .color(roles.on_surface_variant),
+                    );
                 }
                 if widgets::dense_row(ui, &t, &e.name, None, chosen_now == Some(i)).clicked() {
                     chosen = Some(Some(i));
@@ -651,7 +659,7 @@ fn anim_list(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
 }
 
 /// Play or pause, a frame back and on, where it is, Loop.
-fn transport(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
+fn transport(ui: &mut Ui, roles: &Roles, open: &mut OpenLayout) {
     let t = crate::look::of(ui);
     let end = open.frames();
     ui.horizontal_wrapped(|ui| {
@@ -686,7 +694,8 @@ fn transport(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) {
         ui.label(format!("Frame {} of {}", open.frame.floor(), end));
         widgets::switch(ui, &t, &mut open.looped, "Loop");
         ui.label(
-            RichText::new(format!("{:.1} s", end / FRAMES_PER_SECOND)).color(p.on_surface_variant),
+            RichText::new(format!("{:.1} s", end / FRAMES_PER_SECOND))
+                .color(roles.on_surface_variant),
         );
     });
 }
@@ -698,7 +707,7 @@ fn timeline_key() -> egui::Id {
     egui::Id::unique("layout-expert-timeline")
 }
 
-fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
+fn timeline(ui: &mut Ui, roles: &Roles, open: &mut OpenLayout, width: f32) {
     let end = open.frames();
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, 40.0), egui::Sense::click_and_drag());
@@ -740,7 +749,7 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
         }
     }
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, p.container);
+    painter.rect_filled(rect, 4.0, roles.surface_container);
     // the focus shows as a frame, not only a tone
     painter.rect_stroke(
         rect,
@@ -748,9 +757,9 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
         egui::Stroke::new(
             if focused { 2.0 } else { 1.0 },
             if focused {
-                p.mark_colours().focus
+                roles.mark_colours().focus
             } else {
-                p.outline_variant
+                roles.outline_variant
             },
         ),
         egui::StrokeKind::Inside,
@@ -758,7 +767,7 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
     let mid = rect.center().y + 4.0;
     painter.line_segment(
         [egui::pos2(line.left(), mid), egui::pos2(line.right(), mid)],
-        egui::Stroke::new(1.0, p.outline_variant),
+        egui::Stroke::new(1.0, roles.outline_variant),
     );
     let step = (end / 10.0).ceil().max(1.0);
     let mut t = 0.0;
@@ -766,14 +775,14 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
         let x = x_of(t);
         painter.line_segment(
             [egui::pos2(x, mid - 3.0), egui::pos2(x, mid + 3.0)],
-            egui::Stroke::new(1.0, p.outline_variant),
+            egui::Stroke::new(1.0, roles.outline_variant),
         );
         painter.text(
             egui::pos2(x, rect.top() + 2.0),
             egui::Align2::CENTER_TOP,
             number_text(t),
             egui::FontId::proportional(10.0),
-            p.on_surface_variant,
+            roles.on_surface_variant,
         );
         t += step;
     }
@@ -787,7 +796,7 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
                 c + egui::vec2(0.0, 4.0),
                 c + egui::vec2(-4.0, 0.0),
             ],
-            p.mark_colours().keys,
+            roles.mark_colours().keys,
             egui::Stroke::NONE,
         ));
     }
@@ -797,12 +806,12 @@ fn timeline(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, width: f32) {
             egui::pos2(x, rect.top() + 12.0),
             egui::pos2(x, rect.bottom() - 2.0),
         ],
-        egui::Stroke::new(2.0, p.mark_colours().focus),
+        egui::Stroke::new(2.0, roles.mark_colours().focus),
     );
 }
 
 /// Each curve of the chosen animation: what it moves, its curve and keys, its value now.
-fn track_list(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
+fn track_list(ui: &mut Ui, roles: &Roles, open: &mut OpenLayout, height: f32) {
     // the animation itself is shared, not its image names copied
     let Some(anim) = open.anim.as_ref().map(|(_, a)| a.clone()) else {
         return;
@@ -815,7 +824,7 @@ fn track_list(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
     let header = ["Pane or material", "Track", "Curve", "Now"];
     ui.horizontal(|ui| {
         for (w, title) in widths.iter().zip(header) {
-            cell(ui, *w, RichText::new(title).color(p.on_surface_variant));
+            cell(ui, *w, RichText::new(title).color(roles.on_surface_variant));
         }
     });
     let mut chosen = None;
@@ -865,7 +874,7 @@ fn track_list(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
 
 /// The chosen track's keys (frame, value, slope), the animation's facts and the note that
 /// keys cannot be changed yet.
-fn key_side(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
+fn key_side(ui: &mut Ui, roles: &Roles, open: &mut OpenLayout, height: f32) {
     not_yet(ui, "Edit keys: Not yet");
     ui.add_space(6.0);
     if let Some((i, anim)) = &open.anim {
@@ -873,7 +882,7 @@ fn key_side(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
         heading(ui, name);
         facts(
             ui,
-            p,
+            roles,
             "layout-anim-facts",
             &[
                 ("Frames", anim.frames.to_string()),
@@ -887,7 +896,7 @@ fn key_side(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
     }
     ui.add_space(8.0);
     let Some(track) = open.track.and_then(|t| open.tracks.get(t)) else {
-        ui.label(RichText::new("Click a track to see its keys.").color(p.on_surface_variant));
+        ui.label(RichText::new("Click a track to see its keys.").color(roles.on_surface_variant));
         return;
     };
     let images: &[String] = open.anim.as_ref().map_or(&[], |(_, a)| &a.images);
@@ -903,7 +912,7 @@ fn key_side(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
         )
         .wrap(),
     );
-    ui.label(RichText::new(track.kind_and_keys()).color(p.on_surface_variant));
+    ui.label(RichText::new(track.kind_and_keys()).color(roles.on_surface_variant));
     let hermite = track.curve.kind == citrustool_texture::layout_anim::CurveKind::Hermite;
     egui::ScrollArea::vertical()
         .id_salt("layout-keys")
@@ -915,10 +924,10 @@ fn key_side(ui: &mut Ui, p: &Palette, open: &mut OpenLayout, height: f32) {
                 .spacing([16.0, 4.0])
                 .striped(true)
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Frame").color(p.on_surface_variant));
-                    ui.label(RichText::new("Value").color(p.on_surface_variant));
+                    ui.label(RichText::new("Frame").color(roles.on_surface_variant));
+                    ui.label(RichText::new("Value").color(roles.on_surface_variant));
                     if hermite {
-                        ui.label(RichText::new("Slope").color(p.on_surface_variant));
+                        ui.label(RichText::new("Slope").color(roles.on_surface_variant));
                     }
                     ui.end_row();
                     for k in &track.curve.keys {
@@ -951,7 +960,7 @@ fn cell(ui: &mut Ui, width: f32, text: RichText) {
 /// words and with an arrow.
 fn header(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     table: &str,
     columns: &[&str],
     widths: &[f32],
@@ -976,10 +985,10 @@ fn header(
             };
             let mut text = RichText::new(*title);
             text = if how.is_some() {
-                text.color(p.on_surface)
+                text.color(roles.on_surface)
                     .family(FontFamily::Name(MEDIUM.into()))
             } else {
-                text.color(p.on_surface_variant)
+                text.color(roles.on_surface_variant)
             };
             ui.allocate_ui_with_layout(
                 egui::vec2(*w, ROW),
@@ -1000,7 +1009,7 @@ fn header(
                         } else {
                             Icon::ArrowDropDown
                         };
-                        widgets::paint_icon(ui.painter(), icon, false, at, 20.0, p.on_surface);
+                        widgets::paint_icon(ui.painter(), icon, false, at, 20.0, roles.on_surface);
                     }
                     if response.on_hover_text(hover).clicked() {
                         clicked = Some(i);
@@ -1017,7 +1026,7 @@ fn xy(v: [f32; 2]) -> String {
 }
 
 /// All panes and all materials, each table sortable by its columns.
-fn tables_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
+fn tables_tab(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane, height: f32) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -1037,7 +1046,7 @@ fn tables_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 heading(ui, &format!("Panes, {}", panes.len()));
-                if let Some(c) = header(ui, p, "pane", &PANE_COLUMNS, &pane_widths, pane_sort) {
+                if let Some(c) = header(ui, roles, "pane", &PANE_COLUMNS, &pane_widths, pane_sort) {
                     sort = Some((false, c));
                 }
                 egui::ScrollArea::vertical()
@@ -1109,7 +1118,7 @@ fn tables_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                 heading(ui, "Materials");
                 if let Some(c) = header(
                     ui,
-                    p,
+                    roles,
                     "material",
                     &MATERIAL_COLUMNS,
                     &material_widths,
@@ -1165,7 +1174,7 @@ fn swatches(ui: &mut Ui, width: f32, black: [u8; 4], colors: &[[u8; 4]; 6]) {
                     ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                 // a translucent colour shows on squares, so a clear one is not an empty box
                 if a < 255 {
-                    super::texture::checkerboard_of(ui, &super::palette(ui), rect, 3.5);
+                    super::texture::checkerboard_of(ui, &crate::look::of(ui).roles, rect, 3.5);
                 }
                 ui.painter()
                     .rect_filled(rect, 2.0, Color32::from_rgba_unmultiplied(r, g, b, a));
@@ -1190,7 +1199,7 @@ fn swatches(ui: &mut Ui, width: f32, black: [u8; 4], colors: &[[u8; 4]; 6]) {
 
 /// The archive's members, the layout's sections and header, its facts (canvas, fonts, images)
 /// and the bytes it starts with.
-fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
+fn file_tab(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane, height: f32) {
     let (mut again, mut show) = (false, false);
     pane.file_facts();
     let Some(open) = pane.open.as_mut() else {
@@ -1212,7 +1221,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                 Ok(members) => {
                     offsets_table(
                         ui,
-                        p,
+                        roles,
                         "layout-members",
                         "Member",
                         height * 0.45,
@@ -1224,7 +1233,9 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                     );
                 }
                 Err(err) => {
-                    ui.label(RichText::new(format!("They cannot be listed: {err}")).color(p.warn));
+                    ui.label(
+                        RichText::new(format!("They cannot be listed: {err}")).color(roles.warning),
+                    );
                 }
             }
             ui.add_space(8.0);
@@ -1238,7 +1249,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
             let room = ui.available_height();
             offsets_table(
                 ui,
-                p,
+                roles,
                 "layout-sections",
                 "Section",
                 room,
@@ -1261,7 +1272,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                                  its members and the archive keep their sizes. A replaced image \
                                  keeps its format, size and number of sizes.",
                             )
-                            .color(p.on_surface_variant),
+                            .color(roles.on_surface_variant),
                         )
                         .wrap(),
                     );
@@ -1270,7 +1281,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                     if file.uses.is_empty() {
                         ui.label(
                             RichText::new("This archive holds no images.")
-                                .color(p.on_surface_variant),
+                                .color(roles.on_surface_variant),
                         );
                     }
                     for (image, layouts) in &file.uses {
@@ -1282,9 +1293,9 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                         ui.add(egui::Label::new(RichText::new(line).small()).wrap());
                     }
                     ui.add_space(8.0);
-                    header_facts(ui, p, &open.bytes);
+                    header_facts(ui, roles, &open.bytes);
                     ui.add_space(8.0);
-                    (again, show) = layout_facts(ui, p, open);
+                    (again, show) = layout_facts(ui, roles, open);
                     ui.add_space(8.0);
                     heading(ui, "Bytes, start of the layout");
                     hex_lines(ui, &open.bytes, 16, 8);
@@ -1304,7 +1315,7 @@ fn file_tab(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
 /// thousands of members).
 fn offsets_table<'a>(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     id: &str,
     what: &str,
     max_height: f32,
@@ -1318,7 +1329,7 @@ fn offsets_table<'a>(
     ];
     ui.horizontal(|ui| {
         for (w, title) in widths.iter().zip([what, "Offset", "Size"]) {
-            cell(ui, *w, RichText::new(title).color(p.on_surface_variant));
+            cell(ui, *w, RichText::new(title).color(roles.on_surface_variant));
         }
     });
     egui::ScrollArea::vertical()
@@ -1342,7 +1353,7 @@ fn offsets_table<'a>(
 }
 
 /// The layout's header: magic, byte order, version, header size, sections, size.
-fn header_facts(ui: &mut Ui, p: &Palette, bytes: &[u8]) {
+fn header_facts(ui: &mut Ui, roles: &Roles, bytes: &[u8]) {
     let u16_at = |at: usize| {
         bytes
             .get(at..at + 2)
@@ -1376,12 +1387,12 @@ fn header_facts(ui: &mut Ui, p: &Palette, bytes: &[u8]) {
         rows.push(("Sections", n.to_string()));
     }
     rows.push(("Size", bytes_text(bytes.len())));
-    facts(ui, p, "layout-header", &rows);
+    facts(ui, roles, "layout-header", &rows);
 }
 
 /// Today's Info tab: canvas, counts, what is drawn approximately, fonts, images (each with
 /// Show) and Read again. Whether Read again and whether a Show was clicked.
-fn layout_facts(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) -> (bool, bool) {
+fn layout_facts(ui: &mut Ui, roles: &Roles, open: &mut OpenLayout) -> (bool, bool) {
     let mut show = false;
     heading(ui, "Layout");
     ui.label(format!(
@@ -1399,7 +1410,7 @@ fn layout_facts(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) -> (bool, bool)
         ui.add_space(6.0);
         heading(ui, "Drawn approximately");
         for line in lines {
-            ui.label(RichText::new(line).color(p.on_surface_variant));
+            ui.label(RichText::new(line).color(roles.on_surface_variant));
         }
     }
     if !open.base.fonts.is_empty() {
@@ -1418,7 +1429,7 @@ fn layout_facts(ui: &mut Ui, p: &Palette, open: &mut OpenLayout) -> (bool, bool)
     heading(ui, "Images");
     let names = open.base.images.clone();
     if names.is_empty() {
-        ui.label(RichText::new("none").color(p.on_surface_variant));
+        ui.label(RichText::new("none").color(roles.on_surface_variant));
     }
     for name in names {
         ui.horizontal(|ui| {
@@ -1520,7 +1531,9 @@ mod tests {
                     open.background = background;
                 }
                 h.run();
-                let m = crate::theme::palette(crate::look::DEFAULT_SEED, theme).mark_colours();
+                let m = crate::look::tokens(crate::look::DEFAULT_SEED, theme)
+                    .roles
+                    .mark_colours();
                 let lines = closed_lines(&h);
                 assert!(
                     lines.contains(&(4.0, m.selection_under)),

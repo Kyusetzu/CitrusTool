@@ -4,8 +4,9 @@ use eframe::egui::{self, Color32, FontFamily, RichText, Ui};
 
 use crate::icons::Icon;
 use crate::layout::{Background, FRAMES_PER_SECOND, LayoutPane, OpenLayout, Screen, panes_showing};
+use crate::scheme::Roles;
 use crate::state::{GuiState, Status};
-use crate::theme::{MEDIUM, Palette};
+use crate::theme::MEDIUM;
 use crate::widgets;
 use citrustool::front::text::count;
 
@@ -20,7 +21,7 @@ const FIRST_GUESS_BELOW: f32 = 120.0;
 /// Returns false when the pane cannot open.
 pub(super) fn pane(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     state: &mut GuiState,
     path: &str,
     images: bool,
@@ -38,11 +39,11 @@ pub(super) fn pane(
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     if let Some((_, why)) = pane.load_error.clone().filter(|(f, _)| f == path) {
         ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));
-        ui.label(RichText::new(format!("This layout cannot be read: {why}")).color(p.warn));
+        ui.label(RichText::new(format!("This layout cannot be read: {why}")).color(roles.warning));
         // what else the archive holds still shows
         return if images {
             ui.add_space(6.0);
-            super::texture::pane(ui, p, state, path)
+            super::texture::pane(ui, roles, state, path)
         } else {
             true
         };
@@ -61,8 +62,8 @@ pub(super) fn pane(
         ui.add_space(4.0);
         if open.show_images {
             let go_to = open.go_to_image.take();
-            status(ui, p, pane);
-            let shown = super::texture::pane(ui, p, state, path);
+            status(ui, roles, pane);
+            let shown = super::texture::pane(ui, roles, state, path);
             if let Some(image) = go_to
                 && let Some(open) = state.texture_pane().and_then(|t| t.open.as_mut())
                 && let Some(at) = open.images.iter().position(|(e, _)| {
@@ -90,7 +91,7 @@ pub(super) fn pane(
                     count(open.layouts.len(), "layout", "layouts"),
                     count(open.anims.len(), "animation", "animations"),
                 ))
-                .color(p.on_surface_variant),
+                .color(roles.on_surface_variant),
             );
         });
         ui.add_space(6.0);
@@ -112,9 +113,9 @@ pub(super) fn pane(
         ];
         super::columns(ui, height, cards, |ui, column| {
             if column == 0 {
-                screens_card(ui, p, pane);
+                screens_card(ui, roles, pane);
             } else {
-                screen_images(ui, p, pane);
+                screen_images(ui, roles, pane);
             }
         });
     });
@@ -122,7 +123,7 @@ pub(super) fn pane(
 }
 
 /// The screens on their ground, and under them the animations and the buttons.
-fn screens_card(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
+fn screens_card(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane) {
     let t = crate::look::of(ui);
     let bottom = ui.max_rect().bottom();
     // the screens take what the controls below them, as last drawn, leave
@@ -137,11 +138,16 @@ fn screens_card(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
             let room = bottom - ui.max_rect().top() - below - 8.0;
             super::picture_well(ui, |ui, dark| {
                 let room = (room - 2.0 * super::WELL_MARGIN).max(120.0);
-                screens(ui, (p, dark), pane, egui::vec2(ui.available_width(), room));
+                screens(
+                    ui,
+                    (roles, dark),
+                    pane,
+                    egui::vec2(ui.available_width(), room),
+                );
             });
             let drawn = ui
                 .scope(|ui| {
-                    animations(ui, p, pane, 96.0);
+                    animations(ui, roles, pane, 96.0);
                     ui.add_space(6.0);
                     let mut restore = false;
                     ui.horizontal_wrapped(|ui| {
@@ -158,7 +164,7 @@ fn screens_card(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
                     if restore {
                         pane.restore();
                     }
-                    status(ui, p, pane);
+                    status(ui, roles, pane);
                 })
                 .response
                 .rect
@@ -174,7 +180,7 @@ fn screens_card(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
 /// `label`; returns the response, where the picture lies and its scale.
 fn screen_frame(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     label: &str,
     frame: egui::Vec2,
     texture: &egui::TextureHandle,
@@ -182,7 +188,7 @@ fn screen_frame(
 ) -> (egui::Response, egui::Rect, f32) {
     let (rect, response) = ui.allocate_exact_size(frame, egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, label));
-    fill_background(ui, p, rect, background);
+    fill_background(ui, roles, rect, background);
     let [w, h] = texture.size().map(|v| v.max(1) as f32);
     let fit = (frame.x / w).min(frame.y / h);
     let image = egui::Rect::from_center_size(rect.center(), egui::vec2(w, h) * fit);
@@ -195,7 +201,7 @@ fn screen_frame(
     ui.painter().rect_stroke(
         rect,
         0.0,
-        egui::Stroke::new(1.0, p.outline_variant),
+        egui::Stroke::new(1.0, roles.outline_variant),
         egui::StrokeKind::Outside,
     );
     (response, image, fit)
@@ -204,7 +210,7 @@ fn screen_frame(
 /// Outlines `panes` of a picture at `image`, scaled by `fit`.
 fn outline_panes(
     ui: &Ui,
-    p: &Palette,
+    roles: &Roles,
     clip: egui::Rect,
     image: egui::Rect,
     fit: f32,
@@ -214,7 +220,7 @@ fn outline_panes(
     let painter = ui.painter_at(clip);
     for c in panes.iter().filter_map(|&i| corners.get(i)) {
         let [a, b, c_, d] = c.map(|c| image.min + egui::vec2(c[0], c[1]) * fit);
-        super::selection_box(&painter, p, vec![a, b, d, c_]);
+        super::selection_box(&painter, roles, vec![a, b, d, c_]);
     }
 }
 
@@ -230,7 +236,7 @@ fn pixel_at(pos: egui::Pos2, image: egui::Rect, fit: f32) -> Option<(usize, usiz
 /// as on the console; or the one screen the archive has layouts for; or a part, alone in a
 /// plain frame at its own size (up to twice). A click chooses the image under it; on the other
 /// screen it also shows that layout. `ground` colours the words on the picture's ground.
-fn screens(ui: &mut Ui, (p, ground): (&Palette, &Palette), pane: &mut LayoutPane, max: egui::Vec2) {
+fn screens(ui: &mut Ui, (roles, ground): (&Roles, &Roles), pane: &mut LayoutPane, max: egui::Vec2) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -288,11 +294,11 @@ fn screens(ui: &mut Ui, (p, ground): (&Palette, &Palette), pane: &mut LayoutPane
             };
             ui.vertical(|ui| {
                 let (response, image, fit) =
-                    screen_frame(ui, p, &label, frame, &texture, open.background);
+                    screen_frame(ui, roles, &label, frame, &texture, open.background);
                 if let Some(chosen) = &open.image {
                     // as the click picks: on the posed layout, hidden panes left out
                     let panes = panes_showing(&open.posed(), chosen);
-                    outline_panes(ui, p, response.rect, image, fit, &open.corners, &panes);
+                    outline_panes(ui, roles, response.rect, image, fit, &open.corners, &panes);
                 }
                 if response.clicked()
                     && let Some(drawing) = open.drawing.clone()
@@ -319,7 +325,7 @@ fn screens(ui: &mut Ui, (p, ground): (&Palette, &Palette), pane: &mut LayoutPane
             ui.vertical(|ui| {
                 let (response, image, fit) = screen_frame(
                     ui,
-                    p,
+                    roles,
                     screen.name(),
                     egui::vec2(w, h) * scale,
                     texture,
@@ -327,7 +333,7 @@ fn screens(ui: &mut Ui, (p, ground): (&Palette, &Palette), pane: &mut LayoutPane
                 );
                 if let Some(chosen) = &open.image {
                     let panes = panes_showing(&o.layout, chosen);
-                    outline_panes(ui, p, response.rect, image, fit, &o.corners, &panes);
+                    outline_panes(ui, roles, response.rect, image, fit, &o.corners, &panes);
                 }
                 let response = response.on_hover_text("Click to show this layout");
                 if response.clicked() {
@@ -375,7 +381,7 @@ fn screens(ui: &mut Ui, (p, ground): (&Palette, &Palette), pane: &mut LayoutPane
 }
 
 /// The images of the screens shown, with thumbnails; the chosen one can be replaced or saved.
-fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
+fn screen_images(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -387,7 +393,7 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
     ui.add_space(4.0);
     let listed = open.screen_images().to_vec();
     if listed.is_empty() {
-        ui.label(RichText::new("These layouts show no images.").color(p.on_surface_variant));
+        ui.label(RichText::new("These layouts show no images.").color(roles.on_surface_variant));
     }
     let ctx = ui.ctx().clone();
     let mut chosen = None;
@@ -426,7 +432,7 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
                                     format!("Thumbnail of {stem}"),
                                 )
                             });
-                            super::texture::checkerboard(ui, p, rect);
+                            super::texture::checkerboard(ui, roles, rect);
                             ui.painter().image(
                                 thumb.id(),
                                 egui::Rect::from_center_size(rect.center(), egui::vec2(w, h) * fit),
@@ -440,7 +446,7 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
                                 ui.painter().rect_stroke(
                                     rect,
                                     0.0,
-                                    egui::Stroke::new(2.0, p.primary),
+                                    egui::Stroke::new(2.0, roles.primary),
                                     egui::StrokeKind::Outside,
                                 );
                             }
@@ -461,7 +467,7 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             ui.add_space(12.0);
-                            ui.label(RichText::new(tags).small().color(p.on_surface_variant));
+                            ui.label(RichText::new(tags).small().color(roles.on_surface_variant));
                         });
                     });
                 });
@@ -471,7 +477,7 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
         open.image = Some(name);
     }
     let drawn = ui
-        .scope(|ui| chosen_image(ui, p, pane))
+        .scope(|ui| chosen_image(ui, roles, pane))
         .response
         .rect
         .height()
@@ -483,7 +489,7 @@ fn screen_images(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
 }
 
 /// The chosen image: its facts, replacing and saving it.
-fn chosen_image(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
+fn chosen_image(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane) {
     let t = crate::look::of(ui);
     let Some(open) = pane.open.as_mut() else {
         return;
@@ -492,7 +498,7 @@ fn chosen_image(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
     let Some(name) = open.image.clone() else {
         ui.label(
             RichText::new("Click an image on a screen or in this list to choose it")
-                .color(p.on_surface_variant),
+                .color(roles.on_surface_variant),
         );
         return;
     };
@@ -501,10 +507,10 @@ fn chosen_image(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
         RichText::new(format!("Chosen image: {stem}")).family(FontFamily::Name(MEDIUM.into())),
     );
     let Some(i) = open.entry_of(&name) else {
-        ui.label(RichText::new("This image is not in this file.").color(p.on_surface_variant));
+        ui.label(RichText::new("This image is not in this file.").color(roles.on_surface_variant));
         return;
     };
-    ui.label(RichText::new(open.images[i].facts_list()).color(p.on_surface_variant));
+    ui.label(RichText::new(open.images[i].facts_list()).color(roles.on_surface_variant));
     let mut replace = None;
     let mut save = None;
     ui.vertical(|ui| {
@@ -543,7 +549,7 @@ fn stem_of(name: &str) -> String {
         .to_string()
 }
 
-pub(super) fn status(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
+pub(super) fn status(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane) {
     let t = crate::look::of(ui);
     pane.poll_saving();
     if let Some(job) = &pane.saving {
@@ -561,15 +567,15 @@ pub(super) fn status(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane) {
     for line in [pane.saved.as_ref(), shown].into_iter().flatten() {
         match line {
             Status::Info(line) => {
-                ui.label(RichText::new(line).color(p.on_surface_variant));
+                ui.label(RichText::new(line).color(roles.on_surface_variant));
             }
             Status::Error(line) => {
-                ui.label(RichText::new(line).color(p.warn));
+                ui.label(RichText::new(line).color(roles.warning));
             }
         }
     }
     if pane.open.as_ref().is_some_and(OpenLayout::unsaved) {
-        ui.label(RichText::new("Changes not saved: Expert view, Layout").color(p.warn));
+        ui.label(RichText::new("Changes not saved: Expert view, Layout").color(roles.warning));
     }
 }
 
@@ -648,9 +654,9 @@ pub(super) fn layout_choice(ui: &mut Ui, pane: &mut LayoutPane) {
     ui.add_space(4.0);
 }
 
-pub(super) fn fill_background(ui: &Ui, p: &Palette, rect: egui::Rect, background: Background) {
+pub(super) fn fill_background(ui: &Ui, roles: &Roles, rect: egui::Rect, background: Background) {
     match background {
-        Background::Checkers => super::texture::checkerboard(ui, p, rect),
+        Background::Checkers => super::texture::checkerboard(ui, roles, rect),
         Background::Black => {
             ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
         }
@@ -661,12 +667,12 @@ pub(super) fn fill_background(ui: &Ui, p: &Palette, rect: egui::Rect, background
 }
 
 /// The animations, with a filter, and the controls for the chosen one.
-fn animations(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
+fn animations(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane, height: f32) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
     if open.anims.is_empty() {
-        ui.label(RichText::new("This layout has no animations.").color(p.on_surface_variant));
+        ui.label(RichText::new("This layout has no animations.").color(roles.on_surface_variant));
         return;
     }
     let t = crate::look::of(ui);
@@ -695,7 +701,11 @@ fn animations(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
                     continue;
                 }
                 if others == Some(i) {
-                    ui.label(RichText::new("Others").small().color(p.on_surface_variant));
+                    ui.label(
+                        RichText::new("Others")
+                            .small()
+                            .color(roles.on_surface_variant),
+                    );
                 }
                 if widgets::dense_row(ui, &t, &e.name, None, chosen_now == Some(i)).clicked() {
                     chosen = Some(Some(i));
@@ -764,7 +774,8 @@ fn animations(ui: &mut Ui, p: &Palette, pane: &mut LayoutPane, height: f32) {
         }
         widgets::switch(ui, &t, &mut open.looped, "Loop");
         ui.label(
-            RichText::new(format!("{:.1} s", end / FRAMES_PER_SECOND)).color(p.on_surface_variant),
+            RichText::new(format!("{:.1} s", end / FRAMES_PER_SECOND))
+                .color(roles.on_surface_variant),
         );
     });
 }

@@ -169,9 +169,6 @@ pub const TYPE_SCALE: TypeScale = {
 };
 
 /// Everything a widget draws with, for one seed and theme.
-///
-/// The fields after `type_scale` are an adapter, removed in Task 8: the Graphite citrus token
-/// names the views not yet moved onto the roles still read, each filled from a role.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tokens {
     pub theme: Theme,
@@ -180,40 +177,6 @@ pub struct Tokens {
     pub radius: Radius,
     pub size: Size,
     pub type_scale: TypeScale,
-    /// Adapter: the surface.
-    pub ground: Color32,
-    /// Adapter: panes, on surface container low.
-    pub glass: Color32,
-    /// Adapter: windows and expert views, on surface container high.
-    pub window_glass: Color32,
-    /// Adapter: the opaque fill of popups, menus and windows, surface container high.
-    pub glass_on_ground: Color32,
-    /// Adapter: outline variant.
-    pub edge: Color32,
-    /// Adapter: outline, for the edges that must show as a control (3:1).
-    pub edge_strong: Color32,
-    /// Adapter: the line between rows, outline variant.
-    pub rule: Color32,
-    /// Adapter: inputs and insets, surface container highest.
-    pub well: Color32,
-    /// Adapter: a selected row or segment, secondary container.
-    pub selected: Color32,
-    /// Adapter: surface container.
-    pub raised: Color32,
-    /// Adapter: a quiet button, surface container high.
-    pub quiet: Color32,
-    /// Adapter: on surface.
-    pub text: Color32,
-    /// Adapter: on surface.
-    pub body: Color32,
-    /// Adapter: on surface variant.
-    pub muted: Color32,
-    /// Adapter: primary and on primary.
-    pub action: Color32,
-    pub on_action: Color32,
-    /// Adapter: the success and warning roles.
-    pub ok: Color32,
-    pub warn: Color32,
 }
 
 /// The roles of `seed` in `theme`, computed once per seed and theme and kept: views ask for them
@@ -231,32 +194,13 @@ fn roles_of(seed: Color32, theme: Theme) -> Roles {
 
 /// The tokens of `seed` in `theme`.
 pub fn tokens(seed: Color32, theme: Theme) -> Tokens {
-    let r = roles_of(seed, theme);
     Tokens {
         theme,
         seed,
-        roles: r,
+        roles: roles_of(seed, theme),
         radius: RADIUS,
         size: SIZE,
         type_scale: TYPE_SCALE,
-        ground: r.surface,
-        glass: r.surface_container_low,
-        window_glass: r.surface_container_high,
-        glass_on_ground: r.surface_container_high,
-        edge: r.outline_variant,
-        edge_strong: r.outline,
-        rule: r.outline_variant,
-        well: r.surface_container_highest,
-        selected: r.secondary_container,
-        raised: r.surface_container,
-        quiet: r.surface_container_high,
-        text: r.on_surface,
-        body: r.on_surface,
-        muted: r.on_surface_variant,
-        action: r.primary,
-        on_action: r.on_primary,
-        ok: r.success,
-        warn: r.warning,
     }
 }
 
@@ -304,29 +248,6 @@ pub fn contrast(fg: Color32, bg: Color32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_adapter_comes_from_the_roles() {
-        for (_, seed) in scheme::SEEDS {
-            for theme in [Theme::Light, Theme::Dark] {
-                let t = tokens(seed, theme);
-                let r = scheme::roles(seed, theme == Theme::Dark);
-                assert_eq!(t.roles, r);
-                assert_eq!(t.ground, r.surface);
-                assert_eq!(t.glass, r.surface_container_low);
-                assert_eq!(t.window_glass, r.surface_container_high);
-                assert_eq!(t.well, r.surface_container_highest);
-                assert_eq!(t.selected, r.secondary_container);
-                assert_eq!((t.action, t.on_action), (r.primary, r.on_primary));
-                assert_eq!((t.ok, t.warn), (r.success, r.warning));
-                assert_eq!((t.edge, t.rule), (r.outline_variant, r.outline_variant));
-                // every token is opaque: nothing is laid over a ground any more
-                for c in [t.glass, t.window_glass, t.glass_on_ground, t.well, t.edge] {
-                    assert_eq!(c.a(), 255);
-                }
-            }
-        }
-    }
 
     #[test]
     fn the_shapes_and_type_are_material_3() {

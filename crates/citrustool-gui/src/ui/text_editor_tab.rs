@@ -12,9 +12,10 @@ use eframe::egui::{
     text_edit::TextEditState,
 };
 
+use crate::scheme::Roles;
 use crate::state::Status;
 use crate::text::{Complete, FindScope, ListFilter, TextPane};
-use crate::theme::{MEDIUM, Palette};
+use crate::theme::MEDIUM;
 use crate::widgets;
 use citrustool_text::lms::Token;
 use citrustool_text::msbp::{Catalogue, ParamKind};
@@ -42,7 +43,7 @@ fn head_id() -> egui::Id {
 }
 
 /// The Editor tab, `height` high.
-pub(super) fn editor_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: f32) {
+pub(super) fn editor_tab(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height: f32) {
     let r = crate::look::of(ui).roles;
     let width = ui.available_width();
     let cards = [
@@ -52,7 +53,7 @@ pub(super) fn editor_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
     ];
     let mut caret = None;
     super::columns(ui, height, cards, |ui, column| match column {
-        0 => message_list(ui, p, pane),
+        0 => message_list(ui, roles, pane),
         // the toolbar stays; the body under it scrolls on its own. Only a low window, with no
         // room left for the editor, scrolls the whole column
         1 => {
@@ -65,20 +66,20 @@ pub(super) fn editor_tab(ui: &mut Ui, p: &Palette, pane: &mut TextPane, height: 
                     .auto_shrink([false, false])
             });
             let id = egui::Id::unique("text-expert-centre");
-            caret = super::scrolled(ui, id, area, |ui| centre(ui, p, pane, roomy));
+            caret = super::scrolled(ui, id, area, |ui| centre(ui, roles, pane, roomy));
         }
         _ => {
             egui::ScrollArea::vertical()
                 .id_salt("text-expert-inspector")
                 .auto_shrink([false, false])
-                .show(ui, |ui| inspector(ui, p, pane, caret.take()));
+                .show(ui, |ui| inspector(ui, roles, pane, caret.take()));
         }
     });
 }
 
 /// Every message of the part, marked changed, too wide or with problems; filtered by label or
 /// text, and by All, Changed, Problems or a tag.
-fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
+fn message_list(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
     let t = crate::look::of(ui);
     let text = pane.text.clone();
     let font = pane.font();
@@ -210,14 +211,14 @@ fn message_list(ui: &mut Ui, p: &Palette, pane: &mut TextPane) {
                 }
             };
             let line = format!("{mark}{label}  {}", open.preview(&text, i));
-            let warn = (wide || problems.contains_key(&i)).then_some(p.warn);
+            let warn = (wide || problems.contains_key(&i)).then_some(roles.warning);
             if widgets::dense_row(ui, &t, &line, warn, open.index == i).clicked() {
                 chosen = Some(i);
             }
         }
     });
     if visible.is_empty() {
-        ui.label(RichText::new("No message matches.").color(p.on_surface_variant));
+        ui.label(RichText::new("No message matches.").color(roles.on_surface_variant));
     }
     if let Some(i) = chosen {
         open.index = i;
@@ -404,7 +405,7 @@ pub(super) struct Caret {
 
 /// The part chooser, the toolbar, the mode row, find and replace, the editor with its gutter
 /// and width bars, the diff, the tags of the file and the text box preview.
-fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, scrolls: bool) -> Option<Caret> {
+fn centre(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, scrolls: bool) -> Option<Caret> {
     let top = ui.cursor().top();
     let text = pane.text.clone();
     let colors = pane.colors().to_vec();
@@ -420,7 +421,7 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, scrolls: bool) -> Optio
     let t = crate::look::of(ui);
     let open = pane.open.as_mut()?;
     if !open.has_message() {
-        ui.label(RichText::new("This part has no messages.").color(p.on_surface_variant));
+        ui.label(RichText::new("This part has no messages.").color(roles.on_surface_variant));
         return None;
     }
     let (part, index) = (open.part, open.index);
@@ -483,7 +484,7 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, scrolls: bool) -> Optio
     };
     let mut insert: Option<(String, Option<String>)> = None;
     ui.add_space(4.0);
-    toolbar(ui, p, text.profile, &colors, &offers, raw, &mut insert);
+    toolbar(ui, roles, text.profile, &colors, &offers, raw, &mut insert);
     // Chips or Raw, Diff, Find
     ui.horizontal_wrapped(|ui| {
         let mut form = raw;
@@ -531,7 +532,7 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, scrolls: bool) -> Optio
     if let Some(find) = view.find.as_mut() {
         find_bar(
             ui,
-            p,
+            roles,
             find,
             find_count.as_ref(),
             can_undo_replace,
@@ -630,7 +631,7 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, scrolls: bool) -> Optio
                             };
                             let out = super::text_editor::chip_editor(
                                 ui,
-                                p,
+                                roles,
                                 &mut shown_text,
                                 options,
                                 &gate,
@@ -649,7 +650,7 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, scrolls: bool) -> Optio
             .inner;
         gutter(
             ui,
-            p,
+            roles,
             &galley,
             galley_pos,
             row_start,
@@ -666,7 +667,7 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, scrolls: bool) -> Optio
             if let Some(complete) = view.complete.as_mut() {
                 complete_popup(
                     ui,
-                    p,
+                    roles,
                     at.left_bottom(),
                     complete,
                     from_msbp,
@@ -678,10 +679,11 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, scrolls: bool) -> Optio
         }
         if let Some(error) = &raw_error {
             ui.label(
-                RichText::new(format!("Does not parse yet, so Save waits: {error}")).color(p.warn),
+                RichText::new(format!("Does not parse yet, so Save waits: {error}"))
+                    .color(roles.warning),
             );
         } else if let Err(err) = &tokens {
-            ui.label(RichText::new(err.to_string()).color(p.warn));
+            ui.label(RichText::new(err.to_string()).color(roles.warning));
         }
         // what goes in: a tag from the list, a literal bracket, a toolbar button
         let sel = selection(ui.ctx(), id).unwrap_or_else(|| {
@@ -740,11 +742,11 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, scrolls: bool) -> Optio
                 .and_then(|m| m.messages.get(index))
                 .map(|m| citrustool_text::markup::print(m.tokens(), text.profile))
                 .unwrap_or_default();
-            diff(ui, p, &original, &open.markup(&text, part, index));
+            diff(ui, roles, &original, &open.markup(&text, part, index));
         }
         tag_list(
             ui,
-            p,
+            roles,
             text.profile,
             &file_tags,
             &open.markup(&text, part, index),
@@ -779,7 +781,7 @@ fn centre(ui: &mut Ui, p: &Palette, pane: &mut TextPane, scrolls: bool) -> Optio
         ui.add_space(8.0);
         preview(
             ui,
-            p,
+            roles,
             open.class,
             fit,
             lines_per_page,
@@ -906,9 +908,9 @@ fn complete_keys(
 
 /// The frame of the tag list: opaque (surface container high), so the editor text under the
 /// popup cannot show through it.
-fn complete_frame(p: &Palette) -> egui::Frame {
+fn complete_frame(roles: &Roles) -> egui::Frame {
     egui::Frame::new()
-        .fill(p.container_high)
+        .fill(roles.surface_container_high)
         .shadow(crate::theme::MENU_SHADOW)
         .corner_radius(crate::look::RADIUS.menu)
         .inner_margin(egui::Margin::same(8))
@@ -921,7 +923,7 @@ fn complete_frame(p: &Palette) -> egui::Frame {
 )]
 fn complete_popup(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     at: egui::Pos2,
     complete: &mut Complete,
     from_msbp: bool,
@@ -933,17 +935,17 @@ fn complete_popup(
         .order(egui::Order::Foreground)
         .fixed_pos(at + egui::vec2(0.0, 4.0))
         .show(ui.ctx(), |ui| {
-            complete_frame(p).show(ui, |ui| {
+            complete_frame(roles).show(ui, |ui| {
                 ui.set_width(320.0);
                 let source = if from_msbp { "MSBP" } else { "game profile" };
                 ui.label(
                     RichText::new(format!("Tags from the {source}, type to filter"))
                         .small()
-                        .color(p.on_surface_variant),
+                        .color(roles.on_surface_variant),
                 );
                 ui.label(RichText::new(format!("{opener}{}", complete.filter)).monospace());
                 if list.is_empty() {
-                    ui.label(RichText::new("No tag matches.").color(p.on_surface_variant));
+                    ui.label(RichText::new("No tag matches.").color(roles.on_surface_variant));
                 }
                 egui::ScrollArea::vertical()
                     .max_height(240.0)
@@ -951,7 +953,7 @@ fn complete_popup(
                         for (n, offer) in list.iter().enumerate().take(SHOWN) {
                             let selected = n == complete.selected;
                             let mut job = LayoutJob::default();
-                            let muted = p.on_surface_variant;
+                            let muted = roles.on_surface_variant;
                             job.append(
                                 &format!("{}  ", offer.id),
                                 0.0,
@@ -960,7 +962,7 @@ fn complete_popup(
                             job.append(
                                 &offer.name,
                                 0.0,
-                                TextFormat::simple(FontId::proportional(13.0), p.on_surface),
+                                TextFormat::simple(FontId::proportional(13.0), roles.on_surface),
                             );
                             job.append(
                                 &format!(", {}", offer.params),
@@ -979,7 +981,7 @@ fn complete_popup(
                 ui.label(
                     RichText::new("Arrows choose, Enter puts it in, Esc closes")
                         .small()
-                        .color(p.on_surface_variant),
+                        .color(roles.on_surface_variant),
                 );
             });
         });
@@ -1061,7 +1063,7 @@ pub(super) fn line_fits(
 /// Line numbers and page marks left of the editor, a width bar per line right of it.
 fn gutter(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     galley: &egui::Galley,
     galley_pos: egui::Pos2,
     left: f32,
@@ -1079,7 +1081,7 @@ fn gutter(
                 egui::Align2::LEFT_CENTER,
                 (line + 1).to_string(),
                 FontId::monospace(11.0),
-                p.on_surface_variant,
+                roles.on_surface_variant,
             );
             if let Some(Some(mark)) = marks.get(line) {
                 if let Some(page) = mark.page {
@@ -1088,7 +1090,7 @@ fn gutter(
                         egui::Align2::LEFT_CENTER,
                         format!("page {page}"),
                         FontId::proportional(9.0),
-                        p.on_surface_variant,
+                        roles.on_surface_variant,
                     );
                 }
                 let bar = egui::Rect::from_min_size(
@@ -1101,7 +1103,7 @@ fn gutter(
                         .max_rect(bar)
                         .layout(Layout::left_to_right(Align::Center)),
                 );
-                super::text::width_bar(&mut child, p, mark.width, mark.limit);
+                super::text::width_bar(&mut child, roles, mark.width, mark.limit);
             }
             line += 1;
         }
@@ -1111,7 +1113,7 @@ fn gutter(
 
 /// The message against its original, word by word: added words underlined, removed ones
 /// struck through (the shape says it, not only the tone).
-fn diff(ui: &mut Ui, p: &Palette, original: &str, now: &str) {
+fn diff(ui: &mut Ui, roles: &Roles, original: &str, now: &str) {
     use citrustool_text::diff::Span;
     let spans = citrustool_text::diff::message_diff(original, now);
     let (mut added, mut removed) = (0, 0);
@@ -1119,13 +1121,13 @@ fn diff(ui: &mut Ui, p: &Palette, original: &str, now: &str) {
     let font = FontId::proportional(14.0);
     for span in &spans {
         let format = match span {
-            Span::Same(_) => TextFormat::simple(font.clone(), p.on_surface),
+            Span::Same(_) => TextFormat::simple(font.clone(), roles.on_surface),
             Span::Added(_) => {
                 added += 1;
                 TextFormat {
                     font_id: font.clone(),
-                    color: p.ok,
-                    underline: egui::Stroke::new(1.5, p.ok),
+                    color: roles.success,
+                    underline: egui::Stroke::new(1.5, roles.success),
                     ..Default::default()
                 }
             }
@@ -1133,8 +1135,8 @@ fn diff(ui: &mut Ui, p: &Palette, original: &str, now: &str) {
                 removed += 1;
                 TextFormat {
                     font_id: font.clone(),
-                    color: p.on_surface_variant,
-                    strikethrough: egui::Stroke::new(1.5, p.warn),
+                    color: roles.on_surface_variant,
+                    strikethrough: egui::Stroke::new(1.5, roles.warning),
                     ..Default::default()
                 }
             }
@@ -1144,7 +1146,7 @@ fn diff(ui: &mut Ui, p: &Palette, original: &str, now: &str) {
     }
     ui.add_space(6.0);
     egui::Frame::new()
-        .stroke(egui::Stroke::new(1.0, p.outline_variant))
+        .stroke(egui::Stroke::new(1.0, roles.outline_variant))
         .corner_radius(crate::look::RADIUS.chip)
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
@@ -1154,7 +1156,11 @@ fn diff(ui: &mut Ui, p: &Palette, original: &str, now: &str) {
             } else {
                 format!("Diff: {added} added, {removed} removed")
             };
-            ui.label(RichText::new(summary).small().color(p.on_surface_variant));
+            ui.label(
+                RichText::new(summary)
+                    .small()
+                    .color(roles.on_surface_variant),
+            );
             ui.add(egui::Label::new(job).wrap());
         });
 }
@@ -1162,7 +1168,7 @@ fn diff(ui: &mut Ui, p: &Palette, original: &str, now: &str) {
 /// Pattern, replacement, regex, case, scope, the count, Replace and Replace all.
 fn find_bar(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     find: &mut crate::text::FindBar,
     count: Option<&Result<(usize, usize), String>>,
     can_undo: bool,
@@ -1227,7 +1233,7 @@ fn find_bar(
                     ));
                 }
                 Some(Err(err)) => {
-                    ui.label(RichText::new(err).color(p.warn));
+                    ui.label(RichText::new(err).color(roles.warning));
                 }
                 _ => {}
             }
@@ -1283,7 +1289,7 @@ fn find_bar(
 )]
 fn preview(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     class: Option<&citrustool_text::profile::FileClass>,
     fit: Option<Result<citrustool_text::measure::Fit, citrustool_text::markup::MarkupError>>,
     lines: Option<u32>,
@@ -1301,26 +1307,27 @@ fn preview(
                 "Box: {shown} × {} px, font {}",
                 text_box.width, text_box.font
             ))
-            .color(p.on_surface_variant),
+            .color(roles.on_surface_variant),
         );
     }
     match fit {
         Some(Ok(fit)) => {
             super::text::text_box(ui, &fit, lines, colors);
             for problem in crate::text::problems(&fit) {
-                ui.label(RichText::new(problem).color(p.warn));
+                ui.label(RichText::new(problem).color(roles.warning));
             }
             for note in &fit.notes {
-                ui.label(RichText::new(note).small().color(p.on_surface_variant));
+                ui.label(RichText::new(note).small().color(roles.on_surface_variant));
             }
         }
         Some(Err(err)) => {
-            ui.label(RichText::new(err.to_string()).color(p.warn));
+            ui.label(RichText::new(err.to_string()).color(roles.warning));
         }
         None if profile.is_generic() => {
             ui.add(
                 egui::Label::new(
-                    RichText::new(citrustool_text::profile::NO_PROFILE).color(p.on_surface_variant),
+                    RichText::new(citrustool_text::profile::NO_PROFILE)
+                        .color(roles.on_surface_variant),
                 )
                 .wrap(),
             );
@@ -1328,7 +1335,7 @@ fn preview(
         None => {
             ui.label(
                 RichText::new("This kind of file has no text box to check against.")
-                    .color(p.on_surface_variant),
+                    .color(roles.on_surface_variant),
             );
         }
     }
@@ -1347,11 +1354,11 @@ fn preview(
             }
             ui.label(line);
             for warning in &report.warnings {
-                ui.label(RichText::new(warning).color(p.warn));
+                ui.label(RichText::new(warning).color(roles.warning));
             }
         }
         Some(Err(err)) => {
-            ui.label(RichText::new(format!("Size not known: {err}")).color(p.warn));
+            ui.label(RichText::new(format!("Size not known: {err}")).color(roles.warning));
         }
         None => {}
     }
@@ -1452,13 +1459,13 @@ fn decode(kind: ParamKind, list: Option<&[String]>, bytes: &[u8]) -> Option<(Str
 }
 
 /// Rows of the inspector's grids: a name in the muted tone, a value.
-fn rows(ui: &mut Ui, p: &Palette, id: &str, rows: &[(String, String)]) {
+fn rows(ui: &mut Ui, roles: &Roles, id: &str, rows: &[(String, String)]) {
     egui::Grid::new(id)
         .num_columns(2)
         .spacing([12.0, 4.0])
         .show(ui, |ui| {
             for (key, value) in rows {
-                ui.label(RichText::new(key).color(p.on_surface_variant));
+                ui.label(RichText::new(key).color(roles.on_surface_variant));
                 ui.add(egui::Label::new(value).wrap());
                 ui.end_row();
             }
@@ -1472,7 +1479,7 @@ pub(super) fn heading(ui: &mut Ui, text: &str) {
 
 /// The tag at the caret (given an editor's caret) with its parameters and bytes, the message's
 /// attributes, its label, the original and Restore this message.
-pub(super) fn inspector(ui: &mut Ui, p: &Palette, pane: &mut TextPane, caret: Option<Caret>) {
+pub(super) fn inspector(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, caret: Option<Caret>) {
     let text = pane.text.clone();
     let catalogue = pane.catalogue();
     let Some(open) = pane.open.as_ref().filter(|o| o.has_message()) else {
@@ -1510,7 +1517,7 @@ pub(super) fn inspector(ui: &mut Ui, p: &Palette, pane: &mut TextPane, caret: Op
                     RichText::new(shown)
                         .monospace()
                         .small()
-                        .color(p.on_surface_variant),
+                        .color(roles.on_surface_variant),
                 );
                 if !closing {
                     let mut list = Vec::new();
@@ -1554,12 +1561,12 @@ pub(super) fn inspector(ui: &mut Ui, p: &Palette, pane: &mut TextPane, caret: Op
                         list.push((String::new(), format!("bytes: {}", hex(&params[at..]))));
                     }
                     if list.is_empty() {
-                        ui.label(RichText::new("No parameters").color(p.on_surface_variant));
+                        ui.label(RichText::new("No parameters").color(roles.on_surface_variant));
                     } else {
                         ui.label(
                             RichText::new("Parameters")
                                 .small()
-                                .color(p.on_surface_variant),
+                                .color(roles.on_surface_variant),
                         );
                         for (_, line) in list {
                             ui.label(line);
@@ -1571,14 +1578,14 @@ pub(super) fn inspector(ui: &mut Ui, p: &Palette, pane: &mut TextPane, caret: Op
                 ui.label(
                     RichText::new("Bytes of the tag")
                         .small()
-                        .color(p.on_surface_variant),
+                        .color(roles.on_surface_variant),
                 );
                 ui.add(egui::Label::new(RichText::new(hex(&bytes)).monospace().small()).wrap());
             }
             None => {
                 ui.label(
                     RichText::new("Put the caret next to a tag to see it here.")
-                        .color(p.on_surface_variant),
+                        .color(roles.on_surface_variant),
                 );
             }
         }
@@ -1593,7 +1600,7 @@ pub(super) fn inspector(ui: &mut Ui, p: &Palette, pane: &mut TextPane, caret: Op
             if named.is_empty() {
                 rows(
                     ui,
-                    p,
+                    roles,
                     "text-expert-attributes",
                     &[("Bytes".into(), hex(bytes))],
                 );
@@ -1608,17 +1615,17 @@ pub(super) fn inspector(ui: &mut Ui, p: &Palette, pane: &mut TextPane, caret: Op
                         (a.name.clone(), value)
                     })
                     .collect();
-                rows(ui, p, "text-expert-attributes", &list);
+                rows(ui, roles, "text-expert-attributes", &list);
             }
         }
         None => {
-            ui.label(RichText::new("None").color(p.on_surface_variant));
+            ui.label(RichText::new("None").color(roles.on_surface_variant));
         }
     }
     heading(ui, "Label");
     rows(
         ui,
-        p,
+        roles,
         "text-expert-label",
         &[
             (
@@ -1655,10 +1662,10 @@ pub(super) fn inspector(ui: &mut Ui, p: &Palette, pane: &mut TextPane, caret: Op
     match original {
         Some(message) => {
             let shown = citrustool_text::markup::print(message.tokens(), text.profile);
-            ui.add(egui::Label::new(RichText::new(shown).color(p.on_surface_variant)).wrap());
+            ui.add(egui::Label::new(RichText::new(shown).color(roles.on_surface_variant)).wrap());
         }
         None => {
-            ui.label(RichText::new("No original of this message.").color(p.on_surface_variant));
+            ui.label(RichText::new("No original of this message.").color(roles.on_surface_variant));
         }
     }
     let t = crate::look::of(ui);
@@ -1741,7 +1748,7 @@ pub(super) fn explain(profile: &Profile, name: &str) -> String {
 /// The tag buttons: Tag… (every tag the MSBP or the profile names), page, pause, size, colour.
 fn toolbar(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     profile: &Profile,
     colors: &[citrustool_text::msbp::NamedColor],
     offers: &[Offer],
@@ -1795,7 +1802,7 @@ fn toolbar(
             ui.label(
                 RichText::new(explain(profile, "size"))
                     .small()
-                    .color(p.on_surface_variant),
+                    .color(roles.on_surface_variant),
             );
             for size in SIZES {
                 if ui.button(format!("{size} %")).clicked() {
@@ -1805,7 +1812,7 @@ fn toolbar(
             }
         })
         .on_hover_text(explain(profile, "size"));
-        let menu = |ui: &mut Ui| colours(ui, p, profile, colors, insert);
+        let menu = |ui: &mut Ui| colours(ui, roles, profile, colors, insert);
         super::menu_chip(ui, widgets::chip(&t, "Colour").enabled(!raw), menu)
             .on_hover_text(explain(profile, "color"));
     });
@@ -1814,7 +1821,7 @@ fn toolbar(
 /// The colour menu: a swatch (or number, without an MSBP) per colour, then the default.
 fn colours(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     profile: &Profile,
     colors: &[citrustool_text::msbp::NamedColor],
     insert: &mut Option<(String, Option<String>)>,
@@ -1822,7 +1829,7 @@ fn colours(
     ui.label(
         RichText::new("A selection is wrapped in the colour.")
             .small()
-            .color(p.on_surface_variant),
+            .color(roles.on_surface_variant),
     );
     let numbers: Vec<(u16, Option<String>, Option<[u8; 4]>)> = if colors.is_empty() {
         (0..7).map(|i| (i, None, None)).collect()
@@ -1837,7 +1844,7 @@ fn colours(
         for (index, name, rgba) in numbers {
             let label = name.clone().unwrap_or_else(|| index.to_string());
             let mut button = egui::Button::new(RichText::new(&label).small())
-                .corner_radius(CornerRadius::same(8));
+                .corner_radius(CornerRadius::same(crate::look::RADIUS.chip));
             if let Some([r, g, b, _]) = rgba {
                 let fill = Color32::from_rgb(r, g, b);
                 // readable text on the swatch
@@ -1848,7 +1855,7 @@ fn colours(
                     Color32::WHITE
                 }))
                 .fill(fill)
-                .corner_radius(CornerRadius::same(8));
+                .corner_radius(CornerRadius::same(crate::look::RADIUS.chip));
             }
             if ui
                 .add(button)
@@ -1875,7 +1882,7 @@ fn colours(
 /// ink, the others muted; each opens its forms to insert and explains itself on hover.
 fn tag_list(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     profile: &Profile,
     file_tags: &[crate::text::TagUses],
     markup: &str,
@@ -1898,8 +1905,12 @@ fn tag_list(
     ui.add_space(4.0);
     let t = crate::look::of(ui);
     let legend = "The tags of this file; the ones in this message carry a check";
-    ui.label(RichText::new("Tags").small().color(p.on_surface_variant))
-        .on_hover_text(legend);
+    ui.label(
+        RichText::new("Tags")
+            .small()
+            .color(roles.on_surface_variant),
+    )
+    .on_hover_text(legend);
     // a file may use dozens: three rows show, the rest scrolls
     egui::ScrollArea::vertical()
         .id_salt("text-expert-tag-list")
@@ -1913,7 +1924,7 @@ fn tag_list(
                         ui.label(
                             RichText::new(explain(profile, name))
                                 .small()
-                                .color(p.on_surface_variant),
+                                .color(roles.on_surface_variant),
                         );
                         for tag in uses {
                             if ui.button(tag).clicked() {
@@ -1936,7 +1947,7 @@ mod tests {
     fn the_completion_popup_is_opaque() {
         for theme in [eframe::egui::Theme::Dark, eframe::egui::Theme::Light] {
             let frame =
-                super::complete_frame(&crate::theme::palette(crate::look::DEFAULT_SEED, theme));
+                super::complete_frame(&crate::look::tokens(crate::look::DEFAULT_SEED, theme).roles);
             assert_eq!(frame.fill.a(), 255, "{theme:?}");
         }
     }

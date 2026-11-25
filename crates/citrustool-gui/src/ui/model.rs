@@ -8,8 +8,9 @@ use eframe::egui::{self, Color32, FontFamily, RichText, Sense, TextureOptions, U
 use super::editor::{action_head, card as card_frame, field_row, main_action, output_row};
 use crate::icons::Icon;
 use crate::model::{LISTED, ListLine, ModelPane, OpenModel, WALK_REST};
+use crate::scheme::Roles;
 use crate::state::{GuiState, Status};
-use crate::theme::{MEDIUM, Palette};
+use crate::theme::MEDIUM;
 use crate::widgets;
 use citrustool::front::model::facts;
 use citrustool::front::text::count;
@@ -22,11 +23,11 @@ pub(super) const RESTORE_HOVER: &str = "Put this file back as the game has it";
 
 /// While the model has edits not saved: one line saying where they are kept or dropped, so
 /// another model or file chosen does not lose them unseen. True when it showed.
-pub(super) fn unsaved_line(ui: &mut Ui, p: &Palette, open: &OpenModel) -> bool {
+pub(super) fn unsaved_line(ui: &mut Ui, roles: &Roles, open: &OpenModel) -> bool {
     if open.edits.is_empty() {
         return false;
     }
-    ui.add(egui::Label::new(RichText::new(UNSAVED).color(p.warn)).wrap());
+    ui.add(egui::Label::new(RichText::new(UNSAVED).color(roles.warning)).wrap());
     true
 }
 
@@ -35,7 +36,7 @@ pub(super) const UNSAVED: &str =
     "Unsaved changes, Save to project or Discard in Scene or Materials";
 
 /// The Models card.
-pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+pub(super) fn card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
     let idle = state.running().is_none();
     let browse_dir = state.listing.dir.clone();
     let project = state.text_project();
@@ -46,13 +47,13 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         .map(|f| f.own_files.2);
     let mut run = false;
     let card = &mut state.model_card;
-    card_frame(ui, p, |ui| {
+    card_frame(ui, roles, |ui| {
         let mut purpose = "Export the project's 3D models with their textures for a model editor, each in its own folder.".to_string();
         if let Some(n) = files {
             purpose.push_str(&format!(" {}.", count(n, "file holds", "files hold")));
             purpose.push_str(" models");
         }
-        action_head(ui, p, "Models", &purpose);
+        action_head(ui, roles, "Models", &purpose);
         super::card_fields(ui, "model-fields", |ui| {
             let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
             run |= entered;
@@ -83,7 +84,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             .filter(|(p, _)| Some(p) == project.as_ref())
         {
             ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new(line).color(p.ok)).wrap());
+            ui.add(egui::Label::new(RichText::new(line).color(roles.success)).wrap());
         }
     });
     if run {
@@ -112,11 +113,11 @@ fn target_select(ui: &mut Ui, id: &str, target: &mut Target) -> (bool, egui::Res
     (changed, response)
 }
 
-pub(super) fn status_line(ui: &mut Ui, p: &Palette, status: &Option<Status>) {
+pub(super) fn status_line(ui: &mut Ui, roles: &Roles, status: &Option<Status>) {
     if let Some(result) = status {
         let (line, tone) = match result {
-            Status::Info(line) => (line, p.ok),
-            Status::Error(line) => (line, p.warn),
+            Status::Info(line) => (line, roles.success),
+            Status::Error(line) => (line, roles.warning),
         };
         ui.add(egui::Label::new(RichText::new(line).color(tone)).wrap());
     }
@@ -232,7 +233,7 @@ pub(super) fn view(ui: &mut Ui, pane: &mut ModelPane, threads: bool, height: f32
 }
 
 /// What plays on the model: the list, then how it runs. A model nothing fits shows nothing.
-pub(super) fn transport(ui: &mut Ui, p: &Palette, pane: &mut ModelPane) {
+pub(super) fn transport(ui: &mut Ui, roles: &Roles, pane: &mut ModelPane) {
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -288,7 +289,7 @@ pub(super) fn transport(ui: &mut Ui, p: &Palette, pane: &mut ModelPane) {
         ui.label(
             RichText::new(count(player.choices.len(), "fits", "fit"))
                 .small()
-                .color(p.on_surface_variant),
+                .color(roles.on_surface_variant),
         );
         if player.chosen.is_some() {
             speed_select(ui, player);
@@ -434,14 +435,16 @@ pub(super) fn fit(open: &mut OpenModel) {
 }
 
 /// A CGFX file without a model: what it holds for the models that use it.
-pub(super) fn support_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
+pub(super) fn support_pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str) -> bool {
     let Some(models) = state.model_pane().map(|m| m.models.clone()) else {
         return false;
     };
     let support = match models.support(path) {
         Ok(s) => s,
         Err(why) => {
-            ui.label(RichText::new(format!("This file cannot be read: {why}")).color(p.warn));
+            ui.label(
+                RichText::new(format!("This file cannot be read: {why}")).color(roles.warning),
+            );
             return true;
         }
     };
@@ -450,7 +453,7 @@ pub(super) fn support_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path:
         widgets::segmented(ui, &crate::look::of(ui), &tabs, &mut state.shader_tab);
         ui.add_space(4.0);
         if state.shader_tab {
-            return shader_pane(ui, p, state, path);
+            return shader_pane(ui, roles, state, path);
         }
     }
     ui.horizontal(|ui| {
@@ -458,14 +461,14 @@ pub(super) fn support_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path:
             RichText::new(path.rsplit('/').next().unwrap_or(path))
                 .family(FontFamily::Name(MEDIUM.into())),
         );
-        ui.label(RichText::new(support.summary()).color(p.on_surface_variant));
+        ui.label(RichText::new(support.summary()).color(roles.on_surface_variant));
     });
     ui.label(
         RichText::new(
             "No model of its own: the models that use these show them in their views, and export \
              them with their animations.",
         )
-        .color(p.on_surface_variant),
+        .color(roles.on_surface_variant),
     );
     egui::ScrollArea::vertical()
         .id_salt(("support", path))
@@ -499,7 +502,7 @@ const SHADER: egui::Vec2 = egui::vec2(300.0, 320.0);
 const EMITTERS: egui::Vec2 = egui::vec2(300.0, 420.0);
 
 /// The shader in the Files view: its text to read and change.
-pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
+pub(super) fn shader_pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str) -> bool {
     let Some(models) = state.model_pane().map(|m| m.models.clone()) else {
         return false;
     };
@@ -522,7 +525,10 @@ pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: 
                 state.shader = Some(open);
             }
             Err(why) => {
-                ui.label(RichText::new(format!("This shader cannot be read: {why}")).color(p.warn));
+                ui.label(
+                    RichText::new(format!("This shader cannot be read: {why}"))
+                        .color(roles.warning),
+                );
                 return true;
             }
         }
@@ -542,7 +548,7 @@ pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: 
             );
             ui.label(
                 RichText::new(format!("Shader {} of {}", open.program + 1, open.programs))
-                    .color(p.on_surface_variant),
+                    .color(roles.on_surface_variant),
             );
         });
         if open.programs > 1 {
@@ -604,8 +610,8 @@ pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: 
         });
         if let Some(status) = &open.status {
             let (line, tone) = match status {
-                Status::Info(line) => (line, p.on_surface_variant),
-                Status::Error(line) => (line, p.warn),
+                Status::Info(line) => (line, roles.on_surface_variant),
+                Status::Error(line) => (line, roles.warning),
             };
             ui.add(egui::Label::new(RichText::new(line).color(tone)).wrap());
         }
@@ -654,7 +660,7 @@ fn stash_shader(state: &mut GuiState) {
 }
 
 /// A particle file's emitters in the Files view: what they are, and their words.
-pub(super) fn emitters_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
+pub(super) fn emitters_pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str) -> bool {
     let Some(textures) = state.texture_pane().map(|t| t.textures.clone()) else {
         return false;
     };
@@ -686,7 +692,8 @@ pub(super) fn emitters_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path
             }
             Err(why) => {
                 ui.label(
-                    RichText::new(format!("These emitters cannot be read: {why}")).color(p.warn),
+                    RichText::new(format!("These emitters cannot be read: {why}"))
+                        .color(roles.warning),
                 );
                 return true;
             }
@@ -697,7 +704,7 @@ pub(super) fn emitters_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path
     };
     let t = crate::look::of(ui);
     super::at_least(ui, "emitters-pane", EMITTERS, |ui| {
-        emitters_of(ui, p, &t, open, &textures, path);
+        emitters_of(ui, roles, &t, open, &textures, path);
     });
     true
 }
@@ -705,7 +712,7 @@ pub(super) fn emitters_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path
 /// The list of emitters, and the chosen one's image and words.
 fn emitters_of(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     t: &crate::look::Tokens,
     open: &mut crate::model::OpenEmitters,
     textures: &citrustool_texture::project::TextureProject,
@@ -777,7 +784,7 @@ fn emitters_of(
                     }
                     ui.label(
                         RichText::new(format!("{}", f32::from_bits(*w)))
-                            .color(p.on_surface_variant),
+                            .color(roles.on_surface_variant),
                     );
                 });
             }
@@ -799,10 +806,10 @@ fn emitters_of(
     }
     match &open.status {
         Some(Status::Info(line)) => {
-            ui.label(RichText::new(line).color(p.on_surface_variant));
+            ui.label(RichText::new(line).color(roles.on_surface_variant));
         }
         Some(Status::Error(line)) => {
-            ui.label(RichText::new(line).color(p.warn));
+            ui.label(RichText::new(line).color(roles.warning));
         }
         None => {}
     }
@@ -811,7 +818,7 @@ fn emitters_of(
 /// The simple view beside a model file: its animations on the left, in this file's and other
 /// files'; the model playing the chosen one, how it plays, Save as video and Save for Blender.
 /// False when the project cannot be read.
-pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
+pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str) -> bool {
     let threads = state.model_threads;
     let has_textures = state
         .files
@@ -822,11 +829,11 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
     };
     pane.choose(path, threads);
     if let Some((_, why)) = pane.load_error.clone().filter(|(f, _)| f == path) {
-        ui.label(RichText::new(format!("This model cannot be read: {why}")).color(p.warn));
+        ui.label(RichText::new(format!("This model cannot be read: {why}")).color(roles.warning));
         return true;
     }
     if pane.busy() || pane.open.as_ref().is_none_or(|o| o.path != path) {
-        ui.label(RichText::new("Loading…").color(p.on_surface_variant));
+        ui.label(RichText::new("Loading…").color(roles.on_surface_variant));
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(60));
         return true;
@@ -843,11 +850,11 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
             widgets::segmented(ui, &crate::look::of(ui), &choices, &mut open.show_textures);
             ui.add_space(4.0);
             if open.show_textures {
-                super::texture::pane(ui, p, state, path);
+                super::texture::pane(ui, roles, state, path);
                 return;
             }
         }
-        model_columns(ui, p, pane, threads);
+        model_columns(ui, roles, pane, threads);
     });
     if !textures {
         state.remember_model_view();
@@ -856,7 +863,7 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
 }
 
 /// The animations, and the model with how it plays and its saves.
-fn model_columns(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool) {
+fn model_columns(ui: &mut Ui, roles: &Roles, pane: &mut ModelPane, threads: bool) {
     let Some(model) = pane
         .open
         .as_ref()
@@ -873,12 +880,12 @@ fn model_columns(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool) 
     ];
     super::columns(ui, ui.available_height(), cards, |ui, column| {
         if column == 1 {
-            stage(ui, p, pane, &model, threads);
+            stage(ui, roles, pane, &model, threads);
             return;
         }
         model_box(ui, pane);
         if let Some(open) = pane.open.as_mut()
-            && let Some(choice) = animation_list(ui, p, open, scroll)
+            && let Some(choice) = animation_list(ui, roles, open, scroll)
         {
             // the click plays its animation in this very frame
             pane.choose_animation(choice);
@@ -987,7 +994,7 @@ const LINE: f32 = crate::look::SIZE.tree_row;
 /// (`Some(None)` for Still). Only the lines in view are built.
 pub(super) fn animation_list(
     ui: &mut Ui,
-    p: &Palette,
+    roles: &Roles,
     open: &mut OpenModel,
     scroll: bool,
 ) -> Option<Option<usize>> {
@@ -996,7 +1003,7 @@ pub(super) fn animation_list(
     if player.choices.is_empty() {
         ui.add(
             egui::Label::new(
-                RichText::new("No animation fits this model.").color(p.on_surface_variant),
+                RichText::new("No animation fits this model.").color(roles.on_surface_variant),
             )
             .wrap(),
         );
@@ -1040,13 +1047,13 @@ pub(super) fn animation_list(
                     } else {
                         "From other files"
                     };
-                    row.label(RichText::new(title).small().color(p.on_surface_variant));
+                    row.label(RichText::new(title).small().color(roles.on_surface_variant));
                 }
                 ListLine::More(more) => {
                     row.label(
                         RichText::new(format!("{more} more, narrow with the filter"))
                             .small()
-                            .color(p.on_surface_variant),
+                            .color(roles.on_surface_variant),
                     );
                 }
                 ListLine::Still => {
@@ -1085,13 +1092,13 @@ pub(super) fn animation_list(
     let view = (out.state.clamped_offset().y, out.inner_rect.height());
     player.list_view = view;
     if lines.len() == 1 {
-        ui.label(RichText::new("Nothing matches the filter.").color(p.on_surface_variant));
+        ui.label(RichText::new("Nothing matches the filter.").color(roles.on_surface_variant));
     }
     clicked
 }
 
 /// The right side of the simple view: the title line, the model, how it plays and the saves.
-fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads: bool) {
+fn stage(ui: &mut Ui, roles: &Roles, pane: &mut ModelPane, model: &Model, threads: bool) {
     let Some(open) = pane.open.as_ref() else {
         return;
     };
@@ -1124,9 +1131,9 @@ fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
             egui::Label::new(RichText::new(title).font(t.type_scale.headline_small.font()))
                 .truncate(),
         );
-        ui.add(egui::Label::new(RichText::new(line).color(p.on_surface_variant)).truncate());
+        ui.add(egui::Label::new(RichText::new(line).color(roles.on_surface_variant)).truncate());
     });
-    unsaved_line(ui, p, open);
+    unsaved_line(ui, roles, open);
     // what is drawn under the view keeps the room it took last time, measured
     let room = egui::Id::unique("model-stage-below");
     let below = ui.data(|d| d.get_temp::<f32>(room)).unwrap_or(BELOW);
@@ -1143,7 +1150,7 @@ fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
     if info.is_none() && has_choices {
         ui.label(
             RichText::new("Choose an animation on the left to play it.")
-                .color(p.on_surface_variant),
+                .color(roles.on_surface_variant),
         );
     }
     ui.add_space(4.0);
@@ -1180,7 +1187,7 @@ fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
         }
     });
     if let Some(open) = pane.open.as_ref() {
-        status_line(ui, p, &open.status);
+        status_line(ui, roles, &open.status);
     }
     let used = ui.cursor().top() - top;
     if (used - below).abs() > 0.5 {

@@ -13,8 +13,8 @@ use super::files::{
 use crate::archive::{ArchiveTask, import_line};
 use crate::icons::Icon;
 use crate::look::Tokens;
+use crate::scheme::Roles;
 use crate::state::{GuiState, Status};
-use crate::theme::Palette;
 use crate::widgets;
 use citrustool::front::archive_folder::FolderImport;
 use citrustool::front::files::{FileNode, FileState};
@@ -341,7 +341,7 @@ fn entries(
 
 /// The Archives card: an archive of the project to a folder of numbered files, and such a
 /// folder back into the archive with a check first.
-pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+pub(super) fn card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
     let t = crate::look::of(ui);
     let idle = state.running().is_none();
     // how far the card's own job got, once it says so
@@ -370,13 +370,13 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     let mut run = false;
     let mut apply = false;
     let card = &mut state.archive_card;
-    card_frame(ui, p, |ui| {
+    card_frame(ui, roles, |ui| {
         let purpose = if read && archives.is_empty() {
             "Write an archive's members into a folder and bring changed files back. This project has no archives."
         } else {
             "Write an archive's members into a folder, change them with any program, and bring the changed files back."
         };
-        action_head(ui, p, "Archives", purpose);
+        action_head(ui, roles, "Archives", purpose);
         if !read {
             ui.horizontal(|ui| {
                 ui.spinner();

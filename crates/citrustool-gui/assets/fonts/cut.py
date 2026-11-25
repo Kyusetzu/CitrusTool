@@ -1,7 +1,7 @@
 """Cuts the embedded fonts from the variable originals (run once by hand, not at build time).
 
 egui draws static fonts only, so:
-- Roboto Flex is instanced at wght 400, 500 and 600 with every other axis at its default;
+- Roboto Flex is instanced at wght 400 and 500 with every other axis at its default;
 - Material Symbols Rounded is reduced to the symbols in `src/icons.rs` and instanced outlined
   (FILL 0) and filled (FILL 1) at wght 400, opsz 24, GRAD 0, without its ligature tables.
 
@@ -19,7 +19,7 @@ from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTFont
 from fontTools.varLib import instancer
 
-ROBOTO = {400: "Regular", 500: "Medium", 600: "SemiBold"}
+ROBOTO = {400: "Regular", 500: "Medium"}
 SYMBOLS = {0: "MaterialSymbolsRounded-Outlined.ttf", 1: "MaterialSymbolsRounded-Filled.ttf"}
 ICON_LINE = re.compile(r'^\s*(\w+) = "([a-z0-9_]+)" 0x([0-9a-f]+),$', re.M)
 SAME_WHEN_FILLED = re.compile(r"SAME_WHEN_FILLED: &\[Icon\] = &\[(.*?)\];", re.S)
