@@ -6,18 +6,19 @@
 use eframe::egui::{self, FontFamily, RichText, Ui};
 
 use super::audio::{
-    Marks, apply_buttons, choose_item, decoding_line, fixed_line, item_list, keep_arrows,
-    keep_in_view, line_height, others_question, status_line, toggle, up_down, used_by, waveform,
+    ITEMS, LIST_REST, Marks, apply_buttons, choose_item, decoding_line, fixed_line, item_list,
+    keep_arrows, keep_in_view, others_question, status_line, toggle, up_down, used_by, waveform,
 };
-use super::editor::primary_button;
 use super::expert::tab_bar;
 use super::expert::{bytes_text, hex_lines};
+use super::not_yet_inline;
 use super::texture_expert::{facts, heading};
-use super::{filled, not_yet, outlined, segmented};
 use crate::audio::{ArchiveTab, AudioPane, Listen, StreamTab, frequency_at, level_colour, listen};
+use crate::icons::Icon;
 use crate::player::Player;
 use crate::sound_tree::{Detail, TreeLine, grouped};
 use crate::theme::{MEDIUM, Palette};
+use crate::widgets;
 use citrustool::front::audio::{holder_word, loop_block_note, time};
 use citrustool::front::text::count;
 use citrustool_audio::inspect::Levels;
@@ -54,7 +55,6 @@ fn track_row(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, item: &AudioItem) -
 /// Play/Stop for `how`; returns what was asked.
 fn listen_button(
     ui: &mut Ui,
-    p: &Palette,
     player: &Player,
     key: &str,
     how: Listen,
@@ -69,8 +69,13 @@ fn listen_button(
     let playing = player
         .playing()
         .is_some_and(|(k, _)| k == format!("{key}{suffix}"));
-    let text = if playing { "Stop" } else { label };
-    ui.add(outlined(p, text))
+    let t = crate::look::of(ui);
+    let button = if playing {
+        widgets::tonal(&t, "Stop")
+    } else {
+        widgets::tonal(&t, label).icon(Icon::PlayArrow)
+    };
+    ui.add(button)
         .on_hover_text(hint)
         .clicked()
         .then_some(if playing { None } else { Some(how) })
@@ -92,10 +97,11 @@ fn transfer(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
         .checked
         .as_ref()
         .is_some_and(|(_, report)| !report.ask_others.is_empty());
+    let t = crate::look::of(ui);
     let mut job = None;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui
-            .add(outlined(p, "Export"))
+            .add(widgets::tonal(&t, "Export").icon(Icon::Download))
             .on_hover_text(format!(
                 "Write this file's audio as WAV files to {folder}, to edit or replace in any audio program"
             ))
@@ -104,7 +110,7 @@ fn transfer(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
             job = Some(0);
         }
         if ui
-            .add(outlined(p, "Import"))
+            .add(widgets::tonal(&t, "Import").icon(Icon::Upload))
             .on_hover_text(format!(
                 "Check which changed WAVs (or FLAC, OGG, MP3 of the same name) in {folder} replace an item; Apply writes them"
             ))
@@ -112,7 +118,13 @@ fn transfer(ui: &mut Ui, p: &Palette, pane: &mut AudioPane) {
         {
             job = Some(1);
         }
-        if ready && !ask && primary_button(ui, p, "Apply", "Write the checked audio into the file", true) {
+        if ready
+            && !ask
+            && ui
+                .add(widgets::filled(&t, "Apply"))
+                .on_hover_text("Write the checked audio into the file")
+                .clicked()
+        {
             job = Some(2);
         }
     });
@@ -146,22 +158,29 @@ fn zoom_row(
     let around = around
         .filter(|a| (view.0..=view.1).contains(a))
         .unwrap_or(view.0 + (view.1 - view.0) / 2);
-    ui.horizontal(|ui| {
+    let t = crate::look::of(ui);
+    ui.horizontal_wrapped(|ui| {
         if ui
-            .add(outlined(p, "Zoom in"))
+            .add(widgets::chip(&t, "Zoom in").icon(Icon::Add))
             .on_hover_text("Show a quarter as much, around the playhead (or Ctrl and the wheel)")
             .clicked()
         {
             *view = crate::audio::zoom(*view, len, around, 0.25);
         }
         if ui
-            .add_enabled(*view != (0, len), outlined(p, "Zoom out"))
+            .add_enabled(
+                *view != (0, len),
+                widgets::chip(&t, "Zoom out").icon(Icon::Remove),
+            )
             .clicked()
         {
             *view = crate::audio::zoom(*view, len, around, 4.0);
         }
         if ui
-            .add_enabled(*view != (0, len), outlined(p, "Show all"))
+            .add_enabled(
+                *view != (0, len),
+                widgets::chip(&t, "Show all").icon(Icon::ArrowRange),
+            )
             .clicked()
         {
             *view = (0, len);
@@ -188,7 +207,9 @@ fn sample_field(ui: &mut Ui, name: &str, value: &mut usize, max: usize, rate: u3
 }
 
 /// The right column's width in the Wave and stream tab.
-const SIDE: f32 = 260.0;
+const SIDE: f32 = 280.0;
+/// The room the view needs; a smaller window scrolls it.
+const MIN: egui::Vec2 = egui::vec2(760.0, 420.0);
 
 /// The expert view's content, drawn in the file view's middle: the tabs for a stream or a
 /// single wave, the list of waves beside the chosen one for an archive. With `threads`, the
@@ -215,81 +236,87 @@ pub(super) fn expert(
         pane.archive_tab = pane.archive_tab.step(step);
     }
     let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(&name)
-                .family(FontFamily::Name(MEDIUM.into()))
-                .size(18.0),
-        );
-        ui.label(RichText::new(holder_word(holder)).color(p.on_surface_variant));
-    });
-    if !tabbed {
-        pane.cancel_spectrum();
-        if archive {
+    super::at_least(ui, "audio-expert", MIN, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(&name)
+                    .family(FontFamily::Name(MEDIUM.into()))
+                    .size(18.0),
+            );
+            ui.label(RichText::new(holder_word(holder)).color(p.on_surface_variant));
+        });
+        if tabbed {
+            stream_tabs(ui, p, pane, player, changed, threads);
+        } else if archive {
             archive_tabs(ui, p, pane, player, changed);
         } else {
             ui.add_space(8.0);
             archive_view(ui, p, pane, player, changed);
         }
-        return;
+    });
+    // a spectrogram still running is not waited for outside its tab
+    if !tabbed || pane.tab != StreamTab::Spectrum {
+        pane.cancel_spectrum();
     }
-    ui.add_space(4.0);
+}
+
+/// A stream's or a single wave's tabs: Wave and stream, Spectrum and regions, File.
+fn stream_tabs(
+    ui: &mut Ui,
+    p: &Palette,
+    pane: &mut AudioPane,
+    player: &mut Player,
+    changed: bool,
+    threads: bool,
+) {
+    let r = crate::look::of(ui).roles;
     let tabs = StreamTab::ALL.map(|t| (t, t.label()));
     if let Some(tab) = tab_bar(ui, &tabs, pane.tab) {
         pane.tab = tab;
     }
     ui.add_space(6.0);
-    let height = ui.available_height() - 8.0;
+    let height = ui.available_height();
+    let width = ui.available_width();
     match pane.tab {
         StreamTab::Wave => {
-            let width = ui.available_width();
-            ui.horizontal_top(|ui| {
-                let main = (width - SIDE - 3.0 * ui.spacing().item_spacing.x).max(240.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(main, height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(main);
-                        egui::ScrollArea::vertical()
-                            .id_salt("audio-expert-detail")
-                            .max_height(height)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| expert_detail(ui, p, pane, player, changed, true));
-                    },
-                );
-                super::rule(ui);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(SIDE.min(ui.available_width()), height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("audio-expert-side")
-                            .max_height(height)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| info_side(ui, p, pane));
-                    },
-                );
+            let main = width - SIDE - crate::look::SIZE.gap;
+            let cards = [
+                (r.surface_container_lowest, main),
+                (r.surface_container, 0.0),
+            ];
+            super::columns(ui, height, cards, |ui, column| {
+                if column == 0 {
+                    scroll_card(ui, "audio-expert-detail", |ui| {
+                        expert_detail(ui, p, pane, player, changed, true)
+                    });
+                } else {
+                    scroll_card(ui, "audio-expert-side", |ui| info_side(ui, p, pane));
+                }
             });
         }
-        StreamTab::Spectrum => {
-            egui::ScrollArea::vertical()
-                .id_salt("audio-expert-spectrum")
-                .max_height(height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| spectrum_tab(ui, p, pane, threads));
-        }
-        StreamTab::File => {
-            egui::ScrollArea::vertical()
-                .id_salt("audio-expert-file")
-                .max_height(height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| file_tab(ui, p, pane, threads));
-        }
+        StreamTab::Spectrum => one_card(ui, "audio-expert-spectrum", |ui| {
+            spectrum_tab(ui, p, pane, threads)
+        }),
+        StreamTab::File => one_card(ui, "audio-expert-file", |ui| file_tab(ui, p, pane, threads)),
     }
-    // a spectrogram still running is not waited for outside its tab
-    if pane.tab != StreamTab::Spectrum {
-        pane.cancel_spectrum();
-    }
+}
+
+/// The content of a card, which scrolls; its scroll bar lies beside the content.
+fn scroll_card(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width() - crate::theme::SCROLL_GUTTER);
+            add(ui);
+        });
+}
+
+/// A tab of one card, which scrolls.
+fn one_card(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    let fill = crate::look::of(ui).roles.surface_container_lowest;
+    let size = ui.available_size();
+    super::tool_card(ui, fill, size, |ui| scroll_card(ui, id, add));
 }
 
 /// Ctrl Tab and Ctrl Shift Tab change the tab.
@@ -308,37 +335,32 @@ fn archive_view(
     player: &mut Player,
     changed: bool,
 ) {
+    let r = crate::look::of(ui).roles;
     let list = pane
         .open
         .as_ref()
         .is_some_and(|o| o.holder == Holder::Archive);
-    let height = ui.available_height() - 8.0;
-    let width = ui.available_width();
-    ui.horizontal_top(|ui| {
-        if list {
-            ui.allocate_ui_with_layout(
-                egui::vec2(width * 0.28, height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    if let Some(i) = item_list(ui, pane, height - 60.0) {
-                        choose_item(pane, player, i);
-                    }
-                },
-            );
-            super::rule(ui);
+    if !list {
+        one_card(ui, "audio-expert-detail", |ui| {
+            expert_detail(ui, p, pane, player, changed, true)
+        });
+        return;
+    }
+    let cards = [
+        (r.surface_container_low, ui.available_width() * 0.28),
+        (r.surface_container_lowest, 0.0),
+    ];
+    super::columns(ui, ui.available_height(), cards, |ui, column| {
+        if column == 0 {
+            let room = (ui.available_height() - LIST_REST).max(ITEMS);
+            if let Some(i) = item_list(ui, pane, room) {
+                choose_item(pane, player, i);
+            }
+        } else {
+            scroll_card(ui, "audio-expert-detail", |ui| {
+                expert_detail(ui, p, pane, player, changed, true)
+            });
         }
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), height),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                // the middle of the window may be lower than the markers and the import
-                egui::ScrollArea::vertical()
-                    .id_salt("audio-expert-detail")
-                    .max_height(height)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| expert_detail(ui, p, pane, player, changed, true));
-            },
-        );
     });
 }
 
@@ -353,83 +375,67 @@ fn archive_tabs(
     player: &mut Player,
     changed: bool,
 ) {
-    ui.add_space(4.0);
+    let r = crate::look::of(ui).roles;
     let tabs = ArchiveTab::ALL.map(|t| (t, t.label()));
     if let Some(tab) = tab_bar(ui, &tabs, pane.archive_tab) {
         pane.archive_tab = tab;
     }
     ui.add_space(6.0);
-    let height = ui.available_height() - 8.0;
     match pane.archive_tab {
         ArchiveTab::Sounds => {
-            let width = ui.available_width();
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(TREE.min(width * 0.4), height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| tree_column(ui, p, pane, player, height),
-                );
-                super::rule(ui);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("audio-sound-detail")
-                            .max_height(height)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| sound_detail(ui, p, pane, player, changed));
-                    },
-                );
+            let tree = TREE.min(ui.available_width() * 0.4);
+            let cards = [
+                (r.surface_container_low, tree),
+                (r.surface_container_lowest, 0.0),
+            ];
+            super::columns(ui, ui.available_height(), cards, |ui, column| {
+                if column == 0 {
+                    tree_column(ui, p, pane, player);
+                } else {
+                    scroll_card(ui, "audio-sound-detail", |ui| {
+                        sound_detail(ui, p, pane, player, changed)
+                    });
+                }
             });
         }
-        ArchiveTab::File => {
-            egui::ScrollArea::vertical()
-                .id_salt("audio-archive-file")
-                .max_height(height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| archive_file_tab(ui, p, pane));
-        }
+        ArchiveTab::File => one_card(ui, "audio-archive-file", |ui| archive_file_tab(ui, p, pane)),
     }
 }
 
-/// A small triangle: pointing right when `folded`, down when not (the state in shape).
+/// The arrow of a row that folds: to the right when `folded`, down when not.
 fn fold_mark(ui: &mut Ui, p: &Palette, folded: bool) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-    let c = rect.center();
-    let points = if folded {
-        vec![
-            c + egui::vec2(-3.0, -4.0),
-            c + egui::vec2(3.0, 0.0),
-            c + egui::vec2(-3.0, 4.0),
-        ]
+    let size = crate::look::SIZE.icon_small;
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+    let icon = if folded {
+        Icon::ChevronRight
     } else {
-        vec![
-            c + egui::vec2(-4.0, -2.0),
-            c + egui::vec2(4.0, -2.0),
-            c + egui::vec2(0.0, 3.0),
-        ]
+        Icon::ExpandMore
     };
-    ui.painter().add(egui::Shape::convex_polygon(
-        points,
+    widgets::paint_icon(
+        ui.painter(),
+        icon,
+        false,
+        rect.center(),
+        size,
         p.on_surface_variant,
-        egui::Stroke::NONE,
-    ));
+    );
 }
 
 /// The filter and the tree by kind: only the lines in view are drawn, the lines are worked out
 /// when the filter or a fold changes. Up and Down walk the rows, Right and Left open and close a
 /// wave archive.
-fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Player, height: f32) {
+fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Player) {
+    let t = crate::look::of(ui);
+    let height = ui.available_height();
     let Some(open) = pane.open.as_mut() else {
         return;
     };
     let Some(tree) = open.tree.as_mut() else {
         return;
     };
-    ui.horizontal(|ui| {
+    super::editor::field_row(ui, |ui| {
         let label = ui.label("Filter");
-        ui.add(super::text_input(
+        ui.add(super::tall_text_input(
             egui::TextEdit::singleline(&mut tree.filter)
                 .hint_text("name")
                 .desired_width(f32::INFINITY),
@@ -438,11 +444,12 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
     });
     let filter = tree.filter.clone();
     tree.refresh(&filter);
-    let row_h = line_height(ui);
+    let row_h = t.size.tree_row;
+    ui.spacing_mut().item_spacing.y = 2.0;
     let step_h = row_h + ui.spacing().item_spacing.y;
     let mut area = egui::ScrollArea::vertical()
         .id_salt(("audio-sound-tree", &open.path))
-        .max_height((height - 40.0).max(120.0))
+        .max_height((height - LIST_REST).max(ITEMS))
         .auto_shrink([false, true]);
     // a row chosen by key not wholly in view: scrolled just far enough, in this very frame
     // (every line is exactly `step_h` apart)
@@ -452,9 +459,9 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
         area = keep_in_view(area, line, row_h, step_h, tree.view);
     }
     let (mut clicked, mut fold, mut focused, mut focus_given) = (None, None, false, false);
-    let t = &*tree;
-    let out = area.show_rows(ui, row_h, t.shown().len(), |ui, range| {
-        for line in &t.shown()[range] {
+    let shown_tree = &*tree;
+    let out = area.show_rows(ui, row_h, shown_tree.shown().len(), |ui, range| {
+        for line in &shown_tree.shown()[range] {
             let salt = match *line {
                 TreeLine::Kind(kind, _) => ("sound-tree-kind", kind as usize),
                 TreeLine::Row(i) => ("sound-tree-row", i),
@@ -464,32 +471,25 @@ fn tree_column(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Play
                 let ui = &mut row_ui;
                 match *line {
                     TreeLine::Kind(kind, n) => {
-                        let folded = t.folded(kind);
+                        let folded = shown_tree.folded(kind);
                         fold_mark(ui, p, folded);
-                        let text = RichText::new(format!("{}, {}", kind.label(), grouped(n)))
-                            .family(FontFamily::Name(MEDIUM.into()));
-                        let r = ui
-                            .add(
-                                egui::Button::new(text)
-                                    .frame_when_inactive(false)
-                                    .truncate(),
-                            )
+                        let text = format!("{}, {}", kind.label(), grouped(n));
+                        let ink = Some(p.on_surface_variant);
+                        let r = widgets::dense_row(ui, &t, &text, ink, false)
                             .on_hover_text(if folded { "Show them" } else { "Fold them" });
                         if r.clicked() {
                             fold = Some(kind);
                         }
                     }
                     TreeLine::Row(i) => {
-                        let row = &t.rows[i];
-                        ui.add_space(if row.child { 30.0 } else { 14.0 });
+                        let row = &shown_tree.rows[i];
+                        ui.add_space(if row.child { 44.0 } else { 26.0 });
                         if row.children > 0 {
-                            fold_mark(ui, p, !t.is_open(i));
+                            fold_mark(ui, p, !shown_tree.is_open(i));
                         }
-                        let r = ui.add(
-                            egui::Button::selectable(t.chosen == Some(i), row.name.as_str())
-                                .truncate(),
-                        );
-                        if t.focus_chosen && t.chosen == Some(i) {
+                        let chosen = shown_tree.chosen == Some(i);
+                        let r = widgets::dense_row(ui, &t, &row.name, None, chosen);
+                        if shown_tree.focus_chosen && shown_tree.chosen == Some(i) {
                             r.request_focus();
                             focus_given = true;
                         }
@@ -620,23 +620,28 @@ fn sound_detail(
         let key = pane.item().map(AudioItem::key);
         let playing = player.playing().is_some_and(|(k, _)| Some(k) == key);
         let (mut play, mut replace, mut save, mut restore) = (false, false, false, false);
-        ui.horizontal(|ui| {
+        let t = crate::look::of(ui);
+        ui.horizontal_wrapped(|ui| {
             play = ui
-                .add(filled(p, if playing { "Pause" } else { "Play" }))
+                .add(if playing {
+                    widgets::tonal(&t, "Pause").icon(Icon::Pause)
+                } else {
+                    widgets::tonal(&t, "Play").icon(Icon::PlayArrow)
+                })
                 .on_hover_text("Listen to the wave as the file holds it now")
                 .clicked();
             replace = ui
-                .add(outlined(p, "Replace the wave"))
+                .add(widgets::filled(&t, "Replace the wave").icon(Icon::Upload))
                 .on_hover_text(
                     "Choose a WAV, FLAC, OGG or MP3: it keeps the wave's slot and ID, and the groups that embed it are rebuilt",
                 )
                 .clicked();
             save = ui
-                .add(outlined(p, "Save as WAV"))
+                .add(widgets::tonal(&t, "Save as WAV").icon(Icon::Download))
                 .on_hover_text("Write the wave as the file holds it now as a WAV file of your choice")
                 .clicked();
             restore = ui
-                .add_enabled(changed, outlined(p, "Restore original"))
+                .add_enabled(changed, widgets::text(&t, "Restore original").icon(Icon::History))
                 .on_hover_text("Put the whole file back as unpacked")
                 .on_disabled_hover_text("Nothing in this file has changed yet")
                 .clicked();
@@ -694,7 +699,7 @@ fn sound_facts(ui: &mut Ui, p: &Palette, d: &Detail) {
                 ui.end_row();
                 if *key == "Volume" && d.pan {
                     ui.label(RichText::new("Pan").color(p.on_surface_variant));
-                    not_yet(ui, "Not read yet");
+                    not_yet_inline(ui, "Not read yet");
                     ui.end_row();
                 }
             }
@@ -873,11 +878,10 @@ fn expert_detail(
         targets
             .extend((0..item.tracks.len()).map(|t| (Target::Track(t), format!("Track {}", t + 1))));
         let labels: Vec<(Target, &str)> = targets.iter().map(|(t, l)| (*t, l.as_str())).collect();
-        ui.horizontal(|ui| {
+        let t = crate::look::of(ui);
+        super::editor::field_row(ui, |ui| {
             ui.label(RichText::new("Import into").color(p.on_surface_variant));
-            if let Some(t) = segmented(ui, p, &labels, Some(open.import_target)) {
-                open.import_target = t;
-            }
+            widgets::segmented(ui, &t, &labels, &mut open.import_target);
         });
     }
     ui.add_space(6.0);
@@ -956,6 +960,7 @@ fn expert_detail(
         return;
     };
     ui.add_space(8.0);
+    let t = crate::look::of(ui);
     let rate = item.rate;
     egui::Grid::new("audio-edits")
         .num_columns(2)
@@ -969,7 +974,7 @@ fn expert_detail(
                 form.trim.1 = form.trim.1.max(form.trim.0 + 1);
             });
             ui.end_row();
-            ui.checkbox(&mut form.looping, "Loop");
+            widgets::switch(ui, &t, &mut form.looping, "Loop");
             ui.add_enabled_ui(form.looping, |ui| {
                 ui.horizontal(|ui| {
                     let end = form.loop_range.1;
@@ -993,11 +998,13 @@ fn expert_detail(
             ui.end_row();
             let gain = ui.label("Gain");
             ui.horizontal(|ui| {
-                ui.add_enabled(
-                    !form.normalise,
-                    egui::Slider::new(&mut form.gain_db, -24.0..=12.0).show_value(false),
-                )
-                .labelled_by(gain.id);
+                ui.add_enabled_ui(!form.normalise, |ui| {
+                    widgets::Slider::new(&t, -24.0..=12.0, "Gain")
+                        .width(160.0)
+                        .dense()
+                        .show(ui, &mut form.gain_db)
+                        .labelled_by(gain.id);
+                });
                 ui.label(format!("{:+.1} dB", form.gain_db));
                 ui.checkbox(&mut form.normalise, "Normalise")
                     .on_hover_text("Bring the loudest sample just below full scale");
@@ -1042,10 +1049,9 @@ fn expert_detail(
     let mut reset = false;
     let mut import = false;
     let mut restore = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if let Some(a) = listen_button(
             ui,
-            p,
             player,
             &key,
             Listen::Preview,
@@ -1056,7 +1062,6 @@ fn expert_detail(
         }
         if let Some(a) = listen_button(
             ui,
-            p,
             player,
             &key,
             Listen::Now,
@@ -1068,7 +1073,6 @@ fn expert_detail(
         if changed
             && let Some(a) = listen_button(
                 ui,
-                p,
                 player,
                 &key,
                 Listen::Original,
@@ -1079,31 +1083,29 @@ fn expert_detail(
             ask = Some(a);
         }
         reset = ui
-            .add(outlined(p, "Reset edits"))
+            .add(widgets::text(&t, "Reset edits").icon(Icon::Undo))
             .on_hover_text("Forget the markers and gain you set here")
             .clicked();
         import = ui
-            .add(outlined(p, "Import file…"))
+            .add(widgets::tonal(&t, "Import file…").icon(Icon::Upload))
             .on_hover_text(
                 "Replace the item with a WAV, FLAC, OGG or MP3: converted to its rate and channels",
             )
             .clicked();
         if changed && whole_file {
             restore = ui
-                .add(outlined(p, "Restore original"))
+                .add(widgets::text(&t, "Restore original").icon(Icon::History))
                 .on_hover_text("Put the whole file back as unpacked")
                 .clicked();
         }
     });
     others_question(ui, p, pane, player, &item);
     ui.add_space(6.0);
-    if primary_button(
-        ui,
-        p,
-        "Apply edits",
-        "Write the trim, loop and gain into the file",
-        true,
-    ) {
+    if ui
+        .add(widgets::filled(&t, "Apply edits").icon(Icon::Save))
+        .on_hover_text("Write the trim, loop and gain into the file")
+        .clicked()
+    {
         apply = true;
     }
     if let Some(err) = &player.error {
@@ -1370,10 +1372,13 @@ fn spectrum_tab(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, threads: bool) {
         Some(Some(Err(why))) => {
             ui.label(RichText::new(format!("No spectrum: {why}")).color(p.warn));
         }
-        Some(Some(Ok(spectra))) => spectra_view(ui, p, pane, &item, &spectra),
+        Some(Some(Ok(spectra))) => super::picture_well(ui, |ui, dark| {
+            spectra_view(ui, dark, pane, &item, &spectra);
+        }),
     }
     ui.add_space(6.0);
-    legend(ui, p);
+    let dark = crate::theme::palette_of(&crate::look::picture_tokens(ui));
+    legend(ui, p, dark.spectrum_ramp());
     ui.add_space(12.0);
     regions(ui, p, pane);
 }
@@ -1515,7 +1520,7 @@ fn spectra_view(
 }
 
 /// The spectrogram's colours named in dB.
-fn legend(ui: &mut Ui, p: &Palette) {
+fn legend(ui: &mut Ui, p: &Palette, ramp: [egui::Color32; 3]) {
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Level").color(p.on_surface_variant));
         for db in LEGEND_DB {
@@ -1523,7 +1528,7 @@ fn legend(ui: &mut Ui, p: &Palette) {
             ui.painter().rect_filled(
                 rect,
                 egui::CornerRadius::same(3),
-                level_colour(db as f32, p.spectrum_ramp()),
+                level_colour(db as f32, ramp),
             );
             ui.painter().rect_stroke(
                 rect,
@@ -1979,6 +1984,100 @@ mod tests {
             before.iter().all(|id| !after.contains(id)),
             "{before:?} {after:?}"
         );
+    }
+
+    #[test]
+    fn the_spectrum_lies_on_the_dark_surface_in_both_themes() {
+        let f = fixture();
+        let mut h = town_expert(&f);
+        h.state_mut().model_threads = true;
+        ctrl_tab(&mut h, false);
+        spectrum_done(&mut h).expect("a spectrum");
+        let mut pictures = Vec::new();
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            h.state_mut().theme = theme.into();
+            h.ctx.set_theme(theme);
+            h.run();
+            let dark = super::super::tests::roles_in(&h.ctx, egui::Theme::Dark);
+            let picture = h.get_by_label("Spectrum, left").rect();
+            let drawn = super::super::tests::painted_rects(&h.output().shapes);
+            let ground = drawn
+                .iter()
+                .filter(|(rect, c)| c.a() == 255 && rect.contains_rect(picture))
+                .min_by(|a, b| a.0.area().total_cmp(&b.0.area()))
+                .unwrap();
+            assert_eq!(ground.1, dark.surface, "{theme:?}");
+            // silence is the ground itself, and the legend's first colour
+            let quiet = drawn
+                .iter()
+                .filter(|(rect, c)| rect.width() == 14.0 && *c == dark.surface)
+                .count();
+            assert_eq!(quiet, 1, "{theme:?}");
+            pictures.push(spectrum_textures(&h));
+        }
+        assert_eq!(pictures[0], pictures[1], "the same picture in both themes");
+    }
+
+    #[test]
+    fn a_note_inside_a_row_is_compact() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        h.get_all_by_label("SE_WAVE").next().unwrap().click();
+        h.run();
+        let note = h.get_by_label("Not read yet").rect();
+        let shapes = &h.output().shapes;
+        let secondary = super::super::tests::roles_in(&h.ctx, h.ctx.theme()).secondary_container;
+        let card = super::super::tests::painted_rects(shapes)
+            .into_iter()
+            .find(|(rect, c)| *c == secondary && rect.contains_rect(note))
+            .expect("its container");
+        assert!(card.0.height() <= 22.0, "{:?}", card.0);
+    }
+
+    #[test]
+    fn the_loop_is_a_switch_and_the_gain_the_kits_slider() {
+        use egui::accesskit::Role;
+        let f = fixture();
+        let mut h = town_expert(&f);
+        let on = |h: &H| {
+            let pane = &h.state().audio_panes[0];
+            pane.open.as_ref().unwrap().form.as_ref().unwrap().looping
+        };
+        assert!(on(&h));
+        h.get_by_role_and_label(Role::Switch, "Loop").click();
+        h.run();
+        assert!(!on(&h));
+        let gain = h.get_by_role_and_label(Role::Slider, "Gain").rect();
+        assert_eq!(gain.height(), crate::look::SIZE.chip);
+    }
+
+    #[test]
+    fn the_expert_view_is_reached_whole_in_a_small_window() {
+        for (file, tab, labels) in [
+            (STREAM, 0, &["Apply edits", "Import"][..]),
+            (STREAM, 2, &["Played by"][..]),
+            (citrustool_audio::testing::ARCHIVE, 1, &["Import"][..]),
+        ] {
+            let f = fixture();
+            super::super::audio::tests::with_audio(&f);
+            let mut state = super::super::tests::state_at(&f, "project/");
+            state.sync_form();
+            state.open_files(Some(file.into()));
+            state.tick();
+            let small = egui::vec2(640.0, 420.0);
+            let mut h = super::super::tests::harness_sized(state, 0.25, small);
+            h.run_steps(4);
+            {
+                let pane = &mut h.state_mut().audio_panes[0];
+                pane.expert = true;
+                pane.tab = StreamTab::ALL[tab];
+                pane.archive_tab = crate::audio::ArchiveTab::ALL[tab.min(1)];
+            }
+            h.run_steps(6);
+            for label in labels {
+                super::super::audio::tests::wheel_to(&mut h, label);
+            }
+        }
     }
 
     #[test]
@@ -2803,107 +2902,47 @@ mod tests {
         assert_eq!(builds(&h), at_start, "moving does not work it out again");
     }
 
+    /// A stream's, a single wave's and a sound archive's tabs in every look, to
+    /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
     #[test]
     #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
-    fn renders_the_stream_expert_tabs() {
+    fn renders_the_audio_expert_tabs() {
+        use super::super::audio::tests::{WAVE, gpu_file, with_audio, with_wave};
+        use crate::audio::ArchiveTab;
+        use citrustool_audio::testing::ARCHIVE;
         let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
         let f = fixture();
-        let mut h = render_harness(&f, egui::ThemePreference::Dark);
-        h.run();
-        expert(&mut h);
-        for (tab, name) in [
-            (StreamTab::Wave, "wave"),
-            (StreamTab::Spectrum, "spectrum"),
-            (StreamTab::File, "file"),
-        ] {
-            h.state_mut().audio_panes[0].tab = tab;
-            h.run();
-            h.run();
-            h.render()
-                .unwrap()
-                .save(dir.join(format!("stage6-audio-expert-{name}.png")))
-                .unwrap();
+        with_audio(&f);
+        with_wave(&f);
+        for (look, theme, seed, size) in super::super::tests::looks() {
+            let save = |h: &mut H, png: &str| {
+                h.run_steps(6);
+                h.render()
+                    .unwrap()
+                    .save(dir.join(format!("{look}audio-expert-{png}.png")))
+                    .unwrap();
+            };
+            for (file, png) in [(STREAM, "stream"), (WAVE, "loose-wave")] {
+                let mut h = gpu_file(&f, file, (theme, seed, size));
+                h.state_mut().audio_panes[0].expert = true;
+                for tab in StreamTab::ALL {
+                    h.state_mut().audio_panes[0].tab = tab;
+                    let tab = tab.label().replace(' ', "-").to_lowercase();
+                    save(&mut h, &format!("{png}-{tab}"));
+                }
+            }
+            let mut h = gpu_file(&f, ARCHIVE, (theme, seed, size));
+            h.state_mut().audio_panes[0].expert = true;
+            h.run_steps(4);
+            let row = h.get_all_by_label("SE_WAVE").next().map(|n| n.rect());
+            if let Some(row) = row {
+                h.hover_at(row.center());
+                h.get_all_by_label("SE_WAVE").next().unwrap().click();
+            }
+            for tab in ArchiveTab::ALL {
+                h.state_mut().audio_panes[0].archive_tab = tab;
+                save(&mut h, &format!("archive-{}", tab.label().to_lowercase()));
+            }
         }
-    }
-
-    #[test]
-    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
-    fn renders_the_spectrum_in_the_light_theme() {
-        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
-        let f = fixture();
-        let mut h = render_harness(&f, egui::ThemePreference::Light);
-        // the harness starts in its own theme
-        h.ctx.set_theme(egui::ThemePreference::Light);
-        h.run();
-        expert(&mut h);
-        h.state_mut().audio_panes[0].tab = StreamTab::Spectrum;
-        h.run();
-        h.run();
-        h.render()
-            .unwrap()
-            .save(dir.join("stage6-audio-expert-spectrum-light.png"))
-            .unwrap();
-    }
-
-    #[test]
-    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
-    fn renders_the_sound_archive_tabs() {
-        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
-        let f = fixture();
-        super::super::audio::tests::with_audio(&f);
-        let mut state = super::super::tests::state_at(&f, "project/");
-        state.theme = egui::ThemePreference::Dark;
-        state.sync_form();
-        state.open_files(Some(citrustool_audio::testing::ARCHIVE.into()));
-        state.tick();
-        let mut h = egui_kittest::Harness::builder()
-            .with_size(egui::vec2(1440.0, 900.0))
-            .wgpu()
-            .with_accessibility_check(false)
-            .with_context_setup(|ctx| {
-                crate::theme::install_fonts(ctx, false);
-                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
-            })
-            .build_ui_state(
-                |ui, state: &mut crate::state::GuiState| super::super::draw(ui, state),
-                state,
-            );
-        h.run();
-        expert(&mut h);
-        h.get_by_label("SE_WAVE").click();
-        h.run();
-        h.run();
-        h.render()
-            .unwrap()
-            .save(dir.join("stage6-archive-expert-sounds.png"))
-            .unwrap();
-        ctrl_tab(&mut h, false);
-        h.run();
-        h.render()
-            .unwrap()
-            .save(dir.join("stage6-archive-expert-file.png"))
-            .unwrap();
-    }
-
-    /// town.bcstm in the Files view of a 1440 × 900 GPU harness in `theme`.
-    fn render_harness(f: &Fixture, theme: egui::ThemePreference) -> H {
-        super::super::audio::tests::with_audio(f);
-        let mut state = super::super::tests::state_at(f, "project/");
-        state.theme = theme;
-        state.sync_form();
-        state.open_files(Some(STREAM.into()));
-        state.tick();
-        egui_kittest::Harness::builder()
-            .with_size(egui::vec2(1440.0, 900.0))
-            .wgpu()
-            .with_accessibility_check(false)
-            .with_context_setup(move |ctx| {
-                crate::theme::install_fonts(ctx, false);
-                crate::theme::install_style(ctx, theme);
-            })
-            .build_ui_state(
-                |ui, state: &mut crate::state::GuiState| super::super::draw(ui, state),
-                state,
-            )
     }
 }

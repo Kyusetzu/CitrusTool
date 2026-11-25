@@ -4,12 +4,13 @@
 
 use eframe::egui::{self, Color32, FontFamily, RichText, Sense, Stroke, Ui};
 
-use super::editor::{Pick, action_head, card as card_frame, output_row, path_row, primary_button};
-use super::{filled, outlined, segmented};
+use super::editor::{Pick, action_head, card as card_frame, main_action, output_row, path_row};
 use crate::audio::{AudioPane, AudioTask, EditForm, Listen, listen};
+use crate::icons::Icon;
 use crate::player::Player;
 use crate::state::{GuiState, Status};
 use crate::theme::{MEDIUM, Palette};
+use crate::widgets;
 use citrustool::front::audio::{holder_word, kind_word, length, replace_line, time};
 use citrustool::front::text::count;
 use citrustool_audio::project::{AudioItem, Holder};
@@ -17,6 +18,7 @@ use citrustool_audio::project::{Others, Placement, Target};
 
 /// The Audio card.
 pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
+    let t = crate::look::of(ui);
     let idle = state.running().is_none();
     let browse_dir = state.listing.dir.clone();
     let project = state.text_project();
@@ -38,46 +40,41 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
         };
         action_head(ui, p, "Audio", &purpose);
         let tasks = [(AudioTask::Export, "Export"), (AudioTask::Import, "Import")];
-        if let Some(task) = segmented(ui, p, &tasks, Some(card.task)) {
-            card.task = task;
-        }
+        widgets::segmented(ui, &t, &tasks, &mut card.task);
         ui.add_space(10.0);
-        egui::Grid::new("audio-fields")
-            .num_columns(2)
-            .spacing([16.0, 10.0])
-            .show(ui, |ui| match card.task {
-                AudioTask::Export => {
-                    let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
-                    run |= entered;
-                    ui.label("Take");
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut card.streams, "Music streams");
-                        ui.checkbox(&mut card.effects, "Sound effects");
-                    });
-                    ui.end_row();
-                    let label = ui.label("Only this RomFS folder");
-                    ui.add(super::text_input(
-                        egui::TextEdit::singleline(&mut card.only_folder)
-                            .hint_text("e.g. sound/stream; empty: every folder")
-                            .desired_width(f32::INFINITY),
-                    ))
-                    .labelled_by(label.id);
-                    ui.end_row();
-                    ui.label("");
-                    ui.checkbox(&mut card.only_changed, "Only files changed since unpacking");
-                    ui.end_row();
-                }
-                AudioTask::Import => {
-                    path_row(
-                        ui,
-                        "Folder",
-                        &mut card.folder,
-                        &browse_dir,
-                        Pick::Folder,
-                        "a folder made by Export",
-                    );
-                }
-            });
+        super::card_fields(ui, "audio-fields", |ui| match card.task {
+            AudioTask::Export => {
+                let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
+                run |= entered;
+                ui.label("Take");
+                super::editor::field_row(ui, |ui| {
+                    ui.checkbox(&mut card.streams, "Music streams");
+                    ui.checkbox(&mut card.effects, "Sound effects");
+                });
+                ui.end_row();
+                let label = ui.label("Only this RomFS folder");
+                ui.add(super::tall_text_input(
+                    egui::TextEdit::singleline(&mut card.only_folder)
+                        .hint_text("e.g. sound/stream; empty: every folder")
+                        .desired_width(f32::INFINITY),
+                ))
+                .labelled_by(label.id);
+                ui.end_row();
+                super::no_label(ui);
+                ui.checkbox(&mut card.only_changed, "Only files changed since unpacking");
+                ui.end_row();
+            }
+            AudioTask::Import => {
+                path_row(
+                    ui,
+                    "Folder",
+                    &mut card.folder,
+                    &browse_dir,
+                    Pick::Folder,
+                    "a folder made by Export",
+                );
+            }
+        });
         ui.add_space(8.0);
         let (label, hint) = match card.task {
             AudioTask::Export => (
@@ -87,7 +84,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             AudioTask::Import => ("Check", "Show which items the changed files replace"),
         };
         let ready = card.task == AudioTask::Import || card.streams || card.effects;
-        if primary_button(ui, p, label, hint, idle && ready) {
+        if main_action(ui, label, hint, idle && ready) {
             run = true;
         }
         ui.add_space(10.0);
@@ -174,9 +171,10 @@ pub(super) fn apply_buttons(
     enabled: bool,
     ask: bool,
 ) -> Option<Option<Others>> {
+    let t = crate::look::of(ui);
     if !ask {
         return ui
-            .add_enabled(enabled, filled(p, "Apply"))
+            .add_enabled(enabled, widgets::filled(&t, "Apply"))
             .on_hover_text("Write the changed audio into the project")
             .clicked()
             .then_some(None);
@@ -189,16 +187,16 @@ pub(super) fn apply_buttons(
         .wrap(),
     );
     let mut out = None;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled(enabled, filled(p, "Apply, mute the others"))
+            .add_enabled(enabled, widgets::filled(&t, "Apply, mute the others"))
             .on_hover_text("The game then plays just the new piece, however it mixes the tracks")
             .clicked()
         {
             out = Some(Some(Others::Mute));
         }
         if ui
-            .add_enabled(enabled, outlined(p, "Apply, keep the others"))
+            .add_enabled(enabled, widgets::tonal(&t, "Apply, keep the others"))
             .on_hover_text("The other tracks stay, cut or filled with silence to the new length")
             .clicked()
         {
@@ -214,7 +212,7 @@ pub(super) struct Marks {
     pub(super) looping: Option<(usize, usize)>,
     pub(super) trim: Option<(usize, usize)>,
     pub(super) playhead: Option<usize>,
-    /// Draw what is left of the playhead brighter than the rest.
+    /// Draw what is left of the playhead in primary.
     pub(super) played: bool,
 }
 
@@ -225,6 +223,11 @@ enum Marker {
     TrimEnd,
     LoopStart,
     LoopEnd,
+}
+
+/// The loop region's tint on a waveform.
+fn loop_tint(t: &crate::look::Tokens) -> Color32 {
+    t.roles.audio_container.gamma_multiply(0.55)
 }
 
 /// The veil over what a trim cuts away: the surface at two thirds, so the cut part fades toward
@@ -253,8 +256,9 @@ pub(super) fn waveform(
     let width = ui.available_width().max(100.0);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, height), Sense::click_and_drag());
+    let t = crate::look::of(ui);
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, egui::CornerRadius::same(8), p.container_lowest);
+    painter.rect_filled(rect, t.radius.card, t.roles.surface_container);
     let len = len.max(1);
     let (va, vb) = view.as_deref().copied().unwrap_or((0, len));
     let span = vb.saturating_sub(va).max(1) as f32;
@@ -285,7 +289,7 @@ pub(super) fn waveform(
     }
     if let Some((a, b)) = marks.looping {
         let r = egui::Rect::from_x_y_ranges(x_of(a)..=x_of(b), rect.y_range());
-        painter.rect_filled(r, 0.0, p.audio_tag.gamma_multiply(0.55));
+        painter.rect_filled(r, 0.0, loop_tint(&t));
     }
     let mid = rect.center().y;
     let half = rect.height() / 2.0 - 4.0;
@@ -302,9 +306,9 @@ pub(super) fn waveform(
     for (i, (lo, hi)) in peaks.iter().enumerate() {
         let x = rect.left() + rect.width() * (i as f32 + 0.5) / n as f32;
         let tone = if x < played_to {
-            p.on_surface
+            t.roles.primary
         } else {
-            p.on_surface_variant
+            t.roles.outline
         };
         painter.line_segment(
             [
@@ -315,7 +319,7 @@ pub(super) fn waveform(
         );
     }
     if let Some((a, b)) = marks.trim {
-        let shade = trim_shade(&crate::look::of(ui));
+        let shade = trim_shade(&t);
         painter.rect_filled(
             egui::Rect::from_x_y_ranges(rect.left()..=x_of(a), rect.y_range()),
             0.0,
@@ -409,9 +413,9 @@ pub(super) fn waveform(
 pub(super) fn item_list(ui: &mut Ui, pane: &mut AudioPane, height: f32) -> Option<usize> {
     let open = pane.open.as_mut()?;
     let stream = open.holder == Holder::Stream;
-    ui.horizontal(|ui| {
+    super::editor::field_row(ui, |ui| {
         let label = ui.label("Filter");
-        ui.add(super::text_input(
+        ui.add(super::tall_text_input(
             egui::TextEdit::singleline(&mut open.filter)
                 .hint_text("name or user")
                 .desired_width(f32::INFINITY),
@@ -432,7 +436,9 @@ pub(super) fn item_list(ui: &mut Ui, pane: &mut AudioPane, height: f32) -> Optio
         })
         .collect();
     let mut chosen = None;
-    let row_h = line_height(ui);
+    let t = crate::look::of(ui);
+    let row_h = t.size.tree_row;
+    ui.spacing_mut().item_spacing.y = 2.0;
     let step_h = row_h + ui.spacing().item_spacing.y;
     let mut area = egui::ScrollArea::vertical()
         .id_salt(("audio-items", &open.path))
@@ -456,7 +462,7 @@ pub(super) fn item_list(ui: &mut Ui, pane: &mut AudioPane, height: f32) -> Optio
                 length(it.samples, it.rate)
             );
             let mut line = fixed_line(ui, row_h, ("audio-item", i));
-            let r = line.add(egui::Button::selectable(i == o.selected, label).truncate());
+            let r = widgets::dense_row(&mut line, &t, &label, None, i == o.selected);
             if o.list_focus && i == o.selected {
                 r.request_focus();
                 focus_given = true;
@@ -510,15 +516,6 @@ pub(super) fn decoding_line(ui: &mut Ui, p: &Palette, pane: &AudioPane) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(50));
     }
-}
-
-/// The height of every line of a virtualised list: the controls' height or the button text's,
-/// whichever is taller, so the drawn range and the scroll offsets stay true.
-pub(super) fn line_height(ui: &Ui) -> f32 {
-    ui.spacing()
-        .interact_size
-        .y
-        .max(ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y)
 }
 
 /// `area` scrolled just far enough that line `line` (lines `step_h` apart, each `row_h` high)
@@ -639,36 +636,59 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
         ui.label(RichText::new("This file has no audio.").color(p.on_surface_variant));
         return true;
     }
-    if total > 1 {
-        let width = (ui.available_width() * 0.3).clamp(200.0, 300.0);
+    let r = crate::look::of(ui).roles;
+    let list = |ui: &mut Ui, pane: &mut AudioPane, player: &mut Player, rows: f32| {
+        ui.label(
+            RichText::new(format!(
+                "{}, {}",
+                holder_word(holder),
+                count(total, "wave", "waves")
+            ))
+            .color(p.on_surface_variant),
+        );
+        // the click shows its item in this very frame
+        if let Some(i) = item_list(ui, pane, rows) {
+            choose_item(pane, player, i);
+        }
+    };
+    let list_id = egui::Id::unique("audio-list");
+    if total > 1 && ui.available_width() >= SIDE_BY_SIDE {
         let height = ui.available_height();
-        let mut chosen = None;
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}, {}",
-                            holder_word(holder),
-                            count(total, "wave", "waves")
-                        ))
-                        .color(p.on_surface_variant),
-                    );
-                    ui.add_space(4.0);
-                    chosen = item_list(ui, pane, (height - 80.0).max(120.0));
-                },
-            );
-            // the click shows its item in this very frame
-            if let Some(i) = chosen {
-                choose_item(pane, player, i);
+        let width = (ui.available_width() * 0.3).clamp(220.0, 320.0);
+        let cards = [
+            (r.surface_container_low, width),
+            (r.surface_container_lowest, 0.0),
+        ];
+        super::columns(ui, height, cards, |ui, column| {
+            if column == 0 {
+                // a low window scrolls the column, so its filter and its rows are reached
+                let area = (ui.available_height() < LIST_REST + 20.0 + ITEMS)
+                    .then(|| egui::ScrollArea::vertical().id_salt("audio-list-column"));
+                let rows = (ui.available_height() - LIST_REST - 20.0).max(ITEMS);
+                super::scrolled(ui, list_id, area, |ui| list(ui, pane, player, rows));
+                return;
             }
-            super::rule(ui);
-            ui.vertical(|ui| simple(ui, p, pane, player));
+            let room = ui.available_height();
+            egui::ScrollArea::vertical()
+                .id_salt("audio-simple")
+                .auto_shrink([false, false])
+                .show(ui, |ui| simple(ui, p, pane, player, room));
         });
     } else {
-        simple(ui, p, pane, player);
+        let room = ui.available_height() - 2.0 * super::TOOL_CARD_MARGIN;
+        egui::ScrollArea::vertical()
+            .id_salt("audio-simple")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // a narrow pane has the list above the item
+                if total > 1 {
+                    super::scrolled(ui, list_id, None, |ui| list(ui, pane, player, 2.0 * ITEMS));
+                    ui.add_space(8.0);
+                }
+                super::section_card(ui, r.surface_container_lowest, |ui| {
+                    simple(ui, p, pane, player, room);
+                });
+            });
     }
     if player.playing().is_some() {
         ui.ctx()
@@ -683,57 +703,6 @@ pub(super) fn choose_item(pane: &mut AudioPane, player: &mut Player, i: usize) {
         player.stop();
         pane.select(i);
     }
-}
-
-/// The large round play and pause button.
-fn play_button(ui: &mut Ui, p: &Palette, playing: bool) -> egui::Response {
-    round_play(ui, p, playing, 72.0).on_hover_text(if playing {
-        "Pause (Space); Play goes on from here"
-    } else {
-        "Listen to it as the file holds it now, looping when it loops (Space)"
-    })
-}
-
-/// A round play and pause button `size` points across, named Play or Pause.
-pub(super) fn round_play(ui: &mut Ui, p: &Palette, playing: bool, size: f32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
-    let label = if playing { "Pause" } else { "Play" };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    let painter = ui.painter();
-    let c = rect.center();
-    // drawn for 72 points, scaled
-    let k = size / 72.0;
-    painter.circle_filled(c, size / 2.0, p.primary);
-    let pressed = response.is_pointer_button_down_on();
-    if let Some(layer) = crate::widgets::state_layer(p.on_primary, response.hovered(), pressed) {
-        painter.circle_filled(c, size / 2.0, layer);
-    }
-    if response.has_focus() {
-        painter.circle_stroke(c, size / 2.0 + 3.0, Stroke::new(2.0, p.on_surface));
-    }
-    if playing {
-        for dx in [-5.0, 5.0] {
-            painter.rect_filled(
-                egui::Rect::from_center_size(
-                    c + egui::vec2(dx * k, 0.0),
-                    egui::vec2(6.0 * k, 22.0 * k),
-                ),
-                egui::CornerRadius::same(1),
-                p.on_primary,
-            );
-        }
-    } else {
-        painter.add(egui::Shape::convex_polygon(
-            vec![
-                c + egui::vec2(-7.0, -12.0) * k,
-                c + egui::vec2(12.0, 0.0) * k,
-                c + egui::vec2(-7.0, 12.0) * k,
-            ],
-            p.on_primary,
-            Stroke::NONE,
-        ));
-    }
-    response
 }
 
 /// Plays the selected item, or pauses it where it is: the next play goes on from there.
@@ -752,8 +721,20 @@ pub(super) fn toggle(pane: &mut AudioPane, player: &mut Player) {
     }
 }
 
-/// The chosen item of the simple view.
-fn simple(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Player) {
+/// The width an item list and the simple view side by side need.
+const SIDE_BY_SIDE: f32 = 560.0;
+/// What a column of items keeps for its filter and its count, and the least its rows get.
+pub(super) const LIST_REST: f32 = 76.0;
+pub(super) const ITEMS: f32 = 2.0 * crate::look::SIZE.tree_row;
+
+/// The edge length of the simple view's play button.
+const PLAY: f32 = 64.0;
+/// The simple view's waveform, its least and its most height, and what is drawn around it.
+const WAVE: std::ops::RangeInclusive<f32> = 96.0..=260.0;
+const WAVE_REST: f32 = 300.0;
+
+/// The chosen item of the simple view, in `room` points of height.
+fn simple(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Player, room: f32) {
     let Some((holder, changed)) = pane.open.as_ref().map(|o| (o.holder, o.changed)) else {
         return;
     };
@@ -761,51 +742,56 @@ fn simple(ui: &mut Ui, p: &Palette, pane: &mut AudioPane, player: &mut Player) {
         return;
     };
     let stream = holder == Holder::Stream;
-    // a column as wide as the mockup's, however wide the window
-    let width = ui.available_width().min(760.0);
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, 0.0),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            ui.set_max_width(width);
-            simple_column(ui, p, pane, player, &item, stream, changed);
-        },
-    );
-}
-
-/// [`simple`]'s column.
-fn simple_column(
-    ui: &mut Ui,
-    p: &Palette,
-    pane: &mut AudioPane,
-    player: &mut Player,
-    item: &AudioItem,
-    stream: bool,
-    changed: bool,
-) {
-    ui.add_space(8.0);
     ui.label(
         // one loop for the kind, the markers and the words: the item's
         RichText::new(kind_word(stream, item.looping.is_some()))
             .small()
             .color(p.on_surface_variant),
     );
+    let t = crate::look::of(ui);
     ui.add(
-        egui::Label::new(
-            RichText::new(&item.name)
-                .family(FontFamily::Name(MEDIUM.into()))
-                .size(30.0),
-        )
-        .truncate(),
+        egui::Label::new(RichText::new(&item.name).font(t.type_scale.headline_small.font()))
+            .truncate(),
     );
-    ui.label(RichText::new(item.facts_list()).color(p.on_surface_variant));
-    if let Some(users) = used_by(item) {
+    ui.add(egui::Label::new(RichText::new(item.facts_list()).color(p.on_surface_variant)).wrap());
+    if let Some(users) = used_by(&item) {
         ui.add(
             egui::Label::new(RichText::new(users).small().color(p.on_surface_variant)).truncate(),
         )
         .on_hover_text(item.used_by.join(", "));
     }
-    ui.add_space(16.0);
+    ui.add_space(8.0);
+    let height = (room - WAVE_REST).clamp(*WAVE.start(), *WAVE.end());
+    transport(ui, p, pane, player, &item, height);
+    ui.add_space(12.0);
+    actions(ui, pane, player, &item, changed);
+    others_question(ui, p, pane, player, &item);
+    ui.add_space(8.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new(replace_line(&item, stream, pane.block_samples()))
+                .color(p.on_surface_variant),
+        )
+        .wrap(),
+    );
+    if let Some(err) = &player.error {
+        ui.label(RichText::new(format!("Cannot play: {err}")).color(p.warn));
+    }
+    ui.add_space(4.0);
+    status_line(ui, p, &pane.status);
+}
+
+/// The waveform on its card, and under it the play button, where it is, how long it is and its
+/// loop.
+fn transport(
+    ui: &mut Ui,
+    p: &Palette,
+    pane: &mut AudioPane,
+    player: &mut Player,
+    item: &AudioItem,
+    height: f32,
+) {
+    let t = crate::look::of(ui);
     let key = item.key();
     let at = player
         .playing()
@@ -819,51 +805,44 @@ fn simple_column(
     let len = pane
         .pcm()
         .map_or(item.samples as usize, |c| c.first().map_or(0, Vec::len));
+    let (_, clicked) = waveform(
+        ui,
+        p,
+        &peaks,
+        len,
+        None,
+        height,
+        Marks {
+            looping: item.looping.map(|(s, e)| (s as usize, e as usize)),
+            playhead: playhead.or(cursor),
+            played: true,
+            ..Marks::default()
+        },
+        None,
+        "Waveform",
+    );
+    ui.add_space(8.0);
     let mut toggled = false;
-    let mut clicked = None;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 18.0;
-        toggled = play_button(ui, p, playing).clicked();
+        ui.spacing_mut().item_spacing.x = 16.0;
+        toggled = widgets::play_button(ui, &t, playing, PLAY)
+            .on_hover_text(if playing {
+                "Pause (Space); Play goes on from here"
+            } else {
+                "Listen to it as the file holds it now, looping when it loops (Space)"
+            })
+            .clicked();
         ui.vertical(|ui| {
-            let (_, c) = waveform(
-                ui,
-                p,
-                &peaks,
-                len,
-                None,
-                64.0,
-                Marks {
-                    looping: item.looping.map(|(s, e)| (s as usize, e as usize)),
-                    playhead: playhead.or(cursor),
-                    played: true,
-                    ..Marks::default()
-                },
-                None,
-                "Waveform",
-            );
-            clicked = c;
+            ui.spacing_mut().item_spacing.y = 2.0;
             let now = playhead.or(cursor).unwrap_or(0);
-            ui.horizontal(|ui| {
-                let mono = |t: String| RichText::new(t).monospace().color(p.on_surface_variant);
-                ui.label(mono(time(now, item.rate)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(mono(time(len, item.rate)));
-                    if let Some((s, e)) = item.looping {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "Loops from {} to {}",
-                                    time(s as usize, item.rate),
-                                    time(e as usize, item.rate)
-                                ))
-                                .small()
-                                .color(p.on_surface_variant),
-                            )
-                            .truncate(),
-                        );
-                    }
-                });
-            });
+            let large = t.type_scale.title_large.font();
+            ui.label(RichText::new(time(now, item.rate)).font(large));
+            let quiet = |text: String| RichText::new(text).small().color(p.on_surface_variant);
+            ui.label(quiet(time(len, item.rate)));
+            if let Some((s, e)) = item.looping {
+                let (s, e) = (time(s as usize, item.rate), time(e as usize, item.rate));
+                ui.add(egui::Label::new(quiet(format!("Loops from {s} to {e}"))).wrap());
+            }
         });
     });
     // Space plays and pauses while no control has the focus (a focused one takes its own Space)
@@ -879,45 +858,40 @@ fn simple_column(
     {
         player.seek(at);
     }
-    ui.add_space(20.0);
-    let (mut replace, mut save) = (false, false);
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width().min(420.0), 0.0),
-        egui::Layout::top_down_justified(egui::Align::Min),
-        |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
-            replace = ui
-                .add(filled(p, "Replace with my sound").min_size(egui::vec2(0.0, 44.0)))
-                .on_hover_text("Choose a WAV, FLAC, OGG or MP3 to put in its place; the original is kept")
-                .clicked();
-            save = ui
-                .add(outlined(p, "Save as WAV").min_size(egui::vec2(0.0, 40.0)))
-                .on_hover_text("Write it as the file holds it now, its loop included, as a WAV file of your choice")
-                .clicked();
-        },
-    );
-    ui.add_space(4.0);
-    others_question(ui, p, pane, player, item);
-    ui.add_space(8.0);
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width().min(560.0), 0.0),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(replace_line(item, stream, pane.block_samples()))
-                        .color(p.on_surface_variant),
-                )
-                .wrap(),
-            );
-        },
-    );
-    ui.add_space(8.0);
-    let restore = ui
-        .add_enabled(changed, outlined(p, "Restore original"))
-        .on_hover_text("Put this file back as unpacked")
-        .on_disabled_hover_text("Nothing in this file has changed yet")
-        .clicked();
+}
+
+/// Replace with my sound, Save as WAV and Restore original.
+fn actions(
+    ui: &mut Ui,
+    pane: &mut AudioPane,
+    player: &mut Player,
+    item: &AudioItem,
+    changed: bool,
+) {
+    let t = crate::look::of(ui);
+    let (mut replace, mut save, mut restore) = (false, false, false);
+    ui.horizontal_wrapped(|ui| {
+        replace = ui
+            .add(widgets::filled(&t, "Replace with my sound").icon(Icon::Upload))
+            .on_hover_text(
+                "Choose a WAV, FLAC, OGG or MP3 to put in its place; the original is kept",
+            )
+            .clicked();
+        save = ui
+            .add(widgets::tonal(&t, "Save as WAV").icon(Icon::Download))
+            .on_hover_text(
+                "Write it as the file holds it now, its loop included, as a WAV file of your choice",
+            )
+            .clicked();
+        restore = ui
+            .add_enabled(
+                changed,
+                widgets::text(&t, "Restore original").icon(Icon::History),
+            )
+            .on_hover_text("Put this file back as unpacked")
+            .on_disabled_hover_text("Nothing in this file has changed yet")
+            .clicked();
+    });
     if replace {
         let mut dialog =
             rfd::FileDialog::new().add_filter("Audio", &citrustool_audio::decode::EXTENSIONS);
@@ -948,11 +922,6 @@ fn simple_column(
         player.stop();
         pane.restore();
     }
-    if let Some(err) = &player.error {
-        ui.label(RichText::new(format!("Cannot play: {err}")).color(p.warn));
-    }
-    ui.add_space(4.0);
-    status_line(ui, p, &pane.status);
 }
 
 /// A file picked for the whole piece of a stream with several tracks waits here for the choice
@@ -967,41 +936,39 @@ pub(super) fn others_question(
     let Some(file) = pane.open.as_ref().and_then(|o| o.pending_file.clone()) else {
         return;
     };
+    let t = crate::look::of(ui);
     let mut choice: Option<Option<Others>> = None;
-    egui::Frame::new()
-        .fill(p.container)
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(format!(
-                    "{} goes into track 1 of {} tracks. The other tracks:",
-                    file.file_name()
-                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
-                    item.tracks.len()
-                ))
-                .wrap(),
-            );
-            ui.horizontal(|ui| {
-                if ui
-                    .add(filled(p, "Mute them"))
-                    .on_hover_text("The game then plays just this piece")
-                    .clicked()
-                {
-                    choice = Some(Some(Others::Mute));
-                }
-                if ui
-                    .add(outlined(p, "Keep them"))
-                    .on_hover_text("They stay, cut or filled with silence to the new length")
-                    .clicked()
-                {
-                    choice = Some(Some(Others::Keep));
-                }
-                if ui.add(outlined(p, "Cancel")).clicked() {
-                    choice = Some(None);
-                }
-            });
+    ui.add_space(4.0);
+    super::section_card(ui, p.container_high, |ui| {
+        ui.add(
+            egui::Label::new(format!(
+                "{} goes into track 1 of {} tracks. The other tracks:",
+                file.file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                item.tracks.len()
+            ))
+            .wrap(),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(widgets::filled(&t, "Mute them"))
+                .on_hover_text("The game then plays just this piece")
+                .clicked()
+            {
+                choice = Some(Some(Others::Mute));
+            }
+            if ui
+                .add(widgets::tonal(&t, "Keep them"))
+                .on_hover_text("They stay, cut or filled with silence to the new length")
+                .clicked()
+            {
+                choice = Some(Some(Others::Keep));
+            }
+            if ui.add(widgets::text(&t, "Cancel")).clicked() {
+                choice = Some(None);
+            }
         });
+    });
     if let Some(others) = choice {
         if let Some(open) = pane.open.as_mut() {
             open.pending_file = None;
@@ -1590,38 +1557,264 @@ pub(super) mod tests {
         );
     }
 
-    /// The simple audio view at 1440 × 900 dark, the synthetic stream paused a third in, to
-    /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
+    /// Switches `h` to `theme`.
+    fn in_theme(
+        h: &mut egui_kittest::Harness<'static, crate::state::GuiState>,
+        theme: eframe::egui::Theme,
+    ) -> crate::scheme::Roles {
+        h.state_mut().theme = theme.into();
+        h.ctx.set_theme(theme);
+        h.run();
+        super::super::tests::roles_in(&h.ctx, theme)
+    }
+
+    const THEMES: [eframe::egui::Theme; 2] =
+        [eframe::egui::Theme::Light, eframe::egui::Theme::Dark];
+
+    #[test]
+    fn play_button_toggles() {
+        use eframe::egui::accesskit::Role;
+        for theme in THEMES {
+            let f = fixture();
+            let mut h = open_town(&f);
+            let r = in_theme(&mut h, theme);
+            let play = h.get_by_role_and_label(Role::Button, "Play").rect();
+            assert_eq!(play.size(), eframe::egui::vec2(64.0, 64.0), "{theme:?}");
+            let drawn = super::super::tests::painted_rects(&h.output().shapes);
+            assert!(drawn.contains(&(play, r.primary_container)), "{theme:?}");
+            h.get_by_role_and_label(Role::Button, "Play").click();
+            h.run();
+            assert!(h.state().player.playing().is_some());
+            h.get_by_role_and_label(Role::Button, "Pause").click();
+            h.run();
+            assert!(h.state().player.playing().is_none());
+            h.get_by_role_and_label(Role::Button, "Play");
+        }
+    }
+
+    #[test]
+    fn the_played_part_is_primary_and_the_rest_outline() {
+        use eframe::egui::{Shape, epaint::ClippedShape};
+        for theme in THEMES {
+            let f = fixture();
+            let mut h = open_town(&f);
+            let r = in_theme(&mut h, theme);
+            h.state_mut().audio_panes[0].open.as_mut().unwrap().cursor = Some(10_000);
+            h.run();
+            let wave = h.get_by_label("Waveform").rect();
+            let drawn = super::super::tests::painted_rects(&h.output().shapes);
+            assert!(drawn.contains(&(wave, r.surface_container)), "{theme:?}");
+            let lines = |shapes: &[ClippedShape], colour| {
+                shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::LineSegment { points, stroke } if stroke.color == colour => {
+                            Some(points[0].x)
+                        }
+                        _ => None,
+                    })
+                    .filter(|x| wave.x_range().contains(*x))
+                    .collect::<Vec<_>>()
+            };
+            let played = lines(&h.output().shapes, r.primary);
+            let rest = lines(&h.output().shapes, r.outline);
+            assert!(played.len() > 20 && rest.len() > 20, "{theme:?}");
+            let last = played.iter().copied().fold(f32::MIN, f32::max);
+            let first = rest.iter().copied().fold(f32::MAX, f32::min);
+            assert!(last < first, "{theme:?}: {last} {first}");
+        }
+    }
+
+    #[test]
+    fn the_waveform_reads_for_every_seed() {
+        use eframe::egui::Color32;
+        let over = |v: Color32, u: Color32| {
+            let k = 1.0 - f32::from(v.a()) / 255.0;
+            let m = |a: u8, b: u8| (f32::from(a) + f32::from(b) * k).round() as u8;
+            Color32::from_rgb(m(v.r(), u.r()), m(v.g(), u.g()), m(v.b(), u.b()))
+        };
+        for (name, seed) in crate::scheme::SEEDS {
+            for theme in THEMES {
+                let t = crate::look::tokens(seed, theme);
+                let ground = t.roles.surface_container;
+                for bg in [ground, over(super::loop_tint(&t), ground)] {
+                    for ink in [t.roles.primary, t.roles.outline] {
+                        let c = crate::look::contrast(ink, bg);
+                        assert!(c >= 3.0, "{name} {theme:?} {ink:?} on {bg:?}: {c:.2}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The fixture with town.bcstm or game.bcsar open in a window of `size`.
+    fn in_window(
+        f: &Fixture,
+        file: &str,
+        size: eframe::egui::Vec2,
+    ) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+        with_audio(f);
+        let mut state = state_at(f, "project/");
+        state.sync_form();
+        state.open_files(Some(file.into()));
+        state.tick();
+        let mut h = super::super::tests::harness_sized(state, 0.25, size);
+        h.run_steps(6);
+        h
+    }
+
+    /// Turns the wheel over the tool until `label` lies in the window, above the bottom bar.
+    pub(in crate::ui) fn wheel_to(
+        h: &mut egui_kittest::Harness<'static, crate::state::GuiState>,
+        label: &str,
+    ) {
+        use eframe::egui::{Event, Modifiers, MouseWheelUnit, TouchPhase, vec2};
+        let window = h.ctx.content_rect();
+        for _ in 0..40 {
+            let bar = h
+                .get_by_label_contains("changed since unpacking")
+                .rect()
+                .top();
+            let at = h.get_by_label(label).rect();
+            let right = (at.right() - window.right()).max(0.0);
+            let down = (at.bottom() - bar).max(0.0);
+            if right == 0.0 && down == 0.0 {
+                return;
+            }
+            h.hover_at(eframe::egui::pos2(window.right() - 60.0, bar - 60.0));
+            h.event(Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(-right.min(120.0), -down.min(120.0)),
+                phase: TouchPhase::Move,
+                source: eframe::egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            });
+            h.run_steps(6);
+        }
+        panic!("{label} at {:?}", h.get_by_label(label).rect());
+    }
+
+    #[test]
+    fn the_simple_view_is_reached_whole_in_a_small_window() {
+        let small = eframe::egui::vec2(640.0, 420.0);
+        for file in [STREAM, ARCHIVE] {
+            let f = fixture();
+            let mut h = in_window(&f, file, small);
+            for label in ["Play", "Replace with my sound", "Restore original"] {
+                wheel_to(&mut h, label);
+            }
+        }
+    }
+
+    #[test]
+    fn the_list_filter_keeps_the_focus_when_the_window_shrinks() {
+        let f = fixture();
+        let mut h = in_window(&f, ARCHIVE, eframe::egui::vec2(1280.0, 800.0));
+        h.get_by_label("Filter").focus();
+        h.run();
+        for size in [(640.0, 420.0), (1000.0, 600.0), (1280.0, 800.0)] {
+            h.set_size(size.into());
+            h.run_steps(6);
+            let field = h.get_by_label("Filter");
+            assert!(field.accesskit_node().is_focused(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn the_items_are_dense_rows() {
+        let f = fixture();
+        let mut h = in_window(&f, ARCHIVE, eframe::egui::vec2(1280.0, 800.0));
+        let r = in_theme(&mut h, eframe::egui::Theme::Light);
+        let row = h.get_by_label_contains("BANK_A/000, ").rect();
+        assert_eq!(row.height(), crate::look::SIZE.tree_row);
+        let drawn = super::super::tests::painted_rects(&h.output().shapes);
+        assert!(drawn.contains(&(row, r.secondary_container)));
+    }
+
+    #[test]
+    fn the_audio_card_stays_in_a_small_window() {
+        let f = fixture();
+        with_audio(&f);
+        let size = eframe::egui::vec2(640.0, 420.0);
+        let mut h = super::super::tests::harness_sized(state_at(&f, "project/"), 0.25, size);
+        h.state_mut()
+            .choose_action(citrustool::front::actions::QuickAction::Audio);
+        h.run_steps(8);
+        for label in ["Sound effects", "Only files changed since unpacking"] {
+            h.get_by_label(label).scroll_to_me();
+            h.run_steps(8);
+            let at = h.get_by_label(label).rect();
+            assert!(
+                at.right() <= size.x - 24.0 && at.bottom() <= 344.0,
+                "{label} {at:?}"
+            );
+        }
+    }
+
+    pub(in crate::ui) const WAVE: &str = "0000/romfs/Sound/click.bcwav";
+
+    /// A single wave, without an archive around it.
+    pub(in crate::ui) fn with_wave(f: &Fixture) {
+        let wave = citrustool_audio::cwav::write(
+            0x0201_0000,
+            16_000,
+            &[citrustool_audio::testing::tone(
+                9_000, 16_000, 300.0, 9000.0,
+            )],
+            None,
+        )
+        .unwrap();
+        let to = f.dir.path().join("project").join(WAVE);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(to, wave).unwrap();
+    }
+
+    /// `file` open in the Files view of a GPU harness.
+    pub(in crate::ui) fn gpu_file(
+        f: &Fixture,
+        file: &str,
+        (theme, seed, size): (eframe::egui::Theme, usize, eframe::egui::Vec2),
+    ) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+        let mut state = state_at(f, "project/");
+        state.sync_form();
+        state.open_files(Some(file.into()));
+        state.tick();
+        let mut h = super::super::tests::gpu_sized(state, theme, seed, size);
+        h.run_steps(6);
+        h
+    }
+
+    /// The simple view of a stream, a single wave and a sound archive, and the Audio card, in
+    /// every look, to `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
     #[test]
     #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
-    fn renders_the_simple_audio_view() {
-        use eframe::egui;
+    fn renders_the_simple_audio_views() {
         let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
         let f = fixture();
         with_audio(&f);
-        let mut state = super::super::tests::state_at(&f, "project/");
-        state.theme = egui::ThemePreference::Dark;
-        state.sync_form();
-        state.open_files(Some(STREAM.into()));
-        state.tick();
-        let mut h = egui_kittest::Harness::builder()
-            .with_size(egui::vec2(1440.0, 900.0))
-            .wgpu()
-            .with_accessibility_check(false)
-            .with_context_setup(|ctx| {
-                crate::theme::install_fonts(ctx, false);
-                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
-            })
-            .build_ui_state(
-                |ui, state: &mut crate::state::GuiState| super::super::draw(ui, state),
-                state,
-            );
-        h.run();
-        h.state_mut().audio_panes[0].open.as_mut().unwrap().cursor = Some(10_000);
-        h.run();
-        h.render()
-            .unwrap()
-            .save(dir.join("stage6-audio-simple.png"))
-            .unwrap();
+        with_wave(&f);
+        for (look, theme, seed, size) in super::super::tests::looks() {
+            for (file, png) in [
+                (STREAM, "stream"),
+                (WAVE, "loose-wave"),
+                (ARCHIVE, "archive"),
+            ] {
+                let mut h = gpu_file(&f, file, (theme, seed, size));
+                h.state_mut().audio_panes[0].open.as_mut().unwrap().cursor = Some(5_000);
+                h.run_steps(3);
+                h.render()
+                    .unwrap()
+                    .save(dir.join(format!("{look}audio-{png}.png")))
+                    .unwrap();
+            }
+            let mut h = super::super::tests::gpu_sized(state_at(&f, "project/"), theme, seed, size);
+            h.state_mut()
+                .choose_action(citrustool::front::actions::QuickAction::Audio);
+            h.run_steps(4);
+            h.render()
+                .unwrap()
+                .save(dir.join(format!("{look}audio-card.png")))
+                .unwrap();
+        }
     }
 }

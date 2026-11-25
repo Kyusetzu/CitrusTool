@@ -367,6 +367,31 @@ pub fn filter_chip<'t>(t: &'t Tokens, label: &str, selected: bool) -> Button<'t>
     Button::new(t, Kind::FilterChip, label).selected(selected)
 }
 
+/// The play and pause button of a player, named Play or Pause: a square `size` across with
+/// round corners on the primary container.
+pub fn play_button(ui: &mut Ui, t: &Tokens, playing: bool, size: f32) -> Response {
+    let (r, corner) = (
+        &t.roles,
+        CornerRadius::same((size * 0.3).round().min(20.0) as u8),
+    );
+    let enabled = ui.is_enabled();
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::splat(size), sense(enabled, Sense::click()));
+    let (label, icon) = if playing {
+        ("Pause", Icon::Pause)
+    } else {
+        ("Play", Icon::PlayArrow)
+    };
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    if ui.is_rect_visible(rect) {
+        let painter = painter_for(ui);
+        let paint = Paint::new(Some(r.primary_container), r.on_primary_container, None);
+        let content = paint_control(&painter, t, &response, rect, corner, paint, enabled);
+        paint_icon(&painter, icon, true, rect.center(), size / 2.0, content);
+    }
+    response
+}
+
 /// The measures of a kind of button.
 struct Measures {
     height: f32,

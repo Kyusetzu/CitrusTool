@@ -137,23 +137,9 @@ impl Palette {
         }
     }
 
-    /// The spectrum's colours from quiet to loud.
+    /// The spectrum's colours from quiet to loud: silence is the ground the picture lies on.
     pub fn spectrum_ramp(&self) -> [Color32; 3] {
-        // light: the tag's pale tone and white would blur the quieter half into the card, so the
-        // quiet end is a grey step and the middle lies halfway to the tag's dark tone
-        let light = self.theme == Theme::Light;
-        if light {
-            [
-                self.container_high,
-                crate::audio::level_colour(
-                    -crate::audio::SPECTRUM_RANGE_DB / 4.0,
-                    [self.audio_tag, self.audio_tag, self.on_audio_tag],
-                ),
-                self.on_audio_tag,
-            ]
-        } else {
-            [self.container_lowest, self.audio_tag, self.on_audio_tag]
-        }
+        [self.surface, self.audio_tag, self.on_audio_tag]
     }
 }
 

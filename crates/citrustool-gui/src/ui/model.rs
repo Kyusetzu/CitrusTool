@@ -1101,7 +1101,7 @@ fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
 fn playback(ui: &mut Ui, p: &Palette, player: &mut crate::model::Player) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 14.0;
-        if super::audio::round_play(ui, p, player.running, 46.0)
+        if crate::widgets::play_button(ui, &crate::look::of(ui), player.running, 48.0)
             .on_hover_text(if player.running {
                 "Pause (Space)"
             } else {
