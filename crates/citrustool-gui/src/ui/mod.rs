@@ -1281,8 +1281,14 @@ pub(crate) mod tests {
         gpu_sized(state, theme, seed, eframe::egui::vec2(1440.0, 900.0))
     }
 
-    /// The looks the tools' views are rendered in: a name, the theme, the seed and the size.
+    /// The looks the tools' views are rendered in: a name, the theme, the seed and the size. With
+    /// `$CITRUSTOOL_PNG_SCREENSHOTS` only those of `docs/screenshots`.
     pub(crate) fn looks() -> Vec<(String, egui::Theme, usize, egui::Vec2)> {
+        if std::env::var_os("CITRUSTOOL_PNG_SCREENSHOTS").is_some() {
+            return [("light", egui::Theme::Light), ("dark", egui::Theme::Dark)]
+                .map(|(name, theme)| (format!("{name}-"), theme, 0, egui::vec2(1440.0, 900.0)))
+                .into();
+        }
         let mut looks = Vec::new();
         for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
             for (seed, seed_name, size_name, size) in [
