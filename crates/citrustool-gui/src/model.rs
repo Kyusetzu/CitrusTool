@@ -1079,7 +1079,7 @@ impl ModelPane {
         // what was chosen for the last file holds for the next
 
         let mut file_light = None;
-        let (settings, dark, options, target, tab, turntable, animation_export) =
+        let (settings, dark, ground, options, target, tab, turntable, animation_export) =
             match self.open.take() {
                 Some(o) => {
                     file_light = o.file_light;
@@ -1095,6 +1095,7 @@ impl ModelPane {
                     (
                         settings,
                         o.dark,
+                        o.ground,
                         o.options,
                         o.target,
                         o.tab,
@@ -1118,6 +1119,10 @@ impl ModelPane {
                     (
                         settings,
                         true,
+                        // the view gives it the theme's own
+                        crate::look::tokens(crate::look::DEFAULT_SEED, eframe::egui::Theme::Dark)
+                            .roles
+                            .surface,
                         target.options(),
                         Some(target),
                         Tab::default(),
@@ -1146,10 +1151,7 @@ impl ModelPane {
             selected: 0,
             settings,
             dark,
-            // the view gives it the theme's own
-            ground: crate::look::tokens(crate::look::DEFAULT_SEED, eframe::egui::Theme::Dark)
-                .roles
-                .surface,
+            ground,
             turntable,
             options,
             target,
@@ -1896,6 +1898,23 @@ mod tests {
         std::fs::create_dir(&full).unwrap();
         let loaded = load(&models, &Mutex::default(), &Mutex::default(), path);
         assert!(loaded.is_err(), "no sections of a file that was not read");
+    }
+
+    #[test]
+    fn the_dark_ground_carries_over_to_the_next_file() {
+        use citrustool_model::testing::{cgfx_model, project};
+        let [a, b] = ["a", "b"].map(|n| format!("0000/romfs/Model/{n}.bcres"));
+        let dir = project(&std::collections::BTreeMap::from([
+            (a.as_str(), cgfx_model()),
+            (b.as_str(), cgfx_model()),
+        ]));
+        let mut pane = ModelPane::open(dir.path()).unwrap();
+        pane.choose(&a, false);
+        let own = crate::scheme::tone(crate::scheme::SEEDS[6].1, crate::scheme::Pal::Neutral, 6);
+        pane.open.as_mut().unwrap().ground = own;
+        pane.choose(&b, false);
+        // a picture saved before the next draw has the view's ground
+        assert_eq!(pane.open.as_ref().unwrap().ground, own);
     }
 
     #[test]

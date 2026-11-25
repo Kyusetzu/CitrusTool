@@ -304,7 +304,7 @@ pub(super) fn transport(ui: &mut Ui, p: &Palette, pane: &mut ModelPane) {
 
 /// The speed an animation plays at, in a row.
 fn speed_select(ui: &mut Ui, player: &mut crate::model::Player) {
-    let size = egui::vec2(130.0, crate::look::SIZE.button);
+    let size = egui::vec2(106.0, crate::look::SIZE.button);
     // a sized child, so a row that wraps may
     ui.allocate_ui(size, |ui| {
         combo(
@@ -1378,7 +1378,7 @@ pub(super) fn combo<T: Copy + PartialEq>(
     let t = crate::look::of(ui);
     field_row(ui, |ui| {
         let name = ui.label(label);
-        let width = ui.available_width().clamp(70.0, 180.0);
+        let width = ui.available_width().clamp(56.0, 180.0);
         widgets::select(ui, &t, label, shown, width, |ui| {
             for (c, w) in choices {
                 ui.selectable_value(value, *c, *w);

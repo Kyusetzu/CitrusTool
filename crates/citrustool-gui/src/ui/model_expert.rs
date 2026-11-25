@@ -3456,6 +3456,25 @@ mod tests {
     }
 
     #[test]
+    fn loop_stays_on_the_players_row_at_1280() {
+        let f = fixture();
+        let mut h = wide_curves_tab(&f);
+        h.set_size(egui::vec2(1280.0, 800.0));
+        h.run_steps(6);
+        let speed = h
+            .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Speed")
+            .rect();
+        // the animation list has a Loop of its own, left of the player's
+        let loops: Vec<egui::Rect> = h.query_all_by_label("Loop").map(|n| n.rect()).collect();
+        assert!(
+            loops
+                .iter()
+                .any(|l| l.left() > speed.right() && (l.center().y - speed.center().y).abs() < 2.0),
+            "{speed:?} {loops:?}"
+        );
+    }
+
+    #[test]
     fn the_background_starts_dark_and_the_gradient_can_be_chosen() {
         use citrustool_model::render::{Background, Settings, background_image};
         let f = fixture();
