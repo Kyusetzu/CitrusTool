@@ -1631,4 +1631,38 @@ pub(crate) mod tests {
                 .unwrap();
         }
     }
+
+    #[test]
+    fn the_layout_views_show_what_is_asked_into_view() {
+        use super::super::tests::harness_sized;
+        let f = fixture();
+        with_screens(&f);
+        let size = eframe::egui::vec2(640.0, 420.0);
+        for (expert, label) in [
+            (false, "Save picture…"),
+            (false, "Save animation…"),
+            (true, "Opacity"),
+        ] {
+            let mut h = harness_sized(state_at(&f, "project/"), 0.25, size);
+            h.state_mut().open_files(Some(SCREENS.into()));
+            h.run_steps(8);
+            pane(&mut h).expert = expert;
+            pane(&mut h).open.as_mut().unwrap().pane = expert.then_some(1);
+            h.run_steps(4);
+            h.query_all_by_label(label)
+                .last()
+                .expect(label)
+                .scroll_to_me();
+            h.run_steps(12);
+            let at = h.query_all_by_label(label).last().unwrap().rect();
+            let bar = h
+                .get_by_label_contains("changed since unpacking")
+                .rect()
+                .top();
+            assert!(
+                at.right() <= 632.0 && at.bottom() <= bar,
+                "{label} {at:?} {bar}"
+            );
+        }
+    }
 }

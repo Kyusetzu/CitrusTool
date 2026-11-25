@@ -39,7 +39,6 @@ macro_rules! icons {
 }
 
 icons! {
-    AccessibilityNew = "accessibility_new" 0xe92c,
     Add = "add" 0xe145,
     Animation = "animation" 0xe71c,
     ArrowBack = "arrow_back" 0xe5c4,
@@ -49,7 +48,6 @@ icons! {
     ArrowUpward = "arrow_upward" 0xe5d8,
     AutoAwesome = "auto_awesome" 0xe65f,
     CenterFocusStrong = "center_focus_strong" 0xe3b4,
-    Chair = "chair" 0xefed,
     Chat = "chat" 0xe0c9,
     Check = "check" 0xe668,
     CheckBoxOutlineBlank = "check_box_outline_blank" 0xe835,
@@ -63,7 +61,6 @@ icons! {
     DarkMode = "dark_mode" 0xe51c,
     Dashboard = "dashboard" 0xe871,
     DeployedCode = "deployed_code" 0xf720,
-    DirectionsWalk = "directions_walk" 0xe536,
     Download = "download" 0xf090,
     Draft = "draft" 0xe66d,
     Edit = "edit" 0xf097,
@@ -75,7 +72,6 @@ icons! {
     FolderZip = "folder_zip" 0xeb2c,
     FontDownload = "font_download" 0xe167,
     FormatColorReset = "format_color_reset" 0xe23b,
-    Forward5 = "forward_5" 0xe058,
     Gradient = "gradient" 0xe3e9,
     Hardware = "hardware" 0xea59,
     Help = "help" 0xe8fd,
@@ -83,7 +79,6 @@ icons! {
     HourglassTop = "hourglass_top" 0xea5b,
     Image = "image" 0xe3f4,
     Info = "info" 0xe88e,
-    InstallMobile = "install_mobile" 0xf2cd,
     Inventory2 = "inventory_2" 0xe1a1,
     Key = "key" 0xe73c,
     Keyboard = "keyboard" 0xe312,
@@ -96,17 +91,14 @@ icons! {
     Memory = "memory" 0xe322,
     Movie = "movie" 0xe404,
     MusicNote = "music_note" 0xe405,
-    OpenInNew = "open_in_new" 0xe89e,
     Palette = "palette" 0xe40a,
     Pause = "pause" 0xe034,
     PauseCircle = "pause_circle" 0xe1a2,
     Person = "person" 0xf0d3,
     PlayArrow = "play_arrow" 0xe037,
-    PriorityHigh = "priority_high" 0xe645,
     RecordVoiceOver = "record_voice_over" 0xe91f,
     Refresh = "refresh" 0xe5d5,
     Remove = "remove" 0xe15b,
-    Replay5 = "replay_5" 0xe05b,
     RocketLaunch = "rocket_launch" 0xeb9b,
     Save = "save" 0xe161,
     SdCard = "sd_card" 0xe623,
@@ -114,25 +106,21 @@ icons! {
     Send = "send" 0xe163,
     SentimentVerySatisfied = "sentiment_very_satisfied" 0xe815,
     Settings = "settings" 0xe8b8,
-    SettingsApplications = "settings_applications" 0xe8b9,
     SportsEsports = "sports_esports" 0xea28,
     TaskAlt = "task_alt" 0xe2e6,
     Rotation3d = "3d_rotation" 0xe84d,
-    Translate = "translate" 0xe8e2,
     Unarchive = "unarchive" 0xe169,
     Undo = "undo" 0xe166,
     Upload = "upload" 0xf09b,
     VerifiedUser = "verified_user" 0xf013,
     VolumeUp = "volume_up" 0xe050,
     Warning = "warning" 0xf083,
-    WavingHand = "waving_hand" 0xe766,
     Wifi = "wifi" 0xe63e,
 }
 
 /// The symbols whose filled cut draws the same as the outlined one (arrows, chevrons, check,
 /// plus and the like). `cut.py` refuses to cut while this list is out of date.
 pub const SAME_WHEN_FILLED: &[Icon] = &[
-    Icon::AccessibilityNew,
     Icon::Add,
     Icon::ArrowBack,
     Icon::ArrowDropDown,
@@ -146,21 +134,15 @@ pub const SAME_WHEN_FILLED: &[Icon] = &[
     Icon::Close,
     Icon::Code,
     Icon::Compress,
-    Icon::DirectionsWalk,
     Icon::Download,
     Icon::ExpandMore,
-    Icon::Forward5,
     Icon::History,
     Icon::HourglassTop,
     Icon::MusicNote,
-    Icon::OpenInNew,
-    Icon::PriorityHigh,
     Icon::Refresh,
     Icon::Remove,
-    Icon::Replay5,
     Icon::Search,
     Icon::TaskAlt,
-    Icon::Translate,
     Icon::Undo,
     Icon::Upload,
     Icon::Wifi,
@@ -228,5 +210,38 @@ mod tests {
         points.dedup();
         assert_eq!(names.len(), Icon::ALL.len());
         assert_eq!(points.len(), Icon::ALL.len());
+    }
+
+    #[test]
+    fn every_icon_is_used() {
+        fn walk(dir: &std::path::Path, out: &mut String) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && path.file_name().is_some_and(|n| n != "icons.rs")
+                {
+                    out.push_str(&std::fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut source = String::new();
+        walk(&src, &mut source);
+        let words: std::collections::HashSet<&str> = source
+            .split("Icon::")
+            .skip(1)
+            .map(|rest| {
+                let end = rest.find(|c: char| !c.is_alphanumeric());
+                &rest[..end.unwrap_or(rest.len())]
+            })
+            .collect();
+        let unused: Vec<String> = Icon::ALL
+            .iter()
+            .map(|icon| format!("{icon:?}"))
+            .filter(|name| !words.contains(name.as_str()))
+            .collect();
+        assert!(unused.is_empty(), "remove and cut again: {unused:?}");
     }
 }

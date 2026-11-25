@@ -93,11 +93,11 @@ pub(super) fn pane(
     ui.add_space(8.0);
     super::editor::field_row(ui, |ui| {
         let name = ui.label("At");
-        ui.add(
+        ui.add(super::number_input(
             egui::DragValue::new(&mut open.offset)
                 .hexadecimal(8, false, false)
                 .range(0..=open.bytes.len().saturating_sub(1)),
-        )
+        ))
         .labelled_by(name.id);
         let name = ui.label("Bytes");
         ui.add(super::tall_text_input(

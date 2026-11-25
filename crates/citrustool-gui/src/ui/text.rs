@@ -786,11 +786,22 @@ fn editor(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
         };
         match &fit {
             Some(Ok(fit)) => {
-                ui.horizontal_top(|ui| {
+                // the fit and the buttons beside the box, or under it in a narrow card
+                let widest = widgets::tonal(&t, "Revert").icon(Icon::Undo).width(ui);
+                let gaps = 8.0 + 2.0 * ui.spacing().item_spacing.x;
+                let beside_fits =
+                    ui.available_width() - box_width(ui, fit) - BOX_FRAME - gaps >= widest;
+                // one level in both, so the buttons keep their ids (and the focus)
+                let content = |ui: &mut Ui| {
                     text_box(ui, fit, lines, &colors);
                     ui.add_space(8.0);
                     ui.vertical(beside);
-                });
+                };
+                if beside_fits {
+                    ui.horizontal_top(content);
+                } else {
+                    ui.vertical(content);
+                }
             }
             Some(Err(err)) => {
                 ui.label(RichText::new(err.to_string()).color(roles.warning));
@@ -814,6 +825,23 @@ fn editor(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
     }
 }
 
+/// The width of the text box's lines, without its frame.
+fn box_width(ui: &Ui, fit: &citrustool_text::measure::Fit) -> f32 {
+    let limit = fit
+        .pages
+        .iter()
+        .flatten()
+        .map(|l| l.limit)
+        .max()
+        .unwrap_or(320);
+    (limit as f32 * 1.25)
+        .min(ui.available_width() * 0.6)
+        .max(160.0)
+}
+
+/// The text box's margins and edge.
+const BOX_FRAME: f32 = 2.0 * (16.0 + 1.0);
+
 /// The text box as the game shows it: one light box per page with its lines, a line too long
 /// marked with "!"; page captions only when there are several.
 pub(super) fn text_box(
@@ -830,16 +858,7 @@ pub(super) fn text_box(
         muted: paper.on_surface_variant,
         chip: paper.surface_container_highest,
     };
-    let limit = fit
-        .pages
-        .iter()
-        .flatten()
-        .map(|l| l.limit)
-        .max()
-        .unwrap_or(320);
-    let width = (limit as f32 * 1.25)
-        .min(ui.available_width() * 0.6)
-        .max(160.0);
+    let width = box_width(ui, fit);
     let row = 24.0;
     let pages = fit.pages.len();
     ui.vertical(|ui| {
@@ -1459,6 +1478,124 @@ pub(super) mod tests {
         h.state_mut().texts[0].expert = true;
         h.run_steps(8);
         h
+    }
+
+    #[test]
+    fn restore_this_message_fits_the_inspector() {
+        for width in [900.0, 920.0, 960.0, 1000.0, 1100.0, 1280.0] {
+            let f = fixture();
+            let h = expert_at(&f, egui::vec2(width, 700.0));
+            let at = h.get_by_label("Restore this message").rect();
+            let fill = super::super::tests::roles_in(&h.ctx, h.ctx.theme()).surface_container;
+            let card = super::super::tests::painted_rects(&h.output().shapes)
+                .into_iter()
+                .filter(|(r, c)| {
+                    *c == fill && r.x_range().contains(at.left()) && r.height() > 200.0
+                })
+                .map(|(r, _)| r)
+                .next_back()
+                .unwrap();
+            assert!(
+                card.right() - 12.0 >= at.right(),
+                "{width}: {at:?} {card:?}"
+            );
+            // the whole label is drawn
+            let label = h
+                .output()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Restore this message" => {
+                        Some(t.galley.elided)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(!label.contains(&true), "{width}");
+        }
+    }
+
+    #[test]
+    fn revert_stays_in_its_card_in_a_narrow_view() {
+        use egui_kittest::kittest::NodeT;
+        let f = fixture();
+        with_text(&f);
+        let mut h = super::super::tests::harness_sized(
+            state_at(&f, "project/"),
+            0.25,
+            egui::vec2(900.0, 600.0),
+        );
+        h.state_mut().open_files(Some(TALK.into()));
+        h.run_steps(8);
+        type_into(&mut h, None, "!");
+        h.get_by_label("Revert").focus();
+        h.run();
+        for width in [900.0, 920.0, 960.0, 1000.0, 1280.0, 900.0] {
+            h.set_size(egui::vec2(width, 600.0));
+            h.run_steps(6);
+            let revert = h.get_by_label("Revert");
+            assert!(revert.accesskit_node().is_focused(), "{width}");
+            let at = revert.rect();
+            let fill =
+                super::super::tests::roles_in(&h.ctx, h.ctx.theme()).surface_container_lowest;
+            let card = super::super::tests::painted_rects(&h.output().shapes)
+                .into_iter()
+                .filter(|(r, c)| *c == fill && r.contains(at.left_center()))
+                .map(|(r, _)| r)
+                .next()
+                .unwrap();
+            // nothing in the card widens it past the view (laid out 560 px wide at least)
+            let right = (width - 44.0).max(308.0 + 560.0);
+            assert!(card.right() <= right + 1.0, "{width}: {card:?}");
+            assert!(
+                card.right() - 12.0 >= at.right() - 0.5,
+                "{width}: {at:?} {card:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_asked_into_view_reaches_the_outer_area() {
+        type H = egui_kittest::Harness<'static, crate::state::GuiState>;
+        // the wheel takes the view to its left end
+        let leave = |h: &mut H| {
+            h.hover_at(egui::pos2(450.0, 300.0));
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(800.0, 0.0),
+                modifiers: Default::default(),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            });
+            h.run_steps(12);
+            h.get_by_label("Revert").rect()
+        };
+        for by_focus in [false, true] {
+            let f = fixture();
+            with_text(&f);
+            let size = egui::vec2(1100.0, 700.0);
+            let mut h = super::super::tests::harness_sized(state_at(&f, "project/"), 0.25, size);
+            h.state_mut().open_files(Some(TALK.into()));
+            h.run_steps(8);
+            type_into(&mut h, None, "!");
+            h.set_size(egui::vec2(560.0, 420.0));
+            h.run_steps(8);
+            let at = leave(&mut h);
+            assert!(at.right() > 552.0, "outside at first: {at:?}");
+            let button = h.get_by_label("Revert");
+            if by_focus {
+                button.focus();
+            } else {
+                button.scroll_to_me();
+            }
+            h.run_steps(12);
+            let at = h.get_by_label("Revert").rect();
+            assert!(at.right() <= 552.0, "{by_focus} {at:?}");
+            assert!(by_focus || at.bottom() <= 400.0, "{at:?}");
+            // followed once: the wheel goes elsewhere again
+            let back = leave(&mut h);
+            assert!(back.left() > at.left() + 50.0, "{at:?} {back:?}");
+        }
     }
 
     #[test]

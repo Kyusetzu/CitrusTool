@@ -42,13 +42,21 @@ fn head_id() -> egui::Id {
     egui::Id::unique("text-expert-head")
 }
 
+/// The least the inspector is wide: its longest button's label, whole.
+const INSPECTOR_MIN: f32 = 192.0;
+
 /// The Editor tab, `height` high.
 pub(super) fn editor_tab(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height: f32) {
     let r = crate::look::of(ui).roles;
     let width = ui.available_width();
+    let list = width * 0.17;
+    let side = INSPECTOR_MIN + 2.0 * crate::look::SIZE.gap;
     let cards = [
-        (r.surface_container_low, width * 0.17),
-        (r.surface_container_lowest, width * 0.615),
+        (r.surface_container_low, list),
+        (
+            r.surface_container_lowest,
+            (width * 0.615).min(width - list - side),
+        ),
         (r.surface_container, 0.0),
     ];
     let mut caret = None;
@@ -1671,7 +1679,10 @@ pub(super) fn inspector(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, caret: 
     let t = crate::look::of(ui);
     let has_original = open.original.is_some();
     if ui
-        .add_enabled(has_original, widgets::tonal(&t, "Restore this message"))
+        .add_enabled(
+            has_original,
+            widgets::tonal(&t, "Restore this message").full_width(),
+        )
         .on_hover_text("Put this message back as unpacked, and save")
         .clicked()
     {
@@ -1793,9 +1804,11 @@ fn toolbar(
         }
         ui.add_enabled(
             !raw,
-            egui::DragValue::new(&mut frames)
-                .range(0..=6000)
-                .suffix(" frames"),
+            super::number_input(
+                egui::DragValue::new(&mut frames)
+                    .range(0..=6000)
+                    .suffix(" frames"),
+            ),
         );
         ui.data_mut(|d| d.insert_temp(pause, frames));
         super::menu_chip(ui, widgets::chip(&t, "Size").enabled(!raw), |ui| {

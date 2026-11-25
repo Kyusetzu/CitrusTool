@@ -32,7 +32,9 @@ fn target_row(ui: &mut Ui, label: &str, target: u16, max: usize) -> Option<u16> 
         if !end {
             let mut v = usize::from(target);
             if ui
-                .add(egui::DragValue::new(&mut v).range(0..=max.saturating_sub(1)))
+                .add(super::number_input(
+                    egui::DragValue::new(&mut v).range(0..=max.saturating_sub(1)),
+                ))
                 .labelled_by(name.id)
                 .changed()
             {

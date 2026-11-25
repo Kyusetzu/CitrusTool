@@ -621,6 +621,17 @@ pub fn segmented_of<T: Copy + PartialEq>(
     let enabled = ui.is_enabled();
     let font = t.type_scale.label_large.font();
     let mut chosen = None;
+    // where the segments do not fit, their padding gives way, then their labels
+    let labels: Vec<&str> = choices.iter().map(|(_, label)| *label).collect();
+    let mut natural = segmented_width(ui, t, &labels);
+    if !choices.iter().any(|(value, _)| current == Some(*value)) {
+        natural -= t.size.icon_small + 8.0;
+    }
+    let count = choices.len().max(1) as f32;
+    let short = ((natural - ui.available_width()) / count).max(0.0);
+    let pad = (SEGMENT_PAD - short / 2.0).max(SEGMENT_PAD_MIN);
+    let cut = (short - 2.0 * (SEGMENT_PAD - pad)).max(0.0);
+    let widest = segment_share(ui, &font, &labels, cut * count);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let last = choices.len().saturating_sub(1);
@@ -633,16 +644,14 @@ pub fn segmented_of<T: Copy + PartialEq>(
                 ne: end(i == last),
                 se: end(i == last),
             };
-            let galley =
-                ui.painter()
-                    .layout_no_wrap(label.to_string(), font.clone(), Color32::PLACEHOLDER);
+            let galley = one_line(ui.painter(), label, font.clone(), widest);
             let check = if selected {
                 t.size.icon_small + 8.0
             } else {
                 0.0
             };
-            let width = 24.0 + check + galley.size().x;
-            let (rect, response) =
+            let width = 2.0 * pad + check + galley.size().x;
+            let (rect, mut response) =
                 ui.allocate_exact_size(vec2(width, t.size.button), sense(enabled, Sense::click()));
             response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, selected, label));
             let paint = if selected {
@@ -657,14 +666,18 @@ pub fn segmented_of<T: Copy + PartialEq>(
             if ui.is_rect_visible(rect) {
                 let painter = painter_for(ui);
                 let content = paint_control(&painter, t, &response, rect, corner, paint, enabled);
-                let mut x = rect.left() + 12.0;
+                let mut x = rect.left() + pad;
                 if selected {
                     let at = pos2(x + t.size.icon_small / 2.0, rect.center().y);
                     paint_icon(&painter, Icon::Check, false, at, t.size.icon_small, content);
                     x += check;
                 }
                 let y = rect.center().y - galley.size().y / 2.0;
+                let elided = galley.elided;
                 painter.galley(pos2(x, y), galley, content);
+                if elided {
+                    response = response.on_hover_text(label);
+                }
             }
             if response.clicked() && !selected {
                 chosen = Some(value);
@@ -674,15 +687,45 @@ pub fn segmented_of<T: Copy + PartialEq>(
     chosen
 }
 
+/// The room beside a segment's label, and the least of it.
+const SEGMENT_PAD: f32 = 12.0;
+const SEGMENT_PAD_MIN: f32 = 6.0;
+
+/// The widest a label may be so that `labels` together lose `cut`: the longest give way first.
+fn segment_share(ui: &Ui, font: &FontId, labels: &[&str], cut: f32) -> f32 {
+    if cut <= 0.0 {
+        return f32::INFINITY;
+    }
+    let mut widths: Vec<f32> = labels
+        .iter()
+        .map(|l| {
+            one_line(ui.painter(), l, font.clone(), f32::INFINITY)
+                .size()
+                .x
+        })
+        .collect();
+    widths.sort_by(f32::total_cmp);
+    let mut room = widths.iter().sum::<f32>() - cut;
+    for (i, width) in widths.iter().enumerate() {
+        let share = room / (widths.len() - i) as f32;
+        if *width > share {
+            return share.max(0.0);
+        }
+        room -= width;
+    }
+    f32::INFINITY
+}
+
 /// The width [`segmented`] takes for `labels`, one of them chosen.
 pub fn segmented_width(ui: &Ui, t: &Tokens, labels: &[&str]) -> f32 {
     let font = t.type_scale.label_large.font();
     let segments: f32 = labels
         .iter()
         .map(|l| {
-            24.0 + one_line(ui.painter(), l, font.clone(), f32::INFINITY)
-                .size()
-                .x
+            2.0 * SEGMENT_PAD
+                + one_line(ui.painter(), l, font.clone(), f32::INFINITY)
+                    .size()
+                    .x
         })
         .sum();
     segments + t.size.icon_small + 8.0
@@ -1042,14 +1085,14 @@ impl<'t> Slider<'t> {
             _ => (hi - lo) / KEY_RAIL,
         };
         let mut number = *value;
-        let mut edit = egui::DragValue::new(&mut number)
+        let mut edit = egui::DragValue::new(&mut number) // wrapped below
             .range(self.range.clone())
             .speed(speed)
             .suffix(&self.suffix);
         if self.step == Some(1.0) {
             edit = edit.fixed_decimals(0);
         }
-        let shown = ui.add(edit).labelled_by(slider.id);
+        let shown = ui.add(crate::ui::number_input(edit)).labelled_by(slider.id);
         if number != *value {
             *value = self.on_step(number);
         }
@@ -1181,7 +1224,9 @@ pub fn named_search_pill(
 fn focused_by_pointer(ui: &Ui, response: &Response) -> bool {
     let id = response.id.with("focused-by-pointer");
     if response.gained_focus() {
-        let pointer = ui.input(|i| i.pointer.any_pressed() || i.pointer.any_down());
+        // a press on the pill gives its field the focus only as the button is released
+        let pointer = ui
+            .input(|i| i.pointer.any_pressed() || i.pointer.any_down() || i.pointer.any_released());
         ui.data_mut(|d| d.insert_temp(id, pointer));
     }
     ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false)
@@ -2443,6 +2488,9 @@ mod tests {
         }
         h.run();
         assert!(h.get_by_label("Search titles").is_focused());
+        // the press focused it, so no keyboard ring shows
+        let pill = h.get_by_label("Search titles").rect();
+        assert!(!ring_around(&h, pill, Theme::Light));
     }
 
     #[test]

@@ -207,7 +207,8 @@ pub(super) fn scrolled<R>(
 }
 
 /// Draws `add` in the room there is or, where that is smaller than `min`, in `min` inside an
-/// area that scrolls both ways: nothing is cut off in a small window.
+/// area that scrolls both ways: nothing is cut off in a small window. What `add` scrolls itself
+/// takes the requests to scroll into view, so the area follows them on its own.
 pub(super) fn at_least<R>(
     ui: &mut Ui,
     salt: &str,
@@ -221,14 +222,101 @@ pub(super) fn at_least<R>(
             .id_salt(salt)
             .auto_shrink([false, false])
     });
-    scrolled(ui, egui::Id::unique(("at-least", salt)), area, |ui| {
+    let scrolls = area.is_some();
+    let id = egui::Id::unique(("at-least", salt));
+    scrolled(ui, id, area, |ui| {
+        // before `add`: a widget takes the request for it as it is drawn
+        let mut follow = scrolls.then(|| Follow::before(ui, id));
         let layout = egui::Layout::top_down(egui::Align::Min);
-        ui.allocate_ui_with_layout(size, layout, |ui| {
+        let shown = ui.allocate_ui_with_layout(size, layout, |ui| {
             ui.set_width(size.x);
             add(ui)
-        })
-        .inner
+        });
+        if let Some(follow) = &mut follow {
+            follow.show(ui, id, shown.response.rect);
+        }
+        shown.inner
     })
+}
+
+/// What the area of [`at_least`] follows: the widget a screen reader asked into view or the
+/// keyboard just focused, for the frames an area inside takes to bring it into its own view.
+#[derive(Clone, Default)]
+struct Follow {
+    /// The widget, by its id's value, and how many frames it was followed.
+    target: Option<(u64, u8)>,
+    focused: Option<egui::Id>,
+    /// How many widgets the layer had before the content.
+    before: usize,
+}
+
+impl Follow {
+    /// How many frames a widget is followed.
+    const LASTS: u8 = 3;
+
+    fn before(ui: &Ui, id: egui::Id) -> Self {
+        let mut follow: Self = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        let (asked, hand) = ui.input(|i| {
+            let asked = i.events.iter().rev().find_map(|e| match e {
+                egui::Event::AccessKitActionRequest(request)
+                    if request.action == egui::accesskit::Action::ScrollIntoView =>
+                {
+                    Some(request.target_node.0)
+                }
+                _ => None,
+            });
+            let hand = i.pointer.any_down()
+                || i.pointer.any_released()
+                || i.smooth_scroll_delta() != egui::Vec2::ZERO;
+            (asked, hand)
+        });
+        let focused = ui.ctx().memory(|m| m.focused());
+        let newly = focused.filter(|_| focused != follow.focused);
+        follow.focused = focused;
+        if hand {
+            // the hand decides what is in view
+            follow.target = None;
+        } else if let Some(target) = asked.or(newly.map(|id| id.value())) {
+            follow.target = Some((target, 0));
+        }
+        follow.before = ui.ctx().viewport(|v| {
+            let widgets = v.this_pass.widgets.get_layer(ui.layer_id());
+            widgets.count()
+        });
+        follow
+    }
+
+    /// Brings the widget followed, if `add` drew it in `content`, into the area's view.
+    fn show(&mut self, ui: &Ui, id: egui::Id, content: egui::Rect) {
+        if let Some((target, frame)) = self.target {
+            let drawn = ui.ctx().viewport(|v| {
+                let widgets = v.this_pass.widgets.get_layer(ui.layer_id());
+                widgets
+                    .skip(self.before)
+                    .find(|w| w.id.value() == target)
+                    .map(|w| w.rect)
+            });
+            // gone, or somewhere else in the window
+            let follow = drawn.filter(|_| frame < Self::LASTS);
+            self.target = follow.map(|_| (target, frame + 1));
+            if let Some(rect) = follow {
+                let view = ui.clip_rect();
+                // an area moves the frame after the next one: asked in between, it moves twice
+                if frame % 2 == 0 {
+                    // where an area inside will show it; of what is larger than the view, its start
+                    let min = rect.min.clamp(content.min, content.max);
+                    let max = rect.max.clamp(content.min, content.max);
+                    let target = egui::Rect::from_min_max(min, max.min(min + view.size()));
+                    let none = egui::style::ScrollAnimation::none();
+                    ui.scroll_to_rect_animation(target, None, none);
+                }
+                if frame + 1 < Self::LASTS && !view.contains_rect(rect) {
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(id, self.clone()));
+    }
 }
 
 /// The fields of a card: a grid of labels and fields or, in a narrow card, each label over its
@@ -294,12 +382,7 @@ pub(crate) fn text_input(edit: egui::TextEdit<'_>) -> Input<'_> {
 impl Input<'_> {
     /// Shows the input, like `TextEdit::show`.
     pub(crate) fn show(self, ui: &mut Ui) -> egui::text_edit::TextEditOutput {
-        // set and restored on the same `ui`, so ids and layout stay as without the wrapper
-        let saved = ui.visuals().selection;
-        ui.visuals_mut().selection = theme::input_selection(&crate::look::of(ui));
-        let output = self.0.show(ui);
-        ui.visuals_mut().selection = saved;
-        output
+        with_input_selection(ui, |ui| self.0.show(ui))
     }
 }
 
@@ -307,6 +390,22 @@ impl egui::Widget for Input<'_> {
     fn ui(self, ui: &mut Ui) -> egui::Response {
         self.show(ui).response.response
     }
+}
+
+/// A number field whose text selection uses the input selection colours, as [`text_input`]'s
+/// does.
+pub(crate) fn number_input(edit: egui::DragValue<'_>) -> impl egui::Widget + '_ {
+    move |ui: &mut Ui| with_input_selection(ui, |ui| ui.add(edit))
+}
+
+/// Draws `add` with the input selection colours, set and restored on the same `ui`, so ids and
+/// layout stay as without.
+fn with_input_selection<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let saved = ui.visuals().selection;
+    ui.visuals_mut().selection = theme::input_selection(&crate::look::of(ui));
+    let out = add(ui);
+    ui.visuals_mut().selection = saved;
+    out
 }
 
 /// The last part of `path`, for headings (the whole path is shown below them).
@@ -4544,5 +4643,143 @@ pub(crate) mod tests {
             "lines are {} apart, show_rows assumes {pitch}",
             second.min.y - first.min.y
         );
+    }
+
+    #[test]
+    fn a_report_lies_inside_its_pane_in_a_small_window() {
+        let f = fixture();
+        let mut h = harness_sized(
+            state_at(&f, "project/"),
+            0.25,
+            eframe::egui::vec2(640.0, 420.0),
+        );
+        h.key_press(egui::Key::I);
+        h.run();
+        button(&h, "Copy").focus();
+        h.run_steps(4);
+        let names = ["Copy", "Top", "Bottom", "Back to the path"];
+        let mut rows = Vec::new();
+        for (w, height) in [
+            (640.0, 420.0),
+            (680.0, 420.0),
+            (700.0, 500.0),
+            (720.0, 500.0),
+            (1100.0, 700.0),
+            (640.0, 420.0),
+        ] {
+            h.set_size(eframe::egui::vec2(w, height));
+            h.run_steps(6);
+            assert!(button(&h, "Copy").is_focused(), "{w}");
+            let pane = panes(&h).pop().unwrap();
+            assert!(
+                pane.left() > 225.0 && pane.right() <= w - 12.0 && pane.bottom() <= height - 71.0,
+                "{pane:?}"
+            );
+            for name in names {
+                let at = button(&h, name).rect();
+                assert!(
+                    pane.shrink(8.0).contains_rect(at),
+                    "{w} {name} {at:?} {pane:?}"
+                );
+            }
+            rows.push(
+                button(&h, "Copy").rect().top() == button(&h, "Back to the path").rect().top(),
+            );
+            let line = h
+                .output()
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains("schema = ") => Some(t.pos.x),
+                    _ => None,
+                })
+                .expect("a report row");
+            assert!(line >= pane.left() + 16.0, "{w} {line} {pane:?}");
+        }
+        assert!(rows.contains(&true), "in one row where there is room");
+    }
+
+    #[test]
+    fn the_mod_card_stays_in_its_step() {
+        // the window, and where the step ends in it
+        for (size, right) in [
+            ((640.0, 420.0), 620.0),
+            ((1100.0, 700.0), 1080.0),
+            ((1180.0, 700.0), 1160.0),
+            ((1440.0, 900.0), 1166.0),
+        ] {
+            let f = fixture();
+            edited(&f);
+            let mut state = state_at(&f, "project/");
+            state.settings.explain_steps = size.0 == 1440.0;
+            let mut h = harness_sized(state, 0.25, size.into());
+            h.get_by_label("As a mod (M)").click_accesskit();
+            h.run_steps(8);
+            // the top bar also has a "Folder" label: the destinations are the buttons
+            for label in ["AzaharPlus", "Folder", "SD card", "3DS (FTP)", "Send mod"] {
+                let at = button(&h, label).rect();
+                assert!(at.right() <= right - 12.0, "{size:?} {label} {at:?}");
+                // no label is cut: what is missing comes off the padding
+                let cut = h.output().shapes.iter().any(|s| match &s.shape {
+                    egui::Shape::Text(t) => t.galley.text() == label && t.galley.elided,
+                    _ => false,
+                });
+                assert!(!cut, "{size:?} {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn number_fields_select_in_the_input_selection() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let mut h = Harness::builder()
+                .with_context_setup(move |ctx| {
+                    crate::theme::install_fonts(ctx, false);
+                    crate::theme::apply(ctx, crate::look::DEFAULT_SEED, theme.into());
+                })
+                .build_ui_state(
+                    |ui, v: &mut f32| {
+                        let name = ui.label("Number");
+                        ui.add(number_input(egui::DragValue::new(v)))
+                            .labelled_by(name.id);
+                    },
+                    12.0,
+                );
+            h.ctx.set_theme(theme);
+            h.run_steps(2);
+            h.key_press(egui::Key::Tab);
+            h.run_steps(4);
+            let primary = roles_in(&h.ctx, theme).primary;
+            let selected = h.output().shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t
+                    .galley
+                    .rows
+                    .iter()
+                    .any(|r| r.visuals.mesh.vertices.iter().any(|v| v.color == primary)),
+                _ => false,
+            });
+            assert!(selected, "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn every_number_field_takes_the_input_selection() {
+        let mut bare = Vec::new();
+        for file in rust_files("src") {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let lines = outside_tests(&text);
+            for (i, line) in lines.iter().enumerate() {
+                // the wrapper's call is on the line itself or right before it, or said to follow
+                let before = i.checked_sub(1).map_or("", |b| lines[b]);
+                if line.contains("DragValue::new(")
+                    && !line.contains("number_input(")
+                    && !line.ends_with("// wrapped below")
+                    && !before.trim_end().ends_with("number_input(")
+                {
+                    bare.push(format!("{}: {}", file.display(), line.trim()));
+                }
+            }
+        }
+        assert!(bare.is_empty(), "wrap in ui::number_input: {bare:#?}");
     }
 }

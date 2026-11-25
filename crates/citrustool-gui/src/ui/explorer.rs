@@ -134,7 +134,7 @@ fn filters(
             ui.set_max_width(width - 2.0 * CHIP_RING);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = CHIP_GAP;
-                chips(ui, view);
+                part(ui, "chips", |ui| chips(ui, view));
             });
         });
     ui.add_space(-ui.spacing().item_spacing.y);
@@ -146,9 +146,13 @@ fn filters(
     let fits = CHIP_RING + changes.width(ui) + gap + again.width(ui) <= width;
     let row = |ui: &mut Ui| {
         ui.add_space(CHIP_RING);
-        if ui.add(changes).clicked() {
+        if part(ui, "changes", |ui| ui.add(changes)).clicked() {
             view.only_changes = !view.only_changes;
         }
+    };
+    let again = |ui: &mut Ui| {
+        let button = part(ui, "refresh", |ui| ui.add(again));
+        button.on_hover_text(REFRESH_HINT).clicked()
     };
     if fits {
         ui.allocate_ui_with_layout(
@@ -158,15 +162,20 @@ fn filters(
                 ui.set_width(width);
                 row(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    refresh = ui.add(again).on_hover_text(REFRESH_HINT).clicked();
+                    refresh = again(ui);
                 });
             },
         );
     } else {
         ui.horizontal(row);
-        refresh = ui.add(again).on_hover_text(REFRESH_HINT).clicked();
+        refresh = again(ui);
     }
     refresh
+}
+
+/// A part of the filters, with the same ids in both layouts, so a resize keeps the focus.
+fn part<R>(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    super::scrolled(ui, egui::Id::unique(("explorer-filters", name)), None, add)
 }
 
 /// Only changes, the chips and Refresh in one row; the chips scroll sideways, and the focused
@@ -192,14 +201,14 @@ fn one_row(ui: &mut Ui, view: &mut crate::state::FilesView, idle: bool, width: f
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.add_space(CHIP_RING);
-                    let changes = ui.add(changes_chip(&t, view));
+                    let changes = part(ui, "changes", |ui| ui.add(changes_chip(&t, view)));
                     if changes.gained_focus() {
                         changes.scroll_to_me(None);
                     }
                     if changes.clicked() {
                         view.only_changes = !view.only_changes;
                     }
-                    let chosen = chips(ui, view);
+                    let chosen = part(ui, "chips", |ui| chips(ui, view));
                     // the chosen chip once it is another one
                     let key = egui::Id::NULL.with("explorer-chip-shown");
                     let shown = ui.data(|d| d.get_temp::<u64>(key));
@@ -216,7 +225,8 @@ fn one_row(ui: &mut Ui, view: &mut crate::state::FilesView, idle: bool, width: f
                     ui.add_space(CHIP_RING);
                 });
             });
-        ui.add(widgets::icon_button(&t, Icon::Refresh, "Refresh").enabled(idle))
+        let again = widgets::icon_button(&t, Icon::Refresh, "Refresh").enabled(idle);
+        part(ui, "refresh", |ui| ui.add(again))
             .on_hover_text(REFRESH_HINT)
             .clicked()
     })
@@ -1410,5 +1420,35 @@ mod tests {
     #[test]
     fn rail_label_code() {
         rail_label_fits(citrustool::front::path::View::Code, "Code");
+    }
+
+    #[test]
+    fn the_filters_keep_the_focus_when_the_window_changes() {
+        for label in ["All files", "Only changes", "Refresh"] {
+            let f = fixture();
+            std::fs::write(f.dir.path().join("project").join(A), b"edited").unwrap();
+            let mut h = harness_sized(state_at(&f, "project/"), 0.25, egui::vec2(1100.0, 700.0));
+            h.get_by_label("Files (F)").click();
+            h.run();
+            button(&h, label).focus();
+            h.run_steps(4);
+            let mut tops = Vec::new();
+            for size in [
+                (1100.0, 480.0),
+                (640.0, 420.0),
+                (1100.0, 700.0),
+                (1100.0, 480.0),
+            ] {
+                h.set_size(size.into());
+                h.run_steps(6);
+                assert!(button(&h, label).is_focused(), "{label} {size:?}");
+                let chip = button(&h, "All files").rect();
+                tops.push((chip.center().y - button(&h, "Refresh").rect().center().y).abs() < 2.0);
+            }
+            assert!(
+                tops.contains(&true) && tops.contains(&false),
+                "both layouts"
+            );
+        }
     }
 }

@@ -437,8 +437,18 @@ fn skeleton(ui: &mut Ui, open: &OpenModel, model: &Model, act: &mut SceneAction)
     }
 }
 
-/// The deepest a bone line is indented; deeper ones line up with it.
-const DEEPEST: usize = 32;
+/// The room a bone's fold button and name keep beside its indent.
+const BONE_ROOM: f32 = 120.0;
+
+/// How far a bone's line is indented in `width`: a step per level, smaller the deeper it is, up
+/// to half the width.
+fn bone_indent(step: f32, depth: usize, width: f32) -> f32 {
+    let most = (width - BONE_ROOM).clamp(0.0, width * 0.5);
+    if most == 0.0 {
+        return 0.0;
+    }
+    (most * (1.0 - (-step * depth as f32 / most).exp())).round()
+}
 
 /// One bone's line, indented by its depth, with a fold button when bones hang on it; true when
 /// it is folded open.
@@ -456,7 +466,7 @@ fn bone_line(
     let mut state =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
     ui.horizontal(|ui| {
-        ui.add_space(indent * depth.min(DEEPEST) as f32);
+        ui.add_space(bone_indent(indent, depth, ui.available_width()));
         if children.is_empty() {
             // where a branch's fold button would be
             ui.add_space(indent);
@@ -1480,7 +1490,7 @@ fn texture_maps(
                 for (word, value) in fields {
                     let label = ui.label(RichText::new(word).small());
                     changed |= ui
-                        .add(egui::DragValue::new(value).speed(0.01))
+                        .add(super::number_input(egui::DragValue::new(value).speed(0.01)))
                         .labelled_by(label.id)
                         .changed();
                 }
@@ -2734,11 +2744,11 @@ fn mesh_import(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model) 
     let mut scale = o.scale.unwrap_or(1.0);
     let label = ui.label("Exported at scale");
     if ui
-        .add(
+        .add(super::number_input(
             egui::DragValue::new(&mut scale)
                 .speed(0.01)
                 .range(0.001..=1000.0),
-        )
+        ))
         .labelled_by(label.id)
         .changed()
     {
@@ -5221,5 +5231,37 @@ mod tests {
         h.run_steps(20);
         assert!(open(&h).player.walk.is_none(), "dropped with the tab");
         assert_eq!(open(&h).player.chosen, None, "what played keeps playing");
+    }
+
+    #[test]
+    fn a_deep_bone_stays_in_the_tree_and_readable() {
+        let f = fixture();
+        let mut h = scene(&f);
+        h.set_size(egui::vec2(1100.0, 900.0));
+        let o = h.state_mut().model_panes[0].open.as_mut().unwrap();
+        let model = std::sync::Arc::make_mut(&mut o.models[0]);
+        let bone = model.bones[0].clone();
+        model.bones = (0..12usize)
+            .map(|i| {
+                let mut b = bone.clone();
+                b.name = format!("chain{i}");
+                b.parent = i.checked_sub(1);
+                b
+            })
+            .collect();
+        h.run_steps(6);
+        let at = |label: &str| h.get_by_label(label).rect();
+        let first = at("chain0");
+        let mut last = first.left();
+        for i in 1..12 {
+            let row = at(&format!("chain{i}"));
+            assert!(
+                (row.right() - first.right()).abs() < 0.5,
+                "{i}: {row:?} {first:?}"
+            );
+            assert!(row.width() >= 80.0, "{i}: {row:?}");
+            assert!(row.left() >= last, "{i}");
+            last = row.left();
+        }
     }
 }

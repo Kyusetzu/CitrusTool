@@ -198,11 +198,11 @@ fn zoom_row(
 /// A sample position named `name`, as a draggable number with its time beside it.
 fn sample_field(ui: &mut Ui, name: &str, value: &mut usize, max: usize, rate: u32) {
     let label = ui.label(name);
-    ui.add(
+    ui.add(super::number_input(
         egui::DragValue::new(value)
             .range(0..=max)
             .speed(f64::from(rate) / 200.0),
-    )
+    ))
     .labelled_by(label.id);
     ui.label(RichText::new(time(*value, rate)).small());
 }

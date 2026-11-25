@@ -771,7 +771,9 @@ fn emitters_of(
                         Some((word, bits)) if word == i => bits,
                         _ => *w,
                     };
-                    let edit = egui::DragValue::new(&mut bits).hexadecimal(8, false, false);
+                    let edit = super::number_input(
+                        egui::DragValue::new(&mut bits).hexadecimal(8, false, false),
+                    );
                     let response = ui.add(edit).labelled_by(name.id);
                     if response.changed() {
                         pending = Some((i, bits));
@@ -1271,20 +1273,35 @@ fn playback(
         player.frame.floor() as usize,
         player.frames.round() as usize
     );
+    let longest = format!("{n} / {n}", n = player.frames.round() as usize);
     let slow = player.speed == crate::model::SLOW;
     let loop_chip = widgets::filter_chip(dark, "Loop", player.looping);
     let slow_chip = widgets::filter_chip(dark, "Slow", slow);
     let font = egui::FontId::monospace(dark.type_scale.body_medium.size);
-    let count = widgets::one_line(ui.painter(), &counter, font.clone(), f32::INFINITY);
-    let rest = loop_chip.width(ui) + slow_chip.width(ui) + count.size().x + 3.0 * 12.0;
+    // what is beside the slider counts at its widest, so the slider stays still while the frames
+    // run, the pointer drags or a chip turns on
+    let count = widgets::one_line(ui.painter(), &longest, font.clone(), f32::INFINITY).size();
+    let chips: f32 = ["Loop", "Slow"]
+        .map(|word| widgets::filter_chip(dark, word, true).width(ui))
+        .into_iter()
+        .sum();
     // the handle's end stays inside the bar
-    let width = (ui.available_width() - rest - 4.0).max(60.0);
-    frame_bar(ui, dark, player, width);
-    ui.label(
-        RichText::new(counter)
-            .font(font)
-            .color(dark.roles.on_surface),
-    );
+    let room = ui.available_width() - chips - count.x - 4.0;
+    let mut gap = 12.0;
+    if room - 3.0 * gap < 60.0 {
+        gap = 6.0;
+        ui.spacing_mut().item_spacing.x = gap;
+    }
+    frame_bar(ui, dark, player, (room - 3.0 * gap).max(24.0));
+    let right = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(count, right, |ui| {
+        ui.set_min_size(count);
+        ui.label(
+            RichText::new(counter)
+                .font(font)
+                .color(dark.roles.on_surface),
+        );
+    });
     if ui.add(loop_chip).clicked() {
         player.looping = !player.looping;
     }
@@ -3307,5 +3324,54 @@ pub(super) mod tests {
             super::RESTORE_HOVER,
             "Put this file back as the game has it"
         );
+    }
+
+    #[test]
+    fn the_frame_slider_keeps_its_place_while_playing() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        choose_wave(&mut h);
+        let set = |h: &mut H, frame: f32, looping: bool, speed: f32| {
+            let player = &mut h.state_mut().model_panes[0].open.as_mut().unwrap().player;
+            player.running = false;
+            player.frames = 120.0;
+            player.frame = frame;
+            player.looping = looping;
+            player.speed = speed;
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::Slider, "Frame").rect()
+        };
+        let first = set(&mut h, 5.0, false, 1.0);
+        for (frame, looping, speed) in [
+            (50.0, false, 1.0),
+            (110.0, false, 1.0),
+            (5.0, true, 1.0),
+            (5.0, true, crate::model::SLOW),
+        ] {
+            let now = set(&mut h, frame, looping, speed);
+            assert_eq!(now, first, "{frame} {looping} {speed}");
+        }
+    }
+
+    #[test]
+    fn the_play_bar_holds_long_counters_in_a_narrow_pane() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        choose_wave(&mut h);
+        h.set_size(vec2(640.0, 420.0));
+        let player = &mut h.state_mut().model_panes[0].open.as_mut().unwrap().player;
+        player.running = false;
+        player.frames = 2400.0;
+        player.frame = 1800.0;
+        player.looping = true;
+        player.speed = crate::model::SLOW;
+        h.run_steps(6);
+        let view = h.get_by_label("Model view").rect();
+        for node in h.query_all_by_label("Slow") {
+            let at = node.rect();
+            if view.y_range().contains(at.center().y) {
+                assert!(at.right() <= view.right() - 20.0, "{at:?} {view:?}");
+            }
+        }
     }
 }

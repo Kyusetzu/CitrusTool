@@ -6,7 +6,7 @@ use eframe::egui::{self, Color32, FontFamily, Frame, Margin, RichText, Ui};
 use crate::scheme::Roles;
 use crate::state::{GuiState, Pane, ResultLine, ScrollTo};
 use crate::theme::MEDIUM;
-use crate::widgets::outlined;
+use crate::widgets::{chip, outlined};
 use citrustool::front::summary::{Ready, Summary};
 use citrustool::front::tone::{Tone, exception_suffix};
 
@@ -30,6 +30,9 @@ fn tone_colour(roles: &Roles, tone: Tone) -> Color32 {
     }
 }
 
+/// The least a report's heading has beside its buttons.
+const HEADING_MIN: f32 = 120.0;
+
 /// The report pane; `back` names the job card it returns to (Esc), if any.
 pub(super) fn report(ui: &mut Ui, state: &mut GuiState, back: Option<&str>) {
     let t = crate::look::of(ui);
@@ -45,36 +48,55 @@ pub(super) fn report(ui: &mut Ui, state: &mut GuiState, back: Option<&str>) {
     }
     let mut clicked = None;
     let mut go_back = false;
-    egui::Sides::new().shrink_left().truncate().show(
-        ui,
-        |ui| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(report.heading()).family(FontFamily::Name(MEDIUM.into())),
-                )
-                .truncate(),
-            );
-        },
-        |ui| {
-            if let Some(job) = back
-                && ui
-                    .add(outlined(&t, &format!("Back to {job}")))
-                    .on_hover_text("Esc")
-                    .clicked()
-            {
-                go_back = true;
-            }
-            if ui.add(outlined(&t, "Bottom")).clicked() {
-                clicked = Some(ScrollTo::Bottom);
-            }
-            if ui.add(outlined(&t, "Top")).clicked() {
-                clicked = Some(ScrollTo::Top);
-            }
-            if ui.add(outlined(&t, "Copy")).clicked() {
-                ui.ctx().copy_text(report.text());
-            }
-        },
-    );
+    let heading =
+        egui::Label::new(RichText::new(report.heading()).family(FontFamily::Name(MEDIUM.into())))
+            .truncate();
+    let button = |label: &str, narrow: bool| match narrow {
+        true => chip(&t, label),
+        false => outlined(&t, label),
+    };
+    let gap = ui.spacing().item_spacing.x;
+    let mut labels = vec!["Copy".to_string(), "Top".into(), "Bottom".into()];
+    labels.extend(back.map(|job| format!("Back to {job}")));
+    let buttons: f32 = labels
+        .iter()
+        .map(|label| button(label, false).width(ui) + gap)
+        .sum();
+    let room = ui.available_width() - buttons;
+    // under the heading they are chips, which leave the report more room
+    let narrow = room < HEADING_MIN;
+    // the same ids beside the heading and under it, so a resize keeps the focus
+    let id = egui::Id::unique("report-buttons");
+    let row = |ui: &mut Ui| {
+        if ui.add(button("Copy", narrow)).clicked() {
+            ui.ctx().copy_text(report.text());
+        }
+        if ui.add(button("Top", narrow)).clicked() {
+            clicked = Some(ScrollTo::Top);
+        }
+        if ui.add(button("Bottom", narrow)).clicked() {
+            clicked = Some(ScrollTo::Bottom);
+        }
+        if let Some(leave) = labels.get(3)
+            && ui.add(button(leave, narrow)).on_hover_text("Esc").clicked()
+        {
+            go_back = true;
+        }
+    };
+    if !narrow {
+        ui.horizontal(|ui| {
+            let size = egui::vec2(room, t.size.button);
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                ui.set_min_size(size);
+                ui.add(heading);
+            });
+            super::scrolled(ui, id, None, |ui| ui.horizontal(row));
+        });
+    } else {
+        ui.add(heading);
+        super::scrolled(ui, id, None, |ui| ui.horizontal_wrapped(row));
+    }
     ui.add_space(4.0);
     for note in &report.notes {
         ui.label(RichText::new(note).color(p.warning));
@@ -134,7 +156,10 @@ pub(super) fn report(ui: &mut Ui, state: &mut GuiState, back: Option<&str>) {
         .show(ui, |ui| {
             // rows sit flush, like lines of text; show_rows reads this spacing too
             ui.spacing_mut().item_spacing.y = 0.0;
-            let mut area = egui::ScrollArea::both().auto_shrink(false);
+            let mut area = egui::ScrollArea::both()
+                // in a low window the rows give way, not the pane
+                .min_scrolled_height(2.0 * row)
+                .auto_shrink(false);
             match jump {
                 Some(ScrollTo::Top) => area = area.vertical_scroll_offset(0.0),
                 Some(ScrollTo::Bottom) => {

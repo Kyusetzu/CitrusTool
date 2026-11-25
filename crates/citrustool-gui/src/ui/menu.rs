@@ -100,6 +100,8 @@ const SHEET: egui::Vec2 = egui::vec2(1180.0, 780.0);
 /// The width of the navigation list, and in a narrow window.
 const NAV: f32 = 260.0;
 const NARROW_NAV: f32 = 196.0;
+/// The room inside the list's edge, which holds the focus rings.
+const NAV_MARGIN: i8 = 8;
 /// The window's width the narrow list is for.
 const NARROW: f32 = 900.0;
 /// The room inside the sheet's edge: a card in it has corners around the same centre.
@@ -137,7 +139,12 @@ pub(super) fn sheet(ui: &mut Ui, state: &mut GuiState) {
                 let nav = if window.x < NARROW { NARROW_NAV } else { NAV };
                 let nav = egui::vec2(nav, size.y);
                 super::tool_card(ui, t.roles.surface_container_low, nav, |ui| {
-                    close = navigation(ui, &t, sheet, &mut chosen);
+                    // the list lies on the sheet, not on a pane of its own tone, so its edge shows
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::same(NAV_MARGIN))
+                        .show(ui, |ui| {
+                            close = navigation(ui, &t, sheet, &mut chosen);
+                        });
                 });
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -1111,6 +1118,31 @@ mod tests {
             let size = egui::vec2(1280.0, 800.0);
             let mut h = gpu_sized(on(&f, Sheet::Appearance), egui::Theme::Light, seed, size);
             save(&mut h, format!("appearance-light-{name}.png"));
+        }
+    }
+
+    #[test]
+    fn the_back_buttons_ring_and_the_rows_lie_inside_the_list() {
+        let f = fixture();
+        for size in [egui::vec2(640.0, 420.0), egui::vec2(1280.0, 800.0)] {
+            let h = harness_sized(on(&f, Sheet::Appearance), 0.25, size);
+            let t = crate::look::tokens(crate::look::DEFAULT_SEED, h.ctx.theme());
+            let close = h.get_by_label("Close").rect();
+            let card = crate::ui::tests::painted_rects(&h.output().shapes)
+                .into_iter()
+                .filter(|(r, c)| *c == t.roles.surface_container_low && r.contains(close.center()))
+                .map(|(r, _)| r)
+                .next_back()
+                .unwrap();
+            let ring = close.expand(t.size.focus_gap + t.size.focus_ring);
+            assert!(card.contains_rect(ring), "{size:?} {ring:?} {card:?}");
+            for page in SHEETS {
+                let row = nav(&h, page).rect();
+                assert!(
+                    card.shrink(4.0).contains_rect(row),
+                    "{size:?} {row:?} {card:?}"
+                );
+            }
         }
     }
 }

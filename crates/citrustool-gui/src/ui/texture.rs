@@ -1052,7 +1052,8 @@ fn width_field<N: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut N)
     ui.allocate_ui(size, |ui| {
         ui.horizontal(|ui| {
             let name = ui.label(label);
-            ui.add(egui::DragValue::new(value)).labelled_by(name.id);
+            ui.add(super::number_input(egui::DragValue::new(value)))
+                .labelled_by(name.id);
         });
     });
 }

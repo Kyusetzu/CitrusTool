@@ -313,7 +313,9 @@ fn number(ui: &mut Ui, label: &str, value: f32, speed: f64) -> Option<f32> {
     ui.horizontal(|ui| {
         let name = ui.label(label);
         if ui
-            .add(egui::DragValue::new(&mut v).speed(speed))
+            .add(super::number_input(
+                egui::DragValue::new(&mut v).speed(speed),
+            ))
             .labelled_by(name.id)
             .changed()
         {
