@@ -1,12 +1,13 @@
 //! The hex editor in the Files view: for a file of the RomFS that no sub-tool understands.
 
-use eframe::egui::{self, FontFamily, RichText, Ui};
+use eframe::egui::{self, RichText, Ui};
 
 use crate::state::{GuiState, Status};
-use crate::theme::{MEDIUM, Palette};
+use crate::theme::Palette;
 use citrustool::front::hex;
 
-use super::outlined;
+use crate::icons::Icon;
+use crate::widgets;
 
 /// A file open in the hex editor.
 pub struct OpenHex {
@@ -20,13 +21,19 @@ pub struct OpenHex {
     pub status: Option<Status>,
 }
 
-/// The file at `path` byte by byte, with a field to write bytes at an offset.
+/// What the pane draws around its grid, and the rows the grid shows at least.
+const REST: f32 = 230.0;
+const ROWS: f32 = 4.0;
+
+/// The file at `path` byte by byte, with a field to write bytes at an offset, in `room` points
+/// of height.
 pub(super) fn pane(
     ui: &mut Ui,
     p: &Palette,
     state: &mut GuiState,
     project: &std::path::Path,
     path: &str,
+    room: f32,
 ) {
     if state
         .hex
@@ -50,31 +57,41 @@ pub(super) fn pane(
     let Some(open) = state.hex.as_mut() else {
         return;
     };
+    let t = crate::look::of(ui);
     ui.add_space(6.0);
-    ui.label(RichText::new("Bytes").family(FontFamily::Name(MEDIUM.into())));
-    ui.label(
-        RichText::new(
-            "No tool reads this file. Changes keep its length; a wrong byte can break the game.",
-        )
-        .color(p.on_surface_variant),
+    super::texture_expert::heading(ui, "Bytes");
+    ui.add_space(4.0);
+    widgets::info_card(
+        ui,
+        &t,
+        "No tool reads this file. Changes keep its length; a wrong byte can break the game.",
     );
+    ui.add_space(8.0);
     let rows = open.bytes.len().div_ceil(16);
-    let height = (ui.available_height() - 110.0).max(100.0);
-    egui::ScrollArea::vertical()
-        .id_salt(("hex", path))
-        .max_height(height)
-        .auto_shrink([false, true])
-        .show_rows(ui, 16.0, rows, |ui, range| {
-            let text = hex::dump(&open.bytes, range.start * 16, range.len() * 16);
-            ui.label(RichText::new(text).monospace());
-        });
+    let line = ui.text_style_height(&egui::TextStyle::Monospace);
+    let height = (room - REST).max(ROWS * line);
+    super::section_card(ui, t.roles.surface_container_lowest, |ui| {
+        // the lines of one label lie without gaps
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::both()
+            .id_salt(("hex", path))
+            .max_height(height)
+            .auto_shrink([false, true])
+            .show_rows(ui, line, rows, |ui, range| {
+                let text = hex::dump(&open.bytes, range.start * 16, range.len() * 16);
+                let text = RichText::new(text).monospace();
+                ui.add(egui::Label::new(text).extend());
+            });
+    });
     let mut write = false;
     let mut restore = false;
     let idle = state.job_idle();
+    let job = state.hex_job.then(|| state.progress_share());
     let Some(open) = state.hex.as_mut() else {
         return;
     };
-    ui.horizontal(|ui| {
+    ui.add_space(8.0);
+    super::editor::field_row(ui, |ui| {
         let name = ui.label("At");
         ui.add(
             egui::DragValue::new(&mut open.offset)
@@ -83,20 +100,21 @@ pub(super) fn pane(
         )
         .labelled_by(name.id);
         let name = ui.label("Bytes");
-        ui.add(super::text_input(
+        ui.add(super::tall_text_input(
             egui::TextEdit::singleline(&mut open.input).desired_width(140.0),
         ))
         .labelled_by(name.id);
     });
+    ui.add_space(4.0);
     // on a line of their own: the column can be narrow
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let hint = if idle {
             "Write these bytes at this place; the file's original is kept"
         } else {
             "An action is running"
         };
         if ui
-            .add_enabled(idle, outlined(p, "Write"))
+            .add_enabled(idle, widgets::filled(&t, "Write").icon(Icon::Save))
             .on_hover_text(hint)
             .on_disabled_hover_text(hint)
             .clicked()
@@ -104,13 +122,20 @@ pub(super) fn pane(
             write = true;
         }
         if ui
-            .add_enabled(idle, outlined(p, "Restore original"))
+            .add_enabled(
+                idle,
+                widgets::text(&t, "Restore original").icon(Icon::History),
+            )
             .on_disabled_hover_text("An action is running")
             .clicked()
         {
             restore = true;
         }
     });
+    if let Some(share) = job {
+        ui.add_space(6.0);
+        widgets::progress_bar(ui, &t, share.unwrap_or(0.0));
+    }
     if write && packs_with_yaz0(&open.project, &open.path) {
         // packing Yaz0 again can take a while: a job with progress and Cancel
         match hex::parse_bytes(&open.input) {
@@ -350,5 +375,96 @@ mod tests {
         h.get_by_label("Restore original").click();
         h.run();
         assert_eq!(std::fs::read(&file).unwrap(), b"ABCDEFGH");
+    }
+
+    const NOTE: &str =
+        "No tool reads this file. Changes keep its length; a wrong byte can break the game.";
+
+    /// `name` (a file of `bytes`) open in the hex editor in a window of `size`.
+    fn opened(
+        f: &super::super::tests::Fixture,
+        name: &str,
+        bytes: &[u8],
+        size: eframe::egui::Vec2,
+    ) -> egui_kittest::Harness<'static, crate::state::GuiState> {
+        let file = f.dir.path().join("project/0000/romfs").join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        let mut state = state_at(f, "project/");
+        state.sync_form();
+        state.open_files(Some(format!("0000/romfs/{name}")));
+        state.tick();
+        let mut h = super::super::tests::harness_sized(state, 0.25, size);
+        h.run_steps(6);
+        h
+    }
+
+    #[test]
+    fn hex_note_is_an_info_card() {
+        use super::super::tests::{painted_rects, roles_in};
+        use eframe::egui::Theme;
+        for theme in [Theme::Light, Theme::Dark] {
+            let f = fixture();
+            let size = eframe::egui::vec2(1280.0, 800.0);
+            let mut h = opened(&f, "Param/a.bin", b"ABCDEFGH", size);
+            h.state_mut().theme = theme.into();
+            h.ctx.set_theme(theme);
+            h.run();
+            let r = roles_in(&h.ctx, theme);
+            let drawn = painted_rects(&h.output().shapes);
+            let under = |label: &str, fill| {
+                let text = h.get_by_label_contains(label).rect();
+                drawn
+                    .iter()
+                    .any(|(rect, c)| *c == fill && rect.contains_rect(text))
+            };
+            assert!(under(NOTE, r.secondary_container), "{theme:?}");
+            let grid = r.surface_container_lowest;
+            assert!(under("00000000  41 42 43", grid), "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn the_hex_editor_is_reached_whole_in_a_small_window() {
+        use super::super::audio::tests::wheel_to;
+        let f = fixture();
+        let size = eframe::egui::vec2(640.0, 420.0);
+        let bytes: Vec<u8> = (0..=255).cycle().take(4096).collect();
+        let mut h = opened(&f, "Param/a.bin", &bytes, size);
+        for label in ["Write", "Restore original"] {
+            wheel_to(&mut h, label);
+        }
+        // a lower window keeps the focus where it was
+        h.get_by_role_and_label(eframe::egui::accesskit::Role::TextInput, "Bytes")
+            .focus();
+        h.run();
+        for size in [(1280.0, 800.0), (640.0, 420.0)] {
+            h.set_size(size.into());
+            h.run_steps(6);
+            use egui_kittest::kittest::NodeT;
+            let field = h.get_by_role_and_label(eframe::egui::accesskit::Role::TextInput, "Bytes");
+            assert!(field.accesskit_node().is_focused(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn the_last_row_is_reached_by_scrolling() {
+        let f = fixture();
+        let size = eframe::egui::vec2(1280.0, 800.0);
+        let bytes: Vec<u8> = (0..=255).cycle().take(65_536).collect();
+        let mut h = opened(&f, "Param/a.bin", &bytes, size);
+        let at = h.get_by_label_contains("00000000  00 01").rect();
+        h.hover_at(eframe::egui::pos2(at.left() + 60.0, at.top() + 20.0));
+        h.event(eframe::egui::Event::MouseWheel {
+            unit: eframe::egui::MouseWheelUnit::Point,
+            delta: eframe::egui::vec2(0.0, -1_000_000.0),
+            phase: eframe::egui::TouchPhase::Move,
+            source: eframe::egui::MouseWheelSource::Wheel,
+            modifiers: eframe::egui::Modifiers::NONE,
+        });
+        h.run_steps(8);
+        let last = h.get_by_label_contains("0000fff0  f0 f1").rect();
+        let write = h.get_by_label("Write").rect();
+        assert!(last.bottom() <= write.top(), "{last:?} {write:?}");
     }
 }

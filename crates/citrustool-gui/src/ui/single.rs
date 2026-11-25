@@ -293,39 +293,49 @@ fn simple(
         _ => false,
     };
     if !shown {
-        details(ui, &project, node.as_ref());
-        // what no tool reads, byte by byte
-        if let Some(node) = node
-            .as_ref()
-            .filter(|n| !n.dir && n.path.contains("/romfs/"))
-        {
-            if let Some(note) = hex_note(node) {
-                ui.add_space(4.0);
-                widgets::info_card(ui, &t, note);
-            }
-            super::hex::pane(ui, p, state, &project, &node.path);
-        }
-        // the game's code; unpacking it here would leave its output in the project
-        if elf_allowed
-            && node
-                .as_ref()
-                .is_some_and(|n| n.path.ends_with("/exefs/code.bin"))
-            && ui.add(widgets::outlined(&t, "Code for Ghidra…")).clicked()
-        {
-            to_ghidra = true;
-        }
-        // a module goes as it is; nothing about it needs the project built
-        if node.as_ref().is_some_and(|n| is_module(&n.path))
-            && ui
-                .add(widgets::outlined(&t, "Module for Ghidra…"))
-                .clicked()
-            && let Some(target) = rfd::FileDialog::new()
-                .add_filter("ELF", &["elf"])
-                .set_file_name("module.elf")
-                .save_file()
-        {
-            module_to = node.as_ref().map(|n| (n.path.clone(), target));
-        }
+        let room = ui.available_height();
+        eframe::egui::ScrollArea::vertical()
+            .id_salt("file-details")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // the scroll bar lies beside the content
+                ui.set_max_width(ui.available_width() - crate::theme::SCROLL_GUTTER);
+                let top = ui.cursor().top();
+                details(ui, &project, node.as_ref());
+                // what no tool reads, byte by byte
+                if let Some(node) = node
+                    .as_ref()
+                    .filter(|n| !n.dir && n.path.contains("/romfs/"))
+                {
+                    if let Some(note) = hex_note(node) {
+                        ui.add_space(4.0);
+                        widgets::info_card(ui, &t, note);
+                    }
+                    let left = room - (ui.cursor().top() - top);
+                    super::hex::pane(ui, p, state, &project, &node.path, left);
+                }
+                // the game's code; unpacking it here would leave its output in the project
+                if elf_allowed
+                    && node
+                        .as_ref()
+                        .is_some_and(|n| n.path.ends_with("/exefs/code.bin"))
+                    && ui.add(widgets::outlined(&t, "Code for Ghidra…")).clicked()
+                {
+                    to_ghidra = true;
+                }
+                // a module goes as it is; nothing about it needs the project built
+                if node.as_ref().is_some_and(|n| is_module(&n.path))
+                    && ui
+                        .add(widgets::outlined(&t, "Module for Ghidra…"))
+                        .clicked()
+                    && let Some(target) = rfd::FileDialog::new()
+                        .add_filter("ELF", &["elf"])
+                        .set_file_name("module.elf")
+                        .save_file()
+                {
+                    module_to = node.as_ref().map(|n| (n.path.clone(), target));
+                }
+            });
     }
     if to_ghidra {
         state.choose_action(citrustool::front::actions::QuickAction::Elf);

@@ -1670,7 +1670,7 @@ pub(super) mod tests {
     ) {
         use eframe::egui::{Event, Modifiers, MouseWheelUnit, TouchPhase, vec2};
         let window = h.ctx.content_rect();
-        for _ in 0..40 {
+        for _ in 0..80 {
             let bar = h
                 .get_by_label_contains("changed since unpacking")
                 .rect()

@@ -1527,7 +1527,8 @@ pub fn progress_bar(ui: &mut Ui, t: &Tokens, fraction: f32) -> Response {
     });
     if ui.is_rect_visible(rect) {
         let corner = CornerRadius::same(t.radius.full);
-        let painter = ui.painter();
+        // how far a job got stays plain where the job disables the view
+        let painter = painter_for(ui);
         painter.rect_filled(rect, corner, t.roles.secondary_container);
         let done = Rect::from_min_size(rect.min, vec2(rect.width() * fraction, height));
         painter.rect_filled(done, corner, t.roles.primary);

@@ -2304,6 +2304,103 @@ mod tests {
         );
     }
 
+    /// `h` with a hex save of the open member running, held back.
+    fn hex_job(h: &mut egui_kittest::Harness<'static, GuiState>) {
+        h.state_mut().run_now = false;
+        h.state()
+            .save_pause
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let open = h.state_mut().hex.as_mut().unwrap();
+            open.offset = 2;
+            open.input = "7a 7a".into();
+        }
+        h.run_steps(2);
+        h.get_by_label("Write").click();
+        for _ in 0..200 {
+            h.run_steps(2);
+            if h.state().running().is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("no job");
+    }
+
+    #[test]
+    fn a_running_hex_save_shows_a_progress_bar() {
+        use egui::accesskit::Role;
+        let f = garc_fixture(&citrustool_archive::yaz0::compress(&nested_sarc()));
+        let mut h = files(state_at(&f, "project/"));
+        unfold_nested(&mut h);
+        get(&h, "deep.bin").click();
+        settle(&mut h);
+        // the bottom bar's spinner has no value
+        let bars = |h: &egui_kittest::Harness<'static, GuiState>| {
+            h.query_all_by_role(Role::ProgressIndicator)
+                .filter(|n| n.accesskit_node().numeric_value().is_some())
+                .count()
+        };
+        assert_eq!(bars(&h), 0);
+        hex_job(&mut h);
+        assert_eq!(bars(&h), 1);
+        h.state()
+            .save_pause
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The hex editor: an entry, the same while a save runs, and a file with a note, in every
+    /// look, to `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_hex_editor() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        for (look, theme, seed, size) in super::super::tests::looks() {
+            let f = garc_fixture(&citrustool_archive::yaz0::compress(&nested_sarc()));
+            let bch = f.dir.path().join("project/0000/romfs/Model/a.bch");
+            std::fs::create_dir_all(bch.parent().unwrap()).unwrap();
+            let bytes: Vec<u8> = (0..=255).cycle().take(4096).collect();
+            std::fs::write(bch, [b"BCH\0", &bytes[..]].concat()).unwrap();
+            let shot = |h: &mut egui_kittest::Harness<'static, GuiState>, png: &str| {
+                h.run_steps(6);
+                h.render()
+                    .unwrap()
+                    .save(dir.join(format!("{look}hex-{png}.png")))
+                    .unwrap();
+            };
+            let open = |path: String| {
+                let mut state = state_at(&f, "project/");
+                state.sync_form();
+                state.open_files(Some(path));
+                state.tick();
+                let mut h = super::super::tests::gpu_sized(state, theme, seed, size);
+                h.run_steps(12);
+                h
+            };
+            let mut h = open("0000/romfs/Model/a.bch".into());
+            shot(&mut h, "note");
+            let f = garc_fixture(&citrustool_archive::yaz0::compress(&nested_sarc()));
+            let full = egui::vec2(1280.0, 1400.0);
+            let state = state_at(&f, "project/");
+            let mut h = super::super::tests::gpu_sized(state, theme, seed, full);
+            h.get_by_label("Files (F)").click();
+            h.run();
+            open_folders(&mut h);
+            unfold_nested(&mut h);
+            get(&h, "deep.bin").click();
+            settle(&mut h);
+            h.set_size(size);
+            shot(&mut h, "entry");
+            h.set_size(full);
+            hex_job(&mut h);
+            h.set_size(size);
+            shot(&mut h, "job");
+            h.state()
+                .save_pause
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     #[test]
     fn tool_saves_wait_while_a_job_rewrites_the_container() {
         let szs = citrustool_archive::yaz0::compress(&nested_sarc());
