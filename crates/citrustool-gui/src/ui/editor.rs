@@ -6,9 +6,7 @@ use eframe::egui::{self, Align, CornerRadius, FontFamily, Frame, Layout, Margin,
 
 use super::list::library_texts;
 use super::report;
-use super::{
-    BROWSE_WIDTH, PILL, file_name, filled, outlined, paint_state_layer, palette, segmented,
-};
+use super::{BROWSE_WIDTH, file_name, filled, outlined, palette, segmented};
 use crate::state::{BuiltKind, Form, GuiState, Pane, Sheet};
 use crate::theme::{MEDIUM, Palette};
 use citrustool::front::actions::QuickAction;
@@ -599,23 +597,6 @@ pub(super) fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) 
         .inner
 }
 
-/// The card's one primary button, at the right; whether it was pressed.
-pub(super) fn primary_button(
-    ui: &mut Ui,
-    p: &Palette,
-    text: &str,
-    hint: &str,
-    enabled: bool,
-) -> bool {
-    primary_button_unless(
-        ui,
-        p,
-        text,
-        hint,
-        (!enabled).then_some("An action is running"),
-    )
-}
-
 /// The main action of a card: the large filled button over its width; whether it was pressed.
 pub(super) fn main_action(ui: &mut Ui, text: &str, hint: &str, enabled: bool) -> bool {
     main_action_unless(ui, text, hint, (!enabled).then_some("An action is running"))
@@ -628,30 +609,6 @@ pub(super) fn main_action_unless(ui: &mut Ui, text: &str, hint: &str, why: Optio
     ui.add(action.enabled(why.is_none()))
         .on_hover_text(why.unwrap_or(hint))
         .clicked()
-}
-
-/// [`primary_button`], disabled with `why` (shown on hover) when there is one.
-pub(super) fn primary_button_unless(
-    ui: &mut Ui,
-    p: &Palette,
-    text: &str,
-    hint: &str,
-    why: Option<&str>,
-) -> bool {
-    let enabled = why.is_none();
-    // one row high: a right-to-left layout would otherwise take all the height left
-    let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-        let response = ui.add_enabled(enabled, filled(p, text));
-        if enabled {
-            paint_state_layer(ui, &response, p.on_primary, PILL);
-        }
-        response
-            .on_hover_text(hint)
-            .on_disabled_hover_text(why.unwrap_or_default())
-            .clicked()
-    })
-    .inner
 }
 
 /// The three steps when nothing to work on is selected.

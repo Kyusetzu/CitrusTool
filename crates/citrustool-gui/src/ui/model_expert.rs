@@ -11,13 +11,16 @@ use eframe::egui::{self, FontFamily, RichText, TextureOptions, Ui};
 
 use super::expert::tab_bar;
 use super::expert::{bytes_text, hex_lines};
-use super::model::{bytes, chip, combo, fit, group, status_line, target_box, transport, view};
+use super::model::{
+    bytes, combo, fit, group, slider, slider_of, status_line, target_box, transport, view,
+};
 use super::texture_expert::{facts, heading};
-use super::{filled, outlined, segmented};
+use crate::icons::Icon;
 use crate::model::{
     ALL_MODELS, AnimationExport, CURVE_POINTS, LISTED, ModelPane, OpenModel, Part, Tab,
 };
 use crate::theme::{MEDIUM, Palette};
+use crate::widgets;
 use citrustool::front::model::{map_line, material_line, missing_textures, stage_line};
 use citrustool::front::text::count;
 use citrustool_model::anim::Interpolation;
@@ -30,9 +33,11 @@ use citrustool_model::render::{
 use citrustool_model::scene::{AlphaTest, Combine, Cull, LightTable, Material, Model, Source};
 
 /// The tree's width in the Scene tab.
-const TREE: f32 = 250.0;
+const TREE: f32 = 260.0;
 /// The inspector's width in the Scene tab.
 const INSPECTOR: f32 = 300.0;
+/// The room the view needs; a smaller window scrolls it.
+const MIN: egui::Vec2 = egui::vec2(860.0, 480.0);
 
 /// The expert view's content, drawn in the file view's middle. With `threads`, pictures are
 /// drawn off the UI thread.
@@ -53,34 +58,35 @@ pub(super) fn expert(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bo
         return;
     };
     let models = open.models.iter().filter(|m| m.name != ALL_MODELS).count();
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(&name)
-                .family(FontFamily::Name(MEDIUM.into()))
-                .size(18.0),
-        );
-        ui.label(RichText::new(count(models, "model", "models")).color(p.on_surface_variant));
+    super::at_least(ui, "model-expert", MIN, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(&name)
+                    .family(FontFamily::Name(MEDIUM.into()))
+                    .size(18.0),
+            );
+            ui.label(RichText::new(count(models, "model", "models")).color(p.on_surface_variant));
+        });
+        let Some(open) = pane.open.as_mut() else {
+            return;
+        };
+        let tabs = Tab::ALL.map(|t| (t, t.label()));
+        if let Some(tab) = tab_bar(ui, &tabs, open.tab) {
+            open.tab = tab;
+        }
+        ui.add_space(6.0);
+        let tab = open.tab;
+        if tab != Tab::Curves {
+            // an arrow walk is read only where its list is: away from it, what plays keeps playing
+            open.player.walk = None;
+        }
+        match tab {
+            Tab::Scene => scene(ui, p, pane, &model, threads),
+            Tab::Materials => materials(ui, p, pane, &model, threads),
+            Tab::Curves => curves(ui, p, pane, threads),
+            Tab::File => file(ui, p, pane, &model, threads),
+        }
     });
-    ui.add_space(4.0);
-    let tabs = Tab::ALL.map(|t| (t, t.label()));
-    if let Some(tab) = tab_bar(ui, &tabs, open.tab) {
-        open.tab = tab;
-    }
-    ui.add_space(6.0);
-    ui.spacing_mut().slider_width = 150.0;
-    // the sliders' rail shows on the columns' background
-    ui.visuals_mut().widgets.inactive.bg_fill = p.outline_variant;
-    let tab = open.tab;
-    if tab != Tab::Curves {
-        // an arrow walk is read only where its list is: away from it, what plays keeps playing
-        open.player.walk = None;
-    }
-    match tab {
-        Tab::Scene => scene(ui, p, pane, &model, threads),
-        Tab::Materials => materials(ui, p, pane, &model, threads),
-        Tab::Curves => curves(ui, p, pane, threads),
-        Tab::File => file(ui, p, pane, &model, threads),
-    }
 }
 
 /// What the Scene tab asks for, done once it is drawn.
@@ -97,41 +103,35 @@ struct SceneAction {
 }
 
 fn scene(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads: bool) {
-    let height = ui.available_height() - 8.0;
+    let r = crate::look::of(ui).roles;
     let total = ui.available_width();
-    let gap = ui.spacing().item_spacing.x;
-    let (left, right) = (TREE.min(total * 0.22), INSPECTOR.min(total * 0.3));
-    let middle = (total - left - right - gap * 2.0).max(120.0);
+    let (left, right) = (TREE.min(total * 0.24), INSPECTOR.min(total * 0.28));
+    let middle = total - left - right - 2.0 * crate::look::SIZE.gap;
+    let cards = [
+        (r.surface_container_low, left),
+        (r.surface_container_lowest, middle),
+        (r.surface_container, 0.0),
+    ];
     let mut act = SceneAction::default();
-    ui.horizontal_top(|ui| {
-        let column = egui::Layout::top_down(egui::Align::Min);
-        ui.allocate_ui_with_layout(egui::vec2(left, height), column, |ui| {
-            ui.set_width(left);
-            egui::ScrollArea::vertical()
-                .id_salt("model-scene-tree")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if let Some(open) = pane.open.as_mut() {
-                        tree(ui, p, open, model, &mut act);
-                    }
-                });
-        });
-        ui.allocate_ui_with_layout(egui::vec2(middle, height), column, |ui| {
-            ui.set_width(middle);
-            ui.vertical(|ui| scene_middle(ui, p, pane, model, threads, height, middle, &mut act));
-        });
-        ui.allocate_ui_with_layout(egui::vec2(right, height), column, |ui| {
-            ui.set_width(right);
-            egui::ScrollArea::vertical()
-                .id_salt("model-inspector")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if let Some(open) = pane.open.as_mut() {
-                        inspector(ui, p, open, model);
-                    }
-                });
-        });
-    });
+    super::columns(
+        ui,
+        ui.available_height(),
+        cards,
+        |ui, column| match column {
+            0 => scroll(ui, "model-scene-tree", |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if let Some(open) = pane.open.as_mut() {
+                    tree(ui, p, open, model, &mut act);
+                }
+            }),
+            1 => scene_middle(ui, p, pane, model, threads, &mut act),
+            _ => scroll(ui, "model-inspector", |ui| {
+                if let Some(open) = pane.open.as_mut() {
+                    inspector(ui, p, open, model);
+                }
+            }),
+        },
+    );
     if let Some(i) = act.model {
         pane.select(i);
         return;
@@ -161,6 +161,17 @@ fn scene(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
     }
 }
 
+/// A card's content, which scrolls; its scroll bar lies beside the content.
+fn scroll(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width() - crate::theme::SCROLL_GUTTER);
+            add(ui);
+        });
+}
+
 /// A heading of the tree that folds, with its count.
 fn branch(ui: &mut Ui, id: &str, title: &str, n: usize, open: bool, body: impl FnOnce(&mut Ui)) {
     egui::CollapsingHeader::new(
@@ -174,10 +185,13 @@ fn branch(ui: &mut Ui, id: &str, title: &str, n: usize, open: bool, body: impl F
 /// The file's contents: models, meshes (which the game shows), materials, the skeleton by
 /// parent, textures, animations, shaders, lights and cameras.
 fn tree(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model, act: &mut SceneAction) {
+    let t = crate::look::of(ui);
     let joined = model.name == ALL_MODELS;
     branch(ui, "models", "Models", open.models.len(), true, |ui| {
         for (i, m) in open.models.iter().enumerate() {
-            if ui.selectable_label(i == open.selected, &m.name).clicked() && i != open.selected {
+            if widgets::dense_row(ui, &t, &m.name, None, i == open.selected).clicked()
+                && i != open.selected
+            {
                 act.model = Some(i);
             }
         }
@@ -246,15 +260,17 @@ fn tree(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model, act: &mut
                     text.push_str(", hidden in the view");
                 }
                 let chosen = open.chosen == Some(Part::Mesh(i));
-                if ui.selectable_label(chosen, text).clicked() {
+                if widgets::dense_row(ui, &t, &text, None, chosen).clicked() {
                     act.part = Some((!chosen).then_some(Part::Mesh(i)));
                 }
             });
         }
         if !open.edits.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                act.save = ui.add(filled(p, "Save to project")).clicked();
-                act.discard = ui.add(outlined(p, "Discard")).clicked();
+                act.save = ui
+                    .add(widgets::filled(&t, "Save to project").icon(Icon::Save))
+                    .clicked();
+                act.discard = ui.add(widgets::text(&t, "Discard")).clicked();
             });
         }
     });
@@ -267,8 +283,7 @@ fn tree(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model, act: &mut
         |ui| {
             for (i, m) in model.materials.iter().enumerate() {
                 let chosen = open.chosen == Some(Part::Material(i));
-                if ui
-                    .selectable_label(chosen, &m.name)
+                if widgets::dense_row(ui, &t, &m.name, None, chosen)
                     .on_hover_text(commas(material_line(m)))
                     .clicked()
                 {
@@ -305,10 +320,7 @@ fn tree(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model, act: &mut
         player.choices.len(),
         false,
         |ui| {
-            if ui
-                .selectable_label(player.chosen.is_none(), "Bind pose")
-                .clicked()
-            {
+            if widgets::dense_row(ui, &t, "Bind pose", None, player.chosen.is_none()).clicked() {
                 act.animation = Some(None);
             }
             for (i, c) in player.choices.iter().enumerate().take(LISTED) {
@@ -321,10 +333,7 @@ fn tree(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model, act: &mut
                         c.file.rsplit('/').next().unwrap_or(&c.file)
                     )
                 };
-                if ui
-                    .selectable_label(player.chosen == Some(i), text)
-                    .clicked()
-                {
+                if widgets::dense_row(ui, &t, &text, None, player.chosen == Some(i)).clicked() {
                     act.animation = Some(Some(i));
                 }
             }
@@ -348,32 +357,23 @@ fn tree(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model, act: &mut
     let short = |f: &str| f.rsplit('/').next().unwrap_or(f).to_string();
     branch(ui, "lights", "Lights", open.light_sets.len(), false, |ui| {
         let current = open.file_light.as_ref().map(|(f, _)| f.as_str());
-        if ui
-            .selectable_label(current.is_none(), "The viewer's")
-            .clicked()
-        {
+        if widgets::dense_row(ui, &t, "The viewer's", None, current.is_none()).clicked() {
             act.lights = Some(None);
         }
         for (i, set) in open.light_sets.iter().enumerate().take(LISTED) {
             let on = current == Some(set.file.as_str());
-            if ui.selectable_label(on, short(&set.file)).clicked() {
+            if widgets::dense_row(ui, &t, &short(&set.file), None, on).clicked() {
                 act.lights = Some(Some(i));
             }
         }
     });
     branch(ui, "cameras", "Cameras", open.cameras.len(), false, |ui| {
-        if ui
-            .selectable_label(open.file_camera.is_none(), "Free")
-            .clicked()
-        {
+        if widgets::dense_row(ui, &t, "Free", None, open.file_camera.is_none()).clicked() {
             act.camera = Some(None);
         }
         for (i, c) in open.cameras.iter().enumerate().take(LISTED) {
             let text = format!("{}, {}", c.name, short(&c.file));
-            if ui
-                .selectable_label(open.file_camera == Some(i), text)
-                .clicked()
-            {
+            if widgets::dense_row(ui, &t, &text, None, open.file_camera == Some(i)).clicked() {
                 act.camera = Some(Some(i));
             }
         }
@@ -454,9 +454,9 @@ fn bone_line(
 }
 
 fn bone_button(ui: &mut Ui, open: &OpenModel, model: &Model, i: usize, act: &mut SceneAction) {
+    let t = crate::look::of(ui);
     let chosen = open.chosen == Some(Part::Bone(i));
-    if ui
-        .selectable_label(chosen, &model.bones[i].name)
+    if widgets::dense_row(ui, &t, &model.bones[i].name, None, chosen)
         .on_hover_text("Show this bone's values and mark it in the view")
         .clicked()
     {
@@ -484,6 +484,7 @@ pub(super) fn flags_hex(flags: u32) -> String {
 
 /// The chosen part's values.
 fn inspector(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
+    let t = crate::look::of(ui);
     let joined = model.name == ALL_MODELS;
     match open.chosen {
         Some(Part::Bone(b)) if b < model.bones.len() => {
@@ -600,14 +601,14 @@ fn inspector(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
             ui.horizontal_wrapped(|ui| {
                 if model.meshes.len() > 1
                     && ui
-                        .add(outlined(p, "Only this"))
+                        .add(widgets::chip(&t, "Only this"))
                         .on_hover_text("Show only this mesh in the view")
                         .clicked()
                 {
                     open.settings.hidden = (0..model.meshes.len()).filter(|&i| i != m).collect();
                 }
                 if ui
-                    .add(outlined(p, "Every mesh"))
+                    .add(widgets::chip(&t, "Every mesh"))
                     .on_hover_text("Show every mesh in the view")
                     .clicked()
                 {
@@ -640,7 +641,7 @@ fn inspector(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
             );
             ui.add_space(6.0);
             if ui
-                .add(outlined(p, "Open in Materials"))
+                .add(widgets::chip(&t, "Open in Materials"))
                 .on_hover_text("Its maps, colours and texture transforms")
                 .clicked()
             {
@@ -659,61 +660,58 @@ fn inspector(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
 }
 
 /// The toolbar, the switches, the view, its facts and the view settings folded out under it.
-#[allow(clippy::too_many_arguments)]
 fn scene_middle(
     ui: &mut Ui,
     p: &Palette,
     pane: &mut ModelPane,
     model: &Model,
     threads: bool,
-    height: f32,
-    width: f32,
     act: &mut SceneAction,
 ) {
-    let top = ui.cursor().top();
-    toolbar(ui, p, pane, width);
+    let t = crate::look::of(ui);
+    toolbar(ui, p, pane);
     if let Some(open) = pane.open.as_mut() {
-        switches(ui, p, open);
+        switches(ui, open);
     }
     let Some(open) = pane.open.as_ref() else {
         return;
     };
     let unfolded = open.view_settings;
     // the facts, the status and the fold's button under the view
-    let below = 32.0 + 30.0 + if open.status.is_some() { 30.0 } else { 0.0 };
-    let left = (height - (ui.cursor().top() - top) - below).max(80.0);
-    let view_height = if unfolded {
+    let below = 40.0 + if open.status.is_some() { 28.0 } else { 0.0 };
+    let left = (ui.available_height() - below).max(80.0);
+    let height = if unfolded {
         (left * 0.5).max(80.0)
     } else {
         left
     };
-    view(ui, p, pane, threads, view_height);
+    view(ui, pane, threads, height);
     let Some(open) = pane.open.as_mut() else {
         return;
     };
-    ui.label(RichText::new(scene_facts(open, model)).color(p.on_surface_variant));
-    status_line(ui, p, &open.status);
-    let word = if unfolded {
-        "Close view settings"
+    let (word, icon) = if unfolded {
+        ("Close view settings", Icon::ArrowDropUp)
     } else {
-        "View settings"
+        ("View settings", Icon::ArrowDropDown)
     };
-    if ui
-        .add(outlined(p, word))
-        .on_hover_text(
-            "Shading, overlays, light, cameras, projection, texture filter and the picture",
-        )
-        .clicked()
-    {
-        open.view_settings = !unfolded;
-    }
+    ui.horizontal(|ui| {
+        if ui
+            .add(widgets::chip(&t, word).icon(icon))
+            .on_hover_text(
+                "Shading, overlays, light, cameras, projection, texture filter and the picture",
+            )
+            .clicked()
+        {
+            open.view_settings = !unfolded;
+        }
+        let facts = RichText::new(scene_facts(open, model)).color(p.on_surface_variant);
+        ui.add(egui::Label::new(facts).truncate());
+    });
+    status_line(ui, p, &open.status);
     if unfolded {
-        let room = (height - (ui.cursor().top() - top)).max(60.0);
-        egui::ScrollArea::vertical()
-            .id_salt("model-view-settings")
-            .max_height(room)
-            .auto_shrink([false, false])
-            .show(ui, |ui| view_settings(ui, p, open, model, act));
+        scroll(ui, "model-view-settings", |ui| {
+            view_settings(ui, p, open, model, act)
+        });
     }
 }
 
@@ -740,11 +738,13 @@ fn scene_facts(open: &OpenModel, model: &Model) -> String {
 }
 
 /// Shaded, Wire, Bones and Normals: on by a mark, not by colour alone.
-fn switches(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
+fn switches(ui: &mut Ui, open: &mut OpenModel) {
+    let t = crate::look::of(ui);
     let s = &mut open.settings;
     ui.horizontal_wrapped(|ui| {
         let shaded = s.shading != Shading::Wireframe;
-        if chip(ui, p, shaded, "Shaded")
+        if ui
+            .add(widgets::filter_chip(&t, "Shaded", shaded))
             .on_hover_text("The surfaces; off leaves only the wireframe")
             .clicked()
         {
@@ -755,20 +755,23 @@ fn switches(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
                 s.shading = open.shaded;
             }
         }
-        if chip(ui, p, s.wireframe, "Wire")
+        if ui
+            .add(widgets::filter_chip(&t, "Wire", s.wireframe))
             .on_hover_text("The wireframe over the model")
             .clicked()
         {
             s.wireframe = !s.wireframe;
         }
-        if chip(ui, p, s.skeleton, "Bones")
+        if ui
+            .add(widgets::filter_chip(&t, "Bones", s.skeleton))
             .on_hover_text("The skeleton over the model")
             .clicked()
         {
             s.skeleton = !s.skeleton;
             open.skeleton_by_focus = false;
         }
-        if chip(ui, p, s.normals, "Normals")
+        if ui
+            .add(widgets::filter_chip(&t, "Normals", s.normals))
             .on_hover_text("Each vertex's normal as a short line")
             .clicked()
         {
@@ -786,10 +789,11 @@ fn view_settings(
     model: &Model,
     act: &mut SceneAction,
 ) {
+    let t = crate::look::of(ui);
     group(ui, "Meshes in view");
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add(outlined(p, "Show every mesh"))
+            .add(widgets::chip(&t, "Show every mesh"))
             .on_hover_text("Bring back the meshes hidden in the view")
             .clicked()
         {
@@ -801,7 +805,7 @@ fn view_settings(
     if let Some(choice) = cameras_box(ui, open) {
         act.camera = Some(choice);
     }
-    view_tab(ui, p, open, model);
+    view_tab(ui, open, model);
     if let Some(choice) = light_tab(ui, p, open) {
         act.lights = Some(choice);
     }
@@ -809,6 +813,7 @@ fn view_settings(
 
 /// The file's cameras, or the free one; what was chosen, `Some(None)` for the free one.
 fn cameras_box(ui: &mut Ui, open: &OpenModel) -> Option<Option<usize>> {
+    let t = crate::look::of(ui);
     if open.cameras.is_empty() {
         return None;
     }
@@ -819,34 +824,30 @@ fn cameras_box(ui: &mut Ui, open: &OpenModel) -> Option<Option<usize>> {
         .and_then(|c| open.cameras.get(c))
         .map_or("Free", |c| c.name.as_str())
         .to_string();
-    ui.horizontal(|ui| {
+    super::editor::field_row(ui, |ui| {
         let label = ui.label("Camera");
-        egui::ComboBox::from_id_salt("model-camera")
-            .selected_text(shown)
-            .width(160.0)
-            .show_ui(ui, |ui| {
+        widgets::select(ui, &t, "model-camera", &shown, 160.0, |ui| {
+            if ui
+                .selectable_label(open.file_camera.is_none(), "Free")
+                .clicked()
+            {
+                choice = Some(None);
+            }
+            for (i, c) in open.cameras.iter().enumerate().take(LISTED) {
+                let text = format!(
+                    "{}, {}",
+                    c.name,
+                    c.file.rsplit('/').next().unwrap_or(&c.file)
+                );
                 if ui
-                    .selectable_label(open.file_camera.is_none(), "Free")
+                    .selectable_label(open.file_camera == Some(i), text)
                     .clicked()
                 {
-                    choice = Some(None);
+                    choice = Some(Some(i));
                 }
-                for (i, c) in open.cameras.iter().enumerate().take(LISTED) {
-                    let text = format!(
-                        "{}, {}",
-                        c.name,
-                        c.file.rsplit('/').next().unwrap_or(&c.file)
-                    );
-                    if ui
-                        .selectable_label(open.file_camera == Some(i), text)
-                        .clicked()
-                    {
-                        choice = Some(Some(i));
-                    }
-                }
-            })
-            .response
-            .labelled_by(label.id);
+            }
+        })
+        .labelled_by(label.id);
     });
     choice
 }
@@ -911,8 +912,9 @@ fn material_widths(total: f32, gap: f32) -> [f32; 3] {
 /// The model's materials on the left, the chosen one's combiner, colours, maps, lighting and
 /// drawing in the middle, the view pointed at it and the map chosen on the right.
 fn materials(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads: bool) {
-    let height = ui.available_height() - 8.0;
-    let [left, middle, right] = material_widths(ui.available_width(), ui.spacing().item_spacing.x);
+    let r = crate::look::of(ui).roles;
+    let height = ui.available_height();
+    let [left, middle, _] = material_widths(ui.available_width(), crate::look::SIZE.gap);
     let mut out = EditAction::default();
     let mut choose = None;
     // the material shown has its map on the right; the scene's choice stays as it is
@@ -926,42 +928,31 @@ fn materials(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, thre
             open.map_picture = None;
         }
     }
-    ui.horizontal_top(|ui| {
-        let column = egui::Layout::top_down(egui::Align::Min);
-        ui.allocate_ui_with_layout(egui::vec2(left, height), column, |ui| {
-            ui.set_width(left);
-            egui::ScrollArea::vertical()
-                .id_salt("model-material-list")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if let Some(open) = pane.open.as_ref() {
-                        choose = material_list(ui, p, open, model);
-                    }
-                });
-        });
-        ui.allocate_ui_with_layout(egui::vec2(middle, height), column, |ui| {
-            ui.set_width(middle);
-            egui::ScrollArea::vertical()
-                .id_salt("model-material")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if let Some(open) = pane.open.as_mut() {
-                        out = material_middle(ui, p, open, model);
-                    }
-                });
-        });
-        ui.allocate_ui_with_layout(egui::vec2(right, height), column, |ui| {
-            ui.set_width(right);
-            view(ui, p, pane, threads, (height * 0.45).max(120.0));
-            egui::ScrollArea::vertical()
-                .id_salt("model-material-map")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if let Some(open) = pane.open.as_mut() {
-                        map_picture(ui, p, open, model);
-                    }
-                });
-        });
+    let cards = [
+        (r.surface_container_low, left),
+        (r.surface_container_lowest, middle),
+        (r.surface_container, 0.0),
+    ];
+    super::columns(ui, height, cards, |ui, column| match column {
+        0 => scroll(ui, "model-material-list", |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if let Some(open) = pane.open.as_ref() {
+                choose = material_list(ui, p, open, model);
+            }
+        }),
+        1 => scroll(ui, "model-material", |ui| {
+            if let Some(open) = pane.open.as_mut() {
+                out = material_middle(ui, p, open, model);
+            }
+        }),
+        _ => {
+            view(ui, pane, threads, (ui.available_height() * 0.45).max(120.0));
+            scroll(ui, "model-material-map", |ui| {
+                if let Some(open) = pane.open.as_mut() {
+                    map_picture(ui, p, open, model);
+                }
+            });
+        }
     });
     if let Some(m) = choose
         && let Some(open) = pane.open.as_mut()
@@ -978,24 +969,21 @@ fn chosen_material(open: &OpenModel, model: &Model) -> Option<usize> {
 
 /// Each material with how many of its stages do something; the one clicked.
 fn material_list(ui: &mut Ui, p: &Palette, open: &OpenModel, model: &Model) -> Option<usize> {
+    let t = crate::look::of(ui);
     let mut choose = None;
     heading(ui, &format!("Materials of {}", model.name));
     let chosen = chosen_material(open, model);
     for (i, m) in model.materials.iter().enumerate() {
         let used = m.stages.iter().filter(|s| stage_does_something(s)).count();
-        ui.horizontal(|ui| {
-            if ui
-                .selectable_label(chosen == Some(i), &m.name)
-                .on_hover_text("Show this material and point the view at its meshes")
-                .clicked()
-            {
-                choose = Some(i);
-            }
-            ui.label(
-                RichText::new(count(used, "stage", "stages"))
-                    .small()
-                    .color(p.on_surface_variant),
-            );
+        let stages = count(used, "stage", "stages");
+        if widgets::dense_row(ui, &t, &m.name, None, chosen == Some(i))
+            .on_hover_text("Show this material and point the view at its meshes")
+            .clicked()
+        {
+            choose = Some(i);
+        }
+        ui.indent(("model-material-stages", i), |ui| {
+            ui.label(RichText::new(stages).small().color(p.on_surface_variant));
         });
     }
     choose
@@ -1242,37 +1230,43 @@ fn combiner_rows(m: &Material) -> Vec<[String; 6]> {
 }
 
 fn combiner_table(ui: &mut Ui, p: &Palette, m: &Material, rows: &[[String; 6]]) {
-    egui::Grid::new("model-combiner")
-        .num_columns(6)
-        .spacing([12.0, 4.0])
-        .striped(true)
+    // a narrow card scrolls the table sideways
+    egui::ScrollArea::horizontal()
+        .id_salt("model-combiner-scroll")
+        .auto_shrink([false, true])
         .show(ui, |ui| {
-            for head in [
-                "Stage",
-                "Source A",
-                "Source B",
-                "Source C",
-                "Colour op",
-                "Alpha op",
-            ] {
-                ui.label(RichText::new(head).color(p.on_surface_variant));
-            }
-            ui.end_row();
-            for (n, row) in rows.iter().enumerate() {
-                let idle = !stage_does_something(&m.stages[n]);
-                for (c, cell) in row.iter().enumerate() {
-                    let text = if idle {
-                        RichText::new(cell).color(p.on_surface_variant)
-                    } else {
-                        RichText::new(cell)
-                    };
-                    let response = ui.label(text);
-                    if c == 0 && !idle {
-                        response.on_hover_text(commas(stage_line(n, &m.stages[n])));
+            egui::Grid::new("model-combiner")
+                .num_columns(6)
+                .spacing([12.0, 4.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    for head in [
+                        "Stage",
+                        "Source A",
+                        "Source B",
+                        "Source C",
+                        "Colour op",
+                        "Alpha op",
+                    ] {
+                        ui.label(RichText::new(head).color(p.on_surface_variant));
                     }
-                }
-                ui.end_row();
-            }
+                    ui.end_row();
+                    for (n, row) in rows.iter().enumerate() {
+                        let idle = !stage_does_something(&m.stages[n]);
+                        for (c, cell) in row.iter().enumerate() {
+                            let text = if idle {
+                                RichText::new(cell).color(p.on_surface_variant)
+                            } else {
+                                RichText::new(cell)
+                            };
+                            let response = ui.label(text);
+                            if c == 0 && !idle {
+                                response.on_hover_text(commas(stage_line(n, &m.stages[n])));
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
         });
 }
 
@@ -1301,6 +1295,9 @@ fn parse_hex(text: &str, alpha: f32) -> Option<[f32; 4]> {
         if digits.len() == 8 { v(6)? } else { alpha },
     ])
 }
+
+/// The width of a colour's hex field.
+const HEX: f32 = 112.0;
 
 /// The material's colours, each a swatch with its hex beside it, both editable; `place` is the
 /// material's index, which keeps the hex typed apart from a material of the same name.
@@ -1339,7 +1336,8 @@ fn colours(ui: &mut Ui, place: usize, m: &Material, out: &mut EditAction) {
                 let response = ui.add(super::text_input(
                     egui::TextEdit::singleline(&mut text)
                         .font(egui::TextStyle::Monospace)
-                        .desired_width(90.0),
+                        .min_size(egui::vec2(HEX, 0.0))
+                        .desired_width(HEX),
                 ));
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, enabled, &name)
@@ -1384,6 +1382,7 @@ fn texture_maps(
     editable: bool,
     out: &mut EditAction,
 ) {
+    let t = crate::look::of(ui);
     let m = &model.materials[i];
     let missing = missing_textures(model, &open.textures);
     if m.maps.iter().all(Option::is_none) {
@@ -1398,11 +1397,8 @@ fn texture_maps(
         if !found {
             line.push_str(", not in the project");
         }
-        let mut text = RichText::new(line).small();
-        if !found {
-            text = text.color(p.warn);
-        }
-        let response = ui.selectable_label(selected, text);
+        let ink = (!found).then_some(p.warn);
+        let response = widgets::dense_row(ui, &t, &line, ink, selected);
         let response = if found {
             response.on_hover_text("Show this map with its UV layout")
         } else {
@@ -1561,17 +1557,12 @@ fn lighting(
 
 /// A table's line, its points from 0 to 1, drawn with 0 at the bottom and 1 at the top.
 fn plot(ui: &mut Ui, p: &Palette, line: &[[f32; 2]], name: &str) {
+    let t = crate::look::of(ui);
     let width = ui.available_width().clamp(120.0, 360.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 90.0), egui::Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Image, true, name));
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, p.container_low);
-    painter.rect_stroke(
-        rect,
-        4.0,
-        egui::Stroke::new(1.0, p.outline_variant),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect_filled(rect, t.radius.chip, p.container);
     let inner = rect.shrink(4.0);
     let middle = inner.center().y;
     painter.line_segment(
@@ -1601,6 +1592,7 @@ fn plot(ui: &mut Ui, p: &Palette, line: &[[f32; 2]], name: &str) {
 
 /// The map chosen in the middle with its UV layout, by channel.
 fn map_picture(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
+    let t = crate::look::of(ui);
     let Some((i, u)) = open.map else {
         return;
     };
@@ -1621,9 +1613,7 @@ fn map_picture(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
         (Channel::Blue, "B"),
         (Channel::Alpha, "A"),
     ];
-    if let Some(c) = segmented(ui, p, &channels, Some(open.channel)) {
-        open.channel = c;
-    }
+    widgets::segmented(ui, &t, &channels, &mut open.channel);
     let key = (i, u, open.channel);
     if open.map_picture.as_ref().is_none_or(|(_, k)| *k != key) {
         let image = open
@@ -1643,12 +1633,14 @@ fn map_picture(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
     }
     if let Some((handle, _)) = &open.map_picture {
         let size = handle.size_vec2();
-        let shown = size * (ui.available_width() / size.x).min(1.0);
-        ui.add(
-            egui::Image::new((handle.id(), size))
-                .fit_to_exact_size(shown)
-                .alt_text("The map with its UV layout"),
-        );
+        super::picture_well(ui, |ui, _| {
+            let shown = size * (ui.available_width() / size.x).min(1.0);
+            ui.add(
+                egui::Image::new((handle.id(), size))
+                    .fit_to_exact_size(shown)
+                    .alt_text("The map with its UV layout"),
+            );
+        });
     }
     if let Some(t) = open.textures.map.get(&map.texture) {
         let first = &t.levels[0];
@@ -1667,15 +1659,21 @@ fn map_picture(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
 
 /// Save to project, Discard and Restore original, and what the last did.
 fn save_row(ui: &mut Ui, p: &Palette, open: &OpenModel, out: &mut EditAction) {
+    let t = crate::look::of(ui);
     let unsaved = !open.edits.is_empty();
     ui.add_enabled_ui(open.pending.is_none(), |ui| {
         ui.horizontal_wrapped(|ui| {
             out.save = ui
-                .add_enabled(unsaved, filled(p, "Save to project"))
+                .add_enabled(
+                    unsaved,
+                    widgets::filled(&t, "Save to project").icon(Icon::Save),
+                )
                 .clicked();
-            out.discard = ui.add_enabled(unsaved, outlined(p, "Discard")).clicked();
+            out.discard = ui
+                .add_enabled(unsaved, widgets::text(&t, "Discard"))
+                .clicked();
             out.restore = ui
-                .add(outlined(p, "Restore original"))
+                .add(widgets::text(&t, "Restore original").icon(Icon::History))
                 .on_hover_text(super::model::RESTORE_HOVER)
                 .clicked();
         })
@@ -1695,74 +1693,71 @@ const CURVES: f32 = 220.0;
 /// The animations and the tracks of the one playing on the left, the chosen tracks' curves and
 /// one track's keys in the middle, the animation's facts and the view at the frame on the right.
 fn curves(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool) {
-    let scroll = super::model::simple_keys(ui, pane);
+    let walked = super::model::simple_keys(ui, pane);
     if let Some(open) = pane.open.as_ref() {
         super::model::unsaved_line(ui, p, open);
     }
-    let height = ui.available_height() - 8.0;
+    let r = crate::look::of(ui).roles;
     let total = ui.available_width();
-    let gap = ui.spacing().item_spacing.x;
-    let left = TRACKS.min(total * 0.22);
+    let left = TRACKS.min(total * 0.24);
     let right = SIDE.min(total * 0.28);
-    let middle = (total - left - right - gap * 2.0).max(60.0);
+    let middle = total - left - right - 2.0 * crate::look::SIZE.gap;
     let mut choose = None;
     if let Some(open) = pane.open.as_mut() {
         fresh_curves(open);
     }
-    ui.horizontal_top(|ui| {
-        let column = egui::Layout::top_down(egui::Align::Min);
-        ui.allocate_ui_with_layout(egui::vec2(left, height), column, |ui| {
-            ui.set_width(left);
-            let Some(open) = pane.open.as_mut() else {
-                return;
-            };
-            ui.allocate_ui_with_layout(
-                egui::vec2(left, (height * 0.45).max(200.0)),
-                column,
-                |ui| {
-                    choose = super::model::animation_list(ui, p, open, scroll);
-                },
-            );
-            super::rule(ui);
-            egui::ScrollArea::vertical()
-                .id_salt("model-curve-tracks")
-                .auto_shrink([false, false])
-                .show(ui, |ui| track_tree(ui, p, open));
-        });
-        ui.allocate_ui_with_layout(egui::vec2(middle, height), column, |ui| {
-            ui.set_width(middle);
-            // the whole column scrolls in a short window; the keys scroll on their own
-            egui::ScrollArea::vertical()
-                .id_salt("model-curve-middle")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if let Some(open) = pane.open.as_mut() {
-                        curve_middle(ui, p, open);
-                    }
-                });
-        });
-        ui.allocate_ui_with_layout(egui::vec2(right, height), column, |ui| {
-            ui.set_width(right);
-            let Some(open) = pane.open.as_ref() else {
-                return;
-            };
-            animation_facts(ui, p, open);
-            ui.add_space(4.0);
-            super::not_yet(ui, "Edit keys: Not yet");
-            ui.add_space(8.0);
-            let frame = open.player.frame.floor() as usize;
-            let chosen = open.player.chosen.is_some();
-            let room = (ui.available_height() - 24.0).clamp(120.0, 420.0);
-            view(ui, p, pane, threads, room);
-            if chosen {
-                ui.label(
-                    RichText::new(format!("The view at frame {frame}"))
-                        .small()
-                        .color(p.on_surface_variant),
+    let cards = [
+        (r.surface_container_low, left),
+        (r.surface_container_lowest, middle),
+        (r.surface_container, 0.0),
+    ];
+    super::columns(
+        ui,
+        ui.available_height(),
+        cards,
+        |ui, column| match column {
+            0 => {
+                let Some(open) = pane.open.as_mut() else {
+                    return;
+                };
+                let size = egui::vec2(
+                    ui.available_width(),
+                    (ui.available_height() * 0.45).max(200.0),
                 );
+                let layout = egui::Layout::top_down(egui::Align::Min);
+                ui.allocate_ui_with_layout(size, layout, |ui| {
+                    choose = super::model::animation_list(ui, p, open, walked);
+                });
+                ui.add_space(8.0);
+                scroll(ui, "model-curve-tracks", |ui| track_tree(ui, p, open));
             }
-        });
-    });
+            // the whole column scrolls in a short window; the keys scroll on their own
+            1 => scroll(ui, "model-curve-middle", |ui| {
+                if let Some(open) = pane.open.as_mut() {
+                    curve_middle(ui, p, open);
+                }
+            }),
+            _ => scroll(ui, "model-curve-side", |ui| {
+                let Some(open) = pane.open.as_ref() else {
+                    return;
+                };
+                animation_facts(ui, p, open);
+                ui.add_space(4.0);
+                super::not_yet(ui, "Edit keys: Not yet");
+                ui.add_space(8.0);
+                let frame = open.player.frame.floor() as usize;
+                let chosen = open.player.chosen.is_some();
+                view(ui, pane, threads, 200.0);
+                if chosen {
+                    ui.label(
+                        RichText::new(format!("The view at frame {frame}"))
+                            .small()
+                            .color(p.on_surface_variant),
+                    );
+                }
+            }),
+        },
+    );
     if let Some(choice) = choose {
         pane.choose_animation(choice);
     }
@@ -1940,6 +1935,7 @@ fn track_tree(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
 
 /// The player, the chosen tracks' curves with the playhead, and one track's keys.
 fn curve_middle(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
+    let t = crate::look::of(ui);
     if open.player.chosen.is_none() {
         heading(ui, "Animation curves");
         ui.label(
@@ -1949,7 +1945,7 @@ fn curve_middle(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
         status_line(ui, p, &open.status);
         return;
     }
-    super::model::play_controls(ui, p, &mut open.player);
+    super::model::play_controls(ui, &mut open.player, true);
     let frame_line = format!(
         "Frame {} / {}",
         open.player.frame.floor() as usize,
@@ -1964,13 +1960,15 @@ fn curve_middle(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             if ui
-                .add(outlined(p, "Fit"))
+                .add(widgets::chip(&t, "Fit"))
                 .on_hover_text("Show the whole animation; scroll on the curves to zoom")
                 .clicked()
             {
                 curves.span = None;
             }
-            ui.label(RichText::new(frame_line).monospace());
+            // as high as the chips beside it
+            let line = egui::Label::new(RichText::new(frame_line).monospace());
+            ui.add_sized([110.0, t.size.chip], line);
             let room = ui.available_width();
             ui.allocate_ui_with_layout(
                 egui::vec2(room, 0.0),
@@ -1979,7 +1977,8 @@ fn curve_middle(ui: &mut Ui, p: &Palette, open: &mut OpenModel) {
                     ui.set_max_width(room);
                     for &n in &shown {
                         let on = curves.keys == Some(n);
-                        if chip(ui, p, on, &track_name(&tracks[n].1))
+                        if ui
+                            .add(widgets::filter_chip(&t, &track_name(&tracks[n].1), on))
                             .on_hover_text("List this track's keys")
                             .clicked()
                         {
@@ -2032,6 +2031,7 @@ fn plot_curves(
     tracks: &[(usize, Track)],
     lines: &[(usize, std::sync::Arc<Vec<f32>>)],
 ) {
+    let t = crate::look::of(ui);
     let frames = open.player.frames.max(1.0);
     let width = ui.available_width().max(120.0);
     let (rect, response) =
@@ -2070,7 +2070,7 @@ fn plot_curves(
     let label = format!("Curves of {}", names.join(", "));
     response.widget_info(|| egui::WidgetInfo::slider(true, playhead, &label));
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 8.0, p.container_lowest);
+    painter.rect_filled(rect, t.radius.card, p.container);
     for tick in 0..=10 {
         let x = inner.left() + inner.width() * tick as f32 / 10.0;
         painter.vline(x, rect.y_range(), egui::Stroke::new(1.0, p.outline_variant));
@@ -2466,10 +2466,9 @@ fn file(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads: 
     let Some(open) = pane.open.as_mut() else {
         return;
     };
-    egui::ScrollArea::vertical()
-        .id_salt("model-file")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    let fill = crate::look::of(ui).roles.surface_container_lowest;
+    super::tool_card(ui, fill, ui.available_size(), |ui| {
+        scroll(ui, "model-file", |ui| {
             ui.columns(2, |c| {
                 sections_table(&mut c[0], p, open);
                 again = header_facts(&mut c[1], p, open, model);
@@ -2494,6 +2493,7 @@ fn file(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads: 
             heading(ui, "Bytes, start of file");
             hex_lines(ui, &open.head, 16, 8);
         });
+    });
     if export {
         pane.export_model();
     }
@@ -2530,6 +2530,7 @@ fn sections_table(ui: &mut Ui, p: &Palette, open: &OpenModel) {
 
 /// What the model is made of; whether "Read again" was pressed.
 fn header_facts(ui: &mut Ui, p: &Palette, open: &OpenModel, model: &Model) -> bool {
+    let t = crate::look::of(ui);
     heading(ui, "Header");
     let vertices: usize = model.meshes.iter().map(|m| m.positions.len()).sum();
     let triangles: usize = model.meshes.iter().map(|m| m.triangles()).sum();
@@ -2574,7 +2575,7 @@ fn header_facts(ui: &mut Ui, p: &Palette, open: &OpenModel, model: &Model) -> bo
         }
     }
     ui.add_space(8.0);
-    ui.add(outlined(p, "Read again"))
+    ui.add(widgets::tonal(&t, "Read again").icon(Icon::Refresh))
         .on_hover_text("Read the file and its textures from disk: after editing a texture, say")
         .clicked()
 }
@@ -2608,6 +2609,7 @@ fn used_by(ui: &mut Ui, p: &Palette, open: &OpenModel) {
 
 /// A mesh from an editor: its options, the import shown before it is saved.
 fn mesh_import(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) -> EditAction {
+    let t = crate::look::of(ui);
     let mut out = EditAction::default();
     group(ui, "Mesh from an editor");
     if model.name == ALL_MODELS {
@@ -2625,8 +2627,10 @@ fn mesh_import(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) ->
         let can = !pending.report.done.is_empty()
             && (pending.report.refused.is_empty() || pending.without_refused);
         ui.horizontal_wrapped(|ui| {
-            out.save_import = ui.add_enabled(can, filled(p, "Save to project")).clicked();
-            out.drop_import = ui.add(outlined(p, "Let go")).clicked();
+            out.save_import = ui
+                .add_enabled(can, widgets::filled(&t, "Save to project").icon(Icon::Save))
+                .clicked();
+            out.drop_import = ui.add(widgets::text(&t, "Let go")).clicked();
         });
         status_line(ui, p, &open.status);
         return out;
@@ -2664,7 +2668,7 @@ fn mesh_import(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) ->
         o.flip_v = Some(flipped);
     }
     if ui
-        .add(outlined(p, "Import mesh…"))
+        .add(widgets::tonal(&t, "Import mesh…").icon(Icon::Upload))
         .on_hover_text("A glTF or GLB with this model's mesh and bone names: shown here before anything is saved")
         .clicked()
     {
@@ -2677,24 +2681,23 @@ fn mesh_import(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) ->
     out
 }
 
-/// The views, fitting, the turntable and saving a picture; the height it took.
-fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
-    let top = ui.cursor().top();
+/// The views, fitting, the turntable and saving a picture.
+fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane) {
+    let t = crate::look::of(ui);
     let mut save = None;
     let mut save_animation = None;
     let mut save_frames = None;
     let saving = pane.saving();
-    ui.set_max_width(width);
     transport(ui, p, pane);
     if let Some(open) = pane.open.as_mut() {
         ui.horizontal_wrapped(|ui| {
             for v in Viewpoint::ALL {
-                if ui.add(outlined(p, v.word())).clicked() {
+                if ui.add(widgets::chip(&t, v.word())).clicked() {
                     open.camera = open.camera.from(v);
                 }
             }
             if ui
-                .add(outlined(p, "Fit"))
+                .add(widgets::chip(&t, "Fit").icon(Icon::CenterFocusStrong))
                 .on_hover_text("Bring the whole model into view (double-click or F)")
                 .clicked()
             {
@@ -2709,10 +2712,10 @@ fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
                 open.turntable = spinning.then_some(0.6);
             }
             if let Some(speed) = open.turntable.as_mut() {
-                ui.add(egui::Slider::new(speed, -3.0..=3.0).text("Speed"));
+                slider(ui, "Speed", speed, -3.0..=3.0);
             }
             if ui
-                .add(outlined(p, "Save picture…"))
+                .add(widgets::chip(&t, "Save picture…"))
                 .on_hover_text("Write what is shown as a PNG, twice as large; with a transparent background when it is set")
                 .clicked()
             {
@@ -2724,7 +2727,7 @@ fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
             let movable =
                 (!open.player.animations.is_empty() || open.turntable.is_some()) && !saving;
             if ui
-                .add_enabled(movable, outlined(p, "Save animation…"))
+                .add_enabled(movable, widgets::chip(&t, "Save animation…"))
                 .on_hover_text("Write the animation, or a turn of the turntable, as an animated PNG")
                 .on_disabled_hover_text(if saving {
                     "One is being written"
@@ -2739,7 +2742,7 @@ fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
                     .save_file();
             }
             if ui
-                .add_enabled(movable, outlined(p, "Save frames…"))
+                .add_enabled(movable, widgets::chip(&t, "Save frames…"))
                 .on_hover_text("Write each frame as a PNG into a folder")
                 .clicked()
             {
@@ -2757,7 +2760,6 @@ fn toolbar(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, width: f32) -> f32 {
         pane.save_frames(&folder, (640, 480), true);
     }
     ui.add_space(4.0);
-    ui.cursor().top() - top
 }
 
 /// `new` on top of `edits`: one entry stays per thing changed.
@@ -2780,7 +2782,8 @@ fn merge_edits(edits: &mut Edits, new: Edits) {
     }
 }
 
-fn view_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
+fn view_tab(ui: &mut Ui, open: &mut OpenModel, model: &Model) {
+    let t = crate::look::of(ui);
     let s = &mut open.settings;
     let mut shadings: Vec<(Shading, String)> = Shading::ALL
         .iter()
@@ -2854,8 +2857,7 @@ fn view_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
     group(ui, "Camera");
     let mut perspective = matches!(s.projection, Projection::Perspective(_));
     let choices = [(true, "Perspective"), (false, "Orthographic")];
-    if let Some(v) = segmented(ui, p, &choices, Some(perspective)) {
-        perspective = v;
+    if let Some(v) = widgets::segmented(ui, &t, &choices, &mut perspective) {
         s.projection = if v {
             Projection::Perspective(35.0)
         } else {
@@ -2863,7 +2865,7 @@ fn view_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
         };
     }
     if perspective && let Projection::Perspective(fov) = &mut s.projection {
-        ui.add(egui::Slider::new(fov, 5.0..=120.0).text("Field of view"));
+        slider(ui, "Field of view", fov, 5.0..=120.0);
     }
     group(ui, "Textures");
     combo(
@@ -2877,12 +2879,17 @@ fn view_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
             (Filter::Trilinear, "Trilinear"),
         ],
     );
-    ui.add(egui::Slider::new(&mut s.mip_bias, -2.0..=4.0).text("Mip bias"));
+    slider(ui, "Mip bias", &mut s.mip_bias, -2.0..=4.0);
     ui.checkbox(&mut s.apply_uv_transforms, "UV transforms of the material");
     group(ui, "Picture");
-    ui.add(egui::Slider::new(&mut s.antialias, 1..=4).text("Anti-aliasing"));
-    ui.add(egui::Slider::new(&mut s.exposure, 0.1..=3.0).text("Exposure"));
-    ui.add(egui::Slider::new(&mut s.gamma, 0.5..=2.5).text("Gamma"));
+    let mut samples = s.antialias as f32;
+    if slider_of(ui, "Anti-aliasing", &mut samples, 1.0..=4.0, |s| {
+        s.step(1.0)
+    }) {
+        s.antialias = samples.round() as usize;
+    }
+    slider(ui, "Exposure", &mut s.exposure, 0.1..=3.0);
+    slider(ui, "Gamma", &mut s.gamma, 0.5..=2.5);
     let mut solid = match s.background {
         Background::Solid(c) => c,
         _ => [0.5, 0.5, 0.5],
@@ -2908,7 +2915,7 @@ fn view_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
     }
     ui.add_space(10.0);
     if ui
-        .add(outlined(p, "Reset"))
+        .add(widgets::text(&t, "Reset"))
         .on_hover_text("Every view setting and the light as they were at the start")
         .clicked()
     {
@@ -2922,18 +2929,22 @@ fn view_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel, model: &Model) {
 
 /// The list of lights; what was chosen, `Some(None)` for the viewer's.
 fn lights_box(ui: &mut Ui, open: &OpenModel) -> Option<Option<usize>> {
+    let t = crate::look::of(ui);
     if open.light_sets.is_empty() {
         return None;
     }
     let current = open.file_light.as_ref().map(|(f, _)| f.clone());
     let short = |f: &str| f.rsplit('/').next().unwrap_or(f).to_string();
     let mut choice = None;
-    ui.horizontal(|ui| {
+    super::editor::field_row(ui, |ui| {
         let label = ui.label("Lights");
-        egui::ComboBox::from_id_salt("model-lights")
-            .selected_text(current.as_deref().map_or("The viewer's".to_string(), short))
-            .width(200.0)
-            .show_ui(ui, |ui| {
+        widgets::select(
+            ui,
+            &t,
+            "model-lights",
+            &current.as_deref().map_or("The viewer's".to_string(), short),
+            200.0,
+            |ui| {
                 if ui
                     .selectable_label(current.is_none(), "The viewer's")
                     .clicked()
@@ -2946,9 +2957,9 @@ fn lights_box(ui: &mut Ui, open: &OpenModel) -> Option<Option<usize>> {
                         choice = Some(Some(i));
                     }
                 }
-            })
-            .response
-            .labelled_by(label.id);
+            },
+        )
+        .labelled_by(label.id);
     });
     choice
 }
@@ -2962,11 +2973,11 @@ fn light_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> Option<Option<us
         .on_hover_text("Shape the light through the material's own tables, as the game does");
     ui.checkbox(&mut s.headlight, "From the camera");
     if !s.headlight {
-        ui.add(egui::Slider::new(&mut s.light_yaw, -3.2..=3.2).text("Direction"));
-        ui.add(egui::Slider::new(&mut s.light_pitch, -1.57..=1.57).text("Height"));
+        slider(ui, "Direction", &mut s.light_yaw, -3.2..=3.2);
+        slider(ui, "Height", &mut s.light_pitch, -1.57..=1.57);
     }
-    ui.add(egui::Slider::new(&mut s.light_strength, 0.0..=3.0).text("Strength"));
-    ui.add(egui::Slider::new(&mut s.ambient, 0.0..=2.0).text("Ambient"));
+    slider(ui, "Strength", &mut s.light_strength, 0.0..=3.0);
+    slider(ui, "Ambient", &mut s.ambient, 0.0..=2.0);
     ui.horizontal(|ui| {
         ui.label("Colour");
         ui.color_edit_button_rgb(&mut s.light_color);
@@ -2974,7 +2985,7 @@ fn light_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> Option<Option<us
     group(ui, "What reacts to it");
     ui.checkbox(&mut s.specular, "Highlights");
     if s.specular {
-        ui.add(egui::Slider::new(&mut s.highlight, 0.0..=1.5).text("Highlight strength"));
+        slider(ui, "Highlight strength", &mut s.highlight, 0.0..=1.5);
     }
     ui.checkbox(&mut s.normal_maps, "Normal maps");
     ui.checkbox(&mut s.environment_maps, "Reflections");
@@ -3015,6 +3026,7 @@ fn alpha_word(test: AlphaTest) -> String {
 
 /// The export's settings; whether Export was pressed.
 fn export_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> bool {
+    let t = crate::look::of(ui);
     let mut target = open.target.unwrap_or(Target::Blender);
     if target_box(ui, "model-expert-target", &mut target) {
         open.options = target.options();
@@ -3030,15 +3042,11 @@ fn export_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> bool {
         o.up = Up::Y;
     }
     ui.add_enabled_ui(!matches!(o.format, Format::Glb | Format::Gltf), |ui| {
-        if let Some(u) = segmented(ui, p, &choices, Some(o.up)) {
-            o.up = u;
-        }
+        widgets::segmented(ui, &t, &choices, &mut o.up);
     });
-    ui.add(
-        egui::Slider::new(&mut o.scale, 0.001..=1000.0)
-            .logarithmic(true)
-            .text("Scale"),
-    );
+    slider_of(ui, "Scale", &mut o.scale, 0.001..=1000.0, |s| {
+        s.logarithmic()
+    });
     ui.checkbox(&mut o.flip_v, "Flip V")
         .on_hover_text("For a tool that shows the textures upside down");
     group(ui, "What goes in");
@@ -3108,7 +3116,7 @@ fn export_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> bool {
     );
     ui.add_space(8.0);
     let label = ui.label("Folder");
-    ui.add(super::text_input(
+    ui.add(super::tall_text_input(
         egui::TextEdit::singleline(&mut open.folder).desired_width(f32::INFINITY),
     ))
     .labelled_by(label.id);
@@ -3123,7 +3131,7 @@ fn export_tab(ui: &mut Ui, p: &Palette, open: &mut OpenModel) -> bool {
             .color(p.on_surface_variant),
         );
     }
-    ui.add(filled(p, "Export"))
+    ui.add(widgets::filled(&t, "Export").icon(Icon::Download))
         .on_hover_text("Meshes hidden in the view (Scene tab) stay out")
         .clicked()
 }
@@ -3182,6 +3190,72 @@ mod tests {
         };
         h.key_press_modifiers(m, egui::Key::Tab);
         h.run();
+    }
+
+    #[test]
+    fn the_expert_view_is_reached_whole_in_a_small_window() {
+        use super::super::layout::tests::reachable;
+        let f = fixture();
+        super::super::model::tests::with_model(&f);
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.open_files(Some(FILE.into()));
+        state.tick();
+        let small = egui::vec2(640.0, 420.0);
+        let mut h = super::super::tests::harness_sized(state, 0.25, small);
+        h.run_steps(4);
+        h.state_mut().model_panes[0].expert = true;
+        h.run_steps(6);
+        for label in ["View settings", "Save picture…"] {
+            assert!(reachable(&mut h, label), "{label}");
+            let at = h.get_by_label(label).rect();
+            assert!(at.right() <= 640.0, "{label} {at:?}");
+        }
+        h.get_by_label("View settings").focus();
+        h.run();
+        for size in [(1280.0, 800.0), (640.0, 420.0)] {
+            h.set_size(size.into());
+            h.run_steps(6);
+            let button = h.get_by_label("View settings");
+            assert!(button.accesskit_node().is_focused(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn the_view_settings_use_the_kit() {
+        use egui::accesskit::Role;
+        let f = fixture();
+        let mut h = scene(&f);
+        h.get_by_label("View settings").click();
+        h.run();
+        let exposure = h.get_by_role_and_label(Role::Slider, "Exposure").rect();
+        assert_eq!(exposure.height(), crate::look::SIZE.chip);
+        let shading = h.get_by_role_and_label(Role::ComboBox, "Shading").rect();
+        assert_eq!(shading.height(), crate::look::SIZE.button);
+        let chip = h.get_by_role_and_label(Role::Button, "Shaded").rect();
+        assert_eq!(chip.height(), crate::look::SIZE.chip);
+    }
+
+    #[test]
+    fn the_tree_rows_are_dense() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let f = fixture();
+            let mut h = scene(&f);
+            h.state_mut().theme = theme.into();
+            h.ctx.set_theme(theme);
+            h.run();
+            let name = {
+                let open = open(&h);
+                open.models[open.selected].materials[0].name.clone()
+            };
+            h.get_all_by_label(&name).next().unwrap().click();
+            h.run();
+            let row = h.get_all_by_label(&name).next().unwrap().rect();
+            assert_eq!(row.height(), crate::look::SIZE.tree_row);
+            let r = super::super::tests::roles_in(&h.ctx, theme);
+            let drawn = super::super::tests::painted_rects(&h.output().shapes);
+            assert!(drawn.contains(&(row, r.secondary_container)), "{theme:?}");
+        }
     }
 
     #[test]
@@ -4214,7 +4288,7 @@ mod tests {
         h.get_by_label("Edit keys: Not yet");
         // today's player stays here
         h.get_by_label("Play");
-        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Loop");
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Loop");
         h.get_by_label("Speed");
         h.get_by_label("Fit");
     }
@@ -4307,7 +4381,7 @@ mod tests {
         assert!(h.get_by_label("Fit").rect().left() > h.get_by_label("arm scale X").rect().right());
         let play = y("Play");
         let looping = h
-            .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Loop")
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Loop")
             .rect()
             .center()
             .y;
@@ -4565,86 +4639,43 @@ mod tests {
         assert!(!open(&h).player.running, "nor when it comes back");
     }
 
-    /// The Scene tab at 1440 × 900 dark, the arm bone chosen, to `$CITRUSTOOL_PNG_DIR` (needs a
-    /// GPU; run by hand with `-- --ignored`).
+    /// The four tabs in every look, the Scene tab with its settings folded out too, to
+    /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
     #[test]
     #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
-    fn renders_the_scene_tab() {
-        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
-        let f = fixture();
-        let path = f.dir.path().join("project").join(FILE);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, cgfx_model()).unwrap();
-        let mut state = state_at(&f, "project/");
-        state.theme = egui::ThemePreference::Dark;
-        state.sync_form();
-        state.open_files(Some(FILE.into()));
-        state.tick();
-        let mut h = egui_kittest::Harness::builder()
-            .with_size(egui::vec2(1440.0, 900.0))
-            .wgpu()
-            .with_accessibility_check(false)
-            .with_context_setup(|ctx| {
-                crate::theme::install_fonts(ctx, false);
-                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
-            })
-            .build_ui_state(
-                |ui, state: &mut crate::state::GuiState| super::super::draw(ui, state),
-                state,
-            );
-        h.run();
-        expert(&mut h);
-        h.get_by_label("arm").click_accesskit();
-        h.run();
-        h.render()
-            .unwrap()
-            .save(dir.join("stage7-model-scene.png"))
-            .unwrap();
-    }
-
-    #[test]
-    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
-    fn renders_the_curves_tab() {
+    fn renders_the_model_expert_tabs() {
         let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
         let f = fixture();
         let path = f.dir.path().join("project").join(FILE);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, citrustool_model::testing::cgfx_animated()).unwrap();
-        let mut state = state_at(&f, "project/");
-        state.theme = egui::ThemePreference::Dark;
-        state.sync_form();
-        state.open_files(Some(FILE.into()));
-        state.tick();
-        let mut h = egui_kittest::Harness::builder()
-            .with_size(egui::vec2(1440.0, 900.0))
-            .wgpu()
-            .with_accessibility_check(false)
-            .with_context_setup(|ctx| {
-                crate::theme::install_fonts(ctx, false);
-                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
-            })
-            .build_ui_state(
-                |ui, state: &mut crate::state::GuiState| super::super::draw(ui, state),
-                state,
-            );
-        h.run();
-        expert(&mut h);
-        h.get_by_label("Animation curves").click();
-        h.run();
-        super::super::model::tests::choose_wave(&mut h);
-        h.get_by_label("rotate Z").click();
-        h.run();
-        h.state_mut().model_panes[0]
-            .open
-            .as_mut()
-            .unwrap()
-            .player
-            .frame = 4.0;
-        h.run();
-        h.render()
-            .unwrap()
-            .save(dir.join("stage7-model-curves.png"))
-            .unwrap();
+        for (look, theme, seed, size) in super::super::tests::looks() {
+            let mut h = super::super::audio::tests::gpu_file(&f, FILE, (theme, seed, size));
+            h.state_mut().model_panes[0].expert = true;
+            h.run_steps(2);
+            h.state_mut().model_panes[0].choose_animation(Some(0));
+            for tab in Tab::ALL {
+                for settings in [false, true] {
+                    if settings && tab != Tab::Scene {
+                        continue;
+                    }
+                    {
+                        let open = h.state_mut().model_panes[0].open.as_mut().unwrap();
+                        open.tab = tab;
+                        open.view_settings = settings;
+                        open.player.frame = 4.0;
+                        open.choose_part((tab == Tab::Scene).then_some(Part::Bone(1)));
+                    }
+                    h.run_steps(5);
+                    let name = tab.label().replace(' ', "-").to_lowercase();
+                    let more = if settings { "-settings" } else { "" };
+                    h.render()
+                        .unwrap()
+                        .save(dir.join(format!("{look}model-expert-{name}{more}.png")))
+                        .unwrap();
+                }
+            }
+        }
     }
 
     /// The model file open in the expert's File tab.

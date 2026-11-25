@@ -58,6 +58,23 @@ struct Drawing {
     generation: u64,
 }
 
+/// The background the view draws for `settings`: its own, or `ground` for the renderer's, which
+/// exposure and gamma leave as it is.
+pub fn on_screen(
+    settings: &Settings,
+    ground: eframe::egui::Color32,
+) -> citrustool_model::render::Background {
+    use citrustool_model::render::Background;
+    match settings.background {
+        Background::Gradient => {
+            let [r, g, b, _] = ground.to_array();
+            let (gamma, exposure) = (settings.gamma.max(0.01), settings.exposure.max(0.01));
+            Background::Solid([r, g, b].map(|v| (f32::from(v) / 255.0).powf(gamma) / exposure))
+        }
+        own => own,
+    }
+}
+
 /// Draws pictures: the newest asked for wins, and at most one thread runs.
 #[derive(Default, Clone)]
 pub struct Painter {
@@ -1593,10 +1610,12 @@ impl ModelPane {
     }
 
     /// Asks for the picture of the camera and settings as they are, unless it is on its way.
-    /// While dragging, one sample per pixel keeps it quick.
+    /// While dragging, one sample per pixel keeps it quick. Where a saved picture has the
+    /// renderer's own background, the view has `ground`.
     pub fn ask_picture(
         &mut self,
         size: (usize, usize),
+        ground: eframe::egui::Color32,
         moving: bool,
         threads: bool,
         wake: Option<eframe::egui::Context>,
@@ -1609,6 +1628,7 @@ impl ModelPane {
         };
         let mut settings = open.settings.clone();
         settings.focus = open.view_focus(self.expert);
+        settings.background = on_screen(&settings, ground);
         if moving {
             settings.antialias = 1;
         }

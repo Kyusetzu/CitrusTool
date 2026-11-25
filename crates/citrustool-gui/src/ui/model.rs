@@ -5,11 +5,12 @@
 
 use eframe::egui::{self, Color32, FontFamily, RichText, Sense, TextureOptions, Ui};
 
-use super::editor::{action_head, card as card_frame, output_row, primary_button};
-use super::{filled, outlined, segmented};
+use super::editor::{action_head, card as card_frame, field_row, main_action, output_row};
+use crate::icons::Icon;
 use crate::model::{LISTED, ListLine, ModelPane, OpenModel, WALK_REST};
 use crate::state::{GuiState, Status};
 use crate::theme::{MEDIUM, Palette};
+use crate::widgets;
 use citrustool::front::model::facts;
 use citrustool::front::text::count;
 use citrustool_model::export::Target;
@@ -52,26 +53,26 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
             purpose.push_str(" models");
         }
         action_head(ui, p, "Models", &purpose);
-        egui::Grid::new("model-fields")
-            .num_columns(2)
-            .spacing([16.0, 10.0])
-            .show(ui, |ui| {
-                let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
-                run |= entered;
-                let label = ui.label("Only under");
-                ui.add(super::text_input(
-                    egui::TextEdit::singleline(&mut card.only).hint_text("Npc/ - empty for all"),
-                ))
+        super::card_fields(ui, "model-fields", |ui| {
+            let (_, entered) = output_row(ui, &mut card.output, &browse_dir, false);
+            run |= entered;
+            let label = ui.label("Only under");
+            ui.add(super::tall_text_input(
+                egui::TextEdit::singleline(&mut card.only)
+                    .hint_text("Npc/ - empty for all")
+                    .desired_width(f32::INFINITY),
+            ))
+            .labelled_by(label.id);
+            ui.end_row();
+            let label = ui.label("For");
+            target_select(ui, "model-card-target", &mut card.target)
+                .1
                 .labelled_by(label.id);
-                ui.end_row();
-                ui.label("");
-                target_box(ui, "model-card-target", &mut card.target);
-                ui.end_row();
-            });
+            ui.end_row();
+        });
         ui.add_space(10.0);
-        run |= primary_button(
+        run |= main_action(
             ui,
-            p,
             "Export",
             "Write every model into the folder",
             idle && !card.output.trim().is_empty(),
@@ -90,16 +91,25 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
     }
 }
 
+/// The target program of an export, and its label before it; whether it changed.
 pub(super) fn target_box(ui: &mut Ui, id: &str, target: &mut Target) -> bool {
+    field_row(ui, |ui| {
+        let label = ui.label("For");
+        let (changed, response) = target_select(ui, id, target);
+        response.labelled_by(label.id);
+        changed
+    })
+}
+
+fn target_select(ui: &mut Ui, id: &str, target: &mut Target) -> (bool, egui::Response) {
+    let t = crate::look::of(ui);
     let mut changed = false;
-    egui::ComboBox::new(id, "For")
-        .selected_text(target.word())
-        .show_ui(ui, |ui| {
-            for t in Target::ALL {
-                changed |= ui.selectable_value(target, t, t.word()).changed();
-            }
-        });
-    changed
+    let response = widgets::select(ui, &t, id, target.word(), 180.0, |ui| {
+        for t in Target::ALL {
+            changed |= ui.selectable_value(target, t, t.word()).changed();
+        }
+    });
+    (changed, response)
 }
 
 pub(super) fn status_line(ui: &mut Ui, p: &Palette, status: &Option<Status>) {
@@ -114,13 +124,7 @@ pub(super) fn status_line(ui: &mut Ui, p: &Palette, status: &Option<Status>) {
 
 /// The model turning under the mouse: a left drag turns it, a middle drag or Shift moves it, the
 /// wheel zooms, a double-click or F fits it back into view.
-pub(super) fn view(
-    ui: &mut Ui,
-    p: &Palette,
-    pane: &mut ModelPane,
-    threads: bool,
-    height: f32,
-) -> egui::Rect {
+pub(super) fn view(ui: &mut Ui, pane: &mut ModelPane, threads: bool, height: f32) -> egui::Rect {
     let width = ui.available_width().max(64.0);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, height.max(64.0)), Sense::click_and_drag());
@@ -182,7 +186,8 @@ pub(super) fn view(
             .request_repaint_after(std::time::Duration::from_millis(100));
     }
     let wake = threads.then(|| ui.ctx().clone());
-    pane.ask_picture(size, moving, threads, wake);
+    let dark = crate::look::picture_tokens(ui);
+    pane.ask_picture(size, dark.roles.surface, moving, threads, wake);
     let finished = pane.painter.take();
     let Some(open) = pane.open.as_mut() else {
         return rect;
@@ -210,10 +215,15 @@ pub(super) fn view(
         }
     }
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, egui::CornerRadius::same(8), p.container_lowest);
+    // the ground of pictures in both themes
+    painter.rect_filled(rect, dark.radius.card, dark.roles.surface);
     if let Some(handle) = &open.picture {
-        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-        painter.image(handle.id(), rect, uv, Color32::WHITE);
+        egui::Image::new((handle.id(), rect.size()))
+            .corner_radius(dark.radius.card)
+            .paint_at(ui, rect);
+    }
+    if response.has_focus() {
+        widgets::inner_focus_ring(ui, &dark, rect, dark.radius.card);
     }
     response.on_hover_text(
         "Drag to turn, Shift or middle drag to move, wheel to zoom, double-click or F to fit",
@@ -232,80 +242,95 @@ pub(super) fn transport(ui: &mut Ui, p: &Palette, pane: &mut ModelPane) {
     let mut chosen = None;
     let path = open.path.clone();
     let player = &mut open.player;
-    ui.horizontal_wrapped(|ui| {
+    let t = crate::look::of(ui);
+    field_row(ui, |ui| {
         let label = ui.label("Animation");
         let shown = player
             .chosen
             .and_then(|c| player.choices.get(c))
             .map_or("Bind pose", |c| c.name.as_str())
             .to_string();
-        egui::ComboBox::from_id_salt("model-animation")
-            .selected_text(shown)
-            .width(220.0)
-            .show_ui(ui, |ui| {
-                ui.add(super::text_input(
-                    egui::TextEdit::singleline(&mut player.filter)
-                        .hint_text("Filter")
-                        .desired_width(f32::INFINITY),
-                ));
+        let width = 220.0f32.min(ui.available_width() - 190.0).max(80.0);
+        widgets::select(ui, &t, "model-animation", &shown, width, |ui| {
+            ui.add(super::text_input(
+                egui::TextEdit::singleline(&mut player.filter)
+                    .hint_text("Filter")
+                    .desired_width(f32::INFINITY),
+            ));
+            if ui
+                .selectable_label(player.chosen.is_none(), "Bind pose")
+                .clicked()
+            {
+                chosen = Some(None);
+            }
+            let filter = player.filter.to_lowercase();
+            let found = player
+                .choices
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.name.to_lowercase().contains(&filter));
+            for (i, c) in found.take(LISTED) {
+                let from = c.file.rsplit('/').next().unwrap_or(&c.file);
+                let text = if c.file == path {
+                    c.name.clone()
+                } else {
+                    format!("{}, {from}", c.name)
+                };
                 if ui
-                    .selectable_label(player.chosen.is_none(), "Bind pose")
+                    .selectable_label(player.chosen == Some(i), text)
                     .clicked()
                 {
-                    chosen = Some(None);
+                    chosen = Some(Some(i));
                 }
-                let filter = player.filter.to_lowercase();
-                let found = player
-                    .choices
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.name.to_lowercase().contains(&filter));
-                for (i, c) in found.take(LISTED) {
-                    let from = c.file.rsplit('/').next().unwrap_or(&c.file);
-                    let text = if c.file == path {
-                        c.name.clone()
-                    } else {
-                        format!("{}, {from}", c.name)
-                    };
-                    if ui
-                        .selectable_label(player.chosen == Some(i), text)
-                        .clicked()
-                    {
-                        chosen = Some(Some(i));
-                    }
-                }
-            })
-            .response
-            .labelled_by(label.id);
+            }
+        })
+        .labelled_by(label.id);
         ui.label(
             RichText::new(count(player.choices.len(), "fits", "fit"))
                 .small()
                 .color(p.on_surface_variant),
         );
+        if player.chosen.is_some() {
+            speed_select(ui, player);
+        }
     });
     if player.chosen.is_some() {
-        play_controls(ui, p, player);
+        play_controls(ui, player, false);
     }
     if let Some(choice) = chosen {
         pane.choose_animation(choice);
     }
 }
 
-/// Play or pause, a frame back or on, the frame slider, the speed and Loop.
-pub(super) fn play_controls(ui: &mut Ui, p: &Palette, player: &mut crate::model::Player) {
+/// The speed an animation plays at, in a row.
+fn speed_select(ui: &mut Ui, player: &mut crate::model::Player) {
+    let size = egui::vec2(130.0, crate::look::SIZE.button);
+    // a sized child, so a row that wraps may
+    ui.allocate_ui(size, |ui| {
+        combo(
+            ui,
+            "Speed",
+            &mut player.speed,
+            &[(0.25, "0.25x"), (0.5, "0.5x"), (1.0, "1x"), (2.0, "2x")],
+        );
+    });
+}
+
+/// Play or pause, a frame back or on, the frame slider, the speed (with `speed`) and Loop.
+pub(super) fn play_controls(ui: &mut Ui, player: &mut crate::model::Player, speed: bool) {
+    let t = crate::look::of(ui);
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .add(outlined(p, if player.running { "Pause" } else { "Play" }))
-            .clicked()
-        {
-            if !player.running && player.frame >= player.frames {
-                player.frame = 0.0;
-            }
-            player.running = !player.running;
+        let play = if player.running {
+            widgets::tonal(&t, "Pause").icon(Icon::Pause)
+        } else {
+            widgets::tonal(&t, "Play").icon(Icon::PlayArrow)
+        };
+        if ui.add(play).clicked() {
+            toggle_play(player);
         }
         let whole = player.frame.floor();
         if ui
-            .add(outlined(p, "<"))
+            .add(widgets::icon_button(&t, Icon::ChevronLeft, "<"))
             .on_hover_text("One frame back")
             .clicked()
         {
@@ -313,7 +338,7 @@ pub(super) fn play_controls(ui: &mut Ui, p: &Palette, player: &mut crate::model:
             player.frame = (whole - 1.0).max(0.0);
         }
         if ui
-            .add(outlined(p, ">"))
+            .add(widgets::icon_button(&t, Icon::ChevronRight, ">"))
             .on_hover_text("One frame on")
             .clicked()
         {
@@ -321,21 +346,63 @@ pub(super) fn play_controls(ui: &mut Ui, p: &Palette, player: &mut crate::model:
             player.frame = (whole + 1.0).min(player.frames);
         }
         let frames = player.frames;
-        if ui
-            .add(egui::Slider::new(&mut player.frame, 0.0..=frames).text("Frame"))
-            .changed()
-        {
+        if slider(ui, "Frame", &mut player.frame, 0.0..=frames) {
             player.running = false;
         }
-        combo(
-            ui,
-            "Speed",
-            &mut player.speed,
-            &[(0.25, "0.25x"), (0.5, "0.5x"), (1.0, "1x"), (2.0, "2x")],
-        );
-        ui.checkbox(&mut player.looping, "Loop");
+        if speed {
+            speed_select(ui, player);
+        }
+        if ui
+            .add(widgets::filter_chip(&t, "Loop", player.looping))
+            .clicked()
+        {
+            player.looping = !player.looping;
+        }
     });
 }
+
+/// A slider with its name before it and its number after it, in a row that may wrap; whether it
+/// moved.
+pub(super) fn slider(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> bool {
+    slider_of(ui, label, value, range, |s| s)
+}
+
+/// [`slider`] with the options `with` gives it.
+pub(super) fn slider_of(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    with: impl for<'t> FnOnce(widgets::Slider<'t>) -> widgets::Slider<'t>,
+) -> bool {
+    let t = crate::look::of(ui);
+    let name = widgets::one_line(
+        ui.painter(),
+        label,
+        egui::TextStyle::Body.resolve(ui.style()),
+        f32::INFINITY,
+    );
+    let size = egui::vec2(name.size().x + RAIL + 76.0, t.size.chip);
+    ui.allocate_ui(size, |ui| {
+        ui.horizontal(|ui| {
+            let name = ui.label(label);
+            with(widgets::Slider::new(&t, range, label).width(RAIL).dense())
+                .show_with_value(ui, value)
+                .labelled_by(name.id)
+                .changed()
+        })
+        .inner
+    })
+    .inner
+}
+
+/// A [`slider`]'s track.
+const RAIL: f32 = 100.0;
 
 pub(super) fn bytes(pixels: &[[u8; 4]]) -> &[u8] {
     pixels.as_flattened()
@@ -366,9 +433,7 @@ pub(super) fn support_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path:
     };
     if support.shaders > 0 {
         let tabs = [(false, "Contents"), (true, "Shader")];
-        if let Some(choice) = segmented(ui, p, &tabs, Some(state.shader_tab)) {
-            state.shader_tab = choice;
-        }
+        widgets::segmented(ui, &crate::look::of(ui), &tabs, &mut state.shader_tab);
         ui.add_space(4.0);
         if state.shader_tab {
             return shader_pane(ui, p, state, path);
@@ -392,6 +457,7 @@ pub(super) fn support_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path:
         .id_salt(("support", path))
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            let fill = crate::look::of(ui).roles.surface_container_lowest;
             for (title, names) in [
                 ("Animations", &support.animations),
                 ("Light tables", &support.light_tables),
@@ -401,15 +467,22 @@ pub(super) fn support_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path:
                 if names.is_empty() {
                     continue;
                 }
-                ui.add_space(4.0);
-                ui.label(RichText::new(title).family(FontFamily::Name(MEDIUM.into())));
-                for name in names {
-                    ui.label(name);
-                }
+                super::section_card(ui, fill, |ui| {
+                    ui.label(RichText::new(title).family(FontFamily::Name(MEDIUM.into())));
+                    for name in names {
+                        ui.label(name);
+                    }
+                });
+                ui.add_space(6.0);
             }
         });
     true
 }
+
+/// The room the shader needs; a smaller window scrolls it.
+const SHADER: egui::Vec2 = egui::vec2(300.0, 320.0);
+/// The room the emitters need.
+const EMITTERS: egui::Vec2 = egui::vec2(300.0, 420.0);
 
 /// The shader in the Files view: its text to read and change.
 pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -> bool {
@@ -444,59 +517,83 @@ pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: 
     let Some(open) = state.shader.as_mut() else {
         return true;
     };
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(path.rsplit('/').next().unwrap_or(path))
-                .family(FontFamily::Name(MEDIUM.into())),
-        );
-        ui.label(
-            RichText::new(format!("Shader {} of {}", open.program + 1, open.programs))
-                .color(p.on_surface_variant),
-        );
-    });
-    if open.programs > 1 {
-        let mut program = open.program;
-        egui::ComboBox::new(("shader-program", path), "Which shader")
-            .selected_text(format!("{}", program + 1))
-            .show_ui(ui, |ui| {
-                for i in 0..open.programs {
-                    ui.selectable_value(&mut program, i, format!("{}", i + 1));
-                }
-            });
-        if program != open.program {
-            program_choice = Some(program);
-        }
-    }
-    ui.label(
-        RichText::new("It keeps its length. A wrong value can crash the game: only a run shows.")
-            .color(p.on_surface_variant),
-    );
-    let height = (ui.available_height() - 90.0).max(120.0);
-    egui::ScrollArea::vertical()
-        .id_salt(("shader-text", path))
-        .max_height(height)
-        .show(ui, |ui| {
-            let name = ui.label("The program");
-            ui.add(super::text_input(
-                egui::TextEdit::multiline(&mut open.text)
-                    .code_editor()
-                    .desired_width(f32::INFINITY),
-            ))
-            .labelled_by(name.id);
-        });
-    let unsaved = open.unsaved();
+    let t = crate::look::of(ui);
     let mut save = false;
     let mut restore = false;
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(unsaved, outlined(p, "Save to project"))
-            .on_hover_text("Assemble it and write it into the file; its original is kept")
-            .clicked()
-        {
-            save = true;
+    super::at_least(ui, "shader-pane", SHADER, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(path.rsplit('/').next().unwrap_or(path))
+                    .family(FontFamily::Name(MEDIUM.into())),
+            );
+            ui.label(
+                RichText::new(format!("Shader {} of {}", open.program + 1, open.programs))
+                    .color(p.on_surface_variant),
+            );
+        });
+        if open.programs > 1 {
+            let mut program = open.program;
+            field_row(ui, |ui| {
+                let label = ui.label("Which shader");
+                let shown = format!("{}", program + 1);
+                widgets::select(ui, &t, "shader-program", &shown, 80.0, |ui| {
+                    for i in 0..open.programs {
+                        ui.selectable_value(&mut program, i, format!("{}", i + 1));
+                    }
+                })
+                .labelled_by(label.id);
+            });
+            if program != open.program {
+                program_choice = Some(program);
+            }
         }
-        if ui.add(outlined(p, "Restore original")).clicked() {
-            restore = true;
+        widgets::info_card(
+            ui,
+            &t,
+            "It keeps its length. A wrong value can crash the game: only a run shows.",
+        );
+        ui.add_space(4.0);
+        // the buttons, and the line of what they did
+        let height = (ui.available_height() - 104.0).max(80.0);
+        super::section_card(ui, t.roles.surface_container_lowest, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("shader-text", path))
+                .max_height(height)
+                .show(ui, |ui| {
+                    let name = ui.label("The program");
+                    ui.add(super::text_input(
+                        egui::TextEdit::multiline(&mut open.text)
+                            .code_editor()
+                            .desired_width(f32::INFINITY),
+                    ))
+                    .labelled_by(name.id);
+                });
+        });
+        let unsaved = open.unsaved();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    unsaved,
+                    widgets::filled(&t, "Save to project").icon(Icon::Save),
+                )
+                .on_hover_text("Assemble it and write it into the file; its original is kept")
+                .clicked()
+            {
+                save = true;
+            }
+            if ui
+                .add(widgets::text(&t, "Restore original").icon(Icon::History))
+                .clicked()
+            {
+                restore = true;
+            }
+        });
+        if let Some(status) = &open.status {
+            let (line, tone) = match status {
+                Status::Info(line) => (line, p.on_surface_variant),
+                Status::Error(line) => (line, p.warn),
+            };
+            ui.add(egui::Label::new(RichText::new(line).color(tone)).wrap());
         }
     });
     if save {
@@ -517,15 +614,6 @@ pub(super) fn shader_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: 
             new.status = Some(status);
             *open = new;
         }
-    }
-    match &open.status {
-        Some(Status::Info(line)) => {
-            ui.label(RichText::new(line).color(p.on_surface_variant));
-        }
-        Some(Status::Error(line)) => {
-            ui.label(RichText::new(line).color(p.warn));
-        }
-        None => {}
     }
     if let Some(program) = program_choice
         && let Ok(mut new) = crate::model::OpenShader::open(&models, path, program)
@@ -593,6 +681,22 @@ pub(super) fn emitters_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path
     let Some(open) = state.emitters.as_mut() else {
         return true;
     };
+    let t = crate::look::of(ui);
+    super::at_least(ui, "emitters-pane", EMITTERS, |ui| {
+        emitters_of(ui, p, &t, open, &textures, path);
+    });
+    true
+}
+
+/// The list of emitters, and the chosen one's image and words.
+fn emitters_of(
+    ui: &mut Ui,
+    p: &Palette,
+    t: &crate::look::Tokens,
+    open: &mut crate::model::OpenEmitters,
+    textures: &citrustool_texture::project::TextureProject,
+    path: &str,
+) {
     ui.label(
         RichText::new(format!("{} emitters", open.list.len()))
             .family(FontFamily::Name(MEDIUM.into())),
@@ -603,16 +707,17 @@ pub(super) fn emitters_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path
         .max_height(140.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
             for (i, (e, _)) in open.list.iter().enumerate() {
                 let text = format!("{}/{}", e.set, e.name);
-                if ui.selectable_label(chosen == i, text).clicked() {
+                if widgets::dense_row(ui, t, &text, None, chosen == i).clicked() {
                     chosen = i;
                 }
             }
         });
     open.chosen = chosen;
     let Some((e, words)) = open.list.get(open.chosen).cloned() else {
-        return true;
+        return;
     };
     if let Some(im) = e.image {
         ui.label(format!(
@@ -622,9 +727,10 @@ pub(super) fn emitters_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path
             im.format.name()
         ));
     }
-    ui.label(
-        RichText::new("What the words mean is not known. A wrong value can crash the game.")
-            .color(p.warn),
+    widgets::info_card(
+        ui,
+        t,
+        "What the words mean is not known. A wrong value can crash the game.",
     );
     let mut change = None;
     let mut pending = open.pending;
@@ -686,7 +792,6 @@ pub(super) fn emitters_pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path
         }
         None => {}
     }
-    true
 }
 
 /// The simple view beside a model file: its animations on the left, in this file's and other
@@ -712,49 +817,59 @@ pub(super) fn pane(ui: &mut Ui, p: &Palette, state: &mut GuiState, path: &str) -
             .request_repaint_after(std::time::Duration::from_millis(60));
         return true;
     }
-    if has_textures {
-        let open = pane.open.as_mut();
-        if let Some(open) = open {
+    let textures = has_textures && pane.open.as_ref().is_some_and(|o| o.show_textures);
+    // what is above the view scrolls along, or it would leave a small window no room
+    let min = if textures { TEXTURES } else { MIN };
+    super::at_least(ui, "model-pane", min, |ui| {
+        let Some(pane) = state.model_pane() else {
+            return;
+        };
+        if has_textures && let Some(open) = pane.open.as_mut() {
             let choices = [(false, "3D"), (true, "Textures")];
-            if let Some(show) = segmented(ui, p, &choices, Some(open.show_textures)) {
-                open.show_textures = show;
-            }
+            widgets::segmented(ui, &crate::look::of(ui), &choices, &mut open.show_textures);
             ui.add_space(4.0);
             if open.show_textures {
-                return super::texture::pane(ui, p, state, path);
+                super::texture::pane(ui, p, state, path);
+                return;
             }
         }
+        model_columns(ui, p, pane, threads);
+    });
+    if !textures {
+        state.remember_model_view();
     }
+    true
+}
+
+/// The animations, and the model with how it plays and its saves.
+fn model_columns(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, threads: bool) {
     let Some(model) = pane
         .open
         .as_ref()
         .and_then(|o| o.models.get(o.selected).cloned())
     else {
-        return true;
+        return;
     };
     let scroll = simple_keys(ui, pane);
-    let height = ui.available_height();
-    let width = 220.0f32.min(ui.available_width() * 0.3);
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, height),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_width(width);
-                model_box(ui, pane);
-                if let Some(open) = pane.open.as_mut()
-                    && let Some(choice) = animation_list(ui, p, open, scroll)
-                {
-                    // the click plays its animation in this very frame
-                    pane.choose_animation(choice);
-                }
-            },
-        );
-        super::rule(ui);
-        ui.vertical(|ui| stage(ui, p, pane, &model, threads));
+    let r = crate::look::of(ui).roles;
+    let width = (ui.available_width() * 0.26).clamp(180.0, 260.0);
+    let cards = [
+        (r.surface_container_low, width),
+        (r.surface_container_lowest, 0.0),
+    ];
+    super::columns(ui, ui.available_height(), cards, |ui, column| {
+        if column == 1 {
+            stage(ui, p, pane, &model, threads);
+            return;
+        }
+        model_box(ui, pane);
+        if let Some(open) = pane.open.as_mut()
+            && let Some(choice) = animation_list(ui, p, open, scroll)
+        {
+            // the click plays its animation in this very frame
+            pane.choose_animation(choice);
+        }
     });
-    state.remember_model_view();
-    true
 }
 
 /// The simple view's keys while no control has the focus (a focused one takes its own): Space
@@ -843,11 +958,16 @@ fn toggle_play(player: &mut crate::model::Player) {
     player.running = !player.running;
 }
 
+/// The room the simple view needs; a smaller window scrolls it.
+const MIN: egui::Vec2 = egui::vec2(660.0, 400.0);
+/// The room its textures need.
+const TEXTURES: egui::Vec2 = egui::vec2(300.0, 300.0);
+
 /// The most animations before the list gets a filter.
 const UNFILTERED: usize = 12;
 
 /// The height of each line of the simple list, headings included.
-const LINE: f32 = 30.0;
+const LINE: f32 = crate::look::SIZE.tree_row;
 
 /// The list of animations, Still above its two groups, or why there is none; the line clicked
 /// (`Some(None)` for Still). Only the lines in view are built.
@@ -870,12 +990,14 @@ pub(super) fn animation_list(
     }
     ui.label(RichText::new("Animations").family(FontFamily::Name(MEDIUM.into())));
     if player.choices.len() > UNFILTERED {
-        ui.add(super::text_input(
+        ui.add(super::tall_text_input(
             egui::TextEdit::singleline(&mut player.filter)
                 .hint_text("Filter")
                 .desired_width(f32::INFINITY),
         ));
     }
+    let t = crate::look::of(ui);
+    ui.spacing_mut().item_spacing.y = 2.0;
     let lines = player.lines(&path);
     let mut clicked = None;
     let step = LINE + ui.spacing().item_spacing.y;
@@ -915,19 +1037,8 @@ pub(super) fn animation_list(
                 }
                 ListLine::Still => {
                     let selected = player.marked().is_none();
-                    let width = row.available_width();
                     let still = "Still (no animation)";
-                    let r = row.add(
-                        egui::Button::selectable(selected, still)
-                            // the empty right part keeps the words to the left, as below
-                            .right_text("")
-                            .truncate()
-                            .min_size(egui::vec2(width, LINE)),
-                    );
-                    // named by its words alone, without the empty right part
-                    r.widget_info(|| {
-                        egui::WidgetInfo::selected(egui::Role::Button, true, selected, still)
-                    });
+                    let r = widgets::dense_row(&mut row, &t, still, None, selected);
                     // a click chooses at once, also the line a walk rests on
                     let other = player.walk.is_some() || player.chosen.is_some();
                     if r.on_hover_text("The model without an animation").clicked() && other {
@@ -937,17 +1048,15 @@ pub(super) fn animation_list(
                 ListLine::Animation(i) => {
                     let c = &player.choices[i];
                     let seconds = c.frames / crate::model::FRAMES_PER_SECOND;
-                    let length = RichText::new(format!("{seconds:.1} s"))
-                        .monospace()
-                        .small()
-                        .color(p.on_surface_variant);
+                    let length = format!("{seconds:.1} s");
                     let selected = player.marked() == Some(i);
-                    let width = row.available_width();
-                    let mut r = row.add(
-                        egui::Button::selectable(selected, &c.name)
-                            .right_text(length)
-                            .truncate()
-                            .min_size(egui::vec2(width, LINE)),
+                    let mut r = widgets::dense_row_with(
+                        &mut row,
+                        &t,
+                        &c.name,
+                        Some(&length),
+                        None,
+                        selected,
                     );
                     if c.file != path {
                         r = r.on_hover_text(format!("From {}", c.file));
@@ -993,63 +1102,45 @@ fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
             super::model_expert::commas(facts(model)),
         ),
     };
-    let (changed, has_status) = (open.changed, open.status.is_some());
+    let changed = open.changed;
     let has_choices = !open.player.choices.is_empty();
+    let t = crate::look::of(ui);
     ui.horizontal(|ui| {
         ui.add(
-            egui::Label::new(
-                RichText::new(title)
-                    .family(FontFamily::Name(MEDIUM.into()))
-                    .size(26.0),
-            )
-            .truncate(),
+            egui::Label::new(RichText::new(title).font(t.type_scale.headline_small.font()))
+                .truncate(),
         );
         ui.add(egui::Label::new(RichText::new(line).color(p.on_surface_variant)).truncate());
     });
-    let unsaved = unsaved_line(ui, p, open);
-    ui.add_space(6.0);
-    let below = 46.0
-        + 40.0
-        + 3.0 * 14.0
-        + if unsaved { 22.0 } else { 0.0 }
-        + if changed { 40.0 } else { 0.0 }
-        + if has_status { 28.0 } else { 0.0 };
-    let height = (ui.available_height() - below).clamp(180.0, 900.0);
-    let rect = view(ui, p, pane, threads, height);
-    let at = rect.left_bottom() + egui::vec2(16.0, -12.0);
-    let font = egui::FontId::proportional(13.0);
-    let plate = pane.open.as_ref().and_then(|o| hint_plate(&o.settings));
-    if let Some(plate) = plate {
-        let galley = ui
-            .painter()
-            .layout_no_wrap(HINT_TEXT.into(), font.clone(), PICTURE_HINT);
-        let text = egui::Align2::LEFT_BOTTOM.anchor_size(at, galley.size());
-        ui.painter()
-            .rect_filled(text.expand2(egui::vec2(8.0, 4.0)), 8.0, plate);
+    unsaved_line(ui, p, open);
+    // what is drawn under the view keeps the room it took last time, measured
+    let room = egui::Id::unique("model-stage-below");
+    let below = ui.data(|d| d.get_temp::<f32>(room)).unwrap_or(BELOW);
+    let height = (ui.available_height() - below).max(VIEW);
+    let rect = view(ui, pane, threads, height);
+    let top = ui.cursor().top();
+    let dark = crate::look::picture_tokens(ui);
+    if let Some(open) = pane.open.as_mut() {
+        hint(ui, &dark, rect, &open.settings);
+        if info.is_some() {
+            playback(ui, &dark, rect, &mut open.player);
+        }
     }
-    ui.painter()
-        .text(at, egui::Align2::LEFT_BOTTOM, HINT_TEXT, font, PICTURE_HINT);
-    ui.add_space(8.0);
-    let Some(open) = pane.open.as_mut() else {
-        return;
-    };
-    if info.is_some() {
-        playback(ui, p, &mut open.player);
-    } else if has_choices {
+    if info.is_none() && has_choices {
         ui.label(
             RichText::new("Choose an animation on the left to play it.")
                 .color(p.on_surface_variant),
         );
     }
-    ui.add_space(8.0);
+    ui.add_space(4.0);
     let saving = pane.saving();
     let movable = info.is_some() && !saving;
     let (mut video, mut blender, mut restore) = (false, false, false);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         video = ui
             .add_enabled(
                 movable,
-                outlined(p, "Save as video (PNG)").min_size(egui::vec2(0.0, 40.0)),
+                widgets::tonal(&t, "Save as video (PNG)").icon(Icon::Movie),
             )
             .on_hover_text("Write the animation as an animated PNG at the view's size")
             .on_disabled_hover_text(if saving {
@@ -1064,20 +1155,23 @@ fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
             .map_or_else(String::new, |o| o.folder.clone());
         let animation = info.as_ref().map(|c| c.name.as_str());
         blender = ui
-            .add(filled(p, "Save for Blender (glTF)").min_size(egui::vec2(0.0, 40.0)))
+            .add(widgets::filled(&t, "Save for Blender (glTF)").icon(Icon::Download))
             .on_hover_text(blender_hover(animation, &folder))
             .clicked();
+        if changed {
+            restore = ui
+                .add(widgets::text(&t, "Restore original").icon(Icon::History))
+                .on_hover_text(RESTORE_HOVER)
+                .clicked();
+        }
     });
-    if changed {
-        ui.add_space(8.0);
-        restore = ui
-            .add(outlined(p, "Restore original"))
-            .on_hover_text(RESTORE_HOVER)
-            .clicked();
-    }
     if let Some(open) = pane.open.as_ref() {
-        ui.add_space(4.0);
         status_line(ui, p, &open.status);
+    }
+    let used = ui.cursor().top() - top;
+    if (used - below).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(room, used));
+        ui.ctx().request_repaint();
     }
     if video {
         let stem = info.as_ref().map_or("animation", |c| c.name.as_str());
@@ -1097,103 +1191,82 @@ fn stage(ui: &mut Ui, p: &Palette, pane: &mut ModelPane, model: &Model, threads:
     }
 }
 
-/// Play or pause, the frames as a bar to click or drag, "n / N", Loop and Slow.
-fn playback(ui: &mut Ui, p: &Palette, player: &mut crate::model::Player) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 14.0;
-        if crate::widgets::play_button(ui, &crate::look::of(ui), player.running, 48.0)
-            .on_hover_text(if player.running {
-                "Pause (Space)"
-            } else {
-                "Play (Space); Left and Right step a frame"
-            })
-            .clicked()
-        {
-            toggle_play(player);
-        }
-        let counter = format!(
-            "{} / {}",
-            player.frame.floor() as usize,
-            player.frames.round() as usize
-        );
-        let room = 230.0;
-        let width = (ui.available_width() - room).max(80.0);
-        frame_bar(ui, p, player, width);
-        ui.label(RichText::new(counter).monospace());
-        if chip(ui, p, player.looping, "Loop").clicked() {
-            player.looping = !player.looping;
-        }
-        let slow = player.speed == crate::model::SLOW;
-        if chip(ui, p, slow, "Slow")
-            .on_hover_text("A quarter of the speed")
-            .clicked()
-        {
-            player.speed = if slow { 1.0 } else { crate::model::SLOW };
-        }
-    });
-}
+/// The least the view is high, and what is kept under it before that was measured.
+const VIEW: f32 = 180.0;
+const BELOW: f32 = 56.0;
 
-/// A switch drawn as a pill: on shows by a check mark in front, tone and outline (not by
-/// colour alone); its name stays `text` either way.
-pub(super) fn chip(ui: &mut Ui, p: &Palette, on: bool, text: &str) -> egui::Response {
-    let (fill, stroke) = if on {
-        (p.container_highest, p.outline)
-    } else {
-        (Color32::TRANSPARENT, p.outline_variant)
-    };
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), font, p.on_surface);
-    let mark = if on { MARK } else { 0.0 };
-    let size = egui::vec2(galley.size().x + mark + 24.0, galley.size().y + 8.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, text));
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        egui::CornerRadius::same(255),
-        fill,
-        egui::Stroke::new(1.0, stroke),
-        egui::StrokeKind::Inside,
-    );
-    if let Some(layer) = crate::widgets::state_layer(
-        p.on_surface,
-        response.hovered(),
-        response.is_pointer_button_down_on(),
-    ) {
-        painter.rect_filled(rect, egui::CornerRadius::same(255), layer);
-    }
-    let left = rect.left() + 12.0;
-    if on {
-        let c = egui::pos2(left + 5.0, rect.center().y);
-        painter.line(
-            vec![
-                c + egui::vec2(-4.0, 0.0),
-                c + egui::vec2(-1.0, 3.0),
-                c + egui::vec2(5.0, -4.0),
-            ],
-            egui::Stroke::new(1.6, p.on_surface),
-        );
-    }
-    painter.galley(
-        egui::pos2(left + mark, rect.center().y - galley.size().y / 2.0),
-        galley,
-        p.on_surface,
-    );
-    if response.has_focus() {
-        painter.rect_stroke(
-            rect.expand(2.0),
-            egui::CornerRadius::same(255),
-            egui::Stroke::new(2.0, p.on_surface),
-            egui::StrokeKind::Outside,
-        );
-    }
-    response
-}
+/// The play bar's height, its gap to the view's edges and its corners.
+const BAR: f32 = 64.0;
+const BAR_GAP: f32 = 12.0;
+const BAR_CORNER: u8 = 20;
 
-/// The room the check mark of a switch that is on takes before its words.
-const MARK: f32 = 16.0;
+/// The dark bar over the foot of the `view`: play or pause, the frames as a slider, "n / N", Loop
+/// and Slow.
+fn playback(
+    ui: &mut Ui,
+    dark: &crate::look::Tokens,
+    view: egui::Rect,
+    player: &mut crate::model::Player,
+) {
+    let foot = view.bottom() - BAR_GAP;
+    let bar = egui::Rect::from_x_y_ranges(view.x_range().shrink(BAR_GAP), foot - BAR..=foot);
+    // a drag beside the bar's controls is not the view's; it takes no focus
+    ui.interact(
+        bar,
+        ui.scope_id().with("model-play-bar"),
+        Sense::CLICK | Sense::DRAG,
+    );
+    let fill = dark.roles.surface_container_highest.gamma_multiply(0.92);
+    ui.painter().rect_filled(bar, BAR_CORNER, fill);
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("model-play-bar")
+            .max_rect(bar.shrink(8.0))
+            .layout(layout),
+    );
+    let ui = &mut child;
+    ui.spacing_mut().item_spacing.x = 12.0;
+    if widgets::play_button(ui, dark, player.running, 48.0)
+        .on_hover_text(if player.running {
+            "Pause (Space)"
+        } else {
+            "Play (Space); Left and Right step a frame"
+        })
+        .clicked()
+    {
+        toggle_play(player);
+    }
+    let counter = format!(
+        "{} / {}",
+        player.frame.floor() as usize,
+        player.frames.round() as usize
+    );
+    let slow = player.speed == crate::model::SLOW;
+    let loop_chip = widgets::filter_chip(dark, "Loop", player.looping);
+    let slow_chip = widgets::filter_chip(dark, "Slow", slow);
+    let font = egui::FontId::monospace(dark.type_scale.body_medium.size);
+    let count = widgets::one_line(ui.painter(), &counter, font.clone(), f32::INFINITY);
+    let rest = loop_chip.width(ui) + slow_chip.width(ui) + count.size().x + 3.0 * 12.0;
+    // the handle's end stays inside the bar
+    let width = (ui.available_width() - rest - 4.0).max(60.0);
+    frame_bar(ui, dark, player, width);
+    ui.label(
+        RichText::new(counter)
+            .font(font)
+            .color(dark.roles.on_surface),
+    );
+    if ui.add(loop_chip).clicked() {
+        player.looping = !player.looping;
+    }
+    if ui
+        .add(slow_chip)
+        .on_hover_text("A quarter of the speed")
+        .clicked()
+    {
+        player.speed = if slow { 1.0 } else { crate::model::SLOW };
+    }
+}
 
 /// What Save for Blender writes, with the animation chosen if there is one.
 fn blender_hover(animation: Option<&str>, folder: &str) -> String {
@@ -1205,55 +1278,37 @@ fn blender_hover(animation: Option<&str>, folder: &str) -> String {
     }
 }
 
-/// The frame bar's steps: a tick at each tenth, both ends included.
+/// The frame slider's steps: a tick at each tenth, both ends included.
 const TICKS: usize = 10;
 
-/// The frames as a bar: what has played filled, the playhead a line; a click or drag goes there.
-fn frame_bar(ui: &mut Ui, p: &Palette, player: &mut crate::model::Player, width: f32) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 36.0), Sense::click_and_drag());
+/// The frames as a slider, a dot at each tick; moving it goes there and pauses.
+fn frame_bar(ui: &mut Ui, t: &crate::look::Tokens, player: &mut crate::model::Player, width: f32) {
     let frames = player.frames.max(1.0);
-    if (response.dragged() || response.clicked())
-        && let Some(at) = response.interact_pointer_pos()
-    {
-        let t = ((at.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+    let slider = widgets::Slider::new(t, 0.0..=frames, "Frame")
+        .step(1.0)
+        .width(width)
+        .dense();
+    let mut frame = player.frame;
+    let response = slider.show(ui, &mut frame);
+    if response.changed() {
         player.running = false;
-        player.frame = (t * frames).round();
+        player.frame = frame;
     }
-    let value = player.frame as f64;
-    response.widget_info(|| egui::WidgetInfo::slider(true, value, "Frame"));
-    let painter = ui.painter_at(rect.expand(4.0));
-    let corner = egui::CornerRadius::same(10);
-    painter.rect_filled(rect, corner, p.container_lowest);
+    let rect = response.rect;
+    let at = rect.left() + rect.width() * (player.frame / frames).clamp(0.0, 1.0);
     for tick in 0..=TICKS {
-        let x = rect.left() + rect.width() * tick as f32 / TICKS as f32;
-        let tone = if tick % 5 == 0 {
-            p.outline
-        } else {
-            p.outline_variant
-        };
-        painter.vline(x, rect.y_range(), egui::Stroke::new(1.0, tone));
+        let x = rect.left() + 4.0 + (rect.width() - 8.0) * tick as f32 / TICKS as f32;
+        // not on the handle and the gaps beside it
+        if (x - at).abs() > 9.0 {
+            let ink = if x < at {
+                t.roles.on_primary
+            } else {
+                t.roles.on_secondary_container
+            };
+            ui.painter()
+                .circle_filled(egui::pos2(x, rect.center().y), 2.0, ink);
+        }
     }
-    let t = (player.frame / frames).clamp(0.0, 1.0);
-    let x = rect.left() + rect.width() * t;
-    let played = egui::Rect::from_min_max(rect.min, egui::pos2(x, rect.bottom()));
-    painter.rect_filled(
-        played,
-        egui::CornerRadius {
-            nw: 10,
-            sw: 10,
-            ne: 0,
-            se: 0,
-        },
-        p.on_surface.gamma_multiply(0.10),
-    );
-    painter.rect_filled(
-        egui::Rect::from_center_size(
-            egui::pos2(x, rect.center().y),
-            egui::vec2(3.0, rect.height() + 8.0),
-        ),
-        egui::CornerRadius::same(2),
-        p.on_surface,
-    );
 }
 
 /// The choice of model, when the file has several.
@@ -1266,14 +1321,17 @@ pub(super) fn model_box(ui: &mut Ui, pane: &mut ModelPane) {
     }
     let names: Vec<String> = open.models.iter().map(|m| m.name.clone()).collect();
     let mut selected = open.selected;
-    ui.horizontal(|ui| {
-        egui::ComboBox::new("model-choice", "Model")
-            .selected_text(names.get(selected).cloned().unwrap_or_default())
-            .show_ui(ui, |ui| {
-                for (i, name) in names.iter().enumerate() {
-                    ui.selectable_value(&mut selected, i, name);
-                }
-            });
+    let t = crate::look::of(ui);
+    field_row(ui, |ui| {
+        let label = ui.label("Model");
+        let shown = names.get(selected).cloned().unwrap_or_default();
+        let width = ui.available_width().min(220.0);
+        widgets::select(ui, &t, "model-choice", &shown, width, |ui| {
+            for (i, name) in names.iter().enumerate() {
+                ui.selectable_value(&mut selected, i, name);
+            }
+        })
+        .labelled_by(label.id);
     });
     if selected != open.selected {
         pane.select(selected);
@@ -1295,35 +1353,69 @@ pub(super) fn combo<T: Copy + PartialEq>(
         .iter()
         .find(|(c, _)| c == value)
         .map_or("", |(_, w)| w);
-    egui::ComboBox::from_label(label)
-        .selected_text(shown)
-        .show_ui(ui, |ui| {
+    let t = crate::look::of(ui);
+    field_row(ui, |ui| {
+        let name = ui.label(label);
+        let width = ui.available_width().clamp(70.0, 180.0);
+        widgets::select(ui, &t, label, shown, width, |ui| {
             for (c, w) in choices {
                 ui.selectable_value(value, *c, *w);
             }
-        });
+        })
+        .labelled_by(name.id);
+    });
 }
 
-// Task 7: the hint moves onto the roles with the model view's N6 background.
-/// The hint over the model picture: a light grey in both themes, since the picture keeps its own
-/// dark gradient whatever the theme.
-const PICTURE_HINT: Color32 = Color32::from_rgb(0xA7, 0xAB, 0xB2);
-/// The words of that hint.
+/// The hint over the model picture.
 pub(super) const HINT_TEXT: &str = "Drag to turn, scroll to zoom";
 
 /// The side of the background probe `hint_plate` draws: wide enough for both checker shades.
 const HINT_PROBE: usize = 48;
 
+/// The hint at the top of the `view`, on a plate where the background drawn needs one.
+fn hint(
+    ui: &Ui,
+    dark: &crate::look::Tokens,
+    view: egui::Rect,
+    settings: &citrustool_model::render::Settings,
+) {
+    let ink = dark.roles.on_surface_variant;
+    let painter = ui.painter_at(view);
+    let size = dark.size.icon_small;
+    let galley = painter.layout_no_wrap(HINT_TEXT.into(), dark.type_scale.label_medium.font(), ink);
+    let icon = view.left_top() + egui::vec2(16.0 + size / 2.0, 16.0 + size / 2.0);
+    let text = icon + egui::vec2(size / 2.0 + 8.0, -galley.size().y / 2.0);
+    if let Some(plate) = hint_plate(settings, dark) {
+        let icon_rect = egui::Rect::from_center_size(icon, egui::Vec2::splat(size));
+        let all = icon_rect.union(egui::Rect::from_min_size(text, galley.size()));
+        painter.rect_filled(all.expand2(egui::vec2(8.0, 4.0)), dark.radius.chip, plate);
+    }
+    widgets::paint_icon(&painter, Icon::Rotation3d, false, icon, size, ink);
+    painter.galley(text, galley, ink);
+}
+
 /// The plate under the hint, if the picture's background needs one: none where the hint reads on
-/// every pixel of the background the renderer draws (the default gradient among them), else an
-/// opaque plate in the default gradient's darkest tone. A transparent background shows whatever
-/// lies behind, so it always gets one.
-fn hint_plate(settings: &citrustool_model::render::Settings) -> Option<Color32> {
-    let image = citrustool_model::render::background_image(settings, HINT_PROBE, HINT_PROBE);
+/// every pixel of the background the view draws (its own ground among them), else an opaque plate
+/// in that ground. What is transparent shows the ground.
+fn hint_plate(
+    settings: &citrustool_model::render::Settings,
+    dark: &crate::look::Tokens,
+) -> Option<Color32> {
+    let ground = dark.roles.surface;
+    let shown = citrustool_model::render::Settings {
+        background: crate::model::on_screen(settings, ground),
+        ..settings.clone()
+    };
+    let image = citrustool_model::render::background_image(&shown, HINT_PROBE, HINT_PROBE);
     let reads = image.pixels.iter().all(|&[r, g, b, a]| {
-        a == 255 && crate::look::contrast(PICTURE_HINT, Color32::from_rgb(r, g, b)) >= 4.5
+        let under = if a == 0 {
+            ground
+        } else {
+            Color32::from_rgb(r, g, b)
+        };
+        crate::look::contrast(dark.roles.on_surface_variant, under) >= 4.5
     });
-    (!reads).then_some(Color32::from_rgb(0x1F, 0x21, 0x29))
+    (!reads).then_some(ground)
 }
 
 #[cfg(test)]
@@ -1345,40 +1437,45 @@ pub(super) mod tests {
             Background::Checker,
             Background::Transparent,
         ];
-        let mut all = vec![];
-        for background in backgrounds {
-            for (exposure, gamma) in [(1.0, 1.0), (3.0, 1.0), (0.5, 1.0), (1.0, 2.5), (1.0, 0.5)] {
-                all.push(Settings {
-                    background,
-                    exposure,
-                    gamma,
-                    ..Settings::default()
-                });
-            }
-        }
-        assert_eq!(
-            super::hint_plate(&Settings::default()),
-            None,
-            "the default stays"
-        );
-        for settings in all {
-            let what = (settings.background, settings.exposure, settings.gamma);
-            // the renderer's own background, as `render` draws it
-            let image = background_image(&settings, super::HINT_PROBE, super::HINT_PROBE);
-            let reads = image.pixels.iter().all(|[r, g, b, a]| {
-                *a == 255
-                    && crate::look::contrast(
-                        super::PICTURE_HINT,
-                        eframe::egui::Color32::from_rgb(*r, *g, *b),
-                    ) >= 4.5
-            });
-            match super::hint_plate(&settings) {
-                None => assert!(reads, "{what:?}: the hint needs a plate"),
-                Some(plate) => {
-                    assert!(!reads, "{what:?}: a plate where the hint reads");
-                    assert_eq!(plate.a(), 255);
-                    let ratio = crate::look::contrast(super::PICTURE_HINT, plate);
-                    assert!(ratio >= 4.5, "hint on its plate is {ratio:.2}");
+        for (_, seed) in crate::scheme::SEEDS {
+            let dark = crate::look::tokens(seed, eframe::egui::Theme::Dark);
+            let (ink, ground) = (dark.roles.on_surface_variant, dark.roles.surface);
+            assert_eq!(
+                super::hint_plate(&Settings::default(), &dark),
+                None,
+                "the default stays"
+            );
+            for background in backgrounds {
+                for (exposure, gamma) in
+                    [(1.0, 1.0), (3.0, 1.0), (0.5, 1.0), (1.0, 2.5), (1.0, 0.5)]
+                {
+                    let settings = Settings {
+                        background,
+                        exposure,
+                        gamma,
+                        ..Settings::default()
+                    };
+                    // the background as the view draws it
+                    let shown = Settings {
+                        background: crate::model::on_screen(&settings, ground),
+                        ..settings.clone()
+                    };
+                    let image = background_image(&shown, super::HINT_PROBE, super::HINT_PROBE);
+                    let reads = image.pixels.iter().all(|[r, g, b, a]| {
+                        let under = match a {
+                            0 => ground,
+                            _ => eframe::egui::Color32::from_rgb(*r, *g, *b),
+                        };
+                        crate::look::contrast(ink, under) >= 4.5
+                    });
+                    let plate = super::hint_plate(&settings, &dark);
+                    let what = (background, exposure, gamma);
+                    assert_eq!(plate.is_none(), reads, "{what:?}");
+                    if let Some(plate) = plate {
+                        assert_eq!(plate.a(), 255);
+                        let ratio = crate::look::contrast(ink, plate);
+                        assert!(ratio >= 4.5, "hint on its plate is {ratio:.2}");
+                    }
                 }
             }
         }
@@ -1751,7 +1848,8 @@ pub(super) mod tests {
         h.run();
         assert!(on(&h, "Slow"));
         let width = h.get_by_label("Slow").rect().width();
-        assert!((width - off - super::MARK).abs() < 0.5, "room for the mark");
+        let mark = crate::look::SIZE.icon_small + 8.0;
+        assert!((width - off - mark).abs() < 0.5, "room for the mark");
     }
 
     #[test]
@@ -1937,12 +2035,187 @@ pub(super) mod tests {
         assert!(h.query_by_label("Restore original").is_none());
     }
 
-    /// The simple model view at 1440 × 900 dark, `wave` chosen and four frames in, to
+    type H = egui_kittest::Harness<'static, crate::state::GuiState>;
+    use crate::scheme::Roles;
+    use eframe::egui::{Theme, accesskit::Role, vec2};
+
+    fn in_theme(h: &mut H, theme: Theme) {
+        h.state_mut().theme = theme.into();
+        h.ctx.set_theme(theme);
+        h.run();
+    }
+
+    fn dark(h: &H) -> Roles {
+        super::super::tests::roles_in(&h.ctx, Theme::Dark)
+    }
+
+    #[test]
+    fn loop_and_slow_chips() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let f = fixture();
+            let mut h = animated_harness(&f);
+            in_theme(&mut h, theme);
+            choose_wave(&mut h);
+            let view = h.get_by_label("Model view").rect();
+            let ground = dark(&h).secondary_container;
+            for label in ["Loop", "Slow"] {
+                let before = on(&h, label);
+                h.get_by_role_and_label(Role::Button, label).click();
+                h.run();
+                assert_eq!(on(&h, label), !before, "{theme:?} {label}");
+                if before {
+                    h.get_by_role_and_label(Role::Button, label).click();
+                    h.run();
+                }
+                let chip = h.get_by_label(label).rect();
+                assert_eq!(chip.height(), crate::look::SIZE.chip);
+                assert!(view.contains_rect(chip), "on the bar over the view");
+                let drawn = super::super::tests::painted_rects(&h.output().shapes);
+                assert!(drawn.contains(&(chip, ground)), "{theme:?} {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_model_lies_on_the_dark_surface_in_both_themes() {
+        use citrustool_model::render::Background;
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        // the picture's corner as it was drawn for the screen
+        let corner = |h: &H| {
+            let open = h.state().model_panes[0].open.as_ref().unwrap();
+            let (_, settings, ..) = open.asked.as_ref().unwrap();
+            let [r, g, b, _] = citrustool_model::render::background_image(settings, 8, 8).pixels[0];
+            eframe::egui::Color32::from_rgb(r, g, b)
+        };
+        for theme in [Theme::Light, Theme::Dark] {
+            in_theme(&mut h, theme);
+            for seed in 0..crate::scheme::SEEDS.len() {
+                h.state_mut().set_seed(seed);
+                h.run();
+                assert_eq!(corner(&h), dark(&h).surface, "{theme:?} {seed}");
+            }
+        }
+        // an exposed picture keeps its ground
+        let open = h.state_mut().model_panes[0].open.as_mut().unwrap();
+        open.settings.exposure = 2.0;
+        open.settings.gamma = 1.5;
+        h.run();
+        let (a, b) = (corner(&h), dark(&h).surface);
+        assert!(a.r().abs_diff(b.r()) <= 1 && a.g().abs_diff(b.g()) <= 1);
+        // what is saved keeps the renderer's own background
+        let open = h.state().model_panes[0].open.as_ref().unwrap();
+        assert_eq!(open.settings.background, Background::Gradient);
+        assert_eq!(open.still_settings().background, Background::Gradient);
+        assert_eq!(
+            citrustool_model::render::Settings::default().background,
+            Background::Gradient
+        );
+    }
+
+    #[test]
+    fn the_play_bar_lies_over_the_view_and_takes_its_own_drags() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        choose_wave(&mut h);
+        let view = h.get_by_label("Model view").rect();
+        let play = h.get_by_role_and_label(Role::Button, "Play").rect();
+        assert_eq!(play.size(), vec2(48.0, 48.0));
+        assert!(view.contains_rect(play));
+        let bar = h.get_by_role_and_label(Role::Slider, "Frame").rect();
+        assert!(view.contains_rect(bar));
+        let camera = |h: &H| h.state().model_panes[0].open.as_ref().unwrap().camera;
+        let before = camera(&h);
+        for (from, to) in [
+            (bar.left_center(), bar.right_center()),
+            // beside the slider, on the bar itself
+            (
+                play.right_top() + vec2(4.0, 2.0),
+                play.right_top() + vec2(60.0, 2.0),
+            ),
+        ] {
+            h.drag_at(from + vec2(1.0, 0.0));
+            h.run_steps(2);
+            h.hover_at(to);
+            h.run_steps(2);
+            h.drop_at(to);
+            h.run();
+        }
+        assert_eq!(camera(&h), before);
+        assert!(player(&h).frame > 5.0, "{}", player(&h).frame);
+    }
+
+    #[test]
+    fn the_animations_are_dense_rows() {
+        let f = fixture();
+        let mut h = two_files_harness(&f);
+        in_theme(&mut h, Theme::Light);
+        choose_wave(&mut h);
+        let row = h.get_all_by_label("wave 0.3 s").next().unwrap().rect();
+        assert_eq!(row.height(), crate::look::SIZE.tree_row);
+        let r = super::super::tests::roles_in(&h.ctx, Theme::Light);
+        let drawn = super::super::tests::painted_rects(&h.output().shapes);
+        assert!(drawn.contains(&(row, r.secondary_container)));
+    }
+
+    #[test]
+    fn the_simple_view_is_reached_whole_in_a_small_window() {
+        use super::super::layout::tests::reachable;
+        let f = fixture();
+        with_model(&f);
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.open_files(Some(FILE.into()));
+        state.tick();
+        let mut h = harness_sized(state, 0.25, vec2(640.0, 420.0));
+        h.run_steps(6);
+        for label in ["Save as video (PNG)", "Save for Blender (glTF)"] {
+            assert!(
+                reachable(&mut h, label),
+                "{label} {:?}",
+                h.get_by_label(label).rect()
+            );
+            let at = h.get_by_label(label).rect();
+            assert!(at.right() <= 640.0, "{label} {at:?}");
+        }
+        h.get_by_label("Save for Blender (glTF)").focus();
+        h.run();
+        for size in [(1280.0, 800.0), (640.0, 420.0)] {
+            h.set_size(size.into());
+            h.run_steps(6);
+            let button = h.get_by_label("Save for Blender (glTF)");
+            assert!(button.accesskit_node().is_focused(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn the_models_card_stays_in_a_small_window() {
+        let f = fixture();
+        with_model(&f);
+        let size = vec2(640.0, 420.0);
+        let mut h = harness_sized(state_at(&f, "project/"), 0.25, size);
+        h.state_mut()
+            .choose_action(citrustool::front::actions::QuickAction::Models);
+        h.run_steps(8);
+        for label in ["Only under", "For"] {
+            h.get_by_label(label).scroll_to_me();
+            h.run_steps(8);
+            let at = h.get_by_label(label).rect();
+            assert!(
+                at.right() <= size.x - 24.0 && at.bottom() <= 344.0,
+                "{label} {at:?}"
+            );
+            // as high as a button
+            assert!(at.height() >= crate::look::SIZE.button, "{label} {at:?}");
+        }
+    }
+
+    /// The simple view still and playing, and the Models card, in every look, to
     /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
     #[test]
     #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
-    fn renders_the_simple_model_view() {
-        use eframe::egui;
+    fn renders_the_simple_model_views() {
+        use super::super::audio::tests::gpu_file;
         let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
         let f = fixture();
         for file in [FILE, OTHER] {
@@ -1950,36 +2223,66 @@ pub(super) mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, cgfx_animated()).unwrap();
         }
-        let mut state = state_at(&f, "project/");
-        state.theme = egui::ThemePreference::Dark;
-        state.sync_form();
-        state.open_files(Some(FILE.into()));
-        state.tick();
-        let mut h = egui_kittest::Harness::builder()
-            .with_size(egui::vec2(1440.0, 900.0))
-            .wgpu()
-            .with_accessibility_check(false)
-            .with_context_setup(|ctx| {
-                crate::theme::install_fonts(ctx, false);
-                crate::theme::install_style(ctx, egui::ThemePreference::Dark);
-            })
-            .build_ui_state(
-                |ui, state: &mut crate::state::GuiState| super::super::draw(ui, state),
-                state,
-            );
-        h.run();
-        choose_wave(&mut h);
-        h.state_mut().model_panes[0]
-            .open
-            .as_mut()
-            .unwrap()
-            .player
-            .frame = 4.0;
-        h.run();
-        h.render()
-            .unwrap()
-            .save(dir.join("stage7-model-simple.png"))
-            .unwrap();
+        for (look, theme, seed, size) in super::super::tests::looks() {
+            let save = |h: &mut H, png: &str| {
+                h.run_steps(4);
+                h.render()
+                    .unwrap()
+                    .save(dir.join(format!("{look}model-{png}.png")))
+                    .unwrap();
+            };
+            let mut h = gpu_file(&f, FILE, (theme, seed, size));
+            save(&mut h, "still");
+            let pane = &mut h.state_mut().model_panes[0];
+            pane.choose_animation(Some(0));
+            pane.open.as_mut().unwrap().player.frame = 4.0;
+            save(&mut h, "animated");
+            let mut h = super::super::tests::gpu_sized(state_at(&f, "project/"), theme, seed, size);
+            h.state_mut()
+                .choose_action(citrustool::front::actions::QuickAction::Models);
+            save(&mut h, "card");
+        }
+    }
+
+    /// A shader's text and a particle file's emitters in every look, to `$CITRUSTOOL_PNG_DIR`
+    /// (needs a GPU; run by hand with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_shader_and_the_emitters() {
+        use super::super::audio::tests::gpu_file;
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        let f = fixture();
+        let shader = "0000/romfs/shader/a.shbin";
+        let mut bytes = b"DVLB".to_vec();
+        for v in [1u32, 0] {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend(b"DVLP");
+        for v in [0u32, 0x18, 1, 0x1C, 0, 0x22 << 26] {
+            bytes.extend(v.to_le_bytes());
+        }
+        let particles = "0000/romfs/Particle/a.ptcl";
+        for (path, bytes) in [
+            (shader, bytes),
+            (particles, citrustool_texture::testing::ptcl_bytes()),
+        ] {
+            let file = f.dir.path().join("project").join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        }
+        for (look, theme, seed, size) in super::super::tests::looks() {
+            for (path, png) in [(shader, "shader"), (particles, "emitters")] {
+                let mut h = gpu_file(&f, path, (theme, seed, size));
+                if path == particles {
+                    h.get_by_label("Emitters").click();
+                    h.run_steps(4);
+                }
+                h.render()
+                    .unwrap()
+                    .save(dir.join(format!("{look}model-{png}.png")))
+                    .unwrap();
+            }
+        }
     }
 
     #[test]

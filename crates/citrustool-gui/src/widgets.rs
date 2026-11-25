@@ -1633,10 +1633,25 @@ pub fn dense_row(
     ink: Option<Color32>,
     selected: bool,
 ) -> Response {
+    dense_row_with(ui, t, text, None, ink, selected)
+}
+
+/// [`dense_row`] with a quiet `trailing` text at its end, which its name ends with too.
+pub fn dense_row_with(
+    ui: &mut Ui,
+    t: &Tokens,
+    text: &str,
+    trailing: Option<&str>,
+    ink: Option<Color32>,
+    selected: bool,
+) -> Response {
     let enabled = ui.is_enabled();
-    let size = vec2(ui.available_width(), t.size.tree_row);
+    let size = vec2(ui.available_width().max(64.0), t.size.tree_row);
     let (rect, response) = ui.allocate_exact_size(size, sense(enabled, Sense::click()));
-    response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, selected, text));
+    response.widget_info(|| match trailing {
+        Some(end) => WidgetInfo::selected(Role::Button, enabled, selected, format!("{text} {end}")),
+        None => WidgetInfo::selected(Role::Button, enabled, selected, text),
+    });
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -1645,11 +1660,25 @@ pub fn dense_row(
         Some(ink) if enabled && !selected => ink,
         _ => content,
     };
+    let painter = painter_for(ui);
+    let mut room = rect.width() - 24.0;
+    if let Some(end) = trailing {
+        let galley = one_line(&painter, end, key_font(t), f32::INFINITY);
+        let quiet = if enabled && !selected {
+            t.roles.on_surface_variant
+        } else {
+            content
+        };
+        let size = galley.size();
+        let at = pos2(rect.right() - 12.0 - size.x, rect.center().y - size.y / 2.0);
+        painter.galley(at, galley, quiet);
+        room -= size.x + 8.0;
+    }
     let font = t.type_scale.body_medium.font();
-    let galley = one_line(ui.painter(), text, font, rect.width() - 24.0);
+    let galley = one_line(&painter, text, font, room);
     let at = pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0);
     let elided = galley.elided;
-    painter_for(ui).galley(at, galley, ink);
+    painter.galley(at, galley, ink);
     if elided {
         response.on_hover_text(text)
     } else {
