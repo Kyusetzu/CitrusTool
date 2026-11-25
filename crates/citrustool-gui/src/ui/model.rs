@@ -2263,6 +2263,79 @@ pub(super) mod tests {
         }
     }
 
+    /// Puts an opaque, coloured figure in the place of the open model, so that a picture of the
+    /// view shows one: the fixture's own meshes are see-through.
+    pub(in crate::ui) fn show_a_figure(h: &mut H) {
+        use citrustool_model::scene::{Cull, Material, Stage};
+        let open = h.state_mut().model_panes[0].open.as_mut().unwrap();
+        let mut model = (*open.models[0]).clone();
+        for m in &mut model.materials {
+            *m = Material {
+                name: m.name.clone(),
+                diffuse: [1.0; 4],
+                ambient: [1.0; 4],
+                depth_test: true,
+                depth_write: true,
+                cull: Cull::Never,
+                // each stage passes the vertex colour on
+                stages: [Stage {
+                    color_scale: 1.0,
+                    alpha_scale: 1.0,
+                    ..Stage::default()
+                }; 6],
+                ..Material::default()
+            };
+        }
+        // a body, a head and a hat: boxes of a centre, half sizes and a colour
+        let boxes = [
+            (
+                [0.0f32, 1.0, 0.0f32],
+                [0.8f32, 1.0, 0.6],
+                [0.35, 0.6, 0.85, 1.0],
+            ),
+            ([0.0, 2.6, 0.0], [0.6, 0.6, 0.6], [0.95, 0.8, 0.6, 1.0]),
+            ([0.0, 3.4, 0.0], [0.7, 0.2, 0.7], [0.85, 0.35, 0.3, 1.0]),
+        ];
+        for (mesh, (at, half, colour)) in model.meshes.iter_mut().zip(boxes) {
+            mesh.visible = true;
+            mesh.positions.clear();
+            mesh.normals.clear();
+            mesh.indices.clear();
+            mesh.colors.clear();
+            for axis in 0..3 {
+                for side in [-1.0f32, 1.0] {
+                    let first = mesh.positions.len() as u32;
+                    for (u, v) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                        let mut corner = [0.0; 3];
+                        corner[axis] = side;
+                        corner[(axis + 1) % 3] = u;
+                        corner[(axis + 2) % 3] = v;
+                        mesh.positions
+                            .push(std::array::from_fn(|i| at[i] + half[i] * corner[i]));
+                        let mut normal = [0.0; 3];
+                        normal[axis] = side;
+                        mesh.normals.push(normal);
+                        // the sides of an axis in a shade of their own, so the box has edges
+                        let shade = [0.8f32, 1.0, 0.65][axis];
+                        mesh.colors.push(std::array::from_fn(|i| {
+                            colour[i] * if i < 3 { shade } else { 1.0 }
+                        }));
+                    }
+                    for corner in [0, 1, 2, 0, 2, 3] {
+                        mesh.indices.push(first + corner);
+                    }
+                }
+            }
+            mesh.tangents.clear();
+            mesh.uvs = Default::default();
+            mesh.joints.clear();
+            mesh.weights.clear();
+            mesh.collapsed.clear();
+        }
+        open.camera = citrustool_model::render::Camera::framing(&model);
+        open.models[0] = model.into();
+    }
+
     /// The simple view still and playing, and the Models card, in every look, to
     /// `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
     #[test]
@@ -2285,9 +2358,13 @@ pub(super) mod tests {
                     .unwrap();
             };
             let mut h = gpu_file(&f, FILE, (theme, seed, size));
+            show_a_figure(&mut h);
             save(&mut h, "still");
             let pane = &mut h.state_mut().model_panes[0];
-            pane.choose_animation(Some(0));
+            // one that moves bones, so the figure stays whole
+            let wave = pane.open.as_ref().unwrap().player.choices.iter();
+            let wave = wave.clone().position(|c| c.name == "wave");
+            pane.choose_animation(wave);
             pane.open.as_mut().unwrap().player.frame = 4.0;
             save(&mut h, "animated");
             let mut h = super::super::tests::gpu_sized(state_at(&f, "project/"), theme, seed, size);

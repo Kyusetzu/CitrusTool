@@ -4934,7 +4934,11 @@ mod tests {
             let mut h = super::super::audio::tests::gpu_file(&f, FILE, (theme, seed, size));
             h.state_mut().model_panes[0].expert = true;
             h.run_steps(2);
-            h.state_mut().model_panes[0].choose_animation(Some(0));
+            super::super::model::tests::show_a_figure(&mut h);
+            let pane = &mut h.state_mut().model_panes[0];
+            let mut choices = pane.open.as_ref().unwrap().player.choices.iter();
+            let wave = choices.position(|c| c.name == "wave");
+            pane.choose_animation(wave);
             for tab in Tab::ALL {
                 for settings in [false, true] {
                     if settings && tab != Tab::Scene {

@@ -533,12 +533,11 @@ fn pane(t: &crate::look::Tokens) -> Frame {
         .inner_margin(Margin::same(8))
 }
 
-/// The frame of the settings sheet, a dialog the window's cards lie on: the surface, with 28 px
-/// corners and the Material 3 dialog shadow. `edge` is the room inside it.
+/// The frame of the settings sheet, a dialog: surface container high, with 28 px corners and the Material 3 dialog shadow. `edge` is the room inside it.
 pub(super) fn sheet_frame(ui: &Ui, edge: f32) -> Frame {
     let t = crate::look::of(ui);
     Frame::new()
-        .fill(t.roles.surface)
+        .fill(t.roles.surface_container_high)
         .corner_radius(t.radius.dialog)
         .shadow(theme::DIALOG_SHADOW)
         .inner_margin(edge)
@@ -930,92 +929,222 @@ pub(crate) mod tests {
         }
     }
 
-    /// The colour literals the views may hold outside their tests: what is on the line, how
+    /// The colour literals the sources may hold outside their tests: what is on the line, how
     /// often, and why it is not a role.
-    const COLOUR_LITERALS: [(&str, &str, usize, &str); 12] = [
+    const COLOUR_LITERALS: [(&str, &str, usize, &str); 29] = [
         (
-            "audio_expert.rs",
+            "ui/audio_expert.rs",
             "Color32::WHITE,",
             1,
             "the spectrum's untinted picture",
         ),
-        ("layout.rs", "Color32::WHITE,", 2, "untinted pictures"),
+        ("ui/layout.rs", "Color32::WHITE,", 2, "untinted pictures"),
         (
-            "layout.rs",
+            "ui/layout.rs",
             "rect_filled(rect, 0.0, Color32::BLACK)",
             1,
             "the black background chosen",
         ),
         (
-            "layout.rs",
+            "ui/layout.rs",
             "rect_filled(rect, 0.0, Color32::WHITE)",
             1,
             "the white background chosen",
         ),
         (
-            "layout_expert.rs",
+            "ui/layout_expert.rs",
             "Color32::WHITE,",
             1,
             "an untinted picture",
         ),
         (
-            "layout_expert.rs",
+            "ui/layout_expert.rs",
             "Color32::from_rgba_unmultiplied(r, g, b, a)",
             1,
             "a game colour",
         ),
         (
-            "model.rs",
+            "ui/model.rs",
             "Color32::from_rgb(r, g, b)",
             1,
             "a pixel of the picture's background",
         ),
         (
-            "text.rs",
+            "ui/text.rs",
             "Color32::from_rgb(c.rgba[0], c.rgba[1], c.rgba[2])",
             1,
             "a game colour",
         ),
         (
-            "text_editor_tab.rs",
-            "Color32::",
-            3,
-            "a game colour and what reads on it",
+            "ui/text_editor_tab.rs",
+            "let fill = Color32::from_rgb(r, g, b);",
+            1,
+            "a game colour",
         ),
         (
-            "text_info_tabs.rs",
+            "ui/text_editor_tab.rs",
+            "Color32::BLACK",
+            1,
+            "reads on a light game colour",
+        ),
+        (
+            "ui/text_editor_tab.rs",
+            "Color32::WHITE",
+            1,
+            "reads on a dark game colour",
+        ),
+        (
+            "ui/text_info_tabs.rs",
             "Color32::from_rgba_unmultiplied(r, g, b, a)",
             1,
             "a game colour",
         ),
-        ("texture.rs", "Color32::WHITE,", 2, "untinted pictures"),
+        ("ui/texture.rs", "Color32::WHITE,", 2, "untinted pictures"),
         (
-            "texture_expert.rs",
-            "Color32::",
-            4,
-            "a picture, a pixel, the pinned pixel's two rings",
+            "ui/texture_expert.rs",
+            "Color32::WHITE,",
+            1,
+            "an untinted picture",
         ),
+        (
+            "ui/texture_expert.rs",
+            "(2.0, Color32::BLACK)",
+            1,
+            "the pinned pixel's outer ring",
+        ),
+        (
+            "ui/texture_expert.rs",
+            "(1.0, Color32::WHITE),",
+            1,
+            "the pinned pixel's inner ring",
+        ),
+        (
+            "ui/texture_expert.rs",
+            "Color32::from_rgba_unmultiplied(r, g, b, a)",
+            1,
+            "a pixel",
+        ),
+        (
+            "texture.rs",
+            "Color32::from_rgba_unmultiplied(r, g, b, a)",
+            1,
+            "a picture's pixel",
+        ),
+        (
+            "texture.rs",
+            "Color32::from_rgb(r, g, b)",
+            1,
+            "a picture's pixel",
+        ),
+        (
+            "texture.rs",
+            "Color32::from_gray(",
+            4,
+            "one channel of a picture's pixel",
+        ),
+        (
+            "audio.rs",
+            "Color32::from_rgba_premultiplied(",
+            1,
+            "between two role colours",
+        ),
+        ("scheme.rs", "(\"", 7, "the seeds"),
+        (
+            "scheme.rs",
+            "pub const SUCCESS_SOURCE",
+            1,
+            "what success is made from",
+        ),
+        (
+            "scheme.rs",
+            "pub const WARNING_SOURCE",
+            1,
+            "what warning is made from",
+        ),
+        (
+            "scheme.rs",
+            "Color32::from_rgb(c.red, c.green, c.blue)",
+            1,
+            "a tone",
+        ),
+        (
+            "theme.rs",
+            "pointer: Color32::WHITE",
+            1,
+            "seen on any spectrum, over black",
+        ),
+        (
+            "theme.rs",
+            "pointer_under: Color32::BLACK",
+            1,
+            "under the pointer's white",
+        ),
+        (
+            "theme.rs",
+            "Color32::from_rgba_premultiplied(0, 0, 0, 38)",
+            2,
+            "the M3 shadows",
+        ),
+        ("theme.rs", "pub const SCRIM", 1, "the M3 scrim"),
     ];
+
+    /// Whether `line` holds a colour literal: a constant or a constructor, not what stands for
+    /// no colour.
+    fn has_colour_literal(line: &str) -> bool {
+        line.contains("hex_color!")
+            || line.split("Color32::").skip(1).any(|rest| {
+                let word: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                let constant = word.chars().all(|c| c.is_uppercase() || c == '_');
+                !["TRANSPARENT", "PLACEHOLDER"].contains(&word.as_str())
+                    && !word.is_empty()
+                    && (constant || word.starts_with("from_") || word == "hex")
+            })
+    }
+
+    /// The lines of `source` outside its test modules, whatever comes after them.
+    fn outside_tests(source: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut lines = source.lines().peekable();
+        while let Some(line) = lines.next() {
+            let module = |l: &&str| l.contains("mod ") && l.ends_with('{');
+            if line == "#[cfg(test)]" && lines.peek().is_some_and(module) {
+                // rustfmt closes the module at the line's start
+                for inner in lines.by_ref() {
+                    if inner == "}" {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push(line);
+        }
+        out
+    }
+
+    #[test]
+    fn the_scan_sees_code_after_a_test_module() {
+        let source = "#[cfg(test)]\nmod tests {\n    Color32::RED;\n}\nColor32::WHITE;\n";
+        let seen = outside_tests(source);
+        assert_eq!(seen, ["Color32::WHITE;"]);
+        assert!(has_colour_literal(seen[0]));
+        assert!(!has_colour_literal("Color32::TRANSPARENT"));
+    }
 
     #[test]
     fn the_views_hard_code_no_colours() {
         let mut found = Vec::new();
-        for file in rust_files(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui")) {
-            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        for file in rust_files(concat!(env!("CARGO_MANIFEST_DIR"), "/src")) {
+            let name = file
+                .strip_prefix(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
             let text = std::fs::read_to_string(&file).unwrap();
-            let views = text.split("mod tests {").next().unwrap();
-            for line in views.lines() {
-                // a constant or a constructor, not a conversion or what stands for no colour
-                let literal = line.split("Color32::").skip(1).any(|rest| {
-                    let word: String = rest
-                        .chars()
-                        .take_while(|c| c.is_alphanumeric() || *c == '_')
-                        .collect();
-                    let constant = word.chars().all(|c| c.is_uppercase() || c == '_');
-                    !["TRANSPARENT", "PLACEHOLDER"].contains(&word.as_str())
-                        && (constant || word.starts_with("from_") || word == "hex")
-                });
-                if literal || line.contains("hex_color!") {
+            for line in outside_tests(&text) {
+                if has_colour_literal(line) {
                     found.push((name.clone(), line.trim().to_string()));
                 }
             }
@@ -1708,7 +1837,7 @@ pub(crate) mod tests {
             drop(h);
             let frame = frame.unwrap();
             let roles = crate::look::tokens(crate::look::DEFAULT_SEED, t).roles;
-            assert_eq!(frame.fill, roles.surface, "{t:?}");
+            assert_eq!(frame.fill, roles.surface_container_high, "{t:?}");
             assert_eq!(frame.corner_radius, CornerRadius::same(28));
             assert_eq!(frame.shadow, theme::DIALOG_SHADOW);
             assert_eq!(frame.stroke, Stroke::NONE);

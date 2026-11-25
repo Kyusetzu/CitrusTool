@@ -243,6 +243,7 @@ pub struct Button<'t> {
     full_width: bool,
     container: Option<Color32>,
     content: Option<Color32>,
+    picture: bool,
 }
 
 impl<'t> Button<'t> {
@@ -261,7 +262,14 @@ impl<'t> Button<'t> {
             full_width: false,
             container: None,
             content: None,
+            picture: false,
         }
+    }
+
+    /// Only drawn: it takes no click and no focus and has no name, for a picture of the kit.
+    pub fn picture(mut self) -> Self {
+        self.picture = true;
+        self
     }
 
     /// What a screen reader says instead of the label.
@@ -533,17 +541,25 @@ impl Widget for Button<'_> {
             }
         });
         let text_w = galley.as_ref().map_or(0.0, |g| g.size().x);
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(width, m.height), sense(enabled, Sense::click()));
+        let (rect, response) = ui.allocate_exact_size(
+            vec2(width, m.height),
+            if self.picture {
+                Sense::empty()
+            } else {
+                sense(enabled, Sense::click())
+            },
+        );
         let selectable = matches!(self.kind, Kind::FilterChip) || self.selected;
         let name = self.name.as_ref().unwrap_or(&self.label);
-        response.widget_info(|| {
-            if selectable {
-                WidgetInfo::selected(Role::Button, enabled, self.selected, name)
-            } else {
-                WidgetInfo::labeled(Role::Button, enabled, name)
-            }
-        });
+        if !self.picture {
+            response.widget_info(|| {
+                if selectable {
+                    WidgetInfo::selected(Role::Button, enabled, self.selected, name)
+                } else {
+                    WidgetInfo::labeled(Role::Button, enabled, name)
+                }
+            });
+        }
         if ui.is_rect_visible(rect) {
             let painter = painter_for(ui);
             let content = paint_control(&painter, t, &response, rect, corner, paint, enabled);

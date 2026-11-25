@@ -22,6 +22,11 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("B", "Build the project"),
     ("M", "Send the project's changes as a mod"),
     ("F", "The project's files"),
+    ("W", "The project's text"),
+    ("G", "The project's textures"),
+    ("A", "The project's audio"),
+    ("D", "The project's models"),
+    ("R", "The project's archives"),
     ("N", "New project from a homebrew ELF"),
     ("E", "Export the code for Ghidra"),
     ("T", "Send the CIA to the 3DS"),
@@ -29,8 +34,18 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("V", "Verify"),
     ("Ctrl+Enter", "Run the editor's action"),
     ("Up/Down, PgUp/PgDn", "Move in the list"),
+    ("Home/End", "The list's start or end"),
     ("Enter", "Open the selected folder"),
     ("Backspace, Alt+Up", "The parent folder"),
+    ("Left/Right", "Fold or unfold in a tree, step a frame"),
+    ("Ctrl+K", "Search titles, files and actions"),
+    ("Ctrl+B", "Fold the explorer, or bring it back"),
+    ("Ctrl+Tab", "The next expert tab, with Shift the one before"),
+    ("Ctrl+S", "Save the text"),
+    ("Ctrl+F", "Find in the text (expert)"),
+    ("Ctrl+H", "Replace in the text (expert)"),
+    ("Space", "Play or pause"),
+    ("+/-", "Zoom the pixel grid (expert)"),
     ("S", "The CitrusTool menu"),
     ("K", "Key details"),
     ("?", "These shortcuts"),
@@ -289,12 +304,8 @@ fn appearance(ui: &mut Ui, t: &Tokens, state: &mut GuiState) {
         ui.allocate_ui(egui::vec2(palettes_width, 0.0), |ui| {
             ui.vertical(|ui| page_card(ui, r.surface_container, |ui| palettes(ui, t)));
         });
-        // an id of its own, so the buttons keep theirs beside and below the palettes
-        let id = egui::Id::unique("appearance-preview");
-        super::scrolled(ui, id, None, |ui| {
-            ui.allocate_ui(egui::vec2(ui.available_width(), 0.0), |ui| {
-                ui.vertical(|ui| page_card(ui, r.surface_container, |ui| preview(ui, t)));
-            });
+        ui.allocate_ui(egui::vec2(ui.available_width(), 0.0), |ui| {
+            ui.vertical(|ui| page_card(ui, r.surface_container, |ui| preview(ui, t)));
         });
     });
 }
@@ -433,30 +444,44 @@ fn palettes(ui: &mut Ui, t: &Tokens) {
     }
 }
 
-/// The kit as it looks in this scheme; its buttons do nothing.
+/// The kit as it looks in this scheme: a picture, which takes no click and no focus and has one
+/// name.
 fn preview(ui: &mut Ui, t: &Tokens) {
     let r = &t.roles;
     ui.spacing_mut().item_spacing.y = 10.0;
     ui.label(RichText::new("Preview").font(t.type_scale.title_small.font()));
-    let buttons = [
-        widgets::filled(t, "Build for emulator").icon(Icon::RocketLaunch),
-        widgets::tonal(t, "Open files").icon(Icon::Edit),
-        widgets::outlined(t, "Send to AzaharPlus").icon(Icon::Send),
-    ];
-    let names = ["Build for emulator", "Open files", "Send to AzaharPlus"];
-    for (button, name) in buttons.into_iter().zip(names) {
-        ui.add(button.name(&format!("Preview: {name}")).full_width());
-    }
-    ui.horizontal_wrapped(|ui| {
-        let keys = widgets::chip(t, "Keys ready")
-            .icon(Icon::Key)
-            .on_container(r.tertiary_container, r.on_tertiary_container);
-        ui.add(keys.name("Preview: Keys ready"));
-        ui.add(widgets::filter_chip(t, "Texture", true).name("Preview: Texture"));
+    let shown = ui.scope(|ui| {
+        for button in [
+            widgets::filled(t, "Build for emulator").icon(Icon::RocketLaunch),
+            widgets::tonal(t, "Open files").icon(Icon::Edit),
+            widgets::outlined(t, "Send to AzaharPlus").icon(Icon::Send),
+        ] {
+            ui.add(button.full_width().picture());
+        }
+        ui.horizontal_wrapped(|ui| {
+            let keys = widgets::chip(t, "Keys ready")
+                .icon(Icon::Key)
+                .on_container(r.tertiary_container, r.on_tertiary_container);
+            ui.add(keys.picture());
+            ui.add(widgets::filter_chip(t, "Texture", true).picture());
+        });
+        super::section_card(ui, r.surface_container_highest, |ui| {
+            let galley = ui.painter().layout(
+                "Text on a raised surface stays readable in both themes.".into(),
+                t.type_scale.body_medium.font(),
+                r.on_surface_variant,
+                ui.available_width(),
+            );
+            let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::empty());
+            ui.painter().galley(rect.min, galley, r.on_surface_variant);
+        });
     });
-    super::section_card(ui, r.surface_container_high, |ui| {
-        let text = "Text on a raised surface stays readable in both themes.";
-        ui.add(egui::Label::new(RichText::new(text).color(r.on_surface_variant)).wrap());
+    shown.response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::accesskit::Role::Image,
+            true,
+            "Preview: buttons, chips and text in these colours",
+        )
     });
 }
 
@@ -892,13 +917,13 @@ mod tests {
             h.run();
             let shapes = rects(&h);
             let window = h.ctx.content_rect();
-            let surface = crate::look::tokens(crate::look::DEFAULT_SEED, theme)
+            let dialog = crate::look::tokens(crate::look::DEFAULT_SEED, theme)
                 .roles
-                .surface;
+                .surface_container_high;
             let sheet = shapes
                 .iter()
                 .rev()
-                .find(|r| r.corner_radius == egui::CornerRadius::same(28) && r.fill == surface)
+                .find(|r| r.corner_radius == egui::CornerRadius::same(28) && r.fill == dialog)
                 .expect("a sheet with 28 px corners")
                 .rect;
             assert!(window.shrink(8.0).contains_rect(sheet));
@@ -925,6 +950,76 @@ mod tests {
                 seen.insert(id);
             }
             assert!(seen.len() > 15, "{theme:?} {}", seen.len());
+        }
+    }
+
+    #[test]
+    fn the_preview_takes_no_focus() {
+        let f = fixture();
+        let mut h = harness(on(&f, Sheet::Appearance));
+        for _ in 0..40 {
+            h.key_press(egui::Key::Tab);
+            h.run();
+            if let Some(node) = h.root().children_recursive().find(|n| n.is_focused()) {
+                let label = node.accesskit_node().label().unwrap_or_default();
+                assert!(!label.contains("Preview"), "{label}");
+            }
+        }
+        // one node that says what is shown, and none of what is drawn in it
+        h.get_by_label("Preview: buttons, chips and text in these colours");
+        for part in ["Build for emulator", "Open files", "Keys ready", "Texture"] {
+            assert!(h.query_by_label(part).is_none(), "{part}");
+        }
+        // it draws as the kit does
+        let r = crate::look::tokens(crate::look::DEFAULT_SEED, h.ctx.theme()).roles;
+        assert!(painted_colours(&h.output().shapes).contains(&r.primary));
+    }
+
+    #[test]
+    fn the_shortcuts_list_every_key() {
+        use citrustool::front::actions::QuickAction::*;
+        let actions = [
+            Unpack, Info, Verify, Send, Elf, Build, Mod, Files, Text, Textures, Audio, Models,
+            Archives, New, Decompress,
+        ];
+        for action in actions {
+            // an action added to the front breaks this match until it is listed above
+            match action {
+                Unpack | Info | Verify | Send | Elf | Build | Mod | Files | Text | Textures
+                | Audio | Models | Archives | New | Decompress => {}
+            }
+            let key = action.key().to_string();
+            assert!(SHORTCUTS.iter().any(|(k, _)| *k == key), "{action:?} {key}");
+        }
+        for key in [
+            "Ctrl+Enter",
+            "Enter",
+            "S",
+            "K",
+            "?",
+            "Esc",
+            "Ctrl+K",
+            "Ctrl+B",
+            "Ctrl+S",
+            "Ctrl+F",
+            "Ctrl+H",
+            "Ctrl+Tab",
+            "Space",
+            "Backspace",
+            "Alt+Up",
+            "Home",
+            "End",
+            "Left",
+            "Right",
+            "PgUp",
+            "PgDn",
+            "+",
+            "-",
+        ] {
+            let listed = SHORTCUTS
+                .iter()
+                .any(|(k, _)| k.split(", ").flat_map(|k| k.split('/')).any(|k| k == key));
+            assert!(listed, "{key}");
         }
     }
 
@@ -976,12 +1071,7 @@ mod tests {
     fn the_settings_keep_focus_when_the_window_changes() {
         let f = fixture();
         let mut h = harness_sized(on(&f, Sheet::Appearance), 0.25, egui::vec2(1280.0, 800.0));
-        for label in [
-            "Teal",
-            "Dark",
-            "Preview: Open files",
-            "Settings page: Console",
-        ] {
+        for label in ["Teal", "Dark", "Settings page: Console"] {
             h.get_by_label(label).focus();
             h.run();
             for size in [(640.0, 420.0), (900.0, 700.0), (1280.0, 800.0)] {
