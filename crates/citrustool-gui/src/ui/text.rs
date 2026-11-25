@@ -79,7 +79,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 TextTask::Export => {
                     let (_, entered) = output_row(ui, &mut card.export_output, &browse_dir, true);
                     run |= entered;
-                    ui.label("");
+                    super::no_label(ui);
                     ui.checkbox(&mut card.export_replace, "Replace if it exists");
                     ui.end_row();
                     let label = ui.label("Only this file");
@@ -140,7 +140,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 ui.end_row();
             }
             if card.task == TextTask::Search {
-                ui.label("");
+                super::no_label(ui);
                 ui.checkbox(&mut card.markup, "Match tags too (search the markup)");
                 ui.end_row();
             }
@@ -1591,6 +1591,42 @@ pub(super) mod tests {
                 .rect();
             assert!(action.right() <= size.x - 36.0, "{size:?} {action:?}");
         }
+    }
+
+    #[test]
+    fn a_card_field_keeps_the_focus_when_the_fields_stack() {
+        use egui_kittest::kittest::NodeT;
+        let f = fixture();
+        with_text(&f);
+        let size = |w| egui::vec2(w, 700.0);
+        let mut h =
+            super::super::tests::harness_sized(state_at(&f, "project/"), 0.25, size(1100.0));
+        h.state_mut().choose_action(QuickAction::Text);
+        h.state_mut().text_card.task = crate::text::TextTask::Export;
+        h.run_steps(8);
+        // past the empty label before "Replace if it exists"
+        h.get_by_label("Only this file").focus();
+        h.run_steps(3);
+        let mut stacked = [false; 2];
+        for width in [700.0, 640.0, 1100.0, 640.0] {
+            h.set_size(size(width));
+            h.run_steps(6);
+            let field = h.get_by_label("Only this file");
+            assert!(field.accesskit_node().is_focused(), "{width}");
+            // the main action starts at the card's edge, as a stacked field does
+            let edge = h
+                .query_all_by_label("Export")
+                .max_by(|a, b| a.rect().width().total_cmp(&b.rect().width()))
+                .unwrap()
+                .rect()
+                .left();
+            stacked[usize::from(field.rect().left() - edge < 4.0)] = true;
+        }
+        assert_eq!(stacked, [true; 2], "both layouts were drawn");
+        // stacked, the empty label takes no line: the checkbox is right under the field over it
+        let line = h.get_by_label("Replace if it exists").rect().top()
+            - h.get_by_label("Output").rect().bottom();
+        assert!(line < 14.0, "{line}");
     }
 
     #[test]

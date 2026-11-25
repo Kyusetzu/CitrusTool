@@ -235,9 +235,21 @@ pub(super) fn card_fields(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
                 .spacing([16.0, 10.0])
                 .show(ui, add);
         } else {
-            ui.vertical(add);
+            // a scope in a scope, as the grid has, so a field keeps its id (and the focus)
+            ui.scope(|ui| ui.vertical(add));
         }
     });
+}
+
+/// The empty label before a field of [`card_fields`] that has no label of its own; it takes no
+/// line where the fields stack.
+pub(super) fn no_label(ui: &mut Ui) {
+    if ui.layout().is_horizontal() {
+        ui.label("");
+    } else {
+        // the label's id, so the fields after it keep theirs
+        ui.skip_ahead_auto_ids(1);
+    }
 }
 
 /// The width a card's labels, fields and Browse buttons need.

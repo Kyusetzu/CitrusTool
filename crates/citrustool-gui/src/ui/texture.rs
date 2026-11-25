@@ -64,7 +64,7 @@ pub(super) fn card(ui: &mut Ui, p: &Palette, state: &mut GuiState) {
                 ))
                 .labelled_by(label.id);
                 ui.end_row();
-                ui.label("");
+                super::no_label(ui);
                 ui.checkbox(&mut card.only_changed, "Only files changed since unpacking");
                 ui.end_row();
             }
