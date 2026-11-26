@@ -438,3 +438,51 @@ pub fn narc_bytes(big: bool, named: bool, step: usize, files: &[(&str, &[u8])]) 
     b.extend(data);
     b
 }
+
+/// `bits` (`0` and `1`, anything else ignored) packed most significant first, the last byte
+/// filled with zeros: the bit order of CX LH, written here without the codec's own code.
+pub fn msb_bits(bits: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (k, c) in bits.chars().filter(|c| matches!(c, '0' | '1')).enumerate() {
+        if k % 8 == 0 {
+            out.push(0);
+        }
+        if let (true, Some(last)) = (c == '1', out.last_mut()) {
+            *last |= 0x80 >> (k % 8);
+        }
+    }
+    out
+}
+
+/// `plain` (1 byte to 16 MiB) as CX LH built by hand from the format alone, not by the
+/// encoder: a length tree that is the complete tree over the 256 literals in heap order (node
+/// `i` has its children at `2i` and `2i + 1`, so every literal's code is its own 8 bits), an
+/// offset tree of two leaves no reference uses, then `plain` itself as the stream, padded with
+/// zeros to 4 bytes.
+pub fn lh_literals(plain: &[u8]) -> Vec<u8> {
+    assert!(!plain.is_empty() && plain.len() < 1 << 24);
+    let mut out = vec![0x40];
+    out.extend(&(plain.len() as u32).to_le_bytes()[..3]);
+    // the length tree: 511 nodes of 9 bits from index 1
+    let mut bits = String::new();
+    for i in 1..512usize {
+        let node = if i < 256 {
+            let leaves = if i >= 128 { 0x180 } else { 0 };
+            leaves | (i.div_ceil(2) - 1)
+        } else {
+            i - 256
+        };
+        bits.push_str(&format!("{node:09b}"));
+    }
+    let mut block = msb_bits(&bits);
+    block.resize(align(2 + block.len(), 4) - 2, 0);
+    out.extend((((2 + block.len()) / 4 - 1) as u16).to_le_bytes());
+    out.extend(block);
+    // the offset tree: a root with the leaves 0 and 1
+    out.push(0);
+    out.extend(msb_bits("11000 00000 00001"));
+    out.push(0);
+    out.extend(plain);
+    out.resize(align(out.len(), 4), 0);
+    out
+}

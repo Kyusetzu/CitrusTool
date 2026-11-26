@@ -1,10 +1,10 @@
-//! The packing around a file or member: LZ10, LZ11 or Yaz0. A wrapper is seen by a strict check,
-//! never by a trial decode while listing: LZ11 by [`lz11::is_lz11`], LZ10 by [`lz10::is_lz10`]
-//! and a stream that takes the whole file, Yaz0 by [`yaz0::is_yaz0`] (its magic and a size above
-//! 0). A changed file is packed again with
-//! the codec it had; an unchanged one keeps its bytes.
+//! The packing around a file or member: LZ10, LZ11, Yaz0 or CX LH. A wrapper is seen by a strict
+//! check, never by a trial decode while listing: LZ11 by [`lz11::is_lz11`], LZ10 by
+//! [`lz10::is_lz10`] and a stream that takes the whole file, Yaz0 by [`yaz0::is_yaz0`] (its magic
+//! and a size above 0), CX LH by [`lh::is_lh`] (a type byte of 0x40 alone is no stream: "@" starts
+//! text). A changed file is packed again with the codec it had; an unchanged one keeps its bytes.
 
-use crate::{ArchiveError, lz10, lz11, yaz0};
+use crate::{ArchiveError, lh, lz10, lz11, yaz0};
 
 /// How a file is packed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -12,6 +12,8 @@ pub enum Wrap {
     Lz10,
     Lz11,
     Yaz0,
+    /// CX LH: LZ77 with two Huffman trees, type byte 0x40.
+    Lh,
 }
 
 impl Wrap {
@@ -21,6 +23,7 @@ impl Wrap {
             Wrap::Lz10 => "LZ10",
             Wrap::Lz11 => "LZ11",
             Wrap::Yaz0 => "Yaz0",
+            Wrap::Lh => "CX LH",
         }
     }
 }
@@ -31,6 +34,7 @@ pub fn detect(b: &[u8]) -> Option<Wrap> {
         Some(0x11) if lz11::is_lz11(b) => Some(Wrap::Lz11),
         Some(0x10) if lz10::is_whole(b) => Some(Wrap::Lz10),
         Some(b'Y') if yaz0::is_yaz0(b) => Some(Wrap::Yaz0),
+        Some(0x40) if lh::is_lh(b) => Some(Wrap::Lh),
         _ => None,
     }
 }
@@ -52,7 +56,8 @@ pub fn chain_len(b: &[u8]) -> Option<(Wrap, usize)> {
     let used = |s: &[u8]| match wrap {
         Wrap::Lz10 if lz10::is_lz10(s) => lz10::validate(s).ok(),
         Wrap::Lz11 => lz11::validate(s).ok(),
-        _ => None,
+        // an LZ10 start that is no stream; no Yaz0 or CX LH chain is in the samples
+        Wrap::Lz10 | Wrap::Yaz0 | Wrap::Lh => None,
     };
     let mut at = 0;
     let mut n = 0;
@@ -110,12 +115,14 @@ pub fn chain_by_head(head: &[u8], len: u64) -> Option<Wrap> {
     (filled && head.get(next) == head.first()).then_some(wrap)
 }
 
-/// The codec the type byte of `b` names (0x10 LZ10, 0x11 LZ11, the magic `Yaz0`), for content
-/// already judged packed (by [`head`] and the magic inside): no check of the stream.
+/// The codec the type byte of `b` names (0x10 LZ10, 0x11 LZ11, 0x40 CX LH, the magic `Yaz0`),
+/// for content already judged packed (by [`head`] and the magic inside), or to ask whether it may
+/// be packed at all: no check of the stream.
 pub fn by_type(b: &[u8]) -> Option<Wrap> {
     match b.first() {
         Some(0x10) => Some(Wrap::Lz10),
         Some(0x11) => Some(Wrap::Lz11),
+        Some(0x40) => Some(Wrap::Lh),
         _ if b.starts_with(b"Yaz0") => Some(Wrap::Yaz0),
         _ => None,
     }
@@ -130,6 +137,9 @@ pub fn by_type(b: &[u8]) -> Option<Wrap> {
 /// LZ10 must first pass [`lz10::looks_lz10`]. LZ11 has no size bound worth checking: one
 /// reference of 4 bytes makes up to 0x10110, so any size fits any length, and a claimed size of
 /// 0 or a broken start unpacks to no magic. The inner magic is its plausibility check.
+///
+/// CX LH must first pass [`lh::looks_lh`]: its trees come before any data, so a head too short
+/// to hold them (about 1.2 KiB for a full length tree) tells nothing and gives `None`.
 pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
     match head.first() {
         Some(0x11) => lz11::decompress_prefix(head, limit)
@@ -141,6 +151,9 @@ pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
         Some(b'Y') if yaz0::is_yaz0(head) => yaz0::decompress_prefix(head, limit)
             .ok()
             .map(|p| (Wrap::Yaz0, p)),
+        Some(0x40) if lh::looks_lh(head, len) => lh::decompress_prefix(head, limit)
+            .ok()
+            .map(|p| (Wrap::Lh, p)),
         _ => None,
     }
 }
@@ -160,6 +173,7 @@ pub fn detect_padded(b: &[u8], align: usize) -> Option<Wrap> {
         Some(0x10) if lz10::is_lz10(b) => {
             lz10::validate(b).is_ok_and(padding).then_some(Wrap::Lz10)
         }
+        Some(0x40) => lh::validate(b).is_ok_and(padding).then_some(Wrap::Lh),
         _ => None,
     }
 }
@@ -188,16 +202,17 @@ pub fn unpack(wrap: Wrap, b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
         Wrap::Lz11 => lz11::decompress(b).map_err(|e| refuse(e.to_string())),
         Wrap::Lz10 => lz10::decompress(b).map_err(|e| refuse(e.to_string())),
         Wrap::Yaz0 => yaz0::decompress(b).map_err(|e| refuse(e.to_string())),
+        Wrap::Lh => lh::decompress(b).map_err(|e| refuse(e.to_string())),
     }
 }
 
-/// The plain length the header of `b` states (LZ10 and LZ11: a 24-bit size, or 32 bits after
-/// a zero one; Yaz0: 32 bits big-endian), read before anything is unpacked.
+/// The plain length the header of `b` states (LZ10, LZ11 and CX LH: a 24-bit size, or 32 bits
+/// after a zero one; Yaz0: 32 bits big-endian), read before anything is unpacked.
 pub fn plain_len(b: &[u8]) -> Option<u64> {
     if let Some(n) = yaz0::size(b) {
         return Some(u64::from(n));
     }
-    if !matches!(b.first(), Some(0x10 | 0x11)) {
+    if !matches!(b.first(), Some(0x10 | 0x11 | 0x40)) {
         return None;
     }
     let short = u32::from_le_bytes([*b.get(1)?, *b.get(2)?, *b.get(3)?, 0]);
@@ -218,10 +233,21 @@ pub fn rewrap(wrap: Option<Wrap>, original: &[u8], plain: Vec<u8>) -> Vec<u8> {
 }
 
 /// `packed` with the header bytes of `original` that the codec keeps (Yaz0: the 8 after the
-/// size).
+/// size), or its padding (CX LH: zeros to 32 bytes when `original` is a multiple of 32 long, as
+/// some titles pad every file; [`lh::compress`] pads to 4).
 pub fn keep_header(wrap: Wrap, original: &[u8], mut packed: Vec<u8>) -> Vec<u8> {
-    if wrap == Wrap::Yaz0 && packed.len() >= yaz0::HEADER && yaz0::is_yaz0(original) {
-        packed[8..16].copy_from_slice(&original[8..16]);
+    match wrap {
+        Wrap::Yaz0 if packed.len() >= yaz0::HEADER && yaz0::is_yaz0(original) => {
+            packed[8..16].copy_from_slice(&original[8..16]);
+        }
+        Wrap::Lh
+            if !packed.is_empty()
+                && original.first() == Some(&0x40)
+                && original.len() % 32 == 0 =>
+        {
+            packed.resize(packed.len().div_ceil(32) * 32, 0);
+        }
+        _ => {}
     }
     packed
 }
@@ -236,6 +262,7 @@ pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Vec<u8> {
         Wrap::Lz11 => lz11::compress(&plain),
         Wrap::Lz10 => lz10::compress(&plain),
         Wrap::Yaz0 => yaz0::compress(&plain),
+        Wrap::Lh => lh::compress(&plain),
     }
 }
 
@@ -248,13 +275,14 @@ pub fn no_progress(_done: u64, _total: u64) -> bool {
     true
 }
 
-/// [`pack`] reporting to `progress` before and after; Yaz0 also reports as it goes, at least
-/// every MiB of input.
+/// [`pack`] reporting to `progress` before and after; Yaz0 and CX LH also report as they go, at
+/// least every MiB of input.
 pub fn pack_with(wrap: Wrap, plain: Vec<u8>, progress: Progress) -> Result<Vec<u8>, ArchiveError> {
     let total = plain.len() as u64;
     let packed = match wrap {
         // the encoder reports from 0 on itself
         Wrap::Yaz0 if !plain.is_empty() => yaz0::compress_with(&plain, progress)?,
+        Wrap::Lh if !plain.is_empty() => lh::compress_with(&plain, progress)?,
         _ => {
             if !progress(0, total) {
                 return Err(ArchiveError::Cancelled);

@@ -692,6 +692,7 @@ fn prefix(wrap: Wrap, b: &[u8], limit: usize) -> Option<Vec<u8>> {
         Wrap::Lz10 => lz10::decompress_prefix(b, limit).ok(),
         Wrap::Lz11 => lz11::decompress_prefix(b, limit).ok(),
         Wrap::Yaz0 => citrustool_archive::yaz0::decompress_prefix(b, limit).ok(),
+        Wrap::Lh => citrustool_archive::lh::decompress_prefix(b, limit).ok(),
     }
 }
 
