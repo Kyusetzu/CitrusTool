@@ -1,9 +1,10 @@
 //! Opt-in: every `.cx` and `.z` file under the folders in `CITRUSTOOL_LH_DIR` (a path list) is CX
 //! LH, unpacks to the size its header gives, comes back byte-identical when rewrapped unchanged,
 //! and packs again to a stream that unpacks to the same bytes (padded as the original was). The
-//! members walk opens each as a packed top file, and over every other file it may walk, no member
-//! is left CX LH-packed. Prints counts and sizes only. Skipped without the variable; run it with
-//! `--release`.
+//! members walk opens each that holds a container as a CX LH-packed top file. Over every other
+//! file it may walk it counts the members whose plain bytes are still CX LH (the walk shows plain
+//! bytes, so a packed member it unpacked is not seen here; the survey found none in containers).
+//! Prints counts and sizes only. Skipped without the variable; run it with `--release`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -51,25 +52,27 @@ struct Counts {
     errors: BTreeMap<String, usize>,
 }
 
-/// The members walk over `file` (under `root`): whether it opened, its members, and how many of
-/// those are still CX LH-packed (none should be: the walk unpacks them).
-fn walk_members(root: &Path, file: &str) -> (bool, usize, usize) {
+/// The members walk over `file` (under `root`): whether it opened, its members, how many of
+/// them are still CX LH after the walk, and the first member's address.
+fn walk_members(root: &Path, file: &str) -> (bool, usize, usize, Option<String>) {
     let (mut seen, mut packed) = (0, 0);
+    let mut last = String::new();
+    let mut first = None;
     let opened = members::walk(root, file, &mut |m| {
-        if !m.whole {
+        // a member asked for whole is shown twice
+        if m.address != last {
             seen += 1;
-            return if m.head.first() == Some(&0x40) {
-                Step::Whole
-            } else {
-                Step::Enter
-            };
+            last = m.address.to_string();
+            first.get_or_insert_with(|| last.clone());
         }
-        seen += 1;
-        packed += usize::from(lh::is_lh(m.head));
+        if !m.whole && m.head.first() == Some(&0x40) {
+            return Step::Whole;
+        }
+        packed += usize::from(m.whole && lh::is_lh(m.head));
         Step::Enter
     })
     .is_ok();
-    (opened, seen, packed)
+    (opened, seen, packed, first)
 }
 
 #[test]
@@ -79,7 +82,7 @@ fn every_cx_and_z_is_lh_and_packs_again() {
         return;
     };
     let mut c = Counts::default();
-    let (mut tops_opened, mut top_members, mut left_packed) = (0, 0, 0);
+    let (mut tops_opened, mut top_members, mut left_packed, mut top_wrap_lh) = (0, 0, 0, 0);
     let (mut others, mut others_opened, mut other_members, mut other_packed) = (0, 0, 0, 0);
     // the largest by unpacked size: stored, unpacked, packed again, seconds
     let mut largest: Option<(usize, usize, usize, f64)> = None;
@@ -96,7 +99,7 @@ fn every_cx_and_z_is_lh_and_packs_again() {
             if !is_lh_name(path) {
                 if members::may_walk(path) {
                     others += 1;
-                    let (opened, n, p) = walk_members(&root, &rel);
+                    let (opened, n, p, _) = walk_members(&root, &rel);
                     others_opened += usize::from(opened);
                     other_members += n;
                     other_packed += p;
@@ -149,7 +152,11 @@ fn every_cx_and_z_is_lh_and_packs_again() {
             if largest.is_none_or(|(_, n, _, _)| plain.len() > n) {
                 largest = Some((b.len(), plain.len(), packed.len(), secs));
             }
-            let (opened, n, p) = walk_members(&root, &rel);
+            let (opened, n, p, first) = walk_members(&root, &rel);
+            if let Some(first) = first {
+                let w = members::wraps(&root, &first).unwrap();
+                top_wrap_lh += usize::from(w.first() == Some(&Some(Wrap::Lh)));
+            }
             tops_opened += usize::from(opened);
             top_members += n;
             left_packed += p;
@@ -157,13 +164,13 @@ fn every_cx_and_z_is_lh_and_packs_again() {
     }
     println!("{c:#?}");
     println!(
-        "members walk: {tops_opened} of {} CX LH files open as containers, {top_members} members, \
-         {left_packed} left CX LH-packed",
+        "members walk: {tops_opened} of {} CX LH files open as containers ({top_wrap_lh} with \
+         the wrap CX LH at the top), {top_members} members, {left_packed} still CX LH",
         c.files
     );
     println!(
         "members walk over {others} other files ({others_opened} open): {other_members} members, \
-         {other_packed} left CX LH-packed"
+         {other_packed} still CX LH"
     );
     if let Some((stored, plain, packed, secs)) = largest {
         println!(
@@ -187,4 +194,5 @@ fn every_cx_and_z_is_lh_and_packs_again() {
     assert_eq!(c.files, c.repacked_is_lh);
     assert_eq!(c.pad32_originals, c.pad32_kept);
     assert_eq!(left_packed + other_packed, 0);
+    assert_eq!(top_wrap_lh, tops_opened);
 }

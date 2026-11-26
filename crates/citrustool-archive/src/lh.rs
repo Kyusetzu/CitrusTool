@@ -1067,6 +1067,49 @@ mod tests {
     }
 
     #[test]
+    fn lh_chained_fallback_fits_every_count() {
+        for (form, symbols) in [(LENGTHS, 512), (OFFSETS, 32)] {
+            for n in 2..=symbols {
+                // skewed counts, so the groups differ in depth
+                let mut freq: Vec<u64> = (0..n as u64).map(|i| 1 + i * i).collect();
+                freq.resize(symbols, 0);
+                let (nodes, root) = chained(&freq, form);
+                let table = layout(&nodes, root, form).expect("the chain lays out");
+                let codes = codes(&nodes, root, symbols).expect("short codes");
+                for (sym, &(code, len)) in codes.iter().enumerate().take(n) {
+                    let bits: Vec<u8> = (0..len).rev().map(|k| (code >> k) as u8 & 1).collect();
+                    assert_eq!(
+                        walk_code(&table, form, &bits),
+                        Some(sym as u16),
+                        "{n}: {sym}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lh_padded_member_is_seen_up_to_its_alignment() {
+        let plain = b"padded padded padded padded".to_vec();
+        let mut packed = compress(&plain);
+        let end = validate(&packed).unwrap();
+        packed.resize(end + 0x7F, 0);
+        assert_eq!(wrap::detect(&packed), None, "more than 31 zeros");
+        assert_eq!(wrap::detect_padded(&packed, 0x80), Some(Wrap::Lh));
+        assert_eq!(wrap::detect_padded(&packed, 0x7F), None);
+        assert_eq!(
+            wrap::unwrap_padded(&packed, 0x80).unwrap(),
+            (Some(Wrap::Lh), plain)
+        );
+        packed.push(1);
+        assert_eq!(
+            wrap::detect_padded(&packed, 0x1000),
+            None,
+            "padding is zeros"
+        );
+    }
+
+    #[test]
     fn lh_trees_fit_every_shape() {
         let check = |freq: &[u64], form: Form| {
             let (table, codes) = build_tree(freq, form);
