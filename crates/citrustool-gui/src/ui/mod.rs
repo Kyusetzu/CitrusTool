@@ -239,8 +239,10 @@ pub(super) fn at_least<R>(
     })
 }
 
-/// What the area of [`at_least`] follows: the widget a screen reader asked into view or the
-/// keyboard just focused, for the frames an area inside takes to bring it into its own view.
+/// What the area of [`at_least`] follows: the widget a screen reader asked into view or that
+/// just got the focus without pointer input in the same frame (mostly the keyboard; a focus that
+/// lands a frame after a click is followed too, which only moves a widget not wholly shown), for
+/// the frames an area inside takes to bring it into its own view.
 #[derive(Clone, Default)]
 struct Follow {
     /// The widget, by its id's value, and how many frames it was followed.
