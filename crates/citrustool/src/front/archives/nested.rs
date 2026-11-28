@@ -216,6 +216,7 @@ fn empty_record(kind: Option<&FileKind>) -> ContainerKinds {
         Some("SARC") => Kind::Sarc,
         Some("NARC") => Kind::Narc,
         Some("DARC") => Kind::Darc,
+        Some("OBT") => Kind::Obt,
         _ => Kind::Pack,
     };
     ContainerKinds::new(kind, Vec::new())
@@ -525,9 +526,16 @@ pub(super) fn decode_nested(cache: &Cache, key: Key) -> Option<NestedRead> {
     }
     let mut containers = Nested::new();
     for c in &cache.nested {
-        let kind = [Kind::Garc, Kind::Pack, Kind::Sarc, Kind::Narc, Kind::Darc]
-            .into_iter()
-            .find(|k| k.name() == c.container)?;
+        let kind = [
+            Kind::Garc,
+            Kind::Pack,
+            Kind::Sarc,
+            Kind::Narc,
+            Kind::Darc,
+            Kind::Obt,
+        ]
+        .into_iter()
+        .find(|k| k.name() == c.container)?;
         if c.segment.len() != c.member.len() {
             return None;
         }

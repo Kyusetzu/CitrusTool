@@ -502,3 +502,27 @@ pub fn lh_long_literals(plain: &[u8], extra: usize) -> Vec<u8> {
     out.resize(align(out.len(), 4), 0);
     out
 }
+
+/// An OBT of `members` (flag, stored bytes): one entry of offset, size and flag per member (all
+/// u32, little-endian), then the members back to back right after the table, as real OBTs are.
+pub fn obt_bytes(members: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut b = Vec::new();
+    let mut at = 12 * members.len();
+    for (flag, bytes) in members {
+        for v in [at, bytes.len(), *flag as usize] {
+            b.extend((v as u32).to_le_bytes());
+        }
+        at += bytes.len();
+    }
+    for (_, bytes) in members {
+        b.extend(*bytes);
+    }
+    b
+}
+
+/// `plain` LZ11-packed and zero-padded to 4 bytes, as an OBT stores a flag-1 member.
+pub fn obt_lz11(plain: &[u8]) -> Vec<u8> {
+    let mut b = crate::lz11::compress(plain);
+    b.resize(align(b.len(), 4), 0);
+    b
+}

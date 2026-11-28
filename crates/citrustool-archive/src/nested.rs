@@ -223,7 +223,7 @@ fn walk(
                 Some(prev) => {
                     let plain = prev.plain();
                     let n = plain.len() as u64;
-                    match container::detect(plain, n) {
+                    match container::detect_at(plain, n, None, Some(prev.kind)) {
                         None => Err(container::none_found(&up)),
                         Some(inner) => {
                             open_member(inner, &mut Cursor::new(plain), n, segment, b, &up)
@@ -348,18 +348,19 @@ pub fn apply_members(
         }
         let _stored_hold = b.budget.hold(m.len(), &here)?;
         let stored = container::read(kind, src, m)?;
-        if let Some(new) = apply(&stored, padding, edit, depth, b, &here)? {
+        if let Some(new) = apply(kind, &stored, padding, edit, depth, b, &here)? {
             out.insert(m.segment.clone(), new);
         }
     }
     Ok(out)
 }
 
-/// The new stored bytes of a member stored as `stored` (in a container at level `depth`, whose
-/// members carry up to `padding` bytes) once `edit` is made, packed again as it was; `None` when
-/// its content stays (packing anew may give other bytes for the same content, so the content
-/// decides). `at` names it in errors.
+/// The new stored bytes of a member stored as `stored` (in a container of kind `parent` at level
+/// `depth`, whose members carry up to `padding` bytes) once `edit` is made, packed again as it
+/// was; `None` when its content stays (packing anew may give other bytes for the same content, so
+/// the content decides). `at` names it in errors.
 fn apply(
+    parent: Kind,
     stored: &[u8],
     padding: usize,
     edit: &Edit,
@@ -386,7 +387,8 @@ fn apply(
     let mut _rebuilt_hold = None;
     if !edit.members.is_empty() {
         let len = new.len() as u64;
-        let kind = container::detect(&new, len).ok_or_else(|| container::none_found(at))?;
+        let kind = container::detect_at(&new, len, None, Some(parent))
+            .ok_or_else(|| container::none_found(at))?;
         let replace = apply_members(
             kind,
             &mut Cursor::new(&new[..]),
@@ -532,7 +534,7 @@ mod tests {
         let wrong = segs(&["0000", "0", "x"]);
         let err = open(Kind::Garc, &mut Cursor::new(&top), len, &wrong, &b, "f").unwrap_err();
         assert!(
-            matches!(&err, ArchiveError::Missing(m) if m == "f::0000::0: no container found (GARC, pack, SARC, NARC or DARC)")
+            matches!(&err, ArchiveError::Missing(m) if m == "f::0000::0: no container found (GARC, pack, SARC, NARC, DARC or OBT)")
         );
         assert_eq!(
             budget.left(),

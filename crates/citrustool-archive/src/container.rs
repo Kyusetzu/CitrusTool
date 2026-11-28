@@ -1,4 +1,4 @@
-//! One container model over GARC, Game Freak packs, DARC, SARC and NARC: each lists
+//! One container model over GARC, Game Freak packs, DARC, SARC, NARC and OBT: each lists
 //! its members, reads one and rebuilds itself with some of them replaced, keeping every other
 //! member's bytes, order, gaps and padding. An unchanged container rebuilds byte-identical.
 //!
@@ -10,7 +10,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use crate::wrap::{self, Wrap};
-use crate::{ArchiveError, address, darc, garc, narc, pack, sarc};
+use crate::{ArchiveError, address, darc, garc, narc, obt, pack, sarc};
 
 const WHAT: &str = "container";
 
@@ -22,6 +22,7 @@ pub enum Kind {
     Sarc,
     Narc,
     Darc,
+    Obt,
 }
 
 impl Kind {
@@ -33,6 +34,7 @@ impl Kind {
             Kind::Sarc => "SARC",
             Kind::Narc => "NARC",
             Kind::Darc => "DARC",
+            Kind::Obt => "OBT",
         }
     }
 }
@@ -77,9 +79,17 @@ pub const HEAD: usize = 4 + 4 * 0x10000;
 /// The container whose first bytes are `head` and whose whole length is `len`, if it is one: GARC
 /// and DARC by their magic (DARC with its byte-order mark and header size, [`darc::is_darc`]), SARC by its magic, byte-order mark and
 /// SFAT ([`sarc::is_sarc`]), NARC by its magic, byte-order mark and chunk chain
-/// ([`narc::is_narc`]), a pack by a table that fits it exactly
+/// ([`narc::is_narc`]), an OBT by a table that fits it exactly ([`obt::is_obt`]; never a
+/// one-member raw one, see [`detect_at`]), a pack by a table that fits it exactly
 /// (`head` must hold the table: up to [`HEAD`] bytes, or the whole file).
 pub fn detect(head: &[u8], len: u64) -> Option<Kind> {
+    detect_at(head, len, None, None)
+}
+
+/// [`detect`] for a file named `name` (its path, if known) inside a container of kind `parent`
+/// (if any): the one form a table alone cannot tell, a one-member raw OBT, counts under an
+/// `.obt` name or inside an OBT.
+pub fn detect_at(head: &[u8], len: u64, name: Option<&str>, parent: Option<Kind>) -> Option<Kind> {
     if head.starts_with(b"CRAG") {
         return Some(Kind::Garc);
     }
@@ -92,6 +102,13 @@ pub fn detect(head: &[u8], len: u64) -> Option<Kind> {
     if narc::is_narc(head, len) {
         return Some(Kind::Narc);
     }
+    let obt_named = name.is_some_and(|n| {
+        let n = n.as_bytes();
+        n.len() >= 4 && n[n.len() - 4..].eq_ignore_ascii_case(b".obt")
+    });
+    if obt::is_obt(head, len, obt_named || parent == Some(Kind::Obt)) {
+        return Some(Kind::Obt);
+    }
     let len = usize::try_from(len).ok()?;
     pack::pack_head(head, len).map(|_| Kind::Pack)
 }
@@ -99,7 +116,7 @@ pub fn detect(head: &[u8], len: u64) -> Option<Kind> {
 /// What a file or member that holds no container says: `at` names it.
 pub fn none_found(at: &str) -> ArchiveError {
     ArchiveError::Missing(format!(
-        "{at}: no container found (GARC, pack, SARC, NARC or DARC)"
+        "{at}: no container found (GARC, pack, SARC, NARC, DARC or OBT)"
     ))
 }
 
@@ -193,7 +210,8 @@ fn read_all(kind: Kind, r: &mut (impl Read + Seek), max: u64) -> Result<Vec<u8>,
 
 /// The members of the container `kind` read from `r` (`len` bytes long). Only the header and
 /// tables are read; GARC sub-files come in entry order, pack members in index order, DARC files
-/// in table order, SARC files in SFAT (hash) order, NARC files in BTAF order.
+/// in table order, SARC files in SFAT (hash) order, NARC files in BTAF order, OBT members in
+/// table order.
 pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Member>, ArchiveError> {
     let first = |r: &mut _, n: u64| read_range(r, 0..n.min(len));
     match kind {
@@ -280,14 +298,28 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                 })
                 .collect())
         }
+        Kind::Obt => {
+            let bad = || ArchiveError::format("OBT", "no OBT table");
+            let n = obt::head_len(&first(r, 4)?).ok_or_else(bad)?;
+            let head = first(r, n as u64)?;
+            Ok(obt::read_head(&head, len)?
+                .iter()
+                .enumerate()
+                .map(|(i, e)| Member {
+                    segment: i.to_string(),
+                    range: e.range(),
+                    name: None,
+                })
+                .collect())
+        }
     }
 }
 
 /// The member of `members` (as [`list`] gave them for `kind`) that `segment` names: a GARC
-/// segment by its entry and sub-file (`12`, `0012` and `0012.0` name the same), a pack's by its
-/// index, a DARC's by its exact path, a SARC's by its exact name or a `#` hash in any case, a
-/// NARC's by its exact path or (nameless) its index (none when two members share the segment;
-/// [`lookup`] says so).
+/// segment by its entry and sub-file (`12`, `0012` and `0012.0` name the same), a pack's or an
+/// OBT's by its index, a DARC's by its exact path, a SARC's by its exact name or a `#` hash in any
+/// case, a NARC's by its exact path or (nameless) its index (none when two members share the
+/// segment; [`lookup`] says so).
 pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a Member> {
     match kind {
         Kind::Garc => {
@@ -299,7 +331,7 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
                 .ok()?;
             members.get(at)
         }
-        Kind::Pack => members.get(address::number(segment)?),
+        Kind::Pack | Kind::Obt => members.get(address::number(segment)?),
         // a NARC whose members show no name is numbered like a pack
         Kind::Narc => {
             let numbered = members.iter().all(|m| m.name.is_none());
@@ -359,7 +391,7 @@ impl<W: Write> Write for Limited<'_, W> {
 }
 
 /// [`rebuild`], refused when the result would be larger than `max`. A GARC streams its untouched
-/// data from `src`; a pack, DARC, SARC or NARC (at most `max` bytes) is read whole. A pack's size is
+/// data from `src`; a pack, DARC, SARC, NARC or OBT (at most `max` bytes) is read whole. A pack's size is
 /// checked before it is built. A key naming no member is an error (a new SARC member is added by
 /// [`sarc::rebuild`]).
 pub fn rebuild_within(
@@ -445,6 +477,11 @@ pub fn rebuild_within(
                 return Err(too_large(max));
             }
             out.write_all(&new)?;
+            Ok(())
+        }
+        Kind::Obt => {
+            let b = read_all(kind, src, max)?;
+            out.write_all(&obt::rebuild(&b, replace, max)?)?;
             Ok(())
         }
     }

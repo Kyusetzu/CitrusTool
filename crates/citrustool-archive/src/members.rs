@@ -503,7 +503,11 @@ fn walk_level(
                 match visit(&seen) {
                     Step::Skip => continue,
                     // only a container is gone into: its head tells
-                    Step::Enter if container::detect(&head, m.len()).is_none() => continue,
+                    Step::Enter
+                        if container::detect_at(&head, m.len(), None, Some(kind)).is_none() =>
+                    {
+                        continue;
+                    }
                     step => (whole(src), step),
                 }
             }
@@ -526,7 +530,7 @@ fn walk_level(
             step
         };
         let size = plain.len() as u64;
-        let nested = container::detect(&plain, size);
+        let nested = container::detect_at(&plain, size, None, Some(kind));
         if let (Step::Enter, Some(inner)) = (step, nested)
             && depth < container::MAX_DEPTH
             && held + size <= HELD
@@ -2758,7 +2762,7 @@ mod tests {
         let err = list(root, "t.bin").unwrap_err().to_string();
         assert_eq!(
             err,
-            "t.bin: no container found (GARC, pack, SARC, NARC or DARC)"
+            "t.bin: no container found (GARC, pack, SARC, NARC, DARC or OBT)"
         );
     }
 
