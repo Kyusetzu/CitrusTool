@@ -1152,7 +1152,10 @@ pub fn romfs_path(path: &str) -> &str {
 /// first unpacked CGFX magic (read from its first bytes, the whole file only later).
 fn path_may_hold(path: &Path, name: &str) -> bool {
     use std::io::Read;
-    let Ok(head) = std::fs::File::open(path).and_then(|mut f| wrap::read_head(&mut f, 0x40)) else {
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
+    let size = usize::try_from(len).unwrap_or(usize::MAX);
+    let Ok(head) = std::fs::File::open(path).and_then(|mut f| wrap::read_head(&mut f, 0x40, size))
+    else {
         return false;
     };
     if !may_hold_cgfx(name, &head) {
@@ -1161,10 +1164,7 @@ fn path_may_hold(path: &Path, name: &str) -> bool {
     if is_banner(name, &head) || head.starts_with(b"CGFX") {
         return true;
     }
-    let len = std::fs::metadata(path).map_or(0, |m| m.len());
-    if !wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 4)
-        .is_some_and(|(_, inner)| inner.starts_with(b"CGFX"))
-    {
+    if !wrap::head(&head, size, 4).is_some_and(|(_, inner)| inner.starts_with(b"CGFX")) {
         return false;
     }
     if head.len() as u64 >= len {

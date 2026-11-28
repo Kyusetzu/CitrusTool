@@ -57,7 +57,7 @@ fn listed_ext(name: &str) -> bool {
 fn sniff_ext(path: &Path) -> Option<&'static str> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().map_or(0, |m| m.len());
-    let head = wrap::read_head(&mut f, 0x40).ok()?;
+    let head = wrap::read_head(&mut f, 0x40, usize::try_from(len).unwrap_or(usize::MAX)).ok()?;
     content_ext(&head).or_else(|| {
         let (_, inner) = wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 8)?;
         content_ext(&inner)
@@ -785,7 +785,7 @@ impl TextProject {
 
     fn packed_xml(&self, path: &str) -> bool {
         std::fs::File::open(self.root.join(path))
-            .and_then(|mut f| wrap::read_head(&mut f, 64))
+            .and_then(|mut f| wrap::read_head(&mut f, 64, usize::MAX))
             .is_ok_and(|head| {
                 wrap::by_type(&head).is_some()
                     && citrustool_texture::lz11::decompress_prefix(&head, 5)

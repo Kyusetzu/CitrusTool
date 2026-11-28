@@ -21,6 +21,7 @@ use crate::ArchiveError;
 use crate::address::{self, Address};
 use crate::container::{self, Kind, Member};
 use crate::garc::{self, Garc};
+use crate::lh;
 use crate::nested::{self, Bounds, Budget, Edit, Level};
 use crate::pack::pack;
 use crate::wrap::{self, Wrap};
@@ -388,7 +389,8 @@ pub fn may_walk(path: &Path) -> bool {
         return false;
     };
     let len = f.metadata().map_or(0, |m| m.len());
-    let Ok(head) = wrap::read_head(&mut f, 0x40) else {
+    let size = usize::try_from(len).unwrap_or(usize::MAX);
+    let Ok(head) = wrap::read_head(&mut f, 0x40, size) else {
         return false;
     };
     magic(&head)
@@ -1208,23 +1210,8 @@ pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveEr
     };
     let mut limit = 64usize << 10;
     loop {
-        // as many stored bytes as make `limit` unpacked ones, more while that is too few (a CX
-        // LH stream with longer codes than its encoder writes)
-        let mut want = wrap::stored_for(&stored, limit).min(whole);
-        let plain = loop {
-            if stored.len() < want {
-                f.seek(SeekFrom::Start(stored.len() as u64))?;
-                (&mut f)
-                    .take((want - stored.len()) as u64)
-                    .read_to_end(&mut stored)?;
-            }
-            match wrap::head(&stored, whole, limit) {
-                Some((_, plain)) => break plain,
-                None if want < whole && (want as u64) < 4 * MAX_MEMBER => {
-                    want = want.saturating_mul(2).min(whole);
-                }
-                None => return Err(none()),
-            }
+        let Some(plain) = packed_prefix(&mut f, &mut stored, whole, limit)? else {
+            return Err(none());
         };
         let all = plain.len() as u64 >= n;
         if let Some(kind) = container::detect(&plain, n) {
@@ -1240,6 +1227,37 @@ pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveEr
             return Err(none());
         }
         limit = limit.saturating_mul(4);
+    }
+}
+
+/// The first `limit` unpacked bytes of the packed file `f` (`whole` bytes, its first ones in
+/// `stored`), reading on into `stored` as far as they take; None when they do not unpack. A CX LH
+/// stream with sound trees but longer codes than its encoder writes (more stored bytes than
+/// [`wrap::stored_for`] allows) is read on in doubling steps; any other stream fails at once.
+fn packed_prefix(
+    f: &mut (impl Read + Seek),
+    stored: &mut Vec<u8>,
+    whole: usize,
+    limit: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut want = wrap::stored_for(stored, limit).min(whole);
+    loop {
+        if stored.len() < want {
+            f.seek(SeekFrom::Start(stored.len() as u64))?;
+            f.by_ref()
+                .take((want - stored.len()) as u64)
+                .read_to_end(stored)?;
+        }
+        if let Some((_, plain)) = wrap::head(stored, whole, limit) {
+            return Ok(Some(plain));
+        }
+        // only a sound CX LH start can have run short; anything else is broken
+        let short_lh = wrap::by_type(stored) == Some(Wrap::Lh) && lh::looks_lh(stored, whole);
+        if short_lh && want < whole && (want as u64) < 4 * MAX_MEMBER {
+            want = want.saturating_mul(2).min(whole);
+        } else {
+            return Ok(None);
+        }
     }
 }
 
@@ -1521,10 +1539,17 @@ fn starts_as_container(path: &Path) -> bool {
     let Ok(len) = f.metadata().map(|m| m.len()) else {
         return false;
     };
-    let Ok(mut head) = wrap::read_head(&mut f, 0x40) else {
+    let size = usize::try_from(len).unwrap_or(usize::MAX);
+    let Ok(mut head) = wrap::read_head(&mut f, 0x40, size) else {
         return false;
     };
-    let want = wrap::stored_for(&head, container::HEAD);
+    // a 0x40 start that cannot be CX LH ("@" text) is read no further
+    let lh_start = wrap::by_type(&head) == Some(Wrap::Lh);
+    let want = if lh_start && lh::head_need(&head, size).is_none() {
+        head.len()
+    } else {
+        wrap::stored_for(&head, container::HEAD)
+    };
     if (&mut f)
         .take(want.saturating_sub(head.len()) as u64)
         .read_to_end(&mut head)
@@ -2599,6 +2624,82 @@ mod tests {
         let stored = &darc[f.offset..f.offset + f.size];
         assert_eq!(wrap::detect(stored), Some(Wrap::Yaz0));
         assert_eq!(&stored[8..16], &header, "the Yaz0 header kept");
+    }
+
+    #[test]
+    fn an_lh_top_with_codes_longer_than_21_bits_is_listed() {
+        use crate::testing::{lh_long_literals, sarc_bytes};
+        // tables past the first 64 KiB, so the walk asks for 256 KiB unpacked; literals of 22
+        // bits take more stored bytes for them than `stored_for` allows
+        let names: Vec<String> = (0..3000)
+            .map(|i| format!("folder/a_rather_long_name_{i:05}.bin"))
+            .collect();
+        let noise: Vec<u8> = (0..200_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let mut files: Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|n| (n.as_str(), b"x".as_slice()))
+            .collect();
+        files.push(("zz.bin", &noise));
+        let sarc = sarc_bytes(false, 4, &files);
+        let packed = lh_long_literals(&sarc, 14);
+        let limit = 256usize << 10;
+        assert!(packed.len() > wrap::stored_for(&packed, limit));
+        assert!(
+            wrap::stored_for(&packed, limit)
+                < crate::lh::trees_end(&packed).unwrap() + limit * 22 / 8
+        );
+        let (dir, file) = loose("a.cx", &packed);
+        let (kind, members) = list(dir.path(), &file).unwrap();
+        assert_eq!(kind, Kind::Sarc);
+        assert_eq!(members.len(), 3001);
+    }
+
+    /// A reader that counts the bytes read from it.
+    struct Counted<'a>(Cursor<&'a [u8]>, u64);
+
+    impl Read for Counted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1 += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for Counted<'_> {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    #[test]
+    fn a_broken_or_unpacked_top_fails_without_reading_on() {
+        // a broken LZ11 stream: its first copy reaches before the start
+        let mut lz = vec![0x11, 0x00, 0x00, 0x10, 0x80, 0x0F, 0xFF];
+        lz.resize(8 << 20, 0);
+        // text that starts as CX LH's type byte
+        let text: Vec<u8> = b"@echo off\r\n"
+            .iter()
+            .copied()
+            .cycle()
+            .take(8 << 20)
+            .collect();
+        for b in [&lz, &text] {
+            let mut f = Counted(Cursor::new(b.as_slice()), 0);
+            let mut stored = b[..container::HEAD].to_vec();
+            f.seek(SeekFrom::Start(stored.len() as u64)).unwrap();
+            let limit = 64 << 10;
+            assert_eq!(
+                packed_prefix(&mut f, &mut stored, b.len(), limit).unwrap(),
+                None
+            );
+            assert!(
+                f.1 <= (limit + limit / 8 + 16) as u64,
+                "{} bytes read on",
+                f.1
+            );
+        }
     }
 
     #[test]

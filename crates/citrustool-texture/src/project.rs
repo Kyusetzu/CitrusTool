@@ -68,7 +68,8 @@ impl Holder {
         use std::io::{Read, Seek, SeekFrom};
         let mut f = std::fs::File::open(path).ok()?;
         let len = f.metadata().map_or(0, |m| m.len());
-        let head = wrap::read_head(&mut f, 0x40).ok()?;
+        let head =
+            wrap::read_head(&mut f, 0x40, usize::try_from(len).unwrap_or(usize::MAX)).ok()?;
         let tail = || {
             let mut tail = Vec::new();
             if len >= CLIM_FOOTER as u64

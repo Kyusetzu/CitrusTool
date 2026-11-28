@@ -160,15 +160,16 @@ pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
     }
 }
 
-/// The first `base` bytes of `r` for a probe by [`head`], more when they start as CX LH: then
-/// as many as [`lh::head_need`] asks for its trees (at most [`crate::container::HEAD`]), which come before
+/// The first `base` bytes of `r`, a file of `len` bytes (`usize::MAX` when not known), for a
+/// probe by [`head`], more when they start as a plausible CX LH stream: then as many as
+/// [`lh::head_need`] asks for its trees (at most [`crate::container::HEAD`]), which come before
 /// any data and may take more than `base`.
-pub fn read_head(r: &mut impl Read, base: usize) -> std::io::Result<Vec<u8>> {
+pub fn read_head(r: &mut impl Read, base: usize, len: usize) -> std::io::Result<Vec<u8>> {
     let mut head = Vec::new();
     r.take(base as u64).read_to_end(&mut head)?;
     // the header tells the offset tree's field, that field the rest
     for _ in 0..2 {
-        let Some(need) = lh::head_need(&head).filter(|_| head.first() == Some(&0x40)) else {
+        let Some(need) = lh::head_need(&head, len).filter(|_| head.first() == Some(&0x40)) else {
             break;
         };
         let need = need.min(lh::HEAD_MAX).min(crate::container::HEAD);

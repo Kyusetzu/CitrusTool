@@ -83,8 +83,10 @@ pub const HEAD_MAX: usize = 8 + 4 * 0x10000 + 4 * 0x100 + HEAD_SLACK;
 /// hold its header, both tree blocks and a little stream ([`HEAD_SLACK`]), as far as `head`
 /// tells: when it ends before the offset tree's size field, only up to that field. Call it again
 /// with the longer head until it asks for no more. None when `head` is too short for the header
-/// and the length tree's field, or is no CX LH start; at most [`HEAD_MAX`].
-pub fn head_need(head: &[u8]) -> Option<usize> {
+/// and the length tree's field, or is no CX LH start: its size has to be [`plausible`] for a
+/// file of `len` bytes (`usize::MAX` when the length is not known); at most [`HEAD_MAX`].
+pub fn head_need(head: &[u8], len: usize) -> Option<usize> {
+    plausible(head, len)?;
     let offsets = offsets_field(head)?;
     Some(trees_end(head).map_or(offsets + 1, |end| end + HEAD_SLACK))
 }
@@ -747,18 +749,17 @@ fn codes(nodes: &[Node], root: usize, symbols: usize) -> Option<Vec<(u64, u32)>>
 }
 
 /// The code of every symbol of `freq` that has a frequency: a table in the block's node layout of
-/// `form` and each symbol's bits and their count. A Huffman code when it lays out with codes of
-/// at most [`MAX_CODE`] bits, its counts halved (each used one kept at 1 at least) until they
-/// are; else the chained code that always does.
+/// `form` and each symbol's bits and their count. A Huffman code when it has codes of at most
+/// [`MAX_CODE`] bits and lays out, its counts halved (each used one kept at 1 at least) until it
+/// does; else, once every count is 1, the chained code that always does.
 fn build_tree(freq: &[u64], form: Form) -> (Vec<u16>, Vec<(u64, u32)>) {
     let mut flat = freq.to_vec();
     loop {
         let (nodes, root) = huffman(&flat);
-        if let Some(c) = codes(&nodes, root, freq.len()) {
-            if let Some(t) = layout(&nodes, root, form) {
-                return (t, c);
-            }
-            break;
+        if let Some(c) = codes(&nodes, root, freq.len())
+            && let Some(t) = layout(&nodes, root, form)
+        {
+            return (t, c);
         }
         if flat.iter().all(|&f| f <= 1) {
             break;
@@ -1104,6 +1105,57 @@ mod tests {
     }
 
     #[test]
+    fn lh_tree_flattens_when_the_layout_fails() {
+        // near-equal counts over 32 offsets: Huffman's tree is short but does not lay out within
+        // the offset tree's reach of 7; flattened counts give one that does
+        let mut freq = vec![
+            25u64, 44, 23, 27, 22, 28, 29, 22, 35, 40, 33, 31, 37, 34, 39, 26, 39, 33, 38, 43, 22,
+            30, 23, 31, 41, 44, 29, 29, 27, 26, 22, 31,
+        ];
+        let (nodes, root) = huffman(&freq);
+        assert!(codes(&nodes, root, 32).is_some() && layout(&nodes, root, OFFSETS).is_none());
+        let (table, c) = build_tree(&freq, OFFSETS);
+        let (nodes, root) = chained(&freq, OFFSETS);
+        let chain = codes(&nodes, root, 32).unwrap();
+        let cost = |c: &[(u64, u32)]| -> u64 {
+            c.iter()
+                .zip(&freq)
+                .map(|(&(_, n), f)| u64::from(n) * f)
+                .sum()
+        };
+        assert!(
+            cost(&c) < cost(&chain),
+            "{} vs the chain's {}",
+            cost(&c),
+            cost(&chain)
+        );
+        for (sym, &(code, len)) in c.iter().enumerate() {
+            let bits: Vec<u8> = (0..len).rev().map(|k| (code >> k) as u8 & 1).collect();
+            assert_eq!(walk_code(&table, OFFSETS, &bits), Some(sym as u16));
+        }
+        // equal counts stay as they are: the chain
+        freq.fill(1);
+        let (table, c) = build_tree(&freq, OFFSETS);
+        assert_eq!(c.len(), 32);
+        assert!(!table.is_empty());
+    }
+
+    #[test]
+    fn lh_head_need_wants_a_plausible_size() {
+        // "@echo off": a size of 0x686365 cannot come from 40 bytes
+        let text = b"@echo off\r\nrem a batch file, not a stream\r\n";
+        assert_eq!(head_need(text, text.len()), None);
+        let head = wrap::read_head(&mut &text[..], 0x10, text.len()).unwrap();
+        assert_eq!(head.len(), 0x10);
+        // a size of 0 or above 64 MiB is no stream whatever the length
+        let mut b = crate::testing::lh_long_literals(b"abc", 0);
+        assert!(head_need(&b, usize::MAX).is_some());
+        b[1..4].fill(0);
+        b.splice(4..4, (65u32 << 20).to_le_bytes());
+        assert_eq!(head_need(&b, usize::MAX), None);
+    }
+
+    #[test]
     fn lh_codes_stay_within_21_bits() {
         // Fibonacci counts: a plain Huffman code over 30 symbols is 29 bits deep
         let mut freq = vec![1u64, 1];
@@ -1138,18 +1190,20 @@ mod tests {
         let trees = 4 + 2 + (517 * 9usize).div_ceil(8).div_ceil(4) * 4 + 4;
         assert!(trees > 0x40);
         // the header alone tells where the offset tree's field is; then all
-        let field = head_need(&b[..8]).unwrap();
+        let field = head_need(&b[..8], b.len()).unwrap();
         assert!(field > 8 && field <= trees - 3, "{field}");
-        assert!(head_need(&b[..field]).unwrap() >= trees);
-        assert_eq!(head_need(&b[..3]), None);
-        assert_eq!(head_need(b"darc"), None);
-        let head = wrap::read_head(&mut &b[..], 0x40).unwrap();
+        assert!(head_need(&b[..field], b.len()).unwrap() >= trees);
+        assert_eq!(head_need(&b[..3], b.len()), None);
+        assert_eq!(head_need(b"darc", 4), None);
+        let head = wrap::read_head(&mut &b[..], 0x40, b.len()).unwrap();
         assert!(looks_lh(&head, b.len()));
         let (w, p) = wrap::head(&head, b.len(), 4).unwrap();
         assert_eq!((w, p.as_slice()), (Wrap::Lh, b"darc".as_slice()));
         // other bytes: just the base
         assert_eq!(
-            wrap::read_head(&mut &[7u8; 100][..], 0x40).unwrap().len(),
+            wrap::read_head(&mut &[7u8; 100][..], 0x40, 100)
+                .unwrap()
+                .len(),
             0x40
         );
         // 11 bits a literal: more than 9 stored bytes per 8
