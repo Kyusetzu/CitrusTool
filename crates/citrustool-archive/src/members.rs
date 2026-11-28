@@ -21,10 +21,10 @@ use crate::ArchiveError;
 use crate::address::{self, Address};
 use crate::container::{self, Kind, Member};
 use crate::garc::{self, Garc};
-use crate::lh;
 use crate::nested::{self, Bounds, Budget, Edit, Level};
 use crate::pack::pack;
 use crate::wrap::{self, Wrap};
+use crate::{lh, obt};
 
 const WHAT: &str = "archive member";
 /// Where the first change of a GARC through its members keeps the archive, project-relative:
@@ -311,7 +311,7 @@ fn open_top(full: &Path, file: &str) -> Result<Top, ArchiveError> {
     (&mut f)
         .take(container::HEAD as u64)
         .read_to_end(&mut head)?;
-    if let Some(kind) = container::detect(&head, len) {
+    if let Some(kind) = container::detect_at(&head, len, Some(file), None) {
         return Ok(Top {
             kind,
             src: Source::File(f),
@@ -340,7 +340,8 @@ fn packed_top(file: &str, bytes: &[u8]) -> Result<(Kind, Wrap, Vec<u8>), Archive
     let (Some(w), plain) = wrap::unwrap(bytes)? else {
         return Err(none());
     };
-    let kind = container::detect(&plain, plain.len() as u64).ok_or_else(none)?;
+    let kind =
+        container::detect_at(&plain, plain.len() as u64, Some(file), None).ok_or_else(none)?;
     Ok((kind, w, plain))
 }
 
@@ -353,7 +354,7 @@ pub fn top_plain(file: &str, bytes: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
         return Err(refuse(format!("{file} is larger than 64 MiB")));
     }
     let head = &bytes[..bytes.len().min(container::HEAD)];
-    if container::detect(head, bytes.len() as u64).is_some() {
+    if container::detect_at(head, bytes.len() as u64, Some(file), None).is_some() {
         return Ok(bytes);
     }
     if wrap::by_type(&bytes).is_none() {
@@ -367,7 +368,8 @@ pub fn top_plain(file: &str, bytes: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
 pub fn read_in(address: &str, top: &[u8]) -> Result<Vec<u8>, ArchiveError> {
     let p = member_path(address)?;
     let len = top.len() as u64;
-    let kind = container::detect(top, len).ok_or_else(|| container::none_found(&p.file))?;
+    let kind = container::detect_at(top, len, Some(&p.file), None)
+        .ok_or_else(|| container::none_found(&p.file))?;
     let budget = Budget::new(HELD);
     let b = bounds(&budget, &wrap::no_progress);
     let level = nested::open_last(kind, &mut Cursor::new(top), len, &p.segments, &b, &p.file)?
@@ -450,9 +452,23 @@ pub fn walk(
 /// [`walk`] over a top file `file` whose plain bytes `top` are at hand ([`top_plain`]).
 pub fn walk_in(file: &str, top: &[u8], visit: &mut dyn FnMut(&Seen) -> Step) {
     let len = top.len() as u64;
-    if let Some(kind) = container::detect(top, len) {
+    if let Some(kind) = container::detect_at(top, len, Some(file), None) {
         walk_level(kind, &mut Cursor::new(top), len, file, 1, len, visit);
     }
+}
+
+/// Whether the plain member `m` of a `kind` container in `src`, whose first bytes are `head`,
+/// holds a container: its head tells, or, for an OBT whose table runs past `head` (more than
+/// [`PEEK`] / 12 members), its table read in full.
+fn holds_container(src: &mut (impl Read + Seek), m: &Member, head: &[u8], kind: Kind) -> bool {
+    if container::detect_at(head, m.len(), None, Some(kind)).is_some() {
+        return true;
+    }
+    let Some(t) = obt::head_len(head).filter(|&t| t > head.len() && t as u64 <= m.len()) else {
+        return false;
+    };
+    read_range(src, m.range.start..m.range.start + t as u64)
+        .is_ok_and(|table| container::detect_at(&table, m.len(), None, Some(kind)).is_some())
 }
 
 /// The members of the container `kind` read from `src` (`len` bytes, at `at`), `depth` levels
@@ -503,11 +519,7 @@ fn walk_level(
                 match visit(&seen) {
                     Step::Skip => continue,
                     // only a container is gone into: its head tells
-                    Step::Enter
-                        if container::detect_at(&head, m.len(), None, Some(kind)).is_none() =>
-                    {
-                        continue;
-                    }
+                    Step::Enter if !holds_container(src, m, &head, kind) => continue,
                     step => (whole(src), step),
                 }
             }
@@ -1135,9 +1147,12 @@ pub fn open_container(root: &Path, address: &str) -> Result<Opened, ArchiveError
         (top.kind, top.len, top.src)
     } else {
         let p = member_path(address)?;
-        let plain = open_member(&full, &p)?.into_plain();
+        let level = open_member(&full, &p)?;
+        let parent = level.kind;
+        let plain = level.into_plain();
         let len = plain.len() as u64;
-        let kind = container::detect(&plain, len).ok_or_else(|| container::none_found(address))?;
+        let kind = container::detect_at(&plain, len, None, Some(parent))
+            .ok_or_else(|| container::none_found(address))?;
         (kind, len, Source::Bytes(Cursor::new(plain)))
     };
     let members = container::list(kind, &mut src, len)?;
@@ -1203,7 +1218,7 @@ pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveEr
     (&mut f)
         .take(container::HEAD as u64)
         .read_to_end(&mut stored)?;
-    if let Some(kind) = container::detect(&stored, len) {
+    if let Some(kind) = container::detect_at(&stored, len, Some(&p.file), None) {
         f.seek(SeekFrom::Start(0))?;
         return Ok((kind, container::list(kind, &mut f, len)?));
     }
@@ -1218,7 +1233,7 @@ pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveEr
             return Err(none());
         };
         let all = plain.len() as u64 >= n;
-        if let Some(kind) = container::detect(&plain, n) {
+        if let Some(kind) = container::detect_at(&plain, n, Some(&p.file), None) {
             match container::list(kind, &mut Cursor::new(&plain), n) {
                 Ok(members) => return Ok((kind, members)),
                 Err(e) if all => return Err(e),
@@ -1322,7 +1337,7 @@ fn changed_within(
                     stop,
                     cap,
                 };
-                d.plain(&now, &then, &here, 2, held)?;
+                d.plain(Kind::Garc, &now, &then, &here, 2, held)?;
             }
         }
         return Ok(Some(out));
@@ -1358,9 +1373,11 @@ struct Diff<'a> {
 
 impl Diff<'_> {
     /// [`Diff::members`] of two members' plain bytes, when both hold a container of the same
-    /// kind; `held` counts what the levels above and these two hold.
+    /// kind (told as members of a `parent` container); `held` counts what the levels above and
+    /// these two hold.
     fn plain(
         &mut self,
+        parent: Kind,
         now: &[u8],
         then: &[u8],
         at: &str,
@@ -1368,7 +1385,8 @@ impl Diff<'_> {
         held: u64,
     ) -> Result<(), ArchiveError> {
         let (an, bn) = (now.len() as u64, then.len() as u64);
-        match (container::detect(now, an), container::detect(then, bn)) {
+        let detect = |b: &[u8], n| container::detect_at(b, n, None, Some(parent));
+        match (detect(now, an), detect(then, bn)) {
             (Some(a), Some(b)) if a == b => self.members(
                 a,
                 (&mut Cursor::new(now), an),
@@ -1440,7 +1458,7 @@ impl Diff<'_> {
             }
             self.out.insert(here(&m.segment));
             let more = held + (x.len() + y.len()) as u64;
-            self.plain(&x, &y, &here(&m.segment), depth + 1, more)?;
+            self.plain(kind, &x, &y, &here(&m.segment), depth + 1, more)?;
         }
         let segments: BTreeSet<&str> = mn.iter().map(|m| m.segment.as_str()).collect();
         for b in mb.iter().filter(|b| b.is_addressable()) {
@@ -1561,14 +1579,15 @@ fn starts_as_container(path: &Path) -> bool {
     {
         return false;
     }
-    if container::detect(&head, len).is_some() {
+    let name = path.to_str();
+    if container::detect_at(&head, len, name, None).is_some() {
         return true;
     }
     let (Some(n), Ok(whole)) = (wrap::plain_len(&head), usize::try_from(len)) else {
         return false;
     };
     wrap::head(&head, whole, container::HEAD)
-        .is_some_and(|(_, plain)| container::detect(&plain, n).is_some())
+        .is_some_and(|(_, plain)| container::detect_at(&plain, n, name, None).is_some())
 }
 
 fn starts_as_garc(path: &Path) -> bool {
@@ -2851,5 +2870,68 @@ mod tests {
             assert!(restore_archive(root, &file).unwrap());
             assert_eq!(std::fs::read(root.join(&file)).unwrap(), stored);
         }
+    }
+
+    /// A project with `t.bin`: an OBT whose member 0 is a one-member raw OBT (only its OBT parent
+    /// makes it one) and whose member 1 is a raw OBT of 400 members (a table past [`PEEK`]); and
+    /// `w.obt`, a one-member raw OBT (only its name makes it one).
+    fn obt_project() -> tempfile::TempDir {
+        use crate::testing::{obt_bytes, obt_lz11};
+        let dir = tempfile::tempdir().unwrap();
+        let weak = obt_bytes(&[(0, b"only member")]);
+        let many: Vec<Vec<u8>> = (0..400u32).map(|i| i.to_le_bytes().to_vec()).collect();
+        let many = obt_bytes(&many.iter().map(|m| (0, &m[..])).collect::<Vec<_>>());
+        let top = obt_bytes(&[(0, &weak), (0, &many), (1, &obt_lz11(b"packed"))]);
+        std::fs::write(dir.path().join("t.bin"), top).unwrap();
+        std::fs::write(dir.path().join("w.obt"), &weak).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_weak_obt_opens_lists_and_diffs_by_its_parent_or_name() {
+        let dir = obt_project();
+        let root = dir.path();
+        let (kind, members) = list(root, "t.bin::0").unwrap();
+        assert_eq!((kind, members.len()), (Kind::Obt, 1));
+        assert_eq!(open_container(root, "t.bin::0").unwrap().kind, Kind::Obt);
+        assert_eq!(read(root, "t.bin::0::0").unwrap(), b"only member");
+        // by its name at the top
+        let (kind, members) = list(root, "w.obt").unwrap();
+        assert_eq!((kind, members.len()), (Kind::Obt, 1));
+        assert_eq!(open_container(root, "w.obt").unwrap().kind, Kind::Obt);
+        assert_eq!(read(root, "w.obt::0").unwrap(), b"only member");
+        let top = std::fs::read(root.join("w.obt")).unwrap();
+        let plain = top_plain("w.obt", top).unwrap();
+        assert_eq!(read_in("w.obt::0", &plain).unwrap(), b"only member");
+        let mut seen = Vec::new();
+        walk_in("w.obt", &plain, &mut |s| {
+            seen.push(s.address.to_string());
+            Step::Enter
+        });
+        assert_eq!(seen, ["w.obt::0"]);
+        // a change below the weak OBT is found member by member
+        assert!(write(root, "t.bin::0::0", b"changed").unwrap());
+        let found = changed_addresses_until(root, "t.bin", &|| false)
+            .unwrap()
+            .unwrap();
+        assert!(found.contains("t.bin::0::0"), "{found:?}");
+        assert!(!found.contains("t.bin::1"), "{found:?}");
+    }
+
+    #[test]
+    fn a_raw_obt_with_a_table_past_the_peek_is_walked() {
+        let dir = obt_project();
+        let mut seen = Vec::new();
+        walk(dir.path(), "t.bin", &mut |s| {
+            seen.push(s.address.to_string());
+            Step::Enter
+        })
+        .unwrap();
+        assert!(seen.iter().any(|a| a == "t.bin::0::0"), "the weak OBT");
+        assert!(
+            seen.iter().any(|a| a == "t.bin::1::399"),
+            "{} seen",
+            seen.len()
+        );
     }
 }

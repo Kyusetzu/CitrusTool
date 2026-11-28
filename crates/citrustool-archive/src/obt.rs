@@ -87,6 +87,10 @@ pub fn read_head(head: &[u8], len: u64) -> Result<Vec<Entry>, ArchiveError> {
         if end > len {
             return bad("a member runs past the end");
         }
+        // Only a start inside `head` is checked: detection sees a file's first `HEAD` bytes and
+        // `list` reads the table alone, and neither reads a member to look at it. The table check
+        // alone had no false positive in the survey; `rebuild` passes the whole file, so there
+        // every LZ11 member is checked.
         if e.packed() && head.get(e.offset as usize).is_some_and(|&c| c != 0x11) {
             return bad("an LZ11 member does not start with 0x11");
         }
@@ -410,6 +414,7 @@ mod tests {
         let levels = open(&back, &["1", "1", "1"]);
         assert_eq!(levels[2].plain(), b"leaf one, packed");
         assert_eq!(levels[1].plain(), inner, "the inner OBT restored exactly");
+        assert_eq!(back, top, "the whole file restored exactly");
     }
 
     #[test]
@@ -513,6 +518,11 @@ mod tests {
             assert_eq!(detect(&weak), None);
             assert_eq!(listed(&weak).len(), 1, "once told, it lists");
         }
+        // an all-raw table of two or more members counts on its own (a documented choice: the
+        // second entry's running offset already constrains it, and the survey measured no false
+        // positive without the 0x11 rule)
+        let raw = obt_bytes(&[(0, b"one"), (0, b"two")]);
+        assert_eq!(detect(&raw), Some(Kind::Obt));
         // a one-member LZ11 table counts on its own
         let one = obt_bytes(&[(1, &obt_lz11(b"one"))]);
         assert_eq!(detect(&one), Some(Kind::Obt));
@@ -527,6 +537,36 @@ mod tests {
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             self.0
+        }
+    }
+
+    #[test]
+    fn obt_tables_off_by_one_are_refused() {
+        let mut rng = Rng(0x0B70_0FF1_2026_1128);
+        for _ in 0..10_000 {
+            let n = 1 + (rng.next() % 40) as usize;
+            let sizes: Vec<usize> = (0..n).map(|_| 1 + (rng.next() % 64) as usize).collect();
+            let members: Vec<Vec<u8>> = sizes.iter().map(|&k| vec![0x5A; k]).collect();
+            let good = obt_bytes(&members.iter().map(|m| (0, &m[..])).collect::<Vec<_>>());
+            if n > 1 {
+                assert!(is_obt(&good, good.len() as u64, false));
+            }
+            // one offset or size one off, up or down
+            let field = (rng.next() % (2 * n as u64)) as usize;
+            let at = (field / 2) * ENTRY + (field % 2) * 4;
+            let v = u32_at(&good, at);
+            let bad = if rng.next() % 2 == 0 || v == 1 {
+                v + 1
+            } else {
+                v - 1
+            };
+            let mut b = good.clone();
+            b[at..at + 4].copy_from_slice(&bad.to_le_bytes());
+            assert!(
+                !is_obt(&b, b.len() as u64, true),
+                "{n} members, field {field}"
+            );
+            assert!(read_head(&b, b.len() as u64).is_err());
         }
     }
 
@@ -568,10 +608,11 @@ mod tests {
         for cut in 0..top.len() {
             let part = &top[..cut];
             assert_eq!(detect(part), None, "cut {cut} as a whole file");
-            let _ = read_head(part, cut as u64);
-            if let Ok(m) = container::list(Kind::Obt, &mut Cursor::new(part), cut as u64) {
-                assert!(m.iter().all(|m| m.range.end <= cut as u64), "cut {cut}");
-            }
+            assert!(read_head(part, cut as u64).is_err(), "cut {cut}");
+            assert!(
+                container::list(Kind::Obt, &mut Cursor::new(part), cut as u64).is_err(),
+                "cut {cut}"
+            );
             let mut out = Vec::new();
             let none = BTreeMap::new();
             assert!(

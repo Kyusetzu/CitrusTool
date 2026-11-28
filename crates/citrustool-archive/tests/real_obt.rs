@@ -58,6 +58,10 @@ struct Obts {
     unchanged: usize,
     grown: usize,
     nested_writes: usize,
+    /// Top files and nested OBTs that `members::list` and `members::walk` open by address.
+    top_listed: usize,
+    nested_listed: usize,
+    nested_walked: usize,
     max_members: usize,
     errors: BTreeMap<String, usize>,
 }
@@ -235,6 +239,48 @@ fn nested_writes(b: &[u8], s: &mut Obts) {
     }
 }
 
+/// The top file `rel` under `root` (stored as `b`) and each OBT in one of its members, as the
+/// project's member functions list and walk them by address.
+fn project_level(root: &Path, rel: &str, b: &[u8], s: &mut Obts) {
+    match members::list(root, rel) {
+        Ok((Kind::Obt, _)) => s.top_listed += 1,
+        _ => fail(s, "members::list of a top OBT fails"),
+    }
+    let mut walked = std::collections::BTreeSet::new();
+    let _ = members::walk(root, rel, &mut |seen| {
+        if let Some((up, _)) = seen.address.rsplit_once("::")
+            && up != rel
+        {
+            walked.insert(up.to_string());
+        }
+        Step::Enter
+    });
+    let members = container::list(Kind::Obt, &mut Cursor::new(b), b.len() as u64).unwrap();
+    for (i, m) in members.iter().enumerate() {
+        let stored = &b[m.range.start as usize..m.range.end as usize];
+        let plain = match container::unwrap_member(0, stored) {
+            Ok(Some((_, p))) => p,
+            _ => stored.to_vec(),
+        };
+        let n = plain.len() as u64;
+        if container::detect_at(&plain, n, None, Some(Kind::Obt)) != Some(Kind::Obt) {
+            continue;
+        }
+        let at = format!("{rel}::{i}");
+        match members::list(root, &at) {
+            Ok((Kind::Obt, listed)) if listed.len() == obt::read_head(&plain, n).unwrap().len() => {
+                s.nested_listed += 1
+            }
+            _ => fail(s, "members::list of a nested OBT fails"),
+        }
+        if walked.contains(&at) {
+            s.nested_walked += 1;
+        } else {
+            fail(s, "members::walk does not go into a nested OBT");
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs CITRUSTOOL_OBT_DIR"]
 fn real_obts_list_and_rebuild() {
@@ -262,6 +308,12 @@ fn real_obts_list_and_rebuild() {
             }
             check(&b, 1, &mut s);
             nested_writes(&b, &mut s);
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            project_level(&root, &rel, &b, &mut s);
         }
     }
     println!("{s:#?}");
@@ -318,6 +370,8 @@ fn real_obt_false_positives() {
                 .into_owned();
             s.files_walked += 1;
             let mut visit = |seen: &members::Seen| {
+                // the walk itself reads a table past the peek before going in; this check sees
+                // only `seen.head`, so it asks for the whole member to check such a table too
                 if !seen.whole
                     && obt::head_len(seen.head)
                         .is_some_and(|t| t > seen.head.len() && t as u64 <= seen.len)
