@@ -4,6 +4,8 @@
 //! and a size above 0), CX LH by [`lh::is_lh`] (a type byte of 0x40 alone is no stream: "@" starts
 //! text). A changed file is packed again with the codec it had; an unchanged one keeps its bytes.
 
+use std::io::Read;
+
 use crate::{ArchiveError, lh, lz10, lz11, yaz0};
 
 /// How a file is packed.
@@ -155,6 +157,45 @@ pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
             .ok()
             .map(|p| (Wrap::Lh, p)),
         _ => None,
+    }
+}
+
+/// The first `base` bytes of `r` for a probe by [`head`], more when they start as CX LH: then
+/// as many as [`lh::head_need`] asks for its trees (at most [`lh::HEAD_MAX`]), which come before
+/// any data and may take more than `base`.
+pub fn read_head(r: &mut impl Read, base: usize) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    r.take(base as u64).read_to_end(&mut head)?;
+    // the header tells the offset tree's field, that field the rest
+    for _ in 0..2 {
+        let Some(need) = lh::head_need(&head).filter(|_| head.first() == Some(&0x40)) else {
+            break;
+        };
+        let need = need.min(lh::HEAD_MAX);
+        if need <= head.len() {
+            break;
+        }
+        let had = head.len();
+        r.take((need - had) as u64).read_to_end(&mut head)?;
+        if head.len() < need {
+            break;
+        }
+    }
+    Ok(head)
+}
+
+/// How many stored bytes, at most, make the first `limit` unpacked bytes of a stream starting
+/// as `head`: LZ10, LZ11 and Yaz0 store at most 9 bytes per 8, plus a header; CX LH its trees
+/// ([`lh::trees_end`], or their largest when `head` does not tell) and up to 21 bits a byte (the
+/// longest code its encoder writes and the samples have). A stream with longer codes needs more:
+/// a caller that gets no prefix from [`head`] may read on.
+pub fn stored_for(head: &[u8], limit: usize) -> usize {
+    match by_type(head) {
+        Some(Wrap::Lh) => lh::trees_end(head)
+            .unwrap_or(lh::HEAD_MAX)
+            .saturating_add(limit.saturating_mul(lh::MAX_CODE as usize) / 8)
+            .saturating_add(16),
+        _ => limit.saturating_add(limit / 8 + 16),
     }
 }
 

@@ -460,20 +460,34 @@ pub fn msb_bits(bits: &str) -> Vec<u8> {
 /// offset tree of two leaves no reference uses, then `plain` itself as the stream, padded with
 /// zeros to 4 bytes.
 pub fn lh_literals(plain: &[u8]) -> Vec<u8> {
-    assert!(!plain.is_empty() && plain.len() < 1 << 24);
+    lh_long_literals(plain, 0)
+}
+
+/// [`lh_literals`] with every literal's code `extra` bits longer: the length tree's root and the
+/// next `extra - 1` nodes each have a copy length no code uses on the left and the next node on
+/// the right, the last of them the complete literal tree. A literal is `extra` ones, then its 8
+/// bits, so the stream is longer than `plain` (`extra` below 256).
+pub fn lh_long_literals(plain: &[u8], extra: usize) -> Vec<u8> {
+    assert!(!plain.is_empty() && plain.len() < 1 << 24 && extra < 256);
     let mut out = vec![0x40];
     out.extend(&(plain.len() as u32).to_le_bytes()[..3]);
-    // the length tree: 511 nodes of 9 bits from index 1
-    let mut bits = String::new();
+    // the length tree: 2 × extra + 511 nodes of 9 bits from index 1
+    let mut nodes = Vec::new();
+    for d in 0..extra {
+        // a left leaf, the children right after: index 2d + 2 and the next node at 2d + 3
+        nodes.push(0x100);
+        nodes.push(0x100 + d);
+    }
+    // the literal tree in heap order from index 2 × extra + 1 (local index 1)
     for i in 1..512usize {
-        let node = if i < 256 {
+        nodes.push(if i < 256 {
             let leaves = if i >= 128 { 0x180 } else { 0 };
             leaves | (i.div_ceil(2) - 1)
         } else {
             i - 256
-        };
-        bits.push_str(&format!("{node:09b}"));
+        });
     }
+    let bits: String = nodes.iter().map(|n| format!("{n:09b}")).collect();
     let mut block = msb_bits(&bits);
     block.resize(align(2 + block.len(), 4) - 2, 0);
     out.extend((((2 + block.len()) / 4 - 1) as u16).to_le_bytes());
@@ -482,7 +496,9 @@ pub fn lh_literals(plain: &[u8]) -> Vec<u8> {
     out.push(0);
     out.extend(msb_bits("11000 00000 00001"));
     out.push(0);
-    out.extend(plain);
+    let ones = "1".repeat(extra);
+    let stream: String = plain.iter().map(|b| format!("{ones}{b:08b}")).collect();
+    out.extend(msb_bits(&stream));
     out.resize(align(out.len(), 4), 0);
     out
 }

@@ -68,8 +68,7 @@ impl Holder {
         use std::io::{Read, Seek, SeekFrom};
         let mut f = std::fs::File::open(path).ok()?;
         let len = f.metadata().map_or(0, |m| m.len());
-        let mut head = Vec::new();
-        (&mut f).take(0x40).read_to_end(&mut head).ok()?;
+        let head = wrap::read_head(&mut f, 0x40).ok()?;
         let tail = || {
             let mut tail = Vec::new();
             if len >= CLIM_FOOTER as u64
@@ -2188,6 +2187,24 @@ pub(crate) mod tests {
             &[("0", b"unknown data".as_slice()), ("1", &packed)],
         );
         project_with(&[(NARC, narc)])
+    }
+
+    #[test]
+    fn texture_lists_images_in_an_lh_packed_sarc() {
+        // every byte value, so the trees take more than a probe's first 0x40 bytes
+        let all: Vec<u8> = (0..=255).collect();
+        let clim = clim_bytes(8, 8, Format::Rgba4);
+        let sarc = citrustool_archive::testing::sarc_bytes(
+            false,
+            0x10,
+            &[("timg/i.bclim", &clim), ("x.bin", &all)],
+        );
+        let file = "0000/romfs/a.cx";
+        let dir = project_with(&[(file, citrustool_archive::lh::compress(&sarc))]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let files: Vec<(String, Holder)> =
+            p.files().into_iter().map(|f| (f.path, f.holder)).collect();
+        assert_eq!(files, [(format!("{file}::timg/i.bclim"), Holder::Clim)]);
     }
 
     #[test]

@@ -384,14 +384,13 @@ pub fn may_walk(path: &Path) -> bool {
             .iter()
             .any(|m| b.starts_with(m))
     };
-    let Ok(f) = File::open(path) else {
+    let Ok(mut f) = File::open(path) else {
         return false;
     };
     let len = f.metadata().map_or(0, |m| m.len());
-    let mut head = Vec::new();
-    if f.take(0x40).read_to_end(&mut head).is_err() {
+    let Ok(head) = wrap::read_head(&mut f, 0x40) else {
         return false;
-    }
+    };
     magic(&head)
         || wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 4)
             .is_some_and(|(_, b)| magic(&b))
@@ -1207,17 +1206,26 @@ pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveEr
     else {
         return Err(none());
     };
-    // a stream makes at most 9 stored bytes per 8 it unpacks, plus its header
     let mut limit = 64usize << 10;
     loop {
-        let want = limit.saturating_add(limit / 8 + 16).min(whole);
-        if stored.len() < want {
-            f.seek(SeekFrom::Start(stored.len() as u64))?;
-            (&mut f)
-                .take((want - stored.len()) as u64)
-                .read_to_end(&mut stored)?;
-        }
-        let (_, plain) = wrap::head(&stored, whole, limit).ok_or_else(none)?;
+        // as many stored bytes as make `limit` unpacked ones, more while that is too few (a CX
+        // LH stream with longer codes than its encoder writes)
+        let mut want = wrap::stored_for(&stored, limit).min(whole);
+        let plain = loop {
+            if stored.len() < want {
+                f.seek(SeekFrom::Start(stored.len() as u64))?;
+                (&mut f)
+                    .take((want - stored.len()) as u64)
+                    .read_to_end(&mut stored)?;
+            }
+            match wrap::head(&stored, whole, limit) {
+                Some((_, plain)) => break plain,
+                None if want < whole && (want as u64) < 4 * MAX_MEMBER => {
+                    want = want.saturating_mul(2).min(whole);
+                }
+                None => return Err(none()),
+            }
+        };
         let all = plain.len() as u64 >= n;
         if let Some(kind) = container::detect(&plain, n) {
             match container::list(kind, &mut Cursor::new(&plain), n) {
@@ -1513,10 +1521,15 @@ fn starts_as_container(path: &Path) -> bool {
     let Ok(len) = f.metadata().map(|m| m.len()) else {
         return false;
     };
-    // a stream makes at most 9 stored bytes per 8 it unpacks, plus its header
-    let want = container::HEAD + container::HEAD / 8 + 16;
-    let mut head = Vec::new();
-    if (&mut f).take(want as u64).read_to_end(&mut head).is_err() {
+    let Ok(mut head) = wrap::read_head(&mut f, 0x40) else {
+        return false;
+    };
+    let want = wrap::stored_for(&head, container::HEAD);
+    if (&mut f)
+        .take(want.saturating_sub(head.len()) as u64)
+        .read_to_end(&mut head)
+        .is_err()
+    {
         return false;
     }
     if container::detect(&head, len).is_some() {
@@ -2586,6 +2599,42 @@ mod tests {
         let stored = &darc[f.offset..f.offset + f.size];
         assert_eq!(wrap::detect(stored), Some(Wrap::Yaz0));
         assert_eq!(&stored[8..16], &header, "the Yaz0 header kept");
+    }
+
+    #[test]
+    fn an_lh_top_is_walked_and_listed_whatever_its_start() {
+        use crate::testing::{lh_long_literals, sarc_bytes};
+        // literals of 11 bits: 64 KiB unpacked take 88 KiB stored, more than LZ's 9 per 8
+        let mut x = 5u32;
+        let noise: Vec<u8> = (0..100_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let sarc = sarc_bytes(false, 4, &[("n.bin", &noise), ("s.bin", b"small")]);
+        let (dir, file) = loose("a.cx", &lh_long_literals(&sarc, 3));
+        let root = dir.path();
+        assert!(may_walk(&root.join(&file)));
+        let (kind, members) = list(root, &file).unwrap();
+        assert_eq!(kind, Kind::Sarc);
+        let names: Vec<&str> = members.iter().map(|m| m.segment.as_str()).collect();
+        assert_eq!(names, ["n.bin", "s.bin"]);
+        assert!(starts_as_container(&root.join(&file)));
+        assert_eq!(read(root, &format!("{file}::s.bin")).unwrap(), b"small");
+        let mut seen = Vec::new();
+        walk(root, &file, &mut |m| {
+            seen.push(m.address.to_string());
+            Step::Skip
+        })
+        .unwrap();
+        assert_eq!(seen, [format!("{file}::n.bin"), format!("{file}::s.bin")]);
+        // packed by the encoder, the same
+        let (dir, file) = loose("b.cx", &crate::lh::compress(&sarc));
+        assert!(may_walk(&dir.path().join(&file)));
+        assert_eq!(list(dir.path(), &file).unwrap().1.len(), 2);
     }
 
     #[test]

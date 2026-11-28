@@ -73,6 +73,35 @@ pub fn looks_lh(head: &[u8], len: usize) -> bool {
         .is_some_and(|(_, at, _)| read_tree(head, at, OFFSETS).is_ok())
 }
 
+/// Bytes of stream a probe reads past the trees: enough for the few unpacked bytes a magic
+/// takes.
+const HEAD_SLACK: usize = 64;
+/// The most bytes [`head_need`] asks for: the largest header and trees, and the slack.
+pub const HEAD_MAX: usize = 8 + 4 * 0x10000 + 4 * 0x100 + HEAD_SLACK;
+
+/// How many first bytes of a file starting as `head` (CX LH, type byte 0x40) a probe needs to
+/// hold its header, both tree blocks and a little stream ([`HEAD_SLACK`]), as far as `head`
+/// tells: when it ends before the offset tree's size field, only up to that field. Call it again
+/// with the longer head until it asks for no more. None when `head` is too short for the header
+/// and the length tree's field, or is no CX LH start; at most [`HEAD_MAX`].
+pub fn head_need(head: &[u8]) -> Option<usize> {
+    let offsets = offsets_field(head)?;
+    Some(trees_end(head).map_or(offsets + 1, |end| end + HEAD_SLACK))
+}
+
+/// Where the offset tree's size field is, from the header and the length tree's field.
+fn offsets_field(head: &[u8]) -> Option<usize> {
+    let (_, at) = size_and_start(head)?;
+    let t = usize::from(u16::from_le_bytes(head.get(at..at + 2)?.try_into().ok()?));
+    Some(at + (t + 1) * 4)
+}
+
+/// Where the stream starts (both trees end), when `head` holds both trees' size fields.
+pub fn trees_end(head: &[u8]) -> Option<usize> {
+    let offsets = offsets_field(head)?;
+    Some(offsets + (usize::from(*head.get(offsets)?) + 1) * 4)
+}
+
 /// Checks the whole stream of `b` without making the output: a plausible size, sound trees, a
 /// stream that makes exactly that size, and zeros in the bits the trees' blocks and the stream's
 /// last byte leave unused (as in every sample: 26,931 of 26,931). The number of bytes the stream
@@ -507,9 +536,6 @@ fn encode(data: &[u8], progress: Progress) -> Result<Vec<u8>, ArchiveError> {
     }
     out.extend(w.finish());
     out.resize(out.len().div_ceil(4) * 4, 0);
-    if !progress(data.len() as u64, data.len() as u64) {
-        return Err(ArchiveError::Cancelled);
-    }
     Ok(out)
 }
 
@@ -698,9 +724,9 @@ fn layout(nodes: &[Node], root: usize, form: Form) -> Option<Vec<u16>> {
     Some(table)
 }
 
-/// The longest code the encoder writes (a Huffman code over skewed counts may be longer; the
-/// chained code is far shorter).
-const MAX_CODE: u32 = 48;
+/// The longest code the encoder writes: the longest in the samples (survey ruling). A Huffman
+/// code over skewed counts may be longer; its counts are then flattened.
+pub(crate) const MAX_CODE: u32 = 21;
 
 /// Each symbol's bits and their count in the tree (`nodes`, `root`), or None when a code is
 /// longer than [`MAX_CODE`].
@@ -721,14 +747,25 @@ fn codes(nodes: &[Node], root: usize, symbols: usize) -> Option<Vec<(u64, u32)>>
 }
 
 /// The code of every symbol of `freq` that has a frequency: a table in the block's node layout of
-/// `form` and each symbol's bits and their count. A Huffman code when it lays out, else the
-/// chained code that always does.
+/// `form` and each symbol's bits and their count. A Huffman code when it lays out with codes of
+/// at most [`MAX_CODE`] bits, its counts halved (each used one kept at 1 at least) until they
+/// are; else the chained code that always does.
 fn build_tree(freq: &[u64], form: Form) -> (Vec<u16>, Vec<(u64, u32)>) {
-    let (nodes, root) = huffman(freq);
-    if let Some(c) = codes(&nodes, root, freq.len())
-        && let Some(t) = layout(&nodes, root, form)
-    {
-        return (t, c);
+    let mut flat = freq.to_vec();
+    loop {
+        let (nodes, root) = huffman(&flat);
+        if let Some(c) = codes(&nodes, root, freq.len()) {
+            if let Some(t) = layout(&nodes, root, form) {
+                return (t, c);
+            }
+            break;
+        }
+        if flat.iter().all(|&f| f <= 1) {
+            break;
+        }
+        for f in flat.iter_mut().filter(|f| **f > 0) {
+            *f = (*f >> 1).max(1);
+        }
     }
     let (nodes, root) = chained(freq, form);
     match (layout(&nodes, root, form), codes(&nodes, root, freq.len())) {
@@ -1067,6 +1104,68 @@ mod tests {
     }
 
     #[test]
+    fn lh_codes_stay_within_21_bits() {
+        // Fibonacci counts: a plain Huffman code over 30 symbols is 29 bits deep
+        let mut freq = vec![1u64, 1];
+        while freq.len() < 30 {
+            freq.push(freq[freq.len() - 1] + freq[freq.len() - 2]);
+        }
+        freq.resize(512, 0);
+        let (table, codes) = build_tree(&freq, LENGTHS);
+        let longest = codes.iter().map(|&(_, len)| len).max().unwrap();
+        assert!(longest <= 21, "{longest} bits");
+        // still a Huffman code over flattened counts, not the chain (5 bits for all 30)
+        assert!(codes[29].1 <= 2, "the most frequent: {} bits", codes[29].1);
+        for (sym, &(code, len)) in codes.iter().enumerate().take(30) {
+            let bits: Vec<u8> = (0..len).rev().map(|k| (code >> k) as u8 & 1).collect();
+            assert_eq!(walk_code(&table, LENGTHS, &bits), Some(sym as u16));
+        }
+        // a stream of such counts round-trips
+        let mut data = Vec::new();
+        for (sym, &f) in freq.iter().enumerate().take(30) {
+            data.extend(std::iter::repeat_n(sym as u8 * 7, (f as usize).min(4000)));
+        }
+        assert_eq!(decompress(&compress(&data)).unwrap(), data);
+    }
+
+    #[test]
+    fn lh_head_need_and_read_head() {
+        // a long literal tree: its trees take more than the 0x40 bytes a probe reads first
+        let plain = b"darc and more and more".to_vec();
+        let b = crate::testing::lh_long_literals(&plain, 3);
+        assert_eq!(decompress(&b).unwrap(), plain);
+        assert!(is_lh(&b));
+        let trees = 4 + 2 + (517 * 9usize).div_ceil(8).div_ceil(4) * 4 + 4;
+        assert!(trees > 0x40);
+        // the header alone tells where the offset tree's field is; then all
+        let field = head_need(&b[..8]).unwrap();
+        assert!(field > 8 && field <= trees - 3, "{field}");
+        assert!(head_need(&b[..field]).unwrap() >= trees);
+        assert_eq!(head_need(&b[..3]), None);
+        assert_eq!(head_need(b"darc"), None);
+        let head = wrap::read_head(&mut &b[..], 0x40).unwrap();
+        assert!(looks_lh(&head, b.len()));
+        let (w, p) = wrap::head(&head, b.len(), 4).unwrap();
+        assert_eq!((w, p.as_slice()), (Wrap::Lh, b"darc".as_slice()));
+        // other bytes: just the base
+        assert_eq!(
+            wrap::read_head(&mut &[7u8; 100][..], 0x40).unwrap().len(),
+            0x40
+        );
+        // 11 bits a literal: more than 9 stored bytes per 8
+        let need = wrap::stored_for(&head, 1000);
+        assert!(decompress_prefix(&b[..need.min(b.len())], 1000).is_ok());
+        let long = crate::testing::lh_long_literals(&noise(4000, 2), 3);
+        let need = wrap::stored_for(&long, 4000);
+        assert_eq!(
+            decompress_prefix(&long[..need.min(long.len())], 4000)
+                .unwrap()
+                .len(),
+            4000
+        );
+    }
+
+    #[test]
     fn lh_chained_fallback_fits_every_count() {
         for (form, symbols) in [(LENGTHS, 512), (OFFSETS, 32)] {
             for n in 2..=symbols {
@@ -1279,6 +1378,8 @@ mod tests {
         );
         let end = data.len() as u64;
         assert_eq!(seen.last(), Some(&(end, end)));
+        let ends = seen.iter().filter(|&&(done, _)| done == end).count();
+        assert_eq!(ends, 1, "the end reported once");
         assert!(matches!(
             wrap::pack_with(Wrap::Lh, data, &stop),
             Err(ArchiveError::Cancelled)

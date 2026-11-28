@@ -1025,6 +1025,31 @@ fn nested_project() -> (tempfile::TempDir, TextProject) {
 }
 
 #[test]
+fn text_lists_msbt_in_an_lh_packed_sarc_and_an_lh_msbt() {
+    use citrustool_archive::{lh, testing::sarc_bytes};
+    // every byte value, so the trees take more than a probe's first 0x40 bytes
+    let all: Vec<u8> = (0..=255).collect();
+    let msbt = msbt_bytes(&[("001", "Top"), ("002", "Bye")]);
+    let sarc = sarc_bytes(false, 0x10, &[("m.msbt", &msbt), ("x.bin", &all)]);
+    let mut loose = msbt.clone();
+    loose.extend(&all);
+    let dir = project_with(&[
+        ("0000/romfs/a.cx", lh::compress(&sarc)),
+        ("0000/romfs/t.cx", lh::compress(&loose)),
+    ]);
+    let project = TextProject::open(dir.path(), None).unwrap();
+    let paths: Vec<String> = project.files().into_iter().map(|f| f.path).collect();
+    assert!(
+        paths.contains(&"0000/romfs/a.cx::m.msbt".to_string()),
+        "{paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p.starts_with("0000/romfs/t.cx")),
+        "{paths:?}"
+    );
+}
+
+#[test]
 fn text_lists_msbt_in_narc() {
     let (_dir, project) = nested_project();
     let paths: Vec<String> = project.files().into_iter().map(|f| f.path).collect();

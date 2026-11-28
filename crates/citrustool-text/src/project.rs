@@ -51,14 +51,13 @@ fn listed_ext(name: &str) -> bool {
     ext.is_some_and(|e| EXTENSIONS.contains(&e.as_str()))
 }
 
-/// The extension the content of the file at `path` gives it, plain or LZ10/LZ11-packed: from its
-/// first 0x40 bytes (a bounded prefix decode for a packed one), with one open of the file.
+/// The extension the content of the file at `path` gives it, plain or packed (LZ10, LZ11, CX LH):
+/// from its first 0x40 bytes, more for CX LH trees (a bounded prefix decode for a packed one), with
+/// one open of the file.
 fn sniff_ext(path: &Path) -> Option<&'static str> {
-    use std::io::Read;
-    let f = std::fs::File::open(path).ok()?;
+    let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().map_or(0, |m| m.len());
-    let mut head = Vec::new();
-    f.take(0x40).read_to_end(&mut head).ok()?;
+    let head = wrap::read_head(&mut f, 0x40).ok()?;
     content_ext(&head).or_else(|| {
         let (_, inner) = wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 8)?;
         content_ext(&inner)
@@ -785,13 +784,13 @@ impl TextProject {
     }
 
     fn packed_xml(&self, path: &str) -> bool {
-        use std::io::Read;
-        let mut head = Vec::new();
         std::fs::File::open(self.root.join(path))
-            .and_then(|f| f.take(64).read_to_end(&mut head))
-            .is_ok()
-            && wrap::by_type(&head).is_some()
-            && citrustool_texture::lz11::decompress_prefix(&head, 5).is_ok_and(|b| b == b"<?xml")
+            .and_then(|mut f| wrap::read_head(&mut f, 64))
+            .is_ok_and(|head| {
+                wrap::by_type(&head).is_some()
+                    && citrustool_texture::lz11::decompress_prefix(&head, 5)
+                        .is_ok_and(|b| b == b"<?xml")
+            })
     }
 
     /// The text of a plain file, its encoding, and whether it is packed.

@@ -670,6 +670,7 @@ fn detect_with(r: &mut Reader, g: &Garc, cancel: &Cancel, limits: Limits) -> Res
 /// header claims, when the stored length can be a stream of it: a stream stores at most 9 bytes
 /// per 8 it makes, plus its header and a slot's padding. LZ10 also has to pass
 /// [`lz10::looks_lz10`]: no trial decode beyond the head.
+// Task 5: CX LH entries (type 0x40, trees before any data) are not sized or probed here yet.
 fn lz_size(b: &[u8], len: usize) -> Option<(Wrap, usize)> {
     let wrap = match b.first() {
         Some(0x11) => Wrap::Lz11,

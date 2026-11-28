@@ -1152,12 +1152,10 @@ pub fn romfs_path(path: &str) -> &str {
 /// first unpacked CGFX magic (read from its first bytes, the whole file only later).
 fn path_may_hold(path: &Path, name: &str) -> bool {
     use std::io::Read;
-    let mut head = Vec::new();
-    if std::fs::File::open(path)
-        .and_then(|f| f.take(0x40).read_to_end(&mut head))
-        .is_err()
-        || !may_hold_cgfx(name, &head)
-    {
+    let Ok(head) = std::fs::File::open(path).and_then(|mut f| wrap::read_head(&mut f, 0x40)) else {
+        return false;
+    };
+    if !may_hold_cgfx(name, &head) {
         return false;
     }
     if is_banner(name, &head) || head.starts_with(b"CGFX") {
@@ -1703,6 +1701,22 @@ mod tests {
             "a changed file is read anew"
         );
         assert_eq!(p.unpacks(), 2);
+    }
+
+    #[test]
+    fn model_lists_cgfx_in_an_lh_packed_sarc_and_an_lh_cgfx() {
+        use citrustool_archive::{lh, testing::sarc_bytes};
+        // every byte value, so the trees take more than a probe's first 0x40 bytes
+        let all: Vec<u8> = (0..=255).collect();
+        let sarc = sarc_bytes(false, 0x80, &[("m.bcres", &cgfx_model()), ("x.bin", &all)]);
+        let mut cgfx = cgfx_model();
+        cgfx.extend(&all);
+        let dir = project(&BTreeMap::from([
+            ("0000/romfs/a.cx", lh::compress(&sarc)),
+            ("0000/romfs/m.cx", lh::compress(&cgfx)),
+        ]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert_eq!(p.files(), ["0000/romfs/a.cx::m.bcres", "0000/romfs/m.cx"]);
     }
 
     #[test]
