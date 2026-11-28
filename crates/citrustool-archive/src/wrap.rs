@@ -186,13 +186,14 @@ pub fn read_head(r: &mut impl Read, base: usize, len: usize) -> std::io::Result<
 }
 
 /// How many stored bytes, at most, make the first `limit` unpacked bytes of a stream starting
-/// as `head`: LZ10, LZ11 and Yaz0 store at most 9 bytes per 8, plus a header; CX LH its trees
-/// ([`lh::trees_end`], or their largest when `head` does not tell) and up to 21 bits a byte (the
-/// longest code its encoder writes and the samples have). A stream with longer codes needs more:
-/// a caller that gets no prefix from [`head`] may read on.
-pub fn stored_for(head: &[u8], limit: usize) -> usize {
+/// as `head`, a file of `len` bytes: LZ10, LZ11 and Yaz0 store at most 9 bytes per 8, plus a
+/// header; CX LH its trees ([`lh::trees_end`]) and
+/// up to 21 bits a byte (the longest code its encoder writes and the samples have). A 0x40 start
+/// whose size and trees [`lh::looks_lh`] does not find sound ("@" text) gets the LZ bound. A stream with longer
+/// codes needs more: a caller that gets no prefix from [`head`] may read on.
+pub fn stored_for(head: &[u8], len: usize, limit: usize) -> usize {
     match by_type(head) {
-        Some(Wrap::Lh) => lh::trees_end(head)
+        Some(Wrap::Lh) if lh::looks_lh(head, len) => lh::trees_end(head)
             .unwrap_or(lh::HEAD_MAX)
             .saturating_add(limit.saturating_mul(lh::MAX_CODE as usize) / 8)
             .saturating_add(16),

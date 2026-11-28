@@ -1240,7 +1240,7 @@ fn packed_prefix(
     whole: usize,
     limit: usize,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    let mut want = wrap::stored_for(stored, limit).min(whole);
+    let mut want = wrap::stored_for(stored, whole, limit).min(whole);
     loop {
         if stored.len() < want {
             f.seek(SeekFrom::Start(stored.len() as u64))?;
@@ -1548,7 +1548,7 @@ fn starts_as_container(path: &Path) -> bool {
     let want = if lh_start && lh::head_need(&head, size).is_none() {
         head.len()
     } else {
-        wrap::stored_for(&head, container::HEAD)
+        wrap::stored_for(&head, size, container::HEAD)
     };
     if (&mut f)
         .take(want.saturating_sub(head.len()) as u64)
@@ -2645,9 +2645,9 @@ mod tests {
         let sarc = sarc_bytes(false, 4, &files);
         let packed = lh_long_literals(&sarc, 14);
         let limit = 256usize << 10;
-        assert!(packed.len() > wrap::stored_for(&packed, limit));
+        assert!(packed.len() > wrap::stored_for(&packed, packed.len(), limit));
         assert!(
-            wrap::stored_for(&packed, limit)
+            wrap::stored_for(&packed, packed.len(), limit)
                 < crate::lh::trees_end(&packed).unwrap() + limit * 22 / 8
         );
         let (dir, file) = loose("a.cx", &packed);
@@ -2689,7 +2689,8 @@ mod tests {
             let mut f = Counted(Cursor::new(b.as_slice()), 0);
             let mut stored = b[..container::HEAD].to_vec();
             f.seek(SeekFrom::Start(stored.len() as u64)).unwrap();
-            let limit = 64 << 10;
+            // large enough that CX LH's 21 bits a byte would read far more than LZ's 9 per 8
+            let limit = 1 << 20;
             assert_eq!(
                 packed_prefix(&mut f, &mut stored, b.len(), limit).unwrap(),
                 None

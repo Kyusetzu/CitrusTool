@@ -1133,11 +1133,16 @@ mod tests {
             let bits: Vec<u8> = (0..len).rev().map(|k| (code >> k) as u8 & 1).collect();
             assert_eq!(walk_code(&table, OFFSETS, &bits), Some(sym as u16));
         }
-        // equal counts stay as they are: the chain
+        // equal counts cannot flatten into another tree: the chain, every code walking back
         freq.fill(1);
         let (table, c) = build_tree(&freq, OFFSETS);
-        assert_eq!(c.len(), 32);
-        assert!(!table.is_empty());
+        let (nodes, root) = chained(&freq, OFFSETS);
+        assert_eq!(c, codes(&nodes, root, 32).unwrap(), "the chain");
+        assert_eq!(Some(table.clone()), layout(&nodes, root, OFFSETS));
+        for (sym, &(code, len)) in c.iter().enumerate() {
+            let bits: Vec<u8> = (0..len).rev().map(|k| (code >> k) as u8 & 1).collect();
+            assert_eq!(walk_code(&table, OFFSETS, &bits), Some(sym as u16));
+        }
     }
 
     #[test]
@@ -1207,10 +1212,10 @@ mod tests {
             0x40
         );
         // 11 bits a literal: more than 9 stored bytes per 8
-        let need = wrap::stored_for(&head, 1000);
+        let need = wrap::stored_for(&head, b.len(), 1000);
         assert!(decompress_prefix(&b[..need.min(b.len())], 1000).is_ok());
         let long = crate::testing::lh_long_literals(&noise(4000, 2), 3);
-        let need = wrap::stored_for(&long, 4000);
+        let need = wrap::stored_for(&long, long.len(), 4000);
         assert_eq!(
             decompress_prefix(&long[..need.min(long.len())], 4000)
                 .unwrap()
