@@ -2444,6 +2444,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn darc_packed_with_cx_lh_opens_whatever_its_trees_take() {
+        // every byte value, so the trees take more than a probe's first 0x40 bytes
+        let all: Vec<u8> = (0..=255).collect();
+        let darc = darc_bytes(&[
+            ("timg/x.bclim", clim_bytes(8, 8, Format::Rgba4)),
+            ("x.bin", all),
+        ]);
+        let packed = citrustool_archive::lh::compress(&darc);
+        assert!(citrustool_archive::lh::trees_end(&packed).unwrap() > 0x40);
+        assert_eq!(opens("0000/romfs/a.cx", packed).0, Holder::PackedDarc);
+    }
+
+    #[test]
     fn bcfnz_lz_packed_font_opens() {
         let font = crate::testing::font_bytes(0x41);
         for packed in [

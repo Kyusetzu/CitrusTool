@@ -161,7 +161,7 @@ pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
 }
 
 /// The first `base` bytes of `r` for a probe by [`head`], more when they start as CX LH: then
-/// as many as [`lh::head_need`] asks for its trees (at most [`lh::HEAD_MAX`]), which come before
+/// as many as [`lh::head_need`] asks for its trees (at most [`crate::container::HEAD`]), which come before
 /// any data and may take more than `base`.
 pub fn read_head(r: &mut impl Read, base: usize) -> std::io::Result<Vec<u8>> {
     let mut head = Vec::new();
@@ -171,7 +171,7 @@ pub fn read_head(r: &mut impl Read, base: usize) -> std::io::Result<Vec<u8>> {
         let Some(need) = lh::head_need(&head).filter(|_| head.first() == Some(&0x40)) else {
             break;
         };
-        let need = need.min(lh::HEAD_MAX);
+        let need = need.min(lh::HEAD_MAX).min(crate::container::HEAD);
         if need <= head.len() {
             break;
         }
