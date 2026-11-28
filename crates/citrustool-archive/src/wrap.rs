@@ -1,12 +1,14 @@
-//! The packing around a file or member: LZ10, LZ11, Yaz0 or CX LH. A wrapper is seen by a strict
-//! check, never by a trial decode while listing: LZ11 by [`lz11::is_lz11`], LZ10 by
+//! The packing around a file or member: LZ10, LZ11, Yaz0, CX LH or BLZ. A wrapper is seen by a
+//! strict check, never by a trial decode while listing: LZ11 by [`lz11::is_lz11`], LZ10 by
 //! [`lz10::is_lz10`] and a stream that takes the whole file, Yaz0 by [`yaz0::is_yaz0`] (its magic
 //! and a size above 0), CX LH by [`lh::is_lh`] (a type byte of 0x40 alone is no stream: "@" starts
-//! text). A changed file is packed again with the codec it had; an unchanged one keeps its bytes.
+//! text), BLZ by [`blz::is_blz`] (its footer at the end and a stream that ends exactly; it has no
+//! start of its own). A changed file is packed again with the codec it had; an unchanged one keeps
+//! its bytes.
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 
-use crate::{ArchiveError, lh, lz10, lz11, yaz0};
+use crate::{ArchiveError, blz, container, lh, lz10, lz11, yaz0};
 
 /// How a file is packed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -16,6 +18,8 @@ pub enum Wrap {
     Yaz0,
     /// CX LH: LZ77 with two Huffman trees, type byte 0x40.
     Lh,
+    /// BLZ: the 3DS backward LZ, told by its footer at the end.
+    Blz,
 }
 
 impl Wrap {
@@ -26,20 +30,35 @@ impl Wrap {
             Wrap::Lz11 => "LZ11",
             Wrap::Yaz0 => "Yaz0",
             Wrap::Lh => "CX LH",
+            Wrap::Blz => "BLZ",
         }
     }
 }
 
-/// How the whole of `b` is packed, if it is.
+/// How the whole of `b` is packed, if it is. The codecs with a start come first; BLZ, whose start
+/// is the plain file's own, only when `b` does not start as a container: a container that ends in
+/// a BLZ member is itself a sound BLZ file with a long raw prefix.
 pub fn detect(b: &[u8]) -> Option<Wrap> {
     match b.first() {
         Some(0x11) if lz11::is_lz11(b) => Some(Wrap::Lz11),
         Some(0x10) if lz10::is_whole(b) => Some(Wrap::Lz10),
         Some(b'Y') if yaz0::is_yaz0(b) => Some(Wrap::Yaz0),
         Some(0x40) if lh::is_lh(b) => Some(Wrap::Lh),
+        _ if blz::is_blz(b) && container::detect(b, b.len() as u64).is_none() => Some(Wrap::Blz),
         _ => None,
     }
 }
+
+/// Whether the file of `len` bytes whose last bytes are `tail` (at least [`blz::TAIL`]) may be
+/// BLZ, from its footer alone: what the start-based [`by_type`] cannot see. Nothing is decoded;
+/// [`detect`] on the whole file tells.
+pub fn by_footer(tail: &[u8], len: u64) -> Option<Wrap> {
+    blz::footer(tail, len).map(|_| Wrap::Blz)
+}
+
+/// The most bytes a probe ([`read_head`]) reads of a file whose footer says BLZ: BLZ is read from
+/// the end, so its first plain bytes need the whole file (the largest in the samples is 1.3 MB).
+pub const BLZ_HEAD_MAX: u64 = 2 << 20;
 
 /// The most streams [`chain_len`] follows.
 const MAX_CHAIN: usize = 256;
@@ -58,8 +77,8 @@ pub fn chain_len(b: &[u8]) -> Option<(Wrap, usize)> {
     let used = |s: &[u8]| match wrap {
         Wrap::Lz10 if lz10::is_lz10(s) => lz10::validate(s).ok(),
         Wrap::Lz11 => lz11::validate(s).ok(),
-        // an LZ10 start that is no stream; no Yaz0 or CX LH chain is in the samples
-        Wrap::Lz10 | Wrap::Yaz0 | Wrap::Lh => None,
+        // an LZ10 start that is no stream; no Yaz0, CX LH or BLZ chain is in the samples
+        Wrap::Lz10 | Wrap::Yaz0 | Wrap::Lh | Wrap::Blz => None,
     };
     let mut at = 0;
     let mut n = 0;
@@ -119,7 +138,7 @@ pub fn chain_by_head(head: &[u8], len: u64) -> Option<Wrap> {
 
 /// The codec the type byte of `b` names (0x10 LZ10, 0x11 LZ11, 0x40 CX LH, the magic `Yaz0`),
 /// for content already judged packed (by [`head`] and the magic inside), or to ask whether it may
-/// be packed at all: no check of the stream.
+/// be packed at all: no check of the stream. BLZ has no type byte: [`by_footer`] asks for it.
 pub fn by_type(b: &[u8]) -> Option<Wrap> {
     match b.first() {
         Some(0x10) => Some(Wrap::Lz10),
@@ -142,7 +161,15 @@ pub fn by_type(b: &[u8]) -> Option<Wrap> {
 ///
 /// CX LH must first pass [`lh::looks_lh`]: its trees come before any data, so a head too short
 /// to hold them (about 1.2 KiB for a full length tree) tells nothing and gives `None`.
+///
+/// BLZ is read from the end: only a `head` that is the whole file ([`read_head`] reads one whose
+/// footer says BLZ whole, up to [`BLZ_HEAD_MAX`]) and that [`detect`] calls BLZ gives a prefix.
 pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
+    if head.len() == len && detect(head) == Some(Wrap::Blz) {
+        return blz::decompress_prefix(head, limit)
+            .ok()
+            .map(|p| (Wrap::Blz, p));
+    }
     match head.first() {
         Some(0x11) => lz11::decompress_prefix(head, limit)
             .ok()
@@ -163,10 +190,22 @@ pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
 /// The first `base` bytes of `r`, a file of `len` bytes (`usize::MAX` when not known), for a
 /// probe by [`head`], more when they start as a plausible CX LH stream: then as many as
 /// [`lh::head_need`] asks for its trees (at most [`crate::container::HEAD`]), which come before
-/// any data and may take more than `base`.
-pub fn read_head(r: &mut impl Read, base: usize, len: usize) -> std::io::Result<Vec<u8>> {
+/// any data and may take more than `base`. A file of at most [`BLZ_HEAD_MAX`] bytes whose footer
+/// says BLZ ([`by_footer`], its last bytes read first) is read whole. `r` starts at the file's
+/// start and is left after the bytes given.
+pub fn read_head(r: &mut (impl Read + Seek), base: usize, len: usize) -> std::io::Result<Vec<u8>> {
     let mut head = Vec::new();
     r.take(base as u64).read_to_end(&mut head)?;
+    if head.len() < len && len as u64 <= BLZ_HEAD_MAX {
+        let mut tail = Vec::new();
+        r.seek(SeekFrom::Start(len.saturating_sub(blz::TAIL) as u64))?;
+        r.take(blz::TAIL as u64).read_to_end(&mut tail)?;
+        r.seek(SeekFrom::Start(head.len() as u64))?;
+        if by_footer(&tail, len as u64).is_some() {
+            r.take((len - head.len()) as u64).read_to_end(&mut head)?;
+            return Ok(head);
+        }
+    }
     // the header tells the offset tree's field, that field the rest
     for _ in 0..2 {
         let Some(need) = lh::head_need(&head, len).filter(|_| head.first() == Some(&0x40)) else {
@@ -190,7 +229,8 @@ pub fn read_head(r: &mut impl Read, base: usize, len: usize) -> std::io::Result<
 /// header; CX LH its trees ([`lh::trees_end`]) and
 /// up to 21 bits a byte (the longest code its encoder writes and the samples have). A 0x40 start
 /// whose size and trees [`lh::looks_lh`] does not find sound ("@" text) gets the LZ bound. A stream with longer
-/// codes needs more: a caller that gets no prefix from [`head`] may read on.
+/// codes needs more: a caller that gets no prefix from [`head`] may read on. BLZ is only read
+/// whole ([`read_head`]).
 pub fn stored_for(head: &[u8], len: usize, limit: usize) -> usize {
     match by_type(head) {
         Some(Wrap::Lh) if lh::looks_lh(head, len) => lh::trees_end(head)
@@ -246,6 +286,7 @@ pub fn unpack(wrap: Wrap, b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
         Wrap::Lz10 => lz10::decompress(b).map_err(|e| refuse(e.to_string())),
         Wrap::Yaz0 => yaz0::decompress(b).map_err(|e| refuse(e.to_string())),
         Wrap::Lh => lh::decompress(b).map_err(|e| refuse(e.to_string())),
+        Wrap::Blz => blz::decompress(b).map_err(|e| refuse(e.to_string())),
     }
 }
 
@@ -263,6 +304,15 @@ pub fn plain_len(b: &[u8]) -> Option<u64> {
         return Some(u64::from(short));
     }
     Some(u64::from(u32::from_le_bytes(b.get(4..8)?.try_into().ok()?)))
+}
+
+/// The plain length `b`, packed with `wrap`, states before anything is unpacked: [`plain_len`]
+/// from the header, and for BLZ from the footer of `b`, which must then be the whole file.
+pub fn unpacked_len(wrap: Wrap, b: &[u8]) -> Option<u64> {
+    match wrap {
+        Wrap::Blz => blz::footer_of(b).map(|f| f.plain_len as u64),
+        _ => plain_len(b),
+    }
 }
 
 /// `plain` packed the way `original` was (`wrap` is what [`detect`] said of it): `original`
@@ -296,7 +346,9 @@ pub fn keep_header(wrap: Wrap, original: &[u8], mut packed: Vec<u8>) -> Vec<u8> 
 }
 
 /// `plain` packed with `wrap`. Nothing stays nothing: a packed empty stream would read back as
-/// raw bytes (a size of 0 is no stream), so an empty file or entry is stored as zero bytes.
+/// raw bytes (a size of 0 is no stream), so an empty file or entry is stored as zero bytes. BLZ
+/// that cannot make `plain` smaller has no form (its delta is unsigned), so `plain` is stored as
+/// it is, as the reference tools do; it then reads back as not packed.
 pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Vec<u8> {
     if plain.is_empty() {
         return plain;
@@ -306,6 +358,7 @@ pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Vec<u8> {
         Wrap::Lz10 => lz10::compress(&plain),
         Wrap::Yaz0 => yaz0::compress(&plain),
         Wrap::Lh => lh::compress(&plain),
+        Wrap::Blz => blz::compress(&plain).unwrap_or(plain),
     }
 }
 
@@ -318,14 +371,15 @@ pub fn no_progress(_done: u64, _total: u64) -> bool {
     true
 }
 
-/// [`pack`] reporting to `progress` before and after; Yaz0 and CX LH also report as they go, at
-/// least every MiB of input.
+/// [`pack`] reporting to `progress` before and after; Yaz0, CX LH and BLZ also report as they go,
+/// at least every MiB of input.
 pub fn pack_with(wrap: Wrap, plain: Vec<u8>, progress: Progress) -> Result<Vec<u8>, ArchiveError> {
     let total = plain.len() as u64;
     let packed = match wrap {
         // the encoder reports from 0 on itself
         Wrap::Yaz0 if !plain.is_empty() => yaz0::compress_with(&plain, progress)?,
         Wrap::Lh if !plain.is_empty() => lh::compress_with(&plain, progress)?,
+        Wrap::Blz if !plain.is_empty() => blz::compress_with(&plain, progress)?.unwrap_or(plain),
         _ => {
             if !progress(0, total) {
                 return Err(ArchiveError::Cancelled);

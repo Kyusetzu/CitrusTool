@@ -526,3 +526,9 @@ pub fn obt_lz11(plain: &[u8]) -> Vec<u8> {
     b.resize(align(b.len(), 4), 0);
     b
 }
+
+/// `plain` packed as BLZ by the crate's encoder, for tests that need BLZ members or files
+/// (`plain` must be compressible: BLZ has no form for data it cannot shrink).
+pub fn blz_bytes(plain: &[u8]) -> Vec<u8> {
+    crate::blz::compress(plain).expect("BLZ needs data it can shrink")
+}

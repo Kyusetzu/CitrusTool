@@ -148,8 +148,8 @@ impl Level<'_> {
             bail!("{name}: larger than 64 MiB");
         }
         let stored = (self.read)(m)?;
-        if container::member_wrap(self.padding, &stored).is_some() {
-            let n = wrap::plain_len(&stored).unwrap_or(0);
+        if let Some(w) = container::member_wrap(self.padding, &stored) {
+            let n = wrap::unpacked_len(w, &stored).unwrap_or(0);
             if n > max {
                 bail!(
                     "{name}: it unpacks to {} bytes, which exceeds the memory limit of {} bytes \

@@ -1150,7 +1150,7 @@ mod tests {
         // "@echo off": a size of 0x686365 cannot come from 40 bytes
         let text = b"@echo off\r\nrem a batch file, not a stream\r\n";
         assert_eq!(head_need(text, text.len()), None);
-        let head = wrap::read_head(&mut &text[..], 0x10, text.len()).unwrap();
+        let head = wrap::read_head(&mut std::io::Cursor::new(&text[..]), 0x10, text.len()).unwrap();
         assert_eq!(head.len(), 0x10);
         // a size of 0 or above 64 MiB is no stream whatever the length
         let mut b = crate::testing::lh_long_literals(b"abc", 0);
@@ -1200,13 +1200,13 @@ mod tests {
         assert!(head_need(&b[..field], b.len()).unwrap() >= trees);
         assert_eq!(head_need(&b[..3], b.len()), None);
         assert_eq!(head_need(b"darc", 4), None);
-        let head = wrap::read_head(&mut &b[..], 0x40, b.len()).unwrap();
+        let head = wrap::read_head(&mut std::io::Cursor::new(&b[..]), 0x40, b.len()).unwrap();
         assert!(looks_lh(&head, b.len()));
         let (w, p) = wrap::head(&head, b.len(), 4).unwrap();
         assert_eq!((w, p.as_slice()), (Wrap::Lh, b"darc".as_slice()));
         // other bytes: just the base
         assert_eq!(
-            wrap::read_head(&mut &[7u8; 100][..], 0x40, 100)
+            wrap::read_head(&mut std::io::Cursor::new(&[7u8; 100][..]), 0x40, 100)
                 .unwrap()
                 .len(),
             0x40

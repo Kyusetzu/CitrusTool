@@ -319,10 +319,11 @@ fn open_top(full: &Path, file: &str) -> Result<Top, ArchiveError> {
             packed: None,
         });
     }
-    if len > MAX_MEMBER || wrap::by_type(&head).is_none() {
+    if len > MAX_MEMBER || !may_be_packed(&mut f, &head, len)? {
         return Err(container::none_found(file));
     }
     let mut bytes = head;
+    f.seek(SeekFrom::Start(bytes.len() as u64))?;
     f.read_to_end(&mut bytes)?;
     let (kind, w, plain) = packed_top(file, &bytes)?;
     Ok(Top {
@@ -331,6 +332,21 @@ fn open_top(full: &Path, file: &str) -> Result<Top, ArchiveError> {
         src: Source::Bytes(Cursor::new(plain)),
         packed: Some((w, bytes)),
     })
+}
+
+/// Whether the file `f` of `len` bytes, starting as `head`, may be packed: its type byte, or a BLZ
+/// footer in its last bytes (BLZ has no start of its own). `f` is left anywhere.
+fn may_be_packed(f: &mut (impl Read + Seek), head: &[u8], len: u64) -> std::io::Result<bool> {
+    Ok(wrap::by_type(head).is_some() || ends_as_blz(f, len)?)
+}
+
+/// Whether the last bytes of the file `f` of `len` bytes are a BLZ footer ([`wrap::by_footer`]).
+/// `f` is left anywhere.
+fn ends_as_blz(f: &mut (impl Read + Seek), len: u64) -> std::io::Result<bool> {
+    let mut tail = Vec::new();
+    f.seek(SeekFrom::Start(len.saturating_sub(crate::blz::TAIL as u64)))?;
+    f.take(crate::blz::TAIL as u64).read_to_end(&mut tail)?;
+    Ok(wrap::by_footer(&tail, len).is_some())
 }
 
 /// A packed top file's container (its whole stored bytes `bytes`, named `file`): how it is
@@ -357,7 +373,7 @@ pub fn top_plain(file: &str, bytes: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
     if container::detect_at(head, bytes.len() as u64, Some(file), None).is_some() {
         return Ok(bytes);
     }
-    if wrap::by_type(&bytes).is_none() {
+    if !may_be_packed(&mut Cursor::new(&bytes), head, bytes.len() as u64)? {
         return Err(container::none_found(file));
     }
     Ok(packed_top(file, &bytes)?.2)
@@ -503,12 +519,18 @@ fn walk_level(
         } else {
             None
         };
-        // a member that may be packed is unpacked whole: its head alone cannot tell
-        let (plain, step) = match head.filter(|h| wrap::by_type(h).is_none()) {
-            Some(head) => {
-                let Ok(tail) = read_range(src, m.range.end - TAIL as u64..m.range.end) else {
-                    continue;
-                };
+        // a member that may be packed is unpacked whole: its head alone cannot tell, nor its
+        // tail for BLZ
+        let head = head.filter(|h| wrap::by_type(h).is_none());
+        let tail = match head {
+            Some(_) => match read_range(src, m.range.end - TAIL as u64..m.range.end) {
+                Ok(tail) => Some(tail).filter(|t| wrap::by_footer(t, m.len()).is_none()),
+                Err(_) => continue,
+            },
+            None => None,
+        };
+        let (plain, step) = match head.zip(tail) {
+            Some((head, tail)) => {
                 let seen = Seen {
                     address: &here,
                     len: m.len(),
@@ -1222,6 +1244,22 @@ pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveEr
         f.seek(SeekFrom::Start(0))?;
         return Ok((kind, container::list(kind, &mut f, len)?));
     }
+    // BLZ is read from the end (its raw start may show any type byte): the whole file, unpacked
+    // as an open does
+    if len <= MAX_MEMBER && ends_as_blz(&mut f, len)? {
+        let head = stored.len();
+        f.seek(SeekFrom::Start(head as u64))?;
+        f.read_to_end(&mut stored)?;
+        match packed_top(&p.file, &stored) {
+            Ok((kind, _, plain)) => {
+                let n = plain.len() as u64;
+                return Ok((kind, container::list(kind, &mut Cursor::new(&plain), n)?));
+            }
+            // a start with a type byte may still list from its first bytes
+            Err(e) if wrap::by_type(&stored).is_none() => return Err(e),
+            Err(_) => stored.truncate(head),
+        }
+    }
     let n = wrap::plain_len(&stored).filter(|&n| n > 0 && n <= MAX_MEMBER);
     let (Some(n), true, Ok(whole)) = (n, wrap::by_type(&stored).is_some(), usize::try_from(len))
     else {
@@ -1583,11 +1621,14 @@ fn starts_as_container(path: &Path) -> bool {
     if container::detect_at(&head, len, name, None).is_some() {
         return true;
     }
-    let (Some(n), Ok(whole)) = (wrap::plain_len(&head), usize::try_from(len)) else {
+    let Ok(whole) = usize::try_from(len) else {
         return false;
     };
-    wrap::head(&head, whole, container::HEAD)
-        .is_some_and(|(_, plain)| container::detect_at(&plain, n, name, None).is_some())
+    let Some((w, plain)) = wrap::head(&head, whole, container::HEAD) else {
+        return false;
+    };
+    wrap::unpacked_len(w, &head)
+        .is_some_and(|n| container::detect_at(&plain, n, name, None).is_some())
 }
 
 fn starts_as_garc(path: &Path) -> bool {

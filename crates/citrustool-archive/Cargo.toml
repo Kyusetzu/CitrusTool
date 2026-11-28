@@ -15,4 +15,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# the BLZ decoder of ExeFS code, to check the archive's against it
+citrus-core = { path = "../citrus-core" }
 citrustool-archive = { path = ".", features = ["test-support"] }

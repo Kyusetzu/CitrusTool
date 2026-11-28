@@ -518,7 +518,7 @@ pub fn plain_member(
     let Some(w) = member_wrap(padding, &stored) else {
         return Ok((None, stored));
     };
-    if wrap::plain_len(&stored).unwrap_or(0) > max {
+    if wrap::unpacked_len(w, &stored).unwrap_or(0) > max {
         return Err(ArchiveError::format(
             WHAT,
             format!("the member unpacks to more than {}", mib(max)),

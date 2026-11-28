@@ -143,7 +143,7 @@ fn unpack_within(
     let Some(w) = container::member_wrap(padding, stored) else {
         return Ok((None, None));
     };
-    let n = wrap::plain_len(stored).unwrap_or(0);
+    let n = wrap::unpacked_len(w, stored).unwrap_or(0);
     if n > b.max {
         return Err(ArchiveError::format(
             WHAT,

@@ -817,6 +817,7 @@ dependencies = [
 name = "citrustool-archive"
 version = "0.1.0"
 dependencies = [
+ "citrus-core",
  "citrustool-archive",
  "tempfile",
  "thiserror 2.0.21",
