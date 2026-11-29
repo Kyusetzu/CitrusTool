@@ -406,7 +406,7 @@ pub fn kinds_uncached(root: &Path, address: &str, cancel: &Cancel) -> Result<Kin
     if address::split(address).is_some_and(|p| p.segments.is_empty()) {
         return kinds_of(root, address, cancel, false);
     }
-    let (kinds, nested) = top_pass(root, address, cancel, Limits::default())?;
+    let (kinds, nested) = top_pass(root, address, cancel, Limits::default(), false)?;
     Ok(KindsRead {
         garc: None,
         kinds,
@@ -473,7 +473,7 @@ fn kinds_of(root: &Path, path: &str, cancel: &Cancel, cache: bool) -> Result<Kin
                     not_cached: None,
                 });
             }
-            let (kinds, nested) = top_pass(root, path, cancel, Limits::for_file(&file))?;
+            let (kinds, nested) = top_pass(root, path, cancel, Limits::for_file(&file), cache)?;
             (None, kinds, nested, 0)
         }
     };
@@ -2662,6 +2662,88 @@ mod tests {
     }
 
     #[test]
+    fn the_kind_pass_limit_listing_is_unchanged_on_the_merged_walk() {
+        use citrustool_archive::testing::{bg4_bytes, blz_bytes, sarc_bytes};
+        let mut msbt = b"MsgStdBn".to_vec();
+        msbt.extend(b"some text, some more text ".repeat(40));
+        let member = |n: u8| [msbt.clone(), vec![n; 1000]].concat();
+        let (a, b, c) = (member(1), member(2), member(3));
+        let inner = sarc_bytes(false, 4, &[("a.msbt", &a), ("b.msbt", &b), ("c.msbt", &c)]);
+        let packed = blz_bytes(&inner);
+        let outer = bg4_bytes(
+            &[
+                ("s.sarc", true, &packed),
+                ("t.bcstm", false, &cstm()),
+                ("z.msbt", false, &msbt),
+            ],
+            1,
+            &[],
+        );
+        let (_f, project) = project_with(&garc_bytes(0x0400, 4, &[one(b"x".to_vec())]));
+        let file = "0000/romfs/o.dat";
+        std::fs::write(project.join(file), &outer).unwrap();
+        // room for the packed SARC and one and a half of its members
+        let limits = Limits {
+            read: packed.len() as u64 + a.len() as u64 * 3 / 2,
+            members: 1_000_000,
+        };
+        let (kinds, nested) =
+            nested::top_pass(&project, file, &Cancel::default(), limits, true).unwrap();
+        let mut out = format!("limited {}\n", kinds.limited);
+        for (at, c) in &nested {
+            out += &format!("{at} {} limited {}\n", c.kind.name(), c.limited);
+            for m in &c.members {
+                let kind = m.kind.as_ref().map_or("-".into(), FileKind::describe);
+                out += &format!("  {} {} {kind}\n", m.segment, m.size);
+            }
+        }
+        // as before the pass went onto the walk: the read limit falls inside the packed SARC
+        assert_eq!(
+            out,
+            "limited 4\n\
+             0000/romfs/o.dat BG4 limited 2\n  \
+             s.sarc 876 SARC, 3 files, BLZ\n  \
+             t.bcstm 64 -\n  \
+             z.msbt 1048 -\n\
+             0000/romfs/o.dat::s.sarc SARC limited 2\n  \
+             c.msbt 2048 MSBT\n  \
+             a.msbt 2048 -\n  \
+             b.msbt 2048 -\n"
+        );
+    }
+
+    #[test]
+    fn kinds_read_uncached_leave_no_walk_cache() {
+        use citrustool_archive::testing::{bg4_bytes, blz_bytes};
+        let mut msbt = b"MsgStdBn".to_vec();
+        msbt.extend(b"some text, some more text ".repeat(40));
+        let bg4 = bg4_bytes(&[("a.msbt", true, &blz_bytes(&msbt))], 0, &[]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.dat"), bg4).unwrap();
+        let read = kinds_uncached(dir.path(), "t.dat", &Cancel::default()).unwrap();
+        let a = &read.nested["t.dat"].members[0];
+        assert_eq!(a.kind.as_ref().unwrap().describe(), "MSBT, BLZ");
+        assert!(!dir.path().join(".citrus").exists(), "only read");
+    }
+
+    #[test]
+    fn members_named_alike_are_told_each_on_the_walk() {
+        use citrustool_archive::testing::narc_bytes;
+        let mut msbt = b"MsgStdBn".to_vec();
+        msbt.extend([0u8; 24]);
+        let narc = narc_bytes(false, true, 4, &[("a", &msbt), ("a", &cstm())]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.narc"), narc).unwrap();
+        let read = kinds_uncached(dir.path(), "t.narc", &Cancel::default()).unwrap();
+        let kinds: Vec<String> = read.nested["t.narc"]
+            .members
+            .iter()
+            .map(|m| m.kind.as_ref().map_or("-".into(), FileKind::describe))
+            .collect();
+        assert_eq!(kinds, ["MSBT", "BCSTM"]);
+    }
+
+    #[test]
     fn members_read_from_memory_count_against_the_read_limit() {
         use citrustool_archive::testing::sarc_bytes;
         let inner = sarc_bytes(
@@ -2682,7 +2764,8 @@ mod tests {
             read: inner.len() as u64 + 1500,
             members: 1_000_000,
         };
-        let (_, nested) = nested::top_pass(&project, file, &Cancel::default(), limits).unwrap();
+        let (_, nested) =
+            nested::top_pass(&project, file, &Cancel::default(), limits, true).unwrap();
         let below = &nested[&format!("{file}::in.sarc")];
         assert_eq!(below.limited, 2, "the members past the limit stay unknown");
     }

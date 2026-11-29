@@ -236,6 +236,99 @@ mod tests {
         assert!(all.contains(" 0000/romfs/one.bin::a.bin\n"), "{all}");
     }
 
+    /// A BG4 of three BLZ-packed members (a text, a SARC holding a text, a blob) and a plain
+    /// one, in the romfs of a fresh project.
+    fn packed_bg4_project() -> (crate::front::testing::Fixture, std::path::PathBuf) {
+        use citrustool_archive::testing::{bg4_bytes, blz_bytes, sarc_bytes};
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let mut text = b"MsgStdBn".to_vec();
+        text.extend(b"some text, some more text ".repeat(400));
+        let sarc = sarc_bytes(false, 4, &[("in.msbt", &text)]);
+        let blob = b"0123456789abcdef".repeat(300);
+        let bg4 = bg4_bytes(
+            &[
+                ("a.msbt", true, &blz_bytes(&text)),
+                ("s.sarc", true, &blz_bytes(&sarc)),
+                ("b.bin", true, &blz_bytes(&blob)),
+                ("p.bin", false, b"plain"),
+            ],
+            0,
+            &[],
+        );
+        std::fs::write(project.join("0000/romfs/t.dat"), bg4).unwrap();
+        (f, project)
+    }
+
+    #[test]
+    fn an_uncached_files_run_unpacks_each_packed_member_once() {
+        use citrustool_archive::wrap;
+        let (_f, project) = packed_bg4_project();
+        let (before, _) = wrap::unpacked_so_far();
+        let all = list_files(&project, None, false, true).unwrap();
+        let unpacks = wrap::unpacked_so_far().0 - before;
+        let inside: String = all
+            .lines()
+            .filter(|l| l.contains("t.dat"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(
+            inside,
+            "Archive      0000/romfs/t.dat  BG4, 4 members, new\n\
+             Messages     0000/romfs/t.dat::a.msbt  MSBT, BLZ\n\
+             Archive      0000/romfs/t.dat::s.sarc  SARC, 1 file, BLZ\n\
+             Messages     0000/romfs/t.dat::s.sarc::in.msbt  MSBT\n\
+             Compressed   0000/romfs/t.dat::b.bin  BLZ\n\
+             -            0000/romfs/t.dat::p.bin\n"
+        );
+        assert_eq!(
+            unpacks, 3,
+            "each packed member once, the SARC's text counted once"
+        );
+    }
+
+    #[test]
+    fn a_files_run_with_the_walk_cache_alone_lists_the_same() {
+        let (_f, project) = packed_bg4_project();
+        let first = list_files(&project, None, false, true).unwrap();
+        // the kind cache gone, the walk cache kept: the kind pass is shown members short
+        std::fs::remove_dir_all(project.join(crate::front::archives::KINDS)).unwrap();
+        let again = list_files(&project, None, false, true).unwrap();
+        assert_eq!(again, first);
+    }
+
+    #[test]
+    fn a_nested_packed_bg4_member_keeps_its_tag_chain() {
+        use citrustool_archive::lz11;
+        use citrustool_archive::testing::{bg4_bytes, blz_bytes, sarc_bytes};
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let mut text = b"MsgStdBn".to_vec();
+        text.extend(b"some text, some more text ".repeat(400));
+        let deep = sarc_bytes(false, 4, &[("x.msbt", &text)]);
+        let sarc = sarc_bytes(
+            false,
+            4,
+            &[("in.msbt", &text), ("z.sarc", &lz11::compress(&deep))],
+        );
+        let bg4 = bg4_bytes(&[("s.sarc", true, &blz_bytes(&sarc))], 0, &[]);
+        std::fs::write(project.join("0000/romfs/t.dat"), bg4).unwrap();
+        let all = list_files(&project, None, false, true).unwrap();
+        let inside: String = all
+            .lines()
+            .filter(|l| l.contains("t.dat"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(
+            inside,
+            "Archive      0000/romfs/t.dat  BG4, 1 member, new\n\
+             Archive      0000/romfs/t.dat::s.sarc  SARC, 2 files, BLZ\n\
+             Messages     0000/romfs/t.dat::s.sarc::in.msbt  MSBT\n\
+             Archive      0000/romfs/t.dat::s.sarc::z.sarc  SARC, 1 file, LZ11\n\
+             Messages     0000/romfs/t.dat::s.sarc::z.sarc::x.msbt  MSBT\n"
+        );
+    }
+
     #[test]
     fn files_cmd_marks_empty_slots() {
         use citrustool_archive::testing::garc_bytes;

@@ -11,6 +11,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use citrus_core::output::Cancel;
 use citrustool_archive::container::{self, Kind, MAX_DEPTH, Member, Stated};
+use citrustool_archive::members::Step;
+use citrustool_archive::wrap::Wrap;
 use citrustool_archive::{Garc, address, members, narc, pack_head};
 use serde::{Deserialize, Serialize};
 
@@ -229,12 +231,19 @@ fn empty_record(kind: Option<&FileKind>) -> ContainerKinds {
 
 /// The kinds of the container `address` (a top file that is no GARC, or a member at any depth),
 /// every member read whole (each at most 64 MiB) within `limits`, and the containers below it.
+/// A top file is read by the walk ([`members::walk_admitted`]), which unpacks each packed member
+/// once and, with `cached`, keeps what it found in the walk cache for the walks after it (the
+/// text index's); a member deeper down is read from the levels above it, cached nowhere.
 pub(super) fn top_pass(
     root: &Path,
     address: &str,
     cancel: &Cancel,
     limits: Limits,
+    cached: bool,
 ) -> Result<(ArchiveKinds, Nested)> {
+    if address::split(address).is_none_or(|p| p.segments.is_empty()) {
+        return walked_pass(root, address, cancel, limits, cached);
+    }
     let mut c = members::open_container(root, address)?;
     let full = members::inside(root, address::top(address))?;
     let mut r = Reader {
@@ -289,6 +298,404 @@ pub(super) fn top_pass(
     ))
 }
 
+/// [`top_pass`] of the top file `file`: the members' kinds told as the walk shows them, by
+/// [`WalkPass`].
+fn walked_pass(
+    root: &Path,
+    file: &str,
+    cancel: &Cancel,
+    limits: Limits,
+    cached: bool,
+) -> Result<(ArchiveKinds, Nested)> {
+    let mut c = members::open_container(root, file)?;
+    let full = members::inside(root, file)?;
+    let r = Reader {
+        f: File::open(&full).with_context(|| format!("{}", full.display()))?,
+        left: limits.read,
+        members: limits.members,
+        hit: false,
+    };
+    let list = std::mem::take(&mut c.members);
+    let mut pass = WalkPass {
+        r,
+        nested: Nested::new(),
+        cancel,
+        cancelled: false,
+        limited: 0,
+        frames: Vec::new(),
+        current: None,
+        top: c,
+    };
+    let (kind, padding) = (pass.top.kind, pass.top.padding);
+    if pass.open(kind, padding, list, file, 0, 0, None) {
+        let pass = std::cell::RefCell::new(pass);
+        // a top file the walk cannot open (it was opened above) leaves its members unknown
+        let _ = members::walk_admitted(
+            root,
+            file,
+            cached,
+            &mut |at, _| pass.borrow_mut().begin(at, true),
+            &mut |m| pass.borrow_mut().visit(m),
+        );
+        let mut pass = pass.into_inner();
+        pass.close_all();
+        if pass.cancelled {
+            bail!("cancelled");
+        }
+        return Ok(pass.done(kind, limits, file));
+    }
+    Ok(pass.done(kind, limits, file))
+}
+
+/// A container the walk of [`walked_pass`] is in: its members as its table lists them, and the
+/// kinds told of them so far.
+struct Frame {
+    at: String,
+    kind: Kind,
+    padding: usize,
+    /// Segments below the top file.
+    level: usize,
+    /// The plain bytes the levels above hold.
+    held: u64,
+    shown: Vec<Member>,
+    /// Where each segment is in `shown` (a name may be there more than once).
+    by_segment: std::collections::HashMap<String, Vec<usize>>,
+    /// The first member not come to yet.
+    next: usize,
+    kinds: Vec<Option<FileKind>>,
+    hidden: usize,
+    limited: usize,
+    /// The member of the frame below holding this container, and its kind as told before the
+    /// empty slots inside are counted.
+    holder: Option<(usize, Option<FileKind>)>,
+    /// A NARC's plain bytes, held below the top file: a member the walk could not unpack may be
+    /// a Camelot one, told by its stored bytes.
+    narc: Option<Vec<u8>>,
+}
+
+/// The kind pass of a top file over its walk: the same rules as [`Pass`] (the same limits,
+/// spent on the same stored lengths, in the same order), its bytes taken from the walk, which
+/// shows the members of every container in table order, depth first, as [`Pass`] goes. The walk
+/// asks [`WalkPass::begin`] before it reads a member and shows it to [`WalkPass::visit`].
+struct WalkPass<'a> {
+    r: Reader,
+    nested: Nested,
+    cancel: &'a Cancel,
+    cancelled: bool,
+    /// Members left unknown past a limit.
+    limited: usize,
+    frames: Vec<Frame>,
+    /// The member being told: its address, its frame and index, and whether it is told yet.
+    current: Option<(String, usize, usize, bool)>,
+    /// The top file, for the heads and tails of the members its table states plain.
+    top: members::Opened,
+}
+
+impl WalkPass<'_> {
+    /// Opens the frame of the `kind` container `at` listing `list`, unless its members are past
+    /// the member limit (then nothing is recorded, as [`Pass::members`] does). Whether it opened.
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        &mut self,
+        kind: Kind,
+        padding: usize,
+        list: Vec<Member>,
+        at: &str,
+        level: usize,
+        held: u64,
+        holder: Option<(usize, Option<FileKind>)>,
+    ) -> bool {
+        let total = list.len();
+        let shown: Vec<Member> = list.into_iter().filter(Member::is_addressable).collect();
+        if shown.len() > self.r.members {
+            self.r.hit = true;
+            self.limited += shown.iter().filter(|m| !m.is_empty()).count();
+            return false;
+        }
+        self.r.members -= shown.len();
+        let mut by_segment = std::collections::HashMap::<String, Vec<usize>>::new();
+        for (i, m) in shown.iter().enumerate() {
+            by_segment.entry(m.segment.clone()).or_default().push(i);
+        }
+        self.frames.push(Frame {
+            at: at.to_string(),
+            kind,
+            padding,
+            level,
+            held,
+            hidden: total - shown.len(),
+            kinds: vec![None; shown.len()],
+            shown,
+            by_segment,
+            next: 0,
+            limited: 0,
+            holder,
+            narc: None,
+        });
+        true
+    }
+
+    /// The member come to last, when the walk did not show it whole (it could not read or
+    /// unpack it): unknown, as for [`Pass`], but for a NARC's Camelot member, told by its
+    /// stored bytes as [`stored_kind`] tells it.
+    fn untold(&mut self) {
+        let Some((_, f, i, false)) = self.current.take() else {
+            return;
+        };
+        let Some(frame) = self.frames.get(f) else {
+            return;
+        };
+        if frame.kind != Kind::Narc {
+            return;
+        }
+        let m = frame.shown[i].clone();
+        let stored = match &frame.narc {
+            Some(plain) => plain
+                .get(m.range.start as usize..m.range.end as usize)
+                .map(<[u8]>::to_vec),
+            None if f == 0 => self.top.stored(&m).ok(),
+            None => None,
+        };
+        if stored.is_some_and(|b| narc::is_camelot(&b)) {
+            self.frames[f].kinds[i] = Some(FileKind::unknown_codec());
+        }
+    }
+
+    /// The frame and index of the member at `address` (of those named so, the first not come
+    /// to yet), the frames of the containers the walk has left closed; none for a member of no
+    /// open frame.
+    fn locate(&mut self, address: &str) -> Option<(usize, usize)> {
+        let (parent, segment) = address.rsplit_once(address::JOIN)?;
+        let f = self.frames.iter().rposition(|f| f.at == parent)?;
+        while self.frames.len() > f + 1 {
+            self.close();
+        }
+        let frame = &self.frames[f];
+        let i = *frame
+            .by_segment
+            .get(segment)?
+            .iter()
+            .find(|&&i| i >= frame.next)?;
+        Some((f, i))
+    }
+
+    /// Tells the members of frame `f` before `to` the walk did not come to: empty slots, and
+    /// those past a limit (the walk shows neither); any other stays unknown.
+    fn pass_over(&mut self, f: usize, to: usize) {
+        let hit = self.r.hit;
+        let frame = &mut self.frames[f];
+        for i in frame.next..to {
+            let m = &frame.shown[i];
+            if m.is_empty() {
+                frame.kinds[i] = Some(FileKind::empty());
+            } else if hit || m.len() > members::MAX_MEMBER {
+                frame.limited += 1;
+            }
+        }
+        frame.next = frame.next.max(to);
+    }
+
+    /// Comes to the member at `address`: one the walk is about to read (`fresh`, even when it
+    /// is named as the one before), or one it shows (the member come to last, again, unless it
+    /// is another: one shown from the walk cache). Spends the limits on a member come to anew
+    /// as [`Pass::members`] does. Whether its bytes are wanted.
+    fn begin(&mut self, address: &str, fresh: bool) -> bool {
+        if self.cancelled || self.cancel.is_cancelled() {
+            self.cancelled = true;
+            return false;
+        }
+        if let Some((at, _, _, told)) = &self.current
+            && at == address
+            && !fresh
+        {
+            return !told;
+        }
+        self.untold();
+        let Some((f, i)) = self.locate(address) else {
+            return false;
+        };
+        self.pass_over(f, i);
+        self.frames[f].next = i + 1;
+        let m = self.frames[f].shown[i].clone();
+        if m.is_empty() {
+            self.frames[f].kinds[i] = Some(FileKind::empty());
+            return false;
+        }
+        if self.r.hit || m.len() > members::MAX_MEMBER {
+            self.frames[f].limited += 1;
+            return false;
+        }
+        // a member the top file's table states plain (a BG4's) is told by its head and tail, as
+        // a GARC's sub-files are, and read whole only when its head holds a container
+        if f == 0 && m.stated == Stated::Plain && m.len() > (HEAD + TAIL) as u64 {
+            let Ok(head) = self.top.stored_part(&m, 0, HEAD) else {
+                return false;
+            };
+            let Ok(tail) = self.top.stored_part(&m, m.len() - TAIL as u64, TAIL) else {
+                return false;
+            };
+            if !self.r.spend((HEAD + TAIL) as u64) {
+                self.frames[f].limited += 1;
+                return false;
+            }
+            if !holds_container(&head, m.len(), self.frames[f].kind) {
+                self.frames[f].kinds[i] = detect_bytes("", &head, &tail, m.len());
+                return false;
+            }
+        }
+        if !self.r.spend(m.len()) {
+            self.frames[f].limited += 1;
+            return false;
+        }
+        self.current = Some((address.to_string(), f, i, false));
+        true
+    }
+
+    /// What the kind pass asks of the member the walk shows: its bytes whole, then into it when
+    /// it holds a container.
+    fn visit(&mut self, m: &members::Seen) -> Step {
+        if !self.begin(m.address, false) {
+            return Step::Skip;
+        }
+        if m.short {
+            return Step::More;
+        }
+        if !m.whole {
+            return Step::Whole;
+        }
+        let Some((_, f, i, told)) = self.current.as_mut() else {
+            return Step::Skip;
+        };
+        *told = true;
+        let (f, i) = (*f, *i);
+        let frame = &self.frames[f];
+        let (holder, padding, level, held) = (frame.kind, frame.padding, frame.level, frame.held);
+        let room = (2 * members::MAX_MEMBER)
+            .saturating_sub(held)
+            .min(members::MAX_MEMBER);
+        let inside = if holder == Kind::Narc && m.codec.is_none() && narc::is_camelot(m.head) {
+            Inside {
+                kind: Some(FileKind::unknown_codec()),
+                inner: None,
+            }
+        } else if m.codec.is_some() && m.head.len() as u64 > room {
+            // more than the levels above leave room for: unpacked by the walk, not by the pass
+            Inside {
+                kind: None,
+                inner: None,
+            }
+        } else {
+            judged(holder, padding, m.codec, m.head.to_vec())
+        };
+        match inside.inner {
+            Some((inner, plain)) if level + 1 < MAX_DEPTH => {
+                let at = m.address;
+                let n = plain.len() as u64;
+                let Ok(list) = container::list(inner, &mut Cursor::new(&plain), n) else {
+                    self.nested
+                        .insert(at.to_string(), ContainerKinds::new(inner, Vec::new()));
+                    self.frames[f].kinds[i] = inside.kind.map(|k| count_empty(k, 0));
+                    return Step::Skip;
+                };
+                let padding = container::padding(inner, &list);
+                let more = held + n;
+                let narc = (inner == Kind::Narc).then(|| plain.clone());
+                if self.open(
+                    inner,
+                    padding,
+                    list,
+                    at,
+                    level + 1,
+                    more,
+                    Some((i, inside.kind.clone())),
+                ) {
+                    if let Some(frame) = self.frames.last_mut() {
+                        frame.narc = narc;
+                    }
+                    Step::Enter
+                } else {
+                    self.frames[f].kinds[i] = inside.kind.map(|k| count_empty(k, 0));
+                    Step::Skip
+                }
+            }
+            _ => {
+                self.frames[f].kinds[i] = inside.kind;
+                Step::Skip
+            }
+        }
+    }
+
+    /// Closes the innermost frame: its record kept, the empty slots in it counted in the kind
+    /// of the member holding it.
+    fn close(&mut self) {
+        let f = self.frames.len() - 1;
+        if self.current.as_ref().is_some_and(|c| c.1 == f) {
+            self.untold();
+        }
+        let n = self.frames[f].shown.len();
+        self.pass_over(f, n);
+        let frame = self.frames.pop().expect("a frame to close");
+        let slots: Vec<Slot> = frame
+            .shown
+            .iter()
+            .zip(frame.kinds)
+            .map(|(m, kind)| Slot {
+                segment: m.segment.clone(),
+                size: m.len(),
+                kind: settled(kind, m.len()),
+            })
+            .collect();
+        let empty = slots
+            .iter()
+            .filter(|s| {
+                s.kind
+                    .as_ref()
+                    .is_some_and(|k| k.category == Category::Empty)
+            })
+            .count();
+        self.limited += frame.limited;
+        self.nested.insert(
+            frame.at,
+            ContainerKinds {
+                kind: frame.kind,
+                members: slots,
+                hidden: frame.hidden,
+                limited: frame.limited,
+            },
+        );
+        if let (Some((i, kind)), Some(below)) = (frame.holder, self.frames.last_mut()) {
+            below.kinds[i] = kind.map(|k| count_empty(k, empty));
+        }
+    }
+
+    fn close_all(&mut self) {
+        while !self.frames.is_empty() {
+            self.close();
+        }
+    }
+
+    /// The kinds of the top file `file` (a `kind` container) read within `limits`.
+    fn done(mut self, kind: Kind, limits: Limits, file: &str) -> (ArchiveKinds, Nested) {
+        self.close_all();
+        let limited = self.limited;
+        // the container asked for always has its record, if only to say how much was left unknown
+        self.nested
+            .entry(file.to_string())
+            .or_insert_with(|| ContainerKinds {
+                limited,
+                ..ContainerKinds::new(kind, Vec::new())
+            });
+        (
+            ArchiveKinds {
+                entries: Vec::new(),
+                limited,
+                limits,
+            },
+            self.nested,
+        )
+    }
+}
+
 /// What a member holds: its kind, and the container in it with its plain bytes.
 pub(super) struct Inside {
     pub(super) kind: Option<FileKind>,
@@ -328,6 +735,12 @@ pub(super) fn stored_kind(
             inner: None,
         };
     };
+    judged(holder, padding, wrap, plain)
+}
+
+/// What the member of a `holder` container (whose members carry `padding` bytes) holds whose
+/// plain bytes are `plain`, stored as `wrap` packed them: [`stored_kind`] past the unpack.
+fn judged(holder: Kind, padding: usize, wrap: Option<Wrap>, plain: Vec<u8>) -> Inside {
     let len = plain.len();
     let head = &plain[..len.min(HEAD)];
     let tail = &plain[len.saturating_sub(TAIL)..];
