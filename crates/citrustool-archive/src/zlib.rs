@@ -15,7 +15,7 @@ use crate::ArchiveError;
 use crate::wrap::{Progress, no_progress};
 
 /// The most a stream without a stated size may unpack to (as for the other codecs).
-pub const MAX: usize = 64 << 20;
+pub const MAX_MEMBER: usize = 64 << 20;
 /// How much input the encoder takes between two reports.
 const CHUNK: usize = 1 << 20;
 /// The most one zlib call is given (its counters are 32 bits).
@@ -134,18 +134,23 @@ struct Inflated {
     used: usize,
 }
 
-/// Inflates `b` up to `limit` bytes. Output grows with the stream, so a stated size the input
-/// cannot make costs nothing. A cut-off input gives what it makes (`ended` false).
+/// Inflates `b` up to `limit` bytes (at most [`MAX_MEMBER`]). Output grows with the stream, so a
+/// stated size the input cannot make costs nothing. A cut-off input gives what it makes (`ended`
+/// false). Only the input bytes zlib took count as walked.
 fn inflate(b: &[u8], limit: usize) -> Result<Inflated, ArchiveError> {
-    crate::wrap::note_decode(b.len(), b.len());
+    let limit = limit.min(MAX_MEMBER + 1);
     let mut st = Stream::new(false)?;
     let mut out: Vec<u8> = Vec::new();
     let mut used = 0;
     let mut ended = false;
+    let mut failed = None;
     while out.len() < limit {
         if out.spare_capacity_mut().is_empty() {
-            let want = (out.len().max(1 << 16)).min(limit - out.len());
-            out.reserve(want);
+            let want = out.len().max(1 << 16).min(limit - out.len());
+            if out.try_reserve(want).is_err() {
+                failed = Some(bad("out of memory"));
+                break;
+            }
         }
         let room = limit - out.len();
         let (rc, took, made) = st.step(&b[used..], &mut out, room, z::Z_NO_FLUSH);
@@ -159,18 +164,25 @@ fn inflate(b: &[u8], limit: usize) -> Result<Inflated, ArchiveError> {
             // no progress possible: the input ran out
             z::Z_BUF_ERROR if took == 0 && made == 0 => break,
             z::Z_BUF_ERROR => {}
-            z::Z_NEED_DICT => return Err(bad("needs a dictionary")),
-            z::Z_DATA_ERROR => return Err(bad("damaged data")),
-            code => return Err(bad(format!("zlib error {code}"))),
+            z::Z_NEED_DICT => failed = Some(bad("needs a dictionary")),
+            z::Z_DATA_ERROR => failed = Some(bad("damaged data")),
+            code => failed = Some(bad(format!("zlib error {code}"))),
+        }
+        if failed.is_some() {
+            break;
         }
     }
-    Ok(Inflated { out, ended, used })
+    crate::wrap::note_decode(used, used);
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(Inflated { out, ended, used }),
+    }
 }
 
-/// The `expected` bytes the whole of `b` unpacks to: the stream must end there, with no byte
+/// The `expected` bytes (at most [`MAX_MEMBER`]) the whole of `b` unpacks to: the stream must end there, with no byte
 /// left in `b` and no byte more in the output.
 pub fn decompress(b: &[u8], expected: usize) -> Result<Vec<u8>, ArchiveError> {
-    if expected > b.len().saturating_mul(MAX_RATIO).saturating_add(64) {
+    if expected > MAX_MEMBER || expected > b.len().saturating_mul(MAX_RATIO).saturating_add(64) {
         return Err(bad("the stated size is more than the data can make"));
     }
     let r = inflate(b, expected.saturating_add(1))?;
@@ -190,17 +202,17 @@ pub fn decompress(b: &[u8], expected: usize) -> Result<Vec<u8>, ArchiveError> {
     Ok(r.out)
 }
 
-/// The first `limit` unpacked bytes (all of them when there are fewer); `b` may be cut off
-/// after the data that makes them.
+/// The first `limit` unpacked bytes (all of them when there are fewer; `limit` is clamped to
+/// [`MAX_MEMBER`]); `b` may be cut off after the data that makes them.
 pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, ArchiveError> {
-    Ok(inflate(b, limit)?.out)
+    Ok(inflate(b, limit.min(MAX_MEMBER))?.out)
 }
 
 /// The whole of `b` unpacked when no size is stated: the stream must end at the end of `b`, and
-/// unpack to at most [`MAX`] bytes.
+/// unpack to at most [`MAX_MEMBER`] bytes.
 pub fn decompress_all(b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
-    let r = inflate(b, MAX + 1)?;
-    if !r.ended || r.out.len() > MAX {
+    let r = inflate(b, MAX_MEMBER + 1)?;
+    if !r.ended || r.out.len() > MAX_MEMBER {
         return Err(bad("ends early or is too large"));
     }
     if r.used != b.len() {
@@ -213,7 +225,7 @@ pub fn decompress_all(b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
 pub fn compress(b: &[u8]) -> Vec<u8> {
     match compress_with(b, &no_progress) {
         Ok(v) => v,
-        Err(e) => unreachable!("zlib cannot fail on memory it was given: {e}"),
+        Err(e) => panic!("zlib could not allocate: {e}"),
     }
 }
 
@@ -229,7 +241,9 @@ pub fn compress_with(b: &[u8], progress: Progress) -> Result<Vec<u8>, ArchiveErr
         // SAFETY: the stream is initialised and `deflateBound` only reads it.
         unsafe { z::deflateBound(s, b.len() as std::ffi::c_ulong) as usize }
     };
-    let mut out: Vec<u8> = Vec::with_capacity(bound.saturating_add(16));
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(bound.saturating_add(16))
+        .map_err(|_| bad("out of memory"))?;
     let mut at = 0;
     loop {
         let end = (at + CHUNK).min(b.len());
@@ -238,19 +252,20 @@ pub fn compress_with(b: &[u8], progress: Progress) -> Result<Vec<u8>, ArchiveErr
         let mut input = &b[at..end];
         loop {
             if out.spare_capacity_mut().is_empty() {
-                out.reserve(1 << 16);
+                out.try_reserve(1 << 16).map_err(|_| bad("out of memory"))?;
             }
             let room = out.spare_capacity_mut().len();
             let (rc, took, _) = st.step(input, &mut out, room, flush);
             input = &input[took..];
             match rc {
                 z::Z_STREAM_END if last => break,
-                z::Z_OK | z::Z_BUF_ERROR if !(input.is_empty() && !last) => {}
-                z::Z_OK | z::Z_BUF_ERROR => break,
+                z::Z_OK | z::Z_BUF_ERROR => {
+                    // this chunk is taken, the next one comes after the report
+                    if input.is_empty() && !last {
+                        break;
+                    }
+                }
                 code => return Err(bad(format!("zlib error {code}"))),
-            }
-            if input.is_empty() && !last {
-                break;
             }
         }
         at = end;
@@ -268,6 +283,8 @@ mod tests {
     use super::*;
     use crate::wrap::{self, Wrap};
     use std::cell::RefCell;
+
+    const DYNAMIC: &str = "789cedced71584201405c0566e017c1851cbc145c4c4538284eab78e3d67a782f1fa9989e418c5906058e296787166d343cfc705f4ae9a3230dca33d407664404884eb2df5a2448fbc612ba6b3c633b88418d54ea579507ca80c532d7d2aabc250c95cf2da4cd84f1ea11d775e5027d2c69121c429eb69beb24ff24010b6c2d18adb1cf0fedffbcdde17948cce96";
 
     /// Bytes that are not trivially compressible, from a fixed seed.
     fn noise(n: usize, seed: u32) -> Vec<u8> {
@@ -296,11 +313,12 @@ mod tests {
     }
 
     #[test]
-    fn zlib_is_stock_one_x() {
+    fn zlib_is_the_bundled_one() {
         let v = unsafe { std::ffi::CStr::from_ptr(libz_sys::zlibVersion()) };
         let v = v.to_str().unwrap();
-        assert!(v.starts_with("1."), "{v}");
-        assert!(!v.contains("zlib-ng") && !v.contains("ng"), "{v}");
+        // libz-sys 1.1.33 compiles in this snapshot of the reference zlib, never the system one
+        // (which may be zlib-ng and prints "1.3.1.zlib-ng")
+        assert_eq!(v, "1.4");
     }
 
     #[test]
@@ -313,6 +331,41 @@ mod tests {
         ];
         assert_eq!(compress(PLAIN), PACKED);
         assert_eq!(decompress(&PACKED, PLAIN.len()).unwrap(), PLAIN);
+    }
+
+    #[test]
+    fn zlib_known_vector_dynamic_huffman() {
+        let plain: Vec<u8> = (0..600u32)
+            .map(|i| {
+                b"the quick brown fox jumps over a lazy dog, 0123456789"
+                    [((i * i + i / 3) % 53) as usize]
+            })
+            .collect();
+        let packed = compress(&plain);
+        assert_eq!(packed[2] & 6, 4, "a dynamic Huffman block");
+        assert_eq!(
+            hex(&packed),
+            DYNAMIC,
+            "pinned from this zlib; the real check is the backstop"
+        );
+        assert_eq!(decompress(&packed, plain.len()).unwrap(), plain);
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn zlib_chunked_equals_one_shot() {
+        for n in [0, 1, 1000, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK + 12345] {
+            let plain = noise(n, 7);
+            let mut st = Stream::new(true).unwrap();
+            let mut one = Vec::with_capacity(n + n / 100 + 1024);
+            let room = one.capacity();
+            let (rc, took, _) = st.step(&plain, &mut one, room, z::Z_FINISH);
+            assert_eq!((rc, took), (z::Z_STREAM_END, n), "{n}");
+            assert_eq!(compress(&plain), one, "{n}");
+        }
     }
 
     #[test]
@@ -343,9 +396,23 @@ mod tests {
         assert!(decompress(&packed, 1 << 40).is_err());
         assert_eq!(decompress_prefix(&packed, usize::MAX).unwrap(), b"tiny");
         // a bomb stops at the limit
-        let bomb = compress(&vec![0u8; 8 << 20]);
+        let bomb = compress(&vec![0u8; MAX_MEMBER + (1 << 20)]);
         assert_eq!(decompress_prefix(&bomb, 1000).unwrap().len(), 1000);
-        assert!(decompress_prefix(&bomb, usize::MAX).unwrap().len() == 8 << 20);
+        // the member cap holds: a stated size or limit above it is refused or clamped
+        assert!(decompress(&bomb, MAX_MEMBER + 1).is_err());
+        assert!(decompress(&bomb, MAX_MEMBER + (1 << 20)).is_err());
+        assert_eq!(
+            decompress_prefix(&bomb, usize::MAX).unwrap().len(),
+            MAX_MEMBER
+        );
+        assert_eq!(
+            decompress_prefix(&bomb, MAX_MEMBER + 5).unwrap().len(),
+            MAX_MEMBER
+        );
+        assert!(decompress_all(&bomb).is_err());
+        let exact = compress(&vec![7u8; MAX_MEMBER]);
+        assert_eq!(decompress(&exact, MAX_MEMBER).unwrap().len(), MAX_MEMBER);
+        assert_eq!(decompress_all(&exact).unwrap().len(), MAX_MEMBER);
     }
 
     #[test]

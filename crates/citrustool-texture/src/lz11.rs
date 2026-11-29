@@ -16,10 +16,10 @@ pub fn decompress(b: &[u8]) -> Result<Vec<u8>, TextureError> {
         Some(wrap::Wrap::Yaz0) => yaz0::decompress(b)?,
         Some(wrap::Wrap::Lh) => lh::decompress(b)?,
         Some(wrap::Wrap::Blz) => blz::decompress(b)?,
-        // `codec_of` never says zlib (it has no start of its own)
-        Some(wrap::Wrap::Lz11 | wrap::Wrap::Zlib) | None => {
-            citrustool_archive::lz11::decompress(b)?
-        }
+        // `codec_of` never says zlib (it has no start of its own, only a container's table
+        // tells it), so no texture file reaches this
+        Some(wrap::Wrap::Zlib) => return Err(TextureError::Unsupported("zlib".into())),
+        Some(wrap::Wrap::Lz11) | None => citrustool_archive::lz11::decompress(b)?,
     })
 }
 
