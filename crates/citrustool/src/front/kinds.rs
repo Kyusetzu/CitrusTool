@@ -226,7 +226,7 @@ fn loose_packed(head: &[u8], len: u64) -> Option<FileKind> {
         (head.len() * 8 / 9).saturating_sub(16)
     };
     use citrustool_archive::wrap::{self, Wrap};
-    let (wrap, plain) = wrap::head(head, len, limit)?;
+    let (wrap, plain) = staged_head(head, len, limit)?;
     // a header that states the file's own length is a plain file, whatever its last bytes are
     if wrap == Wrap::Blz && wrap::plain_sound(head, len as u64) {
         return None;
@@ -248,6 +248,37 @@ fn loose_packed(head: &[u8], len: u64) -> Option<FileKind> {
         None if wrap == Wrap::Blz => Some(FileKind::new(Category::Compressed, wrap.name())),
         None => None,
     }
+}
+
+/// How many plain bytes a first round of [`staged_head`] makes: a CGFX header names where its
+/// dictionaries lie.
+const FIRST_ROUND: usize = 0x40;
+
+/// [`citrustool_archive::wrap::head`] of `head` for `limit` bytes, but a CX LH stream (whose
+/// decode costs most) in rounds on one decoder: a CGFX inside is unpacked only as far as its
+/// header and the counts of its 16 dictionaries ([`cgfx`] reads no more), anything else to
+/// `limit` as before.
+fn staged_head(
+    head: &[u8],
+    len: usize,
+    limit: usize,
+) -> Option<(citrustool_archive::wrap::Wrap, Vec<u8>)> {
+    use citrustool_archive::wrap::{self, Wrap};
+    if head.first() != Some(&0x40) {
+        return wrap::head(head, len, limit);
+    }
+    let mut rounds = wrap::rounds(head, len);
+    let first = rounds.head(FIRST_ROUND.min(limit))?;
+    let need = match &first {
+        (Wrap::Lh, plain) if plain.starts_with(b"CGFX") => {
+            u16_at(plain, 6).map_or(limit, |data| usize::from(data) + 8 + 16 * 8)
+        }
+        _ => limit,
+    };
+    if need <= first.1.len() {
+        return Some(first);
+    }
+    rounds.head(need.min(limit))
 }
 
 /// `kind`, what the first plain bytes `plain` of a packed file of `len` plain bytes are, only when
@@ -1393,6 +1424,48 @@ mod tests {
             "{} of {} stored bytes walked",
             after - before,
             stored.len()
+        );
+    }
+
+    #[test]
+    fn a_cx_file_is_tagged_from_its_cgfx_dictionary_only() {
+        use citrustool_archive::{lh, wrap};
+        // a model and a texture, then data past the head (64 KiB stored): hard to pack
+        let mut counts = [0; 16];
+        counts[0] = 1;
+        counts[1] = 2;
+        let mut cgfx = cgfx_bytes(counts);
+        let mut x = 0x2545_f491u32;
+        cgfx.extend((0..300_000).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        }));
+        let n = cgfx.len() as u32;
+        cgfx[12..16].copy_from_slice(&n.to_le_bytes());
+        let stored = lh::compress(&cgfx);
+        assert!(stored.len() as u64 > HEAD);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.cx");
+        std::fs::write(&path, &stored).unwrap();
+        let (_, before) = wrap::decoded_so_far();
+        let k = detect(&path).unwrap();
+        let (_, after) = wrap::decoded_so_far();
+        assert_eq!(
+            k.describe(),
+            "CGFX, 1 model, 2 textures, CX LH",
+            "{}",
+            k.describe()
+        );
+        // the header names where the DATA block's 16 dictionaries start: no more is needed, and
+        // a CX LH round costs its trees (0x600) and 21/8 stored bytes per plain byte at most
+        let need = u64::from(u16::from_le_bytes([cgfx[6], cgfx[7]])) + 8 + 16 * 8;
+        let bound = 0x600 + need * 21 / 8 + 8;
+        assert!(
+            after - before <= bound,
+            "{} stored bytes walked, {bound} allowed",
+            after - before
         );
     }
 

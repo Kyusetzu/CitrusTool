@@ -77,6 +77,11 @@ impl Holder {
     pub fn of_file(name: &str, path: &Path) -> Option<Holder> {
         use std::io::{Read, Seek, SeekFrom};
         let mut f = std::fs::File::open(path).ok()?;
+        #[cfg(test)]
+        READ.with(|r| {
+            let (bytes, judged) = r.get();
+            r.set((bytes, judged + 1));
+        });
         let len = f.metadata().map_or(0, |m| m.len());
         let head = wrap::read_head(
             &mut f,
@@ -85,6 +90,7 @@ impl Holder {
             Some(name),
         )
         .ok()?;
+        note_read(head.len());
         let tail = || {
             let mut tail = Vec::new();
             if len >= CLIM_FOOTER as u64
@@ -92,21 +98,27 @@ impl Holder {
             {
                 let _ = f.take(CLIM_FOOTER as u64).read_to_end(&mut tail);
             }
+            note_read(tail.len());
             tail
         };
         let holder = Holder::by_content(name, &head, len, tail)?;
-        if !holder.is_packed() || head.len() as u64 >= len {
+        if !holder.is_packed()
+            || head.len() as u64 >= len
+            || !wrap::by_type(&head).is_some_and(wrap::may_chain)
+        {
             return Some(holder);
         }
         // the start unpacked to a known kind: the file must be that one stream. While listing
-        // only a first stream that ends inside the first MiB tells otherwise; opening the file
-        // ([`Holder::of`] on all of it) checks the whole stream
+        // only a first LZ10 or LZ11 stream that ends inside the first MiB tells otherwise (no
+        // other codec comes in chains); opening the file ([`Holder::of`] on all of it) checks
+        // the whole stream
         let mut head = Vec::new();
         std::fs::File::open(path)
             .ok()?
             .take(wrap::CHAIN_PROBE)
             .read_to_end(&mut head)
             .ok()?;
+        note_read(head.len());
         (!wrap::ends_early(&head, len)).then_some(holder)
     }
 
@@ -290,13 +302,45 @@ struct Content {
 pub struct TextureProject {
     pub root: PathBuf,
     pub(crate) folders: Vec<String>,
+    /// What [`Holder::of_file`] said of each loose file judged so far, by its full path: the
+    /// texture and layout lists of one scan judge a file once. Valid while its size and time
+    /// stay; shared by the clones of a project.
+    judged: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, Judged>>>,
 }
+
+/// See [`TextureProject::judged`]: a file's size and time when judged, and its holder.
+type Judged = ((u64, Option<std::time::SystemTime>), Option<Holder>);
 
 pub(crate) fn io(path: &Path) -> impl Fn(std::io::Error) -> TextureError + '_ {
     move |source| TextureError::Io {
         path: path.to_path_buf(),
         source,
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes this thread's listings have read from files ([`note_read`]), and how often
+    /// [`Holder::of_file`] judged a file.
+    static READ: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts `n` bytes read from a file for the tests' read hook ([`read_so_far`]).
+fn note_read(n: usize) {
+    #[cfg(test)]
+    READ.with(|r| {
+        let (bytes, judged) = r.get();
+        r.set((bytes + n as u64, judged));
+    });
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+/// How many bytes this thread has read from files while listing so far, and how many files
+/// [`Holder::of_file`] has judged: the tests' counting hook (counts, not times).
+#[cfg(test)]
+pub(crate) fn read_so_far() -> (u64, u64) {
+    READ.with(std::cell::Cell::get)
 }
 
 /// The files of the ExeFS that hold pictures, besides the RomFS.
@@ -308,6 +352,7 @@ pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>, TextureError> {
     std::fs::File::open(path)
         .and_then(|f| f.take(MAX_FILE + 1).read_to_end(&mut bytes))
         .map_err(io(path))?;
+    note_read(bytes.len());
     if bytes.len() as u64 > MAX_FILE {
         return Err(TextureError::format(
             "texture file",
@@ -463,6 +508,7 @@ fn packed_head(path: &Path, len: usize) -> Vec<u8> {
                 path.to_str(),
             )
         })
+        .inspect(|head| note_read(head.len()))
         .unwrap_or_default()
 }
 
@@ -472,6 +518,7 @@ fn head_of(path: &Path, len: u64) -> Vec<u8> {
     if let Ok(f) = std::fs::File::open(path) {
         let _ = f.take(len).read_to_end(&mut head);
     }
+    note_read(head.len());
     head
 }
 
@@ -711,7 +758,27 @@ impl TextureProject {
         Ok(TextureProject {
             root: root.to_path_buf(),
             folders: manifest.content.into_iter().map(|c| c.folder).collect(),
+            judged: Default::default(),
         })
+    }
+
+    /// [`Holder::of_file`] of the loose file `full` named `name`, judged once while its size
+    /// and time stay ([`Self::judged`]).
+    pub(crate) fn holder_of(&self, name: &str, full: &Path) -> Option<Holder> {
+        let stamp = std::fs::metadata(full)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let lock = || self.judged.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stamp) = stamp
+            && let Some(&(_, holder)) = lock().get(full).filter(|(at, _)| *at == stamp)
+        {
+            return holder;
+        }
+        let holder = Holder::of_file(name, full);
+        if let Some(stamp) = stamp {
+            lock().insert(full.to_path_buf(), (stamp, holder));
+        }
+        holder
     }
 
     /// The project's texture files, by path.
@@ -741,7 +808,7 @@ impl TextureProject {
             for path in paths {
                 let name = path.rsplit('/').next().unwrap_or(&path);
                 let full = self.root.join(&path);
-                let holder = Holder::of_file(name, &full);
+                let holder = self.holder_of(name, &full);
                 let walks = inside && members::may_walk(&full);
                 // a DARC is read whole for its images: its members are walked from those bytes
                 let darc = matches!(holder, Some(Holder::Darc | Holder::PackedDarc));
@@ -888,7 +955,8 @@ impl TextureProject {
         }
         let full = self.checked_path(path)?;
         let name = path.rsplit('/').next().unwrap_or(path);
-        Holder::of_file(name, &full).ok_or_else(|| TextureError::NotTexture(path.to_string()))
+        self.holder_of(name, &full)
+            .ok_or_else(|| TextureError::NotTexture(path.to_string()))
     }
 
     /// The file at `path`, if the path is one of the RomFS and stays in the project.
@@ -2629,6 +2697,84 @@ pub(crate) mod tests {
         let packed = citrustool_archive::lh::compress(&darc);
         assert!(citrustool_archive::lh::trees_end(&packed).unwrap() > 0x40);
         assert_eq!(opens("0000/romfs/a.cx", packed).0, Holder::PackedDarc);
+    }
+
+    /// A CX LH-packed CGFX with a texture whose stored stream runs past 64 KiB: random bytes
+    /// after the CGFX do not pack.
+    fn big_cx_cgfx() -> Vec<u8> {
+        let mut cgfx = cgfx_bytes(&[("tex", 16, 8, Format::Rgba8, 1)], &[]);
+        let mut x = 0x2545_f491u32;
+        cgfx.extend((0..300_000).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        }));
+        let n = cgfx.len() as u32;
+        cgfx[12..16].copy_from_slice(&n.to_le_bytes());
+        let stored = citrustool_archive::lh::compress(&cgfx);
+        assert!(stored.len() > 64 * 1024);
+        stored
+    }
+
+    #[test]
+    fn a_cx_texture_check_reads_no_chain_probe() {
+        let dir = project_with(&[("0000/romfs/m.cx", big_cx_cgfx())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let (before, _) = read_so_far();
+        let found = p.loose_files();
+        let (after, _) = read_so_far();
+        let found: Vec<_> = found.iter().map(|f| (f.path.as_str(), f.holder)).collect();
+        assert_eq!(found, [("0000/romfs/m.cx", Holder::PackedCgfx)]);
+        // CX LH comes in no chains: no MiB is read to look for a second stream
+        assert!(
+            after - before <= 64 * 1024,
+            "{} bytes read for one file",
+            after - before
+        );
+    }
+
+    #[test]
+    fn the_layout_list_reuses_the_texture_file_judgement() {
+        let layout = darc_bytes(&[
+            ("blyt/a.bclyt", vec![0; 8]),
+            ("timg/a.bclim", clim_bytes(8, 8, Format::Rgba4)),
+        ]);
+        let files = [
+            ("0000/romfs/m.cx", big_cx_cgfx()),
+            ("0000/romfs/ui/a.arc", layout.clone()),
+            ("0000/romfs/ui/b.arc", lz11::compress(&layout)),
+        ];
+        let dir = project_with(&files);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let (_, before) = read_so_far();
+        let textures = p.loose_files();
+        let layouts = p.layout_files();
+        let (_, after) = read_so_far();
+        assert_eq!(textures.len(), 3);
+        let paths: Vec<&str> = layouts.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["0000/romfs/ui/a.arc", "0000/romfs/ui/b.arc"]);
+        assert_eq!(
+            after - before,
+            files.len() as u64,
+            "files judged by their heads"
+        );
+    }
+
+    #[test]
+    fn a_file_written_between_the_lists_is_judged_again() {
+        let layout = darc_bytes(&[
+            ("blyt/a.bclyt", vec![0; 8]),
+            ("timg/a.bclim", clim_bytes(8, 8, Format::Rgba4)),
+        ]);
+        let file = "0000/romfs/ui/a.arc";
+        let dir = project_with(&[(file, cgfx_bytes(&[("tex", 16, 8, Format::Rgba8, 1)], &[]))]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        assert_eq!(p.loose_files()[0].holder, Holder::Cgfx);
+        assert!(p.layout_files().is_empty());
+        std::fs::write(dir.path().join(file), &layout).unwrap();
+        let paths: Vec<String> = p.layout_files().into_iter().map(|f| f.path).collect();
+        assert_eq!(paths, [file]);
     }
 
     #[test]

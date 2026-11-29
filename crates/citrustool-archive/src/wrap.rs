@@ -161,13 +161,18 @@ pub fn chain_len(b: &[u8]) -> Option<(Wrap, usize)> {
     }
 }
 
+/// Whether files packed with `w` may hold a chain of streams ([`chain_len`], [`ends_early`]):
+/// LZ10 and LZ11 only. A listing need not probe a file of another codec for a second stream.
+pub fn may_chain(w: Wrap) -> bool {
+    matches!(w, Wrap::Lz10 | Wrap::Lz11)
+}
+
 /// Where the first LZ10 or LZ11 stream of `head` (a file's first bytes) ends, when it ends inside
 /// them: its codec and the bytes it takes. Costs a walk over `head`, no output.
 fn first_end(head: &[u8]) -> Option<(Wrap, usize)> {
-    match head.first() {
-        Some(0x10) => lz10::validate(head).ok().map(|n| (Wrap::Lz10, n)),
-        Some(0x11) => lz11::validate(head).ok().map(|n| (Wrap::Lz11, n)),
-        _ => None,
+    match by_type(head).filter(|&w| may_chain(w))? {
+        Wrap::Lz10 => lz10::validate(head).ok().map(|n| (Wrap::Lz10, n)),
+        _ => lz11::validate(head).ok().map(|n| (Wrap::Lz11, n)),
     }
 }
 

@@ -87,7 +87,7 @@ impl TextureProject {
             );
             for path in paths {
                 let name = path.rsplit('/').next().unwrap_or(&path);
-                let Some(holder) = Holder::of_file(name, &self.root.join(&path)) else {
+                let Some(holder) = self.holder_of(name, &self.root.join(&path)) else {
                     continue;
                 };
                 if holder.is_cgfx() {

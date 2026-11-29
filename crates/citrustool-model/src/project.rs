@@ -204,10 +204,21 @@ pub struct ModelProject {
     /// one container (a listing does) would unpack it again for each. Valid while its size and
     /// time stay.
     last_top: std::sync::Mutex<Option<LastTop>>,
+    /// The heads [`head_of`] gave for loose files, by full path, so that the model and support
+    /// lists of one scan read and unpack each file's head once. Valid while a file's size and
+    /// time stay. Only heads of at most [`HEAD_KEPT`] bytes are kept (none for a file without a
+    /// CGFX): a plain CGFX's 64 KiB head is read again, which costs no unpacking.
+    heads: std::sync::Mutex<HashMap<PathBuf, KeptHead>>,
     /// How often a top file was unpacked for its members.
     #[cfg(test)]
     unpacks: std::sync::atomic::AtomicUsize,
 }
+
+/// See [`ModelProject::heads`]: a file's size and time when read, and its head.
+type KeptHead = ((u64, Option<std::time::SystemTime>), Option<Vec<u8>>);
+
+/// The largest head [`ModelProject::heads`] keeps: what [`head_of`] unpacks of a packed file.
+const HEAD_KEPT: usize = 4096;
 
 /// See [`ModelProject::last_top`].
 struct LastTop {
@@ -369,9 +380,31 @@ impl ModelProject {
             root: root.to_path_buf(),
             folders: manifest.content.into_iter().map(|c| c.folder).collect(),
             last_top: std::sync::Mutex::default(),
+            heads: std::sync::Mutex::default(),
             #[cfg(test)]
             unpacks: Default::default(),
         })
+    }
+
+    /// [`head_of`] of the loose file `full` named `name`, read once while its size and time stay
+    /// ([`Self::heads`]).
+    fn head(&self, full: &Path, name: &str) -> Option<Vec<u8>> {
+        let stamp = std::fs::metadata(full)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let lock = || self.heads.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stamp) = stamp
+            && let Some((_, head)) = lock().get(full).filter(|(at, _)| *at == stamp)
+        {
+            return head.clone();
+        }
+        let head = head_of(full, name);
+        if let Some(stamp) = stamp
+            && head.as_ref().is_none_or(|h| h.len() <= HEAD_KEPT)
+        {
+            lock().insert(full.to_path_buf(), (stamp, head.clone()));
+        }
+        head
     }
 
     #[cfg(test)]
@@ -462,7 +495,7 @@ impl ModelProject {
             .filter(|p| {
                 let name = p.rsplit('/').next().unwrap_or(p);
                 let full = self.root.join(p);
-                let Some(head) = head_of(&full, name) else {
+                let Some(head) = self.head(&full, name) else {
                     return false;
                 };
                 self.support_by_prefix(&full, name, head)
@@ -650,7 +683,10 @@ impl ModelProject {
         for path in self.paths() {
             let full = self.root.join(&path);
             let name = path.rsplit('/').next().unwrap_or(&path);
-            if head_of(&full, name).is_some_and(|h| cgfx::may_hold_models(&h)) {
+            if self
+                .head(&full, name)
+                .is_some_and(|h| cgfx::may_hold_models(&h))
+            {
                 out.push(path.clone());
             }
             if !inside || !members::may_walk(&full) {
@@ -1076,9 +1112,24 @@ impl ModelProject {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many heads [`head_of`] has read on this thread.
+    static HEADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many file heads [`head_of`] has read (and unpacked) on this thread so far: the tests'
+/// counting hook.
+#[cfg(test)]
+fn heads_so_far() -> u64 {
+    HEADS.with(std::cell::Cell::get)
+}
+
 /// The first bytes of a CGFX file, unpacked if need be; `None` for any other file.
 fn head_of(path: &Path, name: &str) -> Option<Vec<u8>> {
-    let limit = 4096;
+    #[cfg(test)]
+    HEADS.with(|h| h.set(h.get() + 1));
+    let limit = HEAD_KEPT;
     if !path_may_hold(path, name) {
         return None;
     }
@@ -1872,6 +1923,35 @@ mod tests {
             after - before,
             stored.len()
         );
+    }
+
+    #[test]
+    fn model_loose_and_support_read_each_head_once() {
+        use citrustool_archive::lh;
+        let dir = project(&BTreeMap::from([
+            ("0000/romfs/m.cx", lh::compress(&cgfx_model())),
+            ("0000/romfs/s.cx", lh::compress(&cgfx_textures_only())),
+        ]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let before = heads_so_far();
+        assert_eq!(p.loose_files(), ["0000/romfs/m.cx"]);
+        assert_eq!(p.support_files(), ["0000/romfs/s.cx"]);
+        // each file's head is read and unpacked for the first list and kept for the second
+        assert_eq!(heads_so_far() - before, 2, "heads read for two files");
+    }
+
+    #[test]
+    fn a_head_written_between_the_lists_is_read_again() {
+        use citrustool_archive::lh;
+        let dir = project(&BTreeMap::from([(
+            "0000/romfs/m.cx",
+            lh::compress(&cgfx_model()),
+        )]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert_eq!(p.loose_files(), ["0000/romfs/m.cx"]);
+        let path = dir.path().join("0000/romfs/m.cx");
+        std::fs::write(&path, lh::compress(&cgfx_textures_only())).unwrap();
+        assert_eq!(p.support_files(), ["0000/romfs/m.cx"]);
     }
 
     #[test]
