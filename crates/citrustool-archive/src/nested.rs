@@ -401,8 +401,9 @@ pub fn apply_members(
             &mut out.raw,
         )?;
         if let Some((new, how)) = made {
-            if how == Some(Stated::Plain) {
-                // only a packed level is given a how: Plain is BLZ that could not shrink
+            if how == Some(Stated::Plain) && !new.is_empty() {
+                // only a packed level is given a how: Plain is BLZ that could not shrink (an
+                // emptied member is plain too, but nothing was left unpacked)
                 out.raw.insert(here.clone());
             }
             out.bytes.insert(m.segment.clone(), new);

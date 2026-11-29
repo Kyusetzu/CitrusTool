@@ -63,8 +63,13 @@ pub(crate) fn file_key(path: &Path) -> Option<(u64, u64, u32)> {
 }
 
 /// Before a write of the archive `file`: a kind cache made for another state of it (another
-/// program changed it since) is dropped, so the next read of its kinds reads every entry.
+/// program changed it since) is dropped, so the next read of its kinds reads every entry. Its
+/// walk cache goes whatever its state: a write of the same size within one tick of the clock
+/// would leave its key as it was, and a walk would show the members as they were.
 fn drop_stale_kinds(root: &Path, file: &str) {
+    if let Ok(walks) = safe_under(root, WALKS, &format!("{file}.walk")) {
+        let _ = std::fs::remove_file(walks);
+    }
     let Ok(cache) = safe_under(root, KINDS, &format!("{file}.toml")) else {
         return;
     };
@@ -518,11 +523,13 @@ pub fn walk(
     let full = checked(root, file)?;
     let key = file_key(&full);
     let mut cache = WalkCache::open(root, file, key);
+    // the cache read counts against what the walk's levels may hold
+    let held = cache.size();
     let stored = key.map_or(0, |k| k.0);
     // a packed top file's members, as a walk before found them: nothing opened
     let mut done = HashSet::new();
     let need = match cache.get(file, stored).and_then(|u| u.children.clone()) {
-        Some(kids) => match replay(&kids, 1, 0, &cache, visit, &mut done) {
+        Some(kids) => match replay(&kids, 1, held, &cache, visit, &mut done) {
             Ok(()) => return Ok(()),
             Err(need) => Some(need),
         },
@@ -539,7 +546,7 @@ pub fn walk(
                 top.len,
                 file,
                 1,
-                0,
+                held,
                 packed,
                 &mut cache,
                 &mut resumed,
@@ -551,7 +558,7 @@ pub fn walk(
             top.len,
             file,
             1,
-            0,
+            held,
             packed,
             &mut cache,
             visit,
@@ -622,13 +629,20 @@ fn replay(
         };
         let step = visit(&seen);
         done.insert(c.clone());
-        let goes_in = depth < container::MAX_DEPTH && held + u.len <= HELD;
+        let goes_in = depth < container::MAX_DEPTH && held.saturating_add(u.len) <= HELD;
         match step {
             Step::Skip => {}
             Step::Enter if !u.holds || !goes_in => {}
             Step::Whole | Step::More if seen.whole => {}
             Step::Enter => match &u.children {
-                Some(inner) => replay(inner, depth + 1, held + u.len, cache, visit, done)?,
+                Some(inner) => replay(
+                    inner,
+                    depth + 1,
+                    held.saturating_add(u.len),
+                    cache,
+                    visit,
+                    done,
+                )?,
                 None => return Err((c.clone(), Some(step))),
             },
             // a large plain member is shown again as a walk shows it: by its head and tail
@@ -802,7 +816,8 @@ fn walk_level(
                     };
                     // a packed member (or a small one) shown as a walk without the cache would: whole
                     let step = visit(&seen).full();
-                    let goes_in = depth < container::MAX_DEPTH && held + u.len <= HELD;
+                    let goes_in =
+                        depth < container::MAX_DEPTH && held.saturating_add(u.len) <= HELD;
                     let mut done = HashSet::new();
                     let need = match (step, &u.children) {
                         (Step::Skip, _) => continue,
@@ -810,7 +825,14 @@ fn walk_level(
                         // shown whole already
                         (Step::Whole, _) if seen.whole => continue,
                         (Step::Enter, Some(inner)) => {
-                            match replay(inner, depth + 1, held + u.len, cache, visit, &mut done) {
+                            match replay(
+                                inner,
+                                depth + 1,
+                                held.saturating_add(u.len),
+                                cache,
+                                visit,
+                                &mut done,
+                            ) {
                                 Ok(()) => continue,
                                 Err(need) => Some(need),
                             }
@@ -3355,6 +3377,103 @@ mod tests {
         assert!(write(root, &format!("{file}::p.bin"), b"PLAIN").unwrap());
         let (_, unpacks) = seen_with(Step::Enter);
         assert_eq!(unpacks, 2);
+    }
+
+    /// A whole-file BLZ BG4 of `n` packed members at `t.dat`, walked once (its walk cache made).
+    fn walked_packed_top(n: usize) -> (tempfile::TempDir, String) {
+        use crate::testing::{bg4_bytes, blz_bytes};
+        let text = b"MsgStdBn and some text, some more text ".repeat(100);
+        let names: Vec<String> = (0..n).map(|i| format!("m{i}.msbt")).collect();
+        let packed = blz_bytes(&text);
+        let specs: Vec<(&str, bool, &[u8])> = names
+            .iter()
+            .map(|m| (m.as_str(), true, &packed[..]))
+            .collect();
+        let (dir, file) = loose("t.dat", &blz_bytes(&bg4_bytes(&specs, 0, &[])));
+        walk(dir.path(), &file, &mut |_| Step::Enter).unwrap();
+        (dir, file)
+    }
+
+    /// The walk cache of `file` under `root` rewritten by `change`, for the same file state.
+    fn tamper(
+        root: &Path,
+        file: &str,
+        change: impl FnOnce(&mut std::collections::HashMap<String, Unpacked>),
+    ) {
+        let path = root.join(WALKS).join(format!("{file}.walk"));
+        let key = file_key(&root.join(file)).unwrap();
+        let mut known = crate::walk_cache::decode(&std::fs::read(&path).unwrap(), key).unwrap();
+        change(&mut known);
+        std::fs::write(&path, crate::walk_cache::encode(key, &known)).unwrap();
+    }
+
+    #[test]
+    fn a_hostile_walk_cache_is_no_cache() {
+        let (dir, file) = walked_packed_top(2);
+        let root = dir.path();
+        // a member that is no member of its container: a visitor slicing its address must not
+        // be handed it
+        tamper(root, &file, |known| {
+            let top = known.get_mut(&file).unwrap();
+            top.children.as_mut().unwrap().push("x".to_string());
+            let copy = known[&format!("{file}::m0.msbt")].clone();
+            known.insert("x".to_string(), copy);
+        });
+        let mut seen = Vec::new();
+        walk(root, &file, &mut |m| {
+            seen.push(m.address[file.len() + 2..].to_string());
+            Step::Enter
+        })
+        .unwrap();
+        assert_eq!(seen, ["m0.msbt", "m1.msbt"]);
+        // members listed over and over, levels deep: a replay would show millions
+        let (dir, file) = walked_packed_top(1);
+        let root = dir.path();
+        tamper(root, &file, |known| {
+            let leaf = known[&format!("{file}::m0.msbt")].clone();
+            let mut at = file.clone();
+            for depth in 0..4 {
+                let child = format!("{at}::m0.msbt");
+                let u = known.entry(at.clone()).or_insert_with(|| leaf.clone());
+                u.holds = true;
+                u.children = Some(vec![child.clone(); 100]);
+                if depth < 3 {
+                    known.insert(child.clone(), leaf.clone());
+                }
+                at = child;
+            }
+            known.insert(at, leaf);
+        });
+        let mut visits = 0;
+        walk(root, &file, &mut |_| {
+            visits += 1;
+            Step::Enter
+        })
+        .unwrap();
+        assert_eq!(visits, 1, "the real walk: one member");
+    }
+
+    #[test]
+    fn a_write_drops_the_files_walk_cache() {
+        let (dir, file) = walked_packed_top(2);
+        let root = dir.path();
+        let cache = root.join(WALKS).join(format!("{file}.walk"));
+        assert!(cache.exists());
+        assert!(write(root, &format!("{file}::m0.msbt"), b"MsgStdBn new").unwrap());
+        assert!(!cache.exists(), "written");
+        walk(root, &file, &mut |_| Step::Enter).unwrap();
+        assert!(cache.exists());
+        assert!(restore(root, &format!("{file}::m0.msbt")).unwrap());
+        assert!(!cache.exists(), "restored");
+    }
+
+    #[test]
+    fn an_emptied_packed_member_is_not_said_stored_unpacked() {
+        let (dir, file) = walked_packed_top(2);
+        let at = format!("{file}::m0.msbt");
+        let done = write_noting(dir.path(), &at, b"", Keep::Original, &wrap::no_progress).unwrap();
+        assert_eq!(done.changed, 1);
+        assert!(done.stored_raw.is_empty(), "{:?}", done.stored_raw);
     }
 
     #[cfg(unix)]

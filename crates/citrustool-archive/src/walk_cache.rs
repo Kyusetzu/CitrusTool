@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::address::JOIN;
+
 /// Where the walk cache lives, project-relative.
 pub const WALKS: &str = ".citrus/archive-walk";
 
@@ -22,8 +24,17 @@ const MAGIC: &[u8; 8] = b"CTWALK\x00\x03";
 /// fields the tools tell kinds by; a tool that needs more asks the walk for the whole member.
 pub(crate) const SHORT: usize = 0x40;
 
-/// The most a cache file may be: larger ones are not read.
-const MAX_FILE: u64 = 512 << 20;
+/// The most a cache file may be: larger ones are not read, nor written. What a walk holds is
+/// bounded by [`crate::members::MAX_MEMBER`] a level; the cache it reads counts against the same
+/// budget ([`WalkCache::size`]).
+const MAX_FILE: u64 = crate::members::MAX_MEMBER;
+
+/// The most members one record may list inside it (a BG4, OBT or NARC lists at most 65,536).
+const MAX_CHILDREN: usize = 1 << 17;
+
+/// The most members a replay of the whole cache may show: a cache whose lists, followed into
+/// one another, would show more is no cache (a walk shows each member once).
+const MAX_VISITS: u64 = 1 << 22;
 
 /// What a walk unpacked of one packed member: what it shows of it without unpacking it again.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +79,8 @@ pub(crate) struct WalkCache {
     /// The top file's state the records are for.
     key: Option<(u64, u64, u32)>,
     known: HashMap<String, Unpacked>,
+    /// The bytes of the file it was read from.
+    size: u64,
     /// Whether the walk added records.
     grown: bool,
 }
@@ -87,18 +100,26 @@ impl WalkCache {
         let Ok(path) = crate::members::safe_under(root, WALKS, &format!("{file}.walk")) else {
             return WalkCache::none();
         };
-        let known = std::fs::metadata(&path)
+        let read = std::fs::metadata(&path)
             .ok()
             .filter(|m| m.is_file() && m.len() <= MAX_FILE)
-            .and_then(|_| std::fs::read(&path).ok())
+            .and_then(|_| std::fs::read(&path).ok());
+        let size = read.as_ref().map_or(0, |b| b.len() as u64);
+        let known = read
             .and_then(|b| decode(&b, key))
-            .unwrap_or_default();
+            .filter(|known| sound(file, known));
         WalkCache {
             path: Some(path),
             key: Some(key),
-            known,
+            size: if known.is_some() { size } else { 0 },
+            known: known.unwrap_or_default(),
             grown: false,
         }
+    }
+
+    /// The bytes of the cache file it was read from (0 for none): what it holds in memory.
+    pub fn size(&self) -> u64 {
+        self.size
     }
 
     /// The record of the member at `address` stored as `stored` bytes, if there is one.
@@ -141,7 +162,7 @@ impl WalkCache {
     }
 }
 
-fn encode(key: (u64, u64, u32), known: &HashMap<String, Unpacked>) -> Vec<u8> {
+pub(crate) fn encode(key: (u64, u64, u32), known: &HashMap<String, Unpacked>) -> Vec<u8> {
     let mut b = MAGIC.to_vec();
     b.extend(key.0.to_le_bytes());
     b.extend(key.1.to_le_bytes());
@@ -176,7 +197,7 @@ fn encode(key: (u64, u64, u32), known: &HashMap<String, Unpacked>) -> Vec<u8> {
 }
 
 /// The records of a cache file `b` when it was made for the state `key`.
-fn decode(b: &[u8], key: (u64, u64, u32)) -> Option<HashMap<String, Unpacked>> {
+pub(crate) fn decode(b: &[u8], key: (u64, u64, u32)) -> Option<HashMap<String, Unpacked>> {
     let mut at = 0usize;
     let mut take = |n: usize| -> Option<&[u8]> {
         let s = b.get(at..at.checked_add(n)?)?;
@@ -232,6 +253,49 @@ fn decode(b: &[u8], key: (u64, u64, u32)) -> Option<HashMap<String, Unpacked>> {
     (at == b.len()).then_some(known)
 }
 
+/// Whether the records `known` of the top file `file` could be a walk's: every address is the
+/// file's or one inside it, and every member listed inside a record is one of its own (its
+/// address, then the separator, then one segment). A cache made otherwise is no cache.
+fn sound(file: &str, known: &HashMap<String, Unpacked>) -> bool {
+    let inside = |a: &str| {
+        a == file
+            || a.strip_prefix(file)
+                .is_some_and(|rest| rest.starts_with(JOIN) && rest.len() > JOIN.len())
+    };
+    let listed = known.iter().all(|(at, u)| {
+        inside(at)
+            && u.children.as_ref().is_none_or(|kids| {
+                kids.len() <= MAX_CHILDREN
+                    && kids.iter().all(|c| {
+                        c.strip_prefix(at.as_str())
+                            .and_then(|rest| rest.strip_prefix(JOIN))
+                            .is_some_and(|segment| !segment.is_empty() && !segment.contains(JOIN))
+                    })
+            })
+    });
+    if !listed {
+        return false;
+    }
+    // what a replay from each record shows, longest addresses first: a member's members have
+    // longer addresses than its own, so every list is counted before the lists naming it
+    let mut order: Vec<&String> = known.keys().collect();
+    order.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    let mut shows: HashMap<&str, u64> = HashMap::with_capacity(order.len());
+    for at in order {
+        let inner = known[at].children.as_ref().map_or(0, |kids| {
+            kids.iter().fold(0u64, |n, c| {
+                n.saturating_add(shows.get(c.as_str()).copied().unwrap_or(1))
+            })
+        });
+        let n = inner.saturating_add(1);
+        if n > MAX_VISITS {
+            return false;
+        }
+        shows.insert(at, n);
+    }
+    true
+}
+
 fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
@@ -257,12 +321,18 @@ fn store(
     )
     .replace(['(', ')'], "");
     let tmp = dir.join(unique);
+    let bytes = encode(key, known);
+    if bytes.len() as u64 > MAX_FILE {
+        // too large to be read again
+        let _ = std::fs::remove_file(path);
+        return Err(std::io::ErrorKind::FileTooLarge.into());
+    }
     let written = (|| {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        f.write_all(&encode(key, known))?;
+        f.write_all(&bytes)?;
         drop(f);
         std::fs::rename(&tmp, path)
     })();

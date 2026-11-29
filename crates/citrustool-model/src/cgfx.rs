@@ -232,6 +232,11 @@ pub fn names_models(head: &[u8]) -> Option<bool> {
 /// names, lies beyond `head`.
 pub fn models_known(head: &[u8]) -> Option<bool> {
     let r = Reader::new(head);
+    // a head too short for the header and the DATA block's counts tells nothing
+    let data = usize::from(r.u16(6)?);
+    if head.len() < data + 16 {
+        return None;
+    }
     let Ok(data) = data_block(&r) else {
         return Some(false);
     };
@@ -1164,6 +1169,15 @@ mod tests {
     use super::*;
     use crate::scene::Billboard;
     use crate::testing::cgfx_model;
+
+    #[test]
+    fn a_head_too_short_for_the_data_block_does_not_settle_models() {
+        let cgfx = cgfx_model();
+        assert_eq!(models_known(&cgfx), Some(true));
+        for cut in [0x18, 0x20, 0x24] {
+            assert_eq!(models_known(&cgfx[..cut]), None, "{cut}");
+        }
+    }
 
     fn thing() -> Model {
         let list = models(&cgfx_model()).unwrap();
