@@ -226,6 +226,7 @@ fn empty_record(kind: Option<&FileKind>) -> ContainerKinds {
         Some("BG4") => Kind::Bg4,
         Some("RZPK") => Kind::Rzpk,
         Some("FARC") => Kind::Farc,
+        Some("LZ chain" | "LZ10 chain" | "LZ11 chain") => Kind::LzChain,
         _ => Kind::Pack,
     };
     ContainerKinds::new(kind, Vec::new())
@@ -1083,6 +1084,7 @@ pub(super) fn decode_nested(cache: &Cache, key: Key) -> Option<NestedRead> {
             Kind::Bg4,
             Kind::Rzpk,
             Kind::Farc,
+            Kind::LzChain,
         ]
         .into_iter()
         .find(|k| k.name() == c.container)?;

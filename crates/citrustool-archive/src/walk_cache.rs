@@ -3,7 +3,8 @@
 //! container, at any depth) and what it found inside, kept per top file under [`WALKS`] and keyed
 //! by the file's size and modified time. Per member: its plain length, its first and last bytes
 //! ([`SHORT`] and [`SHORT_TAIL`]), whether it holds a container, and, once a walk went into it, the members
-//! inside in walk order (each with a record of its own). With it, the next walk shows such
+//! inside in walk order (each with a record of its own); for an LZ chain also where its streams
+//! lie. With it, the next walk shows such
 //! members without unpacking anything, and unpacks only when the visitor asks for more
 //! ([`crate::members::Step`]). A cache made for another state of the file, or one that cannot be
 //! read, is no cache: the walk then unpacks as without one and writes a new one.
@@ -18,7 +19,7 @@ use crate::address::JOIN;
 pub const WALKS: &str = ".citrus/archive-walk";
 
 /// The first bytes of a cache file: its format and version.
-const MAGIC: &[u8; 8] = b"CTWALK\x00\x05";
+const MAGIC: &[u8; 8] = b"CTWALK\x00\x06";
 
 /// How many first and last plain bytes a record keeps of a member: its magic and the header
 /// fields the tools tell kinds by; a tool that needs more asks the walk for the whole member.
@@ -70,6 +71,9 @@ pub(crate) struct Unpacked {
     pub probes: bool,
     /// The members inside (by address, in walk order), once a walk went into it.
     pub children: Option<Vec<String>>,
+    /// For an LZ chain ([`crate::lzchain`]): where its streams lie (start and end of each), so a
+    /// later walk takes them from here instead of decoding every stream to find them.
+    pub streams: Option<Vec<(u64, u64)>>,
 }
 
 impl Unpacked {
@@ -186,7 +190,8 @@ pub(crate) fn encode(key: (u64, u64, u32), known: &HashMap<String, Unpacked>) ->
                 | u8::from(u.failed) << 1
                 | u8::from(u.children.is_some()) << 2
                 | u8::from(u.peeked) << 3
-                | u8::from(u.probes) << 4,
+                | u8::from(u.probes) << 4
+                | u8::from(u.streams.is_some()) << 5,
         );
         b.extend((u.head.len() as u32).to_le_bytes());
         b.extend(&u.head);
@@ -197,6 +202,13 @@ pub(crate) fn encode(key: (u64, u64, u32), known: &HashMap<String, Unpacked>) ->
             for c in children {
                 b.extend((c.len() as u32).to_le_bytes());
                 b.extend(c.as_bytes());
+            }
+        }
+        if let Some(streams) = &u.streams {
+            b.extend((streams.len() as u32).to_le_bytes());
+            for &(start, end) in streams {
+                b.extend(start.to_le_bytes());
+                b.extend(end.to_le_bytes());
             }
         }
     }
@@ -253,6 +265,26 @@ pub(crate) fn decode(b: &[u8], key: (u64, u64, u32)) -> Option<HashMap<String, U
         } else {
             None
         };
+        let streams = if flags & 32 != 0 {
+            let k = u32_at(take(4)?) as usize;
+            if !(2..=crate::lzchain::MAX_STREAMS).contains(&k) {
+                return None;
+            }
+            let mut streams = Vec::with_capacity(k);
+            let mut next = 0u64;
+            for _ in 0..k {
+                let (start, end) = (u64_at(take(8)?), u64_at(take(8)?));
+                // a chain's layout: each stream on the step after the one before, inside the file
+                if start != next || end <= start || end > stored {
+                    return None;
+                }
+                next = end.div_ceil(4) * 4;
+                streams.push((start, end));
+            }
+            Some(streams)
+        } else {
+            None
+        };
         // a walk keeps one record a member: a cache naming one twice is no walk's
         let twice = known.insert(
             address,
@@ -266,6 +298,7 @@ pub(crate) fn decode(b: &[u8], key: (u64, u64, u32)) -> Option<HashMap<String, U
                 head,
                 tail,
                 children,
+                streams,
             },
         );
         if twice.is_some() {
@@ -394,6 +427,7 @@ mod tests {
                 head: b"head".to_vec(),
                 tail: b"tail".to_vec(),
                 children: Some(vec!["t.dat::a::x".to_string(), "t.dat::a::y".to_string()]),
+                streams: Some(vec![(0, 3), (4, 9)]),
             },
         );
         known.insert(
@@ -408,6 +442,7 @@ mod tests {
                 head: Vec::new(),
                 tail: Vec::new(),
                 children: None,
+                streams: None,
             },
         );
         let b = encode((1, 2, 3), &known);
@@ -461,6 +496,7 @@ mod tests {
                     head: Vec::new(),
                     tail: Vec::new(),
                     children: None,
+                    streams: None,
                 };
                 (a, u)
             })
@@ -485,6 +521,7 @@ mod tests {
                     head: vec![1; head],
                     tail: vec![2; tail],
                     children: None,
+                    streams: None,
                 },
             );
             encode((1, 2, 3), &known)
@@ -492,5 +529,45 @@ mod tests {
         assert!(decode(&record(SHORT, SHORT_TAIL), (1, 2, 3)).is_some());
         assert_eq!(decode(&record(SHORT + 1, SHORT_TAIL), (1, 2, 3)), None);
         assert_eq!(decode(&record(SHORT, SHORT_TAIL + 1), (1, 2, 3)), None);
+    }
+
+    #[test]
+    fn a_record_with_unsound_streams_is_no_cache() {
+        let record = |streams: Vec<(u64, u64)>| {
+            let mut known = HashMap::new();
+            known.insert(
+                "t.dat".to_string(),
+                Unpacked {
+                    stored: 40,
+                    len: 40,
+                    holds: true,
+                    failed: false,
+                    peeked: false,
+                    probes: false,
+                    head: Vec::new(),
+                    tail: Vec::new(),
+                    children: Some(vec!["t.dat::0".to_string()]),
+                    streams: Some(streams),
+                },
+            );
+            encode((1, 2, 3), &known)
+        };
+        assert!(decode(&record(vec![(0, 9), (12, 40)]), (1, 2, 3)).is_some());
+        for bad in [
+            vec![(0, 9)],
+            vec![(0, 9), (13, 40)],
+            vec![(4, 9), (12, 40)],
+            vec![(0, 9), (12, 41)],
+            vec![(0, 0), (0, 40)],
+            vec![(0, 12), (8, 40)],
+        ] {
+            assert_eq!(decode(&record(bad.clone()), (1, 2, 3)), None, "{bad:?}");
+        }
+        // a count past the most streams a chain holds, with no streams behind it
+        let mut b = record(vec![(0, 9), (12, 40)]);
+        let at = b.len() - 4 - 2 * 16;
+        b.truncate(at);
+        b.extend(u32::MAX.to_le_bytes());
+        assert_eq!(decode(&b, (1, 2, 3)), None);
     }
 }

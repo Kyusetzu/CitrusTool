@@ -1,4 +1,5 @@
-//! One container model over GARC, Game Freak packs, DARC, SARC, NARC, OBT, BG4, RZPK and FARC: each lists
+//! One container model over GARC, Game Freak packs, DARC, SARC, NARC, OBT, BG4, RZPK, FARC and LZ
+//! chains: each lists
 //! its members, reads one and rebuilds itself with some of them replaced, keeping every other
 //! member's bytes, order, gaps and padding. An unchanged container rebuilds byte-identical.
 //!
@@ -10,7 +11,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use crate::wrap::{self, Wrap};
-use crate::{ArchiveError, address, bg4, darc, farc, garc, narc, obt, pack, rzpk, sarc, zlib};
+use crate::{
+    ArchiveError, address, bg4, darc, farc, garc, lzchain, narc, obt, pack, rzpk, sarc, zlib,
+};
 
 const WHAT: &str = "container";
 
@@ -26,6 +29,9 @@ pub enum Kind {
     Bg4,
     Rzpk,
     Farc,
+    /// LZ10 or LZ11 streams one after another ([`lzchain`]): found by its full check on the
+    /// whole file, never by [`detect`].
+    LzChain,
 }
 
 impl Kind {
@@ -41,6 +47,7 @@ impl Kind {
             Kind::Bg4 => "BG4",
             Kind::Rzpk => "RZPK",
             Kind::Farc => "FARC",
+            Kind::LzChain => "LZ chain",
         }
     }
 }
@@ -97,6 +104,9 @@ impl Member {
 
 /// The most container levels an address goes through.
 pub const MAX_DEPTH: usize = 8;
+
+/// The largest LZ chain read: a chain is read whole to find its streams.
+pub const MAX_CHAIN: u64 = crate::members::MAX_MEMBER;
 
 /// The most first bytes [`detect`] needs to see of a file: a pack's largest offset table.
 pub const HEAD: usize = 4 + 4 * 0x10000;
@@ -198,7 +208,7 @@ pub fn detect_file(
 /// What a file or member that holds no container says: `at` names it.
 pub fn none_found(at: &str) -> ArchiveError {
     ArchiveError::Missing(format!(
-        "{at}: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK or FARC)"
+        "{at}: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK, FARC or LZ chain)"
     ))
 }
 
@@ -295,7 +305,8 @@ fn read_all(kind: Kind, r: &mut (impl Read + Seek), max: u64) -> Result<Vec<u8>,
 /// in table order, SARC files in SFAT (hash) order, NARC files in BTAF order, OBT and BG4
 /// members in table order (a BG4 without its empty slots; an index-only BG4 has none, its data
 /// being in another file), RZPK and FARC members in table order (an empty one too, with an empty
-/// range; a hashed FARC member with its hash and no name, [`farc::show_names`]).
+/// range; a hashed FARC member with its hash and no name, [`farc::show_names`]), an LZ chain's
+/// streams in file order (the chain read whole and checked in full, [`lzchain::scan`]).
 pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Member>, ArchiveError> {
     let first = |r: &mut _, n: u64| read_range(r, 0..n.min(len));
     match kind {
@@ -439,12 +450,18 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
             let n = farc::head_len(&first(r, farc::HEADER as u64)?).ok_or_else(bad)?;
             Ok(farc::members(&farc::read_head(&first(r, n as u64)?, len)?))
         }
+        Kind::LzChain => {
+            let b = read_all(kind, r, MAX_CHAIN)?;
+            let c =
+                lzchain::scan(&b).ok_or_else(|| ArchiveError::format("LZ chain", "no LZ chain"))?;
+            Ok(lzchain::members(&c))
+        }
     }
 }
 
 /// The member of `members` (as [`list`] gave them for `kind`) that `segment` names: a GARC
-/// segment by its entry and sub-file (`12`, `0012` and `0012.0` name the same), a pack's or an
-/// OBT's by its index, a DARC's by its exact path, a SARC's by its exact name or a `#` hash in any
+/// segment by its entry and sub-file (`12`, `0012` and `0012.0` name the same), a pack's, an
+/// OBT's or an LZ chain's by its index, a DARC's by its exact path, a SARC's by its exact name or a `#` hash in any
 /// case, a NARC's by its exact path or (nameless) its index (none when two members share the
 /// segment; [`lookup`] says so), a BG4's by its exact name (none when two share it), an RZPK's by
 /// its name or, numbered, its index ([`rzpk::index_of`]), a FARC's likewise ([`farc::index_of`]; a
@@ -460,7 +477,7 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
                 .ok()?;
             members.get(at)
         }
-        Kind::Pack | Kind::Obt => members.get(address::number(segment)?),
+        Kind::Pack | Kind::Obt | Kind::LzChain => members.get(address::number(segment)?),
         // a NARC whose members show no name is numbered like a pack
         Kind::Narc => {
             let numbered = members.iter().all(|m| m.name.is_none());
@@ -636,6 +653,11 @@ pub fn rebuild_stated(
         }
         Kind::Bg4 => bg4::rewrite(src, replace, stated, out, max),
         Kind::Farc => farc::rewrite(src, replace, out, max),
+        Kind::LzChain => {
+            let b = read_all(kind, src, MAX_CHAIN)?;
+            out.write_all(&lzchain::rebuild(&b, replace, max)?)?;
+            Ok(())
+        }
         Kind::Rzpk => {
             let b = read_all(kind, src, max)?;
             out.write_all(&rzpk::rebuild(&b, replace, max)?)?;
