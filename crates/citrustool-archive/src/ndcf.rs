@@ -82,12 +82,9 @@ pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, ArchiveError
     zlib::decompress_prefix(&b[HEADER..end], limit.min(plain as usize))
 }
 
-/// `plain` as an NDCF ([`zlib::compress`]'s parameters).
-pub fn compress(plain: &[u8]) -> Vec<u8> {
-    match compress_with(plain, &no_progress) {
-        Ok(b) => b,
-        Err(e) => panic!("NDCF could not be made: {e}"),
-    }
+/// `plain` as an NDCF ([`zlib::compress`]'s parameters), refused when `plain` is more than [`zlib::MAX_MEMBER`] bytes: such an NDCF would not read back.
+pub fn compress(plain: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    compress_with(plain, &no_progress)
 }
 
 /// [`compress`] reporting to `progress` ([`zlib::compress_with`]); refused when `plain` is more
@@ -126,7 +123,7 @@ mod tests {
         let mut seen_fill = [false; 2];
         for n in [1, 5, 100, 4000, 70_000] {
             let p = plain(n);
-            let b = compress(&p);
+            let b = compress(&p).unwrap();
             assert_eq!(&b[..8], b"NDCF\0\0\0\0");
             assert_eq!(u32_at(&b, 8), Some(n as u32));
             let packed = u32_at(&b, 12).unwrap() as usize;
@@ -140,7 +137,7 @@ mod tests {
             assert_eq!(wrap::by_type(&b), Some(Wrap::Ndcf));
             assert_eq!(wrap::unpacked_len(Wrap::Ndcf, &b), Some(n as u64));
             assert_eq!(wrap::unwrap(&b).unwrap(), (Some(Wrap::Ndcf), p.clone()));
-            assert_eq!(wrap::rewrap(Some(Wrap::Ndcf), &b, p.clone()), b);
+            assert_eq!(wrap::rewrap(Some(Wrap::Ndcf), &b, p.clone()).unwrap(), b);
             let (w, head) = wrap::head(&b[..b.len().min(64)], b.len(), 4).unwrap();
             assert_eq!((w, &head[..]), (Wrap::Ndcf, &p[..n.min(4)]));
             // a cut-off head alone gives its prefix too
@@ -148,37 +145,52 @@ mod tests {
             assert!(p.starts_with(&decompress_prefix(cut, 16).unwrap()));
             let mut other = p.clone();
             other[0] ^= 1;
-            let again = wrap::rewrap(Some(Wrap::Ndcf), &b, other.clone());
+            let again = wrap::rewrap(Some(Wrap::Ndcf), &b, other.clone()).unwrap();
             assert_eq!(decompress(&again).unwrap(), other);
-            assert_eq!(wrap::pack(Wrap::Ndcf, p.clone()), b);
+            assert_eq!(wrap::pack(Wrap::Ndcf, p.clone()).unwrap(), b);
         }
         assert!(seen_fill[0], "a stream that needs fill");
         // a stream ending on 16 needs none
         let exact = (1..5000)
-            .map(|n| compress(&plain(n)))
+            .map(|n| compress(&plain(n)).unwrap())
             .find(|b| (HEADER + u32_at(b, 12).unwrap() as usize) % 16 == 0)
             .unwrap();
         assert_eq!(exact.len(), HEADER + u32_at(&exact, 12).unwrap() as usize);
         assert_eq!(wrap::detect(&exact), Some(Wrap::Ndcf));
         // fill that is not zero, or a fill block too many, is no NDCF
-        let b = compress(&plain(100));
+        let b = compress(&plain(100)).unwrap();
+        assert!(
+            HEADER + (u32_at(&b, 12).unwrap() as usize) < b.len(),
+            "the test needs fill"
+        );
         let mut bad = b.clone();
         *bad.last_mut().unwrap() = 1;
-        if (HEADER + u32_at(&b, 12).unwrap() as usize) < b.len() {
-            assert_eq!(wrap::detect(&bad), None);
-        }
+        assert_eq!(wrap::detect(&bad), None);
         let mut long = b.clone();
         long.extend([0; 16]);
         assert_eq!(wrap::detect(&long), None);
         // the 0x78 0x9C stream alone is no wrapper
         assert_eq!(wrap::detect(&zlib::compress(&plain(100))), None);
-        assert!(wrap::pack(Wrap::Ndcf, Vec::new()).is_empty());
+        assert!(wrap::pack(Wrap::Ndcf, Vec::new()).unwrap().is_empty());
         assert_eq!(Wrap::Ndcf.name(), "NDCF");
     }
 
     #[test]
+    fn ndcf_over_64_mib_refused() {
+        let big = vec![0u8; zlib::MAX_MEMBER + 1];
+        let small = compress(b"small small small").unwrap();
+        assert!(compress(&big).is_err());
+        assert!(wrap::pack(Wrap::Ndcf, big.clone()).is_err());
+        let err = wrap::rewrap(Some(Wrap::Ndcf), &small, big).unwrap_err();
+        assert!(err.to_string().contains("64 MiB"), "{err}");
+        // at the cap it is made and reads back
+        let at_cap = compress(&vec![0u8; zlib::MAX_MEMBER]).unwrap();
+        assert_eq!(decompress(&at_cap).unwrap().len(), zlib::MAX_MEMBER);
+    }
+
+    #[test]
     fn ndcf_hostile_sizes() {
-        let good = compress(&plain(300));
+        let good = compress(&plain(300)).unwrap();
         let set = |at: usize, v: u32| {
             let mut b = good.clone();
             b[at..at + 4].copy_from_slice(&v.to_le_bytes());
@@ -221,7 +233,7 @@ mod tests {
     #[test]
     fn ndcf_every_prefix() {
         let p = plain(3000);
-        let b = compress(&p);
+        let b = compress(&p).unwrap();
         let len = b.len();
         for cut in 0..len {
             let part = &b[..cut];

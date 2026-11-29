@@ -184,7 +184,7 @@ fn every_sarc_and_yaz0_reads_and_rebuilds() {
             };
             yaz_unpacked += 1;
             yaz_header_set += usize::from(b[8..16].iter().any(|&c| c != 0));
-            if wrap::rewrap(Some(wrap::Wrap::Yaz0), &b, plain.clone()) == b {
+            if wrap::rewrap(Some(wrap::Wrap::Yaz0), &b, plain.clone()).unwrap() == b {
                 yaz_kept += 1;
             }
             let t = Instant::now();

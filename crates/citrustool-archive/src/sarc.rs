@@ -725,7 +725,7 @@ mod tests {
     #[test]
     fn szs_opens_as_sarc() {
         let sarc = sarc_bytes(false, 0x80, &FILES);
-        let mut szs = wrap::pack(Wrap::Yaz0, sarc.clone());
+        let mut szs = wrap::pack(Wrap::Yaz0, sarc.clone()).unwrap();
         szs[8..16].copy_from_slice(&[0, 0, 0, 0x80, 0, 0, 0, 0]);
         assert_eq!(wrap::detect(&szs), Some(Wrap::Yaz0));
         let (w, plain) = wrap::unwrap(&szs).unwrap();

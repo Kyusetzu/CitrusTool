@@ -945,7 +945,7 @@ impl ModelProject {
             part.bytes = lz11::compress(cgfx);
             banner.write().map_err(refuse)?
         } else {
-            lz11::repack(&raw, cgfx.to_vec())
+            lz11::repack(&raw, cgfx.to_vec())?
         };
         // what could not be read again must not be written: packing has a limit of its own
         if out.len() as u64 > MAX_FILE || cgfx.len() as u64 > MAX_FILE {

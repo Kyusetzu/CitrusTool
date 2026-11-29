@@ -23,7 +23,7 @@ use std::ops::Range;
 
 use crate::container::{self, Member, Stated};
 use crate::wrap::Wrap;
-use crate::{ArchiveError, zlib};
+use crate::{ArchiveError, address, zlib};
 
 const WHAT: &str = "RZPK";
 
@@ -51,7 +51,10 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
 /// One table entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
+    /// The name as shown (invalid UTF-8 replaced).
     pub name: String,
+    /// The name's bytes as stored.
+    pub raw_name: Vec<u8>,
     pub plain: u32,
     pub packed: u32,
     /// The data offset as stored (from the data start; [`NO_OFFSET`] for the empty member of the
@@ -94,7 +97,8 @@ fn sizes_at(pool: u32, i: usize) -> usize {
 /// start), from its first [`HEADER`]; `None` when they are no RZPK's start: the magic, version 2,
 /// at most [`MAX_MEMBERS`] entries and a data start that is header + pool + table.
 pub fn head_len(head: &[u8]) -> Option<usize> {
-    if !head.starts_with(b"RZPK") || u32_at(head, 4)? != 2 {
+    // 0x1C is 0 in all 10,995 sample files
+    if !head.starts_with(b"RZPK") || u32_at(head, 4)? != 2 || u32_at(head, 0x1C)? != 0 {
         return None;
     }
     let count = u32_at(head, 8)? as usize;
@@ -165,6 +169,7 @@ pub fn read_head(head: &[u8], len: u64) -> Result<Rzpk, ArchiveError> {
         };
         entries.push(Entry {
             name: String::from_utf8_lossy(raw).into_owned(),
+            raw_name: raw.to_vec(),
             plain,
             packed,
             offset,
@@ -189,18 +194,54 @@ pub fn is_rzpk(head: &[u8], len: u64) -> bool {
     read_head(head, len).is_ok()
 }
 
-/// The members of `r` as [`container::list`] gives them: segment and name the entry's name, each
-/// stated zlib.
+/// Whether the member `e` is addressed by its name: a name no other member of the table has
+/// (`shared` counts each name's bytes) that is valid UTF-8, not empty, all digits (it would read
+/// as a number), nor holding `::` or `/`. Any other member is addressed by its table index.
+fn by_name(e: &Entry, shared: &BTreeMap<&[u8], usize>) -> bool {
+    let raw = &e.raw_name[..];
+    shared.get(raw) == Some(&1)
+        && std::str::from_utf8(raw).is_ok()
+        && address::number(&e.name).is_none()
+        && !raw.is_empty()
+        && !e.name.contains(address::JOIN)
+        && !raw.contains(&b'/')
+}
+
+/// The members of `r` as [`container::list`] gives them, each stated zlib: the segment is the
+/// entry's name where [`by_name`] allows it, else its table index (`0`, `1`, …), so every member
+/// has an address of its own that stays as long as the table does (a rebuild never renames or
+/// reorders). The name is shown either way (none when empty).
 pub(crate) fn members(r: &Rzpk) -> Vec<Member> {
+    let mut shared: BTreeMap<&[u8], usize> = BTreeMap::new();
+    for e in &r.entries {
+        *shared.entry(&e.raw_name[..]).or_default() += 1;
+    }
     r.entries
         .iter()
-        .map(|e| Member {
-            segment: e.name.clone(),
+        .enumerate()
+        .map(|(i, e)| Member {
+            segment: if by_name(e, &shared) {
+                e.name.clone()
+            } else {
+                i.to_string()
+            },
             range: e.range.clone(),
-            name: Some(e.name.clone()),
+            name: (!e.raw_name.is_empty()).then(|| e.name.clone()),
             stated: Stated::Packed(Wrap::Zlib),
         })
         .collect()
+}
+
+/// The index of the member of `members` (as [`members`] gave them) that `segment` names: a
+/// numbered member by its index in any spelling of digits, a named one by its exact name.
+pub fn index_of(members: &[Member], segment: &str) -> Option<usize> {
+    match address::number(segment) {
+        Some(i) => members
+            .get(i)
+            .filter(|m| address::number(&m.segment) == Some(i))
+            .map(|_| i),
+        None => members.iter().position(|m| m.segment == segment),
+    }
 }
 
 /// The plain size of `bytes`, new stored bytes for the member `at`: 0 for none, else the size of
@@ -218,11 +259,11 @@ fn new_plain(bytes: &[u8], at: &str) -> Result<u32, ArchiveError> {
     Ok(n as u32)
 }
 
-/// The RZPK `b` with the members in `replace` (keyed by name, as stored bytes: one whole zlib
-/// stream each, or none for an empty member) swapped in, laid out again back to back in table
-/// order with sizes, offsets and the data start rewritten; the header's other fields, the pool
-/// and the names are kept. A member that becomes empty gets [`NO_OFFSET`]; one that stays empty
-/// keeps its offset. A name two members share names neither. Refused before it is built when it
+/// The RZPK `b` with the members in `replace` (keyed by segment, [`index_of`]; as stored bytes:
+/// one whole zlib stream each, or none for an empty member) swapped in, laid out again back to
+/// back in table order with sizes, offsets and the data start rewritten; the header's other
+/// fields, the pool and the names are kept. A member that becomes empty gets [`NO_OFFSET`]; one that stays empty
+/// keeps its offset. Two keys naming one member are refused. Refused before it is built when it
 /// would be larger than `max`.
 pub fn rebuild(
     b: &[u8],
@@ -233,18 +274,14 @@ pub fn rebuild(
     let members = members(&r);
     let mut new: BTreeMap<usize, (&[u8], u32)> = BTreeMap::new();
     for (segment, bytes) in replace {
-        let n = members.iter().filter(|m| m.segment == *segment).count();
-        if n > 1 {
+        let i = index_of(&members, segment).ok_or_else(|| container::no_member(segment))?;
+        let at = format!("member {segment}");
+        if new.insert(i, (bytes, new_plain(bytes, &at)?)).is_some() {
             return Err(ArchiveError::format(
                 WHAT,
-                format!("{n} members are named {segment}; it names none of them"),
+                format!("{segment} and another key name the same member"),
             ));
         }
-        let i = members
-            .iter()
-            .position(|m| m.segment == *segment)
-            .ok_or_else(|| container::no_member(segment))?;
-        new.insert(i, (bytes, new_plain(bytes, &format!("member {segment}"))?));
     }
     let start = u64::from(r.data_start);
     let sizes: Vec<u64> = (r.entries.iter().enumerate())
@@ -459,7 +496,7 @@ mod tests {
         let (a, c, d) = (text(500, 1), text(3, 2), text(9000, 3));
         round_trip(
             false,
-            &[("model/a.bch", &a), ("c", &c), ("sound/d.bcsar", &d)],
+            &[("model_a.bch", &a), ("c", &c), ("sound.d.bcsar", &d)],
         );
         let b = rzpk_bytes(false, (0, 0), &[("x", &a), ("yy", &c)]);
         assert_eq!(at(&b, 0x14) % 4, 0, "pool padded to 4");
@@ -677,22 +714,174 @@ mod tests {
             assert!(err.unwrap_err().to_string().contains("larger than"));
             assert!(out.is_empty());
         }
-        // a name two members share names neither
-        let p = text(50, 1);
-        let dup = rzpk_bytes(false, (0, 0), &[("same", &p), ("same", &p), ("one", &p)]);
-        let m = listed(&dup);
-        assert_eq!(container::find(Kind::Rzpk, &m, "same"), None);
-        assert!(rebuilt(&dup, &[("same", &zlib::compress(b"x"))]).is_err());
-        let err = container::lookup(
+    }
+
+    fn segments(m: &[Member]) -> Vec<&str> {
+        m.iter().map(|m| m.segment.as_str()).collect()
+    }
+
+    #[test]
+    fn rzpk_shared_names_numbered_and_replaceable() {
+        let (p, q) = (text(50, 1), text(70, 2));
+        for inline in [true, false] {
+            let dup = rzpk_bytes(inline, (0, 0), &[("same", &p), ("same", &q), ("one", &p)]);
+            let m = listed(&dup);
+            // a shared name is no address: those members are numbered and show their name
+            assert_eq!(segments(&m), ["0", "1", "one"]);
+            assert_eq!(m[0].name.as_deref(), Some("same"));
+            assert_eq!(m[1].name.as_deref(), Some("same"));
+            assert!(m.iter().all(|m| m.is_addressable()));
+            assert_eq!(container::find(Kind::Rzpk, &m, "0"), Some(&m[0]));
+            assert_eq!(container::find(Kind::Rzpk, &m, "01"), Some(&m[1]));
+            assert_eq!(container::find(Kind::Rzpk, &m, "same"), None);
+            assert_eq!(
+                container::find(Kind::Rzpk, &m, "2"),
+                None,
+                "member 2 is named"
+            );
+            assert_eq!(container::find(Kind::Rzpk, &m, "one"), Some(&m[2]));
+            let (found, _) = container::lookup(
+                Kind::Rzpk,
+                &mut Cursor::new(&dup),
+                dup.len() as u64,
+                &["1", "one"],
+                "f",
+            )
+            .unwrap();
+            assert_eq!(found, [m[1].clone(), m[2].clone()]);
+            // replaced by number, every other member kept
+            let new = rebuilt(&dup, &[("1", &zlib::compress(b"the second"))]).unwrap();
+            let n = listed(&new);
+            assert_eq!(segments(&n), ["0", "1", "one"]);
+            assert_eq!(stored(&new, &n[0]), stored(&dup, &m[0]));
+            assert_eq!(stored(&new, &n[2]), stored(&dup, &m[2]));
+            let back = container::unwrap_member(0, n[1].stated, &stored(&new, &n[1]));
+            assert_eq!(back.unwrap().unwrap().1, b"the second");
+            assert_eq!(
+                rebuilt(&dup, &[("01", &zlib::compress(b"the second"))]).unwrap(),
+                new
+            );
+            // two spellings of one member, a name that is no address, a named member by number
+            let x = zlib::compress(b"x");
+            assert!(rebuilt(&dup, &[("1", &x), ("001", &x)]).is_err());
+            assert!(rebuilt(&dup, &[("same", &x)]).is_err());
+            assert!(rebuilt(&dup, &[("2", &x)]).is_err());
+            assert!(rebuilt(&dup, &[("one", &x)]).is_ok());
+        }
+    }
+
+    #[test]
+    fn rzpk_bad_names_numbered() {
+        let p = text(40, 3);
+        let names = [
+            "",
+            "a::b",
+            "dir/x.bin",
+            "123",
+            "bad-utf8",
+            "12a",
+            "plain.bin",
+        ];
+        for inline in [true, false] {
+            let spec: Vec<(&str, &[u8])> = names.iter().map(|n| (*n, &p[..])).collect();
+            let mut b = rzpk_bytes(inline, (0, 0), &spec);
+            // the fifth name made invalid UTF-8 in place
+            let at = b.windows(8).position(|w| w == b"bad-utf8").unwrap();
+            b[at..at + 2].copy_from_slice(&[0xFF, 0xFE]);
+            let m = listed(&b);
+            assert_eq!(segments(&m), ["0", "1", "2", "3", "4", "12a", "plain.bin"]);
+            assert_eq!(m[0].name, None, "an empty name shows none");
+            assert_eq!(m[1].name.as_deref(), Some("a::b"));
+            assert_eq!(m[2].name.as_deref(), Some("dir/x.bin"));
+            assert_eq!(m[3].name.as_deref(), Some("123"));
+            assert!(m[4].name.as_deref().unwrap().ends_with("d-utf8"));
+            assert!(m.iter().all(|m| m.is_addressable()));
+            for (i, mem) in m.iter().enumerate() {
+                assert_eq!(
+                    container::find(Kind::Rzpk, &m, &mem.segment),
+                    Some(mem),
+                    "{i}"
+                );
+            }
+            assert_eq!(
+                container::find(Kind::Rzpk, &m, "123"),
+                None,
+                "a name of digits is no address"
+            );
+            // two invalid names that read alike are both numbered, never one segment
+            let mut two = rzpk_bytes(inline, (0, 0), &[("xa", &p), ("ya", &p)]);
+            for (n, c) in [(&b"xa"[..], 0xFF), (b"ya", 0xFE)] {
+                let at = two.windows(2).position(|w| w == n).unwrap();
+                two[at] = c;
+            }
+            assert_eq!(segments(&listed(&two)), ["0", "1"]);
+        }
+    }
+
+    #[test]
+    fn rzpk_numbered_address_stable_across_rebuild() {
+        let (p, q) = (text(300, 4), text(500, 5));
+        let b = rzpk_bytes(false, (9, 9), &[("d", &p), ("u", &q), ("d", &q), ("", &p)]);
+        let before = listed(&b);
+        assert_eq!(segments(&before), ["0", "u", "2", "3"]);
+        let budget = Budget::new(1 << 26);
+        let bo = bounds(&budget);
+        let grown = text(2000, 6);
+        let mut edit = Edit::default();
+        edit.set(&segs(&["2"]), grown.clone());
+        let len = b.len() as u64;
+        let replace = nested::apply_members(
             Kind::Rzpk,
-            &mut Cursor::new(&dup),
-            dup.len() as u64,
-            &["same"],
+            &mut Cursor::new(&b),
+            len,
+            &edit.members,
+            1,
+            &bo,
             "f",
         )
-        .unwrap_err();
-        assert!(err.to_string().contains("same"), "{err}");
-        assert!(rebuilt(&dup, &[("one", &zlib::compress(b"x"))]).is_ok());
+        .unwrap();
+        let mut out = Vec::new();
+        replace
+            .rebuild(Kind::Rzpk, &mut Cursor::new(&b), &mut out, u64::MAX)
+            .unwrap();
+        let after = listed(&out);
+        assert_eq!(segments(&after), segments(&before), "the same addresses");
+        let open = |b: &[u8], seg: &str| {
+            nested::open_last(
+                Kind::Rzpk,
+                &mut Cursor::new(b),
+                b.len() as u64,
+                &segs(&[seg]),
+                &bo,
+                "f",
+            )
+            .unwrap()
+            .unwrap()
+            .plain()
+            .to_vec()
+        };
+        assert_eq!(open(&out, "2"), grown);
+        assert_eq!(open(&out, "0"), p);
+        // written back by the same address: the file as it was
+        let mut edit = Edit::default();
+        edit.set(&segs(&["2"]), q.clone());
+        let n = out.len() as u64;
+        let replace = nested::apply_members(
+            Kind::Rzpk,
+            &mut Cursor::new(&out),
+            n,
+            &edit.members,
+            1,
+            &bo,
+            "f",
+        )
+        .unwrap();
+        let mut again = Vec::new();
+        replace
+            .rebuild(Kind::Rzpk, &mut Cursor::new(&out), &mut again, u64::MAX)
+            .unwrap();
+        assert_eq!(again, b);
+        assert_eq!(segments(&listed(&again)), segments(&before));
     }
 
     #[test]
@@ -745,6 +934,7 @@ mod tests {
             };
             let s1 = sizes_at(pool, 1);
             let cases = [
+                set(0x1C, 1),          // the zero field
                 set(4, 1),             // version
                 set(8, u32::MAX),      // count
                 set(8, 3),             // count past the table

@@ -799,15 +799,19 @@ fn layout_replace(b: &[u8], image: &Rgba) -> Result<Vec<u8>, TextureError> {
 
 /// The bytes for the disk of a file of `holder` stored as `original`: packed again with its codec
 /// if it was packed.
-pub(crate) fn lz_again(holder: Holder, original: &[u8], bytes: Vec<u8>) -> Vec<u8> {
-    match holder {
+pub(crate) fn lz_again(
+    holder: Holder,
+    original: &[u8],
+    bytes: Vec<u8>,
+) -> Result<Vec<u8>, TextureError> {
+    Ok(match holder {
         Holder::PackedDarc
         | Holder::PackedCgfx
         | Holder::PackedIcon
         | Holder::PackedFont
-        | Holder::PackedRawImage => lz11::repack(original, bytes),
+        | Holder::PackedRawImage => lz11::repack(original, bytes)?,
         _ => bytes,
-    }
+    })
 }
 
 /// A file's name without its extension.
@@ -1783,7 +1787,7 @@ impl TextureProject {
                     out = cgfx::replace(&out, t, &data)?;
                 }
                 if holder == Holder::PackedCgfx {
-                    lz11::repack(&bytes, out)
+                    lz11::repack(&bytes, out)?
                 } else {
                     out
                 }
@@ -1802,7 +1806,7 @@ impl TextureProject {
                     archive = darc_with(&archive, &f.path, new)?;
                 }
                 if holder == Holder::PackedDarc {
-                    lz11::repack(&bytes, archive)
+                    lz11::repack(&bytes, archive)?
                 } else {
                     archive
                 }
@@ -1810,7 +1814,7 @@ impl TextureProject {
         };
         let out = match packed {
             Holder::PackedIcon | Holder::PackedFont | Holder::PackedRawImage => {
-                lz11::repack(&bytes, out)
+                lz11::repack(&bytes, out)?
             }
             _ => out,
         };
@@ -1870,7 +1874,7 @@ impl TextureProject {
         if out == plain_before {
             return Ok(false);
         }
-        let out = lz_again(packed, &bytes, out);
+        let out = lz_again(packed, &bytes, out)?;
         self.store(path, &bytes, &out)
     }
 
@@ -1957,7 +1961,7 @@ impl TextureProject {
                         format!("{path} changed meanwhile"),
                     ));
                 }
-                self.store(path, &stored, &lz11::repack(&stored, new.to_vec()))
+                self.store(path, &stored, &lz11::repack(&stored, new.to_vec())?)
             }
             _ => self.store(path, old, new),
         }

@@ -1691,7 +1691,7 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
             match holder_now.wrap {
                 Some(w) => {
                     let n = plain.len();
-                    let packed = wrap::keep_header(w, &holder_now.stored, wrap::pack(w, plain));
+                    let packed = wrap::keep_header(w, &holder_now.stored, wrap::pack(w, plain)?);
                     let how = container::stored_as(w, n, &packed);
                     (packed, how)
                 }
@@ -3548,7 +3548,7 @@ mod tests {
     #[test]
     fn wraps_name_how_each_level_is_packed() {
         let inner = crate::testing::sarc_bytes(false, 0x80, &[("b.bin", b"bravo")]);
-        let szs = wrap::pack(Wrap::Yaz0, inner.clone());
+        let szs = wrap::pack(Wrap::Yaz0, inner.clone()).unwrap();
         let lz = crate::lz11::compress(b"packed member");
         let top = darc_bytes(&[("in.szs", szs), ("in.sarc", inner), ("p.bin", lz)]);
         let (dir, name) = loose("ui.arc", &top);
@@ -3564,7 +3564,7 @@ mod tests {
         );
         assert_eq!(wraps(root, &at("p.bin")).unwrap(), [None, Some(Wrap::Lz11)]);
         // a packed top file
-        let (dir, name) = loose("t.szs", &wrap::pack(Wrap::Yaz0, top));
+        let (dir, name) = loose("t.szs", &wrap::pack(Wrap::Yaz0, top).unwrap());
         assert_eq!(
             wraps(dir.path(), &format!("{name}::in.sarc::b.bin")).unwrap(),
             [Some(Wrap::Yaz0), None, None]
@@ -3576,7 +3576,7 @@ mod tests {
     fn a_restore_through_yaz0_keeps_its_header() {
         let sarc =
             crate::testing::sarc_bytes(false, 0x80, &[("a.bin", b"alpha"), ("b.bin", b"bravo")]);
-        let mut szs = wrap::pack(Wrap::Yaz0, sarc);
+        let mut szs = wrap::pack(Wrap::Yaz0, sarc).unwrap();
         let header = [0, 0, 0, 0x80, 0, 0, 0, 0];
         szs[8..16].copy_from_slice(&header);
         let (dir, name) = loose("ui.arc", &darc_bytes(&[("ui.szs", szs)]));

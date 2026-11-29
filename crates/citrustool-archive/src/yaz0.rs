@@ -285,13 +285,13 @@ mod tests {
         let (w, p) = wrap::head(&packed[..24], packed.len(), 4).unwrap();
         assert_eq!((w, p.as_slice()), (Wrap::Yaz0, b"SARC".as_slice()));
         assert_eq!(
-            wrap::rewrap(Some(Wrap::Yaz0), &packed, plain.clone()),
+            wrap::rewrap(Some(Wrap::Yaz0), &packed, plain.clone()).unwrap(),
             packed
         );
-        let new = wrap::again(&packed, b"new new new new".to_vec());
+        let new = wrap::again(&packed, b"new new new new".to_vec()).unwrap();
         assert_eq!(&new[8..16], &packed[8..16]);
         assert_eq!(wrap::unwrap(&new).unwrap().1, b"new new new new");
-        assert!(wrap::pack(Wrap::Yaz0, Vec::new()).is_empty());
+        assert!(wrap::pack(Wrap::Yaz0, Vec::new()).unwrap().is_empty());
     }
 
     #[test]

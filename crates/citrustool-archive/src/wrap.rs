@@ -530,11 +530,13 @@ pub fn unpacked_len(wrap: Wrap, b: &[u8]) -> Option<u64> {
 /// file packed anew keeps the 8 header bytes after its size. BLZ data that BLZ cannot shrink is
 /// stored as it is ([`pack`]): the result then reads back as not packed, which a caller should
 /// tell the user ([`stored_unpacked`]).
-pub fn rewrap(wrap: Option<Wrap>, original: &[u8], plain: Vec<u8>) -> Vec<u8> {
-    match rewrap_with(wrap, original, plain, &no_progress) {
-        Ok(b) => b,
-        Err(_) => unreachable!("never cancelled"),
-    }
+/// Refused where the codec has no form for `plain` (NDCF past 64 MiB).
+pub fn rewrap(
+    wrap: Option<Wrap>,
+    original: &[u8],
+    plain: Vec<u8>,
+) -> Result<Vec<u8>, ArchiveError> {
+    rewrap_with(wrap, original, plain, &no_progress)
 }
 
 /// `packed` with the header bytes of `original` that the codec keeps (Yaz0: the 8 after the
@@ -561,19 +563,20 @@ pub fn keep_header(wrap: Wrap, original: &[u8], mut packed: Vec<u8>) -> Vec<u8> 
 /// raw bytes (a size of 0 is no stream), so an empty file or entry is stored as zero bytes. BLZ
 /// that cannot make `plain` smaller has no form (its delta is unsigned), so `plain` is stored as
 /// it is, as the reference tools do; it then reads back as not packed.
-pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Vec<u8> {
+/// NDCF refuses more than 64 MiB ([`ndcf::compress`]), which it could not read back.
+pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
     if plain.is_empty() {
-        return plain;
+        return Ok(plain);
     }
-    match wrap {
+    Ok(match wrap {
         Wrap::Lz11 => lz11::compress(&plain),
         Wrap::Lz10 => lz10::compress(&plain),
         Wrap::Yaz0 => yaz0::compress(&plain),
         Wrap::Lh => lh::compress(&plain),
         Wrap::Blz => blz::compress(&plain).unwrap_or(plain),
         Wrap::Zlib => zlib::compress(&plain),
-        Wrap::Ndcf => ndcf::compress(&plain),
-    }
+        Wrap::Ndcf => ndcf::compress(&plain)?,
+    })
 }
 
 /// What reports a long job's progress: called with the bytes done and the total, it says
@@ -600,7 +603,7 @@ pub fn pack_with(wrap: Wrap, plain: Vec<u8>, progress: Progress) -> Result<Vec<u
             if !progress(0, total) {
                 return Err(ArchiveError::Cancelled);
             }
-            pack(wrap, plain)
+            pack(wrap, plain)?
         }
     };
     if !progress(total, total) {
@@ -631,7 +634,7 @@ pub fn stored_unpacked(wrap: Option<Wrap>, stored: &[u8]) -> bool {
 }
 
 /// [`rewrap`] with the codec [`detect`] sees in `original`.
-pub fn again(original: &[u8], plain: Vec<u8>) -> Vec<u8> {
+pub fn again(original: &[u8], plain: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
     rewrap(detect(original), original, plain)
 }
 
@@ -777,22 +780,22 @@ mod tests {
             let (w, p) = head(&packed[..16], packed.len(), 4).unwrap();
             assert_eq!((w, p.as_slice()), (wrap, b"CGFX".as_slice()));
             // unchanged: the very bytes; changed: the same codec
-            assert_eq!(rewrap(Some(wrap), &packed, plain.clone()), packed);
-            let new = again(&packed, b"new new new new".to_vec());
+            assert_eq!(rewrap(Some(wrap), &packed, plain.clone()).unwrap(), packed);
+            let new = again(&packed, b"new new new new".to_vec()).unwrap();
             assert_eq!(detect(&new), Some(wrap));
             assert_eq!(unwrap(&new).unwrap().1, b"new new new new");
         }
         assert_eq!(unwrap(b"CGFX").unwrap(), (None, b"CGFX".to_vec()));
-        assert_eq!(again(b"raw", b"new".to_vec()), b"new");
+        assert_eq!(again(b"raw", b"new".to_vec()).unwrap(), b"new");
         assert_eq!(Wrap::Lz10.name(), "LZ10");
     }
 
     #[test]
     fn nothing_is_stored_as_nothing() {
         for wrap in [Wrap::Lz10, Wrap::Lz11] {
-            assert!(pack(wrap, Vec::new()).is_empty());
-            let packed = pack(wrap, b"some some some".to_vec());
-            assert!(rewrap(Some(wrap), &packed, Vec::new()).is_empty());
+            assert!(pack(wrap, Vec::new()).unwrap().is_empty());
+            let packed = pack(wrap, b"some some some".to_vec()).unwrap();
+            assert!(rewrap(Some(wrap), &packed, Vec::new()).unwrap().is_empty());
         }
         assert_eq!(unwrap(&[]).unwrap(), (None, Vec::new()));
     }

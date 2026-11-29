@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use citrustool_archive::container::{self, Kind, Stated};
 use citrustool_archive::members::{self, MAX_MEMBER};
 use citrustool_archive::wrap::{self, Wrap};
-use citrustool_archive::{ndcf, rzpk, zlib};
+use citrustool_archive::{address, ndcf, rzpk, zlib};
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
@@ -84,6 +84,8 @@ struct Counts {
     unchanged: usize,
     files_with_shared_names: usize,
     unaddressable: usize,
+    numbered: usize,
+    replaced_numbered: usize,
     replaced_back: usize,
     replaced_identical: usize,
     no_member_to_replace: usize,
@@ -138,17 +140,19 @@ fn check_rzpk(dir: &Path, name: &str, b: &[u8], c: &mut Counts) {
         return fail(c, "container::list fails");
     };
     let mut plains = Vec::with_capacity(list.len());
-    let mut names: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut names: BTreeMap<Option<&str>, usize> = BTreeMap::new();
     for m in &list {
-        *names.entry(&m.segment).or_default() += 1;
+        *names.entry(m.name.as_deref()).or_default() += 1;
     }
     if names.values().any(|&n| n > 1) {
         c.files_with_shared_names += 1;
     }
     for (m, e) in list.iter().zip(&r.entries) {
         c.members += 1;
-        let addressable = m.is_addressable() && names[m.segment.as_str()] == 1;
+        let addressable =
+            m.is_addressable() && container::find(Kind::Rzpk, &list, &m.segment) == Some(m);
         c.unaddressable += usize::from(!addressable);
+        c.numbered += usize::from(address::number(&m.segment).is_some());
         if m.stated == Stated::Packed(Wrap::Zlib) {
             c.stated_zlib += 1;
         }
@@ -177,12 +181,16 @@ fn check_rzpk(dir: &Path, name: &str, b: &[u8], c: &mut Counts) {
         Err(_) => fail(c, "unchanged rebuild fails"),
     }
     // one member replaced with itself packed again
+    // a numbered one where the file has one
+    let numbered = |m: &citrustool_archive::Member| address::number(&m.segment).is_some();
     let pick = (list.iter().zip(&plains).enumerate())
-        .find(|(_, (m, p))| p.is_some() && m.is_addressable() && names[m.segment.as_str()] == 1);
+        .find(|(_, (m, p))| p.is_some() && numbered(m))
+        .or_else(|| (list.iter().zip(&plains).enumerate()).find(|(_, (_, p))| p.is_some()));
     let Some((i, (m, Some(plain)))) = pick else {
         c.no_member_to_replace += 1;
         return;
     };
+    c.replaced_numbered += usize::from(numbered(m));
     let replace = BTreeMap::from([(m.segment.clone(), zlib::compress(plain))]);
     let mut new = Vec::new();
     if container::rebuild(Kind::Rzpk, &mut Cursor::new(b), &replace, &mut new).is_err() {
@@ -226,7 +234,9 @@ fn check_ndcf(dir: &Path, name: &str, b: &[u8], c: &mut Counts) {
     } else {
         fail(c, "NDCF unpacks to another size");
     }
-    if ndcf::compress(&plain) == b && wrap::rewrap(Some(Wrap::Ndcf), b, plain.clone()) == b {
+    if ndcf::compress(&plain).ok().as_deref() == Some(b)
+        && wrap::rewrap(Some(Wrap::Ndcf), b, plain.clone()).unwrap() == b
+    {
         c.ndcf_identical += 1;
     } else {
         fail(c, "NDCF packs again to other bytes");
@@ -287,11 +297,14 @@ fn real_rzpk_and_ndcf() {
         c.members, c.empty_members, c.stated_zlib, c.unpacked_to_table_size, c.unchanged
     );
     println!(
-        "RZPK files with a shared name {}, members no address names {}; replaced with itself \
-         re-packed: decoded back {}, file identical {}, no member to replace {}",
+        "RZPK files with a shared name {}, members numbered {}, members no address names {}; \
+         replaced with itself re-packed: decoded back {} (by number {}), file identical {}, no \
+         member to replace {}",
         c.files_with_shared_names,
+        c.numbered,
         c.unaddressable,
         c.replaced_back,
+        c.replaced_numbered,
         c.replaced_identical,
         c.no_member_to_replace
     );
@@ -317,5 +330,6 @@ fn real_rzpk_and_ndcf() {
     assert_eq!(c.stated_zlib, c.members);
     assert_eq!(c.unpacked_to_table_size + c.empty_members, c.members);
     assert_eq!(c.replaced_back + c.no_member_to_replace, c.rzpk);
+    assert_eq!(c.unaddressable, 0, "every member has an address");
     assert_eq!(c.ndcf_identical, c.ndcf);
 }

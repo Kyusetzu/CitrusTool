@@ -1566,12 +1566,15 @@ mod tests {
         } else {
             short
         };
-        let again = wrap::rewrap(Some(Wrap::Lh), &short, b"other other".to_vec());
+        let again = wrap::rewrap(Some(Wrap::Lh), &short, b"other other".to_vec()).unwrap();
         assert_eq!(decompress(&again).unwrap(), b"other other");
         assert_eq!(again.len(), compress(b"other other").len());
         // unchanged: the very bytes
-        assert_eq!(wrap::rewrap(Some(Wrap::Lh), &lh, inner.clone()), lh);
-        assert!(wrap::pack(Wrap::Lh, Vec::new()).is_empty());
+        assert_eq!(
+            wrap::rewrap(Some(Wrap::Lh), &lh, inner.clone()).unwrap(),
+            lh
+        );
+        assert!(wrap::pack(Wrap::Lh, Vec::new()).unwrap().is_empty());
         assert_eq!(Wrap::Lh.name(), "CX LH");
         assert_eq!(wrap::by_type(&lh), Some(Wrap::Lh));
         let (w, p) = wrap::head(&lh, lh.len(), 4).unwrap();

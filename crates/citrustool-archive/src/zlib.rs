@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(wrap::plain_len(&packed), None);
         let plain = noise(500, 5);
         assert_eq!(wrap::unpack(Wrap::Zlib, &packed).unwrap(), plain);
-        assert_eq!(wrap::pack(Wrap::Zlib, plain), packed);
+        assert_eq!(wrap::pack(Wrap::Zlib, plain).unwrap(), packed);
     }
 
     #[test]

@@ -42,7 +42,10 @@ pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, TextureError
 
 /// `plain` packed with the codec of `original`, a packed file ([`wrap::codec_of`], LZ11 when it
 /// gives none): `original` itself when `plain` is what it unpacks to.
-pub fn repack(original: &[u8], plain: Vec<u8>) -> Vec<u8> {
+pub fn repack(
+    original: &[u8],
+    plain: Vec<u8>,
+) -> Result<Vec<u8>, citrustool_archive::ArchiveError> {
     wrap::rewrap(
         Some(wrap::codec_of(original).unwrap_or(wrap::Wrap::Lz11)),
         original,
@@ -74,8 +77,8 @@ mod tests {
         for packed in [compress(&data), lz10::compress(&data), lh::compress(&data)] {
             assert_eq!(decompress_prefix(&packed, 100).unwrap(), data[..100]);
             assert_eq!(decompress(&packed).unwrap(), data);
-            assert_eq!(repack(&packed, data.clone()), packed);
-            let new = repack(&packed, b"other".to_vec());
+            assert_eq!(repack(&packed, data.clone()).unwrap(), packed);
+            let new = repack(&packed, b"other".to_vec()).unwrap();
             assert_eq!(new[0], packed[0]);
             assert_eq!(decompress(&new).unwrap(), b"other");
         }

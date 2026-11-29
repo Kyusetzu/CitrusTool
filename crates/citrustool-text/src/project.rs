@@ -736,7 +736,7 @@ impl TextProject {
         }
         let new = if packed_text(&current) {
             // packed again with its codec; unchanged, its very bytes
-            lz11::repack(&current, bytes.to_vec())
+            lz11::repack(&current, bytes.to_vec())?
         } else {
             bytes.to_vec()
         };
@@ -874,7 +874,7 @@ impl TextProject {
         }
         let bytes = crate::plain::encode_keeping(text, encoding, &now, &old)?;
         let bytes = if packed {
-            citrustool_texture::lz11::repack(&self.read(path)?, bytes)
+            citrustool_texture::lz11::repack(&self.read(path)?, bytes)?
         } else {
             bytes
         };

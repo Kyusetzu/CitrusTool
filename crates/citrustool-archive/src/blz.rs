@@ -498,11 +498,11 @@ mod tests {
         // nothing to gain: no BLZ form, and pack stores the plain bytes
         for raw in [noise(4096, 5), b"ab".to_vec(), b"abcabcabc".to_vec()] {
             assert_eq!(compress(&raw), None);
-            assert_eq!(wrap::pack(Wrap::Blz, raw.clone()), raw);
+            assert_eq!(wrap::pack(Wrap::Blz, raw.clone()).unwrap(), raw);
             assert!(wrap::stored_unpacked(Some(Wrap::Blz), &raw));
             assert!(!wrap::stored_unpacked(Some(Wrap::Lz11), &raw));
         }
-        assert!(wrap::pack(Wrap::Blz, Vec::new()).is_empty());
+        assert!(wrap::pack(Wrap::Blz, Vec::new()).unwrap().is_empty());
         assert_eq!(Wrap::Blz.name(), "BLZ");
         // progress and cancel
         let big = vec![7u8; 3 << 20];
@@ -802,7 +802,7 @@ mod tests {
         let huge = vec![0u8; MAX + 1];
         assert_eq!(compress(&huge), None);
         assert!(compress_with(&huge, &no_progress).is_err());
-        assert_eq!(wrap::pack(Wrap::Blz, huge.clone()), huge);
+        assert_eq!(wrap::pack(Wrap::Blz, huge.clone()).unwrap(), huge);
     }
 
     fn project(name: &str, bytes: &[u8]) -> (tempfile::TempDir, String) {

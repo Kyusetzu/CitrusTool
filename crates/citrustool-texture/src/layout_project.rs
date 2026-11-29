@@ -262,7 +262,7 @@ impl TextureProject {
         if new == old {
             return Ok(false);
         }
-        let out = lz_again(holder, &bytes, darc::replace(&archive, &f, &new)?);
+        let out = lz_again(holder, &bytes, darc::replace(&archive, &f, &new)?)?;
         self.store(path, &bytes, &out)
     }
 }

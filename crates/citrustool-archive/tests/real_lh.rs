@@ -129,7 +129,7 @@ fn every_cx_and_z_is_lh_and_packs_again() {
                 }
             };
             c.unpacked += 1;
-            if wrap::rewrap(Some(Wrap::Lh), &b, plain.clone()) == b {
+            if wrap::rewrap(Some(Wrap::Lh), &b, plain.clone()).unwrap() == b {
                 c.kept += 1;
             }
             let t = Instant::now();

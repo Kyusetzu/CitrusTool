@@ -605,7 +605,7 @@ mod tests {
     #[test]
     fn narc_in_yaz0() {
         let narc = narc_bytes(false, true, 4, &FILES);
-        let szs = wrap::pack(Wrap::Yaz0, narc.clone());
+        let szs = wrap::pack(Wrap::Yaz0, narc.clone()).unwrap();
         let (w, plain) = wrap::unwrap(&szs).unwrap();
         assert_eq!((w, &plain), (Some(Wrap::Yaz0), &narc));
         assert_eq!(

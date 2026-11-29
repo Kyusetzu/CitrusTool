@@ -423,8 +423,8 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
 /// segment by its entry and sub-file (`12`, `0012` and `0012.0` name the same), a pack's or an
 /// OBT's by its index, a DARC's by its exact path, a SARC's by its exact name or a `#` hash in any
 /// case, a NARC's by its exact path or (nameless) its index (none when two members share the
-/// segment; [`lookup`] says so), a BG4's and an RZPK's by its exact name (none when two share
-/// it).
+/// segment; [`lookup`] says so), a BG4's by its exact name (none when two share it), an RZPK's by
+/// its name or, numbered, its index ([`rzpk::index_of`]).
 pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a Member> {
     match kind {
         Kind::Garc => {
@@ -452,7 +452,8 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
             }
         }
         Kind::Darc => members.iter().find(|m| m.segment == segment),
-        Kind::Bg4 | Kind::Rzpk => {
+        Kind::Rzpk => rzpk::index_of(members, segment).and_then(|i| members.get(i)),
+        Kind::Bg4 => {
             let mut named = members.iter().filter(|m| m.segment == segment);
             named.next().filter(|_| named.next().is_none())
         }
@@ -850,9 +851,7 @@ pub fn lookup(
                     let segments: Vec<&str> = members.iter().map(|m| m.segment.as_str()).collect();
                     sarc::named_by(&segments, segment).len()
                 }
-                Kind::Narc | Kind::Bg4 | Kind::Rzpk => {
-                    members.iter().filter(|m| m.segment == segment).count()
-                }
+                Kind::Narc | Kind::Bg4 => members.iter().filter(|m| m.segment == segment).count(),
                 _ => 0,
             };
             if n > 1 {

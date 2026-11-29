@@ -154,9 +154,9 @@ impl Counts {
         self.unpacked += 1;
         self.core_same += usize::from(blz_decompress(b, MAX_CODE).ok().as_ref() == Some(&plain));
         self.original_in_place += usize::from(in_place(b).as_ref() == Some(&plain));
-        self.kept += usize::from(wrap::rewrap(Some(Wrap::Blz), b, plain.clone()) == b);
+        self.kept += usize::from(wrap::rewrap(Some(Wrap::Blz), b, plain.clone()).unwrap() == b);
         let t = Instant::now();
-        let packed = wrap::pack(Wrap::Blz, plain.clone());
+        let packed = wrap::pack(Wrap::Blz, plain.clone()).unwrap();
         let secs = t.elapsed().as_secs_f64();
         self.encode_secs += secs;
         if packed == plain {
