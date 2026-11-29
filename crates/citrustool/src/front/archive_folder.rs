@@ -1376,6 +1376,54 @@ mod tests {
         assert!(level.streamed);
     }
 
+    #[test]
+    fn a_farc_top_grows_past_64_mib_from_a_folder() {
+        use citrustool_archive::testing::farc_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let big = vec![1u8; 40 << 20];
+        let top = farc_bytes(
+            4,
+            false,
+            &[("a.msbt", b"text"), ("b.bin", &big), ("c.bin", &big)],
+        );
+        drop(big);
+        std::fs::write(root.join("big.bin"), &top).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("f");
+        let cancel = Cancel::default();
+        to_folder(root, "big.bin", &folder, true, &cancel).unwrap();
+        std::fs::write(folder.join("a.msbt"), b"longer text").unwrap();
+        let done = from_folder(root, "big.bin", &folder, true, &cancel).unwrap();
+        assert!(done.refused.is_empty(), "{:?}", done.refused);
+        assert_eq!(done.written, 1);
+        assert_eq!(
+            members::read(root, "big.bin::a.msbt").unwrap(),
+            b"longer text"
+        );
+        let now = std::fs::read(root.join("big.bin")).unwrap();
+        let (_, before) = container_members(&top);
+        let (_, after) = container_members(&now);
+        for k in [1, 2] {
+            let (o, n) = (&before[k], &after[k]);
+            assert_eq!(
+                now[n.start as usize..n.end as usize],
+                top[o.start as usize..o.end as usize],
+                "member {k} kept"
+            );
+        }
+        assert!(Level::open(root, "big.bin").unwrap().streamed);
+    }
+
+    /// The kind and member ranges of the container `b`.
+    fn container_members(b: &[u8]) -> (Kind, Vec<std::ops::Range<u64>>) {
+        let len = b.len() as u64;
+        let kind = citrustool_archive::container::detect(b, len).unwrap();
+        let m =
+            citrustool_archive::container::list(kind, &mut std::io::Cursor::new(b), len).unwrap();
+        (kind, m.into_iter().map(|m| m.range).collect())
+    }
+
     /// The GARC of `entries` at [`GARC`] in a new project.
     fn garc_project(entries: &[Vec<SubSpec>]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

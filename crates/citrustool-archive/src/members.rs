@@ -1306,9 +1306,10 @@ fn write_top(
     }
 }
 
-/// Whether an unpacked top file of `kind` is written back streamed, with no size limit.
+/// Whether an unpacked top file of `kind` is written back streamed, with no size limit (GARC, BG4
+/// and FARC, whose rebuilds copy untouched data from the source).
 fn streams(kind: Kind) -> bool {
-    matches!(kind, Kind::Garc | Kind::Bg4)
+    matches!(kind, Kind::Garc | Kind::Bg4 | Kind::Farc)
 }
 
 /// What the levels of one walk may hold together in memory.

@@ -623,12 +623,12 @@ pub fn bg4_shared_name(n: usize, name_len: usize) -> Vec<u8> {
 
 /// The unknown header fields (0x04, 0x08, 0x0C, 0x10, 0x14, 0x1C) [`farc_bytes`] gives a FARC.
 pub const FARC_FIELDS: [u32; 6] = [
-    0x0039_0000,
-    0x7C80_0000,
-    0x0012_FA84,
-    0x0382_0382,
-    0,
-    0x0039_0000,
+    0x1111_2222,
+    0x3333_4444,
+    0x5555_6666,
+    0x7777_8888,
+    9,
+    0xAAAA_BBBB,
 ];
 
 /// A FARC of `members` (name, stored bytes) as [`crate::farc::build`] makes it: `version` 1, 4 or
