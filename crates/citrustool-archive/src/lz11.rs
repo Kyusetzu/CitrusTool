@@ -15,14 +15,26 @@ const MAX: usize = 64 << 20;
 /// The decompressed bytes.
 pub fn decompress(b: &[u8]) -> Result<Vec<u8>, Lz11Error> {
     let mut out = Vec::new();
-    run(b, usize::MAX, Some(&mut out))?;
+    run(b, usize::MAX, Some(&mut out), false)?;
     Ok(out)
+}
+
+/// The most plain bytes `stored` bytes of LZ11 can make: a flag byte and 8 references of 4 bytes
+/// make 8 × 0x10110 per 33 stored, plus one reference's worth of slack.
+pub fn max_made(stored: usize) -> usize {
+    stored.saturating_mul(8 * 0x10110) / 33 + 0x10110
+}
+
+/// [`validate`], strict as an LZ chain's check is: the last copy must end at the stated size,
+/// not past it (a loose stream's decode clips it). The number of input bytes it takes.
+pub fn validate_exact(b: &[u8]) -> Result<usize, Lz11Error> {
+    run(b, usize::MAX, None, true)
 }
 
 /// Checks the whole stream without making the output (nothing is allocated); the number of input
 /// bytes it takes.
 pub fn validate(b: &[u8]) -> Result<usize, Lz11Error> {
-    run(b, usize::MAX, None)
+    run(b, usize::MAX, None, false)
 }
 
 /// The most bytes after the stream that still count as LZ11: a GARC slot's padding.
@@ -64,13 +76,18 @@ pub fn packed_name(name: &str) -> bool {
 /// after the data that makes them.
 pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, Lz11Error> {
     let mut out = Vec::new();
-    run(b, limit, Some(&mut out))?;
+    run(b, limit, Some(&mut out), false)?;
     Ok(out)
 }
 
 /// Decodes up to `limit` bytes into `out`, or only counts them when there is no `out`; how many
 /// input bytes the decoded part took.
-fn run(b: &[u8], limit: usize, mut out: Option<&mut Vec<u8>>) -> Result<usize, Lz11Error> {
+fn run(
+    b: &[u8],
+    limit: usize,
+    mut out: Option<&mut Vec<u8>>,
+    exact: bool,
+) -> Result<usize, Lz11Error> {
     crate::wrap::note_decode(b.len(), limit.saturating_mul(9) / 8 + 32);
     let bad = Lz11Error;
     if b.first() != Some(&0x11) || b.len() < 4 {
@@ -147,6 +164,9 @@ fn run(b: &[u8], limit: usize, mut out: Option<&mut Vec<u8>>) -> Result<usize, L
             let distance = distance + 1;
             if distance > made {
                 return Err(bad("a reference before the start"));
+            }
+            if exact && length > size - made {
+                return Err(bad("a copy past the stated size"));
             }
             let n = length.min(size - made);
             if let Some(out) = out.as_deref_mut() {
@@ -352,7 +372,7 @@ mod tests {
     fn a_tiny_header_reserves_little() {
         for b in [&[0x11, 0xFF, 0xFF, 0xFF][..], &[0x11, 0, 0, 0, 0, 0, 0, 4]] {
             let mut out = Vec::new();
-            assert!(run(b, usize::MAX, Some(&mut out)).is_err());
+            assert!(run(b, usize::MAX, Some(&mut out), false).is_err());
             assert!(out.capacity() < 4096, "{} reserved", out.capacity());
         }
     }

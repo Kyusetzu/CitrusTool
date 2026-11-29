@@ -24,7 +24,7 @@ use crate::garc::{self, Garc};
 use crate::nested::{self, Bounds, Budget, Edit, Level, Written};
 use crate::pack::pack;
 use crate::wrap::{self, Wrap};
-use crate::{bg4, farc, lh, lzchain, obt, rzpk};
+use crate::{bg4, farc, lh, lz10, lz11, lzchain, obt, rzpk};
 
 const WHAT: &str = "archive member";
 /// Where the first change of a GARC through its members keeps the archive, project-relative:
@@ -402,6 +402,9 @@ struct Top {
     packed: Option<(Wrap, Vec<u8>)>,
     /// The members found while opening it (an LZ chain's streams), so they are not found again.
     listed: Option<Vec<Member>>,
+    /// The LZ chain it is, when a full check found it while opening it: what the reads and
+    /// writes on it take ([`lzchain::known`]) instead of checking the same bytes again.
+    chain: Option<lzchain::Chain>,
 }
 
 /// The file at `full` (named `file`) as a container: read in place when its first bytes show one
@@ -430,6 +433,7 @@ fn open_top_with(
             len,
             packed: None,
             listed: None,
+            chain: None,
         });
     }
     if len > MAX_MEMBER || !may_be_packed(&mut f, &head, len)? {
@@ -438,20 +442,26 @@ fn open_top_with(
     let mut bytes = head;
     f.seek(SeekFrom::Start(bytes.len() as u64))?;
     f.read_to_end(&mut bytes)?;
-    let (kind, w, plain) = match packed_top(file, &bytes) {
+    let (kind, w, plain, chain) = match packed_top(file, &bytes) {
         Ok(found) => found,
         Err(e) => {
-            let cached = streams.map(|s| s.iter().map(|&(a, b)| a..b).collect::<Vec<_>>());
-            let chain = cached
-                .and_then(|s| lzchain::from_streams(&bytes, &s))
-                .or_else(|| chain_of(&bytes))
-                .ok_or(e)?;
+            let cached = streams
+                .map(|s| s.iter().map(|&(a, b)| a..b).collect::<Vec<_>>())
+                .and_then(|s| lzchain::from_streams(&bytes, &s));
+            let (listed, chain) = match cached {
+                Some(c) => (lzchain::members(&c), None),
+                None => {
+                    let c = chain_of(&bytes).ok_or(e)?;
+                    (lzchain::members(&c), Some(c))
+                }
+            };
             return Ok(Top {
                 kind: Kind::LzChain,
                 len,
                 src: Source::bytes(bytes),
                 packed: None,
-                listed: Some(lzchain::members(&chain)),
+                listed: Some(listed),
+                chain,
             });
         }
     };
@@ -460,7 +470,8 @@ fn open_top_with(
         len: plain.len() as u64,
         src: Source::bytes(plain),
         packed: Some((w, bytes)),
-        listed: None,
+        listed: chain.as_ref().map(lzchain::members),
+        chain,
     })
 }
 
@@ -474,9 +485,11 @@ fn chain_of(b: &[u8]) -> Option<lzchain::Chain> {
 
 /// The kind of the top file whose whole plain bytes are `top` (named `file`): its container
 /// ([`container::detect_at`]), else an LZ chain by its full check.
-fn top_kind(file: &str, top: &[u8]) -> Option<Kind> {
-    container::detect_at(top, top.len() as u64, Some(file), None)
-        .or_else(|| chain_of(top).map(|_| Kind::LzChain))
+fn top_kind(file: &str, top: &[u8]) -> Option<(Kind, Option<lzchain::Chain>)> {
+    if let Some(kind) = container::detect_at(top, top.len() as u64, Some(file), None) {
+        return Some((kind, None));
+    }
+    chain_of(top).map(|c| (Kind::LzChain, Some(c)))
 }
 
 /// The first bytes of the top file `f` (`len` bytes) that tell whether it is a container: the first
@@ -520,15 +533,18 @@ fn last_bytes(f: &mut (impl Read + Seek), len: u64) -> std::io::Result<Vec<u8>> 
 
 /// A packed top file's container (its whole stored bytes `bytes`, named `file`): how it is
 /// packed and its plain bytes, refused when it unpacks to no container.
-fn packed_top(file: &str, bytes: &[u8]) -> Result<(Kind, Wrap, Vec<u8>), ArchiveError> {
+fn packed_top(file: &str, bytes: &[u8]) -> Result<PackedTop, ArchiveError> {
     let none = || container::none_found(file);
     let (Some(w), plain) = wrap::unwrap(bytes)? else {
         return Err(none());
     };
-    let kind =
-        container::detect_at(&plain, plain.len() as u64, Some(file), None).ok_or_else(none)?;
-    Ok((kind, w, plain))
+    let (kind, chain) = top_kind(file, &plain).ok_or_else(none)?;
+    Ok((kind, w, plain, chain))
 }
+
+/// A packed top file's container, how it is packed, its plain bytes and, for an LZ chain, the
+/// chain ([`packed_top`]).
+type PackedTop = (Kind, Wrap, Vec<u8>, Option<lzchain::Chain>);
 
 /// The top file `file` (its whole stored bytes, at most [`MAX_MEMBER`]) as a container's plain
 /// bytes, as every read of its members sees it: as it is when it starts as a container, else
@@ -548,7 +564,7 @@ pub fn top_plain(file: &str, bytes: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
         return Err(container::none_found(file));
     }
     match packed_top(file, &bytes) {
-        Ok((_, _, plain)) => Ok(plain),
+        Ok((_, _, plain, _)) => Ok(plain),
         // an LZ chain is its own container
         Err(_) if chain_of(&bytes).is_some() => Ok(bytes),
         Err(e) => Err(e),
@@ -560,7 +576,8 @@ pub fn top_plain(file: &str, bytes: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
 pub fn read_in(address: &str, top: &[u8]) -> Result<Vec<u8>, ArchiveError> {
     let p = member_path(address)?;
     let len = top.len() as u64;
-    let kind = top_kind(&p.file, top).ok_or_else(|| container::none_found(&p.file))?;
+    let (kind, chain) = top_kind(&p.file, top).ok_or_else(|| container::none_found(&p.file))?;
+    let _known = lzchain::known(chain.as_ref());
     let budget = Budget::new(HELD);
     let b = bounds(&budget, &wrap::no_progress);
     let level = nested::open_last(kind, &mut Cursor::new(top), len, &p.segments, &b, &p.file)?
@@ -769,6 +786,7 @@ pub fn walk_shared(
             // a walk needs only how it was packed, never its stored bytes
             packed: Some((t.wrap, Vec::new())),
             listed: None,
+            chain: None,
         },
         None => {
             let streams = cache.get(file, stored).and_then(|u| u.streams.clone());
@@ -836,11 +854,11 @@ pub fn walk_shared(
 /// walk cache.
 pub fn walk_in(file: &str, top: &[u8], visit: &mut dyn FnMut(&Seen) -> Step) {
     let len = top.len() as u64;
-    if let Some(kind) = top_kind(file, top) {
+    if let Some((kind, chain)) = top_kind(file, top) {
         let cache = &mut WalkCache::none();
         walk_level(
             kind,
-            None,
+            chain.as_ref().map(lzchain::members),
             &mut Cursor::new(top),
             len,
             file,
@@ -1353,6 +1371,7 @@ fn write_top(
     w: &mut impl Write,
     progress: wrap::Progress,
 ) -> Result<bool, ArchiveError> {
+    let _known = lzchain::known(top.chain.as_ref());
     let Top {
         kind,
         mut src,
@@ -1401,14 +1420,17 @@ fn open_levels(
     budget: &Budget,
 ) -> Result<(Top, Vec<Level>), ArchiveError> {
     let mut top = open_top(full, &p.file)?;
+    let _known = lzchain::known(top.chain.as_ref());
     let b = bounds(budget, &wrap::no_progress);
     let levels = nested::open(top.kind, &mut top.src, top.len, &p.segments, &b, &p.file)?;
+    drop(_known);
     Ok((top, levels))
 }
 
 /// The last member `p` names in the top file at `full`, each level dropped once the next is open.
 fn open_member(full: &Path, p: &address::Path) -> Result<Level, ArchiveError> {
     let mut top = open_top(full, &p.file)?;
+    let _known = lzchain::known(top.chain.as_ref());
     let budget = Budget::new(HELD);
     let b = bounds(&budget, &wrap::no_progress);
     nested::open_last(top.kind, &mut top.src, top.len, &p.segments, &b, &p.file)?
@@ -1421,6 +1443,7 @@ fn open_member(full: &Path, p: &address::Path) -> Result<Level, ArchiveError> {
 pub fn wraps(root: &Path, address: &str) -> Result<Vec<Option<Wrap>>, ArchiveError> {
     let p = member_path(address)?;
     let mut top = open_top(&checked(root, &p.file)?, &p.file)?;
+    let _known = lzchain::known(top.chain.as_ref());
     let budget = Budget::new(HELD);
     let b = bounds(&budget, &wrap::no_progress);
     let levels = nested::open(top.kind, &mut top.src, top.len, &p.segments, &b, &p.file)?;
@@ -1702,6 +1725,7 @@ fn write_edit(
         return Ok(WriteReport::default());
     }
     let mut top = open_top(&full, file)?;
+    let _known = lzchain::known(top.chain.as_ref());
     let budget = Budget::new(HELD);
     let b = bounds(&budget, progress);
     let mut replace = nested::apply_members(top.kind, &mut top.src, top.len, edits, 1, &b, file)?;
@@ -2116,7 +2140,10 @@ pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveEr
         f.seek(SeekFrom::Start(head as u64))?;
         f.read_to_end(&mut stored)?;
         match packed_top(&p.file, &stored) {
-            Ok((kind, _, plain)) => {
+            Ok((kind, _, plain, chain)) => {
+                if let Some(c) = chain {
+                    return Ok((kind, lzchain::members(&c)));
+                }
                 let n = plain.len() as u64;
                 return Ok((kind, container::list(kind, &mut Cursor::new(&plain), n)?));
             }
@@ -2125,8 +2152,13 @@ pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveEr
             Err(_) => stored.truncate(head),
         }
     }
+    let cached = || {
+        WalkCache::open(root, &p.file, file_key(&full))
+            .get(&p.file, len)
+            .and_then(|u| u.streams.clone())
+    };
     if wrap::by_type(&stored).is_some_and(wrap::may_chain)
-        && let Some(c) = chain_at(&mut f, len)?
+        && let Some(c) = chain_at(&mut f, len, cached().as_deref())?
     {
         return Ok((Kind::LzChain, lzchain::members(&c)));
     }
@@ -2148,7 +2180,10 @@ pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveEr
                 Err(_) => {}
             }
         } else if all {
-            return Err(none());
+            // a packed LZ chain: its streams are found in its whole plain bytes
+            return chain_of(&plain)
+                .map(|c| (Kind::LzChain, lzchain::members(&c)))
+                .ok_or_else(none);
         }
         if limit as u64 >= n {
             return Err(none());
@@ -2157,19 +2192,28 @@ pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveEr
     }
 }
 
-/// The LZ chain the top file `f` (`len` bytes, at most [`MAX_MEMBER`]) is: a chain has no table,
-/// so only a file whose head shows one ([`wrap::chain_by_head`] over its first
-/// [`wrap::CHAIN_PROBE`] bytes) is read whole and checked in full ([`chain_of`]).
-fn chain_at(f: &mut (impl Read + Seek), len: u64) -> std::io::Result<Option<lzchain::Chain>> {
+/// The LZ chain the top file `f` (`len` bytes, at most [`MAX_MEMBER`]) is: by the streams a walk
+/// kept (`cached`, [`lzchain::from_streams_at`]: only their first bytes and gaps are read), else,
+/// a chain having no table, only a file whose head shows one ([`chain_probe`]) is read whole and
+/// checked in full ([`chain_of`]).
+fn chain_at(
+    f: &mut (impl Read + Seek),
+    len: u64,
+    cached: Option<&[(u64, u64)]>,
+) -> std::io::Result<Option<lzchain::Chain>> {
     if len > MAX_MEMBER {
         return Ok(None);
     }
-    f.seek(SeekFrom::Start(0))?;
-    let mut b = Vec::new();
-    f.by_ref().take(wrap::CHAIN_PROBE).read_to_end(&mut b)?;
-    if wrap::chain_by_head(&b, len).is_none() {
-        return Ok(None);
+    if let Some(s) = cached {
+        let ranges: Vec<_> = s.iter().map(|&(a, b)| a..b).collect();
+        if let Some(c) = lzchain::from_streams_at(f, len, &ranges) {
+            return Ok(Some(c));
+        }
     }
+    let Some(mut b) = chain_probe(f, &[], len)? else {
+        return Ok(None);
+    };
+    f.seek(SeekFrom::Start(b.len() as u64))?;
     f.read_to_end(&mut b)?;
     Ok(chain_of(&b))
 }
@@ -2280,6 +2324,10 @@ fn changed_within(
     let (Ok(mut now), Ok(mut then)) = (open_top(&full, file), open_top(&backup, file)) else {
         return Ok(Some(out));
     };
+    let _known = (
+        lzchain::known(now.chain.as_ref()),
+        lzchain::known(then.chain.as_ref()),
+    );
     if now.kind == then.kind {
         let (kind, an, bn) = (now.kind, now.len, then.len);
         // a packed top file is held in memory on both sides
@@ -2532,7 +2580,8 @@ fn starts_as_container(path: &Path) -> bool {
     // an LZ chain shows by the head probe of a listing, over the first MiB at most
     if wrap::by_type(&head).is_some_and(wrap::may_chain)
         && (wrap::chain_by_head(&head, len).is_some()
-            || (head.len() as u64) < wrap::CHAIN_PROBE.min(len) && chain_probe(&mut f, &head, len))
+            || (head.len() as u64) < wrap::CHAIN_PROBE.min(len)
+                && chain_probe(&mut f, &head, len).is_ok_and(|p| p.is_some()))
     {
         return true;
     }
@@ -2546,14 +2595,38 @@ fn starts_as_container(path: &Path) -> bool {
         .is_some_and(|n| container::detect_at(&plain, n, name, None).is_some())
 }
 
-/// Whether the first [`wrap::CHAIN_PROBE`] bytes of `f` (`len` bytes, its first ones in `head`)
-/// show an LZ chain ([`wrap::chain_by_head`]).
-fn chain_probe(f: &mut File, head: &[u8], len: u64) -> bool {
+/// The first bytes of `f` (`len` bytes, its first ones in `head`) when they show an LZ chain
+/// ([`wrap::chain_by_head`]): read in growing steps from 64 KiB, only as far as the first stream
+/// runs, and never past [`wrap::CHAIN_PROBE`].
+fn chain_probe(
+    f: &mut (impl Read + Seek),
+    head: &[u8],
+    len: u64,
+) -> std::io::Result<Option<Vec<u8>>> {
     let mut probe = head.to_vec();
-    let more = wrap::CHAIN_PROBE.saturating_sub(head.len() as u64);
-    f.seek(SeekFrom::Start(head.len() as u64)).is_ok()
-        && f.take(more).read_to_end(&mut probe).is_ok()
-        && wrap::chain_by_head(&probe, len).is_some()
+    let mut want = 64u64 << 10;
+    loop {
+        let want_now = want.min(wrap::CHAIN_PROBE).min(len);
+        if (probe.len() as u64) < want_now {
+            f.seek(SeekFrom::Start(probe.len() as u64))?;
+            f.by_ref()
+                .take(want_now - probe.len() as u64)
+                .read_to_end(&mut probe)?;
+        }
+        if wrap::chain_by_head(&probe, len).is_some() {
+            return Ok(Some(probe));
+        }
+        // the first stream ended inside the probe and no chain follows, or no more is read
+        let ended = match probe.first() {
+            Some(0x10) => lz10::validate(&probe).is_ok(),
+            Some(0x11) => lz11::validate(&probe).is_ok(),
+            _ => true,
+        };
+        if ended || want_now >= wrap::CHAIN_PROBE.min(len) || (probe.len() as u64) < want_now {
+            return Ok(None);
+        }
+        want = want.saturating_mul(4);
+    }
 }
 
 fn starts_as_garc(path: &Path) -> bool {

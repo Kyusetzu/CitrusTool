@@ -453,7 +453,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
         Kind::LzChain => {
             let b = read_all(kind, r, MAX_CHAIN)?;
             let c =
-                lzchain::scan(&b).ok_or_else(|| ArchiveError::format("LZ chain", "no LZ chain"))?;
+                lzchain::find(&b).ok_or_else(|| ArchiveError::format("LZ chain", "no LZ chain"))?;
             Ok(lzchain::members(&c))
         }
     }

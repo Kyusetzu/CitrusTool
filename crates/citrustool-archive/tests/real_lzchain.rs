@@ -66,6 +66,12 @@ struct Tally {
     probe_only_why: BTreeMap<&'static str, usize>,
     /// LZ-starting files past 64 MiB, not checked.
     skipped_large: usize,
+    /// Loose files that are one whole LZ10 or LZ11 stream, and of them those the chain check's
+    /// stricter rules would refuse: a last copy past the stated size, an LZ11 size its bytes
+    /// cannot make. Loose files keep the lenient reading; these count what would change.
+    loose_streams: usize,
+    loose_overshoot: usize,
+    loose_implausible: usize,
     max_streams: usize,
     largest: u64,
     slowest_scan: Duration,
@@ -122,6 +128,20 @@ fn real_lz_chains() {
             }
             t.lz_files += 1;
             let b = fs::read(&path).unwrap();
+            if let Some(w @ (wrap::Wrap::Lz10 | wrap::Wrap::Lz11)) = wrap::detect(&b) {
+                use citrustool_archive::{lz10, lz11};
+                t.loose_streams += 1;
+                let exact = match w {
+                    wrap::Wrap::Lz10 => lz10::validate_exact(&b).is_ok(),
+                    _ => lz11::validate_exact(&b).is_ok(),
+                };
+                t.loose_overshoot += usize::from(!exact);
+                let used = lz11::validate(&b).unwrap_or(b.len());
+                let implausible = w == wrap::Wrap::Lz11
+                    && wrap::plain_len(&b)
+                        .is_some_and(|n| n > lz11::max_made(used.saturating_sub(4)) as u64);
+                t.loose_implausible += usize::from(implausible);
+            }
             let len = b.len() as u64;
             let probe = &b[..b.len().min(wrap::CHAIN_PROBE as usize)];
             let hit = wrap::chain_by_head(probe, len).is_some();
@@ -174,6 +194,16 @@ fn real_lz_chains() {
     }
     eprintln!("{t:#?}");
     assert!(t.errors.is_empty(), "{:?}", t.errors);
+    // the counts of the samples (2026-11-29): the survey's 48 chains are those whose first
+    // stream is a CGFX or DARC; the other 199 start with a headerless stream
+    assert_eq!((t.chains, t.streams), (247, 39_615));
+    assert_eq!((t.first_known, t.first_known_streams), (48, 981));
+    assert_eq!((t.probe_only, t.full_only, t.projects.len()), (2, 0, 10));
+    assert_eq!(
+        (t.listed, t.identical, t.written_back, t.walked),
+        (247, 247, 247, 247)
+    );
+    assert_eq!(t.unpacked, t.streams);
 }
 
 /// Which rule of the full check a file the head probe shows as a chain fails first.

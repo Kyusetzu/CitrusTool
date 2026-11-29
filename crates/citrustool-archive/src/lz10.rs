@@ -89,22 +89,28 @@ pub fn is_lz10(b: &[u8]) -> bool {
 /// `b` but for up to three bytes of padding (all 0x00 or all 0xFF). Costs a walk, no output.
 pub fn is_whole(b: &[u8]) -> bool {
     is_lz10(b)
-        && run(b, usize::MAX, None).is_ok_and(|used| {
+        && run(b, usize::MAX, None, false).is_ok_and(|used| {
             let rest = &b[used..];
             rest.len() <= SLACK && (rest.iter().all(|&c| c == 0) || rest.iter().all(|&c| c == 0xFF))
         })
 }
 
+/// [`validate`], strict as an LZ chain's check is: the last copy must end at the stated size,
+/// not past it (a loose stream's decode clips it). The number of input bytes it takes.
+pub fn validate_exact(b: &[u8]) -> Result<usize, LzError> {
+    run(b, usize::MAX, None, true)
+}
+
 /// Checks the whole stream without making the output (nothing is allocated); the number of input
 /// bytes it takes.
 pub fn validate(b: &[u8]) -> Result<usize, LzError> {
-    run(b, usize::MAX, None)
+    run(b, usize::MAX, None, false)
 }
 
 /// The decompressed bytes.
 pub fn decompress(b: &[u8]) -> Result<Vec<u8>, LzError> {
     let mut out = Vec::new();
-    run(b, usize::MAX, Some(&mut out))?;
+    run(b, usize::MAX, Some(&mut out), false)?;
     Ok(out)
 }
 
@@ -112,13 +118,18 @@ pub fn decompress(b: &[u8]) -> Result<Vec<u8>, LzError> {
 /// after the data that makes them.
 pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, LzError> {
     let mut out = Vec::new();
-    run(b, limit, Some(&mut out))?;
+    run(b, limit, Some(&mut out), false)?;
     Ok(out)
 }
 
 /// Decodes up to `limit` bytes into `out`, or only counts them when there is no `out`; how many
 /// input bytes the decoded part took.
-fn run(b: &[u8], limit: usize, mut out: Option<&mut Vec<u8>>) -> Result<usize, LzError> {
+fn run(
+    b: &[u8],
+    limit: usize,
+    mut out: Option<&mut Vec<u8>>,
+    exact: bool,
+) -> Result<usize, LzError> {
     crate::wrap::note_decode(b.len(), limit.saturating_mul(9) / 8 + 32);
     let bad = LzError;
     let (size, mut at) = header(b).ok_or(bad("no LZ10 header"))?;
@@ -154,7 +165,11 @@ fn run(b: &[u8], limit: usize, mut out: Option<&mut Vec<u8>>) -> Result<usize, L
             if distance > made {
                 return Err(bad("a reference before the start"));
             }
-            let n = (usize::from(b0 >> 4) + 3).min(size - made);
+            let length = usize::from(b0 >> 4) + 3;
+            if exact && length > size - made {
+                return Err(bad("a copy past the stated size"));
+            }
+            let n = length.min(size - made);
             if let Some(out) = out.as_deref_mut() {
                 for _ in 0..n {
                     out.push(out[out.len() - distance]);
@@ -318,7 +333,7 @@ mod tests {
             &[0x10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF],
         ] {
             let mut out = Vec::new();
-            assert!(run(b, usize::MAX, Some(&mut out)).is_err());
+            assert!(run(b, usize::MAX, Some(&mut out), false).is_err());
             assert!(out.capacity() < 4096, "{} reserved", out.capacity());
             assert!(!is_lz10(b) && !is_whole(b));
         }

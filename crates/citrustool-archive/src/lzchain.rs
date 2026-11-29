@@ -9,6 +9,7 @@
 //! next 4-byte step with the chain's fill byte; an unchanged chain rebuilds byte-identical.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 
 use crate::container::{Member, Stated};
@@ -17,7 +18,7 @@ use crate::{ArchiveError, address, lz10, lz11};
 
 const WHAT: &str = "LZ chain";
 
-/// The most streams a chain may hold (the samples hold at most 63).
+/// The most streams a chain may hold (the samples hold at most 1,306).
 pub const MAX_STREAMS: usize = 1 << 16;
 
 /// The streams of a chain.
@@ -81,41 +82,79 @@ fn stream_len(codec: Wrap, rest: &[u8]) -> Option<usize> {
     if rest.first().and_then(codec_of) != Some(codec) || wrap::plain_len(rest)? == 0 {
         return None;
     }
+    // strict: a last copy past the stated size is no whole stream here
     let used = match codec {
-        Wrap::Lz10 => lz10::validate(rest).ok()?,
-        _ => lz11::validate(rest).ok()?,
+        Wrap::Lz10 => lz10::validate_exact(rest).ok()?,
+        _ => lz11::validate_exact(rest).ok()?,
     };
-    // the same rule a member is seen through by; LZ11 has no check past its walk
-    (codec == Wrap::Lz11 || lz10::is_lz10(&rest[..used])).then_some(used)
+    head_sound(codec, &rest[..used], used).then_some(used)
 }
 
-/// `streams` of `b` as a chain when its layout holds: at least two, one codec's type byte at
-/// every start, each start the step after the one before, one fill byte (0x00 or 0xFF) in every
-/// gap, and the file ending at the last one's fill.
+/// Whether a stream of `codec` of `len` bytes whose first bytes are `head` is plausible by its
+/// header alone: its type byte, a stated size above 0 and no more than its bytes can make (LZ10
+/// also with a sound first flag block, [`lz10::looks_lz10`]). Nothing past the first block is
+/// decoded.
+fn head_sound(codec: Wrap, head: &[u8], len: usize) -> bool {
+    if head.first().and_then(codec_of) != Some(codec) {
+        return false;
+    }
+    match codec {
+        Wrap::Lz10 => lz10::looks_lz10(head, len),
+        _ => wrap::plain_len(head).is_some_and(|n| {
+            n > 0
+                && n <= crate::members::MAX_MEMBER
+                && n <= lz11::max_made(len.saturating_sub(4)) as u64
+        }),
+    }
+}
+
+/// `streams` of `b` as a chain when its layout holds ([`layout_by`]).
 fn layout(b: &[u8], codec: Wrap, streams: Vec<Range<u64>>) -> Option<Chain> {
+    let mut get = |r: Range<u64>| {
+        b.get(usize::try_from(r.start).ok()?..usize::try_from(r.end).ok()?)
+            .map(<[u8]>::to_vec)
+    };
+    layout_by(&mut get, b.len() as u64, codec, streams)
+}
+
+/// How many first bytes of a stream its header check needs ([`head_sound`]): the header and
+/// LZ10's first flag block.
+const HEAD: u64 = 8 + 1 + 16;
+
+/// `streams` of a file of `len` bytes (read through `get`) as a chain when its layout holds: at
+/// least two, each start the step after the one before, each stream sound by its header
+/// ([`head_sound`]), one fill byte (0x00 or 0xFF) in every gap, and the file ending at the last
+/// one's fill. Reads only each stream's first bytes and its gap.
+fn layout_by(
+    get: &mut dyn FnMut(Range<u64>) -> Option<Vec<u8>>,
+    len: u64,
+    codec: Wrap,
+    streams: Vec<Range<u64>>,
+) -> Option<Chain> {
     if streams.len() < 2 || streams.len() > MAX_STREAMS {
         return None;
     }
     let mut fill = None;
     let mut next = 0u64;
     for s in &streams {
-        if s.start != next || s.end <= s.start {
+        if s.start != next || s.end <= s.start || s.end > len {
             return None;
         }
-        let start = usize::try_from(s.start).ok()?;
-        if b.get(start).and_then(codec_of) != Some(codec) {
+        let n = usize::try_from(s.end - s.start).ok()?;
+        let head = get(s.start..s.end.min(s.start.checked_add(HEAD)?))?;
+        if !head_sound(codec, &head, n) {
             return None;
         }
-        next = s.end.div_ceil(4) * 4;
-        let gap = b.get(usize::try_from(s.end).ok()?..usize::try_from(next).ok()?)?;
-        for &g in gap {
+        next = s.end.checked_next_multiple_of(4)?;
+        let gap = get(s.end..next)?;
+        for &g in &gap {
             if g != 0x00 && g != 0xFF || fill.is_some_and(|f| f != g) {
                 return None;
             }
             fill = Some(g);
         }
     }
-    (next == b.len() as u64).then_some(Chain {
+    (next == len).then_some(Chain {
         codec,
         fill: fill.unwrap_or(0),
         streams,
@@ -123,11 +162,71 @@ fn layout(b: &[u8], codec: Wrap, streams: Vec<Range<u64>>) -> Option<Chain> {
 }
 
 /// The chain of the whole file `b` as the walk cache keeps its `streams`: checked by its layout
-/// alone (the count, the steps, the codec's type byte at every start, one fill byte, the tail),
-/// nothing decoded. Each stream is checked when it is unpacked.
+/// (the count, the steps, one fill byte, the tail) and each stream by its header alone (type
+/// byte, a stated size its bytes can make; LZ10's first flag block), nothing decoded. A cached
+/// range that merged two real streams would pass: that member then reads as plain bytes (no
+/// whole stream), until the next write, which always checks in full ([`scan`]).
 pub fn from_streams(b: &[u8], streams: &[Range<u64>]) -> Option<Chain> {
     let codec = codec_of(b.first()?)?;
     layout(b, codec, streams.to_vec())
+}
+
+/// [`from_streams`] for the file `r` of `len` bytes, read only where the check looks: each
+/// stream's first bytes and its gap.
+pub fn from_streams_at(
+    r: &mut (impl Read + Seek),
+    len: u64,
+    streams: &[Range<u64>],
+) -> Option<Chain> {
+    let mut get = |range: Range<u64>| -> Option<Vec<u8>> {
+        r.seek(SeekFrom::Start(range.start)).ok()?;
+        let mut out = Vec::new();
+        r.by_ref()
+            .take(range.end.checked_sub(range.start)?)
+            .read_to_end(&mut out)
+            .ok()?;
+        (out.len() as u64 == range.end - range.start).then_some(out)
+    };
+    let first = get(0..1)?;
+    let codec = codec_of(first.first()?)?;
+    layout_by(&mut get, len, codec, streams.to_vec())
+}
+
+thread_local! {
+    /// Chains found by a full check ([`scan`]) of a top file that an operation goes on reading:
+    /// [`find`] takes them instead of scanning the same bytes again.
+    static KNOWN: std::cell::RefCell<Vec<Chain>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// While it lives, [`find`] knows a chain found by [`scan`] (see [`known`]).
+pub(crate) struct Known(());
+
+impl Drop for Known {
+    fn drop(&mut self) {
+        KNOWN.with(|k| k.borrow_mut().pop());
+    }
+}
+
+/// Lets [`find`] take `c`, a chain [`scan`] found in a top file, for as long as the guard lives:
+/// one full check per operation on that file (a read, a write and its rebuild).
+pub(crate) fn known(c: Option<&Chain>) -> Option<Known> {
+    let c = c?.clone();
+    KNOWN.with(|k| k.borrow_mut().push(c));
+    Some(Known(()))
+}
+
+/// The chain the whole of `b` is: one [`known`] whose layout and headers `b` holds
+/// ([`from_streams`]), else the full check ([`scan`]).
+pub(crate) fn find(b: &[u8]) -> Option<Chain> {
+    let len = b.len() as u64;
+    let hit = KNOWN.with(|k| {
+        k.borrow()
+            .iter()
+            .rev()
+            .filter(|c| c.streams.last().map(|s| s.end.div_ceil(4) * 4) == Some(len))
+            .find_map(|c| from_streams(b, &c.streams))
+    });
+    hit.or_else(|| scan(b))
 }
 
 /// The members of `c`: numbered, each its stream's bytes.
@@ -147,13 +246,14 @@ pub(crate) fn members(c: &Chain) -> Vec<Member> {
 
 /// The chain `b` with the members in `replace` (by segment, as stored bytes) swapped in, refused
 /// past `max`. Each new member must be one whole stream of the chain's codec, taking every byte.
-/// The chain is checked in full ([`scan`]) first: a write never trusts cached streams.
+/// The chain is checked in full first ([`find`]: a scan, or the one this operation made); a write
+/// never takes streams from the walk cache.
 pub(crate) fn rebuild(
     b: &[u8],
     replace: &BTreeMap<String, Vec<u8>>,
     max: u64,
 ) -> Result<Vec<u8>, ArchiveError> {
-    let c = scan(b).ok_or_else(|| ArchiveError::format(WHAT, "no LZ chain"))?;
+    let c = find(b).ok_or_else(|| ArchiveError::format(WHAT, "no LZ chain"))?;
     let mut new: Vec<Option<&[u8]>> = vec![None; c.streams.len()];
     for (segment, bytes) in replace {
         let i = address::number(segment)
@@ -442,13 +542,112 @@ mod tests {
         assert_eq!(scan(&b), None);
         // a fill of another byte
         assert_eq!(scan(&chained(&streams, 0x55)), None);
-        // a gap of mixed bytes
+        // a gap of mixed bytes: a stream whose gap holds two bytes or more, its first one flipped
+        let (streams, i) = (0..64u8)
+            .find_map(|seed| {
+                let streams = packed(Wrap::Lz11, &plains(seed));
+                let i = streams.iter().position(|s| matches!(s.len() % 4, 1 | 2))?;
+                Some((streams, i))
+            })
+            .expect("a stream with a gap of two bytes or more");
         let mut b = chained(&streams, 0);
-        let first_gap = streams[0].len();
-        if first_gap % 4 < 3 {
-            b[first_gap] = 0xFF;
-            assert_eq!(scan(&b), None);
+        assert!(scan(&b).is_some());
+        let start: usize = streams[..i].iter().map(|s| s.len().div_ceil(4) * 4).sum();
+        let end = start + streams[i].len();
+        assert!(end.div_ceil(4) * 4 - end >= 2);
+        b[end] = 0xFF;
+        assert_eq!(scan(&b), None);
+    }
+
+    #[test]
+    fn chain_structured_near_misses() {
+        // zeros or 0xFF after a type byte
+        for fill in [0x00, 0xFF] {
+            for codec in [0x10, 0x11] {
+                for n in (8..=256).step_by(4) {
+                    let mut b = vec![fill; n];
+                    b[0] = codec;
+                    assert_eq!(scan(&b), None, "{codec:#x} {fill:#x} {n}");
+                }
+            }
         }
+        for codec in [Wrap::Lz11, Wrap::Lz10] {
+            let streams = packed(codec, &plains(3));
+            let b = chained(&streams, 0);
+            assert!(scan(&b).is_some());
+            // a stream cut by one byte, nothing put in its place: the second one of three (the
+            // third then off its step), and the last one (the file ending inside it). A cut
+            // stream padded again may read a fill byte as its last literal: no check can tell.
+            let second = streams[0].len().div_ceil(4) * 4 + streams[1].len() - 1;
+            let mut cut = b.clone();
+            cut.remove(second);
+            assert_eq!(scan(&cut), None, "{codec:?} second cut");
+            let two = chained(&streams[..2], 0);
+            assert_eq!(scan(&two[..second]), None, "{codec:?} last cut");
+            // the second stream off its step by 1 to 3 bytes, and 4 to 8 fill bytes between
+            let first = streams[0].len().div_ceil(4) * 4;
+            for extra in 1..=8 {
+                let mut b2 = b[..first].to_vec();
+                b2.extend(std::iter::repeat_n(0, extra));
+                b2.extend(&b[first..]);
+                b2.resize(b2.len().div_ceil(4) * 4, 0);
+                assert_eq!(scan(&b2), None, "{codec:?} {extra} more");
+            }
+        }
+    }
+
+    #[test]
+    fn a_last_copy_past_the_stated_size_is_no_chain_stream() {
+        // a literal, then a copy of 8 where 4 are left: a loose decode clips it
+        let over = vec![0x11, 5, 0, 0, 0x40, b'a', 0x70, 0x00];
+        assert!(lz11::validate(&over).is_ok());
+        assert!(lz11::validate_exact(&over).is_err());
+        assert_eq!(
+            wrap::detect(&over),
+            Some(Wrap::Lz11),
+            "loose files keep their reading"
+        );
+        let exact = vec![0x11, 9, 0, 0, 0x40, b'a', 0x70, 0x00];
+        assert!(lz11::validate_exact(&exact).is_ok());
+        assert!(scan(&chained(&[exact.clone(), exact.clone()], 0)).is_some());
+        assert_eq!(scan(&chained(&[exact.clone(), over.clone()], 0)), None);
+        // LZ10: a literal, then a copy of 18 where 4 are left
+        let over10 = vec![0x10, 5, 0, 0, 0x40, b'a', 0xF0, 0x00];
+        let exact10 = vec![0x10, 19, 0, 0, 0x40, b'a', 0xF0, 0x00];
+        assert!(lz10::validate(&over10).is_ok() && lz10::validate_exact(&over10).is_err());
+        assert!(scan(&chained(&[exact10.clone(), exact10.clone()], 0)).is_some());
+        assert_eq!(scan(&chained(&[exact10, over10], 0)), None);
+    }
+
+    #[test]
+    fn cached_streams_are_checked_by_their_headers() {
+        let streams = packed(Wrap::Lz11, &plains(3));
+        let b = chained(&streams, 0);
+        let c = scan(&b).unwrap();
+        let start = c.streams[1].start as usize;
+        // a size of 0, and one its bytes cannot make
+        for size in [[0u8, 0, 0], [0xFF, 0xFF, 0xFF]] {
+            let mut bad = b.clone();
+            bad[start + 1..start + 4].copy_from_slice(&size);
+            if size == [0, 0, 0] {
+                bad[start + 4..start + 8].copy_from_slice(&0u32.to_le_bytes());
+            }
+            assert_eq!(from_streams(&bad, &c.streams), None, "{size:?}");
+            assert_eq!(
+                from_streams_at(&mut Cursor::new(&bad), bad.len() as u64, &c.streams),
+                None
+            );
+        }
+        assert_eq!(
+            from_streams_at(&mut Cursor::new(&b), b.len() as u64, &c.streams),
+            Some(c.clone())
+        );
+        // a range near the end of the numbers is refused, not wrapped
+        let huge = vec![
+            c.streams[0].clone(),
+            c.streams[0].end.div_ceil(4) * 4..u64::MAX,
+        ];
+        assert_eq!(from_streams(&b, &huge), None);
     }
 
     #[test]
@@ -650,5 +849,93 @@ mod tests {
         .unwrap();
         assert_eq!((fourth, scans_so_far() - scans), (third, 0));
         assert_eq!(third, 6, "three streams and a file in each");
+    }
+
+    #[test]
+    fn one_scan_per_operation_on_a_chain() {
+        use crate::members::{self, Step};
+        let (dir, plains, b) = chain_project();
+        let root = dir.path();
+        let scans = |f: &mut dyn FnMut()| {
+            let before = scans_so_far();
+            f();
+            scans_so_far() - before
+        };
+        assert_eq!(
+            scans(&mut || assert_eq!(members::read(root, "c.bin::2").unwrap(), plains[2])),
+            1
+        );
+        assert_eq!(
+            scans(&mut || drop(members::wraps(root, "c.bin::1").unwrap())),
+            1
+        );
+        assert_eq!(
+            scans(&mut || drop(members::open_container(root, "c.bin").unwrap())),
+            1
+        );
+        assert_eq!(
+            scans(&mut || assert_eq!(members::read_in("c.bin::1", &b).unwrap(), plains[1])),
+            1
+        );
+        assert_eq!(
+            scans(&mut || members::walk_in("c.bin", &b, &mut |_| Step::Skip)),
+            1
+        );
+        let mut grown = plains[0].clone();
+        grown.push(7);
+        // the write's open and rebuild share one check; keeping the original reads it once more
+        let n = scans(&mut || assert!(members::write(root, "c.bin::0", &grown).unwrap()));
+        assert!(n <= 2, "{n}");
+        // listing: the whole file is checked once without the walk cache, never with it
+        assert_eq!(
+            scans(&mut || drop(members::list(root, "c.bin").unwrap())),
+            1
+        );
+        members::walk(root, "c.bin", &mut |_| Step::Skip).unwrap();
+        assert_eq!(
+            scans(&mut || assert_eq!(members::list(root, "c.bin").unwrap().1.len(), 3)),
+            0
+        );
+    }
+
+    #[test]
+    fn a_packed_chain_top_file_opens_alike_everywhere() {
+        use crate::members::{self, Step};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let plains = plains(4);
+        let chain = chained(&packed(Wrap::Lz11, &plains), 0);
+        let stored = lz11::compress(&chain);
+        std::fs::write(root.join("p.bin"), &stored).unwrap();
+        let (kind, m) = members::list(root, "p.bin").unwrap();
+        assert_eq!((kind, m.len()), (Kind::LzChain, 3));
+        assert_eq!(members::read(root, "p.bin::1").unwrap(), plains[1]);
+        assert_eq!(
+            members::wraps(root, "p.bin::1").unwrap(),
+            [Some(Wrap::Lz11), Some(Wrap::Lz11)]
+        );
+        let top = members::top_plain("p.bin", stored.clone()).unwrap();
+        assert_eq!(top, chain);
+        assert_eq!(members::read_in("p.bin::1", &top).unwrap(), plains[1]);
+        let (mut a, mut c) = (Vec::new(), Vec::new());
+        members::walk_in("p.bin", &top, &mut |s| {
+            a.push(s.address.to_string());
+            Step::Skip
+        });
+        members::walk(root, "p.bin", &mut |s| {
+            c.push(s.address.to_string());
+            Step::Skip
+        })
+        .unwrap();
+        assert_eq!(a, ["p.bin::0", "p.bin::1", "p.bin::2"]);
+        assert_eq!(a, c);
+        let mut grown = plains[2].clone();
+        grown.extend([1, 2, 3]);
+        assert!(members::write(root, "p.bin::2", &grown).unwrap());
+        assert_eq!(members::read(root, "p.bin::2").unwrap(), grown);
+        let now = std::fs::read(root.join("p.bin")).unwrap();
+        let plain = wrap::unwrap(&now).unwrap();
+        assert_eq!(plain.0, Some(Wrap::Lz11));
+        assert!(scan(&plain.1).is_some());
     }
 }
