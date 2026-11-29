@@ -2864,4 +2864,27 @@ pub(crate) mod tests {
             "the BLZ inside is seen as without the cache"
         );
     }
+
+    #[test]
+    fn a_cached_nested_scan_lists_each_member_once() {
+        use citrustool_archive::testing::sarc_bytes;
+        let cgfx = cgfx_bytes(&[("skin", 8, 8, Format::Rgba8, 0)], &[]);
+        let clim = clim_bytes(8, 8, Format::Rgba4);
+        let mut tail = b"0123456789abcdef".repeat(8);
+        tail.push(1);
+        for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0]] {
+            let files = [
+                ("a.bcres", cgfx.as_slice()),
+                ("b.bclim", clim.as_slice()),
+                ("c.bin", tail.as_slice()),
+            ];
+            let sarc = sarc_bytes(false, 4, &order.map(|i| files[i]));
+            let dir = packed_bg4_project(&[("s.sarc", sarc)]);
+            let p = TextureProject::open(dir.path()).unwrap();
+            let cold = listing(&p);
+            assert_eq!(cold.len(), 2, "{cold:?}");
+            let warm = listing(&p);
+            assert_eq!(warm, cold, "{order:?}");
+        }
+    }
 }
