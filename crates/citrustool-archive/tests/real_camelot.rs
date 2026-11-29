@@ -61,6 +61,9 @@ struct Counts {
     member_wrap: usize,
     unpack_member: usize,
     bcstm_rejected: usize,
+    bcstm_heads: usize,
+    rejected_heads: usize,
+    rejected_heads_magic: usize,
     reencoded_back: usize,
     reencoded_detected: usize,
     reencoded_identical: usize,
@@ -115,9 +118,19 @@ fn check(b: &[u8], location: String, narc_member: bool, c: &mut Counts) {
         let why = camelot::validate(b)
             .err()
             .map_or("?".into(), |e| e.to_string());
+        // what a listing makes of it: a head, and whether that starts with a known magic
+        let head = wrap::head(&b[..b.len().min(64)], b.len(), 16);
         if location.ends_with(".bcstm") && b.get(4..8) == Some(b"CSTM") {
             c.bcstm_rejected += 1;
+            c.bcstm_heads += usize::from(head.is_some());
         } else {
+            c.rejected_heads += usize::from(head.is_some());
+            c.rejected_heads_magic += usize::from(head.is_some_and(|(_, p)| {
+                !matches!(kind_of(&p), "no magic" | "other magic")
+                    || p.starts_with(b"NARC")
+                    || p.starts_with(b"SARC")
+                    || p.starts_with(b"CSTM")
+            }));
             *c.fails.entry(format!("{location}: {why}")).or_default() += 1;
         }
         return;
@@ -251,6 +264,9 @@ fn merge(into: &mut Counts, c: Counts) {
         narcs_with_streams,
         projects_with_streams,
         candidates,
+        bcstm_heads,
+        rejected_heads,
+        rejected_heads_magic,
         decoded,
         member_wrap,
         unpack_member,
@@ -350,6 +366,8 @@ fn real_camelot() {
     assert_eq!(c.projects_with_streams, 15);
     assert_eq!(c.decoded, 179_086);
     assert_eq!(c.bcstm_rejected, 26);
+    assert_eq!(c.bcstm_heads, 0, "a listing makes nothing of the .bcstm");
+    assert_eq!(c.rejected_heads_magic, 0, "no false tag from a head");
     for n in [
         c.reencoded_back,
         c.reencoded_detected,
