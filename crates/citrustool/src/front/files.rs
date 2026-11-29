@@ -4,7 +4,7 @@
 use citrus_core::output::Cancel;
 use citrus_core::project::LoadedProject;
 
-use crate::front::kinds::{Category, FileKind, detect};
+use crate::front::kinds::{Category, FileKind, VERDICT_TOOL, detect_kept};
 
 /// What happened to a file since the project was unpacked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +44,8 @@ pub fn file_tree_until(project: &LoadedProject, cancel: &Cancel) -> Vec<FileNode
     let root = &project.root;
     let size_on_disk = |path: &str| std::fs::metadata(root.join(path)).ok().map(|m| m.len());
     let mut flat: Vec<Flat> = Vec::new();
+    // the kinds found by a costly check before, while their files stay as they were
+    let mut verdicts = citrustool_archive::verdicts::Verdicts::open(root, VERDICT_TOOL);
     let system = || Some(FileKind::system());
     for (i, content) in project.manifest.content.iter().enumerate() {
         let changes = &project.changes[i];
@@ -95,7 +97,7 @@ pub fn file_tree_until(project: &LoadedProject, cancel: &Cancel) -> Vec<FileNode
                     };
                     let path = format!("{romfs}/{file}");
                     let size = size_on_disk(&path);
-                    let kind = detect(&root.join(&path));
+                    let kind = detect_kept(root, &path, &mut verdicts);
                     flat.push((path, state, size, kind));
                 }
                 for file in &romfs_changes.removed {
@@ -105,7 +107,7 @@ pub fn file_tree_until(project: &LoadedProject, cancel: &Cancel) -> Vec<FileNode
             (None, Some(index)) => {
                 for file in &index.files {
                     let path = format!("{romfs}/{}", file.path);
-                    let kind = detect(&root.join(&path));
+                    let kind = detect_kept(root, &path, &mut verdicts);
                     flat.push((path, FileState::Unchanged, Some(file.size), kind));
                 }
             }
@@ -117,6 +119,7 @@ pub fn file_tree_until(project: &LoadedProject, cancel: &Cancel) -> Vec<FileNode
         let size = size_on_disk(&path);
         flat.push((path, FileState::Patch, size, None));
     }
+    verdicts.save();
     let mut tree = tree_from(flat);
     attach_archives(root, &mut tree, cancel);
     tree

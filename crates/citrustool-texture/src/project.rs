@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use citrustool_archive::container::{self, Kind};
+use citrustool_archive::verdicts::{Stamp, Verdicts};
 use citrustool_archive::{blz, members, wrap};
 use serde::Deserialize;
 
@@ -56,6 +57,25 @@ pub enum Holder {
 }
 
 impl Holder {
+    /// Every kind, in the order a kept verdict numbers them.
+    const ALL: [Holder; 15] = [
+        Holder::Cgfx,
+        Holder::Darc,
+        Holder::PackedDarc,
+        Holder::PackedCgfx,
+        Holder::Icon,
+        Holder::Banner,
+        Holder::Font,
+        Holder::Ptcl,
+        Holder::Clim,
+        Holder::Flim,
+        Holder::PackedFont,
+        Holder::RawImage,
+        Holder::PackedIcon,
+        Holder::PackedRawImage,
+        Holder::Pattern,
+    ];
+
     /// Whether a member of this kind is judged from its whole bytes: an archive's images, a
     /// packed image's whole stream. The others are judged from a head, a layout image from its
     /// footer and length.
@@ -302,14 +322,106 @@ struct Content {
 pub struct TextureProject {
     pub root: PathBuf,
     pub(crate) folders: Vec<String>,
-    /// What [`Holder::of_file`] said of each loose file judged so far, by its full path: the
-    /// texture and layout lists of one scan judge a file once. Valid while its size and time
-    /// stay; shared by the clones of a project.
-    judged: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, Judged>>>,
+    /// What the lists found of each loose file judged so far, by its project path
+    /// ([`Judgement`]): the texture and layout lists of one scan judge a file once. Valid while
+    /// its size and time stay; shared by the clones of a project.
+    judged: std::sync::Arc<std::sync::Mutex<HashMap<String, Judged>>>,
+    /// The verdicts kept from earlier listings ([`citrustool_archive::verdicts`]), opened by
+    /// the first file judged.
+    verdicts: std::sync::Arc<std::sync::Mutex<Option<Verdicts>>>,
 }
 
-/// See [`TextureProject::judged`]: a file's size and time when judged, and its holder.
-type Judged = ((u64, Option<std::time::SystemTime>), Option<Holder>);
+/// See [`TextureProject::judged`]: a file's size and time when judged, its state for the kept
+/// verdicts, and what was found.
+type Judged = (
+    (u64, Option<std::time::SystemTime>),
+    Option<Stamp>,
+    Judgement,
+);
+
+/// What the lists found of one loose file: its holder by its head ([`Holder::of_file`]),
+/// whether it holds textures, and the layouts of an archive as [`TextureProject::layouts`]
+/// gives them (`Some(None)` when that fails). Unknown parts are found when a list asks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Judgement {
+    holder: Option<Holder>,
+    has: Option<bool>,
+    layouts: Option<Option<Vec<String>>>,
+    /// The layouts an archive's unpacked bytes name, found by the texture list from the bytes
+    /// it unpacked: the layout list takes them once the whole file is judged as an open judges
+    /// it. Not kept between listings.
+    named: Option<Vec<String>>,
+}
+
+impl Judgement {
+    /// The bytes a kept verdict holds of it.
+    fn encode(&self) -> Vec<u8> {
+        let mut b = vec![
+            self.holder
+                .and_then(|h| Holder::ALL.iter().position(|a| *a == h))
+                .map_or(0xFF, |i| i as u8),
+            self.has.map_or(2, u8::from),
+        ];
+        match &self.layouts {
+            None => b.push(0),
+            Some(None) => b.push(1),
+            Some(Some(names)) => {
+                b.push(2);
+                b.extend((names.len() as u32).to_le_bytes());
+                for n in names {
+                    b.extend((n.len() as u32).to_le_bytes());
+                    b.extend(n.as_bytes());
+                }
+            }
+        }
+        b
+    }
+
+    /// What a kept verdict's bytes `b` say ([`Self::encode`]); None for bytes that are none.
+    fn decode(b: &[u8]) -> Option<Judgement> {
+        let (&holder, &has, &layouts) = (b.first()?, b.get(1)?, b.get(2)?);
+        let holder = match holder {
+            0xFF => None,
+            i => Some(*Holder::ALL.get(usize::from(i))?),
+        };
+        let has = match has {
+            0 => Some(false),
+            1 => Some(true),
+            2 => None,
+            _ => return None,
+        };
+        let mut at = 3usize;
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let s = b.get(at..at.checked_add(n)?)?;
+            at += n;
+            Some(s)
+        };
+        let u32_of = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap_or([0; 4])) as usize;
+        let layouts = match layouts {
+            0 => None,
+            1 => Some(None),
+            2 => {
+                let n = u32_of(take(4)?);
+                let mut names = Vec::with_capacity(n.min(256));
+                for _ in 0..n {
+                    let len = u32_of(take(4)?);
+                    names.push(String::from_utf8(take(len)?.to_vec()).ok()?);
+                }
+                Some(Some(names))
+            }
+            _ => return None,
+        };
+        take(1).is_none().then_some(Judgement {
+            holder,
+            has,
+            layouts,
+            named: None,
+        })
+    }
+}
+
+/// The tool name of the texture lists' kept verdicts.
+const VERDICT_TOOL: &str = "texture";
 
 pub(crate) fn io(path: &Path) -> impl Fn(std::io::Error) -> TextureError + '_ {
     move |source| TextureError::Io {
@@ -759,26 +871,151 @@ impl TextureProject {
             root: root.to_path_buf(),
             folders: manifest.content.into_iter().map(|c| c.folder).collect(),
             judged: Default::default(),
+            verdicts: Default::default(),
         })
     }
 
-    /// [`Holder::of_file`] of the loose file `full` named `name`, judged once while its size
-    /// and time stay ([`Self::judged`]).
-    pub(crate) fn holder_of(&self, name: &str, full: &Path) -> Option<Holder> {
-        let stamp = std::fs::metadata(full)
+    /// [`Holder::of_file`] of the loose file at the project path `rel` (at `full`), judged once
+    /// while it stays as it is ([`Self::judged`]).
+    pub(crate) fn holder_of(&self, rel: &str, full: &Path) -> Option<Holder> {
+        self.judgement(rel, full).holder
+    }
+
+    /// What the lists found so far of the loose file at `rel`: from this project's memo, else
+    /// from a kept verdict, else its holder judged anew.
+    fn judgement(&self, rel: &str, full: &Path) -> Judgement {
+        let key = std::fs::metadata(full)
             .ok()
             .map(|m| (m.len(), m.modified().ok()));
         let lock = || self.judged.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(stamp) = stamp
-            && let Some(&(_, holder)) = lock().get(full).filter(|(at, _)| *at == stamp)
+        if let Some(key) = key
+            && let Some((_, _, j)) = lock().get(rel).filter(|(at, ..)| *at == key)
         {
-            return holder;
+            return j.clone();
         }
-        let holder = Holder::of_file(name, full);
-        if let Some(stamp) = stamp {
-            lock().insert(full.to_path_buf(), (stamp, holder));
+        let stamp = key.and_then(|_| Stamp::of(full));
+        let kept = stamp.and_then(|stamp| {
+            let mut verdicts = self.verdicts.lock().unwrap_or_else(|e| e.into_inner());
+            let verdicts = verdicts.get_or_insert_with(|| Verdicts::open(&self.root, VERDICT_TOOL));
+            verdicts.get(rel, &stamp).and_then(Judgement::decode)
+        });
+        let j = kept.unwrap_or_else(|| {
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            let j = Judgement {
+                holder: Holder::of_file(name, full),
+                ..Judgement::default()
+            };
+            self.keep(rel, full, stamp, &j);
+            j
+        });
+        if let Some(key) = key {
+            lock().insert(rel.to_string(), (key, stamp, j.clone()));
         }
-        holder
+        j
+    }
+
+    /// Adds to what is known of the loose file at `rel` (judged before by [`Self::judgement`]).
+    fn learn(&self, rel: &str, full: &Path, change: impl FnOnce(&mut Judgement)) {
+        let mut memo = self.judged.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, stamp, j)) = memo.get_mut(rel) else {
+            return;
+        };
+        change(j);
+        let (stamp, j) = (*stamp, j.clone());
+        drop(memo);
+        self.keep(rel, full, stamp, &j);
+    }
+
+    /// Keeps `j` as the verdict of the file at `rel`, judged in the state `stamp`, while it is
+    /// still in that state.
+    fn keep(&self, rel: &str, full: &Path, stamp: Option<Stamp>, j: &Judgement) {
+        let Some(stamp) = stamp.filter(|s| Stamp::of(full).as_ref() == Some(s)) else {
+            return;
+        };
+        let mut verdicts = self.verdicts.lock().unwrap_or_else(|e| e.into_inner());
+        verdicts
+            .get_or_insert_with(|| Verdicts::open(&self.root, VERDICT_TOOL))
+            .put(rel, stamp, j.encode());
+    }
+
+    /// Writes the verdicts the lists added.
+    pub(crate) fn save_verdicts(&self) {
+        if let Some(v) = self
+            .verdicts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            v.save();
+        }
+    }
+
+    /// Whether the loose file at `rel` (whose holder by its head is `holder`) holds textures,
+    /// from what is known of it; else found, from `bytes` (its whole bytes) when given. An
+    /// archive's unpacked bytes tell the layouts it names too, kept for the layout list.
+    fn has_judged(&self, rel: &str, full: &Path, holder: Holder, bytes: Option<&[u8]>) -> bool {
+        let known = self.judgement(rel, full);
+        if let Some(has) = known.has {
+            return has;
+        }
+        let mut named = None;
+        let has = match holder {
+            Holder::Darc | Holder::PackedDarc => {
+                let read;
+                let bytes = match bytes {
+                    Some(b) => Some(b),
+                    None => {
+                        read = read_bounded(full).ok();
+                        read.as_deref()
+                    }
+                };
+                let archive = bytes.and_then(|b| TextureProject::archive(holder, b.to_vec()).ok());
+                if known.layouts.is_none()
+                    && let Some(archive) = &archive
+                {
+                    named = crate::darc::files(archive).ok().map(|files| {
+                        files
+                            .into_iter()
+                            .filter(|f| crate::layout_project::has_end(&f.path, ".bclyt"))
+                            .map(|f| f.path)
+                            .collect()
+                    });
+                }
+                archive
+                    .and_then(|a| darc_images(&a).ok())
+                    .is_some_and(|images| !images.is_empty())
+            }
+            _ => match bytes {
+                Some(b) => holds_textures(b, b.len(), holder),
+                None => has_textures(full, holder),
+            },
+        };
+        self.learn(rel, full, |j| {
+            j.has = Some(has);
+            j.named = named;
+        });
+        has
+    }
+
+    /// The layouts of the loose archive at `rel` (not a CGFX by its head), as
+    /// [`Self::layouts`] gives them: from what is known of it, else from the layouts its
+    /// unpacked bytes named to the texture list once the whole file is judged as an open judges
+    /// it, else read anew.
+    pub(crate) fn layouts_judged(&self, rel: &str, full: &Path) -> Option<Vec<String>> {
+        let known = self.judgement(rel, full);
+        if let Some(layouts) = known.layouts {
+            return layouts;
+        }
+        let shared = known.holder.zip(known.named).and_then(|(holder, named)| {
+            // as [`Self::read`] judges it, without unpacking it again
+            self.holder(rel).ok()?;
+            let bytes = read_bounded(&self.inside(full, rel).ok()?).ok()?;
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            (Holder::of(name, &bytes) == Some(holder) && !holder.is_cgfx()).then_some(named)
+        });
+        let layouts = shared.or_else(|| self.layouts(rel).ok());
+        self.learn(rel, full, |j| j.layouts = Some(layouts.clone()));
+        layouts
     }
 
     /// The project's texture files, by path.
@@ -795,6 +1032,7 @@ impl TextureProject {
     /// [`Self::files`], inside containers too when `inside` says so. Each file is read once.
     fn listed(&self, inside: bool) -> Vec<TextureFile> {
         let mut out = Vec::new();
+        let kept = members::kept_files(&self.root);
         for folder in &self.folders {
             let mut paths = Vec::new();
             walk(
@@ -806,29 +1044,37 @@ impl TextureProject {
                 paths.push(format!("{folder}/exefs/{file}"));
             }
             for path in paths {
-                let name = path.rsplit('/').next().unwrap_or(&path);
                 let full = self.root.join(&path);
-                let holder = self.holder_of(name, &full);
+                let known = self.judgement(&path, &full);
+                let holder = known.holder;
                 let walks = inside && members::may_walk(&full);
                 // a DARC is read whole for its images: its members are walked from those bytes
+                // (none read when what it holds is known: a readable one is one of at most
+                // 64 MiB)
                 let darc = matches!(holder, Some(Holder::Darc | Holder::PackedDarc));
-                let bytes = (darc && walks).then(|| read_bounded(&full).ok()).flatten();
-                let has = |h: Holder| match &bytes {
-                    Some(b) => holds_textures(b, b.len(), h),
-                    None => has_textures(&full, h),
-                };
-                if let Some(holder) = holder.filter(|&h| has(h)) {
+                let bytes = (darc && walks && known.has.is_none())
+                    .then(|| read_bounded(&full).ok())
+                    .flatten();
+                let whole = bytes.is_some()
+                    || (darc
+                        && walks
+                        && known.has.is_some()
+                        && std::fs::metadata(&full).is_ok_and(|m| m.len() <= MAX_FILE));
+                if let Some(holder) =
+                    holder.filter(|&h| self.has_judged(&path, &full, h, bytes.as_deref()))
+                {
                     out.push(TextureFile {
-                        changed: self.changed(&path),
+                        changed: self.changed_given(&path, kept.as_ref()),
                         path: path.clone(),
                         holder,
                     });
                 }
                 if walks {
-                    self.files_inside(&path, bytes.is_some(), &mut out);
+                    self.files_inside(&path, whole, &mut out);
                 }
             }
         }
+        self.save_verdicts();
         out
     }
 
@@ -928,6 +1174,20 @@ impl TextureProject {
         }));
     }
 
+    /// [`Self::changed`] of a loose file of a listing, given every path an original is kept
+    /// for ([`members::kept_files`], looked up once a listing): a file without one is
+    /// unchanged, nothing more is read for it.
+    pub(crate) fn changed_given(
+        &self,
+        path: &str,
+        kept: Option<&std::collections::HashSet<String>>,
+    ) -> bool {
+        if kept.is_some_and(|k| !k.contains(path)) && !members::is_member(&self.root, path) {
+            return false;
+        }
+        self.changed(path)
+    }
+
     /// Whether the file at `path` was changed since unpacking (its original is kept).
     pub fn changed(&self, path: &str) -> bool {
         if members::is_member(&self.root, path) {
@@ -954,8 +1214,7 @@ impl TextureProject {
             return Ok(self.read_member(path)?.0);
         }
         let full = self.checked_path(path)?;
-        let name = path.rsplit('/').next().unwrap_or(path);
-        self.holder_of(name, &full)
+        self.holder_of(path, &full)
             .ok_or_else(|| TextureError::NotTexture(path.to_string()))
     }
 
@@ -2759,6 +3018,117 @@ pub(crate) mod tests {
             files.len() as u64,
             "files judged by their heads"
         );
+    }
+
+    /// A project with an LH-packed and a plain archive of a layout and an image, an LH-packed
+    /// CGFX and a plain BCLIM.
+    fn lists_project() -> (tempfile::TempDir, Vec<String>) {
+        use citrustool_archive::lh;
+        let layout = darc_bytes(&[
+            ("blyt/a.bclyt", vec![0; 8]),
+            ("timg/a.bclim", clim_bytes(8, 8, Format::Rgba4)),
+        ]);
+        let files = vec![
+            ("0000/romfs/m.cx", big_cx_cgfx()),
+            ("0000/romfs/ui/a.arc", layout.clone()),
+            ("0000/romfs/ui/b.arc.cx", lh::compress(&layout)),
+            ("0000/romfs/ui/c.bclim", clim_bytes(8, 8, Format::Rgba4)),
+        ];
+        let names = files.iter().map(|(n, _)| n.to_string()).collect();
+        (project_with(&files), names)
+    }
+
+    fn both_lists(p: &TextureProject) -> Vec<String> {
+        let mut out: Vec<String> = p
+            .loose_files()
+            .into_iter()
+            .map(|f| format!("{} {:?} {}", f.path, f.holder, f.changed))
+            .collect();
+        out.extend(
+            p.layout_files()
+                .into_iter()
+                .map(|f| format!("{} {:?} {:?}", f.path, f.holder, f.layouts)),
+        );
+        out
+    }
+
+    #[test]
+    fn an_lh_packed_archive_is_unpacked_once_for_both_lists() {
+        use citrustool_archive::{lh, wrap};
+        let layout = darc_bytes(&[
+            ("blyt/a.bclyt", vec![0; 8]),
+            ("timg/a.bclim", clim_bytes(8, 8, Format::Rgba4)),
+        ]);
+        let packed = lh::compress(&layout);
+        let dir = project_with(&[("0000/romfs/ui/b.arc.cx", packed.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        // what judging the whole file takes, as an open does: the layout list's own check
+        let start = wrap::decoded_so_far().0;
+        assert_eq!(Holder::of("b.arc.cx", &packed), Some(Holder::PackedDarc));
+        let check = wrap::decoded_so_far().0 - start;
+        let before = wrap::decoded_so_far().0;
+        assert_eq!(p.loose_files().len(), 1);
+        let textures = wrap::decoded_so_far().0 - before;
+        assert_eq!(p.layout_files().len(), 1);
+        let layouts = wrap::decoded_so_far().0 - before - textures;
+        // the layout list judges the whole file once more, as an open does, but does not
+        // unpack it again
+        assert_eq!(
+            layouts, check,
+            "stream walks of the layout list after the texture list"
+        );
+    }
+
+    #[test]
+    fn a_listing_looks_for_kept_originals_once() {
+        let (dir, _) = lists_project();
+        // one file has an original kept by this tool, and differs from it
+        let kept = dir.path().join(ORIGINALS).join("0000/romfs/ui/c.bclim");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, b"before").unwrap();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let before = members::original_lookups_so_far();
+        let listed = both_lists(&p);
+        let lookups = members::original_lookups_so_far() - before;
+        assert!(
+            listed.contains(&"0000/romfs/ui/c.bclim Clim true".to_string()),
+            "{listed:?}"
+        );
+        assert_eq!(
+            listed.iter().filter(|l| l.ends_with(" true")).count(),
+            1,
+            "{listed:?}"
+        );
+        assert_eq!(lookups, 2, "looks through .citrus, one per list");
+    }
+
+    #[test]
+    fn a_warm_listing_takes_the_kept_verdicts() {
+        use citrustool_archive::{verdicts, wrap};
+        verdicts::trust_fresh_files(true);
+        let (dir, _) = lists_project();
+        let cold = both_lists(&TextureProject::open(dir.path()).unwrap());
+        let p = TextureProject::open(dir.path()).unwrap();
+        let (unpacked, decoded) = (wrap::unpacked_so_far().0, wrap::decoded_so_far().0);
+        let warm = both_lists(&p);
+        assert_eq!(warm, cold, "warm equals cold");
+        assert_eq!(
+            (
+                wrap::unpacked_so_far().0 - unpacked,
+                wrap::decoded_so_far().0 - decoded
+            ),
+            (0, 0),
+            "unpacks and stream walks on a warm listing"
+        );
+        // a write between the listings is seen
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.path().join("0000/romfs/ui/a.arc"), b"not an archive").unwrap();
+        let after = both_lists(&TextureProject::open(dir.path()).unwrap());
+        assert!(
+            !after.iter().any(|l| l.starts_with("0000/romfs/ui/a.arc ")),
+            "{after:?}"
+        );
+        verdicts::trust_fresh_files(false);
     }
 
     #[test]

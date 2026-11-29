@@ -177,9 +177,70 @@ pub(crate) fn safe_under(root: &Path, base: &str, file: &str) -> Result<PathBuf,
     Ok(path)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static ORIGINAL_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How often this thread has looked through `.citrus` for the tools' original folders
+/// ([`tool_originals`]): the tests' counting hook.
+#[cfg(any(test, feature = "test-support"))]
+pub fn original_lookups_so_far() -> u64 {
+    ORIGINAL_LOOKUPS.with(std::cell::Cell::get)
+}
+
+/// The most kept originals [`kept_files`] lists; past that it lists none.
+const MAX_KEPT: usize = 1 << 20;
+
+/// Every project path some original is kept for: the files below [`ORIGINALS`] and each
+/// tool's folder ([`tool_originals`]), links followed as [`safe_under`] follows them, by their
+/// paths there. A listing asks which of its files changed with this, once, and looks at the
+/// originals of only the files named here. None when a folder cannot be read, goes deeper than
+/// 32 levels or holds more than [`MAX_KEPT`] files: then each file is asked on its own.
+pub fn kept_files(root: &Path) -> Option<std::collections::HashSet<String>> {
+    let mut out = std::collections::HashSet::new();
+    let mut bases = tool_originals(root);
+    bases.push(ORIGINALS.to_string());
+    for base in bases {
+        let top = root.join(&base);
+        if !top.exists() {
+            continue;
+        }
+        let mut stack = vec![(top, String::new(), 0usize)];
+        while let Some((dir, prefix, depth)) = stack.pop() {
+            if depth > 32 {
+                return None;
+            }
+            for entry in std::fs::read_dir(&dir).ok()? {
+                let entry = entry.ok()?;
+                let name = entry.file_name().to_str()?.to_string();
+                let rel = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let Ok(meta) = std::fs::metadata(entry.path()) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    stack.push((entry.path(), rel, depth + 1));
+                } else if meta.is_file() {
+                    out.insert(rel);
+                    if out.len() > MAX_KEPT {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// The folders (project-relative) where the tools keep their originals of whole files:
 /// `.citrus/<tool>/original`, the shared one of [`ORIGINALS`] aside.
 pub fn tool_originals(root: &Path) -> Vec<String> {
+    #[cfg(any(test, feature = "test-support"))]
+    ORIGINAL_LOOKUPS.with(|n| n.set(n.get() + 1));
     let Ok(entries) = std::fs::read_dir(root.join(".citrus")) else {
         return Vec::new();
     };

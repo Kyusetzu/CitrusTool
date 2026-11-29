@@ -317,6 +317,13 @@ fn store(
     key: (u64, u64, u32),
     known: &HashMap<String, Unpacked>,
 ) -> std::io::Result<()> {
+    write_whole(path, &encode(key, known), MAX_FILE)
+}
+
+/// Writes `bytes` to `path` through a file of its own beside it, renamed into place: a cache
+/// another listing writes at the same time is replaced whole, never mixed. Bytes past `max` (too
+/// large to be read again) are not written, and an older file there goes.
+pub(crate) fn write_whole(path: &Path, bytes: &[u8], max: u64) -> std::io::Result<()> {
     let dir = path.parent().ok_or(std::io::ErrorKind::NotFound)?;
     std::fs::create_dir_all(dir)?;
     if is_link(path) {
@@ -332,8 +339,7 @@ fn store(
     )
     .replace(['(', ')'], "");
     let tmp = dir.join(unique);
-    let bytes = encode(key, known);
-    if bytes.len() as u64 > MAX_FILE {
+    if bytes.len() as u64 > max {
         // too large to be read again
         let _ = std::fs::remove_file(path);
         return Err(std::io::ErrorKind::FileTooLarge.into());
@@ -343,7 +349,7 @@ fn store(
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        f.write_all(&bytes)?;
+        f.write_all(bytes)?;
         drop(f);
         std::fs::rename(&tmp, path)
     })();

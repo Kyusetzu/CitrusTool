@@ -44,7 +44,7 @@ fn base(member: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn has_end(path: &str, end: &str) -> bool {
+pub(crate) fn has_end(path: &str, end: &str) -> bool {
     path.to_ascii_lowercase().ends_with(end)
 }
 
@@ -78,6 +78,7 @@ impl TextureProject {
     /// The archives with layouts, by path. This unpacks every archive of the project.
     pub fn layout_files(&self) -> Vec<LayoutFile> {
         let mut out = Vec::new();
+        let kept = citrustool_archive::members::kept_files(&self.root);
         for folder in &self.folders {
             let mut paths = Vec::new();
             walk(
@@ -86,19 +87,19 @@ impl TextureProject {
                 &mut paths,
             );
             for path in paths {
-                let name = path.rsplit('/').next().unwrap_or(&path);
-                let Some(holder) = self.holder_of(name, &self.root.join(&path)) else {
+                let full = self.root.join(&path);
+                let Some(holder) = self.holder_of(&path, &full) else {
                     continue;
                 };
                 if holder.is_cgfx() {
                     continue;
                 }
-                let Ok(layouts) = self.layouts(&path) else {
+                let Some(layouts) = self.layouts_judged(&path, &full) else {
                     continue;
                 };
                 if !layouts.is_empty() {
                     out.push(LayoutFile {
-                        changed: self.changed(&path),
+                        changed: self.changed_given(&path, kept.as_ref()),
                         path,
                         holder,
                         layouts,
@@ -106,6 +107,7 @@ impl TextureProject {
                 }
             }
         }
+        self.save_verdicts();
         out
     }
 

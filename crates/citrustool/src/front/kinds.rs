@@ -189,6 +189,79 @@ pub fn detect(path: &Path) -> Option<FileKind> {
     packed.or_else(|| detect_bytes(name, &head, &tail, len))
 }
 
+/// The verdicts a listing of kinds keeps ([`citrustool_archive::verdicts`]).
+pub const VERDICT_TOOL: &str = "kinds";
+
+/// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
+/// one for the file as it is now; a new verdict is kept there.
+pub fn detect_kept(
+    root: &Path,
+    rel: &str,
+    verdicts: &mut citrustool_archive::verdicts::Verdicts,
+) -> Option<FileKind> {
+    use citrustool_archive::verdicts::Stamp;
+    let path = root.join(rel);
+    let stamp = Stamp::of(&path);
+    if let Some(kept) = stamp
+        .as_ref()
+        .and_then(|s| verdicts.get(rel, s))
+        .and_then(decode_kind)
+    {
+        return kept;
+    }
+    let kind = detect(&path);
+    // the file's state may have moved while it was read: kept only for the state before
+    if let Some(stamp) = stamp
+        && Stamp::of(&path) == Some(stamp)
+    {
+        verdicts.put(rel, stamp, encode_kind(kind.as_ref()));
+    }
+    kind
+}
+
+/// A kind as a verdict keeps it: none, or its category, format and detail.
+fn encode_kind(kind: Option<&FileKind>) -> Vec<u8> {
+    let Some(kind) = kind else {
+        return vec![0];
+    };
+    let category = Category::ALL
+        .iter()
+        .position(|c| *c == kind.category)
+        .unwrap_or(0);
+    let mut b = vec![1, category as u8, kind.format.len() as u8];
+    b.extend(kind.format.as_bytes());
+    if let Some(detail) = &kind.detail {
+        b.push(1);
+        b.extend(detail.as_bytes());
+    } else {
+        b.push(0);
+    }
+    b
+}
+
+/// The kind a verdict keeps ([`encode_kind`]): `Some(None)` for a file of no known kind, None
+/// for bytes that are no kept kind (a category or format this does not know).
+fn decode_kind(b: &[u8]) -> Option<Option<FileKind>> {
+    match b {
+        [0] => Some(None),
+        [1, category, n, rest @ ..] => {
+            let category = *Category::ALL.get(usize::from(*category))?;
+            let format = known_format(std::str::from_utf8(rest.get(..usize::from(*n))?).ok()?)?;
+            let detail = match rest.get(usize::from(*n)..)? {
+                [0] => None,
+                [1, detail @ ..] => Some(String::from_utf8(detail.to_vec()).ok()?),
+                _ => return None,
+            };
+            Some(Some(FileKind {
+                category,
+                format,
+                detail,
+            }))
+        }
+        _ => None,
+    }
+}
+
 /// `kind` (what the start of the packed file `b` unpacks to) when `b` is one whole stream; a
 /// chain of LZ streams when the first stream ends early and more follow; else None (the name
 /// decides).
@@ -1467,6 +1540,54 @@ mod tests {
             "{} stored bytes walked, {bound} allowed",
             after - before
         );
+    }
+
+    #[test]
+    fn a_kept_kind_is_given_without_walking_the_stream_again() {
+        use citrustool_archive::verdicts::{self, Verdicts};
+        use citrustool_archive::{lh, wrap};
+        verdicts::trust_fresh_files(true);
+        let dir = tempfile::tempdir().unwrap();
+        let mut counts = [0; 16];
+        counts[0] = 1;
+        let mut cgfx = cgfx_bytes(counts);
+        cgfx.extend([7; 0x400]);
+        let n = cgfx.len() as u32;
+        cgfx[12..16].copy_from_slice(&n.to_le_bytes());
+        let files = [
+            ("0000/romfs/m.cx", lh::compress(&cgfx)),
+            ("0000/romfs/t.msbt", b"MsgStdBn".repeat(8)),
+            ("0000/romfs/x.bin", vec![1, 2, 3]),
+        ];
+        for (rel, bytes) in &files {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let listing = |v: &mut Verdicts| -> Vec<Option<String>> {
+            files
+                .iter()
+                .map(|(rel, _)| detect_kept(dir.path(), rel, v).map(|k| k.describe()))
+                .collect()
+        };
+        let cold_plain: Vec<_> = files
+            .iter()
+            .map(|(rel, _)| detect(&dir.path().join(rel)).map(|k| k.describe()))
+            .collect();
+        let mut v = Verdicts::open(dir.path(), VERDICT_TOOL);
+        assert_eq!(listing(&mut v), cold_plain);
+        v.save();
+        let mut v = Verdicts::open(dir.path(), VERDICT_TOOL);
+        let (before, _) = wrap::decoded_so_far();
+        assert_eq!(listing(&mut v), cold_plain, "warm equals cold");
+        let (after, _) = wrap::decoded_so_far();
+        assert_eq!(after - before, 0, "stream walks on a warm listing");
+        // a write between the listings is seen
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.path().join(files[2].0), b"MsgStdBn").unwrap();
+        let warm = listing(&mut v);
+        assert_eq!(warm[2].as_deref(), Some("MSBT"));
+        verdicts::trust_fresh_files(false);
     }
 
     /// A BG4 of a text, a BLZ-packed text and an empty slot.
